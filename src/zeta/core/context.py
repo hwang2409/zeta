@@ -585,7 +585,7 @@ class ContextAssembler(ContextMarkerMixin):
             and any(item.fixed for item in items[:boundary])
         ):
             fitted_tail = self._fit_tool_results(
-                committed_messages, assembly_budget, result_seqs
+                committed_messages, assembly_budget, result_seqs, before_tokens=committed_tokens
             )
             if fitted_tail is not None:
                 return fitted_tail
@@ -617,7 +617,7 @@ class ContextAssembler(ContextMarkerMixin):
         if emergency:
             # overflow recovery stays deterministic: no summary, only truncation
             fitted_all = self._fit_tool_results(
-                all_messages, assembly_budget, result_seqs
+                all_messages, assembly_budget, result_seqs, before_tokens=preparation.context.token_count
             )
             if fitted_all is None:
                 self._raise_over_budget(
@@ -629,7 +629,7 @@ class ContextAssembler(ContextMarkerMixin):
             return fitted_all
         if not candidates and adaptive_tail:
             fitted_tail = self._fit_tool_results(
-                committed_messages, assembly_budget, result_seqs
+                committed_messages, assembly_budget, result_seqs, before_tokens=committed_tokens
             )
             if fitted_tail is not None:
                 return fitted_tail
@@ -1282,7 +1282,7 @@ class ContextAssembler(ContextMarkerMixin):
         )
 
     def _fit_tool_results(
-        self, messages: list[Message], budget: int, result_seqs: Mapping[int, int]
+        self, messages: list[Message], budget: int, result_seqs: Mapping[int, int], *, before_tokens: int
     ) -> AssembledContext | None:
         """Save ``messages`` with tool results truncated to fit, or None if they cannot."""
         truncated = truncate_tool_results(
@@ -1293,7 +1293,7 @@ class ContextAssembler(ContextMarkerMixin):
         context = self._save(truncated, False)
         if self.capture_recorder is not None and truncated != messages:
             decision(self.capture_recorder, Kind.CONTEXT, Decision.TOOL_RESULT_TRUNCATED,
-                     before=self._count(messages), after=context.token_count)
+                     before=before_tokens, after=context.token_count)
         return context
 
     def _raise_over_budget(
