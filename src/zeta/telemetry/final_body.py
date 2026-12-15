@@ -212,7 +212,9 @@ def observe_final_body(
                 attempt_id, facts, socket_path=active.socket_path, on_unavailable=on_unavailable,
             )
             active.output = output
-            operation = active.recorder.begin_operation(Operation(Kind.ATTEMPT), socket_path=active.socket_path)
+            operation = active.recorder.begin_operation(
+                Operation(Kind.ATTEMPT), socket_path=active.socket_path, on_unavailable=on_unavailable,
+            )
             output.observe_operation(operation)
             operation.link(LinkFact('call', active.group_id))
             operation.link(LinkFact('attempt', attempt_id))

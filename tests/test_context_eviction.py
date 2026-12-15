@@ -3515,10 +3515,8 @@ async def test_answered_latest_user_is_summarized_not_dropped(tmp_path: Path) ->
     assert cache_break == DecisionFact(Decision.CACHE_BREAK, cache_break.before, context.token_count)
     phase = compaction.phase.call_args.args[0]
     # test-contract: seam the compaction lifecycle times the actual execution
-
     assert phase.name == 'execute'
     # test-contract: seam the lifecycle terminal is a compaction outcome, not an effect
-
     compaction.finish.assert_called_once_with(OperationOutcome(Kind.COMPACTION, Result.SUCCESS, context.token_count))
 
 

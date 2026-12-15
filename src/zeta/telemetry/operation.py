@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import replace
 from functools import lru_cache
 from pathlib import Path
@@ -61,15 +62,18 @@ class OperationHandle:
         '_lock',
         '_next',
         '_owner',
+        '_on_unavailable',
         '_received',
         '_socket',
         '_started',
         'operation_id',
     )
 
-    def __init__(self, home: Path, owner: FactOwner | None, spec: OperationSpec, socket_path: Path | None = None) -> None:
+    def __init__(self, home: Path, owner: FactOwner | None, spec: OperationSpec,
+                 socket_path: Path | None = None, *, on_unavailable: Callable[[], None] | None = None) -> None:
         self.operation_id = uuid4().hex
         self._home, self._owner, self._socket = home, owner, socket_path
+        self._on_unavailable = on_unavailable
         self._lock = threading.Lock()
         self._leased = False
         self._disabled = self._closed = False
@@ -156,15 +160,19 @@ class OperationHandle:
             if reason is None:
                 self._received = record.ordinal
                 return
-            sender_for(self._home).count(reason)
+            if reason == 'receiver_unavailable' and self._on_unavailable is not None:
+                self._on_unavailable()
+            else:
+                sender_for(self._home).count(reason)
             if reason == 'receiver_unavailable':
                 # A second exchange reports uncertainty, never a guessed record. If this
                 # receipt is lost too, the next task covers the same range idempotently.
                 report = replace(batch, record=None, uncertain=Uncertain(
                     self._received + 1, record.ordinal, record.offset_ns,
                 ))
-                if self._send(report) is None and record.ordinal:
+                if self._send(report) is None:
                     self._received = record.ordinal
+                    return
         except (OSError, RuntimeError, ValueError, TypeError, KeyError):
             sender_for(self._home).count('content_invalid')
         if not record.ordinal:

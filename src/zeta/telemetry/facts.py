@@ -103,7 +103,7 @@ class Dimension(StrEnum):
     DIRTY = 'dirty'
     PYTHON = 'python'
     PLATFORM = 'platform'
-    WRITER_EPOCH = 'writer_epoch'
+    SESSION_EPOCH = 'writer_epoch'
     TELEMETRY_SCHEMA = 'telemetry_schema'
     PAGE_SIZE = 'page_size'
     FACT_SCHEMA = 'fact_schema'
@@ -313,7 +313,7 @@ def validate(fact: Scalar) -> None:
                 number(count)
 
 
-_INTEGER_VERSIONS = {Dimension.WRITER_EPOCH, Dimension.TELEMETRY_SCHEMA, Dimension.PAGE_SIZE, Dimension.FACT_SCHEMA}
+_INTEGER_VERSIONS = {Dimension.SESSION_EPOCH, Dimension.TELEMETRY_SCHEMA, Dimension.PAGE_SIZE, Dimension.FACT_SCHEMA}
 _DIGEST_VERSIONS = {Dimension.ACCOUNT, Dimension.TOOL_REGISTRY, Dimension.BEHAVIOR, Dimension.PROFILE,
                     Dimension.SKILL, Dimension.SKILL_CATALOG, Dimension.INSTRUCTION, Dimension.TOOL_SCHEMA}
 

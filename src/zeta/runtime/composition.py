@@ -36,7 +36,7 @@ from ..providers.completion import CompletionRetryBudget
 from ..providers.rate_limit_hold import credential_fingerprint
 from ..skills import SkillCatalog
 from ..skills.agent_catalog import AgentCatalog
-from ..storage_format import WRITER_EPOCH, open_writer
+from ..storage_format import open_writer, writer_epoch
 from ..telemetry import Telemetry
 from ..telemetry.fact_versions import artifact, versions
 from ..telemetry.facts import Dimension, Kind, VersionFact
@@ -545,7 +545,7 @@ def compose_runtime(
         cleanup.pop_all()
         if capture_recorder is not None:
             values = [
-                VersionFact(Dimension.WRITER_EPOCH, WRITER_EPOCH),
+                VersionFact(Dimension.SESSION_EPOCH, writer_epoch()),
                 VersionFact(Dimension.PROVIDER, provider),
                 VersionFact(Dimension.MODEL, selected_model) if selected_model else
                 VersionFact(Dimension.MODEL, reason='unavailable'),
