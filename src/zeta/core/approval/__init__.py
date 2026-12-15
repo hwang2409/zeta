@@ -22,8 +22,8 @@ from ...protocol.types import (
     ToolUseContent,
 )
 from ...runtime._async_close import task_is_cancelling
-from ..bash_commands import _bash_subjects
 from ..store import ConversationStore
+from ._bash import decide_bash_command
 from ._path import (
     ApprovedCwdExecution,
     ApprovedExecution,
@@ -675,6 +675,7 @@ class ApprovalPolicy(ApprovalAbortPolicy):
         """Decide once for both callers; report whether the allow needs cwd binding."""
 
         fallback = ApprovalDecision.ASK if deny_only else self.default
+        binding = str(capability.binding)
         deny, ask, allow = (
             {
                 rule.pattern
@@ -692,8 +693,8 @@ class ApprovalPolicy(ApprovalAbortPolicy):
         if isinstance(value, BashApprovalBatch):
             decision, scoped = ApprovalDecision.ALLOW, False
             for command in value.commands:
-                span_decision, span_scoped = self._decide_bash_command(
-                    command or None, deny, ask, allow, allow_scoped=allow_scoped, fallback=fallback,
+                span_decision, span_scoped = decide_bash_command(
+                    self, command or None, deny, ask, allow, allow_scoped=allow_scoped, fallback=fallback, binding=binding, deny_only=deny_only,
                 )
                 if span_decision is ApprovalDecision.DENY:
                     return ApprovalDecision.DENY, False
@@ -703,50 +704,9 @@ class ApprovalPolicy(ApprovalAbortPolicy):
             return decision, scoped
         # Legacy cmd alone has no canonical approval subject.
         command = value if isinstance(value, str) and value else None
-        return self._decide_bash_command(
-            command, deny, ask, allow, allow_scoped=allow_scoped, fallback=fallback,
+        return decide_bash_command(
+            self, command, deny, ask, allow, allow_scoped=allow_scoped, fallback=fallback, binding=binding, deny_only=deny_only,
         )
-
-    def _decide_bash_command(
-        self,
-        command: str | None,
-        deny: set[str | None],
-        ask: set[str | None],
-        allow: set[str | None],
-        *,
-        allow_scoped: bool,
-        fallback: ApprovalDecision,
-    ) -> tuple[ApprovalDecision, bool]:
-        if not (deny or ask or allow):
-            return fallback, False
-        subjects, allow_subjects, opaque = (
-            _bash_subjects(command, restrictive=bool(deny or ask))
-            if command is not None else (set(), [], False)
-        )
-        for patterns, decision in ((deny, ApprovalDecision.DENY), (ask, ApprovalDecision.ASK)):
-            if not patterns:
-                continue
-            if None in patterns or command is None:
-                return decision, False
-            # fnmatchcase uses atomic groups between stars, so a fixed rule scans subjects
-            # without combinatorial backtracking. Keep the original 1a glob semantics.
-            if any(
-                fnmatch.fnmatchcase(subject, pattern)
-                for pattern in patterns if pattern is not None
-                for subject in subjects
-            ):
-                return decision, False
-        if opaque:
-            # A deny or ask rule may match a command the text hides, so no allow applies.
-            return _stricter_than_ask(fallback), False
-        if None in allow:
-            return ApprovalDecision.ALLOW, False
-        if allow_scoped and allow and allow_subjects and all(
-            any(fnmatch.fnmatchcase(subject, pattern) for pattern in allow if pattern is not None)
-            for subject in allow_subjects
-        ):
-            return ApprovalDecision.ALLOW, True
-        return fallback, False
 
     def _decide_path(
         self,

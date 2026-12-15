@@ -1006,3 +1006,44 @@ async def test_tool_cancel_request_and_partial_receipt_at_receiver(source_projec
                 ('tool', 'cancelled', [trigger], [{'kind': 'tool', 'identity': call.id}])
                 for trigger in ('cancel', 'cancel_persisted')
             ]
+
+
+@pytest.mark.platform
+@pytest.mark.parametrize('binding', ['path', 'cwd', 'bash'])
+@pytest.mark.parametrize('scope', ['scoped', 'unscoped'])
+@pytest.mark.parametrize(('trigger', 'rule_field', 'result', 'terminal'), [
+    ('deny_rule', 'always_deny', 'deny', 'refused'),
+    ('ask_rule', 'always_ask', 'ask', 'ask_required'),
+    ('allow_rule', 'always_allow', 'allow', 'authorized'),
+])
+async def test_approval_bound_rule_at_receiver(source_projection, tmp_path, binding, scope, trigger, rule_field, result, terminal):
+    from zeta.core.approval import ApprovalPolicy, ApprovalRule
+    from zeta.skills import SkillCatalog
+    from zeta.tools import ToolRegistry
+    from zeta.tools._action_metadata import ApprovalBinding, ResolvedCapability
+
+    recorder, rows = source_projection
+    registry = ToolRegistry(tmp_path, skill_catalog=SkillCatalog.empty())
+    pattern = {'path': str(tmp_path / 'notes.*'), 'cwd': 'chosen-*', 'bash': 'printf *'}[binding]
+    try:
+        if binding == 'path':
+            capability = registry.resolve_call('read', {'path': str(tmp_path / 'notes.txt')})
+        elif binding == 'bash':
+            capability = registry.resolve_call('bash', {'command': 'printf hello'})
+        else:
+            capability = ResolvedCapability('demo', None, True, 'target', 'chosen-id', ApprovalBinding.CWD, None)
+        policy = ApprovalPolicy(**{rule_field: (ApprovalRule(capability.tool, pattern if scope == 'scoped' else None),)})
+        policy.capture_recorder = recorder
+        if binding == 'cwd':
+            # test-contract: seam the worker owns delegated policy and produces the authorization binding.
+            observed = policy._evaluate_capability(capability, str(tmp_path), str(tmp_path), True).decision
+        else:
+            observed = policy.decide(capability)
+        assert observed.value == result
+    finally:
+        await registry.close()
+    row, = rows()
+    detail, = [record['scalar'] for record in row['records'] if record['record_kind'] == 'decision']
+    assert (detail['trigger'], detail['binding'], detail['scope'], row['terminal_kind']) == (
+        trigger, str(capability.binding), scope, terminal,
+    )
