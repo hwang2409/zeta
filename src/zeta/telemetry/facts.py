@@ -170,6 +170,11 @@ class RetryReason(StrEnum):
     OTHER = 'other'
 
 
+class RetryStage(StrEnum):
+    SELECTED = 'selected'
+    WAIT = 'wait'
+
+
 class ApprovalBinding(StrEnum):
     NONE = 'none'
     PATH = 'path'
@@ -252,6 +257,7 @@ class DecisionFact:
     resume_branch: ResumeBranch | None = None
     resume_notice: ResumeNotice | None = None
     assistant_reset: bool | None = None
+    retry_stage: RetryStage | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -376,7 +382,7 @@ def validate(fact: Scalar) -> None:
             )):
                 raise ValueError('invalid owner transition')
             number(observed)
-        case DecisionFact(trigger, before, after, retry, delay, code, binding, scope, child_refusal, resume_branch, resume_notice, assistant_reset):
+        case DecisionFact(trigger, before, after, retry, delay, code, binding, scope, child_refusal, resume_branch, resume_notice, assistant_reset, retry_stage):
             if not isinstance(trigger, Decision):
                 raise TypeError('unknown decision')
             for value in (before, after):
@@ -390,6 +396,8 @@ def validate(fact: Scalar) -> None:
                     if retry is not RetryReason.OTHER:
                         raise ValueError('unexpected open provider code')
                     token(code, _PROVIDER_CODE)
+            if retry_stage is not None and (not isinstance(retry_stage, RetryStage) or retry is None):
+                raise ValueError('invalid retry stage')
             if (binding is not None or scope is not None) and (
                 not isinstance(binding, ApprovalBinding) or not isinstance(scope, ApprovalScope)
             ):
@@ -583,7 +591,7 @@ def _decode_fact(tag: str, data: dict) -> Scalar:
             data['terminal_code'] = ProviderTerminal(data['terminal_code'])
     if cls is DecisionFact:
         data['trigger'] = Decision(data['trigger'])
-        for key, enum in (('retry_reason', RetryReason), ('binding', ApprovalBinding), ('scope', ApprovalScope),
+        for key, enum in (('retry_reason', RetryReason), ('retry_stage', RetryStage), ('binding', ApprovalBinding), ('scope', ApprovalScope),
                           ('resume_branch', ResumeBranch), ('resume_notice', ResumeNotice)):
             if data[key] is not None:
                 data[key] = enum(data[key])

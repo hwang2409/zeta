@@ -516,6 +516,7 @@ def test_writer_startup_mirrors_schema_sandbox_and_exact_owner_transition(tmp_pa
     ('elapsed', 'hold_outwaited', 'success'),
     ('relogin', 'resume', 'success'),
     ('switch', 'account_switch', 'failed'),
+    ('abandoned', None, None),
 ])
 async def test_provider_hold_wake_mirror(source_projection, tmp_path, branch, wake, wait_result):
     from types import SimpleNamespace
@@ -563,23 +564,32 @@ async def test_provider_hold_wake_mirror(source_projection, tmp_path, branch, wa
             event = await run.__anext__()
             assert event.type is StreamEventType.RETRY
             assert event.data['kind'] == 'provider_rate_limit_hold'
+            selected, = rows()
             if branch == 'switch':
                 with pytest.raises(ProviderAccountSwitched):
                     await run.__anext__()
-            else:
+            elif branch != 'abandoned':
                 assert (await run.__anext__()).type is StreamEventType.MESSAGE_END
         finally:
             await run.aclose()
-    assert sum(waits) == (event.data['delay'] if branch == 'elapsed' else 5)
-    wait_row, wake_row = rows()
-    hold, = [record['scalar'] for record in wait_row['records'] if record['record_kind'] == 'decision']
+    hold, = [record['scalar'] for record in selected['records'] if record['record_kind'] == 'decision']
+    assert hold['retry_stage'] == 'selected'
+    assert selected['terminal_kind'] == 'success'
     assert hold['trigger'] == 'hold'
     actual_reason = hold['provider_code'] if hold['retry_reason'] == 'other' else hold['retry_reason']
     assert actual_reason == event.data['reason']
     assert hold['delay_ms'] == round(event.data['delay'] * 1000)
+    if branch == 'abandoned':
+        assert not waits
+        assert rows() == [selected]
+        return
+    assert sum(waits) == (event.data['delay'] if branch == 'elapsed' else 5)
+    _, wait_row, wake_row = rows()
     assert wait_row['terminal_kind'] == wait_result
+    executed, = [record['scalar'] for record in wait_row['records'] if record['record_kind'] == 'decision']
+    assert executed == {**hold, 'retry_stage': 'wait'}
     assert [record['subtype'] for record in wake_row['records'] if record['record_kind'] == 'decision'] == [wake]
-    for row in (wait_row, wake_row):
+    for row in (selected, wait_row, wake_row):
         assert any(record['scalar'] == {'kind': 'call', 'identity': 'held-call'} for record in row['records'])
 
 

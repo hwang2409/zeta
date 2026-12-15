@@ -41,6 +41,7 @@ from ..telemetry.facts import (
     PhaseFact,
     Result,
     RetryReason,
+    RetryStage,
     open_provider_code,
 )
 from ..telemetry.final_body import current_logical_call, use_logical_call
@@ -948,6 +949,8 @@ class CompletionRun(AsyncIterator[StreamEvent]):
         plan = self._control.budget.plan(
             error, self._clock.now(), event_data=event_data
         )
+        if plan is not None and (selected := self._observe_retry(plan, RetryStage.SELECTED)) is not None:
+            selected.finish(OperationOutcome(Kind.MODEL, Result.SUCCESS))
         await self._record_failure_decision(error, will_retry=plan is not None)
         if plan is None:
             if self._control.budget.exhausted:
@@ -994,7 +997,7 @@ class CompletionRun(AsyncIterator[StreamEvent]):
             account() if account is not None else None,
         )
 
-    async def _wait_for_retry(self, plan: RetryPlan) -> None:
+    def _observe_retry(self, plan: RetryPlan, stage: RetryStage):
         call = self._logical_call
         operation = call.recorder.begin_operation(Operation(Kind.MODEL), socket_path=call.socket_path) if call else None
         if operation is not None:
@@ -1007,9 +1010,14 @@ class CompletionRun(AsyncIterator[StreamEvent]):
             milliseconds = plan.delay * 1000
             if math.isfinite(milliseconds) and 0 <= milliseconds <= 2**31 - 1:
                 operation.decision(DecisionFact(
-                    trigger, retry_reason=reason, delay_ms=round(milliseconds),
+                    trigger, retry_reason=reason, delay_ms=round(milliseconds), retry_stage=stage,
                     provider_code=open_provider_code(plan.reason) if reason is RetryReason.OTHER else None,
                 ))
+        return operation
+
+    async def _wait_for_retry(self, plan: RetryPlan) -> None:
+        operation = self._observe_retry(plan, RetryStage.WAIT)
+        if operation is not None:
             start = operation.offset_ns()
         result = Result.SUCCESS
         try:
