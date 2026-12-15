@@ -23,7 +23,14 @@ from ..protocol.types import (
 )
 from ..telemetry import SpanHandle
 from ..telemetry.fact_versions import decision
-from ..telemetry.facts import Decision, Kind, LinkFact, Operation, OperationOutcome, Result
+from ..telemetry.facts import (
+    Decision,
+    Kind,
+    LinkFact,
+    Operation,
+    OperationOutcome,
+    Result,
+)
 from .pending_delivery import (
     DeliveryPublications,
     StepDeliveryFlow,
