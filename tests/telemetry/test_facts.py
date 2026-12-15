@@ -683,3 +683,33 @@ def test_retention_quarantine_is_observed_without_attributing_stage(tmp_path):
         assert not [row for row in rows if row['operation_kind'] == 'retention']
     finally:
         writer.close()
+
+
+@pytest.mark.platform
+@pytest.mark.parametrize(('outputs', 'source_sizes', 'phases', 'summary_results'), [
+    (('brief',), (20,), ('chunk',), ('success',)),
+    (('', '', ''), (20,), ('chunk', 'fallback'), ('failed', 'failed', 'failed')),
+    (('one', 'two', 'combined'), (130, 130), ('map', 'reduce'), ('success', 'success', 'success')),
+])
+async def test_compaction_phases_and_summary_terminal_mirror(source_projection, outputs, source_sizes, phases, summary_results):
+    from tests.support.fake_backend import FakeBackend, ScriptedTurn
+    from zeta.compaction import CompactionPolicy
+    from zeta.protocol.types import Message, MessageRole, TextContent
+
+    recorder, rows = source_projection
+    backend = FakeBackend([ScriptedTurn([TextContent(value)]) for value in outputs])
+    policy = CompactionPolicy(backend, capture_recorder=recorder)
+    result = await policy.summarize_chunked(
+        [Message(MessageRole.USER, [TextContent('x' * size)]) for size in source_sizes],
+        max_source_tokens=60,
+    )
+    assert result
+    assert len(backend.calls) == len(outputs)
+    observed = rows()
+    actual_phases = [record['subtype'] for row in observed if row['operation_kind'] == 'compaction'
+                     for record in row['records'] if record['record_kind'] == 'phase']
+    assert sorted(actual_phases) == sorted(phases)
+    summaries = [row for row in observed if row['operation_kind'] == 'summary']
+    assert [row['terminal_kind'] for row in summaries] == list(summary_results)
+    assert all(row['records'][-1]['scalar'].get('count', 0) > 0
+               for row in summaries if row['terminal_kind'] == 'success')
