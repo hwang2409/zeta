@@ -424,13 +424,16 @@ async def test_approval_settlement_source_mirror(source_projection, tmp_path, br
 @pytest.mark.platform
 @pytest.mark.parametrize('reuse', [False, True])
 def test_writer_startup_mirrors_schema_sandbox_and_exact_owner_transition(tmp_path, reuse):
+    import os
     import sys
+    import time
 
     from tests.support.owned import hang_guard
     from tests.telemetry.test_capture_v2 import _capture_env
     from zeta.core.session import SessionManager
     from zeta.storage_format import advance
-    from zeta.telemetry.attempt_output import _WRITER
+    from zeta.telemetry.attempt_output import _WRITER, _birth, _exchange
+    from zeta.telemetry.capture_client import FrameType, encode_frame
     from zeta.telemetry.fact_versions import decision
     from zeta.telemetry.health import ProcessHealth
 
@@ -467,20 +470,32 @@ def test_writer_startup_mirrors_schema_sandbox_and_exact_owner_transition(tmp_pa
             'sandbox': {'darwin': 'darwin_descriptor_only', 'linux': 'linux_descriptor_only'}[sys.platform],
         }
 
-    manager = SessionManager(env.home)
-    try:
-        assert manager.delete(env.owner.source_session_id) is None
-    finally:
-        manager._release_storage_lease()
-    assert iter_operations(env.home, env.owner) == []
-    new_owner = None
-    if reuse:
-        session = env.home / 'sessions' / env.owner.source_session_id
-        session.mkdir()
-        create_incarnation(session)
-        new_owner = current_owner(env.home, env.owner.source_session_id)
-        assert new_owner is not None and new_owner != env.owner
-        assert iter_operations(env.home, new_owner) == []
+        manager = SessionManager(env.home)
+        try:
+            assert manager.delete(env.owner.source_session_id) is None
+        finally:
+            manager._release_storage_lease()
+        assert iter_operations(env.home, env.owner) == []
+        new_owner = None
+        if reuse:
+            session = env.home / 'sessions' / env.owner.source_session_id
+            session.mkdir()
+            create_incarnation(session)
+            new_owner = current_owner(env.home, env.owner.source_session_id)
+            assert new_owner is not None and new_owner != env.owner
+            assert iter_operations(env.home, new_owner) == []
+
+        pid = os.getpid()
+        opening = facts.Batch(
+            env.owner, 'd' * 32, facts.Anchor('e' * 32, pid, _birth(pid), time.time_ns(), time.monotonic_ns()),
+            0, facts.Record(0, 0, facts.Operation(facts.Kind.SESSION)),
+        )
+        frame = encode_frame(FrameType.FACT_BATCH, facts.encode(opening))
+        reason = _exchange(env.home, env.socket_path, frame, tries=1)
+        assert reason == ('source_replaced' if reuse else 'source_absent')
+        assert iter_operations(env.home, env.owner) == []
+        if new_owner is not None:
+            assert iter_operations(env.home, new_owner) == []
 
     writer = store.Writer(path)
     writer.start()

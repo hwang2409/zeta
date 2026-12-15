@@ -212,6 +212,9 @@ def commit(db: sqlite3.Connection, home: Path, batch: Batch, cutoff: int, *, adm
             raise ControlRefused(state)
         db.commit()
         return result
+    except ControlRefused:
+        db.rollback()
+        raise
     except (TypeError, ValueError, KeyError) as exc:
         db.rollback()
         raise ControlRefused('content_invalid') from exc
