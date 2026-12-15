@@ -20,6 +20,7 @@ from ...protocol.types import (
     bounded_child_harness,
 )
 from ...storage_format import reject_unknown_keys
+from ..delivery_tool_policy import DELIVERY_POLICY_BOUNDS, public_notification_fields, read_policy_bounds
 
 MAX_AGENT_NOTIFICATION_TEXT = 10_000
 _MAX_ORPHANED_FROM_LENGTH = 512
@@ -305,7 +306,7 @@ class _ValidatedAgentNotification:
         if type(snapshot) is not dict:
             raise ValueError("agent notification must be a JSON object")
         _validate_json_value(snapshot)
-        validate_agent_notification_data(snapshot)
+        validate_notification_data(snapshot)
         object.__setattr__(self, "child_instance_id", snapshot["child_instance_id"])
         object.__setattr__(self, "payload", json.dumps(
             snapshot, allow_nan=False, ensure_ascii=True, separators=(",", ":"), sort_keys=True,
@@ -363,6 +364,9 @@ def validate_notification_data(data: Mapping[str, Any]) -> None:
         validator = NOTIFICATION_VALIDATORS[kind]
     except (KeyError, TypeError):
         raise ValueError("unknown notification kind") from None
+    if DELIVERY_POLICY_BOUNDS in data:
+        read_policy_bounds(data)
+        data = public_notification_fields(data)
     if "origin" not in data:
         data = {**data, "origin": "notification"}
     validator(data)

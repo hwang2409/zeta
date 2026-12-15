@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any, Literal
 from ..core.agent_state import LoadedAgentLifecycle, MissingAgentLifecycle
 from ..core.child_lifecycle import resolve_recorded_child_model
 from ..core.child_runs import TERMINAL_AGENT_STATES, read_child_lifecycle
+from ..core.delivery_tool_policy import public_notification_fields
 from ..core.store import ConversationStore
 from ..core.store._async_writes import (
     _ChildQuestionsCommand,
@@ -259,7 +260,7 @@ class ChildRunTransitionOwner:
         notice, created = await store._commit_storage_command(_AppendChildRecoveredCommand(data=data))
         if created:
             self._tree.publish_event(StreamEvent(
-                StreamEventType.AGENT_NOTIFICATION, data={"notification_id": notice.id, **notice.data}, row_seq=notice.seq,
+                StreamEventType.AGENT_NOTIFICATION, data={"notification_id": notice.id, **public_notification_fields(notice.data)}, row_seq=notice.seq,
             ))
 
     def restore_provider_window(self, state: dict) -> None:

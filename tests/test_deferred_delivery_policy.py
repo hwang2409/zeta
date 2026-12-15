@@ -4,6 +4,7 @@ from dataclasses import replace
 
 import pytest
 
+from tests.support.notification_fixtures import notification_payloads
 from zeta.core.delivery_tool_policy import PolicyRequest, PolicyRevision
 from zeta.core.delivery_tool_policy._deferred import DeferredPolicies
 from zeta.core.store import ConversationStore
@@ -35,3 +36,49 @@ async def test_live_owner_does_not_authorize_unknown_historical_bound(tmp_path) 
         invalid = replace(start, policy_request_digest="f" * 64)
         assert not await policies.resolve((invalid,)), "a live latest revision must not legitimize an uncommitted lower bound"
         assert (await policies.resolve((start,)))[start.causal_policy_id] is live
+
+
+@pytest.mark.platform
+@pytest.mark.parametrize("kind", notification_payloads())
+def test_notification_policy_is_private_and_validated(tmp_path, kind) -> None:
+    from zeta.agent.turn_limit import project_notification_data
+    from zeta.core.checkpoints import ConversationIntegrityError
+
+    with ConversationStore(tmp_path) as store:
+        request = PolicyRequest.from_wire({"tools": ["private-only"]})
+        bound = PolicyRevision("0" * 32, store.session_id, 1, 0, request.admit_send(), request.digest())
+        payload = {**notification_payloads()[kind], "delivery_policy_bounds": [bound.to_stored()]}
+        # test-contract: durability exercise each physical notification variant.
+        entry = store._append_row("notification", payload)
+        assert entry.data["delivery_policy_bounds"] == [bound.to_stored()]
+        assert "delivery_policy_bounds" not in project_notification_data(entry.data)
+        with pytest.raises(ConversationIntegrityError):
+            # test-contract: durability malformed provenance cannot become unrestricted.
+            store._append_row("notification", {**payload, "delivery_policy_bounds": []})
+
+
+@pytest.mark.platform
+def test_epoch_19_opens_old_root_but_refuses_advanced_home(tmp_path) -> None:
+    from zeta.storage_format import StorageFormatError, open_writer
+
+    sessions = tmp_path / "sessions"
+    with open_writer(tmp_path):
+        pass
+    (tmp_path / "storage-format.json").write_text('{"writer_epoch":19}\n')
+    with ConversationStore(sessions) as old:
+        root = old.session_id
+        legacy, _ = old.append_agent_notification_if_absent(notification_payloads()["agent_completion"])
+        with pytest.raises(StorageFormatError, match="advanced storage epoch"):
+            old.append_agent_notification_if_absent({
+                **legacy.data, "child_instance_id": "root:2",
+                "delivery_policy_bounds": [PolicyRevision(
+                    "0" * 32, root, 1, 0, PolicyRequest.from_wire({"tools": []}).admit_send(), "0" * 64,
+                ).to_stored()],
+            })
+    with ConversationStore(sessions, session_id=root) as reopened:
+        assert [entry.data for entry in reopened.agent_notifications()] == [legacy.data]
+    advanced = tmp_path / "advanced"
+    with open_writer(advanced):
+        pass
+    with pytest.raises(StorageFormatError, match="newer than writer capability 19"):
+        open_writer(advanced, capability=19)

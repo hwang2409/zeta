@@ -20,6 +20,7 @@ from ..core.agent_progress import (
 )
 from ..core.checkpoints import ConversationEntry
 from ..core.child_questions import reply_prefix
+from ..core.delivery_tool_policy import public_notification_fields
 from ..core.store import MAX_AGENT_NOTIFICATION_TEXT, ConversationStore
 from ..core.store._child_runs import child_run_segments
 from ..core.store._step_delivery import TerminalTargetSealedError
@@ -604,7 +605,7 @@ class ConversationChannel:
         if entry is not None and result.changed and not priority:
             self._owner.publish_event(StreamEvent(
                 StreamEventType.AGENT_NOTIFICATION,
-                data={"notification_id": entry.id, **entry.data},
+                data={"notification_id": entry.id, **public_notification_fields(entry.data)},
                 row_seq=entry.seq,
             ))
         return entry
@@ -725,7 +726,7 @@ class ConversationChannel:
             child_loop._publish_background_event(
                 StreamEvent(
                     StreamEventType.AGENT_NOTIFICATION,
-                    data={"notification_id": entry.id, **entry.data},
+                    data={"notification_id": entry.id, **public_notification_fields(entry.data)},
                 )
             )
 

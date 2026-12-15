@@ -248,13 +248,13 @@ class NotificationStateMixin:
             return len(questions)
 
     def append_child_recovered(self: ConversationStore, data: dict[str, Any]) -> tuple[ConversationEntry, bool]:
-        from ._validation import validate_child_recovered
+        from ._validation import validate_notification_data
 
         if not self.child_recovery_enabled:
             raise ValueError("child recovery is unavailable at this epoch")
         if data.get("kind") == "child_suspended" and not self.provider_recovery_enabled:
             raise ValueError("provider recovery is unavailable at this epoch")
-        validate_child_recovered(data)
+        validate_notification_data(data)
         with self._append_lock():
             self._load()
             if existing := self._delivery_fold.recoveries_by_id.get(data["logical_id"]):

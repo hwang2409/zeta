@@ -11,6 +11,7 @@ import asyncio
 import hashlib
 import json
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Literal, Self, TypedDict
 
@@ -236,6 +237,25 @@ class PolicyRevision:
             ):
                 raise PolicyError
             self.overlay._require_narrower_than(previous.overlay)
+
+
+DELIVERY_POLICY_BOUNDS = "delivery_policy_bounds"
+
+
+def read_policy_bounds(data: Mapping[str, object]) -> tuple[PolicyRevision, ...]:
+    if DELIVERY_POLICY_BOUNDS not in data:
+        return ()
+    raw = data[DELIVERY_POLICY_BOUNDS]
+    if type(raw) is not list or not 1 <= len(raw) <= _MAX_TOOLS:
+        raise PolicyError
+    bounds = tuple(PolicyRevision.from_stored(item) for item in raw)
+    if len({(bound.root_session_id, bound.causal_policy_id) for bound in bounds}) != len(bounds):
+        raise PolicyError
+    return bounds
+
+
+def public_notification_fields(data: Mapping[str, object]) -> dict:
+    return {key: value for key, value in data.items() if key != DELIVERY_POLICY_BOUNDS}
 
 
 class CausalToolPolicyOwner:

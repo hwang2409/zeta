@@ -23,7 +23,10 @@ from ...protocol.types import (
     require_new_message_origin,
 )
 from ...storage_format import (
+    StorageFeature,
+    StorageFormatError,
     WriterLease,
+    feature_enabled,
     open_writer,
     release_later,
 )
@@ -42,6 +45,7 @@ from ..checkpoints.mutation import (
     ConversationRow,
     register_conversation_target,
 )
+from ..delivery_tool_policy import DELIVERY_POLICY_BOUNDS
 from ..session_files import (
     child_directory,
     open_session_file,
@@ -609,13 +613,16 @@ class ConversationStore(
                 f"invalid payload for conversation entry {entry.id}"
             ) from exc
 
-    @staticmethod
-    def _validate_notification_write(entry_type: str, data: Mapping[str, Any]) -> None:
+    def _validate_notification_write(self, entry_type: str, data: Mapping[str, Any]) -> None:
         if entry_type != "notification":
             return
         kind = data.get("kind", AGENT_COMPLETION_NOTIFICATION_KIND)
         if kind not in NOTIFICATION_KINDS:
             raise ValueError(f"unknown notification kind: {kind!r}")
+        if DELIVERY_POLICY_BOUNDS in data and not feature_enabled(
+            self._storage_lease.observed_epoch, StorageFeature.DELIVERY_TOOL_POLICY_DEFERRED
+        ):
+            raise StorageFormatError("deferred delivery tool policy requires an advanced storage epoch")
 
     def _append_row(
         self,
@@ -742,8 +749,7 @@ class ConversationStore(
             assert entry_type == "notification"
             data = json.loads(data.payload)
             copy_data = False
-        else:
-            self._validate_notification_write(entry_type, data)
+        self._validate_notification_write(entry_type, data)
         prior_ids = self._entry_ids
         if parent_id is not None and parent_id not in prior_ids:
             raise ConversationIntegrityError(f"missing prior parent {parent_id}")
