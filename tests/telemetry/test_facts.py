@@ -262,7 +262,10 @@ def source_projection(operation):
             commit(db, home, replace(self.batch, record=facts.Record(ordinal, ordinal, scalar)))
             self.ordinal += 1
 
-        decision = version = link = finish = write
+        def offset_ns(self):
+            return self.ordinal
+
+        decision = version = link = phase = finish = write
 
     return ScalarSink, lambda: iter_operations(home, owner)
 
@@ -332,3 +335,42 @@ async def test_skill_load_source_mirror(source_projection, tmp_path, state, reas
     row, = rows()
     assert row['terminal_kind'] == ('success' if state == 'loaded' else 'failed')
     assert row['records'][1]['scalar'] == {'dimension': 'skill', 'value': expected_digest, 'reason': reason}
+
+
+@pytest.mark.parametrize(('reason', 'stall', 'trigger', 'closed', 'raw'), [
+    ('rate_limit_error', False, 'retry', 'rate_limit_error', None),
+    ('stream_stall', True, 'stall', 'stream_stall', None),
+    ('new_provider_code', False, 'retry', 'other', 'new_provider_code'),
+])
+async def test_retry_wait_source_mirror(source_projection, reason, stall, trigger, closed, raw):
+    from types import SimpleNamespace
+
+    from zeta.providers.completion import (
+        CompletionControl,
+        CompletionRetryBudget,
+        CompletionRun,
+        ResetPolicy,
+        RetryPlan,
+    )
+    from zeta.telemetry.final_body import logical_call_scope
+
+    sink, rows = source_projection
+    waits = []
+
+    async def wait(delay):
+        waits.append(delay)
+
+    control = CompletionControl(None, ResetPolicy.NO_RESET, CompletionRetryBudget(), None)
+    with logical_call_scope(recorder=SimpleNamespace(begin_operation=lambda spec, **_: sink(spec)), logical_owner_class='session'):
+        run = CompletionRun(SimpleNamespace(provider='test'), [], [], control, wait=wait)
+        try:
+            await run._wait_for_retry(RetryPlan(attempt=2, reason=reason, delay=1.375, is_stall=stall))
+        finally:
+            await run.aclose()
+    assert waits == [1.375]
+    row, = rows()
+    scalar = next(record['scalar'] for record in row['records'] if record['record_kind'] == 'decision')
+    assert (scalar['trigger'], scalar['retry_reason'], scalar['delay_ms'], scalar['provider_code']) == (
+        trigger, closed, 1375, raw,
+    )
+    assert row['terminal_kind'] == 'success'

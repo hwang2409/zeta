@@ -950,6 +950,8 @@ class CompletionRun(AsyncIterator[StreamEvent]):
         )
         await self._record_failure_decision(error, will_retry=plan is not None)
         if plan is None:
+            if self._control.budget.exhausted:
+                self._fact(Decision.RETRY_EXHAUSTED, result=Result.REFUSED, before=self._control.budget.attempts)
             if retryable:
                 record_exhausted = getattr(
                     self._adapter, "_record_retry_exhausted", None

@@ -544,9 +544,12 @@ def compose_runtime(
         )
         cleanup.pop_all()
         if capture_recorder is not None:
+            account = backend_kwargs.get('account')
             values = [
                 VersionFact(Dimension.SESSION_EPOCH, writer_epoch()),
                 VersionFact(Dimension.PROVIDER, provider),
+                artifact(Dimension.ACCOUNT, str(account)) if account is not None else
+                VersionFact(Dimension.ACCOUNT, reason='not_observable'),
                 VersionFact(Dimension.MODEL, selected_model) if selected_model else
                 VersionFact(Dimension.MODEL, reason='unavailable'),
                 artifact(Dimension.BEHAVIOR, {

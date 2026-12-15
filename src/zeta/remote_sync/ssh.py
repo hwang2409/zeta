@@ -689,7 +689,7 @@ class SshTransport:
                     self._install_session(session_id, outgoing, expected)
                     outcome = Result.SUCCESS
                 finally:
-                    publication(self.local_home, Operation(Kind.PUBLICATION), target=target, result=outcome)
+                    publication(self.local_home, Operation(Kind.PUBLICATION), target=target, force=force, result=outcome)
             shutil.copyfile(outgoing / "transfer.json", snapshot / "transfer.json")
         return snapshot
 

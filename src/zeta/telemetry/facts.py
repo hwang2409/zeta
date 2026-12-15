@@ -60,6 +60,7 @@ class Decision(StrEnum):
     CHECKPOINT = 'checkpoint'
     CHECKPOINT_BUSY = 'checkpoint_busy'
     REPLACEMENT = 'replacement'
+    FORCE = 'force'
     COMPACTION_REQUIRED = 'compaction_required'
     COMPACTION_SKIPPED = 'compaction_skipped'
     RETRY = 'retry'
@@ -133,6 +134,7 @@ class RetryReason(StrEnum):
     TRANSPORT_ERROR = 'transport_error'
     HTTP_ERROR = 'http_error'
     STREAM_ERROR = 'stream_error'
+    STREAM_STALL = 'stream_stall'
     INVALID_REQUEST_ERROR = 'invalid_request_error'
     RATE_LIMIT_ERROR = 'rate_limit_error'
     OVERLOADED_ERROR = 'overloaded_error'
@@ -466,7 +468,7 @@ def validate_member(kind: Kind, fact: Scalar, offset: int, started: int) -> None
         if kind is Kind.RECLAIM:
             legal |= {Decision.STALL, Decision.CHECKPOINT, Decision.CHECKPOINT_BUSY}
         if kind is Kind.PUBLICATION:
-            legal.add(Decision.REPLACEMENT)
+            legal |= {Decision.REPLACEMENT, Decision.FORCE}
         if kind in _HOME_KINDS:
             legal |= {Decision.DELETE, Decision.RECLAIM, Decision.RESUME, Decision.PUBLISH}
         if (fact.retry_reason is not None and kind not in {Kind.MODEL, Kind.ATTEMPT}

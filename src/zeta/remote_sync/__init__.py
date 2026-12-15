@@ -118,15 +118,7 @@ class LocalTransport:
                 installed_ids=installed_ids,
                 referenced_ids=referenced_ids,
             ):
-                previous = current_owner(self.home, manifest["session_id"])
-                try:
-                    published = self._publish_session(snapshot, force=force)
-                except (OSError, RemoteSyncError):
-                    publication(self.home, Operation(Kind.PUBLICATION, subject_owner=previous), result=Result.FAILED)
-                    raise
-                if (installed := current_owner(self.home, published.name)) is not None and installed != previous:
-                    publication(self.home, Operation(Kind.PUBLICATION, subject_owner=previous, current_owner=installed))
-                return published
+                return self._publish_session(snapshot, force=force)
 
     def _publish_session(self, snapshot: Path, *, force: bool) -> Path:
         manifest = _read_manifest(snapshot)
@@ -139,8 +131,10 @@ class LocalTransport:
             if destination.exists()
             else nullcontext()
         )
+        previous = None
         try:
             with lease:
+                previous = current_owner(self.home, session_id)
                 if destination.exists():
                     source_state = _tree_state(snapshot)
                     destination_state = _tree_state(destination)
@@ -159,12 +153,21 @@ class LocalTransport:
                 _map_missing_cwd(staging, self.home / "remote-workspaces" / session_id)
                 create_incarnation(staging)
                 _atomic_replace_directory(staging, destination)
+                installed = current_owner(self.home, session_id)
+                if installed is not None and installed != previous:
+                    publication(self.home, Operation(Kind.PUBLICATION, subject_owner=previous, current_owner=installed),
+                                force=force)
         except SessionInUseError as exc:
+            publication(self.home, Operation(Kind.PUBLICATION), force=force, result=Result.REFUSED)
             raise RemoteSyncError(
                 "remote session is active; stop it before replacement"
             ) from exc
         except SessionError as exc:
+            publication(self.home, Operation(Kind.PUBLICATION, subject_owner=previous), force=force, result=Result.FAILED)
             raise RemoteSyncError(str(exc)) from exc
+        except (OSError, RemoteSyncError):
+            publication(self.home, Operation(Kind.PUBLICATION, subject_owner=previous), force=force, result=Result.FAILED)
+            raise
         return destination
 
     def fetch_session(self, session_id: str, destination: Path) -> Path:
