@@ -19,6 +19,7 @@ from .capture_client import (
     FinalBodyLease,
     start_capture,
 )
+from .effects import EffectHandle, EffectLink, EffectSpec, _open_effect
 from .owner import CaptureOwner, owner_liveness, owner_scope
 
 
@@ -81,6 +82,10 @@ class ObservationRecorder:
         return AttemptOutput(self._home, self._owner, uuid4().hex, {
             "activity": kind, "identity": identity,
         }, None, None, activity=True)
+
+    def begin_effect(self, spec: EffectSpec, *, link: EffectLink) -> EffectHandle:
+        """Offer an effect linked to the native tool activity that owns it."""
+        return _open_effect(self._home, self._owner, spec, link)
 
     def begin_final_body(
         self,

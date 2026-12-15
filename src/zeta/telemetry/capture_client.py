@@ -36,7 +36,7 @@ _ALLOWED_OWNER_CLASSES = frozenset({"session", "compaction", "memory", "proxy_no
 ATTEMPT_TERMINALS = frozenset({
     "success", "transport_error", "cancelled", "generator_closed", "frame_rejected",
     "upstream_status", "header_rejected", "auth_replay", "transient_replay",
-    "connect_replay", "client_disconnected", "closing", "process_lost",
+    "connect_replay", "client_disconnected", "closing", "partial",
     "failed", "refused", "timeout", "process_exit",
 })
 
