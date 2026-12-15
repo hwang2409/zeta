@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 from contextlib import asynccontextmanager
 
 import pytest
@@ -12,6 +13,8 @@ from tests.support.owned import hang_guard
 from tests.support.serve_close import close_serve
 from tests.support.server_client import request
 from tests.support.sockets import short_socket_path
+from zeta.core.store import ConversationStore
+from zeta.core.store._rows import ResidentRows
 from zeta.protocol.types import (
     Message,
     MessageRole,
@@ -294,12 +297,22 @@ async def test_policy_commit_faults(tmp_path, monkeypatch, method, fault):
                     did_fail.set()
                     raise OSError("post-commit fault before resident install")
 
+            owner_thread = threading.get_ident()
+            refresh_threads = []
+            refresh = ConversationStore.refresh
+
+            def record_refresh(store):
+                refresh_threads.append(threading.get_ident())
+                return refresh(store)
+
             did_fail = asyncio.Event()
             with monkeypatch.context() as m:
                 # test-contract: durability inject failure between durable write and owner install
                 m.setattr(store, "_before_committed_install", fail_install)
+                m.setattr(ConversationStore, "refresh", record_refresh)
                 accepted, _ = await rpc(method, **params)
             assert did_fail.is_set()
+            assert refresh_threads and owner_thread not in refresh_threads
             assert accepted["result"]["accepted"] is True
         else:
             append = store.append_client_delivery_async
@@ -336,8 +349,20 @@ async def test_exact_replay_after_recent_detail_eviction(tmp_path, monkeypatch):
         await asyncio.wait_for(backend.started.wait(), hang_guard(10))
         await rpc("steer", text="next", delivery_id="next", delivery_tool_policy={"tools": []})
         assert control.runtime.opened.store.client_delivery("root") is None
-        replay, _ = await rpc("send", **params)
+        owner_thread = threading.get_ident()
+        read_threads = []
+        stream = ResidentRows.stream_rows
+
+        def record_stream(rows, refs, **kwargs):
+            read_threads.append(threading.get_ident())
+            return stream(rows, refs, **kwargs)
+
+        with monkeypatch.context() as m:
+            # test-contract: seam observe the actual row streaming thread on a detail miss
+            m.setattr(ResidentRows, "stream_rows", record_stream)
+            replay, _ = await rpc("send", **params)
         assert replay["result"] == {**sent["result"], "duplicate": True}
+        assert read_threads and owner_thread not in read_threads
 
 
 @pytest.mark.platform

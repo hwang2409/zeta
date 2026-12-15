@@ -50,6 +50,7 @@ class StorageFeature(StrEnum):
     CHILD_QUESTION_HOLD = "child_question_hold"
     SESSION_TREE_BUDGET = "session_tree_budget"
     DELIVERY_TOOL_POLICY = "delivery_tool_policy"
+    DELIVERY_TOOL_POLICY_ACCEPTANCE = "delivery_tool_policy_acceptance"
     GOOGLE_ACCOUNT = "google_account"  # stored google entries stay readable; no writer
 
 
@@ -67,7 +68,8 @@ FEATURE_EPOCHS: Final[dict[StorageFeature, int]] = {
     StorageFeature.GOOGLE_ACCOUNT: 14,
     StorageFeature.EXTERNAL_CHILD_PROCESS: 15,
     StorageFeature.SESSION_TREE_BUDGET: 16,
-    StorageFeature.DELIVERY_TOOL_POLICY: 18,
+    StorageFeature.DELIVERY_TOOL_POLICY: 17,  # reserved root/revision format
+    StorageFeature.DELIVERY_TOOL_POLICY_ACCEPTANCE: 18,  # live delivery rows
     StorageFeature.CHILD_QUESTION_HOLD: 13,
     StorageFeature.PROVIDER_RECOVERY: 13,
     # APPROVAL_RESTART_REASON and INBOX_DURABLE_INTENT must be fixed int literals

@@ -113,7 +113,7 @@ class DeliveryRequests:
         delivery_id = self._delivery_id(params, features)
         context = _host_context(params, features)
         digest = _policy_digest("send", params, request, ("text", "input_id", "host_context"))
-        duplicate = self._duplicate(
+        duplicate = await self._duplicate(
             delivery_id, method="send", policy_digest=digest,
             policy_requested=request is not None, features=features,
         )
@@ -221,10 +221,10 @@ class DeliveryRequests:
             await _cleanup_canceled_image_delivery(worker, runtime)
             raise
         try:
-            duplicate = self._duplicate(
+            duplicate = await self._duplicate(
                 delivery_id, payload_digest=prepared.payload_digest
             )
-        except ProtocolError:
+        except (Exception, asyncio.CancelledError):
             await asyncio.to_thread(
                 send_images.cleanup_image_delivery, runtime, prepared
             )
@@ -319,7 +319,7 @@ class DeliveryRequests:
         requested_delivery_id = self._delivery_id(params, features)
         digest = _policy_digest("steer", params, request, ("text",))
         async with self._turn_guard:
-            duplicate = self._duplicate(
+            duplicate = await self._duplicate(
                 requested_delivery_id, method="steer", policy_digest=digest,
                 policy_requested=request is not None, features=features,
             )
@@ -333,17 +333,7 @@ class DeliveryRequests:
                 )
             policy = self.active_policy()
             generation = control._turn_generation if policy is not None else None
-            if request is not None:
-                if policy is None:
-                    raise _invalid_policy()
-                try:
-                    overlay = policy.overlay.narrow(request)
-                except PolicyError:
-                    raise _invalid_policy() from None
-                policy = PolicyRevision(
-                    policy.causal_policy_id, policy.root_session_id,
-                    policy.revision + 1, policy.revision, overlay, digest,
-                )
+            policy = _steer_policy(policy, request, digest)
             message = with_message_origin(
                 Message(MessageRole.USER, [TextContent(text)]), MessageOrigin.USER
             )
@@ -602,7 +592,7 @@ class DeliveryRequests:
         _require_feature(features, "delivery_id", "delivery_id")
         return _required_delivery_id(params)
 
-    def _duplicate(
+    async def _duplicate(
         self, delivery_id: str | None, *, payload_digest: str | None = None,
         method: str | None = None, policy_digest: str | None = None,
         policy_requested: bool = False, features: frozenset[str] = frozenset(),
@@ -611,7 +601,7 @@ class DeliveryRequests:
         if delivery_id is None or runtime.opened is None:
             return None
         store = runtime.opened.store
-        delivery = store.replay_client_delivery(delivery_id)
+        delivery = await store.replay_client_delivery(delivery_id)
         if delivery is not None:
             if (
                 (payload_digest is not None and delivery.payload_digest != payload_digest)
@@ -659,6 +649,23 @@ def _policy_request(params: Mapping[str, object], features: frozenset[str]) -> P
         raise _invalid_policy() from None
 
 
+def _steer_policy(
+    current: PolicyRevision | None, request: PolicyRequest | None, digest: str,
+) -> PolicyRevision | None:
+    if request is None:
+        return current
+    if current is None:
+        raise _invalid_policy()
+    try:
+        overlay = current.overlay.narrow(request)
+    except PolicyError:
+        raise _invalid_policy() from None
+    return PolicyRevision(
+        current.causal_policy_id, current.root_session_id,
+        current.revision + 1, current.revision, overlay, digest,
+    )
+
+
 def _policy_digest(
     method: str, params: Mapping[str, object], policy: PolicyRequest | None, keys: tuple[str, ...],
 ) -> str:
@@ -696,7 +703,13 @@ async def _commit_delivery(
         if accepted is None and digest is not None:
             # A failure at the durable/resident seam may leave the owner index
             # behind disk. Refresh via the same locked log reader, never the request.
-            store.refresh()
+            recovery = asyncio.create_task(store._refresh_off_loop())
+            while not recovery.done():
+                try:
+                    await asyncio.shield(recovery)
+                except asyncio.CancelledError:
+                    canceled = True
+            recovery.result()
             accepted = store.client_delivery(delivery_id)
         if accepted is None or (digest is not None and (
             accepted.method != method or accepted.policy_request_digest != digest

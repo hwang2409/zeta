@@ -1714,7 +1714,7 @@ class _Store:
     def client_delivery(self, delivery_id):
         return self.rows.get(delivery_id)
 
-    def replay_client_delivery(self, delivery_id):
+    async def replay_client_delivery(self, delivery_id):
         return self.client_delivery(delivery_id)
 
     def client_delivery_outcome(self, delivery_id):

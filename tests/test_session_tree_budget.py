@@ -447,7 +447,8 @@ async def test_policy_epoch_refuses_older_writers_and_preserves_existing_roots(t
     def writer_observes(epoch, **kwargs):
         with open_writer(tmp_path, **kwargs) as lease:
             assert lease.observed_epoch == epoch
-            assert feature_enabled(lease.observed_epoch, policy) == (epoch == 17)
+            assert feature_enabled(lease.observed_epoch, policy) == (epoch >= 17)
+            assert feature_enabled(lease.observed_epoch, StorageFeature.DELIVERY_TOOL_POLICY_ACCEPTANCE) == (epoch >= 18)
 
     await asyncio.to_thread(writer_observes, 15, capability=15)
     await asyncio.to_thread(writer_observes, 15)
@@ -459,7 +460,7 @@ async def test_policy_epoch_refuses_older_writers_and_preserves_existing_roots(t
     await asyncio.to_thread(writer_observes, 16)
     assert await budget.snapshot() == initial
 
-    await asyncio.to_thread(advance, tmp_path, expected_epoch=16)
+    await asyncio.to_thread(advance, tmp_path, expected_epoch=16, target_epoch=17)
     for capability in (15, 16):
         error = f"stored format 17 is newer than writer capability {capability}"
         with pytest.raises(StorageFormatError, match=error):
@@ -470,4 +471,11 @@ async def test_policy_epoch_refuses_older_writers_and_preserves_existing_roots(t
     assert verify(tmp_path).writer_epoch == 17
     assert await unlimited.snapshot() is None
     assert (await unlimited.admit_attempt(await unlimited.admit_turn(_ROOT))).update.snapshot is None
+    assert await budget.snapshot() == initial
+
+    await asyncio.to_thread(advance, tmp_path, expected_epoch=17, target_epoch=18)
+    with pytest.raises(StorageFormatError, match="stored format 18 is newer than writer capability 17"):
+        await asyncio.to_thread(open_writer, tmp_path, capability=17)
+    await asyncio.to_thread(writer_observes, 18)
+    assert await unlimited.snapshot() is None
     assert await budget.snapshot() == initial

@@ -1391,7 +1391,7 @@ class _Client:
         if self.server._borrowed:
             offered.discard("session_park")
         if not feature_enabled(
-            self.server.manager._storage_lease.observed_epoch, StorageFeature.DELIVERY_TOOL_POLICY,
+            self.server.manager._storage_lease.observed_epoch, StorageFeature.DELIVERY_TOOL_POLICY_ACCEPTANCE,
         ):
             offered.discard("delivery_tool_policy_v1")
         accepted = negotiated_features(offered)
