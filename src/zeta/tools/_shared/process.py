@@ -19,7 +19,11 @@ if TYPE_CHECKING:
     from ...core.store import ConversationStore
 
 from ...core.checkpoints import load_session_json
-from ...core.delivery_tool_policy import DELIVERY_POLICY_BOUNDS, PolicyRevision, read_policy_bounds
+from ...core.delivery_tool_policy import (
+    DELIVERY_POLICY_BOUNDS,
+    PolicyRevision,
+    read_policy_bounds,
+)
 from ...core.process.shell import ToolProcess, create_tool_subprocess_shell
 from ...core.process_env import subprocess_env as tool_subprocess_env
 from ...core.session_files import (

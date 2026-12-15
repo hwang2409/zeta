@@ -874,7 +874,6 @@ class AgentLoop(
             new_request = redispatch is None
             retrying_context = redispatch == "context"
             if new_request:
-                delivery_scope.close()
                 if self._abort_admitted:
                     return
                 if self.child_turn_control is not None:
@@ -1043,6 +1042,9 @@ class AgentLoop(
                             StreamEventType.MESSAGE_END,
                         }:
                             provider_started = True
+                            # Acknowledging delivery retires membership, not its authority.
+                            # Later requests still consume the reply and its tool results.
+                            foreground = self.tool_registry.delivery_policy
                             # the provider accepted the staged inputs: show their cards before its answer
                             if has_active_delivery and not delivery_announced:
                                 delivery_announced = True

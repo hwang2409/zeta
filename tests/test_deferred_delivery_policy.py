@@ -5,6 +5,7 @@ from dataclasses import replace
 import pytest
 
 from tests.support.notification_fixtures import notification_payloads
+from tests.support.owned import await_or_fail
 from zeta.core.delivery_tool_policy import PolicyRequest, PolicyRevision
 from zeta.core.delivery_tool_policy._deferred import DeferredPolicies
 from zeta.core.store import ConversationStore
@@ -88,7 +89,6 @@ def test_epoch_19_opens_old_root_but_refuses_advanced_home(tmp_path) -> None:
 @pytest.mark.platform
 async def test_background_exit_keeps_the_starting_cause(tmp_path) -> None:
     from tests.support.fake_backend import FakeBackend
-    from tests.support.owned import await_or_fail
     from zeta.protocol.types import ToolCall
     from zeta.runtime.loop import AgentLoop
     from zeta.skills import SkillCatalog
@@ -114,3 +114,98 @@ async def test_background_exit_keeps_the_starting_cause(tmp_path) -> None:
             )
         finally:
             await await_or_fail(loop.close(), what="close policy test runtime")
+
+
+@pytest.mark.asyncio
+@pytest.mark.platform
+async def test_recovered_notification_policy_spans_tool_continuations(tmp_path) -> None:
+    from tests.support.fake_backend import FakeBackend, ScriptedTurn
+    from zeta.protocol.types import StreamEventType, ToolCall
+    from zeta.runtime.loop import AgentLoop
+    from zeta.skills import SkillCatalog
+    from zeta.tools.registry import ToolRegistry
+
+    message = Message(MessageRole.USER, [TextContent("original work")], metadata={"zeta.origin": "user"})
+    with ConversationStore(tmp_path) as store:
+        root = store.session_id
+        bounds = []
+        for idx, tools in enumerate((("probe", "later"), ("probe", "later", "other")), 1):
+            request = PolicyRequest.from_wire({"tools": list(tools)})
+            bound = PolicyRevision(f"{idx:032x}", root, 1, 0, request.admit_send(), request.digest())
+            store.append_client_delivery(
+                f"send-{idx}", "send", "delivered",
+                {"accepted": True, "session_id": root, "delivery_tool_policy": bound.overlay.summary(inherited=False)},
+                message=message, policy_request_digest=bound.policy_request_digest, delivery_tool_policy=bound,
+            )
+            bounds.append(bound)
+        store.append_agent_notification_if_absent({
+            **notification_payloads()["agent_completion"],
+            "delivery_policy_bounds": [bound.to_stored() for bound in bounds],
+        })
+
+    with ConversationStore(tmp_path, session_id=root) as store:
+        skills = SkillCatalog.empty()
+        checks = []
+        invoked = []
+
+        class Registry(ToolRegistry):
+            def tool_is_allowed(self, name):
+                if name in {"later", "other"}:
+                    checks.append((name, self.delivery_policy))
+                return super().tool_is_allowed(name)
+
+            def _allows_call(self, capability):
+                if capability.tool in {"probe", "later", "other"}:
+                    checks.append((capability.tool, self.delivery_policy))
+                return super()._allows_call(capability)
+
+        registry = Registry(tmp_path, session_store=store, skill_catalog=skills)
+        def handler(name):
+            return lambda args: invoked.append(name) or "ok"
+
+        for name in ("probe", "later", "other"):
+            registry.register(name, handler(name))
+        backend = FakeBackend([
+            ScriptedTurn(tool_calls=[ToolCall("first", "probe", {}), ToolCall("denied", "other", {})]),
+            ScriptedTurn(tool_calls=[ToolCall("second", "later", {}), ToolCall("allowed", "probe", {})]),
+            ScriptedTurn(content=[TextContent("done")]),
+            ScriptedTurn(content=[TextContent("independent")]),
+        ])
+        loop = AgentLoop(backend, store, registry=registry, skill_catalog=skills)
+        try:
+            async for event in loop.run_notification_turn():
+                if event.type is StreamEventType.TURN_START and event.data["turn"] == 2:
+                    # Publish after the first request has claimed and used both owners.
+                    _, binding = next(check for check in checks if check[0] == "probe")
+                    owner = next(owner for owner in binding.owners if owner.current == bounds[1])
+                    patch = PolicyRequest.from_wire({"tools": ["probe"]})
+                    latest = replace(bounds[1], revision=2, previous_revision=1,
+                                     overlay=bounds[1].overlay.narrow(patch), policy_request_digest=patch.digest())
+                    store.append_client_delivery(
+                        "narrow", "steer", "queued",
+                        {"accepted": True, "delivery_tool_policy": latest.overlay.summary(inherited=False)},
+                        accepted_message=message, policy_request_digest=latest.policy_request_digest, delivery_tool_policy=latest,
+                    )
+                    owner.publish(latest)
+                    live_binding = binding
+            schemas = [{schema["name"] for schema in request_tools} for _, request_tools in backend.calls]
+            assert schemas == [{"probe", "later"}, {"probe"}, {"probe"}], (
+                "after-tools requests must retain the recovered delivery restriction"
+            )
+            assert store.tool_result("first") is not None
+            for call_id in ("denied", "second"):
+                result = store.tool_result(call_id)
+                assert result is not None and result.is_error
+            assert invoked == ["probe", "probe"]
+            assert {name for name, _ in checks} == {"probe", "later", "other"}
+            assert len(live_binding.owners) == 2
+            claimed = next(idx for idx, (_, binding) in enumerate(checks) if binding is not None)
+            assert all(binding is live_binding for _, binding in checks[claimed:]), (
+                "from the claim until settlement every schema and call check must use the same live composite"
+            )
+            assert registry.delivery_policy is None
+            async for _ in loop.run_turn("independent", origin=MessageOrigin.USER):
+                pass
+            assert {schema["name"] for schema in backend.calls[-1][1]} >= {"probe", "later", "other"}
+        finally:
+            await await_or_fail(loop.close(), what="close continuation policy runtime")

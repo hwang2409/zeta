@@ -107,8 +107,9 @@ async def prepare_delivery(
     )
     await loop._wait_for_pending_mcp_refreshes()
     while True:
-        scope.close()
-        scope.enter_context(loop.tool_registry.delivery_turn(claim.binding))
+        if loop.tool_registry.delivery_policy is not claim.binding:
+            scope.close()
+            scope.enter_context(loop.tool_registry.delivery_turn(claim.binding))
         schemas = loop._active_tool_schemas()
         reserve = await flow.reserved_claim_tokens(claim, schemas)
         try:

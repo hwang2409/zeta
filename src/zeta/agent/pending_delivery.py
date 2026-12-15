@@ -421,7 +421,11 @@ class StepDeliveryFlow:
                 owners = await self._policies.resolve_locked(bounds)
                 if owners.keys() != {bound.causal_policy_id for bound in bounds}:
                     raise PolicyError
-                self._claim = DeliveryClaim(staged, combine_policy_owners((*binding_owners(foreground), *owners.values())))
+                inherited = binding_owners(foreground)
+                binding = foreground if all(owner in inherited for owner in owners.values()) else (
+                    combine_policy_owners((*inherited, *owners.values()))
+                )
+                self._claim = DeliveryClaim(staged, binding)
                 return self._claim
         except BaseException:
             self.release_active()

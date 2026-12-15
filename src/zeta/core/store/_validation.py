@@ -20,7 +20,11 @@ from ...protocol.types import (
     bounded_child_harness,
 )
 from ...storage_format import reject_unknown_keys
-from ..delivery_tool_policy import DELIVERY_POLICY_BOUNDS, public_notification_fields, read_policy_bounds
+from ..delivery_tool_policy import (
+    DELIVERY_POLICY_BOUNDS,
+    public_notification_fields,
+    read_policy_bounds,
+)
 
 MAX_AGENT_NOTIFICATION_TEXT = 10_000
 _MAX_ORPHANED_FROM_LENGTH = 512
