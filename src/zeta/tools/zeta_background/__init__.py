@@ -46,11 +46,13 @@ async def _run_background(
     )
     environment = dict(execution_context.host_environment) if execution_context else {}
     environment["PWD"] = start_cwd
+    binding = registry.delivery_policy
     task_id, pid = await registry.background_tasks.start(
         arguments["command"],
         start_cwd,
         cwd_fd=cwd_fd,
         environment=environment,
+        policy_bounds=(binding.current,) if binding is not None else (),
     )
     return _result(
         f"started background task {task_id} (pid {pid})\n{_COMPLETION_GUIDANCE}",

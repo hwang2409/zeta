@@ -82,3 +82,35 @@ def test_epoch_19_opens_old_root_but_refuses_advanced_home(tmp_path) -> None:
         pass
     with pytest.raises(StorageFormatError, match="newer than writer capability 19"):
         open_writer(advanced, capability=19)
+
+
+@pytest.mark.asyncio
+@pytest.mark.platform
+async def test_background_exit_keeps_the_starting_cause(tmp_path) -> None:
+    from tests.support.fake_backend import FakeBackend
+    from tests.support.owned import await_or_fail
+    from zeta.protocol.types import ToolCall
+    from zeta.runtime.loop import AgentLoop
+    from zeta.skills import SkillCatalog
+    from zeta.tools.registry import ToolRegistry
+
+    with ConversationStore(tmp_path / "sessions") as store:
+        registry = ToolRegistry(tmp_path, session_store=store, skill_catalog=SkillCatalog.empty())
+        loop = AgentLoop(FakeBackend([]), store, registry=registry, skill_catalog=SkillCatalog.empty())
+        request = PolicyRequest.from_wire({"tools": ["run_background"]})
+        bound = PolicyRevision("0" * 32, store.session_id, 1, 0, request.admit_send(), request.digest())
+        owner = DeferredPolicies(store).register(bound)
+        try:
+            with registry.delivery_turn(owner):
+                result = await await_or_fail(
+                    registry.execute(ToolCall("start", "run_background", {"command": "true"})),
+                    what="start policy-bound task",
+                )
+            task_id = result["structuredContent"]["task_id"]
+            await await_or_fail(registry.background_tasks.wait(task_id), what="persist task exit")
+            [notice] = store.agent_notifications()
+            assert notice.data.get("delivery_policy_bounds") == [bound.to_stored()], (
+                "a task exit must retain the starting turn cause outside that turn"
+            )
+        finally:
+            await await_or_fail(loop.close(), what="close policy test runtime")
