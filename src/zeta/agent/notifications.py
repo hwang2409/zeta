@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import uuid
 from collections.abc import AsyncIterator, Callable, Iterator, Mapping
-from contextlib import AbstractContextManager, contextmanager, nullcontext
+from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
 from dataclasses import replace
 from typing import Literal
 
@@ -58,6 +58,7 @@ class AgentNotificationMixin:
             wake_sink=self._on_step_delivery_edge,
             context_assembler=self.context_assembler,
             causal_episodes=self._background_owner.causal_episodes,
+            deferred_policies=self._background_owner.deferred_policies,
         )
         flow.initialize_resident_edges()
         self._background_owner.conversation_channel.register_delivery_flow(
@@ -130,6 +131,7 @@ class AgentNotificationMixin:
             wake_sink=self._on_step_delivery_edge,
             context_assembler=self.context_assembler,
             causal_episodes=self._background_owner.causal_episodes,
+            deferred_policies=self._background_owner.deferred_policies,
         )
         await flow.initialize()
         self._background_owner.conversation_channel.register_delivery_flow(
@@ -247,7 +249,7 @@ class AgentNotificationMixin:
             background=self.agent_background,
             run_id=run_id,
             parent_run_id=None if run_id is None else run_row_identity(run_id)[1],
-        ) as agent_span:
+        ) as agent_span, ExitStack() as delivery_scope:
             stream = self._run_turn_impl(
                 user_text,
                 origin=origin,
@@ -262,6 +264,7 @@ class AgentNotificationMixin:
                 allow_assistant_reset=allow_assistant_reset,
                 task_deadline=task_deadline,
                 inbox_delivery=receipt,
+                delivery_scope=delivery_scope,
             )
             try:
                 try:

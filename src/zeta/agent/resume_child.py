@@ -17,6 +17,7 @@ from ..core.delivery_tool_policy import (
     EXTERNAL_HARNESS_CODE,
     EXTERNAL_HARNESS_MESSAGE,
     PolicyRevision,
+    combine_policy_owners,
 )
 from ..core.session_tree_budget import ExternalHarnessBudgetRefusal
 from ..core.store._async_writes import (
@@ -42,7 +43,7 @@ from .child_run_owner import ChildControlError
 from .presets import AgentPreset
 from .provider_failover import reconcile_after_restart
 from .recovery_lease import acquire_recovery_subtree
-from .resume_descriptor import restore_preset
+from .resume_descriptor import child_policy_bounds, restore_preset
 from .runner import ChildRecoveryPolicyError, _build_child_loop, _run_installed_child
 from .tool_results import validated_tool_result
 from .turn_limit import turn_control_for
@@ -116,16 +117,13 @@ async def _resume_child(
     if "harness" in saved:
         await _resume_external_child(parent, marker, store, retained)
         return
-    lower_bound = saved.get("delivery_tool_policy")
-    binding = None
-    if lower_bound is not None:
-        required = PolicyRevision.from_stored(lower_bound)
-        binding = bindings.get(required)
-        if binding is None:
-            await store._commit_storage_command(_ChildSuspensionCommand(
-                blocked="latest delivery tool policy is unavailable",
-            ))
-            return
+    required = child_policy_bounds(saved)
+    if any(bound not in bindings for bound in required):
+        await store._commit_storage_command(_ChildSuspensionCommand(
+            blocked="latest delivery tool policy is unavailable",
+        ))
+        return
+    binding = combine_policy_owners(tuple(bindings[bound] for bound in required))
     preset = restore_preset(saved["preset"])
     tool_call = ToolCall.from_dict(marker["tool_call"])
     pins = saved["selected_accounts"]
@@ -307,11 +305,11 @@ async def _resume_external_child(
     )
     from .pending_delivery import StepDeliveryFlow
 
-    flow = StepDeliveryFlow(store, causal_episodes=tree.causal_episodes)
+    flow = StepDeliveryFlow(store, causal_episodes=tree.causal_episodes, deferred_policies=tree.deferred_policies)
     activation = asyncio.Event()
     installed = False
     try:
-        if "delivery_tool_policy" in saved:
+        if child_policy_bounds(saved):
             await flow.initialize()
             tree.conversation_channel.register_delivery_flow(run_id, flow)
             await fail(EXTERNAL_HARNESS_MESSAGE, code=EXTERNAL_HARNESS_CODE)

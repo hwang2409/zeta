@@ -14,7 +14,7 @@ from ..core.agent_progress import live_agent_lifecycle, publish_child_ended
 from ..core.checkpoints.mutation import AppendConversationRows, ConversationRow
 from ..core.child_runs import marker_supports_recovery
 from ..core.context_parts.code_audit import nested_call_data
-from ..core.delivery_tool_policy import PolicyRevision
+from ..core.delivery_tool_policy import DELIVERY_POLICY_BOUNDS, PolicyRevision
 from ..core.store import ConversationEntry, ConversationStore
 from ..protocol.terminal_error import read_terminal_error
 from ..protocol.types import (
@@ -47,6 +47,7 @@ from .receipt import (
     receipt_tool_result,
 )
 from .recovery_lease import AgentLoopForRecovery, acquire_recovery_subtree
+from .resume_descriptor import child_policy_bounds
 from .turn_limit import (
     background_turn_limit_state,
     project_payload,
@@ -269,8 +270,8 @@ def _decide_recovered_child(
     if _recoverable_marker(marker, child_store, parent):
         surviving.add(child_instance_id)
         saved = marker.get("resume", {})
-        if "harness" not in saved and "delivery_tool_policy" in saved:
-            policy_bounds.add(PolicyRevision.from_stored(saved["delivery_tool_policy"]))
+        if "harness" not in saved:
+            policy_bounds.update(child_policy_bounds(saved))
         return
     if child_store is not None:
         adopt_agent_children(child_store, parent)
@@ -348,6 +349,8 @@ def _settle_recovered_child(
         if run_owner is not None:
             run_owner.run_id = child_instance_id
             data = run_owner.lifecycle_notice(data)
+        if (bounds := child_policy_bounds(marker.get("resume", {}))) and parent.deferred_delivery_policy_enabled:
+            data[DELIVERY_POLICY_BOUNDS] = [bound.to_stored() for bound in bounds]
         _recover_completion_notification(
             parent,
             notification_store,

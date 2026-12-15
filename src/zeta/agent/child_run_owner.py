@@ -12,7 +12,10 @@ from ..core.agent_state import LoadedAgentLifecycle, MissingAgentLifecycle
 from ..core.child_lifecycle import resolve_recorded_child_model
 from ..core.child_runs import TERMINAL_AGENT_STATES, read_child_lifecycle
 from ..core.delivery_tool_policy import (
-    DELIVERY_POLICY_BOUNDS, CausalToolPolicyOwner, public_notification_fields,
+    DELIVERY_POLICY_BOUNDS,
+    DeliveryPolicyBinding,
+    current_policy_bounds,
+    public_notification_fields,
 )
 from ..core.store import ConversationStore
 from ..core.store._async_writes import (
@@ -64,7 +67,7 @@ class ChildRunTransitionOwner:
         tool_call_id: str,
         *,
         explicit_finish: bool = False,
-        delivery_policy: CausalToolPolicyOwner | None = None,
+        delivery_policy: DeliveryPolicyBinding | None = None,
         background: bool = False,
         notification_pending: Callable[[], bool] = lambda: False,
         persisted_notification_ids: Callable[[], frozenset[str]] = frozenset,
@@ -160,11 +163,11 @@ class ChildRunTransitionOwner:
         """Snapshot execution identity before publishing a notice for this run."""
         if not self.run_id or data.get("child_instance_id") != self.run_id or {"harness", "execution_kind", "model"} & data.keys():
             raise ValueError("invalid child lifecycle notice identity")
+        bounds = current_policy_bounds(self._delivery_policy)
         identity = resolve_recorded_child_model(self._store.agent_lifecycle() or {})
         return {
             **data,
-            **({DELIVERY_POLICY_BOUNDS: [self._delivery_policy.current.to_stored()]}
-               if self._delivery_policy is not None else {}),
+            **({DELIVERY_POLICY_BOUNDS: [bound.to_stored() for bound in bounds]} if bounds else {}),
             **({"harness": identity.harness} if identity.harness is not None else {}),
             **({"model": identity.model} if data.get("kind") == "agent_completion" and identity.model is not None else {}),
         }

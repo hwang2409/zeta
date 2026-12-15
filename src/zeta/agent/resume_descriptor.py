@@ -6,7 +6,12 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from ..core.delivery_tool_policy import PolicyRevision
+from ..core.delivery_tool_policy import (
+    DELIVERY_POLICY_BOUNDS,
+    PolicyRevision,
+    current_policy_bounds,
+    read_policy_bounds,
+)
 from ..protocol.types import bounded_child_harness
 from ..storage_format import ACCEPTED_KEY_SETS, CLOSED_VARIANTS
 from .presets import AgentPreset, valid_max_turns
@@ -31,6 +36,13 @@ def child_resume_descriptor(
         binding is not None and not loop.store.child_delivery_policy_enabled
     ):
         return None
+    bounds = current_policy_bounds(binding)
+    if len(bounds) > 1 and not loop.store.deferred_delivery_policy_enabled:
+        return None
+    policy = (
+        {} if not bounds else {"delivery_tool_policy": bounds[0].to_stored()} if len(bounds) == 1
+        else {DELIVERY_POLICY_BOUNDS: [bound.to_stored() for bound in bounds]}
+    )
     return {
         "preset": preset_snapshot(preset), "requested_model": requested_model,
         "model": model, "provider": getattr(backend, "provider", None) or "unconfigured",
@@ -38,7 +50,7 @@ def child_resume_descriptor(
         "depth": depth, "cwd": cwd, "description": description, "background": background,
         "follow_up": follow_up, "explicit_finish": explicit_finish, "account_pins": "selected",
         "selected_accounts": {name: str(account) for name, account in selected_accounts.items()},
-        **({"delivery_tool_policy": binding.current.to_stored()} if binding is not None else {}),
+        **policy,
     }
 
 def preset_snapshot(preset: AgentPreset) -> dict[str, Any]:
@@ -64,14 +76,23 @@ def valid_external_session_id(value: object) -> bool:
         return False
 
 
+def child_policy_bounds(value: Mapping[str, Any]) -> tuple[PolicyRevision, ...]:
+    if "delivery_tool_policy" in value:
+        if DELIVERY_POLICY_BOUNDS in value:
+            raise ValueError("child resume descriptor has conflicting policy bounds")
+        return (PolicyRevision.from_stored(value["delivery_tool_policy"]),)
+    return read_policy_bounds(value)
+
+
 def validate_child_resume(value: object) -> None:
     def require(valid: bool) -> None:
         if not valid:
             raise ValueError("invalid child resume descriptor")
 
-    if type(value) is dict and "delivery_tool_policy" in value:
+    if type(value) is dict and child_policy_bounds(value):
+        if "harness" in value:
+            raise ValueError("external child cannot carry delivery policy")
         binding_fields = ACCEPTED_KEY_SETS["child_resume_policy_binding"]
-        PolicyRevision.from_stored(value["delivery_tool_policy"])
         value = {key: item for key, item in value.items() if key not in binding_fields}
     if type(value) is dict and "harness" in value:
         require(set(value) == ACCEPTED_KEY_SETS["external_child_resume"])

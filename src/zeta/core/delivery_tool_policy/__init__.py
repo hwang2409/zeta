@@ -274,5 +274,49 @@ class CausalToolPolicyOwner:
         self._current = revision
 
 
+@dataclass(frozen=True, slots=True)
+class CompositeRevision:
+    bounds: tuple[PolicyRevision, ...]
+    overlay: PolicyOverlay
+
+
+class CompositeDeliveryPolicyOwner:
+    """An intersection that never snapshots authority across an await."""
+
+    def __init__(self, owners: tuple[CausalToolPolicyOwner, ...]) -> None:
+        self.owners = owners
+        self._cached: CompositeRevision | None = None
+
+    @property
+    def current(self) -> CompositeRevision:
+        bounds = tuple(owner.current for owner in self.owners)
+        if self._cached is None or self._cached.bounds != bounds:
+            sets = [bound.overlay._tools for bound in bounds if bound.overlay._tools is not None]
+            tools = frozenset.intersection(*sets) if sets else None
+            approval = max((bound.overlay.approval_mode for bound in bounds), key=_APPROVAL_RANK.__getitem__)
+            self._cached = CompositeRevision(bounds, PolicyOverlay(tools, approval))
+        return self._cached
+
+
+DeliveryPolicyBinding = CausalToolPolicyOwner | CompositeDeliveryPolicyOwner
+
+
+def binding_owners(binding: DeliveryPolicyBinding | None) -> tuple[CausalToolPolicyOwner, ...]:
+    if binding is None:
+        return ()
+    return binding.owners if isinstance(binding, CompositeDeliveryPolicyOwner) else (binding,)
+
+
+def current_policy_bounds(binding: DeliveryPolicyBinding | None) -> tuple[PolicyRevision, ...]:
+    return tuple(owner.current for owner in binding_owners(binding))
+
+
+def combine_policy_owners(owners: tuple[CausalToolPolicyOwner, ...]) -> DeliveryPolicyBinding | None:
+    distinct = tuple(dict.fromkeys(owners))
+    if len(distinct) < 2:
+        return distinct[0] if distinct else None
+    return CompositeDeliveryPolicyOwner(distinct)
+
+
 EXTERNAL_HARNESS_CODE = "delivery_tool_policy_external_harness"
 EXTERNAL_HARNESS_MESSAGE = "the external harness cannot be governed by delivery tool policy"

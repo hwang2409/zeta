@@ -11,6 +11,7 @@ from collections.abc import (
     Mapping,
     Sequence,
 )
+from contextlib import ExitStack, aclosing
 from dataclasses import replace
 from functools import partial
 from pathlib import Path
@@ -35,7 +36,6 @@ from ...agent.pending_delivery import (
 )
 from ...agent.plan_mode import (
     PLAN_MODE_POLICY,
-    plan_mode_messages,
     plan_mode_tool_schemas,
 )
 from ...agent.result_payload import ChildResultPayloadMixin
@@ -44,7 +44,7 @@ from ...agent.tool_results import validated_tool_result as _validated_tool_resul
 from ...agent.turn_limit import ChildTurnControl
 from ...core.abort import AbortSignal as ToolAbortSignal
 from ...core.approval import ApprovalPolicy
-from ...core.context import BudgetExceeded, ContextAssembler
+from ...core.context import ContextAssembler
 from ...core.context_parts.code_audit import branch_nested_approval_anchors
 from ...core.hooks import HookManager
 from ...core.session_links import ChildLineagePublisher
@@ -106,7 +106,6 @@ from ._completion import (
     account_generation,
     account_safe_message,
     can_retry_context,
-    ensure_context_reduced,
     provider_prompt_tokens,
     subscription_limit_failure,
     task_is_cancelling,
@@ -129,7 +128,12 @@ from .live_config import LiveConfigMixin
 from .mcp_session import MCPSession
 from .nested_tools import LoopNestedToolExecutor, describe_code
 from .plan_mode_runtime import PlanModeRuntimeMixin
-from .pre_dispatch import PreDispatchTimeout, PreDispatchWatchdog
+from .pre_dispatch import (
+    DeliveryPreparation,
+    PreDispatchTimeout,
+    PreDispatchWatchdog,
+    prepare_delivery,
+)
 from .project_context_recovery import ProjectContextRecoveryMixin
 from .project_inbox import ProjectInboxNotificationMixin
 from .relay import RelayMixin
@@ -758,6 +762,7 @@ class AgentLoop(
         *,
         origin: MessageOrigin,
         inbox_delivery: set[str],
+        delivery_scope: ExitStack,
         user_message: Message | None = None,
         persist_user_message: bool = True,
         abort_signal: ToolAbortSignal | None = None,
@@ -772,6 +777,7 @@ class AgentLoop(
         await self.prepare_session_tree_budget()
         self._reset_turn_annotations()
         step_delivery = await self._ensure_step_delivery()
+        foreground = self.tool_registry.delivery_policy
         cause = step_delivery.wake_turn_cause() if notification_turn else None
         self._advance_project_context_recovery()
         reload_child_profile = CHILD_PROFILE_BODY in self._skill_prompt_base().prompt_components
@@ -868,6 +874,7 @@ class AgentLoop(
             new_request = redispatch is None
             retrying_context = redispatch == "context"
             if new_request:
+                delivery_scope.close()
                 if self._abort_admitted:
                     return
                 if self.child_turn_control is not None:
@@ -932,88 +939,25 @@ class AgentLoop(
                                 partial(account_context.ensure_account_state, self),
                             )
                             self._set_pre_dispatch_step("preparing context")
-                        # a tool result can announce new tools; give that refresh its capped wait
-                        await self._wait_for_pending_mcp_refreshes()
-                        active_tools = self._active_tool_schemas()
-                        # assembly leaves room for the tool schemas admission counts
-                        tool_reserve = await step_delivery.reserved_tool_tokens(active_tools)
-                        try:
-                            should_compact = await watchdog.wait(
-                                "context preparation", "preparing context",
-                                partial(
-                                    self.context_assembler.prepare_context,
-                                    force=retrying_context,
-                                    reserved_estimator_tokens=tool_reserve,
-                                    system_append=host_instruction,
-                                ),
-                            )
-                            if should_compact:
-                                self._set_pre_dispatch_step("compacting context")
-                                yield StreamEvent(StreamEventType.COMPACTION_START, data={"turn": turn_number})
-                            context_messages = await watchdog.wait(
-                                "eviction" if should_compact else "context assembly",
-                                "compacting context" if should_compact else "assembling context",
-                                partial(
-                                    self.context_assembler.assemble,
-                                    backend=self.backend,
-                                    force=retrying_context,
-                                    emergency=retrying_context,
-                                    reserved_estimator_tokens=tool_reserve,
-                                    system_append=host_instruction,
-                                ),
-                            )
-                        except BudgetExceeded:
-                            if not notification_turn:
-                                raise
-                            self._set_pre_dispatch_step("compacting context")
-                            context_messages = await watchdog.wait(
-                                "eviction", "compacting context",
-                                partial(
-                                    self.context_assembler.assemble,
-                                    backend=self.backend,
-                                    force=True,
-                                    emergency=True,
-                                    reserved_estimator_tokens=tool_reserve,
-                                    system_append=host_instruction,
-                                ),
-                            )
-                        finally:
-                            # cancellation must not retain the prepared message graph.
-                            self.context_assembler.discard_prepared_context()
-                        if self._plan_mode:
-                            context_messages = plan_mode_messages(context_messages)
-                        context_messages = self._account_safe_context(context_messages)
-                        context = self.context_assembler.last_context
-                        if retrying_context:
-                            current_tokens = None if context is None else context.token_count
-                            ensure_context_reduced(current_tokens, overflow_context_tokens)
-                        if context is not None and context.compacted:
-                            yield StreamEvent(
-                                StreamEventType.COMPACTION_END,
-                                data={
-                                    "turn": turn_number,
-                                    "token_count": context.token_count,
-                                },
-                            )
-                        notification_context = system_message if notification_turn else None
-                        self._set_pre_dispatch_step("admitting request")
-                        if owner is not None:
-                            await owner.repair_before_replay()
-                        prepared_delivery = await watchdog.wait(
-                            "request admission", "admitting request",
-                            partial(
-                                step_delivery.prepare_request,
-                                "after_tools" if new_request else "retry", context_messages, active_tools,
-                                notification_context=notification_context,
-                                include_update_digest=turn_number == 1 and not notification_turn and system_message is None
+                        async with aclosing(prepare_delivery(
+                            self, step_delivery, watchdog, delivery_scope, foreground,
+                            DeliveryPreparation(
+                                "after_tools" if new_request else "retry", turn_number,
+                                host_instruction, notification_turn, system_message,
+                                turn_number == 1 and not notification_turn and system_message is None
                                 and origin in {MessageOrigin.USER, MessageOrigin.SKILL_EXPANSION, MessageOrigin.SLASH_EXPANSION},
+                                retrying_context, overflow_context_tokens,
                             ),
-                        )
+                        )) as preparation:
+                            async for result in preparation:
+                                if isinstance(result, StreamEvent):
+                                    yield result
+                                else:
+                                    prepared_delivery = result
                         system_message, on_persisted = complete_notification_context_staging(
                             prepared_delivery, system_message, notification_turn, on_persisted
                         )
                         self._delivery_wake_pending = False
-                        context_messages = list(prepared_delivery.messages)
                         self._delivering_prompt_id = prepared_delivery.prompt_id
                         disposition = delivery_disposition(
                             step_delivery,
