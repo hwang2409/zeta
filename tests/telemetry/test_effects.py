@@ -1153,6 +1153,8 @@ async def test_cross_module_store_transcript_parity_and_cardinality(tmp_path, mo
                     monkeypatch.setattr(fetch_tool.socket, "getaddrinfo", lambda *args, **kwargs: [
                         (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("192.0.2.1", 0))
                     ])
+                    # This checks cross-module cardinality, not the bounded queue's overflow.
+                    await asyncio.to_thread(lambda: _WRITER.submit(lambda: None).result(hang_guard()))
                     for name, arguments in (
                         ("bash", {"command": "printf ok"}),
                         ("edit", {"path": str(target), "old_string": "before", "new_string": "after"}),
