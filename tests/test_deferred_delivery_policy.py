@@ -290,6 +290,7 @@ async def test_notification_batch_uses_newest_root_revisions(tmp_path, order) ->
                 assert binding.current.overlay.approval_mode == "deny", "a batch takes the strictest approval"
         finally:
             flow.release_active()
+            await await_or_fail(registry.close(), what="close policy registry")
 
 
 @pytest.mark.asyncio
