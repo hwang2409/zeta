@@ -164,6 +164,9 @@ def test_v9_migration_keeps_observation_sequence_and_starts_with_empty_facts(ope
     (facts.Kind.MODEL, facts.DecisionFact(facts.Decision.RETRY, retry_reason=facts.RetryReason.OTHER,
                                         delay_ms=500, provider_code='new_provider_code'),
      {'retry_reason': 'other', 'delay_ms': 500, 'provider_code': 'new_provider_code'}),
+    (facts.Kind.APPROVAL, facts.DecisionFact(facts.Decision.ALLOW_RULE, binding=facts.ApprovalBinding.PATH,
+                                            scope=facts.ApprovalScope.SCOPED),
+     {'binding': 'path', 'scope': 'scoped'}),
     (facts.Kind.ATTEMPT, facts.OperationOutcome(facts.Kind.ATTEMPT, facts.Result.FAILED,
                                                terminal_code=facts.ProviderTerminal.HEADER_REJECTED),
      {'terminal_code': 'header_rejected'}),
@@ -185,3 +188,9 @@ def test_provider_terminal_vocabulary_mirrors_attempts():
 @pytest.mark.parametrize('value', ['with whitespace', 'p' * 65, 'AKIA0000000000000000'])
 def test_only_safe_bounded_provider_codes_are_accepted(value):
     assert facts.open_provider_code(value) is None
+
+
+def test_approval_binding_vocabulary_mirrors_tool_registry():
+    from zeta.tools.registry import ApprovalBinding
+
+    assert {binding.value for binding in facts.ApprovalBinding} == {binding.value for binding in ApprovalBinding} | {'other'}

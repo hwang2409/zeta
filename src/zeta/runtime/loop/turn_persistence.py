@@ -24,6 +24,8 @@ from ...protocol.types import (
     harness_notice,
 )
 from ...providers.stream_diagnostics import fd_diagnostics
+from ...telemetry.fact_versions import decision
+from ...telemetry.facts import Decision, Kind, LinkFact, Result
 from ._completion import InferenceObservation
 from .empty_turn import annotate_turn_metadata
 
@@ -167,4 +169,8 @@ class TurnPersistenceMixin:
         calls = [
             block.tool_call for block in blocks if isinstance(block, ToolUseContent)
         ]
-        self._finalize_tool_results(calls, [None] * len(calls))
+        results = self._finalize_tool_results(calls, [None] * len(calls))
+        for result in results:
+            if result.is_canceled:
+                decision(self.capture_recorder, Kind.TOOL, Decision.CANCEL, result=Result.CANCELLED,
+                         link=LinkFact('tool', result.tool_call_id))

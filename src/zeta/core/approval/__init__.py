@@ -24,6 +24,7 @@ from ...protocol.types import (
 from ...runtime._async_close import task_is_cancelling
 from ..bash_commands import _bash_subjects
 from ..store import ConversationStore
+from ._facts import observe_wait
 from ._path import (
     ApprovedCwdExecution,
     ApprovedExecution,
@@ -1406,10 +1407,11 @@ class ApprovalPolicy(ApprovalAbortPolicy):
                 self.register_delegated(request, store, child_instance_id=key[0])
             if on_pending is not None:
                 on_pending()
-            resolved = await _poll_approval_resolution(
-                abort_signal, current=current, abort_or_winner=abort_or_winner,
+            return await observe_wait(
+                self, request_id,
+                lambda settle: _poll_approval_resolution(abort_signal, current=current, abort_or_winner=settle),
+                abort_or_winner,
             )
-            return self._observed_decision("user_resolution", resolved, request_id) if resolved is not None else None
         except Exception:
             # A publisher can raise after the durable request was written.
             if persist_request and not store.closed:
