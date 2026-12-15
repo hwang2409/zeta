@@ -320,7 +320,9 @@ async def test_skill_load_source_mirror(source_projection, tmp_path, state, reas
             expected_digest = None
     row, = rows()
     assert row['terminal_kind'] == ('success' if state == 'loaded' else 'failed')
-    assert row['records'][1]['scalar'] == {'dimension': 'skill', 'value': expected_digest, 'reason': reason}
+    assert row['records'][1]['scalar'] == {
+        'dimension': 'skill', 'value': expected_digest, 'reason': reason, 'instruction_component': None,
+    }
 
 
 @pytest.mark.platform
