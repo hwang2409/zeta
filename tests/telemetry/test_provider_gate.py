@@ -18,6 +18,7 @@ from zeta.subscription_proxy.request import BODY, decode_json
 from zeta.telemetry.capture_client import ATTEMPT_TERMINALS
 from zeta.telemetry.facts import ProviderTerminal
 from zeta.telemetry.receiver.reader import iter_operations
+from zeta.tools.websearch.codex import CODEX_SEARCH_MODEL
 
 pytestmark = pytest.mark.platform
 
@@ -80,11 +81,33 @@ async def test_provider_source_mirror_at_reader(case, expected, tmp_path):
         terminal_codes = [record['scalar']['terminal_code'] for row in attempts
                           for record in row['records'] if record['record_kind'] == 'terminal']
         assert terminal_codes == expected
+        adapter, model = {
+            'anthropic': ('anthropic-messages', 'claude-sonnet-4-6'),
+            'codex': ('codex-responses', 'gpt-5.4'),
+            'ollama': ('ollama-chat', 'qwen3:8b'),
+            'websearch': ('codex-websearch', CODEX_SEARCH_MODEL),
+            'raw': ('codex-responses', None),
+        }[workload.provider]
         previous = None
         for index, row in enumerate(attempts):
             records = row['records']
             links = {record['subtype']: record['scalar']['identity']
                      for record in records if record['record_kind'] == 'link'}
+            offer = offers[index]
+            assert offer.facts.attempt_ordinal == index
+            assert links['attempt'] == offer.attempt
+            assert links['call'] == offer.facts.group_id
+            versions = {record['subtype']: (record['scalar']['value'], record['scalar']['reason'])
+                        for record in records if record['record_kind'] == 'version'}
+            assert versions == {
+                'adapter': (adapter, None),
+                'endpoint': (offer.facts.endpoint_class, None),
+                'serializer': (offer.facts.serializer_version, None),
+                'method': ('POST', None),
+                'media_type': ('application/json', None),
+                'provider': ({'raw': 'codex', 'websearch': 'codex', 'anthropic': 'claude'}.get(workload.provider, workload.provider), None),
+                'model': (model, 'not_observable' if model is None else None),
+            }
             replay = [record['scalar'] for record in records if record['subtype'] == 'replay']
             if index == 0:
                 assert replay == []
