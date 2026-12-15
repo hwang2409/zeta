@@ -99,12 +99,14 @@ async def prepare_delivery(
     assembler = loop.context_assembler
     if (owner := getattr(loop, "_child_run_owner", None)) is not None:
         await owner.repair_before_replay()
+    loop._set_pre_dispatch_step("claiming delivery")
     claim = await watchdog.wait(
         "delivery claim", "claiming delivery",
         partial(flow.claim_request, options.cause, foreground=foreground,
                 notification_context=options.system_message if options.notification_turn else None,
                 include_update_digest=options.include_update_digest),
     )
+    loop._set_pre_dispatch_step("preparing context")
     await loop._wait_for_pending_mcp_refreshes()
     while True:
         if loop.tool_registry.delivery_policy is not claim.binding:

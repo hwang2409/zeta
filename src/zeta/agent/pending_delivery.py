@@ -395,29 +395,32 @@ class StepDeliveryFlow:
             return self._claim
         try:
             await self.initialize()
+            if cause != "retry" and self._active_steering is None and self._prompt_priority is None:
+                self._active_steering = self.store.claim_client_steering()
+            self._edges.clear()
+            assembler = self._context_assembler
+            # Membership is durable before authority is resolved. A steer that
+            # commits in between is published first, so resolution sees it.
+            staged = await self.store.stage_delivery_request(
+                None if assembler is None else assembler.delivery_notification_budget,
+                None if assembler is None else assembler.estimate_messages,
+                _select_notification_delivery, notification_context,
+                ignore_prompts=self.question_settlement,
+                prefer_question_answer=prefer_question_answer,
+                include_update_digest=include_update_digest and self._active_steering is None,
+            )
+            self._claim = DeliveryClaim(staged, None)
+            if staged.more_prompts:
+                self._edges.add("prompt")
+            if staged.more_notifications:
+                self._edges.add("notification")
+            bounds = {
+                bound for entry in staged.publications.notifications
+                for bound in read_policy_bounds(entry.data)
+            }
+            if any(bound.root_session_id != self._policies.root.session_id for bound in bounds):
+                raise PolicyError
             async with self._policies.publication_lock:
-                if cause != "retry" and self._active_steering is None and self._prompt_priority is None:
-                    self._active_steering = self.store.claim_client_steering()
-                self._edges.clear()
-                assembler = self._context_assembler
-                staged = await self.store.stage_delivery_request(
-                    None if assembler is None else assembler.delivery_notification_budget,
-                    None if assembler is None else assembler.estimate_messages,
-                    _select_notification_delivery, notification_context,
-                    ignore_prompts=self.question_settlement,
-                    prefer_question_answer=prefer_question_answer,
-                    include_update_digest=include_update_digest and self._active_steering is None,
-                )
-                if staged.more_prompts:
-                    self._edges.add("prompt")
-                if staged.more_notifications:
-                    self._edges.add("notification")
-                bounds = {
-                    bound for entry in staged.publications.notifications
-                    for bound in read_policy_bounds(entry.data)
-                }
-                if any(bound.root_session_id != self._policies.root.session_id for bound in bounds):
-                    raise PolicyError
                 owners = await self._policies.resolve_locked(bounds)
                 if owners.keys() != {bound.causal_policy_id for bound in bounds}:
                     raise PolicyError
@@ -462,6 +465,9 @@ class StepDeliveryFlow:
         staged = claim.staged
         steering = self._active_steering is not None
         if not staged.notification_ids and not (steering and staged.prompt_id):
+            # Final overflow: nothing staged reached the provider, so none of it
+            # stays in the active suffix that a later step could acknowledge.
+            self._claim = DeliveryClaim(self._request_active(staged, notification=False, prompt=False), claim.binding)
             return None
         if steering and staged.prompt_id is not None:
             self._prompt_priority = staged.prompt_id
@@ -503,19 +509,14 @@ class StepDeliveryFlow:
         if staged.prompt_id is not None:
             self._prompt_priority = staged.prompt_id
             self._edges.add("prompt")
-        subject = "your message" if steering is not None else "the pending message"
-        action = (
-            "shorten it and resend it, or switch to a larger model"
-            if steering is not None
-            else "compact the context or switch to a larger model"
+        overflow = (
+            "the pending message was not sent: it does not fit in this model's context "
+            f"window ({request_tokens} of {budget} tokens). compact the context or switch to a larger model."
+            if steering is None else
+            "your message was not sent: it is larger than this model's context "
+            f"window ({request_tokens} of {budget} tokens). shorten it and resend it, or switch to a larger model."
         )
-        return PreparedRequest(
-            (),
-            overflow_message=(
-                f"{subject} was not sent: it is larger than this model's context "
-                f"window ({request_tokens} of {budget} tokens). {action}."
-            ),
-        )
+        return PreparedRequest((), overflow_message=overflow)
 
     @staticmethod
     def _without_staged(

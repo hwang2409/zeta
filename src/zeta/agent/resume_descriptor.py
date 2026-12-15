@@ -90,8 +90,7 @@ def validate_child_resume(value: object) -> None:
             raise ValueError("invalid child resume descriptor")
 
     if type(value) is dict and child_policy_bounds(value):
-        if "harness" in value:
-            raise ValueError("external child cannot carry delivery policy")
+        # Recovery fails an external marker with a cause closed; it must stay loadable.
         binding_fields = ACCEPTED_KEY_SETS["child_resume_policy_binding"]
         value = {key: item for key, item in value.items() if key not in binding_fields}
     if type(value) is dict and "harness" in value:

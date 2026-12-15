@@ -137,7 +137,7 @@ def test_nested_recovery_uses_indexed_tool_result_lookup() -> None:
     store = Store()
     loop = SimpleNamespace(store=store, _background_owner=SimpleNamespace(notification_store=store))
     for marker_key, marker in store.agent_children().items():
-        _decide_recovered_child(loop, store, marker_key, marker, {}, WRITER_EPOCH, set())  # type: ignore[arg-type]
+        _decide_recovered_child(loop, store, marker_key, marker, {}, WRITER_EPOCH, set(), set())  # type: ignore[arg-type]
 
     assert store.messages_calls == 0
     assert store.tool_result_calls == len(tool_calls)

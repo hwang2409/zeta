@@ -10791,8 +10791,9 @@ async def test_exit_during_committed_recovery_persists_child_completion_once(
                     time.sleep(0.01)
             return bool(should_stop and should_stop())
 
-        recover_agent_children(loop, home_epoch, should_stop=observed_stop)
+        bounds = recover_agent_children(loop, home_epoch, should_stop=observed_stop)
         recovery_steps += children_before - len(loop.store.agent_children())
+        return bounds
 
     # test-contract: seam recovery must stop while the TUI is shutting down.
     monkeypatch.setattr(zeta.agent.background_lifecycle, "_recover_agent_children", gated_recovery)

@@ -799,11 +799,15 @@ async def test_delivery_retry_reserves_tool_schemas(tmp_path: Path) -> None:
     )
     flow = StepDeliveryFlow(store, context_assembler=assembler)
     try:
-        # assembled without the reserve, so the request must take the delivery retry
+        # assembled without the reserve, the request would not fit
         assembled = await assembler.assemble()
         assert assembler.estimate_request(assembled, tools) > assembler.estimator_token_budget
-        prepared = await flow.prepare_request("after_tools", assembled, tools)
+        claim = await flow.claim_request("after_tools")
+        reserve = await flow.reserved_claim_tokens(claim, tools)
+        assembled = await assembler.assemble(force=True, reserved_estimator_tokens=reserve)
+        prepared = await flow.materialize_claim(claim, assembled, tools)
     finally:
+        flow.release_active()
         store.close()
 
     assert prepared.overflow_message is None
