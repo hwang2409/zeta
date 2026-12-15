@@ -909,8 +909,8 @@ class ConversationStore(
         view: list[dict[str, Any]] | None = None,
         telemetry: Mapping[str, Any] | None = None,
         fact_floor: Mapping[str, Any] | None = None,
-    ) -> None:
-        """Commit an unshared marker without copying its large payload."""
+    ) -> str:
+        """Commit an unshared marker and return its id without copying its payload."""
         data = self._compaction_marker_data(
             summary,
             source_seq_start,
@@ -927,9 +927,9 @@ class ConversationStore(
                 raise ConversationIntegrityError(
                     "active branch changed while appending compaction"
                 )
-            self._append_row_unlocked(
+            return self._append_row_unlocked(
                 "compaction", data, expected_parent_id, copy_data=False
-            )
+            ).id
 
     @staticmethod
     def _compaction_marker_data(

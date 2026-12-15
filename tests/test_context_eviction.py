@@ -6,7 +6,7 @@ import threading
 from collections.abc import AsyncIterator, Callable, Collection, Mapping, Sequence
 from pathlib import Path
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -50,6 +50,16 @@ from zeta.providers.completion import owned_completion
 from zeta.providers.ollama import _messages as build_ollama_messages
 from zeta.runtime.loop import AgentLoop
 from zeta.skills import SkillCatalog
+from zeta.telemetry.facts import (
+    Decision,
+    DecisionFact,
+    Kind,
+    LinkFact,
+    OperationOutcome,
+    Result,
+)
+from zeta.telemetry.operation import OperationHandle
+from zeta.telemetry.recorder import ObservationRecorder
 from zeta.tools import ToolRegistry
 
 
@@ -3455,8 +3465,8 @@ class RecordingSummaryPolicy(CompactionPolicy):
 @pytest.mark.asyncio
 async def test_answered_latest_user_is_summarized_not_dropped(tmp_path: Path) -> None:
     store = ConversationStore(tmp_path)
-    store.append_message(with_message_origin(text(MessageRole.USER, "answered request"), MessageOrigin.USER))
-    store.append_message(text(MessageRole.ASSISTANT, "completed answer"))
+    first = store.append_message(with_message_origin(text(MessageRole.USER, "answered request"), MessageOrigin.USER))
+    last = store.append_message(text(MessageRole.ASSISTANT, "completed answer"))
     store.append_message(text(MessageRole.SYSTEM, "later background update"))
     policy = RecordingSummaryPolicy()
     assembler = ContextAssembler(
@@ -3465,6 +3475,19 @@ async def test_answered_latest_user_is_summarized_not_dropped(tmp_path: Path) ->
         retained_tail=1,
         compaction_policy=policy,
     )
+
+    operations = {}
+
+    def begin(spec):
+        operation = Mock(spec=OperationHandle)
+        operation.offset_ns.return_value = 1
+        operation.operation_id = spec.kind.value
+        operations[spec.kind] = operation
+        return operation
+
+    recorder = Mock(spec=ObservationRecorder)
+    recorder.begin_operation.side_effect = begin
+    assembler.capture_recorder = recorder
 
     async def no_eviction(**kwargs):  # type: ignore[no-untyped-def]
         return None
@@ -3481,6 +3504,22 @@ async def test_answered_latest_user_is_summarized_not_dropped(tmp_path: Path) ->
     assert rendered.count("answered request") == 1
     assert "completed answer" in rendered
     assert "later background update" in rendered
+    marker = next(entry for entry in branch_entries(store) if entry.type == 'compaction')
+    compaction = operations[Kind.COMPACTION]
+    # test-contract: seam the recorder receives exact typed source and target refs
+    assert [call.args[0] for call in compaction.link.call_args_list] == [
+        LinkFact('source', f'seq-{first.seq}-{last.seq}'),
+        LinkFact('target', marker.id),
+    ]
+    cache_break = compaction.decision.call_args.args[0]
+    assert cache_break == DecisionFact(Decision.CACHE_BREAK, cache_break.before, context.token_count)
+    phase = compaction.phase.call_args.args[0]
+    # test-contract: seam the compaction lifecycle times the actual execution
+
+    assert phase.name == 'execute'
+    # test-contract: seam the lifecycle terminal is a compaction outcome, not an effect
+
+    compaction.finish.assert_called_once_with(OperationOutcome(Kind.COMPACTION, Result.SUCCESS, context.token_count))
 
 
 @pytest.mark.asyncio

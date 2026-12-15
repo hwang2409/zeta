@@ -98,6 +98,7 @@ import inspect
 import logging
 from collections.abc import Awaitable, Callable, Iterator, Sequence
 from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 from time import perf_counter
 from typing import Any, Literal
@@ -130,6 +131,21 @@ SUMMARY_ROLE = (
 )
 _SUMMARY_MAX_PROVIDER_DEPTH = 8
 _logger = logging.getLogger(__name__)
+
+
+_compaction_parent: ContextVar[str | None] = ContextVar('compaction_parent', default=None)
+
+
+@contextmanager
+def compaction_fact_children(parent_id: str | None) -> Iterator[None]:
+    if parent_id is None:
+        yield
+        return
+    token = _compaction_parent.set(parent_id)
+    try:
+        yield
+    finally:
+        _compaction_parent.reset(token)
 
 
 def _once_per_owner(summaries: list[str], owners: list[object | None]) -> list[str]:
@@ -239,7 +255,7 @@ class CompactionPolicy:
         if recorder is None:
             yield
             return
-        operation = recorder.begin_operation(Operation(Kind.COMPACTION))
+        operation = recorder.begin_operation(Operation(Kind.COMPACTION, parent_id=_compaction_parent.get()))
         start = operation.offset_ns()
         result = Result.SUCCESS
         try:
@@ -664,149 +680,153 @@ class CompactionPolicy:
             prompt,
         ]
 
-        operation = (self.capture_recorder.begin_operation(Operation(Kind.SUMMARY))
+        operation = (self.capture_recorder.begin_operation(Operation(Kind.SUMMARY, parent_id=_compaction_parent.get()))
                      if self.capture_recorder is not None else None)
         started = operation.offset_ns() if operation is not None else 0
-        partial: list[ContentBlock] = []
-        completed: Message | None = None
-        summary_usage: dict[str, Any] = {}
-        model: str | None = None
-        completion = None
-        reading_provider = True
+        outcome = Result.SUCCESS
+        count = None
         try:
+            partial: list[ContentBlock] = []
+            completed: Message | None = None
+            summary_usage: dict[str, Any] = {}
+            model: str | None = None
+            completion = None
+            reading_provider = True
             try:
-                is_admitted = isinstance(completion_backend, SessionRequestAdmission)
-                recorder = None
-                socket_path = None
-                if not is_admitted:
-                    recorder = self.capture_recorder
-                    if recorder is None and (active := current_logical_call()) is not None:
-                        recorder = active.recorder
-                        socket_path = active.socket_path
-                with logical_call_scope(
-                    recorder=recorder,
-                    logical_owner_class="compaction",
-                    socket_path=socket_path,
-                ):
-                    completion = completion_backend.complete(
-                        summary_messages,
-                        [],
-                        control=CompletionControl(
-                            abort=None,
-                            reset=ResetPolicy.NO_RESET,
-                            budget=CompletionRetryBudget(),
-                            task_deadline=None,
-                        ),
-                    )
-                    async for event in completion:
-                        reading_provider = False
-                        if event.type is StreamEventType.ASSISTANT_RESET:
-                            partial.clear()
-                            completed = None
-                        if event.type is StreamEventType.RETRY and on_retry is not None:
-                            on_retry()
-                        event_model = event.data.get("model")
-                        if type(event_model) is str and event_model:
-                            model = event_model
-                        usage = event.data.get("usage")
-                        if isinstance(usage, Mapping):
-                            for key in (
-                                "input_tokens",
-                                "output_tokens",
-                                "cache_read_input_tokens",
-                                "cache_creation_input_tokens",
-                                "total_tokens",
-                            ):
-                                value = usage.get(key)
-                                if type(value) is int and value >= 0:
-                                    summary_usage[key] = summary_usage.get(key, 0) + value
-                        if event.type is StreamEventType.ERROR:
-                            info = (
-                                event.error
-                                if isinstance(event.error, ErrorInfo)
-                                else ErrorInfo(
-                                    "backend_error",
-                                    "provider emitted an invalid error event",
-                                )
-                            )
-                            failure = SummaryCompletionError(
-                                info.message, provider_error=True
-                            )
-                            failure.code = info.code
-                            failure.status_code = info.status_code
-                            raise failure
-                        if event.type is StreamEventType.MESSAGE_UPDATE:
-                            if event.content is not None:
-                                partial.append(event.content)
-                            if event.delta is not None:
-                                partial.append(TextContent(event.delta))
-                        if (
-                            event.type is StreamEventType.MESSAGE_END
-                            and event.message is not None
-                        ):
-                            completed = event.message
-                        reading_provider = True
-            except Exception as exc:
-                if isinstance(
-                    exc,
-                    (
-                        CompletionCleanupError,
-                        SummaryCompletionError,
-                        RequestBudgetExceeded,
-                    ),
-                ):
-                    raise
-                if not reading_provider:
-                    raise
-                provider_error = getattr(exc, "provider_error", True)
-                code = getattr(exc, "code", None)
-                if type(code) is str:
-                    failure = SummaryCompletionError(str(exc), provider_error=provider_error)
-                    failure.code = code
-                    failure.status_code = getattr(exc, "status_code", None)
-                    raise failure from exc
-                raise SummaryCompletionError("summary completion failed", provider_error=provider_error) from exc
-        except BaseException as exc:
-            if operation is not None:
-                result = (Result.CANCELLED if isinstance(exc, asyncio.CancelledError) else
-                          Result.REFUSED if isinstance(exc, RequestBudgetExceeded) else Result.FAILED)
-                operation.phase(PhaseFact('execute', started, operation.offset_ns()))
-                operation.finish(OperationOutcome(Kind.SUMMARY, result))
-            close = getattr(completion, "aclose", None)
-            if close is not None:
                 try:
+                    is_admitted = isinstance(completion_backend, SessionRequestAdmission)
+                    recorder = None
+                    socket_path = None
+                    if not is_admitted:
+                        recorder = self.capture_recorder
+                        if recorder is None and (active := current_logical_call()) is not None:
+                            recorder = active.recorder
+                            socket_path = active.socket_path
+                    with logical_call_scope(
+                        recorder=recorder,
+                        logical_owner_class="compaction",
+                        socket_path=socket_path,
+                    ):
+                        completion = completion_backend.complete(
+                            summary_messages,
+                            [],
+                            control=CompletionControl(
+                                abort=None,
+                                reset=ResetPolicy.NO_RESET,
+                                budget=CompletionRetryBudget(),
+                                task_deadline=None,
+                            ),
+                        )
+                        async for event in completion:
+                            reading_provider = False
+                            if event.type is StreamEventType.ASSISTANT_RESET:
+                                partial.clear()
+                                completed = None
+                            if event.type is StreamEventType.RETRY and on_retry is not None:
+                                on_retry()
+                            event_model = event.data.get("model")
+                            if type(event_model) is str and event_model:
+                                model = event_model
+                            usage = event.data.get("usage")
+                            if isinstance(usage, Mapping):
+                                for key in (
+                                    "input_tokens",
+                                    "output_tokens",
+                                    "cache_read_input_tokens",
+                                    "cache_creation_input_tokens",
+                                    "total_tokens",
+                                ):
+                                    value = usage.get(key)
+                                    if type(value) is int and value >= 0:
+                                        summary_usage[key] = summary_usage.get(key, 0) + value
+                            if event.type is StreamEventType.ERROR:
+                                info = (
+                                    event.error
+                                    if isinstance(event.error, ErrorInfo)
+                                    else ErrorInfo(
+                                        "backend_error",
+                                        "provider emitted an invalid error event",
+                                    )
+                                )
+                                failure = SummaryCompletionError(
+                                    info.message, provider_error=True
+                                )
+                                failure.code = info.code
+                                failure.status_code = info.status_code
+                                raise failure
+                            if event.type is StreamEventType.MESSAGE_UPDATE:
+                                if event.content is not None:
+                                    partial.append(event.content)
+                                if event.delta is not None:
+                                    partial.append(TextContent(event.delta))
+                            if (
+                                event.type is StreamEventType.MESSAGE_END
+                                and event.message is not None
+                            ):
+                                completed = event.message
+                            reading_provider = True
+                except Exception as exc:
+                    if isinstance(
+                        exc,
+                        (
+                            CompletionCleanupError,
+                            SummaryCompletionError,
+                            RequestBudgetExceeded,
+                        ),
+                    ):
+                        raise
+                    if not reading_provider:
+                        raise
+                    provider_error = getattr(exc, "provider_error", True)
+                    code = getattr(exc, "code", None)
+                    if type(code) is str:
+                        failure = SummaryCompletionError(str(exc), provider_error=provider_error)
+                        failure.code = code
+                        failure.status_code = getattr(exc, "status_code", None)
+                        raise failure from exc
+                    raise SummaryCompletionError("summary completion failed", provider_error=provider_error) from exc
+            except BaseException:
+                close = getattr(completion, "aclose", None)
+                if close is not None:
+                    try:
+                        await close()
+                    except BaseException:  # noqa: BLE001, S110 - preserve the primary exception
+                        pass
+                raise
+            else:
+                close = getattr(completion, "aclose", None)
+                if close is not None:
                     await close()
-                except BaseException:  # noqa: BLE001, S110 - preserve the primary exception
-                    pass
-            raise
-        else:
-            close = getattr(completion, "aclose", None)
-            if close is not None:
-                await close()
 
-        if on_usage is not None and summary_usage:
-            if model is not None:
-                summary_usage["_zeta_model"] = model
-            on_usage(summary_usage)
-        result = completed or Message(MessageRole.ASSISTANT, partial)
-        if _has_tool_call(result):
-            raise SummaryCompletionError("summary completion returned a tool call", provider_error=True)
-        summary = _text_from_message(result).strip()
-        if not summary:
-            failure = SummaryCompletionError(
-                "summary completion returned an empty summary", provider_error=True
-            )
-            failure.code = "empty_summary"
-            raise failure
-        if on_success is not None:
-            success_result = on_success()
-            if inspect.isawaitable(success_result):
-                # test-contract: seam caller owns the compaction callback
-                await success_result
-        if operation is not None:
-            operation.phase(PhaseFact('execute', started, operation.offset_ns()))
-            operation.finish(OperationOutcome(Kind.SUMMARY, Result.SUCCESS, len(summary)))
-        return summary
+            if on_usage is not None and summary_usage:
+                if model is not None:
+                    summary_usage["_zeta_model"] = model
+                on_usage(summary_usage)
+            result = completed or Message(MessageRole.ASSISTANT, partial)
+            if _has_tool_call(result):
+                raise SummaryCompletionError("summary completion returned a tool call", provider_error=True)
+            summary = _text_from_message(result).strip()
+            if not summary:
+                failure = SummaryCompletionError(
+                    "summary completion returned an empty summary", provider_error=True
+                )
+                failure.code = "empty_summary"
+                raise failure
+            if on_success is not None:
+                success_result = on_success()
+                if inspect.isawaitable(success_result):
+                    # test-contract: seam caller owns the compaction callback
+                    await success_result
+            count = len(summary)
+            return summary
+        except BaseException as exc:
+            outcome = (Result.CANCELLED if isinstance(exc, asyncio.CancelledError) else
+                       Result.REFUSED if isinstance(exc, RequestBudgetExceeded) else Result.FAILED)
+            raise
+        finally:
+            if operation is not None:
+                operation.phase(PhaseFact('execute', started, operation.offset_ns()))
+                operation.finish(OperationOutcome(Kind.SUMMARY, outcome, count))
 
     @staticmethod
     def should_compact(total_tokens: int, budget: int) -> bool:
