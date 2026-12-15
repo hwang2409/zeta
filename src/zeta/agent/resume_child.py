@@ -148,7 +148,7 @@ async def _resume_child(
     owner = tree.begin_run(
         run_id, store, tool_call.id, task, initialize, parent_store=parent.store,
         parent_instance_id=parent.agent_instance_id, description=description,
-        explicit_finish=saved["explicit_finish"], background=True,
+        explicit_finish=saved["explicit_finish"], background=True, delivery_policy=binding,
     )
     activation = asyncio.Event()
     installed = False

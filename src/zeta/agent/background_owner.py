@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from typing import Any, Literal
 
 from ..context_eviction.notification_lanes import PendingQuestionSnapshot
+from ..core.delivery_tool_policy import CausalToolPolicyOwner
 from ..core.delivery_tool_policy._deferred import DeferredPolicies
 from ..core.session_files import SessionFileIntegrityError
 from ..core.store import ConversationStore
@@ -402,9 +403,11 @@ class BackgroundAgentOwner:
         description: str | None,
         explicit_finish: bool,
         background: bool,
+        delivery_policy: CausalToolPolicyOwner | None = None,
     ) -> ChildRunTransitionOwner:
         owner = ChildRunTransitionOwner(
             store, tool_call_id, explicit_finish=explicit_finish, background=background,
+            delivery_policy=delivery_policy,
         )
         owner.attach_setup(self, setup_task, prepare_cancel)
         owner.run_id = instance_id

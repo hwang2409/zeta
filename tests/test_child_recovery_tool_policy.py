@@ -180,6 +180,12 @@ async def test_child_recovery_respects_spawn_tool_policy(
                     await await_or_fail(both_recovered.wait(), what="both recovered policy children ran")
                     assert set() in recovered_tools, "recovery must enforce committed revision 2, not descriptor revision 1"
                     assert {"read"} in recovered_tools, "the independent child must keep its own root authority"
+                    notices = [entry for entry in store.agent_notifications(pending_only=False)
+                               if entry.data.get("kind") == "child_recovered"]
+                    assert {entry.data["child_instance_id"] for entry in notices} == {run_id, second}
+                    assert all(entry.data.get("delivery_policy_bounds") for entry in notices), (
+                        "recovery notices must preserve their child cause"
+                    )
                     assert len(scans) == 1, "native startup must reconstruct all retained causes in one validated scan"
                     assert scans[0] != threading.get_ident()
                 elif block_reason is not None:
