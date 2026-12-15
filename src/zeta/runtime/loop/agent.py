@@ -675,6 +675,10 @@ class AgentLoop(
             existing = self._existing_tool_result(tool_call.id)
             if existing is not None:
                 return existing
+            if self.store.approval_requires_live_delivery(tool_call.id):
+                return batch.record(0, ToolResult(
+                    tool_call.id, "tool execution denied: original delivery approval is no longer live", is_error=True,
+                ))
             if not self.plan_mode_allows(tool_call):
                 return batch.record(0, ToolResult(
                     tool_call.id,
@@ -1053,6 +1057,16 @@ class AgentLoop(
                         stream=True,
                         conversation_id=self.conversation_id,
                     ))
+                    if self.tool_registry.delivery_policy is not None:
+                        # Admission already reserved the earlier, no-narrower
+                        # schema. A steer may have committed during that await.
+                        from .nested_tools import describe_code
+
+                        admitted_request = replace(admitted_request, tool_schemas=tuple(describe_code(
+                            self.tool_registry,
+                            self.tool_registry.allowed_schemas(admitted_request.tool_schemas),
+                            headless=getattr(self, "one_shot", False),
+                        )))
                     attempt_credentials = getattr(self.backend, "token_store", None)
                     completion = await self.context_assembler.dispatch_admitted_request(
                         self.backend,

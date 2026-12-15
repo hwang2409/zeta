@@ -48,6 +48,7 @@ def without(*names):
     ] + [
         pytest.param(False, ALLOWLIST, ALLOWLIST, frozenset({"read"}), None, id="profile-with-optional-runtime-tool"),
         pytest.param(False, ALLOWLIST, without("read"), frozenset({"read"}), PROFILE_BLOCK, id="required-profile-tool-removed"),
+        pytest.param(False, ALLOWLIST, ALLOWLIST, None, "latest delivery tool policy is unavailable", marks=pytest.mark.platform, id="cold-delivery-policy"),
     ],
 )
 async def test_child_recovery_respects_spawn_tool_policy(
@@ -103,7 +104,18 @@ async def test_child_recovery_respects_spawn_tool_policy(
             assert isinstance(lifecycle, LoadedAgentLifecycle)
             assert lifecycle.value["state"] == "suspended"
 
-        if block_reason != PROFILE_BLOCK:
+        if block_reason == "latest delivery tool policy is unavailable":
+            from zeta.core.delivery_tool_policy import PolicyRequest, PolicyRevision
+
+            with ConversationStore(root, session_id=session_id, cwd=tmp_path) as store:
+                revision = PolicyRevision("0" * 32, session_id, 1, 0, PolicyRequest.from_wire({"tools": ["read"]}).admit_send(), "0" * 64)
+                # test-contract: durability write a native descriptor without a live causal owner
+                with store._append_lock():
+                    store._load_session_state_file()
+                    store._child_markers.put(run_id, {**marker, "resume": {**marker["resume"], "delivery_tool_policy": revision.to_stored()}})
+                    store._write_session_state(store.bash_cwd, store._todo_items)
+
+        if block_reason is None:
             with ConversationStore(root, cwd=tmp_path) as store:
                 loop = build_loop(store, resume_tools)
                 try:

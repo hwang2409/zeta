@@ -592,6 +592,10 @@ def test_strict_production_validators_are_bound_to_registry(
         "question_id": "q", "state": "answered", "question": "continue?", "options": [],
         "held_at_turn_limit": True, "ancestor_target_ids": [None], "settlement_turn": 2,
     }
+    from zeta.core.delivery_tool_policy import PolicyRequest, PolicyRevision
+
+    patch = PolicyRequest.from_wire({"approval_mode": "ask"})
+    binding = PolicyRevision("0" * 32, "root", 1, 0, patch.admit_send(), patch.digest()).to_stored()
     cases = [
         ShapeCase("acp_config", acp_root, {"agents": {}}, frozenset({"agents"})),
         ShapeCase(
@@ -602,6 +606,8 @@ def test_strict_production_validators_are_bound_to_registry(
         ),
         ShapeCase("child_question_state", store_entry("child_question_state"), question,
                   frozenset(question) - {"settlement_turn"}),
+        ShapeCase("child_resume_policy_binding", lambda data: validate_child_resume({**resume, **data}),
+                  {"delivery_tool_policy": binding}, frozenset()),
         ShapeCase("child_resume", validate_child_resume, resume, frozenset(resume)),
         ShapeCase("external_child_resume", validate_child_resume, external, frozenset(external)),
         ShapeCase("child_resume_preset", lambda data: validate_child_resume({**resume, "preset": data}), preset, frozenset(preset)),

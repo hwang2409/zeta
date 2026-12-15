@@ -231,6 +231,7 @@ async def run_handler_with_abort(
     execution_signal: AbortSignal,
     stream_publisher: ToolStreamPublisher | None,
     tool_call_id: str,
+    *, before_start: Callable[[], ToolHandlerResult | None] | None = None,
 ) -> ToolHandlerResult:
     """Run one handler in a task that only this function cancels, at most once.
 
@@ -239,7 +240,7 @@ async def run_handler_with_abort(
     HANDLER_CANCEL_DRAIN_SECONDS to finish before it is detached.
     """
     handler_task = asyncio.create_task(
-        _invoke_then_close(handler, arguments, execution_signal, stream_publisher)
+        _invoke_then_close(handler, arguments, execution_signal, stream_publisher, before_start)
     )
     clock = asyncio.get_running_loop()
     deadline: float | None = None  # set when the one cancel is sent
@@ -284,9 +285,12 @@ async def _invoke_then_close(
     arguments: dict[str, Any],
     execution_signal: AbortSignal,
     stream_publisher: ToolStreamPublisher | None,
+    before_start: Callable[[], ToolHandlerResult | None] | None,
 ) -> ToolHandlerResult:
     # Output stops when the handler returns, not one loop turn later in the owner.
     try:
+        if before_start is not None and (refusal := before_start()) is not None:
+            return refusal
         return await invoke_handler(
             handler, arguments, execution_signal, stream_publisher
         )

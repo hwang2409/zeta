@@ -1342,8 +1342,9 @@ async def test_external_pending_controls_settle(tmp_path, stop, pending):
 
 @pytest.mark.asyncio
 @pytest.mark.platform
-@pytest.mark.parametrize("budgeted", [False, True])
-async def test_external_repeated_resume(tmp_path, monkeypatch, budgeted):
+@pytest.mark.parametrize("restriction", ["unrestricted", "budget", "policy"])
+async def test_external_repeated_resume(tmp_path, monkeypatch, restriction):
+    budgeted = restriction == "budget"
     if budgeted:
         advance(tmp_path, expected_epoch=0, target_epoch=16)
     def forbidden(*args, **kwargs):
@@ -1383,6 +1384,12 @@ async def test_external_repeated_resume(tmp_path, monkeypatch, budgeted):
         async with asyncio.timeout(10):
             while not log.exists() or len(log.read_bytes().splitlines()) < 3:
                 await asyncio.sleep(0.01)  # test-contract: latency poll the durable fake response
+        if restriction == "policy":
+            from zeta.core.delivery_tool_policy import PolicyRequest, PolicyRevision
+
+            # Test a corrupt but structurally valid marker. Live spawn cannot make one.
+            revision = PolicyRevision("0" * 32, sid, 1, 0, PolicyRequest.from_wire({"tools": []}).admit_send(), "0" * 64)
+            loop.store.checkpoint_external_child(run_id, {"delivery_tool_policy": revision.to_stored()})
     source = log.read_bytes()
     assert not (folder / 'external-process.lock').exists()
     config('recover-load')
@@ -1410,7 +1417,15 @@ async def test_external_repeated_resume(tmp_path, monkeypatch, budgeted):
         from zeta.agent import resume_child
         monkeypatch.setattr(runner._ExternalChild, "select", no_external_work)
         monkeypatch.setattr(resume_child.tool_process_record, "check_interrupted_external_process", no_external_work)
-    for attempt in range(1 if budgeted else 3):
+    if restriction == "policy":
+        from zeta.agent import resume_child
+
+        def no_external_work(*args, **kwargs):
+            pytest.fail("policy-marked recovery reached the external process seam")
+
+        monkeypatch.setattr(runner._ExternalChild, "select", no_external_work)
+        monkeypatch.setattr(resume_child.tool_process_record, "check_interrupted_external_process", no_external_work)
+    for attempt in range(3 if restriction == "unrestricted" else 1):
         journal.unlink(missing_ok=True)
         server = replay_server(tmp_path, 'unix', lambda *_: (fake, 'offline'))
         await server.start()
@@ -1420,6 +1435,17 @@ async def test_external_repeated_resume(tmp_path, monkeypatch, budgeted):
             result = await client.request(2, 'resume', scope)
             assert 'result' in result
             loop = server.controllers.attached().runtime.loop
+            if restriction == "policy":
+                notices = loop.store.agent_completion_notifications_by_child()
+                assert run_id in notices, "refusal must durably notify without a launch"
+                completion = notices[run_id]
+                assert completion.data["status"] == "error"
+                assert completion.data["text"] == (
+                    "delivery_tool_policy_external_harness: the external harness cannot be governed by delivery tool policy"
+                )
+                assert run_id not in loop.store.agent_children()
+                assert not journal.exists()
+                return
             if budgeted:
                 code = "session_tree_budget_external_harness"
                 message = "external harness child refused: session tree usage budget is configured"

@@ -2,7 +2,7 @@
 
 Decode untrusted wire objects with PolicyRequest.from_wire and stored objects
 with PolicyRevision.from_stored. A decoded revision alone proves neither its
-chain nor that it is current. This module does not publish or enforce policies.
+chain nor that it is current. Live authority is published by the causal owner after the durable write.
 """
 
 from __future__ import annotations
@@ -209,6 +209,19 @@ class PolicyRevision:
             "policy_request_digest": self.policy_request_digest,
         }
 
+    def covers(self, lower_bound: PolicyRevision) -> bool:
+        if self.causal_policy_id != lower_bound.causal_policy_id or self.root_session_id != lower_bound.root_session_id:
+            return False
+        if self.revision == lower_bound.revision:
+            return self == lower_bound
+        if self.revision < lower_bound.revision:
+            return False
+        try:
+            self.overlay._require_narrower_than(lower_bound.overlay)
+        except PolicyError:
+            return False
+        return True
+
     def require_successor_of(self, previous: PolicyRevision | None) -> None:
         """Prove one chain link; the first send is revision 1 after sentinel 0."""
         if previous is None:
@@ -222,3 +235,22 @@ class PolicyRevision:
             ):
                 raise PolicyError
             self.overlay._require_narrower_than(previous.overlay)
+
+
+class CausalToolPolicyOwner:
+    """One cause's live binding. Children retain this owner, not a revision copy."""
+
+    def __init__(self, initial: PolicyRevision) -> None:
+        self._current = initial
+
+    @property
+    def current(self) -> PolicyRevision:
+        return self._current
+
+    def publish(self, revision: PolicyRevision) -> None:
+        revision.require_successor_of(self._current)
+        self._current = revision
+
+
+EXTERNAL_HARNESS_CODE = "delivery_tool_policy_external_harness"
+EXTERNAL_HARNESS_MESSAGE = "the external harness cannot be governed by delivery tool policy"

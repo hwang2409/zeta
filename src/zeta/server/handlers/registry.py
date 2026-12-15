@@ -8,7 +8,6 @@ from typing import Any
 
 from ...mcp import MCPManagementError, MCPToolRefreshError
 from .. import abort_scope, accounts, model_selection, slash_commands
-from .. import control as session_grants
 from ..protocol import (
     APPROVAL_SCOPES,
     RESOURCE_METHODS,
@@ -32,7 +31,7 @@ from . import (
     settings,
     validation,
 )
-from .resources import interaction
+from .resources import interaction, session_grants
 from .run_work import cancel_background_task, list_run_work
 from .state import (
     state_accounts,

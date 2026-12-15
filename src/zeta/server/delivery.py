@@ -8,11 +8,17 @@ import json
 import logging
 import secrets
 from collections.abc import Callable, Coroutine, Mapping
+from contextlib import nullcontext
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any
 
-from ..core.delivery_tool_policy import PolicyError, PolicyRequest, PolicyRevision
+from ..core.delivery_tool_policy import (
+    CausalToolPolicyOwner,
+    PolicyError,
+    PolicyRequest,
+    PolicyRevision,
+)
 from ..core.store._client_delivery import (
     DeliveryDropReason,
     tag_client_delivery,
@@ -63,16 +69,16 @@ class DeliveryRequests:
         # orders every busy check and turn start (send, steer acceptance, and
         # the end-of-turn decision in continue_after_turn) so only one wins.
         self._turn_guard = asyncio.Lock()
-        self._published_policy: tuple[int, PolicyRevision] | None = None
+        self._published_policy: tuple[int, CausalToolPolicyOwner] | None = None
 
     def active_policy(self) -> PolicyRevision | None:
         published = self._published_policy
         if (
             published is not None
             and published[0] == self._control._turn_generation
-            and published[1].root_session_id == self._control.runtime.session_id
+            and published[1].current.root_session_id == self._control.runtime.session_id
         ):
-            return published[1]
+            return published[1].current
         return None
 
     # Each request runs as one completion that owns the request's session use:
@@ -108,7 +114,8 @@ class DeliveryRequests:
         request = _policy_request(params, features)
         control = self._control
         runtime = control.runtime
-        if runtime.loop is None or runtime.opened is None:
+        loop = runtime.loop
+        if loop is None or runtime.opened is None:
             raise ProtocolError(ErrorDescriptor.NO_ACTIVE_SESSION, "no active session")
         delivery_id = self._delivery_id(params, features)
         context = _host_context(params, features)
@@ -174,12 +181,13 @@ class DeliveryRequests:
         )
 
         def start() -> None:
-            if published_policy is not None:
-                self._published_policy = (control._turn_generation + 1, published_policy)
-            control.start_turn(
-                value.text, origin=value.origin, user_message=message,
-                persist_user_message=False, allow_assistant_reset="assistant_reset" in features,
-            )
+            binding = CausalToolPolicyOwner(published_policy) if published_policy is not None else None
+            self._published_policy = (control._turn_generation + 1, binding) if binding is not None else None
+            with (loop.tool_registry.delivery_turn(binding) if binding is not None else nullcontext()):
+                control.start_turn(
+                    value.text, origin=value.origin, user_message=message,
+                    persist_user_message=False, allow_assistant_reset="assistant_reset" in features,
+                )
 
         await _deliver_after_commit(
             lambda: control.user_message(
@@ -346,9 +354,9 @@ class DeliveryRequests:
                 accepted_message=message, policy=policy,
                 digest=digest if policy is not None or _POLICY_FEATURE in features else None,
             )
-            if published_policy is not None:
-                assert generation is not None
-                self._published_policy = (generation, published_policy)
+            if published_policy is not None and request is not None:
+                assert self._published_policy is not None and self._published_policy[0] == generation
+                self._published_policy[1].publish(published_policy)
             loop.steer(tag_client_delivery(message, delivery_id))
 
         await _deliver_after_commit(

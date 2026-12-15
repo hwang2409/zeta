@@ -9,10 +9,12 @@ from contextlib import asynccontextmanager
 import pytest
 
 from tests.support.branch_reads import resident_entries
-from tests.support.owned import hang_guard
+from tests.support.owned import await_or_fail, hang_guard
 from tests.support.serve_close import close_serve
 from tests.support.server_client import request
 from tests.support.sockets import short_socket_path
+from zeta.core.abort import AbortSignal
+from zeta.core.approval import ApprovalPolicy
 from zeta.core.store import ConversationStore
 from zeta.core.store._rows import ResidentRows
 from zeta.protocol.types import (
@@ -21,6 +23,8 @@ from zeta.protocol.types import (
     StreamEvent,
     StreamEventType,
     TextContent,
+    ToolCall,
+    ToolUseContent,
 )
 from zeta.providers.completion import owned_completion
 from zeta.server import ZetaServer
@@ -389,6 +393,295 @@ async def test_epoch_17_home_stays_legacy_until_advanced(tmp_path):
 @pytest.mark.platform
 def test_epoch_17_writer_refuses_epoch_18_home(tmp_path):
     advance(tmp_path, expected_epoch=0, target_epoch=17)
-    advance(tmp_path, expected_epoch=17)
+    advance(tmp_path, expected_epoch=17, target_epoch=18)
     with pytest.raises(StorageFormatError, match="stored format 18 is newer than writer capability 17"):
         open_writer(tmp_path, capability=17).close()
+
+
+@pytest.mark.asyncio
+async def test_provider_schema_is_exact_and_independent_send_restores_base(tmp_path, monkeypatch):
+    observed = []
+    original = Backend.complete.__wrapped__
+
+    @owned_completion
+    async def complete(self, messages, tool_schemas):
+        observed.append({schema["name"] for schema in tool_schemas})
+        async for event in original(self, messages, tool_schemas):
+            yield event
+
+    monkeypatch.setattr(Backend, "complete", complete)
+    async with serve(tmp_path) as (rpc, control, backend):
+        response, _ = await rpc("send", text="root", delivery_tool_policy={"tools": ["read", "task"]})
+        assert "result" in response
+        await asyncio.wait_for(backend.started.wait(), hang_guard(10))
+        assert observed == [{"read"}]
+        backend.release.set()
+        await asyncio.wait_for(asyncio.shield(control._turn_task), hang_guard(10))
+        response, _ = await rpc("send", text="independent")
+        assert "result" in response
+        await asyncio.wait_for(asyncio.shield(control._turn_task), hang_guard(10))
+        assert "bash" in observed[-1]
+
+
+@pytest.mark.platform
+def test_epoch_18_writer_refuses_child_policy_home(tmp_path):
+    advance(tmp_path, expected_epoch=0, target_epoch=18)
+    advance(tmp_path, expected_epoch=18, target_epoch=19)
+    with pytest.raises(StorageFormatError, match="stored format 19 is newer than writer capability 18"):
+        open_writer(tmp_path, capability=18)
+
+
+@asynccontextmanager
+async def dispatch_probe(home, monkeypatch, policy, run):
+    """Exercise a dispatch inside the actual negotiated root turn task."""
+    async with serve(home) as (rpc, control, _backend):
+        results = asyncio.get_running_loop().create_future()
+        registry = control.runtime.loop.tool_registry
+
+        @owned_completion
+        async def complete(self, messages, tool_schemas):
+            if not results.done():
+                try:
+                    results.set_result(await run(registry, tool_schemas))
+                except Exception as exc:  # noqa: BLE001 - relay probe failure to the test
+                    results.set_exception(exc)
+            yield StreamEvent(StreamEventType.MESSAGE_END, message=Message(
+                MessageRole.ASSISTANT, [TextContent("done")],
+            ))
+
+        monkeypatch.setattr(Backend, "complete", complete)
+        response, _ = await rpc("send", text="root", delivery_tool_policy=policy)
+        assert "result" in response
+        yield rpc, control, results
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["ask", "deny"])
+async def test_approval_floor_preserves_base_deny_and_no_approval(tmp_path, monkeypatch, mode):
+    asked = []
+    invoked = []
+
+    async def run(registry, schemas):
+        policy = ApprovalPolicy(default="allow", always_allow=("needs",), always_deny=("blocked",))
+        policy.bind_store(control.runtime.opened.store)
+        def handler(name):
+            return lambda args: invoked.append(name) or name
+        for name in ("needs", "blocked", "free"):
+            registry.register(name, handler(name), requires_approval=name != "free")
+        registry.set_approval_policy(policy)
+        results = []
+        for name in ("needs", "blocked", "free"):
+            def event(kind, name=name):
+                if kind == "approval_start":
+                    asked.append(name)
+                    control.runtime.opened.store.resolve_approval(name, "allow")
+            results.append(await registry.execute(ToolCall(name, name, {}), _lifecycle_sink=event))
+        return [result.get("isError", False) for result in results]
+
+    async with dispatch_probe(tmp_path, monkeypatch, {"approval_mode": mode}, run) as (_, control, results):
+        errors = await await_or_fail(results, what="registry dispatch results")
+        assert asked == (["needs"] if mode == "ask" else [])
+        assert invoked == (["needs", "free"] if mode == "ask" else ["free"])
+        assert errors == [mode == "deny", True, False]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("boundary", ["approval", "hook", "handler-task", "inline-span"])
+async def test_steer_revokes_not_started_work(tmp_path, monkeypatch, boundary):
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    invoked = []
+    from zeta.runtime import execution
+
+    # test-contract: pause inside the newly scheduled task before handler entry
+    if boundary == "handler-task":
+        original = execution._invoke_then_close
+
+        async def invoke(*args, **kwargs):
+            entered.set()
+            await await_or_fail(release.wait(), what="steer before handler task enters")
+            return await original(*args, **kwargs)
+
+        # test-contract: seam suspend the already-queued handler task before invocation.
+        monkeypatch.setattr(execution, "_invoke_then_close", invoke)
+
+    async def run(registry, schemas):
+        store = control.runtime.opened.store
+        policy = ApprovalPolicy(default="ask" if boundary == "approval" else "allow")
+        policy.bind_store(store)
+        registry.set_approval_policy(policy)
+        name = "bash" if boundary == "inline-span" else "probe"
+        registry.register(name, lambda args: invoked.append(args) or "ran")
+
+        def event(kind):
+            if kind == "approval_start":
+                entered.set()
+
+        async def hook(name, args):
+            entered.set()
+            await await_or_fail(release.wait(), what="steer during hook")
+            return True
+
+        if boundary == "hook":
+            registry.set_pre_execute_hook(hook)
+        if boundary == "inline-span":
+            prepared = await registry.prepare_inline_shell_batch(
+                ("one", "two"), timeout=10, output_limit=100, abort_signal=AbortSignal(),
+                lifecycle=lambda *_: None, host_environment={},
+            )
+            assert callable(prepared), prepared
+            entered.set()
+            await await_or_fail(release.wait(), what="steer before inline spans")
+            return await prepared(10)
+        return await registry.execute(ToolCall("probe", name, {}), _lifecycle_sink=event)
+
+    async with dispatch_probe(tmp_path, monkeypatch, {"tools": ["probe", "bash"]}, run) as (rpc, control, results):
+        try:
+            await await_or_fail(entered.wait(), what="dispatch reached race seam")
+            # An approval-only steer leaves the exact capability in the set.
+            response, _ = await rpc("steer", text="narrow", delivery_tool_policy={"approval_mode": "deny"})
+            assert "result" in response, response
+            if boundary == "approval":
+                control.runtime.opened.store.resolve_approval("probe", "allow")
+            release.set()
+            result = await await_or_fail(results, what="revoked dispatch result")
+            assert not invoked
+            assert result.get("isError"), result
+        finally:
+            release.set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.platform
+async def test_bound_external_spawn_refuses_before_selection_or_publication(tmp_path, monkeypatch):
+    from zeta.agent import runner
+
+    profiles = tmp_path / "agents"
+    profiles.mkdir()
+    (profiles / "external-fixture.md").write_text(
+        "---\nname: external-fixture\ndescription: offline profile\nharness: agy\n---\nOffline fixture.\n"
+    )
+    selected = []
+
+    async def select(*args, **kwargs):
+        selected.append(True)
+        raise ValueError("offline fixture must not select")
+
+    monkeypatch.setattr(runner._ExternalChild, "select", select)
+
+    async def run(registry, schemas):
+        loop = control.runtime.loop
+        args = {"preset": "external-fixture", "prompt": "work", "description": "work", "background": True, "model": "gemini-4-neon-high"}
+        before = set(loop.store.session_dir.glob("agents/*"))
+        result = await runner.run_agent_tool(
+            loop, ToolCall("external", "agent", args), args, AbortSignal(),
+            None, runner.validated_tool_result, str,
+        )
+        assert set(loop.store.session_dir.glob("agents/*")) == before
+        assert not loop.store.agent_children()
+        return result
+
+    async with dispatch_probe(tmp_path, monkeypatch, {"tools": ["agent"]}, run) as (_, control, results):
+        result = await await_or_fail(results, what="external spawn refusal")
+        assert not selected
+        assert result.get("structuredContent", {}).get("error_code") == "delivery_tool_policy_external_harness", result
+        assert result["content"][0]["text"] == "the external harness cannot be governed by delivery tool policy"
+
+
+@pytest.mark.asyncio
+async def test_child_clone_keeps_live_cause_after_steer(tmp_path, monkeypatch):
+    ready = asyncio.Event()
+    proceed = asyncio.Event()
+    observed = []
+
+    async def run(registry, schemas):
+        store = await asyncio.to_thread(ConversationStore, tmp_path / "clone", cwd=tmp_path)
+        try:
+            child = registry.clone_for_session(store)
+            try:
+                observed.append({schema["name"] for schema in child.schemas})
+                ready.set()
+                await await_or_fail(proceed.wait(), what="root publishes a narrower revision")
+                return {schema["name"] for schema in child.schemas}
+            finally:
+                await child.close()
+        finally:
+            await asyncio.to_thread(store.close)
+
+    async with dispatch_probe(tmp_path, monkeypatch, {"tools": ["bash", "read"]}, run) as (rpc, _, results):
+        try:
+            waiter = asyncio.create_task(await_or_fail(ready.wait(), what="native registry clone is ready"))
+            try:
+                finished, _ = await asyncio.wait({waiter, results}, timeout=hang_guard(10), return_when=asyncio.FIRST_COMPLETED)
+                if results in finished:
+                    results.result()
+                assert waiter in finished, "native registry clone did not become ready"
+            finally:
+                waiter.cancel()
+            assert observed == [{"bash", "read"}]
+            response, _ = await rpc("steer", text="narrow", delivery_tool_policy={"tools": ["read"]})
+            assert "result" in response, response
+        finally:
+            proceed.set()
+        assert await await_or_fail(results, what="clone observes live steer") == {"read"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.platform
+@pytest.mark.parametrize("selected", [["read"], ["code"], ["code", "read"]])
+async def test_code_wrapper_and_nested_call_need_separate_atoms(tmp_path, monkeypatch, selected):
+    (tmp_path / "sentinel.txt").write_text("slice-three-visible")
+    script = 'try { output((await tools.read({path: "SENTINEL_PATH"})).content); } catch (e) { output(String(e)); }'
+    outer = ToolCall("policy-code", "code", {"script": script.replace("SENTINEL_PATH", str(tmp_path / "sentinel.txt"))})
+
+    @owned_completion
+    async def complete(self, messages, tool_schemas):
+        self.calls += 1
+        content = [ToolUseContent(outer)] if self.calls == 1 else [TextContent("done")]
+        yield StreamEvent(StreamEventType.MESSAGE_END, message=Message(MessageRole.ASSISTANT, content))
+
+    monkeypatch.setattr(Backend, "complete", complete)
+    async with serve(tmp_path) as (rpc, control, _backend):
+        policy = ApprovalPolicy(default="allow")
+        policy.bind_store(control.runtime.opened.store)
+        control.runtime.loop.tool_registry.set_approval_policy(policy)
+        reply, _ = await rpc("send", text="test the code wrapper", delivery_tool_policy={"tools": selected})
+        assert "result" in reply
+        # test-contract: seam wait for the real provider and nested dispatch pipeline.
+        await await_or_fail(asyncio.shield(control._turn_task), what="code tool dispatch completed")
+        result = control.runtime.opened.store.tool_result(outer.id)
+        assert result is not None
+        assert result.is_error == ("code" not in selected)
+        if "code" in selected:
+            assert ("slice-three-visible" in result.content) == ("read" in selected)
+
+
+@pytest.mark.asyncio
+async def test_action_schema_and_dispatch_intersect_private_and_public(tmp_path, monkeypatch):
+    from tests.test_action_policy import _registry
+
+    async def run(registry, schemas):
+        probe = _registry(tmp_path / "action", tool_deny=("task(kill)",))
+        try:
+            # Bind the real accepted cause to a registry with a known private deny.
+            bind = getattr(probe, "delivery_turn", None)
+            from contextlib import nullcontext
+            with bind(registry.delivery_policy) if bind is not None else nullcontext():
+                private = _registry(tmp_path / "snapshot")
+                try:
+                    current, = probe.schemas
+                    supplied, = probe.allowed_schemas(private.schemas)
+                    rejected = await probe.execute(ToolCall("bad", "task", {"action": "start", "command": "unused"}))
+                    allowed = await probe.execute(ToolCall("ok", "task", {"action": "output", "task_id": "fixture"}))
+                    return [item["parameters"]["properties"]["action"]["enum"] for item in (current, supplied)], rejected, allowed
+                finally:
+                    await private.close()
+        finally:
+            await probe.close()
+
+    selection = {"tools": ["task", "task(output)", "task(kill)"]}
+    async with dispatch_probe(tmp_path, monkeypatch, selection, run) as (_, _, results):
+        actions, denied, allowed = await await_or_fail(results, what="exact action registry dispatch")
+        assert actions == [["output"], ["output"]]
+        assert denied.get("isError")
+        assert not allowed.get("isError")

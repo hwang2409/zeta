@@ -233,9 +233,11 @@ class MCPSession:
         if mount is None:
             return
         mcp_prefixes = tuple(tool_prefix(name) for name in mount.configs)
+        with self.tool_registry.delivery_turn(None):
+            registry_schemas = self.tool_registry.schemas
         current_mcp = [
             schema
-            for schema in self.tool_registry.schemas
+            for schema in registry_schemas
             if isinstance(schema.get("name"), str)
             and schema["name"].startswith(mcp_prefixes)
         ]
@@ -245,7 +247,7 @@ class MCPSession:
             if isinstance(schema.get("name"), str)
         }
         if not self._provided_tool_schemas:
-            schemas = tuple(self.tool_registry.schemas)
+            schemas = tuple(registry_schemas)
         else:
             names_to_replace = self._mcp_schema_names | current_names
             schemas = tuple(

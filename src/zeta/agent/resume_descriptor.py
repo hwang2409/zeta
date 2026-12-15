@@ -2,13 +2,44 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
+from ..core.delivery_tool_policy import PolicyRevision
 from ..protocol.types import bounded_child_harness
 from ..storage_format import ACCEPTED_KEY_SETS, CLOSED_VARIANTS
 from .presets import AgentPreset, valid_max_turns
 
+if TYPE_CHECKING:
+    from ..acp._child import _ExternalChild
+    from ..providers.completion import CompletionBackend
+    from ..runtime.loop.agent import AgentLoop
+
+
+def child_resume_descriptor(
+    loop: AgentLoop, external: _ExternalChild | None, backend: CompletionBackend | None,
+    preset: AgentPreset, requested_model: str | None, model: str | None,
+    requested_max_turns: object, effective_max_turns: int | None, depth: int, cwd: str,
+    description: str, *, background: bool, follow_up: bool, explicit_finish: bool,
+    selected_accounts: Mapping[str, object],
+) -> dict[str, Any] | None:
+    if external is not None:
+        return external.resume_descriptor(cwd, description, depth, effective_max_turns)
+    binding = loop.tool_registry.delivery_policy
+    if not background or not loop.store.child_recovery_enabled or (
+        binding is not None and not loop.store.child_delivery_policy_enabled
+    ):
+        return None
+    return {
+        "preset": preset_snapshot(preset), "requested_model": requested_model,
+        "model": model, "provider": getattr(backend, "provider", None) or "unconfigured",
+        "requested_max_turns": requested_max_turns, "effective_max_turns": effective_max_turns,
+        "depth": depth, "cwd": cwd, "description": description, "background": background,
+        "follow_up": follow_up, "explicit_finish": explicit_finish, "account_pins": "selected",
+        "selected_accounts": {name: str(account) for name, account in selected_accounts.items()},
+        **({"delivery_tool_policy": binding.current.to_stored()} if binding is not None else {}),
+    }
 
 def preset_snapshot(preset: AgentPreset) -> dict[str, Any]:
     return {
@@ -38,6 +69,10 @@ def validate_child_resume(value: object) -> None:
         if not valid:
             raise ValueError("invalid child resume descriptor")
 
+    if type(value) is dict and "delivery_tool_policy" in value:
+        binding_fields = ACCEPTED_KEY_SETS["child_resume_policy_binding"]
+        PolicyRevision.from_stored(value["delivery_tool_policy"])
+        value = {key: item for key, item in value.items() if key not in binding_fields}
     if type(value) is dict and "harness" in value:
         require(set(value) == ACCEPTED_KEY_SETS["external_child_resume"])
         require(bounded_child_harness(value["harness"]) is not None)
