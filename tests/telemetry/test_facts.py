@@ -1496,3 +1496,47 @@ async def test_settled_path_approval_terminal_at_receiver(source_projection, tmp
     assert {'kind': 'tool', 'identity': call.id} in [r['scalar'] for r in terminal['records']]
     detail, = [r['scalar'] for r in terminal['records'] if r['subtype'] == trigger]
     assert detail['binding'] == 'path'
+
+
+@pytest.mark.platform
+@pytest.mark.parametrize('reuse', [False, True])
+async def test_context_eviction_selected_plan_at_receiver(source_projection, reuse):
+    from tests.test_context_eviction import EmptyEvictionPolicy, text, tool_pair
+    from zeta.core.context import ContextAssembler
+    from zeta.core.store import ConversationStore
+    from zeta.protocol.types import (
+        MessageOrigin,
+        MessageRole,
+        TextContent,
+        with_message_origin,
+    )
+    from zeta.storage_format import advance
+
+    recorder, rows = source_projection
+    advance(recorder.home, expected_epoch=0)
+    with ConversationStore(recorder.home / 'sessions' / recorder.owner.source_session_id) as store:
+        policy = EmptyEvictionPolicy()
+        if reuse:
+            store.append_message(with_message_origin(text(MessageRole.USER, 'first request'), MessageOrigin.USER))
+            for message in tool_pair('read', 'large-result', 'large output ' * 1500):
+                store.append_message(message)
+            store.append_message(text(MessageRole.ASSISTANT, 'Read result consumed.'))
+        store.append_message(with_message_origin(text(MessageRole.USER, 'latest request'), MessageOrigin.USER))
+        assembler = ContextAssembler(store, token_budget=700, retained_tail=1, compaction_policy=policy)
+        assembler.capture_recorder = recorder
+        if reuse:
+            first = await assembler.assemble_context()
+            marker_count = store.compaction_marker_count()
+            assert marker_count == 1
+            rows()
+        final = await assembler.assemble_context(force=True)
+        assert store.compaction_marker_count() == int(reuse)
+        assert policy.calls == 0
+        if reuse:
+            assert final.messages == first.messages
+        else:
+            assert len(final.messages) == 1
+            assert final.messages[0].content == [TextContent('latest request')]
+    trigger = 'eviction_reused' if reuse else 'eviction_fallback'
+    decision, = [r['scalar'] for row in rows() for r in row['records'] if r['subtype'] == trigger]
+    assert decision['after'] == (final.token_count if reuse else None)
