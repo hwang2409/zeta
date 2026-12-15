@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+from ..core.delivery_tool_policy import PolicyRevision
 from ..protocol.types import bounded_child_harness
 from ..storage_format import ACCEPTED_KEY_SETS, CLOSED_VARIANTS
 from .presets import AgentPreset, valid_max_turns
@@ -38,6 +39,9 @@ def validate_child_resume(value: object) -> None:
         if not valid:
             raise ValueError("invalid child resume descriptor")
 
+    if type(value) is dict and "delivery_tool_policy" in value:
+        PolicyRevision.from_stored(value["delivery_tool_policy"])
+        value = {key: item for key, item in value.items() if key != "delivery_tool_policy"}
     if type(value) is dict and "harness" in value:
         require(set(value) == ACCEPTED_KEY_SETS["external_child_resume"])
         require(bounded_child_harness(value["harness"]) is not None)

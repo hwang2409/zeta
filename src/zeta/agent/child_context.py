@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
 from ..accounts import AccountCredentialLockTimeoutError
+from ..core.delivery_tool_policy import EXTERNAL_HARNESS_CODE, EXTERNAL_HARNESS_MESSAGE
 from ..core.project_context import (
     ProjectContext,
     discover_project,
@@ -51,6 +52,14 @@ if TYPE_CHECKING:
 
 async def external_spawn_refusal(loop: AgentLoop, *, controller: bool) -> dict[str, object] | None:
     """Refuse a harness before selecting it, using the caller's error shape."""
+    if loop.tool_registry.delivery_policy is not None:
+        if controller:
+            raise ChildControlError(EXTERNAL_HARNESS_CODE, detail=EXTERNAL_HARNESS_MESSAGE)
+        return {
+            "content": [{"type": "text", "text": EXTERNAL_HARNESS_MESSAGE}],
+            "isError": True,
+            "structuredContent": {"error_code": EXTERNAL_HARNESS_CODE},
+        }
     try:
         await loop.check_external_child_budget()
     except ExternalHarnessBudgetRefusal as exc:

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import copy
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from fnmatch import fnmatchcase
 from typing import Any, Protocol
@@ -168,33 +168,7 @@ class ToolPolicy:
     def filter_schema(self, schema: Mapping[str, Any]) -> dict[str, Any] | None:
         """Copy a schema and narrow its root ``action.enum`` when present."""
 
-        name = schema.get("name")
-        if not isinstance(name, str):
-            return None
-        parameters = schema.get("parameters")
-        action_values: list[str] | None = None
-        if isinstance(parameters, Mapping):
-            properties = parameters.get("properties")
-            if isinstance(properties, Mapping):
-                action_schema = properties.get("action")
-                if isinstance(action_schema, Mapping):
-                    enum = action_schema.get("enum")
-                    if isinstance(enum, list) and all(
-                        isinstance(value, str) for value in enum
-                    ):
-                        action_values = enum
-        if action_values is None:
-            return copy.deepcopy(schema) if self.allows_tool(name) else None
-        allowed = [
-            action
-            for action in action_values
-            if self._allows_capability(name, action)
-        ]
-        if not allowed:
-            return None
-        filtered = copy.deepcopy(schema)
-        filtered["parameters"]["properties"]["action"]["enum"] = allowed
-        return filtered
+        return filter_tool_schema(schema, self._allows_capability)
 
     def allows_mcp_server(self, server: str) -> bool:
         """Return whether a server namespace can contain an allowed tool."""
@@ -277,3 +251,35 @@ def _pattern_may_match_namespace(pattern: str, prefix: str) -> bool:
         return pattern.startswith(prefix)
     fixed_prefix = pattern[:first_glob]
     return prefix.startswith(fixed_prefix) or fixed_prefix.startswith(prefix)
+
+
+def filter_tool_schema(
+    schema: Mapping[str, Any], allows: Callable[[str, str | None], bool],
+) -> dict[str, Any] | None:
+    name = schema.get("name")
+    if not isinstance(name, str):
+        return None
+    parameters = schema.get("parameters")
+    action_values: list[str] | None = None
+    if isinstance(parameters, Mapping):
+        properties = parameters.get("properties")
+        if isinstance(properties, Mapping):
+            action_schema = properties.get("action")
+            if isinstance(action_schema, Mapping):
+                enum = action_schema.get("enum")
+                if isinstance(enum, list) and all(
+                    isinstance(value, str) for value in enum
+                ):
+                    action_values = enum
+    if action_values is None:
+        return copy.deepcopy(schema) if allows(name, None) else None
+    allowed = [
+        action
+        for action in action_values
+        if allows(name, action)
+    ]
+    if not allowed:
+        return None
+    filtered = copy.deepcopy(schema)
+    filtered["parameters"]["properties"]["action"]["enum"] = allowed
+    return filtered

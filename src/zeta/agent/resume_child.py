@@ -13,10 +13,16 @@ from ..acp._child import _ExternalChild
 from ..core.abort import AbortSignal
 from ..core.checkpoints import _now
 from ..core.child_lifecycle import resolve_recorded_child_model
+from ..core.delivery_tool_policy import (
+    EXTERNAL_HARNESS_CODE,
+    EXTERNAL_HARNESS_MESSAGE,
+    PolicyRevision,
+)
 from ..core.session_tree_budget import ExternalHarnessBudgetRefusal
 from ..core.store._async_writes import (
     _CheckpointExternalChildCommand,
     _ChildActivityCommand,
+    _ChildSuspensionCommand,
     _CloseChildApprovalHistoryCommand,
     _RepairChildInterruptionCommand,
     _SelectChildAccountsCommand,
@@ -103,6 +109,21 @@ async def _resume_child(
     saved = marker["resume"]
     if "harness" in saved:
         await _resume_external_child(parent, marker, store, retained)
+        return
+    lower_bound = saved.get("delivery_tool_policy")
+    binding = parent.tool_registry.delivery_policy
+    if lower_bound is not None:
+        required = PolicyRevision.from_stored(lower_bound)
+        current = binding.current if binding is not None else None
+        if current is None or not current.covers(required):
+            # A saved lower bound is not proof of latest. Cold reconstruction
+            # belongs to the durable causal owner in the deferred-consumer slice.
+            await store._commit_storage_command(_ChildSuspensionCommand(
+                blocked="latest delivery tool policy is unavailable",
+            ))
+            return
+    elif binding is not None:
+        # Do not reparent an unrelated recovery into a foreground cause.
         return
     preset = restore_preset(saved["preset"])
     tool_call = ToolCall.from_dict(marker["tool_call"])
@@ -288,6 +309,11 @@ async def _resume_external_child(
     activation = asyncio.Event()
     installed = False
     try:
+        if "delivery_tool_policy" in saved:
+            await flow.initialize()
+            tree.conversation_channel.register_delivery_flow(run_id, flow)
+            await fail(EXTERNAL_HARNESS_MESSAGE, code=EXTERNAL_HARNESS_CODE)
+            return
         try:
             await parent.check_external_child_budget()
         except ExternalHarnessBudgetRefusal as exc:
