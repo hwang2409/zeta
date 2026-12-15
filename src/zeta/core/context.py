@@ -1291,9 +1291,9 @@ class ContextAssembler(ContextMarkerMixin):
         if truncated is None:
             return None
         context = self._save(truncated, False)
-        if truncated != messages:
+        if self.capture_recorder is not None and truncated != messages:
             decision(self.capture_recorder, Kind.CONTEXT, Decision.TOOL_RESULT_TRUNCATED,
-                     after=context.token_count)
+                     before=self._count(messages), after=context.token_count)
         return context
 
     def _raise_over_budget(

@@ -4241,3 +4241,35 @@ async def test_context_eviction_source_mirror(tmp_path):
             assert links == {'source': f'seq-{start}-{end}', 'target': marker.id}
         finally:
             store.close()
+
+
+@pytest.mark.platform
+@pytest.mark.asyncio
+async def test_tool_fit_source_mirror(tmp_path):
+    from tests.support.owned import hang_guard
+    from tests.telemetry.test_capture_v2 import _capture_env
+    from zeta.telemetry.attempt_output import _WRITER
+    from zeta.telemetry.receiver.reader import iter_operations
+
+    with _capture_env(tmp_path, use_default_socket=True) as env:
+        (env.telemetry_dir / 'home-id').write_text('a' * 32 + '\n')
+        store = ConversationStore(tmp_path / 'store')
+        try:
+            store.append_message(text(MessageRole.USER, 'old request'))
+            for message in tool_pair('bash', 'oversize-result', 'x' * 4000):
+                store.append_message(message)
+            assembler = ContextAssembler(store, token_budget=240, retained_tail=8)
+            assembler.capture_recorder = env.recorder
+            context = await assembler.assemble_context(emergency=True)
+            assert context.token_count <= 240
+            assert len(context.messages[-1].tool_result.content) < 4000
+            await asyncio.to_thread(lambda: _WRITER.submit(lambda: None).result(hang_guard()))
+            rows = await asyncio.to_thread(iter_operations, env.home, env.owner)
+            decisions = {r['subtype']: r['scalar'] for row in rows for r in row['records']
+                         if r['record_kind'] == 'decision'}
+            required = decisions['compaction_required']
+            fit = decisions['tool_result_truncated']
+            assert fit['before'] == required['before'] > required['after'] == 240
+            assert fit['after'] == context.token_count
+        finally:
+            store.close()
