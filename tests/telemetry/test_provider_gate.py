@@ -80,6 +80,20 @@ async def test_provider_source_mirror_at_reader(case, expected, tmp_path):
         terminal_codes = [record['scalar']['terminal_code'] for row in attempts
                           for record in row['records'] if record['record_kind'] == 'terminal']
         assert terminal_codes == expected
+        previous = None
+        for index, row in enumerate(attempts):
+            records = row['records']
+            links = {record['subtype']: record['scalar']['identity']
+                     for record in records if record['record_kind'] == 'link'}
+            replay = [record['scalar'] for record in records if record['subtype'] == 'replay']
+            if index == 0:
+                assert replay == []
+                assert 'predecessor' not in links
+            else:
+                assert links['predecessor'] == previous
+                detail, = replay
+                assert detail['assistant_reset'] is False
+            previous = links['attempt']
 
 
 @pytest.mark.parametrize(('case', 'scalar_key', 'count', 'size'), [

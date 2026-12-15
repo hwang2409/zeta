@@ -241,7 +241,7 @@ def observe_final_body(
             operation.version(fact)
         if previous is not None:
             operation.link(LinkFact('predecessor', previous))
-            operation.decision(DecisionFact(Decision.REPLAY))
+            operation.decision(DecisionFact(Decision.REPLAY, assistant_reset=reset))
             if output is not None:
                 output.observe("replay", {"previous_attempt": previous, "assistant_reset": reset})
         if on_body_only_attempt is not None:

@@ -249,6 +249,7 @@ class DecisionFact:
     child_refusal: ChildRefusalClass | None = None
     resume_branch: ResumeBranch | None = None
     resume_notice: ResumeNotice | None = None
+    assistant_reset: bool | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -369,7 +370,7 @@ def validate(fact: Scalar) -> None:
             )):
                 raise ValueError('invalid owner transition')
             number(observed)
-        case DecisionFact(trigger, before, after, retry, delay, code, binding, scope, child_refusal, resume_branch, resume_notice):
+        case DecisionFact(trigger, before, after, retry, delay, code, binding, scope, child_refusal, resume_branch, resume_notice, assistant_reset):
             if not isinstance(trigger, Decision):
                 raise TypeError('unknown decision')
             for value in (before, after):
@@ -394,6 +395,8 @@ def validate(fact: Scalar) -> None:
                 or (resume_notice is not None and not isinstance(resume_notice, ResumeNotice))
             ):
                 raise ValueError('invalid resume detail')
+            if assistant_reset is not None and (trigger is not Decision.REPLAY or type(assistant_reset) is not bool):
+                raise ValueError('invalid replay reset detail')
         case PhaseFact(name, start, end):
             if name not in ('dispatch', 'wait', 'execute', 'chunk', 'map', 'reduce', 'fallback', 'cleanup'):
                 raise ValueError('unknown phase')
@@ -513,7 +516,8 @@ def validate_member(kind: Kind, fact: Scalar, offset: int, started: int) -> None
         if (fact.retry_reason is not None and kind not in {Kind.MODEL, Kind.ATTEMPT}
                 or fact.binding is not None and kind is not Kind.APPROVAL
                 or fact.child_refusal is not None and kind is not Kind.CHILD
-                or fact.resume_branch is not None and kind is not Kind.SESSION):
+                or fact.resume_branch is not None and kind is not Kind.SESSION
+                or fact.assistant_reset is not None and kind is not Kind.ATTEMPT):
             raise ValueError('illegal decision detail family')
         if fact.trigger not in legal:
             raise ValueError('illegal decision family')
