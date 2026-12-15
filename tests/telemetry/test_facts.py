@@ -1047,3 +1047,39 @@ async def test_approval_bound_rule_at_receiver(source_projection, tmp_path, bind
     assert (detail['trigger'], detail['binding'], detail['scope'], row['terminal_kind']) == (
         trigger, str(capability.binding), scope, terminal,
     )
+
+
+@pytest.mark.platform
+@pytest.mark.parametrize(('default', 'terminal'), [('deny', 'refused'), ('ask', 'ask_required'), ('allow', 'authorized')])
+@pytest.mark.parametrize('tool', ['read', 'bash', 'delegated', 'demo'])
+async def test_selected_approval_default_at_receiver(source_projection, tmp_path, default, terminal, tool):
+    from zeta.core.approval import ApprovalDecision, ApprovalPolicy
+    from zeta.skills import SkillCatalog
+    from zeta.tools import ToolRegistry
+    from zeta.tools._action_metadata import ApprovalBinding, ResolvedCapability
+
+    recorder, rows = source_projection
+    registry = ToolRegistry(tmp_path, skill_catalog=SkillCatalog.empty())
+    policy = ApprovalPolicy(default=ApprovalDecision(default))
+    policy.capture_recorder = recorder
+    try:
+        if tool == 'read':
+            capability = registry.resolve_call(tool, {'path': str(tmp_path / 'notes.txt')})
+        elif tool == 'bash':
+            capability = registry.resolve_call(tool, {'command': 'printf hello'})
+        else:
+            capability = ResolvedCapability(tool, None, True, None, None,
+                                            ApprovalBinding.CWD if tool == 'delegated' else ApprovalBinding.NONE, None)
+        if tool == 'delegated':
+            # test-contract: seam observe the default selected by delegated authorization.
+            product = policy._evaluate_capability(capability, str(tmp_path), str(tmp_path), True).decision
+        else:
+            product = policy.decide(capability)
+        assert product is ApprovalDecision(default)
+    finally:
+        await registry.close()
+    row, = rows()
+    detail, = [record['scalar'] for record in row['records'] if record['record_kind'] == 'decision']
+    assert (detail['trigger'], detail['binding'], detail['scope'], row['terminal_kind']) == (
+        'default_policy', str(capability.binding), 'unscoped', terminal,
+    )
