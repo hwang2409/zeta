@@ -406,7 +406,8 @@ class CaptureServer:
                 raise ControlRefused("content_invalid") from exc
             if self._fault_hook is not None:
                 self._fault_hook("before_fact_commit", {"operation_id": batch.operation_id})
-            self._writer.commit_facts(batch)
+            if (reason := self._writer.commit_facts(batch)) is not None:
+                raise ControlRefused(reason)
             if self._fault_hook is not None:
                 self._fault_hook("after_fact_commit_before_ack", {"operation_id": batch.operation_id})
         finally:

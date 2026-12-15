@@ -732,8 +732,8 @@ class Writer:
     def commit_output(self, item: content.Output) -> None:
         self._request_control(item, timeout=4)
 
-    def commit_facts(self, batch: FactBatch) -> None:
-        self._request_control(batch, timeout=4)
+    def commit_facts(self, batch: FactBatch) -> str | None:
+        return self._request_control(batch, timeout=4)
 
     def capture_control(self, request: control.Request) -> dict:
         """Execute a safe control operation through the same SQLite writer mailbox."""
@@ -913,7 +913,7 @@ class Writer:
                 outcome = exc
         reply(outcome)
 
-    def _commit_facts(self, batch: FactBatch) -> None:
+    def _commit_facts(self, batch: FactBatch) -> str | None:
         now = self._clock_ns()
         result = facts.commit(self._connection, self._home, batch, now - RAW_DAYS * DAY_NS,
                               admits_raw=self._capacity.admits_raw)
@@ -924,6 +924,7 @@ class Writer:
         self._observe_layout()
         self._update_sql_meta(now)
         self._capacity.sample("commit")
+        return result
 
     def _commit_content(self, item: content.Observation | content.Output) -> None:
         now_ns = self._clock_ns()

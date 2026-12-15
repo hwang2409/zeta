@@ -89,6 +89,7 @@ def test_home_owner_cannot_open_model_operation(operation):
 
 @pytest.mark.platform
 @pytest.mark.parametrize(('fault_stage', 'fault_at'), [
+    ('before_fact_commit', 1),
     ('before_fact_commit', 2),
     ('after_fact_commit_before_ack', 2),
     ('after_fact_commit_before_ack', 1),
@@ -97,6 +98,7 @@ def test_lost_ack_orders_queued_facts_after_receiver_receipt(operation, fault_st
     from tests.support.owned import hang_guard
     from tests.support.sockets import short_socket_path
     from zeta.telemetry.attempt_output import _WRITER
+    from zeta.telemetry.health import Counts, Reason
     from zeta.telemetry.receiver.capture import CaptureServer
     from zeta.telemetry.recorder import ObservationRecorder
 
@@ -114,7 +116,8 @@ def test_lost_ack_orders_queued_facts_after_receiver_receipt(operation, fault_st
                 sent_fault = True
                 raise EOFError('dropped receipt')
 
-    writer = store.Writer(path / 'telemetry.sqlite3')
+    counts = Counts()
+    writer = store.Writer(path / 'telemetry.sqlite3', counts=counts)
     writer.start()
     server = CaptureServer(path, writer, home=home, socket_path=socket_path, fault_hook=fault)
     try:
@@ -125,6 +128,11 @@ def test_lost_ack_orders_queued_facts_after_receiver_receipt(operation, fault_st
         handle.finish(facts.OperationOutcome(facts.Kind.MODEL, facts.Result.SUCCESS))
         _WRITER.submit(lambda: None).result(timeout=hang_guard(10))
         assert sent_fault
+        if (fault_stage, fault_at) == ('before_fact_commit', 1):
+            assert iter_operations(home, opening.owner) == []
+            assert observed_batches == 2  # opening and one report, no orphan facts
+            assert [row['count'] for row in counts.view() if row['reason'] == Reason.FACTS_EXPIRED_REPORT] == [1]
+            return
         page, = iter_operations(home, opening.owner)
         middle = 'decision' if fault_stage == 'after_fact_commit_before_ack' else 'loss'
         assert [row['record_kind'] for row in page['records']] == ['open', middle, 'terminal']

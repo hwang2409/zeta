@@ -49,6 +49,8 @@ def _anchor(pid: int) -> Anchor:
     return Anchor(process_generation(), pid, (), wall, monotonic)
 
 
+_RECEIVER_COUNTED = {'facts_expired_report', 'facts_expired_record', 'facts_idempotence_conflict'}
+
 class OperationHandle:
     """No output lease between records; only the worker interprets receipts."""
 
@@ -160,6 +162,10 @@ class OperationHandle:
             if reason is None:
                 self._received = record.ordinal
                 return
+            if reason in _RECEIVER_COUNTED:
+                if reason != 'facts_idempotence_conflict':
+                    self._disable()
+                return
             if reason == 'receiver_unavailable' and self._on_unavailable is not None:
                 self._on_unavailable()
             else:
@@ -170,15 +176,22 @@ class OperationHandle:
                 report = replace(batch, record=None, uncertain=Uncertain(
                     self._received + 1, record.ordinal, record.offset_ns,
                 ))
-                if self._send(report) is None:
+                report_reason = self._send(report)
+                if report_reason is None:
                     self._received = record.ordinal
+                    return
+                if report_reason == 'facts_expired_report':
+                    self._disable()
                     return
         except (OSError, RuntimeError, ValueError, TypeError, KeyError):
             sender_for(self._home).count('content_invalid')
         if not record.ordinal:
-            with self._lock:
-                self._disabled = True
-                self._release()
+            self._disable()
+
+    def _disable(self) -> None:
+        with self._lock:
+            self._disabled = True
+            self._release()
 
     def _send(self, batch: Batch) -> str | None:
         return _exchange(self._home, self._socket, encode_frame(FrameType.FACT_BATCH, encode(batch)), tries=1)
