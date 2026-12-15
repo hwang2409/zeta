@@ -259,6 +259,7 @@ def test_scaled_32mib_normal_path_real_socket_worker_writer_reclaim_checkpoint_a
     owner = _make_owner(home, "session")
     recorder = ObservationRecorder.capture(home, "session")
     assert recorder is not None
+    (tdir / "home-id").write_text(HOME_ID + "\n")
     sock_path = short_socket_path(home, "cap32")
 
     snapshots: list[CapacitySnapshot] = []
@@ -439,6 +440,16 @@ def test_scaled_32mib_normal_path_real_socket_worker_writer_reclaim_checkpoint_a
                 assert db.execute(
                     "SELECT count(*) FROM content_attempts WHERE attempt_id='att-refused-1mib'",
                 ).fetchone()[0] == 0
+        from zeta.telemetry.owner import HomeOwner
+
+        reclaim = [row for row in reader.iter_operations(home, HomeOwner(HOME_ID))
+                   if row['operation_kind'] == 'reclaim']
+        decisions = [record['scalar'] for row in reclaim for record in row['records']
+                     if record['record_kind'] == 'decision']
+        triggers = [entry['trigger'] for entry in decisions]
+        assert triggers.index('capacity_refused') < triggers.index('reclaim') < triggers.index('resume')
+        assert any(entry['trigger'] == 'checkpoint' and entry['before'] is not None for entry in decisions)
+        assert next(entry['after'] for entry in decisions if entry['trigger'] == 'resume') < low
     finally:
         release_pinned.set()
         release_reclaim.set()
