@@ -495,8 +495,13 @@ class StepDeliveryFlow:
         try:
             admitted = await assembler.admit_request(request.messages, tool_schemas)
         except BudgetExceeded:
-            # The caller's context may not reserve this claim's schemas and
-            # suffix. Rebuild it once for the same frozen claim; never restage.
+            if staged.notification_ids:
+                # Notifications that do not fit take the low-capacity deferral;
+                # the caller's context stays as supplied.
+                request_tokens = await asyncio.to_thread(assembler.estimate_request, request.messages, tool_schemas)
+                return self._request_overflow(staged, steering, request_tokens, assembler.estimator_token_budget)
+            # The fixed suffix does not fit beside the schemas. Rebuild the
+            # context once for the same frozen claim; never restage.
             reserve = await self.reserved_claim_tokens(claim, tool_schemas)
             try:
                 context = await assembler.assemble(force=True, emergency=True, reserved_estimator_tokens=reserve)
