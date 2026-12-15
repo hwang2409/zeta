@@ -1305,3 +1305,43 @@ async def test_approval_request_binding_at_receiver(source_projection, tmp_path,
     fact, = [record['scalar'] for record in published['records'] if record['subtype'] == 'publish']
     assert (fact['binding'], fact['scope']) == (binding, 'other')
     assert {'kind': 'tool', 'identity': request.request_id} in [record['scalar'] for record in published['records']]
+
+
+@pytest.mark.platform
+@pytest.mark.parametrize('decision', ['allow', 'deny'])
+async def test_delegated_resolution_at_receiver(source_projection, tmp_path, decision):
+    from zeta.core.abort import AbortSignal
+    from zeta.core.approval import ApprovalPolicy
+    from zeta.core.store import ConversationStore
+    from zeta.protocol.types import ToolCall
+    from zeta.storage_format import advance
+    from zeta.tools._action_metadata import ApprovalBinding, ResolvedCapability
+
+    recorder, rows = source_projection
+    advance(tmp_path, expected_epoch=0)
+    with ConversationStore(tmp_path / 'child-store', cwd=tmp_path) as child:
+        policy = ApprovalPolicy()
+        policy.capture_recorder = recorder
+        call = ToolCall('delegated-request', 'demo', {})
+        capability = ResolvedCapability('demo', None, True, None, None, ApprovalBinding.NONE, None)
+        key = ('child:1', call.id)
+
+        def resolve_pending():
+            assert policy.resolve(key, decision)
+
+        async def unexpected_abort():
+            pytest.fail('the delegated resolution did not win')
+
+        observed = await policy.authorize_request(
+            child, call, capability, AbortSignal(), key=key, rule_cwd=None, target_cwd=lambda: None,
+            persist_request=True, execution_token=None, on_pending=resolve_pending, on_resolved=None,
+            abort_or_winner=unexpected_abort,
+        )
+        assert observed == decision
+        assert await policy.durable_decision(key) == decision
+        assert await policy.durable_resolution(key) == {'request_id': call.id, 'decision': decision}
+        assert await child.approval_state(call.id) == (call, decision)
+
+    row, = [row for row in rows() if any(fact['subtype'] == 'user_resolution' for fact in row['records'])]
+    assert row['terminal_kind'] == ('authorized' if decision == 'allow' else 'refused')
+    assert {'kind': 'tool', 'identity': call.id} in [fact['scalar'] for fact in row['records']]
