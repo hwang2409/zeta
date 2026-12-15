@@ -432,6 +432,7 @@ def test_writer_startup_mirrors_schema_sandbox_and_exact_owner_transition(tmp_pa
     from zeta.storage_format import advance
     from zeta.telemetry.attempt_output import _WRITER
     from zeta.telemetry.fact_versions import decision
+    from zeta.telemetry.health import ProcessHealth
 
     def seed_identity(path):
         advance(path.parent.parent, expected_epoch=0)
@@ -452,7 +453,16 @@ def test_writer_startup_mirrors_schema_sandbox_and_exact_owner_transition(tmp_pa
             page_size = connection.execute('PRAGMA page_size').fetchone()[0]
         finally:
             connection.close()
+        health = ProcessHealth()
+        assert len({row['generation'] for row in startup}) == 1
+        assert {row['order_state'] for row in startup} == {'observed_only'}
+        reasons = {record['scalar']['dimension']: record['scalar']['reason']
+                   for row in startup for record in row['records'] if record['record_kind'] == 'version'}
+        assert reasons['dirty'] == 'not_observable'
+        assert reasons['build'] == ('unavailable' if health.sha is None else None)
         assert versions == {
+            'zeta': health.version, 'build': health.sha, 'dirty': None,
+            'python': '.'.join(map(str, sys.version_info[:3])), 'platform': sys.platform,
             'fact_schema': 1, 'telemetry_schema': store.SCHEMA_VERSION, 'page_size': page_size,
             'sandbox': {'darwin': 'darwin_descriptor_only', 'linux': 'linux_descriptor_only'}[sys.platform],
         }

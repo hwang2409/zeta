@@ -346,7 +346,29 @@ def internal(db: sqlite3.Connection, home: Path, kind: Kind, facts: tuple[Scalar
 
 
 def startup(db: sqlite3.Connection, home: Path, schema_version: int) -> None:
+    import sys
+
+    from ..health import _build
+
+    version, sha = _build()
+    platform = sys.platform if sys.platform in {'linux', 'darwin'} else None
+    provenance = (
+        VersionFact(Dimension.ZETA, version),
+        VersionFact(Dimension.BUILD, sha, None if sha is not None else 'unavailable'),
+        VersionFact(Dimension.DIRTY, reason='not_observable'),
+        VersionFact(Dimension.PYTHON, '.'.join(map(str, sys.version_info[:3]))),
+        VersionFact(Dimension.PLATFORM, platform, None if platform is not None else 'not_observable'),
+    )
+    # Invalid installation metadata must not suppress the schema startup facts.
+    versions = []
+    for fact in provenance:
+        try:
+            scalar(fact)
+        except (ValueError, TypeError):
+            fact = VersionFact(fact.dimension, reason='unavailable')
+        versions.append(fact)
     internal(db, home, Kind.RESTART, (
+        *versions,
         VersionFact(Dimension.FACT_SCHEMA, 1),
         VersionFact(Dimension.TELEMETRY_SCHEMA, schema_version),
         VersionFact(Dimension.PAGE_SIZE, db.execute('PRAGMA page_size').fetchone()[0]),
