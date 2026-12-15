@@ -119,7 +119,14 @@ from .protocol.types import (
     ToolUseContent,
     flatten_tool_content,
 )
-from .telemetry.facts import Kind, Operation, OperationOutcome, PhaseFact, Result
+from .telemetry.facts import (
+    FallbackReason,
+    Kind,
+    Operation,
+    OperationOutcome,
+    PhaseFact,
+    Result,
+)
 from .telemetry.final_body import current_logical_call, logical_call_scope
 from .telemetry.recorder import ObservationRecorder
 
@@ -250,7 +257,10 @@ class CompactionPolicy:
         self.capture_recorder = capture_recorder
 
     @contextmanager
-    def _compaction_phase(self, name: Literal['chunk', 'map', 'reduce', 'fallback']) -> Iterator[None]:
+    def _compaction_phase(
+        self, name: Literal['chunk', 'map', 'reduce', 'fallback'], *,
+        chunk_count: int | None = None, reason: FallbackReason | None = None,
+    ) -> Iterator[None]:
         recorder = self.capture_recorder
         if recorder is None:
             yield
@@ -265,11 +275,11 @@ class CompactionPolicy:
                       Result.REFUSED if isinstance(exc, RequestBudgetExceeded) else Result.FAILED)
             raise
         finally:
-            operation.phase(PhaseFact(name, start, operation.offset_ns()))
+            operation.phase(PhaseFact(name, start, operation.offset_ns(), chunk_count, reason))
             operation.finish(OperationOutcome(Kind.COMPACTION, result))
 
-    def _fallback(self, source: str, *, max_chars: int) -> str:
-        with self._compaction_phase('fallback'):
+    def _fallback(self, source: str, *, max_chars: int, reason: FallbackReason) -> str:
+        with self._compaction_phase('fallback', reason=reason):
             return fallback_summary(source, max_chars=max_chars)
 
     async def summarize_chunked(
@@ -399,7 +409,7 @@ class CompactionPolicy:
             sources.append("[]")
             fallback_sources.append("[]")
         if len(sources) == 1:
-            with self._compaction_phase('chunk'):
+            with self._compaction_phase('chunk', chunk_count=1):
                 result = await self._summarize_source(
                     sources[0],
                     max_chars,
@@ -438,7 +448,7 @@ class CompactionPolicy:
                     raise
 
         fallbacks_before_map = fallback_count
-        with self._compaction_phase('map'):
+        with self._compaction_phase('map', chunk_count=len(sources)):
             tasks = [
                 asyncio.create_task(map_one(source, fallback_source))
                 for source, fallback_source in zip(sources, fallback_sources, strict=True)
@@ -457,7 +467,7 @@ class CompactionPolicy:
         )
         combined = json.dumps(summaries, separators=(",", ":"))
         reduce_started = perf_counter()
-        with self._compaction_phase('reduce'):
+        with self._compaction_phase('reduce', chunk_count=len(summaries)):
             if len(combined) >= sum(map(len, sources)):
                 if fallback_count == fallbacks_before_map:
                     raise SummaryCompletionError(
@@ -465,7 +475,7 @@ class CompactionPolicy:
                     )
                 record_fallback()
                 result = self._fallback(
-                    f"[{','.join(rows)}]", max_chars=fallback_max_chars
+                    f"[{','.join(rows)}]", max_chars=fallback_max_chars, reason=FallbackReason.NON_REDUCING,
                 )
             else:
                 result = await self._summarize_source(
@@ -541,6 +551,7 @@ class CompactionPolicy:
                 record_split_fallback()
                 return self._fallback(
                     fallback_source or source,
+                    reason=FallbackReason.NON_REDUCING,
                     max_chars=(
                         max_chars
                         if fallback_max_chars is None
@@ -635,6 +646,7 @@ class CompactionPolicy:
                         on_fallback()
                     return self._fallback(
                         fallback_source or source,
+                        reason=FallbackReason.EMPTY_SUMMARY,
                         max_chars=(
                             max_chars
                             if fallback_max_chars is None

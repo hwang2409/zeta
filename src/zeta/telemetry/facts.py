@@ -278,11 +278,18 @@ class DecisionFact:
     notification_kind: NotificationKind | None = None
 
 
+class FallbackReason(StrEnum):
+    EMPTY_SUMMARY = 'empty_summary'
+    NON_REDUCING = 'non_reducing'
+
+
 @dataclass(frozen=True, slots=True)
 class PhaseFact:
     name: Literal['dispatch', 'wait', 'execute', 'chunk', 'map', 'reduce', 'fallback', 'cleanup']
     start_ns: int
     end_ns: int
+    chunk_count: int | None = None
+    fallback_reason: FallbackReason | None = None
 
 
 class InstructionComponent(StrEnum):
@@ -443,13 +450,19 @@ def validate(fact: Scalar) -> None:
                 or not isinstance(notification_kind, NotificationKind)
             ):
                 raise ValueError('invalid notification kind')
-        case PhaseFact(name, start, end):
+        case PhaseFact(name, start, end, chunks, reason):
             if name not in ('dispatch', 'wait', 'execute', 'chunk', 'map', 'reduce', 'fallback', 'cleanup'):
                 raise ValueError('unknown phase')
             number(start)
             number(end)
             if start > end:
                 raise ValueError('decreasing phase')
+            if chunks is not None:
+                number(chunks)
+                if name not in {'chunk', 'map', 'reduce'} or chunks == 0:
+                    raise ValueError('invalid phase chunk count')
+            if reason is not None and (name != 'fallback' or not isinstance(reason, FallbackReason)):
+                raise ValueError('invalid fallback reason')
         case VersionFact(dimension, value, reason, component):
             if component is not None and (dimension is not Dimension.INSTRUCTION
                                           or not isinstance(component, InstructionComponent)):
@@ -636,6 +649,8 @@ def _decode_fact(tag: str, data: dict) -> Scalar:
                           ('resume_branch', ResumeBranch), ('resume_notice', ResumeNotice), ('notification_kind', NotificationKind)):
             if data[key] is not None:
                 data[key] = enum(data[key])
+    if cls is PhaseFact and data['fallback_reason'] is not None:
+        data['fallback_reason'] = FallbackReason(data['fallback_reason'])
     if cls is VersionFact:
         data['dimension'] = Dimension(data['dimension'])
         if data['instruction_component'] is not None:

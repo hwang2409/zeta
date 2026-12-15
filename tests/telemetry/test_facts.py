@@ -787,9 +787,12 @@ def test_retention_quarantine_is_observed_without_attributing_stage(tmp_path):
 
 @pytest.mark.platform
 @pytest.mark.parametrize(('outputs', 'source_sizes', 'phases', 'summary_results'), [
-    (('brief',), (20,), ('chunk',), ('success',)),
-    (('', '', ''), (20,), ('chunk', 'fallback'), ('failed', 'failed', 'failed')),
-    (('one', 'two', 'combined'), (130, 130), ('map', 'reduce'), ('success', 'success', 'success')),
+    (('brief',), (20,), (('chunk', 1, None),), ('success',)),
+    (('', '', ''), (20,), (('chunk', 1, None), ('fallback', None, 'empty_summary')), ('failed', 'failed', 'failed')),
+    (('one', 'two', 'combined'), (130, 130), (('map', 2, None), ('reduce', 2, None)), ('success', 'success', 'success')),
+    (('y' * 230, '', '', ''), (130, 130),
+     (('map', 2, None), ('reduce', 2, None), ('fallback', None, 'empty_summary'),
+      ('fallback', None, 'non_reducing')), ('success', 'failed', 'failed', 'failed')),
 ])
 async def test_compaction_phases_and_summary_terminal_mirror(source_projection, outputs, source_sizes, phases, summary_results):
     from tests.support.fake_backend import FakeBackend, ScriptedTurn
@@ -811,7 +814,8 @@ async def test_compaction_phases_and_summary_terminal_mirror(source_projection, 
     assert result
     assert len(backend.calls) == len(outputs)
     observed = rows()
-    actual_phases = [record['subtype'] for row in observed if row['operation_kind'] == 'compaction'
+    actual_phases = [(record['subtype'], record['scalar']['chunk_count'], record['scalar']['fallback_reason'])
+                     for row in observed if row['operation_kind'] == 'compaction'
                      for record in row['records'] if record['record_kind'] == 'phase']
     assert sorted(actual_phases) == sorted(phases)
     summaries = [row for row in observed if row['operation_kind'] == 'summary']
