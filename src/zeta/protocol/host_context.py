@@ -25,6 +25,15 @@ _LINE_BREAK_ESCAPES = str.maketrans(
 )
 
 
+class HostContextError(ValueError):
+    """A closed validation failure, without the rejected context."""
+
+    def __init__(self, reason: str, *, byte_count: int | None = None) -> None:
+        super().__init__(reason)
+        self.reason = reason
+        self.byte_count = byte_count
+
+
 def _canonical(value: Mapping[str, Any]) -> str:
     return json.dumps(
         value, ensure_ascii=False, separators=(",", ":"), sort_keys=True, allow_nan=False
@@ -43,47 +52,50 @@ def _bounded_json(data: object) -> None:
         value, depth = pending.pop()
         if type(value) in (dict, list):
             if depth >= 8:
-                raise ValueError("depth")
+                raise HostContextError("depth")
             count += len(value) * (2 if type(value) is dict else 1)
             if count > 256:
-                raise ValueError("count")
+                raise HostContextError("count")
             if type(value) is dict:
                 if any(type(key) is not str or len(key.encode()) > 128 for key in value):
-                    raise ValueError("data")
+                    raise HostContextError("data")
                 value = value.values()
             pending.extend((item, depth + 1) for item in value)
         elif type(value) is str:
             if len(value.encode()) > 4096:
-                raise ValueError("data")
+                raise HostContextError("data")
         elif not (value is None or type(value) in (bool, int)
                   or type(value) is float and math.isfinite(value)):
-            raise ValueError("data")
+            raise HostContextError("data")
 
 
 def validate(value: object, *, bounded: bool = False) -> dict[str, Any]:
-    """Return the canonical ``{"data", "label"?}`` object or raise ``ValueError``.
+    """Return the canonical ``{"data", "label"?}`` object or raise ``HostContextError``.
 
-    The error's first argument is the reason: ``keys``, ``label``, ``data``, or
-    ``too_large``.
+    ``HostContextError`` carries the reason and, for an oversized context,
+    the canonical byte count.
     """
     if not isinstance(value, dict) or "data" not in value or not set(value) <= {"data", "label"}:
-        raise ValueError("keys")
+        raise HostContextError("keys")
     label = value.get("label")
     if "label" in value and not (
         isinstance(label, str)
         and 1 <= len(label) <= MAX_LABEL_CHARS
         and label.isprintable()
     ):
-        raise ValueError("label")
+        raise HostContextError("label")
     if bounded:
-        _bounded_json(value["data"])
+        try:
+            _bounded_json(value["data"])
+        except UnicodeError:
+            raise HostContextError("data") from None
     try:
         canonical = _canonical(value)
         byte_count = len(canonical.encode())
     except (TypeError, ValueError, RecursionError):
-        raise ValueError("data") from None
+        raise HostContextError("data") from None
     if byte_count > MAX_BYTES:
-        raise ValueError("too_large", byte_count)
+        raise HostContextError("too_large", byte_count=byte_count)
     return json.loads(canonical)
 
 

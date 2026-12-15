@@ -182,6 +182,8 @@ ACCEPTED_KEY_SETS: Final[dict[str, frozenset[str]]] = {
     "notification_context_registered": frozenset({
         "version", "work", "correlation_key", "context", "ttl_seconds", "registered_at", "expires_at",
     }),
+    "notification_context_work": frozenset({"kind", "id"}),
+    "notification_context_envelope": frozenset({"data", "label"}),
     "notification_marker": frozenset({"notification_id"}),
     "turn_history": frozenset({"turn_id", "reason"}),
     "prompt_component": frozenset({"offset", "length", "digest"}),

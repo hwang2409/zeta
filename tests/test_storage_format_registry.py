@@ -274,6 +274,13 @@ def test_strict_production_validators_are_bound_to_registry(
 
         return validate
 
+    registration = {
+        "version": 1, "work": {"kind": "background_task", "id": "task-000000000001"},
+        "correlation_key": "item", "context": {"data": None}, "ttl_seconds": 60,
+        "registered_at": "2026-12-01T00:00:00.000Z", "expires_at": "2026-12-01T00:01:00.000Z",
+    }
+    validate_registration = store_entry("notification_context_registered")
+
     def exact(label: str, fields: set[str]) -> Validator:
         return lambda payload: _exact_dict(payload, fields, label)
 
@@ -634,11 +641,21 @@ def test_strict_production_validators_are_bound_to_registry(
         ),
         ShapeCase(
             "notification_context_registered",
-            store_entry("notification_context_registered"),
-            {"version": 1, "work": {"kind": "background_task", "id": "task-000000000001"},
-             "correlation_key": "item", "context": {"data": None}, "ttl_seconds": 60,
-             "registered_at": "2026-12-01T00:00:00.000Z", "expires_at": "2026-12-01T00:01:00.000Z"},
+            validate_registration,
+            registration,
             frozenset({"version", "work", "correlation_key", "context", "ttl_seconds", "registered_at", "expires_at"}),
+        ),
+        ShapeCase(
+            "notification_context_work",
+            lambda payload: validate_registration({**registration, "work": payload}),
+            {"kind": "background_task", "id": "task-000000000001"},
+            frozenset({"kind", "id"}),
+        ),
+        ShapeCase(
+            "notification_context_envelope",
+            lambda payload: validate_registration({**registration, "context": payload}),
+            {"data": {"untrusted_arbitrary_key": True}, "label": "test"},
+            frozenset({"data"}),
         ),
         ShapeCase(
             "notification_marker",

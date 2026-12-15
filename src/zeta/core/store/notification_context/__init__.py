@@ -93,13 +93,9 @@ class _Registration:
             raise InvalidRegistration("ttl")
         try:
             context = host_context.validate(data["context"], bounded=True)
-        except UnicodeError:
-            raise InvalidRegistration("context") from None
-        except ValueError as exc:
-            reason = exc.args[0]
-            if reason == "too_large":
-                raise InvalidRegistration("context", byte_count=exc.args[1]) from None
-            raise InvalidRegistration(reason if reason in {"depth", "count"} else "context") from None
+        except host_context.HostContextError as exc:
+            reason = exc.reason if exc.reason in {"depth", "count"} else "context"
+            raise InvalidRegistration(reason, byte_count=exc.byte_count) from None
         return cls(work, key, json.dumps(context, ensure_ascii=False, separators=(",", ":")), ttl)
 
 
@@ -142,6 +138,11 @@ def validate_registration(session_id: str, data: dict[str, Any]) -> _StoredRegis
     reject_unknown_keys(data, "notification_context_registered")
     if type(data.get("version")) is not int or data["version"] != 1 or "ttl_seconds" not in data:
         raise ValueError("invalid registration version or TTL")
+    work, context = data["work"], data["context"]
+    if type(work) is not dict or type(context) is not dict:
+        raise ValueError("invalid notification context registration")
+    reject_unknown_keys(work, "notification_context_work")
+    reject_unknown_keys(context, "notification_context_envelope")
     request = _Registration.parse(session_id, data)
     registered_at = _parse_stamp(data["registered_at"])
     expires_at = _parse_stamp(data["expires_at"])
