@@ -785,6 +785,10 @@ async def dispatch(
     method: str,
     params: dict[str, Any],
 ) -> object:
+    if "delivery_tool_policy" in params and (
+        method not in {"send", "steer"} or "delivery_tool_policy_v1" not in client.features  # type: ignore[attr-defined]
+    ):
+        raise ProtocolError(ErrorDescriptor.INVALID_PARAMS, "invalid params")
     handled, result = await client._route_request(request_id, method, params)  # type: ignore[attr-defined]
     if handled:
         return result

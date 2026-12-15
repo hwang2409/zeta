@@ -166,6 +166,8 @@ class _AppendClientDeliveryCommand(_StoreMutationCommand):
     outcome: dict[str, object]
     message: Any = None
     accepted_message: Any = None
+    policy_request_digest: str | None = None
+    delivery_tool_policy: Any = None
     callback: Callable[[], None] | None = None
 
     def apply(self, store: Any) -> Any:
@@ -176,6 +178,8 @@ class _AppendClientDeliveryCommand(_StoreMutationCommand):
             self.outcome,
             message=self.message,
             accepted_message=self.accepted_message,
+            policy_request_digest=self.policy_request_digest,
+            delivery_tool_policy=self.delivery_tool_policy,
         )
 
     def after_persisted(self) -> None:

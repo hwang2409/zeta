@@ -38,7 +38,7 @@ class PolicyError(ValueError):
 class PolicySummary(TypedDict):
     active: Literal[True]
     tools: Literal["base", "narrowed"]
-    approval_mode: _ApprovalMode
+    approval_mode: Literal["base", "ask", "deny"]
     source: Literal["local", "root"]
 
 
@@ -141,7 +141,7 @@ class PolicyOverlay:
         return {
             "active": True,
             "tools": "base" if self._tools is None else "narrowed",
-            "approval_mode": self.approval_mode,
+            "approval_mode": "base" if self.approval_mode == "allow" else self.approval_mode,
             "source": "root" if inherited else "local",
         }
 

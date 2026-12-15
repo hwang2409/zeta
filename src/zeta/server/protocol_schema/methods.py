@@ -59,6 +59,24 @@ def _revisioned(data: dict[str, object], **extra: object) -> dict[str, object]:
     return _object({"revision": STRING, "data": data, **extra})
 
 
+_CAPABILITY_TOKEN = r"[A-Za-z0-9_][A-Za-z0-9_.:-]*"
+_DELIVERY_POLICY = {
+    **_params(optional={
+        "tools": {
+            "type": "array", "maxItems": 256,
+            "items": {"type": "string", "maxLength": 128,
+                      "pattern": rf"^{_CAPABILITY_TOKEN}(\({_CAPABILITY_TOKEN}\))?$"},
+        },
+        "approval_mode": _enum("ask", "deny"),
+    }),
+    "minProperties": 1,
+}
+_DELIVERY_POLICY_SUMMARY = _params({
+    "active": {"const": True}, "tools": _enum("base", "narrowed"),
+    "approval_mode": _enum("ask", "deny", "base"), "source": {"const": "local"},
+})
+
+
 _RESTART = _ref("RestartReport")
 _LIBRARY_SCOPE = _enum("effective", "home", "project")
 _LIBRARY_CATALOG = _params(optional={"scope": _LIBRARY_SCOPE, "offset": _OFFSET, "limit": _LIMIT})
@@ -404,14 +422,17 @@ _SESSION = {
     "send": (
         {**_object(optional={
             "session_id": STRING, "text": STRING, "input_id": _TEXT, "delivery_id": STRING,
-            "host_context": _ref("HostContext"),
+            "host_context": _ref("HostContext"), "delivery_tool_policy": _DELIVERY_POLICY,
         }), "oneOf": [{"required": ["text"]}, {"required": ["input_id"]}]},
         # a duplicate delivery returns the stored outcome, which may lack session_id
-        _object({"accepted": BOOLEAN}, {"session_id": STRING, "duplicate": BOOLEAN, "status": STRING}),
+        _object({"accepted": BOOLEAN}, {"session_id": STRING, "duplicate": BOOLEAN, "status": STRING,
+                                        "delivery_tool_policy": _DELIVERY_POLICY_SUMMARY}),
     ),
     "steer": (
-        _object({"text": STRING}, {"session_id": STRING, "delivery_id": STRING}),
-        _object({"accepted": BOOLEAN}, {"duplicate": BOOLEAN, "status": STRING}),
+        _object({"text": STRING}, {"session_id": STRING, "delivery_id": STRING,
+                                   "delivery_tool_policy": _DELIVERY_POLICY}),
+        _object({"accepted": BOOLEAN}, {"duplicate": BOOLEAN, "status": STRING,
+                                        "delivery_tool_policy": _DELIVERY_POLICY_SUMMARY}),
     ),
     "send_images": (
         _object({**_SESSION_ID, "images": {"type": "array", "minItems": 1, "maxItems": 4, "items": _object(

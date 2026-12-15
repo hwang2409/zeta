@@ -72,6 +72,10 @@ FEATURE_EFFECTS: dict[FeatureDescriptor, str] = {
         '`send` accepts `host_context`, bounded host data stored with that user message and framed for the '
         'model as data; `steer` and `send_images` reject it'
     ),
+    FeatureDescriptor.DELIVERY_TOOL_POLICY_V1: (
+        "`send` and `steer` accept durable delivery policy metadata with a privacy-safe result; "
+        "requires a home at the delivery policy storage epoch; does not enforce tools or approvals in this slice"
+    ),
     FeatureDescriptor.DELIVERY_ID: (
         '`send` and `steer` accept durable idempotency IDs; with `send_images_delivery_id`, `send_images` '
         'does too; adds `delivery_status`; with `session_history_fidelity`, also the `delivery_status` event'

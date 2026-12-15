@@ -27,7 +27,7 @@ from ._unix_permissions import make_private_directory
 from .locking import format_lock, open_created, shape_lock
 
 # Additive development epoch on feature/serve-multichannel. Collapse at the main port.
-WRITER_EPOCH: Final = 17
+WRITER_EPOCH: Final = 18
 P06_FEATURE_EPOCH: Final = 6
 CHILD_QUESTION_STATES: Final = frozenset({"pending", "answered", "withdrawn"})
 
@@ -50,6 +50,7 @@ class StorageFeature(StrEnum):
     CHILD_QUESTION_HOLD = "child_question_hold"
     SESSION_TREE_BUDGET = "session_tree_budget"
     DELIVERY_TOOL_POLICY = "delivery_tool_policy"
+    DELIVERY_TOOL_POLICY_ACCEPTANCE = "delivery_tool_policy_acceptance"
     GOOGLE_ACCOUNT = "google_account"  # stored google entries stay readable; no writer
 
 
@@ -67,7 +68,8 @@ FEATURE_EPOCHS: Final[dict[StorageFeature, int]] = {
     StorageFeature.GOOGLE_ACCOUNT: 14,
     StorageFeature.EXTERNAL_CHILD_PROCESS: 15,
     StorageFeature.SESSION_TREE_BUDGET: 16,
-    StorageFeature.DELIVERY_TOOL_POLICY: 17,
+    StorageFeature.DELIVERY_TOOL_POLICY: 17,  # reserved root/revision format
+    StorageFeature.DELIVERY_TOOL_POLICY_ACCEPTANCE: 18,  # live delivery rows
     StorageFeature.CHILD_QUESTION_HOLD: 13,
     StorageFeature.PROVIDER_RECOVERY: 13,
     # APPROVAL_RESTART_REASON and INBOX_DURABLE_INTENT must be fixed int literals
@@ -178,8 +180,8 @@ ACCEPTED_KEY_SETS: Final[dict[str, frozenset[str]]] = {
     "child_run": frozenset({"run_id", "parent_run_id", "name", "task", "started_at"}),
     "inbox_delegation": frozenset({"from_project", "kind"}),
     "pending_queue_closed": frozenset(),
-    "client_delivery_accepted_outcome": frozenset({"accepted", "session_id"}),
-    "client_delivery_steer_accepted_outcome": frozenset({"accepted"}),
+    "client_delivery_accepted_outcome": frozenset({"accepted", "session_id", "delivery_tool_policy"}),
+    "client_delivery_steer_accepted_outcome": frozenset({"accepted", "delivery_tool_policy"}),
     "fact_floor_root": frozenset({"version", "oldest", "newest"}),
     "fact_floor_aggregate": frozenset({"fact", "first_seq", "last_seq", "value_rank"}),
     "fact_pr": frozenset({"type", "pr"}),
@@ -219,9 +221,9 @@ ACCEPTED_KEY_SETS: Final[dict[str, frozenset[str]]] = {
     'memory_migration_source': frozenset({'source_digest', 'source_version'}),
     'memory_operation_receipt': frozenset({'automatic', 'operation_id', 'reason', 'reconciliation_key', 'result_ids', 'target_ids', 'type'}),
     'background_output_journal_commit': frozenset({'length', 'offset', 'task_id'}),
-    'client_delivery_send_acceptance': frozenset({'delivery_id', 'method', 'outcome', 'status'}),
-    'client_delivery_steer_acceptance': frozenset({'delivery_id', 'method', 'outcome', 'status'}),
-    'client_delivery_queued_steer_acceptance_message': frozenset({'accepted_message', 'delivery_id', 'method', 'outcome', 'status'}),
+    'client_delivery_send_acceptance': frozenset({'delivery_id', 'method', 'outcome', 'status', "delivery_tool_policy", "policy_request_digest"}),
+    'client_delivery_steer_acceptance': frozenset({'delivery_id', 'method', 'outcome', 'status', "delivery_tool_policy", "policy_request_digest"}),
+    'client_delivery_queued_steer_acceptance_message': frozenset({'accepted_message', 'delivery_id', 'method', 'outcome', 'status', "delivery_tool_policy", "policy_request_digest"}),
     'client_delivery_delivered_transition': frozenset({'delivery_id', 'method', 'status'}),
     'client_delivery_dropped_transition': frozenset({'delivery_id', 'method', 'reason', 'status'}),
     'tool_result_text': frozenset({'annotations', 'full_size', 'full_size_chars', 'next_offset', 'spill_path', 'text', 'truncated', 'type'}),
