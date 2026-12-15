@@ -10,11 +10,20 @@ activations survive instead of collapsing into the primary registry.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import Callable
 
 from ..core.abort import AbortSignal
 from ..protocol.types import StructuredToolResult
+from ..telemetry.effects import (
+    ExternalToolCancelled,
+    ExternalToolEffectSpec,
+    ExternalToolFailed,
+    ExternalToolRefused,
+    ExternalToolSuccess,
+)
+from ..telemetry.final_body import begin_current_effect, current_effect_link
 from ..tools.registry import ToolRegistry
 from ..tools.wire_schema import wire_parameters
 from .client import MCPTool, make_error_result, notice
@@ -76,11 +85,34 @@ class MCPDefinitionPublisher:
         async def handler(
             arguments: dict[str, object], abort_signal: AbortSignal
         ) -> StructuredToolResult:
+            linked = current_effect_link() is not None
             if self._primary_registry_only and target is not self._registry:
+                if linked:
+                    begin_current_effect(ExternalToolEffectSpec(
+                        "external_tool", "mcp_call", self.name, tool.name, generation, "refused",
+                    )).finish(ExternalToolRefused("refused", "unavailable"))
                 return make_error_result(f"MCP server '{self.name}' is not available")
-            return await self.call_tool(
-                tool.name, arguments, abort_signal, generation=generation
-            )
+            effect = begin_current_effect(ExternalToolEffectSpec(
+                "external_tool", "mcp_call", self.name, tool.name, generation, "submitted",
+            )) if linked else None
+            try:
+                result = await self.call_tool(
+                    tool.name, arguments, abort_signal, generation=generation
+                )
+            except asyncio.CancelledError:
+                if effect is not None:
+                    effect.finish(ExternalToolCancelled("cancelled"))
+                raise
+            except Exception:
+                if effect is not None:
+                    effect.finish(ExternalToolFailed("failed", "exception"))
+                raise
+            if effect is not None:
+                effect.finish(
+                    ExternalToolFailed("failed", "error_result") if result.get("isError") is True
+                    else ExternalToolSuccess("success")
+                )
+            return result
 
         try:
             registered = target.register_mcp(
