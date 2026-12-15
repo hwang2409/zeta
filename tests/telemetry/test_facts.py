@@ -1271,3 +1271,37 @@ async def test_context_assembly_exclusions_at_receiver(source_projection):
         'included': (branch_size, len(assembled)),
         'excluded_branch': (None, 1), 'excluded_role': (None, 1), 'excluded_superseded': (None, 1),
     }
+
+
+@pytest.mark.platform
+@pytest.mark.parametrize(('binding', 'delegated'), [('path', False), ('path', True), ('cwd', True)])
+async def test_approval_request_binding_at_receiver(source_projection, tmp_path, binding, delegated):
+    from zeta.core.approval import ApprovalPolicy
+    from zeta.core.store import ConversationStore
+    from zeta.protocol.types import ToolCall
+    from zeta.storage_format import advance
+    from zeta.tools._action_metadata import ApprovalBinding, ResolvedCapability
+
+    recorder, rows = source_projection
+    advance(tmp_path, expected_epoch=0)
+    target = tmp_path / 'notes.txt'
+    target.write_text('fixture')
+    with ConversationStore(tmp_path / 'approval-store', cwd=tmp_path) as store:
+        policy = ApprovalPolicy(store=store)
+        policy.capture_recorder = recorder
+        call = ToolCall('bound-request', 'demo', {})
+        subject = str(target) if binding == 'path' else 'workspace'
+        capability = ResolvedCapability('demo', None, True, 'target', subject, ApprovalBinding(binding), None)
+        key = ('child:1', call.id) if delegated else call.id
+        request = await policy.prepare_request(store, call, capability, key=key,
+                                               rule_cwd=str(tmp_path), target_cwd=lambda: str(tmp_path))
+        assert request is not None and request.tool_call == call and request.request_id == call.id
+        assert request.resolved_path == (str(target.resolve()) if binding == 'path' else None)
+        assert request.effective_cwd == (str(tmp_path.resolve()) if binding == 'cwd' else None)
+        policy.discard_authorization(key)
+
+    published, = [row for row in rows() if any(record['subtype'] == 'publish' for record in row['records'])]
+    assert published['terminal_kind'] == 'ask_required'
+    fact, = [record['scalar'] for record in published['records'] if record['subtype'] == 'publish']
+    assert (fact['binding'], fact['scope']) == (binding, 'other')
+    assert {'kind': 'tool', 'identity': request.request_id} in [record['scalar'] for record in published['records']]
