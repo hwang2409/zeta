@@ -158,7 +158,7 @@ async def test_bad_policies_and_non_delivery_methods_do_not_mutate(tmp_path):
                 response, frames = await rpc(method, text="never echo", delivery_tool_policy=patch)
                 assert response["error"] == INVALID
                 assert not frames
-        for method in ("send_images", "child_run_send", "slash_run", "status", "notification_context_register"):
+        for method in ("send_images", "child_run_send", "slash_run", "status"):
             response, _ = await rpc(method, delivery_tool_policy={"tools": []})
             assert response["error"] == {"code": -32602, "message": "invalid params"}
         assert resident_entries(store) == before

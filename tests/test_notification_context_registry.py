@@ -91,9 +91,10 @@ async def test_register_wire_negotiation_closed_errors_and_durable_replay(tmp_pa
         unknown = (await call(METHOD, params))["error"]
         assert unknown["code"] == -32012
         assert unknown["data"] == {"code": "notification_context_work_not_found", "work": params["work"]}
-        assert (await call(METHOD, {**params, "session_tree_budget": {}}))["error"]["data"] == {
-            "code": "notification_context_invalid", "reason": "keys",
-        }
+        for authority_field in ("session_tree_budget", "delivery_tool_policy"):
+            assert (await call(METHOD, {**params, authority_field: {}}))["error"]["data"] == {
+                "code": "notification_context_invalid", "reason": "keys",
+            }
         assert (await call(METHOD, {**params, "context": {"data": ["é" * 2048] * 4}}))["error"]["data"] == {
             "code": "notification_context_too_large", "limit_bytes": 16384, "bytes": 16406,
         }
