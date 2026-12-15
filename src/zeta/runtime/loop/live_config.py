@@ -144,6 +144,8 @@ class LiveConfigMixin:
                     values = (
                         artifact(Dimension.SKILL_CATALOG, candidate.skill_snapshot) if candidate.skill_snapshot is not None
                         else VersionFact(Dimension.SKILL_CATALOG, reason='unavailable'),
+                        artifact(Dimension.AGENT_CATALOG, candidate.agent_snapshot) if candidate.agent_snapshot is not None
+                        else VersionFact(Dimension.AGENT_CATALOG, reason='unavailable'),
                         artifact(Dimension.TOOL_SCHEMA, candidate.tool_schemas),
                     )
                 return candidate, values
@@ -154,6 +156,7 @@ class LiveConfigMixin:
                 if recorder is not None:
                     versions(recorder, Kind.SESSION, (
                         VersionFact(Dimension.SKILL_CATALOG, reason='unavailable'),
+                        VersionFact(Dimension.AGENT_CATALOG, reason='unavailable'),
                         VersionFact(Dimension.TOOL_SCHEMA, reason='unavailable'),
                     ), result=Result.FAILED)
                 raise

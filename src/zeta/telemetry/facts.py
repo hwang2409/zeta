@@ -207,6 +207,7 @@ class Dimension(StrEnum):
     PROFILE = 'profile'
     SKILL = 'skill'
     SKILL_CATALOG = 'skill_catalog'
+    AGENT_CATALOG = 'agent_catalog'
     INSTRUCTION = 'instruction'
     TOOL_SCHEMA = 'tool_schema'
 
