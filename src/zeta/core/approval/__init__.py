@@ -534,8 +534,7 @@ class ApprovalPolicy(ApprovalAbortPolicy):
                 capability, None if delegated_cwd is None else delegated_cwd[1]()
             )
         ):
-            return Authorization(self._observed_decision("sessions_protected", ApprovalDecision.DENY,
-                                                         binding=str(capability.binding)), reason=SESSIONS_PROTECTED)
+            return Authorization(self._observed_decision("sessions_protected", ApprovalDecision.DENY, binding=str(capability.binding)), reason=SESSIONS_PROTECTED)
         denied = await self._matches_deny_rule(capability, delegated_cwd)
         return Authorization(ApprovalDecision.DENY) if denied else None
     async def _matches_deny_rule(
