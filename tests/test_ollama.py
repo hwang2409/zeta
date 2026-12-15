@@ -1889,6 +1889,7 @@ async def test_ollama_rejects_malformed_thinking_before_events() -> None:
 async def test_runtime_composition_versions_at_receiver(tmp_path: Path, resuming: bool, backend_fails: bool) -> None:
     from tests.support.owned import hang_guard
     from tests.telemetry.test_capture_v2 import _capture_env
+    from zeta.agent.presets import AgentPreset
     from zeta.storage_format import advance, writer_epoch
     from zeta.telemetry import Telemetry
     from zeta.telemetry.attempt_output import _WRITER
@@ -1914,6 +1915,9 @@ async def test_runtime_composition_versions_at_receiver(tmp_path: Path, resuming
                                for name, span in spans.items()},
         )
 
+        catalog = (AgentCatalog((AgentPreset('zeta', None, 'profile prompt', 'selection guidance'),))
+                   if resuming else AgentCatalog.empty())
+
         def compose():
             advance(env.home, expected_epoch=0)
             manager = SessionManager(env.home)
@@ -1926,7 +1930,7 @@ async def test_runtime_composition_versions_at_receiver(tmp_path: Path, resuming
                         home=env.home, cwd=tmp_path, manager=manager, config=config, provider='ollama',
                         model=DEFAULT_OLLAMA_MODEL, project_context=context,
                         backend_builder=refuse_backend if backend_fails else build_interactive_backend, opened=opened,
-                        skill_catalog=SkillCatalog.empty(), agent_catalog=AgentCatalog.empty(),
+                        skill_catalog=SkillCatalog.empty(), agent_catalog=catalog,
                         telemetry=Telemetry(capture_home=env.home), auto_project=False,
                     ), config
                 finally:
@@ -1976,7 +1980,7 @@ async def test_runtime_composition_versions_at_receiver(tmp_path: Path, resuming
                 'tool_schema': digest(loop.tool_schemas),
                 'tool_registry': digest(tuple(schema.get('name') for schema in loop.tool_schemas)),
                 'skill_catalog': digest(SkillCatalog.empty().to_snapshot()),
-                'profile': (None, 'profile_unavailable'),
+                'profile': digest(catalog.to_snapshot()[0]) if resuming else (None, 'profile_unavailable'),
             }
             instructions = {(r['scalar'].get('instruction_component'), r['scalar']['value'], r['scalar']['reason'])
                             for r in operation['records'] if r['scalar'].get('dimension') == 'instruction'}
