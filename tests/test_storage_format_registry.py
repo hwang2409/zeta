@@ -633,6 +633,14 @@ def test_strict_production_validators_are_bound_to_registry(
             frozenset({"content", "status"}),
         ),
         ShapeCase(
+            "notification_context_registered",
+            store_entry("notification_context_registered"),
+            {"version": 1, "work": {"kind": "background_task", "id": "task-000000000001"},
+             "correlation_key": "item", "context": {"data": None}, "ttl_seconds": 60,
+             "registered_at": "2026-12-01T00:00:00.000Z", "expires_at": "2026-12-01T00:01:00.000Z"},
+            frozenset({"version", "work", "correlation_key", "context", "ttl_seconds", "registered_at", "expires_at"}),
+        ),
+        ShapeCase(
             "notification_marker",
             store_entry("notification_tui_presented"),
             {"notification_id": "n"},

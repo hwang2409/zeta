@@ -827,7 +827,7 @@ def _host_context(
     try:
         return host_context.validate(value)
     except ValueError as exc:
-        reason = str(exc)
+        reason = exc.args[0]
     if reason == "too_large":
         raise ProtocolError(
             ErrorDescriptor.HOST_CONTEXT_TOO_LARGE,

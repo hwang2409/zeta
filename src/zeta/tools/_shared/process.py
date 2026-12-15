@@ -18,17 +18,16 @@ from typing import IO, TYPE_CHECKING, Any, Literal
 if TYPE_CHECKING:
     from ...core.store import ConversationStore
 
-from ...core.checkpoints import load_session_json
 from ...core.delivery_tool_policy import (
     DELIVERY_POLICY_BOUNDS,
     PolicyRevision,
     read_policy_bounds,
 )
+from ...core.process.background_catalog import read_background_task_records
 from ...core.process.shell import ToolProcess, create_tool_subprocess_shell
 from ...core.process_env import subprocess_env as tool_subprocess_env
 from ...core.session_files import (
     open_session_file,
-    read_session_file,
     session_root,
     write_session_file,
 )
@@ -1141,23 +1140,6 @@ class BackgroundTaskRegistry:
             delete_ids=(),
             publish=write_session_file,
         )
-
-
-def read_background_task_records(directory_fd: int) -> list[dict[str, object]]:
-    """Read the task catalog without recovering tasks or opening output logs."""
-    try:
-        rows = load_session_json(read_session_file(directory_fd, "background_tasks.json"))
-    except FileNotFoundError:
-        return []
-    if type(rows) is not list:
-        raise ValueError("invalid background task catalog")
-    return [
-        row for row in rows
-        if type(row) is dict
-        and type(row.get("task_id")) is str
-        and type(row.get("command")) is str
-        and type(row.get("pid")) is int
-    ]
 
 
 def background_tasks_for_session(

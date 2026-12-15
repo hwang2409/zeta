@@ -17,6 +17,10 @@ from ....storage_format import (
     reject_unknown_keys,
 )
 from ...checkpoints import ConversationIntegrityError
+from ...process.background_catalog import (
+    parse_background_task_id,
+    read_background_task_records,
+)
 from ...session_files import descend_directory
 from .._async_writes import _StoreMutationCommand
 from .._child_runs import (
@@ -59,10 +63,6 @@ class WorkIdentity:
             if kind == "child_run":
                 parse_child_run_id(session_id, identity)
             elif kind == "background_task":
-                from ....tools._shared.background_task_types import (
-                    parse_background_task_id,
-                )
-
                 parse_background_task_id(identity)
             else:
                 raise ValueError
@@ -139,7 +139,7 @@ def _parse_stamp(value: object) -> datetime:
 
 
 def validate_registration(session_id: str, data: dict[str, Any]) -> _StoredRegistration:
-    reject_unknown_keys(data, _ROW)
+    reject_unknown_keys(data, "notification_context_registered")
     if type(data.get("version")) is not int or data["version"] != 1 or "ttl_seconds" not in data:
         raise ValueError("invalid registration version or TTL")
     request = _Registration.parse(session_id, data)
@@ -165,8 +165,6 @@ def _now() -> datetime:
 
 def _identity_exists(store: ConversationStore, work: WorkIdentity) -> bool:
     if work.kind == "background_task":
-        from ....tools._shared.process import read_background_task_records
-
         return any(row["task_id"] == work.id for row in read_background_task_records(store.directory_fd))
     segments = child_run_segments(store.session_id, work.id)
     components = tuple(part for segment in segments for part in ("agents", str(segment)))

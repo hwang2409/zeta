@@ -45,6 +45,7 @@ _KEY_SET_CHECK_ALLOWLIST: tuple[tuple[str, str, str], ...] = (
     ("zeta.project_memory_history", "_validate_updates", "in-memory value"),
     ("zeta.project_memory_history", "_import_memory_locked", "in-memory value"),
     ("zeta.project_registry", "update_memory", "in-memory value"),
+    ("zeta.core.store.notification_context.__init__", "parse", "rpc params"),
     ("zeta.protocol.host_context", "validate", "rpc params"),
     ("zeta.protocol.tool_batches", "repair_tool_batches", "in-memory value"),
     ("zeta.server.connections", "read_child_run_history", "rpc params"),
