@@ -1104,3 +1104,55 @@ async def test_selected_approval_default_at_receiver(source_projection, tmp_path
     assert (detail['trigger'], detail['binding'], detail['scope'], row['terminal_kind']) == (
         'default_policy', str(capability.binding), 'unscoped', terminal,
     )
+
+
+@pytest.mark.platform
+@pytest.mark.parametrize('refused', [False, True])
+async def test_compaction_parent_and_terminal_at_receiver(source_projection, refused):
+    from tests.support.fake_backend import FakeBackend, ScriptedTurn
+    from zeta.core.context import BudgetExceeded, ContextAssembler
+    from zeta.core.store import ConversationStore
+    from zeta.protocol.types import (
+        Message,
+        MessageOrigin,
+        MessageRole,
+        TextContent,
+        with_message_origin,
+    )
+    from zeta.storage_format import advance
+
+    recorder, rows = source_projection
+    advance(recorder.home, expected_epoch=0)
+    summary = 'summary outcome'
+    backend = FakeBackend([ScriptedTurn([TextContent(summary)])], request_serializer=lambda _messages, _tools: (rows(), b'{}')[1])
+    with ConversationStore(recorder.home / 'sessions' / recorder.owner.source_session_id) as store:
+        for value in ['old content ' * 10, 'latest request']:
+            store.append_message(with_message_origin(Message(MessageRole.USER, [TextContent(value)]), MessageOrigin.USER))
+        assembler = ContextAssembler(
+            store, token_budget=1024, retained_tail=1, backend=backend,
+            system_prompt=('word ' * 2000 if refused else 'system'),
+        )
+        assembler.capture_recorder = recorder
+        if refused:
+            with pytest.raises(BudgetExceeded, match='system prompt and retained tail'):
+                await assembler.assemble_context(force=True)
+            assert not backend.calls
+            assert store.latest_compaction_marker() is None
+        else:
+            result = await assembler.assemble_context(force=True)
+            assert result.messages
+            marker = store.latest_compaction_marker()
+            assert marker is not None and marker.data['summary'] == summary
+            assert len(backend.calls) == 1
+        observed = rows()
+    parent, = [row for row in observed if row['operation_kind'] == 'compaction' and row['parent_id'] is None]
+    assert parent['terminal_kind'] == ('refused' if refused else 'success')
+    children = [row for row in observed if row['operation_kind'] == 'summary']
+    if refused:
+        assert children == []
+    else:
+        child, = children
+        assert child['parent_id'] == parent['operation_id']
+        assert child['terminal_kind'] == 'success'
+        assert child['records'][-1]['scalar']['count'] == len(summary)
+        assert parent['records'][-1]['scalar']['count'] == result.token_count
