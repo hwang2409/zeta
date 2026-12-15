@@ -156,3 +156,32 @@ def test_v9_migration_keeps_observation_sequence_and_starts_with_empty_facts(ope
         assert tuple(db.execute('SELECT schema_version, committed_sequence FROM viewer_meta').fetchone()) == (10, 37)
         for table in ('fact_records', 'fact_operations', 'fact_generations'):
             assert db.execute(f'SELECT count(*) FROM {table}').fetchone()[0] == 0
+
+
+@pytest.mark.parametrize(('kind', 'detail', 'expected'), [
+    (facts.Kind.MODEL, facts.DecisionFact(facts.Decision.HOLD, retry_reason=facts.RetryReason.SUBSCRIPTION_LIMIT,
+                                        delay_ms=1350), {'retry_reason': 'subscription_limit', 'delay_ms': 1350}),
+    (facts.Kind.MODEL, facts.DecisionFact(facts.Decision.RETRY, retry_reason=facts.RetryReason.OTHER,
+                                        delay_ms=500, provider_code='new_provider_code'),
+     {'retry_reason': 'other', 'delay_ms': 500, 'provider_code': 'new_provider_code'}),
+    (facts.Kind.ATTEMPT, facts.OperationOutcome(facts.Kind.ATTEMPT, facts.Result.FAILED,
+                                               terminal_code=facts.ProviderTerminal.HEADER_REJECTED),
+     {'terminal_code': 'header_rejected'}),
+])
+def test_source_details_are_queryable(operation, kind, detail, expected):
+    home, db, opening = operation
+    commit(db, home, replace(opening, record=facts.Record(0, 0, facts.Operation(kind))))
+    commit(db, home, replace(opening, record=facts.Record(1, 1, detail)))
+    page, = iter_operations(home, opening.owner)
+    assert {key: page['records'][1]['scalar'][key] for key in expected} == expected
+
+
+def test_provider_terminal_vocabulary_mirrors_attempts():
+    from zeta.telemetry.capture_client import ATTEMPT_TERMINALS
+
+    assert {terminal.value for terminal in facts.ProviderTerminal} == ATTEMPT_TERMINALS | {'other'}
+
+
+@pytest.mark.parametrize('value', ['with whitespace', 'p' * 65, 'AKIA0000000000000000'])
+def test_only_safe_bounded_provider_codes_are_accepted(value):
+    assert facts.open_provider_code(value) is None

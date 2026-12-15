@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import errno
+import math
 import random
 import time
 from collections import deque
@@ -30,7 +31,18 @@ from ..protocol.types import (
 )
 from ..runtime._async_close import is_control_exception, merge_exception
 from ..telemetry.fact_versions import decision
-from ..telemetry.facts import Decision, Kind, LinkFact, Result
+from ..telemetry.facts import (
+    Decision,
+    DecisionFact,
+    Kind,
+    LinkFact,
+    Operation,
+    OperationOutcome,
+    PhaseFact,
+    Result,
+    RetryReason,
+    open_provider_code,
+)
 from ..telemetry.final_body import current_logical_call, use_logical_call
 from .must_complete_close import (
     DeadlineClock,
@@ -695,7 +707,7 @@ class CompletionRun(AsyncIterator[StreamEvent]):
             if self._pending_retry is not None:
                 plan = self._pending_retry
                 self._pending_retry = None
-                await self._wait_for_retry(plan.delay)
+                await self._wait_for_retry(plan)
                 self._control.budget.record_retry(plan)
             if self._attempt is None and not self._open_attempt():
                 self._closed = True
@@ -946,7 +958,6 @@ class CompletionRun(AsyncIterator[StreamEvent]):
                         max(0, self._control.budget.attempts - 1),
                     )
             return False
-        self._fact(Decision.HOLD if plan.is_rate_limit_hold else Decision.STALL if plan.is_stall else Decision.RETRY)
         notice = self._retry_notice(plan, error)
         if self._retry_usage is not None:
             notice.data["usage"] = self._retry_usage
@@ -979,11 +990,36 @@ class CompletionRun(AsyncIterator[StreamEvent]):
             account() if account is not None else None,
         )
 
-    async def _wait_for_retry(self, delay: float) -> None:
-        if self._rate_limit_hold:
-            await self._wait_for_rate_limit_hold(delay)
-            return
-        await self._wait_step(delay)
+    async def _wait_for_retry(self, plan: RetryPlan) -> None:
+        call = self._logical_call
+        operation = call.recorder.begin_operation(Operation(Kind.MODEL), socket_path=call.socket_path) if call else None
+        if operation is not None:
+            operation.link(LinkFact('call', call.group_id))
+            trigger = Decision.HOLD if plan.is_rate_limit_hold else Decision.STALL if plan.is_stall else Decision.RETRY
+            try:
+                reason = RetryReason(plan.reason)
+            except ValueError:
+                reason = RetryReason.OTHER
+            milliseconds = plan.delay * 1000
+            if math.isfinite(milliseconds) and 0 <= milliseconds <= 2**31 - 1:
+                operation.decision(DecisionFact(
+                    trigger, retry_reason=reason, delay_ms=round(milliseconds),
+                    provider_code=open_provider_code(plan.reason) if reason is RetryReason.OTHER else None,
+                ))
+            start = operation.offset_ns()
+        result = Result.SUCCESS
+        try:
+            if self._rate_limit_hold:
+                await self._wait_for_rate_limit_hold(plan.delay)
+            else:
+                await self._wait_step(plan.delay)
+        except BaseException as exc:
+            result = Result.CANCELLED if isinstance(exc, asyncio.CancelledError) else Result.FAILED
+            raise
+        finally:
+            if operation is not None:
+                operation.phase(PhaseFact('wait', start, operation.offset_ns()))
+                operation.finish(OperationOutcome(Kind.MODEL, result))
 
     async def _wait_for_rate_limit_hold(self, delay: float) -> None:
         """Wait out a hold; a re-login wakes it, an account switch ends this run."""

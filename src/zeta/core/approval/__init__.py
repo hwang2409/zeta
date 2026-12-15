@@ -33,6 +33,7 @@ from ._path import (
     _canonical_path,
     _match_path_pattern,
 )
+from ._poll import _poll_approval_resolution
 from ._rule import ApprovalRule, exact_pattern, parse_approval_rule
 from ._sessions_guard import (
     SESSIONS_PROTECTED,
@@ -189,36 +190,6 @@ class _AbortSignal(Protocol):
 
     async def wait(self) -> None: ...
 
-
-async def _poll_approval_resolution(
-    abort_signal: _AbortSignal,
-    *,
-    current: Callable[[], Awaitable[tuple[bool, ApprovalDecision | None]]],
-    abort_or_winner: Callable[[], Awaitable[ApprovalDecision | None]],
-) -> ApprovalDecision | None:
-    while True:
-        resolved, decision = await current()
-        if resolved:
-            return decision
-        if abort_signal.is_set():
-            return await abort_or_winner()
-        abort_task = asyncio.create_task(abort_signal.wait())
-        poll_task = asyncio.create_task(asyncio.sleep(0.05))
-        try:
-            done, pending = await asyncio.wait(
-                {abort_task, poll_task},
-                return_when=asyncio.FIRST_COMPLETED,
-            )
-        except asyncio.CancelledError:
-            abort_task.cancel()
-            poll_task.cancel()
-            await asyncio.gather(abort_task, poll_task, return_exceptions=True)
-            raise
-        for task in pending:
-            task.cancel()
-        await asyncio.gather(*pending, return_exceptions=True)
-        if abort_task in done:
-            return await abort_or_winner()
 
 
 class ApprovalAbortPolicy(Protocol):
@@ -521,9 +492,9 @@ class ApprovalPolicy(ApprovalAbortPolicy):
         """Loud configuration notices for rejected rules."""
 
         return tuple(self._notices)
-    def _observed_decision(self, trigger: str, value: ApprovalDecision, call_id: str | None = None) -> ApprovalDecision:
+    def _observed_decision(self, trigger, value, call_id=None, *, binding='none', scoped=False):
         from ._facts import approval_fact
-        return approval_fact(self, trigger, value, call_id)
+        return approval_fact(self, trigger, value, call_id, binding=binding, scoped=scoped)
 
     def decide(self, capability: ApprovalCapability) -> ApprovalDecision:
         """Match one registry-resolved capability against parsed rules."""
@@ -590,9 +561,10 @@ class ApprovalPolicy(ApprovalAbortPolicy):
         target_cwd: str | None,
         delegated: bool,
     ) -> Authorization:
-        if self._mutates_sessions(capability, target_cwd if delegated else None):
-            return Authorization(ApprovalDecision.DENY, reason=SESSIONS_PROTECTED)
         kind = str(capability.binding)
+        if self._mutates_sessions(capability, target_cwd if delegated else None):
+            return Authorization(self._observed_decision("policy_refused", ApprovalDecision.DENY, binding=kind),
+                                 reason=SESSIONS_PROTECTED)
         if kind == "path":
             decision, target, scoped = self._decide_path(
                 capability, rule_cwd=rule_cwd, target_cwd=target_cwd,
@@ -605,9 +577,10 @@ class ApprovalPolicy(ApprovalAbortPolicy):
             if capability.tool == "bash":
                 decision, scoped = self._decide_bash(capability, allow_scoped=same_cwd)
             elif self._matches(self._always_deny, capability, unreadable=True):
-                return Authorization(ApprovalDecision.DENY)
+                return Authorization(self._observed_decision("deny_rule", ApprovalDecision.DENY, binding=kind))
             elif self._matches(self._always_ask, capability, unreadable=True):
-                decision, scoped = ApprovalDecision.ASK, False
+                decision = self._observed_decision("ask_rule", ApprovalDecision.ASK, binding=kind)
+                scoped = False
             else:
                 matching = [
                     rule for rule in self.always_allow
@@ -616,6 +589,8 @@ class ApprovalPolicy(ApprovalAbortPolicy):
                 ]
                 decision = ApprovalDecision.ALLOW if matching else self.default
                 scoped = bool(matching) and all(rule.pattern is not None for rule in matching)
+                self._observed_decision("allow_rule" if matching else "default_policy", decision,
+                                        binding=kind, scoped=scoped)
             target = os.path.realpath(target_cwd) if target_cwd is not None else None
             bind = _bind_approved_cwd
         else:
@@ -786,6 +761,9 @@ class ApprovalPolicy(ApprovalAbortPolicy):
             (self.always_allow, ApprovalDecision.ALLOW),
         )
         fallback = ApprovalDecision.ASK if deny_only else self.default
+        def observed(trigger: str, value: ApprovalDecision, scoped: bool):
+            return self._observed_decision(trigger, value, binding='path', scoped=scoped), target, scoped
+
         for rules, decision in tiers[:1] if deny_only else tiers:
             result = self._match_path_tier(
                 rules,
@@ -798,9 +776,12 @@ class ApprovalPolicy(ApprovalAbortPolicy):
             if result is not None:
                 if result[0] is None:
                     # An unresolvable rule could have matched; never answer looser than default.
-                    return _stricter_than_ask(fallback), target, False
-                return result[0], target, result[1]
-        return (fallback if target is not None else _stricter_than_ask(fallback)), target, False
+                    return observed("policy_refused", _stricter_than_ask(fallback), False)
+                trigger = {ApprovalDecision.DENY: "deny_rule", ApprovalDecision.ASK: "ask_rule",
+                           ApprovalDecision.ALLOW: "allow_rule"}[decision]
+                return observed(trigger, result[0], result[1])
+        value = fallback if target is not None else _stricter_than_ask(fallback)
+        return (value, target, False) if deny_only else observed("default_policy", value, False)
 
     @staticmethod
     def _match_path_tier(

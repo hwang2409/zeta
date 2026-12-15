@@ -23,7 +23,7 @@ from ...codex import (
 )
 from ...core.abort import AbortSignal
 from ...core.session import account_home
-from ...telemetry.facts import Kind, OperationOutcome, Result
+from ...telemetry.facts import Kind, OperationOutcome, ProviderTerminal, Result
 from ...telemetry.final_body import observe_final_body
 from ...telemetry.operation import OperationHandle
 from .._web_clients import SessionWebClients
@@ -205,7 +205,7 @@ async def _search_with_account(
 ) -> CodexSearchResult:
     timeout = httpx.Timeout(CODEX_SEARCH_TIMEOUT)
     attempt: OperationHandle | None = None
-    attempt_result = Result.FAILED
+    attempt_result, terminal = Result.FAILED, ProviderTerminal.FAILED
 
     def bind_attempt(operation: OperationHandle) -> None:
         nonlocal attempt
@@ -254,6 +254,7 @@ async def _search_with_account(
                 "POST", CODEX_API_URL, headers=headers, content=body
             ) as response:
                 if response.status_code >= 400:
+                    terminal = ProviderTerminal.UPSTREAM_STATUS
                     raise CodexHTTPError(
                         f"Codex search failed with HTTP {response.status_code}",
                         status_code=response.status_code,
@@ -262,15 +263,17 @@ async def _search_with_account(
                 async for event in _events(response, abort_signal):
                     accumulator.consume(event)
                 result = accumulator.result()
-            attempt_result = Result.SUCCESS
+            attempt_result, terminal = Result.SUCCESS, ProviderTerminal.SUCCESS
             return result
     except asyncio.CancelledError:
-        attempt_result = Result.CANCELLED
+        attempt_result, terminal = Result.CANCELLED, ProviderTerminal.CANCELLED
         raise
     except (httpx.TimeoutException, TimeoutError) as exc:
+        terminal = ProviderTerminal.TIMEOUT
         raise CodexBackendError("Codex search timed out") from exc
     except httpx.HTTPError as exc:
+        terminal = ProviderTerminal.TRANSPORT_ERROR
         raise CodexBackendError("Codex search request failed") from exc
     finally:
         if attempt is not None:
-            attempt.finish(OperationOutcome(Kind.ATTEMPT, attempt_result))
+            attempt.finish(OperationOutcome(Kind.ATTEMPT, attempt_result, terminal_code=terminal))

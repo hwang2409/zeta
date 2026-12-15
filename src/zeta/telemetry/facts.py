@@ -97,6 +97,55 @@ class Result(StrEnum):
     SOURCE_REPLACED = 'source_replaced'
 
 
+class ProviderTerminal(StrEnum):
+    SUCCESS = 'success'
+    TRANSPORT_ERROR = 'transport_error'
+    CANCELLED = 'cancelled'
+    GENERATOR_CLOSED = 'generator_closed'
+    FRAME_REJECTED = 'frame_rejected'
+    UPSTREAM_STATUS = 'upstream_status'
+    HEADER_REJECTED = 'header_rejected'
+    AUTH_REPLAY = 'auth_replay'
+    TRANSIENT_REPLAY = 'transient_replay'
+    CONNECT_REPLAY = 'connect_replay'
+    CLIENT_DISCONNECTED = 'client_disconnected'
+    CLOSING = 'closing'
+    PARTIAL = 'partial'
+    FAILED = 'failed'
+    REFUSED = 'refused'
+    TIMEOUT = 'timeout'
+    PROCESS_EXIT = 'process_exit'
+    OTHER = 'other'
+
+
+class RetryReason(StrEnum):
+    SUBSCRIPTION_LIMIT = 'subscription_limit'
+    ACCOUNT_LOCK_TIMEOUT = 'account_lock_timeout'
+    SERVER_ERROR = 'server_error'
+    TIMEOUT = 'timeout'
+    TRANSPORT_ERROR = 'transport_error'
+    HTTP_ERROR = 'http_error'
+    STREAM_ERROR = 'stream_error'
+    INVALID_REQUEST_ERROR = 'invalid_request_error'
+    RATE_LIMIT_ERROR = 'rate_limit_error'
+    OVERLOADED_ERROR = 'overloaded_error'
+    BACKEND_ERROR = 'backend_error'
+    OTHER = 'other'
+
+
+class ApprovalBinding(StrEnum):
+    NONE = 'none'
+    PATH = 'path'
+    CWD = 'cwd'
+    OTHER = 'other'
+
+
+class ApprovalScope(StrEnum):
+    UNSCOPED = 'unscoped'
+    SCOPED = 'scoped'
+    OTHER = 'other'
+
+
 class Dimension(StrEnum):
     ZETA = 'zeta'
     BUILD = 'build'
@@ -155,6 +204,11 @@ class DecisionFact:
     trigger: Decision
     before: int | None = None
     after: int | None = None
+    retry_reason: RetryReason | None = None
+    delay_ms: int | None = None
+    provider_code: str | None = None
+    binding: ApprovalBinding | None = None
+    scope: ApprovalScope | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -182,6 +236,7 @@ class OperationOutcome:
     kind: Kind
     result: Result
     count: int | None = None
+    terminal_code: ProviderTerminal | None = None
 
 
 type FactOwner = CaptureOwner | HomeOwner
@@ -273,12 +328,24 @@ def validate(fact: Scalar) -> None:
             )):
                 raise ValueError('invalid owner transition')
             number(observed)
-        case DecisionFact(trigger, before, after):
+        case DecisionFact(trigger, before, after, retry, delay, code, binding, scope):
             if not isinstance(trigger, Decision):
                 raise TypeError('unknown decision')
             for value in (before, after):
                 if value is not None:
                     number(value)
+            if retry is not None or delay is not None or code is not None:
+                if trigger not in {Decision.RETRY, Decision.HOLD, Decision.STALL} or not isinstance(retry, RetryReason):
+                    raise ValueError('illegal retry detail')
+                number(delay, 2**31 - 1)
+                if code is not None:
+                    if retry is not RetryReason.OTHER:
+                        raise ValueError('unexpected open provider code')
+                    token(code, _PROVIDER_CODE)
+            if (binding is not None or scope is not None) and (
+                not isinstance(binding, ApprovalBinding) or not isinstance(scope, ApprovalScope)
+            ):
+                raise ValueError('invalid approval detail')
         case PhaseFact(name, start, end):
             if name not in ('dispatch', 'wait', 'execute', 'chunk', 'map', 'reduce', 'fallback', 'cleanup'):
                 raise ValueError('unknown phase')
@@ -306,11 +373,26 @@ def validate(fact: Scalar) -> None:
             if kind not in ('call', 'attempt', 'predecessor', 'successor', 'tool', 'effect', 'child', 'notification', 'delivery', 'source', 'target'):
                 raise ValueError('unknown link')
             token(key)
-        case OperationOutcome(kind, result, count):
+        case OperationOutcome(kind, result, count, terminal):
             if not isinstance(kind, Kind) or not isinstance(result, Result):
                 raise TypeError('unknown outcome')
             if count is not None:
                 number(count)
+            if terminal is not None and (kind is not Kind.ATTEMPT or not isinstance(terminal, ProviderTerminal)):
+                raise ValueError('illegal provider terminal detail')
+
+
+_PROVIDER_CODE = re.compile(r"[A-Za-z][A-Za-z0-9_.-]{0,63}")
+
+
+def open_provider_code(value: str) -> str | None:
+    if not _PROVIDER_CODE.fullmatch(value):
+        return None
+    try:
+        _safe_strings(value)
+    except ValueError:
+        return None
+    return value
 
 
 _INTEGER_VERSIONS = {Dimension.SESSION_EPOCH, Dimension.TELEMETRY_SCHEMA, Dimension.PAGE_SIZE, Dimension.FACT_SCHEMA}
@@ -372,6 +454,9 @@ def validate_member(kind: Kind, fact: Scalar, offset: int, started: int) -> None
             legal.add(Decision.STALL)
         if kind in _HOME_KINDS:
             legal |= {Decision.DELETE, Decision.RECLAIM, Decision.RESUME, Decision.PUBLISH}
+        if (fact.retry_reason is not None and kind not in {Kind.MODEL, Kind.ATTEMPT}
+                or fact.binding is not None and kind is not Kind.APPROVAL):
+            raise ValueError('illegal decision detail family')
         if fact.trigger not in legal:
             raise ValueError('illegal decision family')
     if isinstance(fact, PhaseFact):
@@ -426,8 +511,13 @@ def _decode_fact(tag: str, data: dict) -> Scalar:
         data['kind'] = Kind(data['kind'])
     if cls is OperationOutcome:
         data['result'] = Result(data['result'])
+        if data['terminal_code'] is not None:
+            data['terminal_code'] = ProviderTerminal(data['terminal_code'])
     if cls is DecisionFact:
         data['trigger'] = Decision(data['trigger'])
+        for key, enum in (('retry_reason', RetryReason), ('binding', ApprovalBinding), ('scope', ApprovalScope)):
+            if data[key] is not None:
+                data[key] = enum(data[key])
     if cls is VersionFact:
         data['dimension'] = Dimension(data['dimension'])
     if cls in (Operation, OwnerTransitionSpec):

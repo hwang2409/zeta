@@ -363,11 +363,11 @@ class AttemptOutput:
             self.discard()
             return
         if self._operation is not None:
-            from .facts import Kind, OperationOutcome, Result
+            from .facts import Kind, OperationOutcome, ProviderTerminal, Result
 
             result = {'success': Result.SUCCESS, 'cancelled': Result.CANCELLED,
                       'refused': Result.REFUSED}.get(terminal, Result.FAILED)
-            self._operation.finish(OperationOutcome(Kind.ATTEMPT, result))
+            self._operation.finish(OperationOutcome(Kind.ATTEMPT, result, terminal_code=ProviderTerminal(terminal)))
             self._operation = None
         self.close_scalar()
         with self._lock:
