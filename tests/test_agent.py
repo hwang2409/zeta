@@ -3260,14 +3260,15 @@ async def test_notification_during_wake_setup_waits_for_next_delivery(
         for event in events
         if event.type is StreamEventType.AGENT_NOTIFICATION
     ]
-    assert notification_events_seen == ["child-1", "child-2"]
+    assert notification_events_seen == ["child-1"]
     assert len(backend.calls) == 1
     wake_batches = [
         [entry["child_instance_id"] for entry in message.metadata["notifications"]]
         for message in backend.calls[0][0]
         if message.metadata.get("zeta_event") == "agent_notifications"
     ]
-    assert wake_batches == [["child-1", "child-2"]]
+    assert wake_batches == [["child-1"]]
+    assert [row.data["child_instance_id"] for row in store.agent_notifications()] == ["child-2"]
     await loop.close()
 
 

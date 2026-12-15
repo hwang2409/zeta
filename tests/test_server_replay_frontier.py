@@ -33,6 +33,7 @@ from tests.support.replay_transport import (
     negotiate,
     replay_server,
 )
+from tests.test_notification_context_registry import TASK, _params, _task_catalog
 from zeta.core.store import ConversationStore, _row_history
 from zeta.model_input import ModelInputEnvelope
 from zeta.protocol.types import (
@@ -52,6 +53,7 @@ from zeta.server.event_contract import NOTIFICATION_WIRE_EVENTS
 from zeta.server.protocol import EventDescriptor
 from zeta.server.server import _Client
 from zeta.server.session_replay import DeferredFrame, rows
+from zeta.storage_format import advance
 
 pytest_plugins = ("tests.support.socket_fixtures",)
 
@@ -59,6 +61,7 @@ TRANSPORTS: tuple[Transport, ...] = ("unix", "websocket")
 CONTROLLER_FEATURES = (
     "delivery_id",
     "delivery_tool_policy_v1",
+    "notification_context_v1",
     "user_message_event",
     "user_message_delivery_id",
     "model_input_ids",
@@ -141,7 +144,7 @@ async def _serve(
     await negotiate(controller, extra=CONTROLLER_FEATURES + controller_extra, protocol_version="1.2")
     created = await controller.request(2, "new_session", {"provider": "codex"})
     await negotiate(
-        observer, observer=True, extra=("child_runs", "child_recovery", "content_read", "delivery_id", "delivery_tool_policy_v1"), protocol_version="1.2",
+        observer, observer=True, extra=("child_runs", "child_recovery", "content_read", "delivery_id", "delivery_tool_policy_v1", "notification_context_v1"), protocol_version="1.2",
     )
     serve = Serve(server, transport, controller, observer, created["result"]["session"]["session_id"])
     assert server.connections is not None
@@ -216,7 +219,7 @@ def _history_rows_for(
             for row in history
             if row.get("event") == event.value and row.get("request_id") == fields["request_id"]
         ]
-    if event is EventDescriptor.DELIVERY_TOOL_POLICY_CHANGED:
+    if event in {EventDescriptor.DELIVERY_TOOL_POLICY_CHANGED, EventDescriptor.NOTIFICATION_CONTEXT_CLAIMED}:
         return [row for row in history if row.get("event") == event.value and row.get("data") == data]
     if event is EventDescriptor.DELIVERY_STATUS:
         return [
@@ -526,6 +529,17 @@ async def _notification_wake(serve: Serve, _backend: Any) -> None:
     await _wait_event(serve.observer, "agent_end")
 
 
+async def _context_claim(serve: Serve, _backend: Any) -> None:
+    await asyncio.to_thread(_task_catalog, serve.store, [TASK])
+    reply = await serve.controller.request(
+        serve.request_id(), "notification_context_register", _params(serve.session_id),
+    )
+    assert reply["result"]["accepted"] is True
+    serve.store.append_task_notification(task_id=TASK, command="true", exit_code=0)
+    serve.server.controllers.attached().runtime.loop.notify_background_persisted()
+    await _wait_event(serve.observer, "agent_end")
+
+
 async def _dropped_steer(serve: Serve, backend: BlockingBackend) -> None:
     await serve.controller.request(serve.request_id(), "send", {"text": "go"})
     await await_or_fail(backend.started.wait(), what="turn running")
@@ -587,6 +601,7 @@ SCENARIOS = {
     "background_child_idle": Scenario(
         "background_child_idle", _background_backend, lambda s, b: _background(s, b, wait_for_parent_idle=True)
     ),
+    "context_claim": Scenario("context_claim", lambda tmp: _text_backend("ok"), _context_claim),
     "notification_wake": Scenario("notification_wake", lambda tmp: _text_backend("ok"), _notification_wake),
     "dropped_steer": Scenario("dropped_steer", lambda tmp: BlockingBackend(), _dropped_steer),
     "synthetic_abort": Scenario("synthetic_abort", lambda tmp: FakeBackend([]), lambda s, b: _synthetic_abort(s)),
@@ -615,6 +630,7 @@ PREMISE_SCENARIOS: dict[Route, tuple[str, ...]] = {
     (EventDescriptor.APPROVAL_END, "delegated"): ("background_child_idle",),
     (EventDescriptor.DELIVERY_STATUS, ""): ("dropped_steer",),
     (EventDescriptor.DELIVERY_TOOL_POLICY_CHANGED, ""): ("delivery_idle",),
+    (EventDescriptor.NOTIFICATION_CONTEXT_CLAIMED, ""): ("context_claim",),
     (EventDescriptor.CHILD_STARTED, ""): ("background_child",),
     (EventDescriptor.CHILD_ENDED, ""): ("background_child",),
     **{(event, "durable"): (f"notification_{event.value}",)
@@ -644,6 +660,8 @@ async def _run_scenario(tmp_path: Path, transport: Transport, name: str) -> tupl
     scenario = SCENARIOS[name]
     backend = scenario.backend(tmp_path)
     controller_extra = ("content_read",) if name == "send_images_content_read" else ()
+    if name == "context_claim":
+        await asyncio.to_thread(advance, tmp_path, expected_epoch=0, target_epoch=22)
     serve = await _serve(tmp_path, transport, backend, controller_extra=controller_extra)
     try:
         await serve.join(serve.observer)
@@ -720,7 +738,11 @@ async def test_premise_row_backed_frame_covers_its_history_row(
         for fields, facts, covers in records:
             matched = _history_rows_for(route[0], fields, facts, history)
             assert len({row["id"] for row in matched}) == 1, (route, fields, matched)
-            covered_seq = matched[0].get("sequence", seqs.get(matched[0]["id"]))
+            row_id = matched[0]["id"]
+            if route[0] is EventDescriptor.NOTIFICATION_CONTEXT_CLAIMED:
+                assert row_id.endswith(":notification_context_claimed")
+                row_id = row_id.removesuffix(":notification_context_claimed")
+            covered_seq = matched[0].get("sequence", seqs.get(row_id))
             assert covers == covered_seq, (route, covers, matched[0])
     finally:
         await _close(serve)
