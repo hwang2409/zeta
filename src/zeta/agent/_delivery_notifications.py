@@ -278,6 +278,25 @@ def _with_notification_receipt(
     })
 
 
+def _reuse_staged_context(
+    fold: DeliveryFold,
+    pending_by_id: Mapping[str, ConversationEntry],
+    budget: int | None,
+    token_counter: Callable[[Sequence[Message]], int] | None,
+) -> tuple[tuple[list[ConversationEntry], Message] | None, set[str]]:
+    """Reuse a frozen claim whole, or exclude its IDs from fresh staging."""
+    frozen_ids: set[str] = set()
+    for batch in fold.staged_notification_batches.newest_first:
+        if STAGED_CONTEXT not in batch.message.metadata:
+            continue
+        ids = staged_notification_ids(batch.message.metadata)
+        if all(item in pending_by_id or item in fold.active_ordinary_updates for item in ids):
+            if _notification_fits(batch.message, budget, token_counter):
+                return ([fold.active_notifications[item] for item in ids], batch.message), frozen_ids
+            frozen_ids.update(ids)
+    return None, frozen_ids
+
+
 def _select_notification_delivery(
     store: ConversationStore,
     pending: Sequence[ConversationEntry],
@@ -289,15 +308,10 @@ def _select_notification_delivery(
         return [], None, False
     fold = store.delivery_fold
     pending_by_id = {entry.id: entry for entry in pending}
-    frozen_ids: set[str] = set()
-    for batch in fold.staged_notification_batches.newest_first:
-        if STAGED_CONTEXT not in batch.message.metadata:
-            continue
-        ids = staged_notification_ids(batch.message.metadata)
-        if all(item in pending_by_id or item in fold.active_ordinary_updates for item in ids):
-            if _notification_fits(batch.message, notification_budget, token_counter):
-                return [fold.active_notifications[item] for item in ids], batch.message, True
-            frozen_ids.update(ids)
+    retained, frozen_ids = _reuse_staged_context(fold, pending_by_id, notification_budget, token_counter)
+    if retained is not None:
+        entries, message = retained
+        return entries, message, True
     if frozen_ids:
         pending = [entry for entry in pending if entry.id not in frozen_ids]
         pending_by_id = {entry.id: entry for entry in pending}
