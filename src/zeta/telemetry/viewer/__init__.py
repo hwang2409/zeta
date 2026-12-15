@@ -72,7 +72,7 @@ def _id(value: object) -> str:
 
 
 def _parse(params: Mapping[str, object]) -> _Query:
-    if params.keys() - ({"session_id", "operation_id"} | _PAGE_KEYS):
+    if not set(params) <= ({"session_id", "operation_id"} | _PAGE_KEYS):
         raise InvalidParams("unknown detail params")
     session = _id(params.get("session_id"))
     direct = _id(params["operation_id"]) if "operation_id" in params else None

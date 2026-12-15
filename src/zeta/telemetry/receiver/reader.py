@@ -681,11 +681,17 @@ def _status(home: Path, endpoint: str | None, live: Mapping[str, Any], connectio
     }
 
 
-_DETAIL_SQL = """SELECT operation_id, operation_sequence, operation_kind,
+_DETAIL_SELECT = """SELECT operation_id, operation_sequence, operation_kind,
     parent_id AS parent_operation_id, turn_id, turn_number, started_wall AS started_ns,
-    terminal_kind, completeness AS fact_completeness, order_state
-    FROM fact_operations JOIN fact_generations USING (generation)
+    terminal_kind, completeness AS fact_completeness, order_state FROM fact_operations"""
+_DETAIL_SCOPE = """JOIN fact_generations USING (generation)
     WHERE owner_scope='session' AND owner_id=? AND incarnation=?"""
+_DETAIL_SQL = f"{_DETAIL_SELECT} {_DETAIL_SCOPE} AND operation_id=?"
+_DETAIL_PAGE_SCOPE = f"{_DETAIL_SCOPE} AND operation_sequence<=?"
+# Pin the v10 indexes so a filtered page cannot walk the full owner range.
+_DETAIL_OWNER_PAGE = f"{_DETAIL_SELECT} INDEXED BY fact_owner_page {_DETAIL_PAGE_SCOPE}"
+_DETAIL_TURN_PAGE = f"{_DETAIL_SELECT} INDEXED BY fact_turn_page {_DETAIL_PAGE_SCOPE} AND turn_id=?"
+_DETAIL_PARENT_PAGE = f"{_DETAIL_SELECT} INDEXED BY fact_parent_page {_DETAIL_PAGE_SCOPE} AND parent_id=?"
 
 
 class TelemetryDetailReader:
@@ -720,20 +726,19 @@ class TelemetryDetailReader:
             if pinned_owner != fingerprint or sequence > committed:
                 raise InvalidParams("invalid cursor")
             if query.operation_id is not None:
-                rows = db.execute(f"{_DETAIL_SQL} AND operation_id=?", (*key, query.operation_id)).fetchall()
+                rows = db.execute(_DETAIL_SQL, (*key, query.operation_id)).fetchall()
                 if not rows:
                     raise OperationNotFound(query.operation_id)
                 result = shape(_detail_operations(db, rows), None)
                 if not fits(result):
                     raise TooLarge("one operation does not fit the frame")
                 return result
-            sql = f"{_DETAIL_SQL} AND operation_sequence<=?"
-            args = [*key, sequence]
+            sql, args = _DETAIL_OWNER_PAGE, [*key, sequence]
             if query.turn_id is not None:
-                sql += " AND turn_id=?"
+                sql = _DETAIL_TURN_PAGE
                 args.append(query.turn_id)
             elif query.parent_operation_id is not None:
-                sql += " AND parent_id=?"
+                sql = _DETAIL_PARENT_PAGE
                 args.append(query.parent_operation_id)
             return keyset_page(
                 db, sql, args, _ORDER, start, limit=query.limit, fits=fits, shape=shape,
