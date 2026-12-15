@@ -50,7 +50,14 @@ from ..core.store._step_delivery import (
     TerminalSettlement,
     validate_delivery_input,
 )
-from ..protocol.types import ErrorInfo, Message, MessageOrigin
+from ..core.store.notification_context import claimed_event
+from ..protocol.types import (
+    ErrorInfo,
+    Message,
+    MessageOrigin,
+    StreamEvent,
+    StreamEventType,
+)
 from ._delivery_notifications import (
     _notification_digest,
     _select_notification_delivery,
@@ -152,6 +159,7 @@ class StepDeliveryFlow:
         self._suppressed_ids: set[str] = set()
         self._edges: set[DeliverySource] = set()
         self._claim: DeliveryClaim | None = None
+        self._announced_context_rows: set[str] = set()
         self._policies = deferred_policies or DeferredPolicies(store)
         self._active_steering: ClientSteeringClaim | None = None
         self._prompt_priority: str | None = None
@@ -419,6 +427,19 @@ class StepDeliveryFlow:
             self.initialize_resident_edges()
             raise
 
+    def announce_notification_context(self, claim: DeliveryClaim) -> StreamEvent | None:
+        staged = claim.staged
+        if staged.notification_source is None or staged.notification_message is None:
+            return None
+        row_id, seq = staged.notification_source
+        if row_id in self._announced_context_rows:
+            return None
+        data = claimed_event(staged.notification_message)
+        if data is None:
+            return None
+        self._announced_context_rows.add(row_id)
+        return StreamEvent(StreamEventType.NOTIFICATION_CONTEXT_CLAIMED, data=data, row_seq=seq)
+
     async def reserved_claim_tokens(self, claim: DeliveryClaim, schemas: Sequence[Mapping[str, Any]]) -> int:
         assembler = self._context_assembler
         if assembler is None:
@@ -608,6 +629,7 @@ class StepDeliveryFlow:
                 staged.publications.notifications if notification else (),
                 staged.publications.delivered_prompt if prompt else None,
             ),
+            staged.notification_source if notification else None,
         )
 
     @property

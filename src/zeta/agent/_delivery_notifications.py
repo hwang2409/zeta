@@ -13,6 +13,10 @@ from typing import TYPE_CHECKING
 
 from ..core.checkpoints import ConversationEntry
 from ..core.store._delivery_fold import staged_notification_ids
+from ..core.store.notification_context import (
+    STAGED_CONTEXT,
+    NotificationContextRegistry,
+)
 from ..project_inbox_sent.notifications import project_inbox_notification
 from ..protocol.terminal_error import read_terminal_error
 from ..protocol.types import (
@@ -27,6 +31,7 @@ from .receipt import agent_output_pointer
 if TYPE_CHECKING:
     from ..core.store import ConversationStore
     from ..core.store._delivery_fold import DeliveryFold, StagedNotificationBatch
+    from ..core.store.notification_context import _StageContext
 
 type JSONValue = (
     None | bool | int | float | str | list[JSONValue] | dict[str, JSONValue]
@@ -284,9 +289,23 @@ def _select_notification_delivery(
         return [], None, False
     fold = store.delivery_fold
     pending_by_id = {entry.id: entry for entry in pending}
+    frozen_ids: set[str] = set()
+    for batch in fold.staged_notification_batches.newest_first:
+        if STAGED_CONTEXT not in batch.message.metadata:
+            continue
+        ids = staged_notification_ids(batch.message.metadata)
+        if all(item in pending_by_id or item in fold.active_ordinary_updates for item in ids):
+            if _notification_fits(batch.message, notification_budget, token_counter):
+                return [fold.active_notifications[item] for item in ids], batch.message, True
+            frozen_ids.update(ids)
+    if frozen_ids:
+        pending = [entry for entry in pending if entry.id not in frozen_ids]
+        pending_by_id = {entry.id: entry for entry in pending}
     has_retained_ordinary = False
     if include_update_digest and fold.active_ordinary_updates:
         for batch in fold.staged_notification_batches.newest_first:
+            if STAGED_CONTEXT in batch.message.metadata:
+                continue
             ordinary = [
                 fold.active_ordinary_updates[item]
                 for item in batch.notification_ids if item in fold.active_ordinary_updates
@@ -307,10 +326,14 @@ def _select_notification_delivery(
         retained_priority = _reuse_priority_delivery(fold, pending_by_id, notification_budget, token_counter)
         if retained_priority is not None:
             return retained_priority
-    selected, message = _largest_fitting_notification_delivery(pending, notification_budget, token_counter)
+    context = NotificationContextRegistry(store).stage_exact(pending)
+    if context.projection(pending)[0]:
+        selected, message = _select_with_context(pending, notification_budget, token_counter, context)
+    else:
+        selected, message = _largest_fitting_notification_delivery(pending, notification_budget, token_counter)
     # A retained receipt that cannot fit must not displace priority or have its
     # ordinary ids silently staged again with newer rows.
-    if not include_update_digest or has_retained_ordinary or not fold.active_ordinary_updates:
+    if not include_update_digest or frozen_ids or has_retained_ordinary or not fold.active_ordinary_updates:
         return selected, message, False
     return _stage_ordinary_updates(fold, pending, selected, message, notification_budget, token_counter)
 
@@ -379,6 +402,8 @@ def _reuse_priority_delivery(
     token_counter: Callable[[Sequence[Message]], int] | None,
 ) -> tuple[list[ConversationEntry], Message, bool] | None:
     for batch in fold.staged_notification_batches.newest_first:
+        if STAGED_CONTEXT in batch.message.metadata:
+            continue
         selected = [pending_by_id[item] for item in batch.notification_ids if item in pending_by_id]
         if not selected:
             continue
@@ -386,6 +411,24 @@ def _reuse_priority_delivery(
         if _notification_fits(projected, budget, token_counter):
             return selected, projected, True
     return None
+
+
+def _select_with_context(
+    pending: Sequence[ConversationEntry],
+    budget: int | None,
+    counter: Callable[[Sequence[Message]], int] | None,
+    context: _StageContext,
+) -> tuple[list[ConversationEntry], Message | None]:
+    selected: list[ConversationEntry] = []
+    message = None
+    for entry in pending:
+        candidate = [*selected, entry]
+        for digest in (False, True):
+            rendered = context.enrich(candidate, _notification_message(candidate, digest=digest))
+            if _notification_fits(rendered, budget, counter):
+                selected, message = candidate, rendered
+                break
+    return selected, message
 
 
 def _largest_fitting_notification_delivery(

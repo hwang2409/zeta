@@ -814,13 +814,6 @@ class AgentLoop(
             await self._append_turn_message(user_message)
         if not reload_child_profile:
             await self._flush_live_config_notices()
-        setup_error: ErrorInfo | None = None
-        try:
-            await self._ensure_mcp_servers()
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:  # noqa: BLE001 - report setup failures
-            setup_error = _error_info(exc)
         inbox_status_message = self._project_inbox_status_message()
         if inbox_status_message is not None:
             scanner = self._inbox_scanner
@@ -841,14 +834,6 @@ class AgentLoop(
                     )
                 ),
             )
-        if setup_error is not None:
-            self._persist_partial_with_cancelled_tools([], None, failure=setup_error)
-            yield StreamEvent(StreamEventType.AGENT_START)
-            yield StreamEvent(StreamEventType.ERROR, error=setup_error)
-            if self.agent_instance_id is None:
-                await step_delivery.admit_terminal("foreground_end")
-            yield StreamEvent(StreamEventType.AGENT_END)
-            return
         yield StreamEvent(StreamEventType.AGENT_START)
         turn_number = 0
         wake_start = None

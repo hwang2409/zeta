@@ -5,18 +5,20 @@ from __future__ import annotations
 import json
 import re
 from collections import Counter
-from dataclasses import dataclass
+from collections.abc import Sequence
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
 from ....protocol import host_context
+from ....protocol.types import Message, MessageRole, TextContent
 from ....storage_format import (
     StorageFeature,
     StorageFormatError,
     feature_enabled,
     reject_unknown_keys,
 )
-from ...checkpoints import ConversationIntegrityError
+from ...checkpoints import ConversationEntry, ConversationIntegrityError
 from ...process.background_catalog import (
     parse_background_task_id,
     read_background_task_records,
@@ -28,11 +30,14 @@ from .._child_runs import (
     parse_child_run_id,
     verify_child_run_directory,
 )
+from .._delivery_fold import staged_notification_ids
 from .._rows import MessageFacts
 
 if TYPE_CHECKING:
     from .._store import ConversationStore
 
+STAGED_CONTEXT = "zeta.notification_context_v1"
+CLAIMED_EVENT = "notification_context_claimed"
 _ROW = "notification_context_registered"
 _STAMP = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3}Z")
 CAPACITY = 256
@@ -218,7 +223,8 @@ class NotificationContextRegistry:
         with store._append_lock():
             now = _now()
             prior, retired = self._fold()
-            previous = prior.get(request.work)
+            previous_ref = prior.get(request.work)
+            previous = previous_ref[1] if previous_ref is not None else None
             if previous is not None and previous.request == request:
                 return previous.result(store.session_id, duplicate=True)
             if request.work in retired or previous is not None and now >= previous.expires_at:
@@ -226,7 +232,7 @@ class NotificationContextRegistry:
             if previous is not None:
                 return RegistrationRefusal("conflict")
             active = Counter(
-                row.request.correlation_key for work, row in prior.items()
+                row.request.correlation_key for work, (_, row) in prior.items()
                 if now < row.expires_at and work not in retired
             )
             if active.total() >= CAPACITY or active[request.correlation_key] >= _CORRELATION_CAPACITY:
@@ -235,10 +241,10 @@ class NotificationContextRegistry:
             store._append_row_unlocked(_ROW, row.data())
             return row.result(store.session_id, duplicate=False)
 
-    def _fold(self) -> tuple[dict[WorkIdentity, _StoredRegistration], set[WorkIdentity]]:
+    def _fold(self) -> tuple[dict[WorkIdentity, tuple[str, _StoredRegistration]], set[WorkIdentity]]:
         store = self._store
         rows = store._resident_rows
-        prior: dict[WorkIdentity, _StoredRegistration] = {}
+        prior: dict[WorkIdentity, tuple[str, _StoredRegistration]] = {}
         terminal: dict[str, WorkIdentity] = {}
         retired: set[WorkIdentity] = set()
         # Physical order, not the active branch: a fork does not undo staging or ack.
@@ -247,14 +253,10 @@ class NotificationContextRegistry:
                 row = validate_registration(store.session_id, rows.entry(ref).data)
                 if row.request.work in prior:
                     raise ConversationIntegrityError("duplicate notification context registration")
-                prior[row.request.work] = row
+                prior[row.request.work] = (ref.id, row)
             elif ref.type == "notification":
-                kind, task, child, display_only = ref.facts
-                if display_only is not True:
-                    if kind == "task_exited" and isinstance(task, str):
-                        terminal[ref.id] = WorkIdentity("background_task", task)
-                    elif kind == "agent_completion" and isinstance(child, str):
-                        terminal[ref.id] = WorkIdentity("child_run", child)
+                if (work := _eligible_work(*ref.facts)) is not None:
+                    terminal[ref.id] = work
             elif terminal and ref.type == "notification_ack":
                 work = terminal.get(rows.entry(ref).data["notification_id"])
                 if work is not None:
@@ -262,3 +264,141 @@ class NotificationContextRegistry:
             elif isinstance(ref.facts, MessageFacts):
                 retired.update(terminal[item] for item in ref.facts.agent_notification_ids if item in terminal)
         return prior, retired
+
+
+    def stage_exact(self, pending: Sequence[ConversationEntry]) -> _StageContext:
+        """Snapshot eligible registrations under the exact stage append lock."""
+        if not feature_enabled(self._store._storage_lease.observed_epoch, StorageFeature.STAGED_NOTIFICATION_CONTEXT):
+            return _StageContext({})
+        works = {work for entry in pending if (work := _entry_work(entry)) is not None}
+        if not works:
+            return _StageContext({})
+        prior, retired = self._fold()
+        now = _now()
+        return _StageContext({
+            work: ref for work, ref in prior.items()
+            if work in works and work not in retired and now < ref[1].expires_at
+        })
+
+    def validate_staged(self, entry: ConversationEntry, message: Message) -> None:
+        """Check a claim against the physical prefix, even on abandoned branches."""
+        matches = validate_matches(self._store.session_id, message.metadata[STAGED_CONTEXT])
+        if message.role is not MessageRole.SYSTEM or message.metadata.get("zeta_event") != "agent_notifications":
+            raise ValueError("notification context is not on a staged notification")
+        if len(message.content) != 1 or not isinstance(message.content[0], TextContent):
+            raise ValueError("invalid staged notification text")
+        prior, retired = self._fold()
+        referenced = {}
+        for match in matches:
+            work = WorkIdentity.parse(self._store.session_id, match["work"])
+            if work in referenced or work in retired or work not in prior:
+                raise ValueError("notification context registration unavailable")
+            referenced[work] = prior[work]
+        notifications = self._linked_notifications(entry, message)
+        expected, frame = _StageContext(referenced).projection(notifications)
+        if matches != expected or not message.content[0].text.startswith(frame + "[zeta] background update: "):
+            raise ValueError("notification context does not match staged delivery")
+
+    def _linked_notifications(self, entry: ConversationEntry, message: Message) -> list[ConversationEntry]:
+        rows = self._store._resident_rows
+        ids = staged_notification_ids(message.metadata)
+        receipt = message.metadata.get("zeta.step_delivery")
+        raw_ids = receipt.get("notification_ids") if isinstance(receipt, dict) else None
+        if not ids or raw_ids != list(ids):
+            raise ValueError("invalid notification selection")
+        pending = set(ids)
+        entries = {}
+        cursor = entry.parent_id
+        while cursor is not None and pending:
+            ref = rows.row_by_id(cursor)
+            if ref is None:
+                break
+            if ref.type == "notification_ack" and rows.entry(ref).data["notification_id"] in pending:
+                raise ValueError("staged notification was already acknowledged")
+            if cursor in pending:
+                if ref.type != "notification" or ref.facts[-1] is True:
+                    raise ValueError("invalid staged notification link")
+                pending.remove(cursor)
+                entries[cursor] = rows.entry(ref)
+            cursor = ref.parent_id
+        if pending:
+            raise ValueError("staged notification is not on the source branch")
+        return [entries[item] for item in ids]
+
+
+def validate_matches(session_id: str, value: object) -> list[dict[str, Any]]:
+    if type(value) is not dict:
+        raise ValueError("invalid notification context metadata")
+    reject_unknown_keys(value, "zeta.notification_context_v1")
+    matches = value.get("matches")
+    if (
+        type(value.get("version")) is not int or value["version"] != 1
+        or type(matches) is not list or not 1 <= len(matches) <= CAPACITY
+    ):
+        raise ValueError("invalid notification context version or matches")
+    for match in matches:
+        if type(match) is not dict:
+            raise ValueError("invalid notification context match")
+        reject_unknown_keys(match, "notification_context_match")
+        WorkIdentity.parse(session_id, match.get("work"))
+        ids = match.get("notification_ids")
+        if (
+            type(match.get("registration_row_id")) is not str or not match["registration_row_id"]
+            or type(match.get("correlation_key")) is not str or not match["correlation_key"]
+            or type(ids) is not list or not ids or any(type(item) is not str or not item for item in ids)
+        ):
+            raise ValueError("invalid notification context linkage")
+    return matches
+
+
+def _eligible_work(kind: object, task: object, child: object, display_only: object) -> WorkIdentity | None:
+    if display_only is not True:
+        if kind == "task_exited" and isinstance(task, str):
+            return WorkIdentity("background_task", task)
+        if kind == "agent_completion" and isinstance(child, str):
+            return WorkIdentity("child_run", child)
+    return None
+
+
+def _entry_work(entry: ConversationEntry) -> WorkIdentity | None:
+    data = entry.data
+    return _eligible_work(data.get("kind"), data.get("task_id"), data.get("child_instance_id"), data.get("display_only"))
+
+
+@dataclass(frozen=True, slots=True)
+class _StageContext:
+    active: dict[WorkIdentity, tuple[str, _StoredRegistration]]
+
+    def projection(self, entries: Sequence[ConversationEntry]) -> tuple[list[dict[str, Any]], str]:
+        selected: dict[WorkIdentity, list[str]] = {}
+        for entry in entries:
+            work = _entry_work(entry)
+            if work is not None and work in self.active:
+                selected.setdefault(work, []).append(entry.id)
+        matches, items = [], []
+        for work, ids in selected.items():
+            row_id, row = self.active[work]
+            key = row.request.correlation_key
+            matches.append({"registration_row_id": row_id, "work": work.wire(), "correlation_key": key, "notification_ids": ids})
+            items.append({"correlation_key": key, "context": json.loads(row.request.canonical_context)})
+        return matches, host_context.frame_notifications(items) if items else ""
+
+    def enrich(self, entries: Sequence[ConversationEntry], message: Message) -> Message:
+        matches, frame = self.projection(entries)
+        if not matches:
+            return message
+        return replace(
+            message, content=[TextContent(frame + message.content[0].text)],
+            metadata={**message.metadata, STAGED_CONTEXT: {"version": 1, "matches": matches}},
+        )
+
+
+def claimed_event(message: Message) -> dict[str, Any] | None:
+    """Project only public identity from a validated, committed message."""
+    value = message.metadata.get(STAGED_CONTEXT)
+    if value is None:
+        return None
+    return {"items": [
+        {"correlation_key": match["correlation_key"], "work": dict(match["work"])}
+        for match in value["matches"]
+    ]}

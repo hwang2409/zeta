@@ -1077,6 +1077,7 @@ class ConnectionRegistry(ReplayOutput):
                     served_turn_end="served_turn_end" in features,
                     approval_origin="tool_approval_origin" in features,
                     delivery_policy="delivery_tool_policy_v1" in features,
+                    notification_context="notification_context_v1" in features,
                 ),
                 selected,
             )
@@ -1143,6 +1144,7 @@ class ConnectionRegistry(ReplayOutput):
                         fidelity="session_history_fidelity" in features,
                         approval_origin="tool_approval_origin" in features,
                         delivery_policy="delivery_tool_policy_v1" in features,
+                        notification_context="notification_context_v1" in features,
                     )
 
             result = await self.run_read(connection, read, selected)
@@ -1173,6 +1175,7 @@ class ConnectionRegistry(ReplayOutput):
                     fidelity="session_history_fidelity" in features,
                     approval_origin="tool_approval_origin" in features,
                     delivery_policy="delivery_tool_policy_v1" in features,
+                    notification_context="notification_context_v1" in features,
                 )
                 reader = self._child_reader_for_locked(root_store, params["run_id"])
                 lifecycle, _ = read_child_lifecycle(root_store, reader.session_dir.absolute())
@@ -1202,6 +1205,7 @@ class ConnectionRegistry(ReplayOutput):
         fidelity: bool,
         approval_origin: bool,
         delivery_policy: bool,
+        notification_context: bool,
     ) -> dict:
         try:
             parse_child_run_id(root_store.session_id, params["run_id"])
@@ -1227,6 +1231,7 @@ class ConnectionRegistry(ReplayOutput):
                 fidelity=fidelity,
                 approval_origin=approval_origin,
                 delivery_policy=delivery_policy,
+                notification_context=notification_context,
             )
         except ObserverSnapshotChanged as exc:
             raise ProtocolError(

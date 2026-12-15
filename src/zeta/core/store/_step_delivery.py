@@ -178,6 +178,7 @@ class StagedDelivery:
     more_prompts: bool
     more_notifications: bool
     publications: DeliveryPublications
+    notification_source: tuple[str, int] | None = None
 
 
 def _run_after_commit(item: NotificationInput, *, default: bool) -> bool:
@@ -436,14 +437,13 @@ def _select_prompt_delivery(
 def _persist_staged_messages(
     store: ConversationStore,
     selections: Sequence[tuple[Message | None, bool]],
-) -> None:
+) -> list[ConversationEntry]:
     rows = [
         ("message", {"message": message.to_dict()})
         for message, persisted in selections
         if message is not None and not persisted
     ]
-    if rows:
-        store._append_many_unlocked(rows)
+    return store._append_many_unlocked(rows) if rows else []
 
 
 def _stage_delivery_request(
@@ -476,13 +476,22 @@ def _stage_delivery_request(
                 store, priority, notification_budget, token_counter, include_update_digest,
             )
         )
-        _persist_staged_messages(
+        committed = _persist_staged_messages(
             store,
             (
                 (notification_message, notification_persisted),
                 (prompt_message, prompt_persisted),
             ),
         )
+        source = None
+        if notification_message is not None:
+            if not notification_persisted:
+                source = (committed[0].id, committed[0].seq)
+            else:
+                source = next((
+                    batch.source for batch in store._delivery_fold.staged_notification_batches.newest_first
+                    if batch.message is notification_message
+                ), None)
         represented_ids = tuple(entry.id for entry in notification_entries)
         published = tuple(
             store._snapshot_entry(entry) for entry in notification_entries
@@ -499,6 +508,7 @@ def _stage_delivery_request(
                 published,
                 store._snapshot_entry(prompt_entry) if prompt_entry is not None else None,
             ),
+            source,
         )
 
 

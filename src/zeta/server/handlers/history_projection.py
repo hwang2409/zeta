@@ -18,6 +18,11 @@ from ...core.store._row_history import (
     starts_next_group,
     wake_turn_start_data,
 )
+from ...core.store.notification_context import (
+    CLAIMED_EVENT,
+    STAGED_CONTEXT,
+    claimed_event,
+)
 from ...protocol.host_context import HOST_CONTEXT_METADATA
 from ...protocol.host_context import wire as host_context_wire
 from ...protocol.types import (
@@ -96,6 +101,7 @@ _HISTORY_ROW_FEATURES = (
     "child_runs",
     "approval_origin",
     "delivery_policy",
+    "notification_context",
 )
 
 
@@ -108,6 +114,7 @@ def _history_feature_key(
     child_runs: bool,
     approval_origin: bool = False,
     delivery_policy: bool = False,
+    notification_context: bool = False,
 ) -> tuple[bool, ...]:
     values = locals()
     return tuple(values[name] for name in _HISTORY_ROW_FEATURES)
@@ -139,6 +146,7 @@ def _cache(
     child_runs: bool = False,
     approval_origin: bool = False,
     delivery_policy: bool = False,
+    notification_context: bool = False,
 ) -> _CachedProjection | None:
     cache = getattr(store, "_serve_history_projections", {})
     return cache.get(
@@ -150,6 +158,7 @@ def _cache(
             child_runs=child_runs,
             approval_origin=approval_origin,
             delivery_policy=delivery_policy,
+            notification_context=notification_context,
         )
     )
 
@@ -165,6 +174,7 @@ def _publish_cache(
     child_runs: bool = False,
     approval_origin: bool = False,
     delivery_policy: bool = False,
+    notification_context: bool = False,
 ) -> None:
     cache = getattr(store, "_serve_history_projections", None)
     if cache is None:
@@ -179,6 +189,7 @@ def _publish_cache(
             child_runs=child_runs,
             approval_origin=approval_origin,
             delivery_policy=delivery_policy,
+            notification_context=notification_context,
         )
     ] = cached
 
@@ -336,6 +347,7 @@ def history_projection(
     child_runs: bool = False,
     approval_origin: bool = False,
     delivery_policy: bool = False,
+    notification_context: bool = False,
 ) -> HistoryProjection:
     """Return one immutable wire projection for the store's generation."""
     cached = _cache(
@@ -347,6 +359,7 @@ def history_projection(
         child_runs=child_runs,
         approval_origin=approval_origin,
         delivery_policy=delivery_policy,
+        notification_context=notification_context,
     )
     generation = _generation(store)
     closed = _closed(store)
@@ -461,6 +474,7 @@ def history_projection(
             child_runs=child_runs,
             approval_origin=approval_origin,
             delivery_policy=delivery_policy,
+            notification_context=notification_context,
         )
         if cached is None or cached.generation != generation or cached.closed != closed:
             _publish_cache(
@@ -472,6 +486,7 @@ def history_projection(
                 child_runs=child_runs,
                 approval_origin=approval_origin,
                 delivery_policy=delivery_policy,
+                notification_context=notification_context,
                 cached=_CachedProjection(generation, built, closed),
             )
             return built
@@ -570,6 +585,7 @@ def _history_entry_rows(
     content_read: bool = False,
     approval_origin: bool = False,
     delivery_policy: bool = False,
+    notification_context: bool = False,
 ) -> list[dict[str, object]]:
     """Project one durable entry to one atomic group of history rows."""
 
@@ -716,6 +732,11 @@ def _history_entry_rows(
     ):
         row["host_context"] = host_context_wire(context)
     rows = [row]
+    if (
+        notification_context and isinstance(metadata, dict) and STAGED_CONTEXT in metadata
+        and (claim := claimed_event(Message.from_dict(message))) is not None
+    ):
+        rows.append({"id": f"{entry.id}:{CLAIMED_EVENT}", "role": "system", "event": CLAIMED_EVENT, "data": claim})
     for approval in entry.data.get("approval_requests", []):
         payload = {
             "request_id": approval["request_id"],
@@ -779,6 +800,7 @@ def _history_group(
     approval_origin: bool,
     backward: bool,
     delivery_policy: bool = False,
+    notification_context: bool = False,
     validator: dict[str, object] | None,
     codec: FrameCodec | None = None,
     request_id: str | None = None,
@@ -797,6 +819,7 @@ def _history_group(
             content_read=content_read,
             approval_origin=approval_origin,
             delivery_policy=delivery_policy,
+            notification_context=notification_context,
         )
     ]
     if codec is None:
@@ -846,6 +869,7 @@ def _history_group_fits(
     content_read: bool = False,
     approval_origin: bool = False,
     delivery_policy: bool = False,
+    notification_context: bool = False,
     empty_page_size: int | None = None,
 ) -> tuple[bool, tuple[dict[str, object], ...], int]:
     candidate = body_size + int(bool(rows and group)) + size
@@ -873,6 +897,7 @@ def _history_group_fits(
             content_read=content_read,
             approval_origin=approval_origin,
             delivery_policy=delivery_policy,
+            notification_context=notification_context,
         )
     ]
     group, size = _project_history_group(

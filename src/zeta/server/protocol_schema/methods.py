@@ -127,6 +127,10 @@ DEFS: dict[str, dict[str, object]] = {
         "telemetry": _object({"source": STRING, "editable": BOOLEAN}, {"enabled": BOOLEAN}),
         "approval": _object({"default": _enum("ask", "allow", "unknown")}, {"effective_default": STRING}),
     }),
+    "NotificationContextClaim": _params({"items": {
+        "type": "array", "minItems": 1, "maxItems": 256,
+        "items": _params({"work": _NOTIFICATION_WORK, "correlation_key": _NOTIFICATION_CORRELATION}),
+    }}),
     "HistoryRow": {"anyOf": [
         _object({
             "id": STRING, "role": STRING,
@@ -139,6 +143,9 @@ DEFS: dict[str, dict[str, object]] = {
         _object({"id": STRING, "role": {"const": "system"},
                  "event": {"const": "delivery_tool_policy_changed"},
                  "data": _ref("DeliveryToolPolicySummary")}, closed=True),
+        _params({"id": STRING, "role": {"const": "system"},
+                 "event": {"const": "notification_context_claimed"},
+                 "data": _ref("NotificationContextClaim")}),
         # a durable event row: approval, turn, delivery, served_turn_end, or a child lifecycle row
         _object({"id": STRING, "role": {"const": "system"}, "event": STRING}),
         # a child lifecycle row interleaved by the child-run feeds; it has no message id

@@ -103,8 +103,10 @@ async def prepare_delivery(
         partial(flow.claim_request, options.cause, foreground=foreground,
                 include_update_digest=options.include_update_digest),
     )
+    if (event := flow.announce_notification_context(claim)) is not None:
+        yield event
     loop._set_pre_dispatch_step("preparing context")
-    await loop._wait_for_pending_mcp_refreshes()
+    await watchdog.wait("MCP setup", "preparing context", loop._ensure_mcp_servers)
     while True:
         if loop.tool_registry.delivery_policy is not claim.binding:
             scope.close()

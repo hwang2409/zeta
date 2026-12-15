@@ -67,7 +67,7 @@ FEATURE_EFFECTS: dict[FeatureDescriptor, str] = {
     ),
     FeatureDescriptor.PROJECTS_MEMORY_V2: '`project_show` and `project_memory_log` return the entry-memory views',
     FeatureDescriptor.ABORT_SCOPE: '`abort` accepts `scope: "session" \\| "foreground"`; adds `clear_steering`',
-    FeatureDescriptor.NOTIFICATION_CONTEXT_V1: 'adds durable, work-keyed `notification_context_register`',
+    FeatureDescriptor.NOTIFICATION_CONTEXT_V1: 'adds `notification_context_register` and `notification_context_claimed`',
     FeatureDescriptor.SEND_HOST_CONTEXT: (
         '`send` accepts `host_context`, bounded host data stored with that user message and framed for the '
         'model as data; `steer` and `send_images` reject it'

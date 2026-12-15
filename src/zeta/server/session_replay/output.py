@@ -642,6 +642,7 @@ class ReplayOutput:
                 child_runs="child_run_events" in features,
                 approval_origin="tool_approval_origin" in features,
                 delivery_policy="delivery_tool_policy_v1" in features,
+                notification_context="notification_context_v1" in features,
                 **(
                     {"supplied_validator": history_validator}
                     if history_validator is not None

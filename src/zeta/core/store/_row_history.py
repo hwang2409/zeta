@@ -47,10 +47,13 @@ _DERIVED_KEYS = ("_accepted_message", "_settled", "_notification")
 
 def starts_next_group(entry_type: str, data: Mapping[str, object]) -> bool:
     if entry_type == "message":
+        from .notification_context import STAGED_CONTEXT
+
         message = data.get("message")
         return isinstance(message, dict) and not (
             is_passive_harness_message(message)
             and not is_visible_harness_notice(message)
+            and STAGED_CONTEXT not in message.get("metadata", {})
         )
     return entry_type == "notification" or (
         entry_type == "warning" and data.get("kind") in ("transcript_recovery", WAKE_START)
