@@ -1520,7 +1520,7 @@ async def test_context_eviction_selected_plan_at_receiver(source_projection, reu
             store.append_message(with_message_origin(text(MessageRole.USER, 'first request'), MessageOrigin.USER))
             for message in tool_pair('read', 'large-result', 'large output ' * 1500):
                 store.append_message(message)
-            store.append_message(text(MessageRole.ASSISTANT, 'Read result consumed.'))
+            store.append_message(text(MessageRole.ASSISTANT, 'PR #2372 completed. Read result consumed.'))
         store.append_message(with_message_origin(text(MessageRole.USER, 'latest request'), MessageOrigin.USER))
         assembler = ContextAssembler(store, token_budget=700, retained_tail=1, compaction_policy=policy)
         assembler.capture_recorder = recorder
@@ -1528,7 +1528,14 @@ async def test_context_eviction_selected_plan_at_receiver(source_projection, reu
             first = await assembler.assemble_context()
             marker_count = store.compaction_marker_count()
             assert marker_count == 1
-            rows()
+            marker = store.latest_compaction_marker()
+            assert marker is not None and marker.data['fact_floor']
+            floor, = [message for message in first.messages if message.metadata.get('fact_floor')]
+            assert '#2372' in floor.content[0].text
+            eviction, = [row for row in rows() if any(r['subtype'] == 'fact_floor' for r in row['records'])]
+            assert {'kind': 'target', 'identity': marker.id} in [r['scalar'] for r in eviction['records']]
+            detail, = [r['scalar'] for r in eviction['records'] if r['subtype'] == 'fact_floor']
+            assert detail['after'] == marker.data['telemetry']['fact_floor_tokens'] == assembler.token_counter(floor)
         final = await assembler.assemble_context(force=True)
         assert store.compaction_marker_count() == int(reuse)
         assert policy.calls == 0
@@ -1540,3 +1547,48 @@ async def test_context_eviction_selected_plan_at_receiver(source_projection, reu
     trigger = 'eviction_reused' if reuse else 'eviction_fallback'
     decision, = [r['scalar'] for row in rows() for r in row['records'] if r['subtype'] == trigger]
     assert decision['after'] == (final.token_count if reuse else None)
+
+
+@pytest.mark.platform
+async def test_context_tail_truncation_at_receiver(source_projection):
+    from tests.support.fake_backend import FakeBackend, ScriptedTurn
+    from tests.test_context_eviction import text, tool_pair
+    from zeta.core.context import ContextAssembler
+    from zeta.core.store import ConversationStore
+    from zeta.protocol.types import (
+        MessageOrigin,
+        MessageRole,
+        TextContent,
+        with_message_origin,
+    )
+    from zeta.storage_format import advance
+
+    recorder, rows = source_projection
+    advance(recorder.home, expected_epoch=0)
+    with ConversationStore(recorder.home / 'sessions' / recorder.owner.source_session_id) as store:
+        older = text(MessageRole.ASSISTANT, 'older context')
+        latest = with_message_origin(text(MessageRole.USER, 'latest request'), MessageOrigin.USER)
+        for message in [older, latest, *tool_pair('bash', 'tail-call', 'result' * 200)]:
+            store.append_message(message)
+
+        def count(message):
+            if message.role is MessageRole.USER:
+                return 190
+            if message.tool_result is not None:
+                return max(20, len(message.tool_result.content) // 10)
+            if message.metadata.get('compaction_summary'):
+                return 5
+            return 20
+
+        assembler = ContextAssembler(
+            store, token_budget=260, retained_tail=8, token_counter=count,
+            backend=FakeBackend([ScriptedTurn([TextContent('summary')])] * 20),
+        )
+        assembler.capture_recorder = recorder
+        final = await assembler.assemble_context()
+        assert final.compacted
+        assert not any(message.content == older.content for message in final.messages)
+        assert any(message.content == latest.content for message in final.messages)
+        assert final.token_count <= 260
+    tail, = [r['scalar'] for row in rows() for r in row['records'] if r['subtype'] == 'tail_truncated']
+    assert tail['after'] == 190 + 20 + 120

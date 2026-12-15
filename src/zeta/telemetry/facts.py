@@ -95,6 +95,7 @@ class Decision(StrEnum):
     CACHE_BREAK = 'cache_break'
     EVICTION_MARKER = 'eviction_marker'
     EVICTION_REUSED = 'eviction_reused'
+    FACT_FLOOR = 'fact_floor'
     EVICTION_FALLBACK = 'eviction_fallback'
     NOTIFICATION_INCLUDED = 'notification_included'
     NOTIFICATION_PENDING = 'notification_pending'
@@ -535,7 +536,7 @@ def validate_owner(owner: FactOwner, kind: Kind) -> None:
 _CONTEXT = {
     Decision.INCLUDED, Decision.EXCLUDED_ROLE, Decision.EXCLUDED_BRANCH, Decision.EXCLUDED_SUPERSEDED,
     Decision.TOOL_RESULT_TRUNCATED, Decision.TAIL_TRUNCATED, Decision.CACHE_BREAK, Decision.EVICTION_MARKER,
-    Decision.COMPACTION_REQUIRED, Decision.COMPACTION_SKIPPED, Decision.EVICTION_REUSED,
+    Decision.COMPACTION_REQUIRED, Decision.COMPACTION_SKIPPED, Decision.EVICTION_REUSED, Decision.FACT_FLOOR,
     Decision.EVICTION_FALLBACK, Decision.NOTIFICATION_INCLUDED, Decision.NOTIFICATION_PENDING,
 }
 _PROVIDER = {

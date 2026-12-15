@@ -912,6 +912,8 @@ class ContextAssembler(ContextMarkerMixin):
                         operation.link(LinkFact('target', marker_id))
                         operation.decision(DecisionFact(Decision.EVICTION_MARKER, after=plan.context.token_count))
                         operation.decision(DecisionFact(Decision.CACHE_BREAK, after=plan.context.token_count))
+                        if plan.telemetry and (floor_tokens := plan.telemetry.get('fact_floor_tokens')) is not None:
+                            operation.decision(DecisionFact(Decision.FACT_FLOOR, after=floor_tokens))
                     self._record_compaction_telemetry(plan.telemetry or {})
                     self._request_budget.reset_provider_total()
                     self._display_tokens = self.store.current_request_estimate()
@@ -976,7 +978,6 @@ class ContextAssembler(ContextMarkerMixin):
                 reuse = self._plan_reuse_eviction(
                     branch, active_source_seqs, pinned_source_seqs, system_messages, assembly_budget
                 )
-                # an old view that no longer fits gets a new eviction plan, not a summary
                 if reuse.outcome == "reuse":
                     return reuse
         candidates = [item for index, item in enumerate(items) if index != latest_user]
@@ -1044,7 +1045,6 @@ class ContextAssembler(ContextMarkerMixin):
             allows=lambda seq: seq not in unconsumed and source_start <= seq <= source_end,
         )
         records = lanes.records
-        # A raw source loaded for another receipt must not replace the packed view.
         for seq, message in records:
             if is_notification_receipt(message):
                 source_messages.pop(seq, None)

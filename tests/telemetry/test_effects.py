@@ -678,6 +678,7 @@ async def test_child_effect_at_real_spawn_seams(tmp_path, monkeypatch, caplog, m
     from zeta.agent.child_run_owner import ChildControlError
     from zeta.agent.presets import AGENT_PRESETS, GENERAL_PRESET
     from zeta.core.abort import AbortSignal
+    from zeta.core.child_runs import read_child_lifecycle
     from zeta.core.store import ConversationStore
     from zeta.protocol.types import TextContent
     from zeta.runtime.loop import AgentLoop
@@ -783,6 +784,7 @@ async def test_child_effect_at_real_spawn_seams(tmp_path, monkeypatch, caplog, m
             facts = [row["facts"] for row in records]
             if mode in get_args(e.ChildRefusalClass):
                 row, = child_facts
+                assert not store.agent_children()
                 assert row["terminal_kind"] == "refused"
                 assert row["records"][1]["subtype"] == "policy_refused"
                 assert row["records"][1]["scalar"]["child_refusal"] == mode
@@ -814,6 +816,14 @@ async def test_child_effect_at_real_spawn_seams(tmp_path, monkeypatch, caplog, m
                 "setup_cancelled": {"terminal": "cancelled", "child_state": "cancelled"},
                 "partial": {"terminal": "partial", "child_state": "running", "partial_reason": "child_committed_setup_incomplete"},
             }[mode]
+            child_id = f"{store.session_id}:1"
+            lifecycle, _ = read_child_lifecycle(store, store.session_dir.absolute() / "agents" / "1")
+            if mode.startswith("setup_"):
+                assert not store.agent_children()
+            else:
+                assert lifecycle.value["handle"] == child_id
+                if not background and mode != "partial":
+                    assert lifecycle.value["state"] == ("canceled" if mode == "cancelled" else facts[-1]["child_state"])
             assert secret not in str(facts)
             if mode == "completed":
                 await asyncio.to_thread(assert_effect_secret_absent, env, secret, caplog.text)
