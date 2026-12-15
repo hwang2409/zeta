@@ -221,6 +221,7 @@ class Operation:
     turn_number: int | None = None
     subject_owner: SessionOwner | None = None
     current_owner: SessionOwner | None = None
+    attempt_ordinal: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -352,7 +353,7 @@ def validate(fact: Scalar) -> None:
     if type(fact) not in _TAGS:
         raise ValueError('unknown fact type')
     match fact:
-        case Operation(kind, parent, turn, turn_number, subject, current):
+        case Operation(kind, parent, turn, turn_number, subject, current, attempt_ordinal):
             if not isinstance(kind, Kind) or kind is Kind.OWNER_TRANSITION:
                 raise ValueError('invalid operation kind')
             for value in (parent, turn):
@@ -360,6 +361,10 @@ def validate(fact: Scalar) -> None:
                     token(value)
             if turn_number is not None:
                 number(turn_number)
+            if attempt_ordinal is not None:
+                if kind is not Kind.ATTEMPT:
+                    raise ValueError('unexpected attempt ordinal')
+                number(attempt_ordinal)
             _subject(subject)
             _subject(current)
             if kind is not Kind.PUBLICATION and (subject is not None or current is not None):

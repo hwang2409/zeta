@@ -222,7 +222,8 @@ def observe_final_body(
             )
             active.output = output
         operation = active.recorder.begin_operation(
-            Operation(Kind.ATTEMPT), socket_path=active.socket_path, on_unavailable=on_unavailable,
+            Operation(Kind.ATTEMPT, attempt_ordinal=facts.attempt_ordinal),
+            socket_path=active.socket_path, on_unavailable=on_unavailable,
         )
         if output is not None:
             output.observe_operation(operation)

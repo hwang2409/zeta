@@ -94,7 +94,7 @@ async def test_provider_source_mirror_at_reader(case, expected, tmp_path):
             links = {record['subtype']: record['scalar']['identity']
                      for record in records if record['record_kind'] == 'link'}
             offer = offers[index]
-            assert offer.facts.attempt_ordinal == index
+            assert records[0]['scalar']['attempt_ordinal'] == offer.facts.attempt_ordinal == index
             assert links['attempt'] == offer.attempt
             assert links['call'] == offer.facts.group_id
             versions = {record['subtype']: (record['scalar']['value'], record['scalar']['reason'])
