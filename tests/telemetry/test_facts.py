@@ -740,3 +740,42 @@ async def test_compaction_phases_and_summary_terminal_mirror(source_projection, 
     assert [row['terminal_kind'] for row in summaries] == list(summary_results)
     assert all(row['records'][-1]['scalar'].get('count', 0) > 0
                for row in summaries if row['terminal_kind'] == 'success')
+
+
+@pytest.mark.platform
+@pytest.mark.asyncio
+async def test_model_cancel_source_mirror(source_projection):
+    import asyncio
+
+    from tests.support.owned import await_or_fail
+    from tests.test_completion_owner import (
+        _AttemptBackend,
+        _BlockedAttempt,
+        _deadline_control,
+        _ManualClock,
+    )
+    from zeta.telemetry.final_body import logical_call_scope
+
+    recorder, rows = source_projection
+    attempt = _BlockedAttempt()
+    backend = _AttemptBackend([attempt], _ManualClock())
+    with logical_call_scope(recorder=recorder, logical_owner_class='session', group_id='cancel-model'):
+        run = backend.complete([], [], control=_deadline_control(30.0))
+        read = asyncio.create_task(run.__anext__())
+        try:
+            await await_or_fail(attempt.started.wait(), what='model attempt entered its read')
+            read.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await await_or_fail(read, what='model read cancelled')
+        finally:
+            attempt.release.set()
+            if not read.done():
+                read.cancel()
+            await await_or_fail(asyncio.gather(read, return_exceptions=True), what='model read joined')
+            await run.aclose()
+    cancelled, = rows()
+    assert cancelled['operation_kind'] == 'logical_call'
+    assert cancelled['terminal_kind'] == 'cancelled'
+    assert [(record['subtype'], record['scalar']) for record in cancelled['records']
+            if record['record_kind'] == 'link'] == [('call', {'kind': 'call', 'identity': 'cancel-model'})]
+    assert [record['subtype'] for record in cancelled['records'] if record['record_kind'] == 'decision'] == ['cancel']
