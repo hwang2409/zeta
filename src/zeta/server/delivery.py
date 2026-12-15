@@ -112,7 +112,7 @@ class DeliveryRequests:
             raise ProtocolError(ErrorDescriptor.NO_ACTIVE_SESSION, "no active session")
         delivery_id = self._delivery_id(params, features)
         context = _host_context(params, features)
-        digest = _policy_digest("send", params, request)
+        digest = _policy_digest("send", params, request, ("text", "input_id", "host_context"))
         duplicate = self._duplicate(
             delivery_id, method="send", policy_digest=digest,
             policy_requested=request is not None, features=features,
@@ -317,7 +317,7 @@ class DeliveryRequests:
         if loop is None or runtime.opened is None:
             raise ProtocolError(ErrorDescriptor.NO_ACTIVE_SESSION, "no active session")
         requested_delivery_id = self._delivery_id(params, features)
-        digest = _policy_digest("steer", params, request)
+        digest = _policy_digest("steer", params, request, ("text",))
         async with self._turn_guard:
             duplicate = self._duplicate(
                 requested_delivery_id, method="steer", policy_digest=digest,
@@ -659,8 +659,9 @@ def _policy_request(params: Mapping[str, object], features: frozenset[str]) -> P
         raise _invalid_policy() from None
 
 
-def _policy_digest(method: str, params: Mapping[str, object], policy: PolicyRequest | None) -> str:
-    keys = ("text", "input_id", "host_context") if method == "send" else ("text",)
+def _policy_digest(
+    method: str, params: Mapping[str, object], policy: PolicyRequest | None, keys: tuple[str, ...],
+) -> str:
     material = {
         "method": method, "version": 1,
         "payload": {key: params[key] for key in keys if key in params},
