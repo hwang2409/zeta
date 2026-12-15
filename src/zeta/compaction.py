@@ -96,10 +96,11 @@ def fallback_summary(source: str, *, max_chars: int) -> str:
 import asyncio
 import inspect
 import logging
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Iterator, Sequence
+from contextlib import contextmanager
 from pathlib import Path
 from time import perf_counter
-from typing import Any
+from typing import Any, Literal
 
 from .core.context_parts.admission import (
     RequestBudgetExceeded,
@@ -232,6 +233,29 @@ class CompactionPolicy:
         self.summary_prompt = summary_prompt
         self.capture_recorder = capture_recorder
 
+    @contextmanager
+    def _compaction_phase(self, name: Literal['chunk', 'map', 'reduce', 'fallback']) -> Iterator[None]:
+        recorder = self.capture_recorder
+        if recorder is None:
+            yield
+            return
+        operation = recorder.begin_operation(Operation(Kind.COMPACTION))
+        start = operation.offset_ns()
+        result = Result.SUCCESS
+        try:
+            yield
+        except BaseException as exc:
+            result = (Result.CANCELLED if isinstance(exc, asyncio.CancelledError) else
+                      Result.REFUSED if isinstance(exc, RequestBudgetExceeded) else Result.FAILED)
+            raise
+        finally:
+            operation.phase(PhaseFact(name, start, operation.offset_ns()))
+            operation.finish(OperationOutcome(Kind.COMPACTION, result))
+
+    def _fallback(self, source: str, *, max_chars: int) -> str:
+        with self._compaction_phase('fallback'):
+            return fallback_summary(source, max_chars=max_chars)
+
     async def summarize_chunked(
         self,
         messages: Sequence[Message],
@@ -359,17 +383,18 @@ class CompactionPolicy:
             sources.append("[]")
             fallback_sources.append("[]")
         if len(sources) == 1:
-            result = await self._summarize_source(
-                sources[0],
-                max_chars,
-                backend,
-                on_success,
-                record_usage,
-                record_retry,
-                record_fallback,
-                fallback_source=fallback_sources[0],
-                fallback_max_chars=fallback_max_chars,
-            )
+            with self._compaction_phase('chunk'):
+                result = await self._summarize_source(
+                    sources[0],
+                    max_chars,
+                    backend,
+                    on_success,
+                    record_usage,
+                    record_retry,
+                    record_fallback,
+                    fallback_source=fallback_sources[0],
+                    fallback_max_chars=fallback_max_chars,
+                )
             record_telemetry(1, 0.0, perf_counter() - started)
             return result
         map_started = perf_counter()
@@ -397,45 +422,47 @@ class CompactionPolicy:
                     raise
 
         fallbacks_before_map = fallback_count
-        tasks = [
-            asyncio.create_task(map_one(source, fallback_source))
-            for source, fallback_source in zip(sources, fallback_sources, strict=True)
-        ]
-        try:
-            # gather preserves source order even when provider streams finish out of order.
-            summaries = await asyncio.gather(*tasks)
-        except BaseException:
-            for task in tasks:
-                task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
-            raise
+        with self._compaction_phase('map'):
+            tasks = [
+                asyncio.create_task(map_one(source, fallback_source))
+                for source, fallback_source in zip(sources, fallback_sources, strict=True)
+            ]
+            try:
+                # gather preserves source order even when provider streams finish out of order.
+                summaries = await asyncio.gather(*tasks)
+            except BaseException:
+                for task in tasks:
+                    task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+                raise
         map_seconds = perf_counter() - map_started
         summaries = _once_per_owner(
             summaries, [source_rows.get(index) for index in range(len(sources))]
         )
         combined = json.dumps(summaries, separators=(",", ":"))
         reduce_started = perf_counter()
-        if len(combined) >= sum(map(len, sources)):
-            if fallback_count == fallbacks_before_map:
-                raise SummaryCompletionError(
-                    "compaction summaries did not reduce source"
+        with self._compaction_phase('reduce'):
+            if len(combined) >= sum(map(len, sources)):
+                if fallback_count == fallbacks_before_map:
+                    raise SummaryCompletionError(
+                        "compaction summaries did not reduce source"
+                    )
+                record_fallback()
+                result = self._fallback(
+                    f"[{','.join(rows)}]", max_chars=fallback_max_chars
                 )
-            record_fallback()
-            result = fallback_summary(
-                f"[{','.join(rows)}]", max_chars=fallback_max_chars
-            )
-        else:
-            result = await self._summarize_source(
-                combined,
-                max_chars,
-                backend,
-                on_success,
-                record_usage,
-                record_retry,
-                record_fallback,
-                fallback_source=f"[{','.join(rows)}]",
-                fallback_max_chars=fallback_max_chars,
-            )
+            else:
+                result = await self._summarize_source(
+                    combined,
+                    max_chars,
+                    backend,
+                    on_success,
+                    record_usage,
+                    record_retry,
+                    record_fallback,
+                    fallback_source=f"[{','.join(rows)}]",
+                    fallback_max_chars=fallback_max_chars,
+                )
         record_telemetry(len(sources), map_seconds, perf_counter() - reduce_started)
         return result
 
@@ -496,7 +523,7 @@ class CompactionPolicy:
                         "compaction summaries did not reduce source"
                     )
                 record_split_fallback()
-                return fallback_summary(
+                return self._fallback(
                     fallback_source or source,
                     max_chars=(
                         max_chars
@@ -590,7 +617,7 @@ class CompactionPolicy:
                     )
                     if on_fallback is not None:
                         on_fallback()
-                    return fallback_summary(
+                    return self._fallback(
                         fallback_source or source,
                         max_chars=(
                             max_chars
