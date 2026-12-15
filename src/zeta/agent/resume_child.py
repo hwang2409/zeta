@@ -111,20 +111,16 @@ async def _resume_child(
         await _resume_external_child(parent, marker, store, retained)
         return
     lower_bound = saved.get("delivery_tool_policy")
-    binding = parent.tool_registry.delivery_policy
+    binding = None
     if lower_bound is not None:
         required = PolicyRevision.from_stored(lower_bound)
-        current = binding.current if binding is not None else None
-        if current is None or not current.covers(required):
-            # A saved lower bound is not proof of latest. Cold reconstruction
-            # belongs to the durable causal owner in the deferred-consumer slice.
+        resolved = await tree.deferred_policies.resolve((required,))
+        binding = resolved.get(required.causal_policy_id)
+        if binding is None:
             await store._commit_storage_command(_ChildSuspensionCommand(
                 blocked="latest delivery tool policy is unavailable",
             ))
             return
-    elif binding is not None:
-        # Do not reparent an unrelated recovery into a foreground cause.
-        return
     preset = restore_preset(saved["preset"])
     tool_call = ToolCall.from_dict(marker["tool_call"])
     pins = saved["selected_accounts"]
@@ -190,13 +186,14 @@ async def _resume_child(
                 return
         store.bind_owner_thread()
         try:
-            child, policy = await _build_child_loop(
-                parent, child_backend=backend, child_store=store, child_instance_id=run_id,
-                child_depth=saved["depth"], preset=preset, model=saved["model"],
-                cwd_override=saved["cwd"], follow_up_loop=saved["follow_up"],
-                description=description, child_account_context=context, run_owner=owner,
-                child_turn_control=control, recovered_explicit_finish=saved["explicit_finish"],
-            )
+            with parent.tool_registry.delivery_turn(binding):
+                child, policy = await _build_child_loop(
+                    parent, child_backend=backend, child_store=store, child_instance_id=run_id,
+                    child_depth=saved["depth"], preset=preset, model=saved["model"],
+                    cwd_override=saved["cwd"], follow_up_loop=saved["follow_up"],
+                    description=description, child_account_context=context, run_owner=owner,
+                    child_turn_control=control, recovered_explicit_finish=saved["explicit_finish"],
+                )
         except ChildRecoveryPolicyError as exc:
             await owner.block_recovery(str(exc))
             return

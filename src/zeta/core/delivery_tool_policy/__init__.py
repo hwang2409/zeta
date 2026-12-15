@@ -7,6 +7,7 @@ chain nor that it is current. Live authority is published by the causal owner af
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import re
@@ -240,8 +241,9 @@ class PolicyRevision:
 class CausalToolPolicyOwner:
     """One cause's live binding. Children retain this owner, not a revision copy."""
 
-    def __init__(self, initial: PolicyRevision) -> None:
+    def __init__(self, initial: PolicyRevision, *, publication_lock: asyncio.Lock | None = None) -> None:
         self._current = initial
+        self.publication_lock = asyncio.Lock() if publication_lock is None else publication_lock
 
     @property
     def current(self) -> PolicyRevision:

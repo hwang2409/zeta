@@ -16,7 +16,7 @@ if TYPE_CHECKING:
     from .registry import ToolDefinition, ToolRegistry
 
 
-_turn_policy: ContextVar[tuple[_RegistryPolicyMixin, CausalToolPolicyOwner] | None] = ContextVar(
+_turn_policy: ContextVar[tuple[_RegistryPolicyMixin, CausalToolPolicyOwner | None] | None] = ContextVar(
     "turn_delivery_tool_policy", default=None,
 )
 
@@ -36,7 +36,7 @@ class _RegistryPolicyMixin:
 
     @contextmanager
     def delivery_turn(self, binding: CausalToolPolicyOwner | None) -> Iterator[None]:
-        token = _turn_policy.set((self, binding) if binding is not None else None)
+        token = _turn_policy.set((self, binding))
         try:
             yield
         finally:

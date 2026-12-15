@@ -12,7 +12,9 @@ from zeta.agent import run_consumer, runner
 from zeta.agent.presets import GENERAL_PRESET
 from zeta.agent.recovery_lease import activate_agent_children
 from zeta.core.child_runs import LoadedAgentLifecycle, read_child_lifecycle
+from zeta.core.delivery_tool_policy import PolicyRequest, PolicyRevision
 from zeta.core.store import ConversationStore
+from zeta.protocol.types import Message, MessageOrigin, MessageRole, TextContent
 from zeta.runtime.loop import AgentLoop
 from zeta.skills import SkillCatalog
 from zeta.skills.agent_catalog import AgentCatalog
@@ -48,7 +50,8 @@ def without(*names):
     ] + [
         pytest.param(False, ALLOWLIST, ALLOWLIST, frozenset({"read"}), None, id="profile-with-optional-runtime-tool"),
         pytest.param(False, ALLOWLIST, without("read"), frozenset({"read"}), PROFILE_BLOCK, id="required-profile-tool-removed"),
-        pytest.param(False, ALLOWLIST, ALLOWLIST, None, "latest delivery tool policy is unavailable", marks=pytest.mark.platform, id="cold-delivery-policy"),
+        pytest.param(False, ALLOWLIST, ALLOWLIST, None, "missing-policy", marks=pytest.mark.platform, id="cold-delivery-policy-missing"),
+        pytest.param(False, ALLOWLIST, ALLOWLIST, None, "committed-policy", marks=pytest.mark.platform, id="cold-delivery-policy-committed"),
     ],
 )
 async def test_child_recovery_respects_spawn_tool_policy(
@@ -71,7 +74,8 @@ async def test_child_recovery_respects_spawn_tool_policy(
         return loop
 
     async def consume(child, prompt, **kwargs):
-        seen_tools.append(child.tool_registry.registered_names)
+        seen_tools.append(child.tool_registry.registered_names if child.tool_registry.delivery_policy is None
+                          else {schema["name"] for schema in child.tool_registry.schemas})
         running.set()
         await await_or_fail(release.wait(), what="child held open for restart")
 
@@ -104,11 +108,21 @@ async def test_child_recovery_respects_spawn_tool_policy(
             assert isinstance(lifecycle, LoadedAgentLifecycle)
             assert lifecycle.value["state"] == "suspended"
 
-        if block_reason == "latest delivery tool policy is unavailable":
-            from zeta.core.delivery_tool_policy import PolicyRequest, PolicyRevision
-
+        if block_reason in {"missing-policy", "committed-policy"}:
             with ConversationStore(root, session_id=session_id, cwd=tmp_path) as store:
                 revision = PolicyRevision("0" * 32, session_id, 1, 0, PolicyRequest.from_wire({"tools": ["read"]}).admit_send(), "0" * 64)
+                if block_reason == "committed-policy":
+                    message = Message(MessageRole.USER, [TextContent("root")], metadata={"zeta.origin": MessageOrigin.USER.value})
+                    store.append_client_delivery(
+                        "root", "send", "delivered", {"accepted": True, "session_id": session_id, "delivery_tool_policy": revision.overlay.summary(inherited=False)},
+                        message=message, policy_request_digest=revision.policy_request_digest, delivery_tool_policy=revision,
+                    )
+                    request = PolicyRequest.from_wire({"tools": []})
+                    narrowed = replace(revision, revision=2, previous_revision=1, overlay=revision.overlay.narrow(request), policy_request_digest=request.digest())
+                    store.append_client_delivery(
+                        "steer", "steer", "queued", {"accepted": True, "delivery_tool_policy": narrowed.overlay.summary(inherited=False)},
+                        accepted_message=message, policy_request_digest=narrowed.policy_request_digest, delivery_tool_policy=narrowed,
+                    )
                 # test-contract: durability write a native descriptor without a live causal owner
                 with store._append_lock():
                     store._load_session_state_file()
@@ -133,7 +147,13 @@ async def test_child_recovery_respects_spawn_tool_policy(
                 await await_or_fail(activate_agent_children(loop), what="recover suspended child")
                 lifecycle, _ = read_child_lifecycle(store, path)
                 assert isinstance(lifecycle, LoadedAgentLifecycle)
-                if block_reason is not None:
+                if block_reason == "committed-policy":
+                    assert lifecycle.value["state"] == "running", "valid root chain must restore the native child"
+                    await await_or_fail(running.wait(), what="recovered policy child ran")
+                    assert seen_tools[-1] == set(), "recovery must enforce committed revision 2, not descriptor revision 1"
+                elif block_reason is not None:
+                    if block_reason == "missing-policy":
+                        block_reason = "latest delivery tool policy is unavailable"
                     assert lifecycle.value["state"] == "suspended"
                     assert lifecycle.value["current_step"] == f"recovery blocked: {block_reason}"
                     assert not running.is_set()

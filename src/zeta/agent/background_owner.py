@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from typing import Any, Literal
 
 from ..context_eviction.notification_lanes import PendingQuestionSnapshot
+from ..core.delivery_tool_policy._deferred import DeferredPolicies
 from ..core.session_files import SessionFileIntegrityError
 from ..core.store import ConversationStore
 from ..protocol.types import ErrorInfo, StreamEvent, StreamEventType
@@ -78,6 +79,7 @@ class BackgroundAgentOwner:
         ):
             raise ValueError("finish_gate_task_timeout must be positive")
         self.notification_store = notification_store
+        self.deferred_policies = DeferredPolicies(notification_store)
         self.provider_recovery = ProviderRecoveryCoordinator()
         self._child_recovery_enabled = notification_store.child_recovery_enabled
         self.finish_gate_max_turns = finish_gate_max_turns
