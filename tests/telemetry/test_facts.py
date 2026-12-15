@@ -325,15 +325,25 @@ async def test_skill_load_source_mirror(source_projection, tmp_path, state, reas
     }
 
 
-@pytest.mark.platform
-@pytest.mark.parametrize(('reason', 'event_kind'), [
+_RETRY_SOURCE_CASES = [
     ('server_error', 'provider_retry'), ('timeout', 'provider_retry'),
     ('transport_error', 'provider_retry'), ('http_error', 'provider_retry'),
     ('stream_error', 'provider_retry'), ('invalid_request_error', 'provider_retry'),
     ('rate_limit_error', 'provider_retry'), ('overloaded_error', 'provider_retry'),
     ('backend_error', 'provider_retry'), ('stream_stall', 'provider_stall'),
     ('account_lock_timeout', 'account_lock_wait'), ('new_provider_code', 'provider_retry'),
-])
+]
+
+
+def test_retry_reason_case_inventory():
+    # Subscription selection originates in the hold plan, not the ordinary error classifier.
+    assert {reason for reason, _ in _RETRY_SOURCE_CASES if reason != 'new_provider_code'} | {
+        'subscription_limit', 'other',
+    } == set(facts.RetryReason)
+
+
+@pytest.mark.platform
+@pytest.mark.parametrize(('reason', 'event_kind'), _RETRY_SOURCE_CASES)
 async def test_retry_wait_source_mirror(source_projection, reason, event_kind):
     from contextlib import aclosing
 
@@ -577,8 +587,13 @@ def test_writer_startup_mirrors_schema_sandbox_and_exact_owner_transition(tmp_pa
     ('relogin', 'resume', 'success'),
     ('switch', 'account_switch', 'failed'),
     ('abandoned', None, None),
+    ('subscription', 'hold_outwaited', 'success'),
+    ('failed', None, 'failed'),
+    ('cancelled', None, 'cancelled'),
 ])
 async def test_provider_hold_wake_mirror(source_projection, tmp_path, branch, wake, wait_result):
+    import asyncio
+    from datetime import UTC, datetime, timedelta
     from types import SimpleNamespace
 
     from tests.test_completion_owner import (
@@ -587,6 +602,8 @@ async def test_provider_hold_wake_mirror(source_projection, tmp_path, branch, wa
         _SequenceAttempt,
     )
     from tests.test_rate_limit_hold import LongRateLimitError
+    from zeta.accounts.exhaustion import SubscriptionLimit
+    from zeta.accounts.store import AccountId
     from zeta.protocol.types import StreamEvent, StreamEventType
     from zeta.providers.completion import (
         AttemptSignal,
@@ -596,6 +613,7 @@ async def test_provider_hold_wake_mirror(source_projection, tmp_path, branch, wa
         ResetPolicy,
         TransportActivity,
     )
+    from zeta.providers.rate_limit_hold import caller_outwaited, credential_fingerprint
     from zeta.telemetry.final_body import logical_call_scope
 
     recorder, rows = source_projection
@@ -603,20 +621,32 @@ async def test_provider_hold_wake_mirror(source_projection, tmp_path, branch, wa
     credential.write_text('old')
     account = 1
     waits = []
+    comparisons = []
+    token_store = SimpleNamespace(path=credential)
 
     async def wait(delay):
         nonlocal account
         waits.append(delay)
+        prior = credential_fingerprint(token_store), account
+        if branch == 'failed':
+            raise OSError('retry wait failed')
+        if branch == 'cancelled':
+            raise asyncio.CancelledError
         if branch == 'relogin':
             credential.write_text('new generation')
         elif branch == 'switch':
             account = 2
             credential.write_text('new generation')  # account change takes precedence
 
-    failure = _SequenceAttempt(LongRateLimitError('held'))
+        comparisons.append((prior, (credential_fingerprint(token_store), account)))
+
+    error = LongRateLimitError('held')
+    if branch == 'subscription':
+        error.subscription_limit = SubscriptionLimit(AccountId('codex', 'test'), datetime.now(UTC) + timedelta(seconds=1), 300)
+    failure = _SequenceAttempt(error)
     success = _SequenceAttempt(AttemptSignal(TransportActivity.MODEL_PROGRESS, StreamEvent(StreamEventType.MESSAGE_END)))
     backend = _AttemptBackend([failure, success], _ManualClock(), wait=wait)
-    backend.token_store = SimpleNamespace(path=credential)
+    backend.token_store = token_store
     control = CompletionControl(None, ResetPolicy.NO_RESET, CompletionRetryBudget(), None, account_generation=lambda: account)
     with logical_call_scope(recorder=recorder, logical_owner_class='session', group_id='held-call'):
         run = backend.complete([], [], control=control)
@@ -624,9 +654,13 @@ async def test_provider_hold_wake_mirror(source_projection, tmp_path, branch, wa
             event = await run.__anext__()
             assert event.type is StreamEventType.RETRY
             assert event.data['kind'] == 'provider_rate_limit_hold'
+            assert caller_outwaited(event.data) is True
             opened, selected = rows()
             if branch == 'switch':
                 with pytest.raises(ProviderAccountSwitched):
+                    await run.__anext__()
+            elif branch in {'failed', 'cancelled'}:
+                with pytest.raises(OSError if branch == 'failed' else asyncio.CancelledError):
                     await run.__anext__()
             elif branch != 'abandoned':
                 assert (await run.__anext__()).type is StreamEventType.MESSAGE_END
@@ -638,6 +672,8 @@ async def test_provider_hold_wake_mirror(source_projection, tmp_path, branch, wa
     assert hold['retry_stage'] == 'selected'
     assert selected['terminal_kind'] == 'success'
     assert hold['trigger'] == 'hold'
+    if branch == 'subscription':
+        assert event.data['limit'] == 'subscription' and hold['retry_reason'] == 'subscription_limit'
     actual_reason = hold['provider_code'] if hold['retry_reason'] == 'other' else hold['retry_reason']
     assert actual_reason == event.data['reason']
     assert hold['delay_ms'] == round(event.data['delay'] * 1000)
@@ -645,7 +681,15 @@ async def test_provider_hold_wake_mirror(source_projection, tmp_path, branch, wa
         assert not waits
         assert rows() == [opened, selected]
         return
-    assert sum(waits) == (event.data['delay'] if branch == 'elapsed' else 5)
+    if branch in {'failed', 'cancelled'}:
+        _, _, wait_row = rows()
+        assert wait_row['terminal_kind'] == wait_result and backend.created == 1
+        return
+    assert sum(waits) == (event.data['delay'] if branch in {'elapsed', 'subscription'} else 5)
+    assert comparisons
+    for (old_credential, old_account), (new_credential, new_account) in comparisons:
+        assert (old_credential != new_credential) is (branch in {'relogin', 'switch'})
+        assert (old_account != new_account) is (branch == 'switch')
     _, _, wait_row, wake_row, *successor = rows()
     if branch == 'switch':
         assert not successor

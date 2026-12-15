@@ -123,6 +123,20 @@ async def test_provider_source_mirror_at_reader(case, expected, tmp_path):
                 detail, = replay
                 assert detail['assistant_reset'] is (case == 'ollama_reset')
             previous = links['attempt']
+        if case == 'ollama_reset':
+            first, successor = attempts
+            page = iter_operations(env.home, offers[0].owner)
+            selected, waited = [(row, r['scalar']) for row in page for r in row['records']
+                                if r['scalar'].get('retry_stage')]
+            assert selected[1]['retry_stage'] == 'selected' and waited[1]['retry_stage'] == 'wait'
+            assert first['operation_sequence'] < selected[0]['operation_sequence'] < waited[0]['operation_sequence'] < successor['operation_sequence']
+            for row, _ in (selected, waited):
+                assert [r['scalar'] for r in row['records'] if r['record_kind'] == 'link'] == [
+                    {'kind': 'call', 'identity': offers[0].facts.group_id},
+                ]
+            assert [r['scalar']['identity'] for r in successor['records'] if r['subtype'] == 'predecessor'] == [offers[0].attempt]
+            assert [r['scalar']['identity'] for r in successor['records'] if r['subtype'] == 'attempt'] == [offers[1].attempt]
+
 
 
 @pytest.mark.parametrize(('case', 'scalar_key', 'count', 'size'), [
@@ -175,3 +189,134 @@ async def test_provider_gate_receiver_outage_then_recovery(tmp_path):
     assert result['outage'] == 'receiver_unavailable'
     assert result['outage_bytes_read'] == 0
     assert [row['status'] for row in result['recovered']] == ['available']
+
+
+@pytest.mark.parametrize('terminal', ['upstream_status', 'header_rejected', 'client_disconnected'])
+async def test_raw_transport_terminal_at_reader(terminal, tmp_path):
+    import httpx
+
+    from tests.support.provider_peers import FakeStreamWriter, codex_sse_response
+    from zeta.subscription_proxy.codex_wire import CodexWire
+
+    with _capture_env(tmp_path) as env:
+        workload = ProviderWorkload('raw', env.home, full=False, num_ctx=24_576)
+        sent = []
+
+        async def upstream(request):
+            sent.append(request.content)
+            if terminal == 'upstream_status':
+                return httpx.Response(400, headers={'content-length': '0'}, content=b'')
+            if terminal == 'header_rejected':
+                return httpx.Response(200, headers={'content-type': 'text/plain'}, content=b'bad header')
+            return codex_sse_response()
+
+        class Client(FakeStreamWriter):
+            async def drain(self):
+                if terminal == 'client_disconnected':
+                    raise ConnectionError('client closed')
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(upstream), trust_env=False) as client:
+            wire = CodexWire(workload.credentials, _client=client, capture_home=env.home, capture_socket_path=env.socket_path)
+            async with observed_offers() as offers:
+                writer = Client()
+                await wire.exchange(workload.raw, writer, lambda: False)
+            assert writer.chunks[0].startswith(b'HTTP/1.1 200 ') is (terminal == 'client_disconnected')
+        assert sent == [workload.raw]
+        await asyncio.to_thread(lambda: _WRITER.submit(lambda: None).result(hang_guard()))
+        offer, = offers
+        row, = iter_operations(env.home, offer.owner)
+        assert row['operation_kind'] == 'provider_attempt'
+        detail, = [record['scalar'] for record in row['records'] if record['record_kind'] == 'terminal']
+        assert detail['terminal_code'] == terminal
+        assert any(r['scalar'] == {'kind': 'attempt', 'identity': offer.attempt} for r in row['records'])
+
+
+@pytest.mark.parametrize('terminal', ['timeout', 'failed'])
+async def test_websearch_terminal_at_reader(terminal, tmp_path):
+    import httpx
+
+    from tests.support.provider_gate import _WebClient
+    from zeta.core.abort import AbortSignal
+    from zeta.providers.codex import CodexBackendError
+    from zeta.telemetry.final_body import logical_call_scope
+    from zeta.tools.websearch import codex
+
+    with _capture_env(tmp_path) as env:
+        workload = ProviderWorkload('websearch', env.home, full=False, num_ctx=24_576)
+        sent = []
+
+        async def upstream(request):
+            sent.append(json.loads(request.content)['model'])
+            if terminal == 'timeout':
+                raise httpx.ReadTimeout('header deadline', request=request)
+            return httpx.Response(200, headers={'content-type': 'text/event-stream'}, content=b'')
+
+        async with (
+            httpx.AsyncClient(transport=httpx.MockTransport(upstream), trust_env=False) as client,
+            observed_offers() as offers,
+        ):
+            with logical_call_scope(recorder=env.session_recorder, logical_owner_class='session', socket_path=env.socket_path):
+                with pytest.raises(CodexBackendError):
+                    await codex.search(workload.query, AbortSignal(), home=env.home,
+                                       account=workload.credentials.account, web_clients=_WebClient(client))
+        assert sent == [CODEX_SEARCH_MODEL]
+        await asyncio.to_thread(lambda: _WRITER.submit(lambda: None).result(hang_guard()))
+        offer, = offers
+        row, = iter_operations(env.home, offer.owner)
+        detail, = [record['scalar'] for record in row['records'] if record['record_kind'] == 'terminal']
+        assert row['terminal_kind'] == 'failed' and detail['terminal_code'] == terminal
+
+
+@pytest.mark.parametrize('terminal', ['generator_closed', 'cancelled'])
+async def test_interrupted_provider_transport_at_reader(terminal, tmp_path):
+    import httpx
+
+    from zeta.providers.ollama import OllamaBackend
+    from zeta.telemetry.final_body import logical_call_scope
+
+    class PartialStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b'{"message":{"role":"assistant","content":"partial"},"done":false}\n'
+            blocked.set()
+            await await_or_fail(release.wait(), what='stream peer release')
+
+    blocked = asyncio.Event()
+    release = asyncio.Event()
+
+    async def upstream(request):
+        return httpx.Response(200, stream=PartialStream())
+
+    with _capture_env(tmp_path) as env:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(upstream), trust_env=False) as client:
+            backend = OllamaBackend(model='qwen3:8b', base_url='http://127.0.0.1:11434', client=client)
+            async with observed_offers() as offers:
+                with logical_call_scope(recorder=env.session_recorder, logical_owner_class='session', socket_path=env.socket_path):
+                    attempt = backend.create_attempt([], [])
+                    try:
+                        async for signal in attempt:
+                            if signal.event is not None:
+                                break
+                        else:
+                            pytest.fail('provider emitted no assistant delta')
+                        if terminal == 'cancelled':
+                            async def consume_remaining():
+                                async for _ in attempt:
+                                    pass
+
+                            read = asyncio.create_task(consume_remaining())
+                            try:
+                                await await_or_fail(blocked.wait(), what='provider blocked after partial output')
+                            finally:
+                                read.cancel()
+                                try:
+                                    with pytest.raises(asyncio.CancelledError):
+                                        await asyncio.wait_for(read, hang_guard())
+                                finally:
+                                    release.set()
+                    finally:
+                        await attempt.aclose()
+        await asyncio.to_thread(lambda: _WRITER.submit(lambda: None).result(hang_guard()))
+        offer, = offers
+        row, = iter_operations(env.home, offer.owner)
+        detail, = [record['scalar'] for record in row['records'] if record['record_kind'] == 'terminal']
+        assert detail['terminal_code'] == terminal
