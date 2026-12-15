@@ -283,7 +283,6 @@ class _StageDeliveryRequestCommand(_StoreMutationCommand):
     notification_budget: int | None
     token_counter: Any
     notification_selector: Any
-    notification_context: Any
     ignore_prompts: bool = False
     prefer_question_answer: bool = False
     include_update_digest: bool = False
@@ -293,7 +292,6 @@ class _StageDeliveryRequestCommand(_StoreMutationCommand):
             self.notification_budget,
             self.token_counter,
             self.notification_selector,
-            self.notification_context,
             self.ignore_prompts,
             self.prefer_question_answer,
             self.include_update_digest,
@@ -1298,7 +1296,6 @@ class AsyncDurableWritesMixin:
         notification_budget: int | None,
         token_counter: Any,
         notification_selector: Any,
-        notification_context: Any,
         *,
         ignore_prompts: bool = False,
         prefer_question_answer: bool = False,
@@ -1309,7 +1306,6 @@ class AsyncDurableWritesMixin:
                 notification_budget=notification_budget,
                 token_counter=token_counter,
                 notification_selector=notification_selector,
-                notification_context=notification_context,
                 ignore_prompts=ignore_prompts,
                 prefer_question_answer=prefer_question_answer,
                 include_update_digest=include_update_digest,

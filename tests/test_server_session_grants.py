@@ -7,6 +7,7 @@ import ast
 import asyncio
 import json
 import logging
+from contextlib import aclosing
 from dataclasses import replace
 from io import StringIO
 from pathlib import Path
@@ -49,6 +50,7 @@ from tests.test_server_websocket import (
 from zeta.core.store import ConversationStore
 from zeta.protocol.types import MessageRole, StreamEventType, TextContent, ToolCall
 from zeta.providers.completion import owned_completion
+from zeta.runtime.loop import AgentLoop
 from zeta.server import ZetaServer, approval_lifecycle, approval_settlement
 from zeta.server.protocol import EventDescriptor
 from zeta.tui.app import TUIApp
@@ -1809,33 +1811,25 @@ async def test_turn_end_send_ready_orders(
     notification_run_started = asyncio.Event()
     release_notification_run = asyncio.Event()
     original_event = server.controllers.attached().control._event
-    original_run_notification_turn = server.turn_contexts.run_notification_turn
+    original_run_notification_turn = AgentLoop.run_notification_turn
 
     async def gated_notification_turn(
-        session_id: str, loop: object, emit: object, **kwargs: object
+        loop: AgentLoop, **kwargs: Any
     ) -> object:
         # the produce below wakes this turn at once, so hold it before setup in both orders
         notification_run_started.set()
         await await_or_fail(
             release_notification_run.wait(), what="notification turn scheduling"
         )
-        async def gated_emit(event: object, **emit_kwargs: object) -> object:
-            result = await emit(event, **emit_kwargs)  # type: ignore[misc]
-            if (
-                order == "notification_first"
-                and getattr(event, "type", None) is StreamEventType.TURN_START
-            ):
-                notification_start_ready.set()
-                await await_or_fail(
-                    release_notification_start.wait(), what="notification start write"
-                )
-            return result
-        return await original_run_notification_turn(
-            session_id, loop, gated_emit, **kwargs
-        )
+        async with aclosing(original_run_notification_turn(loop, **kwargs)) as events:
+            async for event in events:
+                yield event
 
     async def gated_event(event: object, *args: object, **kwargs: object) -> None:
         await original_event(event, *args, **kwargs)  # type: ignore[arg-type]
+        if order == "notification_first" and getattr(event, "type", None) is StreamEventType.TURN_START and notification_run_started.is_set():
+            notification_start_ready.set()
+            await await_or_fail(release_notification_start.wait(), what="notification start write")
         if (
             getattr(event, "type", None) is StreamEventType.TURN_END
             and not turn_end_published.is_set()
@@ -1846,7 +1840,7 @@ async def test_turn_end_send_ready_orders(
     # test-contract: seam gate the real notification wake before turn_start publication
     monkeypatch.setattr(server.controllers.attached().control, "_event", gated_event)
     monkeypatch.setattr(
-        server.turn_contexts, "run_notification_turn", gated_notification_turn
+        AgentLoop, "run_notification_turn", gated_notification_turn
     )
     try:
         await request(1, "hello", {"protocol_version": "1.2"})

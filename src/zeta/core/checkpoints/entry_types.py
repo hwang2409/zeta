@@ -176,6 +176,12 @@ def _notification(_context: EntryValidationContext, entry: Any) -> None:
         validate_notification_data(entry.data)
 
 
+def _notification_context_registered(context: EntryValidationContext, entry: Any) -> None:
+    from ..store.notification_context import validate_registration
+
+    validate_registration(context.session_id, entry.data)
+
+
 def _notification_ack(_context: EntryValidationContext, entry: Any) -> None:
     notification_id = entry.data.get("notification_id")
     if type(notification_id) is not str or not notification_id:
@@ -252,6 +258,7 @@ CONVERSATION_ENTRY_SPECS: dict[str, ConversationEntrySpec] = {
     "approval_history": ConversationEntrySpec(_approval_history),
     "turn_end": ConversationEntrySpec(_turn_end),
     "notification": ConversationEntrySpec(_notification),
+    "notification_context_registered": ConversationEntrySpec(_notification_context_registered),
     "notification_ack": ConversationEntrySpec(_notification_ack),
     "notification_tui_presented": ConversationEntrySpec(_notification_tui_presented),
     "child_question_state": ConversationEntrySpec(_child_question_state),

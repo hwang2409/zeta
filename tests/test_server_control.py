@@ -1447,14 +1447,14 @@ async def test_wake_held_across_session_change_does_not_run_on_old_session(
 ) -> None:
     server, reader, writer, session_id = await _serve_after_first_turn(tmp_path)
     started: list[str] = []
-    original_run = server.turn_contexts.run_notification_turn
+    original_run = AgentLoop.run_notification_turn
 
-    async def observed_run(woken_session_id: str, *args: Any, **kwargs: Any):
-        started.append(woken_session_id)
-        return await original_run(woken_session_id, *args, **kwargs)
+    def observed_run(loop: AgentLoop, *args: Any, **kwargs: Any):
+        started.append(loop.store.session_id)
+        return original_run(loop, *args, **kwargs)
 
     # test-contract: seam the notification turn body starts only after the start gate
-    monkeypatch.setattr(server.turn_contexts, "run_notification_turn", observed_run)
+    monkeypatch.setattr(AgentLoop, "run_notification_turn", observed_run)
     hold = server.controllers.attached().control.hold_wake_start()
     hold.__enter__()
     held = True

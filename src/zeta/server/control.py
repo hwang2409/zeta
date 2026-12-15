@@ -1010,10 +1010,8 @@ class ServeControl:
                     return  # a session change ran while this wake waited
                 self._wake_admitted = True
                 inbox_delivery = turn_scope.enter_context(loop.inbox_turn_delivery())
-                success, agent_end = await self.server.turn_contexts.run_notification_turn(
-                    session_id,
-                    loop,
-                    publish,
+                success = True
+                async with aclosing(loop.run_notification_turn(
                     inbox_delivery=inbox_delivery,
                     host_environment=None
                     if host_commands is None
@@ -1021,7 +1019,14 @@ class ServeControl:
                     host_instruction=""
                     if host_commands is None
                     else host_commands.instruction,
-                )
+                )) as events:
+                    async for event in events:
+                        if event.type is StreamEventType.ERROR:
+                            success = False
+                        if event.type is StreamEventType.AGENT_END:
+                            agent_end = event
+                        else:
+                            await publish(event, session_id=session_id)
                 outcome = TurnOutcome.COMPLETED if success else TurnOutcome.FAILED
             except asyncio.CancelledError:
                 outcome = self._turn_cancel_outcome or TurnOutcome.SESSION_CANCELED

@@ -1278,7 +1278,7 @@ async def _run_installed_child(
             terminal_error=read_terminal_error(structured.get("terminal_error")) if isinstance(structured, dict) else None,
         )
 
-    turn_context = (
+    turn_scope = (
         external_child.open_turns(loop.store, child_store, run_owner, child_policy, publish_lifecycle)
         if external_child is not None else nullcontext((None, {}))
     )
@@ -1301,7 +1301,7 @@ async def _run_installed_child(
             loop._background_owner.conversation_channel, child_instance_id, child_store.session_dir, description, loop.stall_notice_minutes * 60,
         ).run()) if background and loop.stall_notice_minutes > 0 else None
         try:
-            async with turn_context as (external_turn, idle_wait):
+            async with turn_scope as (external_turn, idle_wait):
                 if restoring and activation is not None:
                     await activation.wait()
                 consume = (

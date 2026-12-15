@@ -1141,7 +1141,7 @@ async def test_unhealthy_session_preserves_delivery_id_idempotency_before_mutati
 async def test_unhealthy_session_rejects_every_loaded_session_mutation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    features = ["abort_scope", "delivery_id", "turn_context"]
+    features = ["abort_scope", "delivery_id"]
     server, reader, writer, call = await _approval_server(
         tmp_path, protocol_version="1.2", features=features
     )
@@ -1165,7 +1165,6 @@ async def test_unhealthy_session_rejects_every_loaded_session_mutation(
                 "model": server.controllers.attached().runtime.model,
                 "approval_mode": "ask",
             },
-            "set_turn_context": {"text": "blocked"},
             "slash_run": {"session_id": session_id, "text": "/status"},
             "steer": {"text": "blocked"},
             "switch_branch": {"session_id": session_id, "head_id": "missing"},

@@ -134,7 +134,7 @@ def _digest_marker(message: Message) -> tuple[datetime, str, TextContent] | None
     if not _is_hidden_delivery_notice(message):
         return None
     # The header must directly follow the one-line priority JSON, not occur
-    # inside a child note, another event, or the attached turn context.
+    # inside a child note or another event.
     for block in message.content:
         if not isinstance(block, TextContent):
             continue
@@ -156,10 +156,9 @@ def update_digest_prepared_at(message: Message) -> datetime | None:
 
 
 def without_delivered_ordinary_updates(message: Message) -> Message | None:
-    """Keep historical priority and turn context, not digest or cleanup notices."""
+    """Keep historical priority, not digest or cleanup notices."""
     if (
         message.metadata.get("notifications") == []
-        and message.metadata.get("turn_context") is not True
         and _is_hidden_delivery_notice(message)
     ):
         return None
@@ -370,8 +369,7 @@ def _project_ordinary_receipt(
     projected = _notification_message(priority)
     if updates and prepared_at is not None:
         projected = _append_update_digest(projected, updates, prepared_at)
-    receipt = _with_notification_receipt(projected, selected)
-    return selected, _restore_persisted_delivery_context(receipt, batch.message)
+    return selected, _with_notification_receipt(projected, selected)
 
 
 def _reuse_priority_delivery(
@@ -384,38 +382,10 @@ def _reuse_priority_delivery(
         selected = [pending_by_id[item] for item in batch.notification_ids if item in pending_by_id]
         if not selected:
             continue
-        projected = _restore_persisted_delivery_context(_notification_message(selected), batch.message)
+        projected = _notification_message(selected)
         if _notification_fits(projected, budget, token_counter):
             return selected, projected, True
     return None
-
-
-def _restore_persisted_delivery_context(
-    projected: Message, persisted: Message
-) -> Message:
-    persisted_text = "\n".join(
-        block.text for block in persisted.content if isinstance(block, TextContent)
-    )
-    prefix, separator, _ = persisted_text.partition(_NOTIFICATION_NOTICE_PREFIX)
-    if separator and prefix:
-        projected = replace(
-            projected,
-            content=[
-                TextContent(
-                    prefix
-                    + next(
-                        block.text
-                        for block in projected.content
-                        if isinstance(block, TextContent)
-                    )
-                )
-            ],
-        )
-    return replace(
-        projected,
-        metadata={**persisted.metadata, **projected.metadata},
-        tool_result=persisted.tool_result,
-    )
 
 
 def _largest_fitting_notification_delivery(

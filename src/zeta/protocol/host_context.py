@@ -8,6 +8,7 @@ projection, as a harness-marked message right before the user text.
 from __future__ import annotations
 
 import json
+import math
 from collections.abc import Mapping
 from dataclasses import replace
 from typing import Any
@@ -35,7 +36,31 @@ def size(value: Mapping[str, Any]) -> int:
     return len(_canonical(value).encode())
 
 
-def validate(value: object) -> dict[str, Any]:
+def _bounded_json(data: object) -> None:
+    pending = [(data, 0)]
+    count = 1
+    while pending:
+        value, depth = pending.pop()
+        if type(value) in (dict, list):
+            if depth >= 8:
+                raise ValueError("depth")
+            count += len(value) * (2 if type(value) is dict else 1)
+            if count > 256:
+                raise ValueError("count")
+            if type(value) is dict:
+                if any(type(key) is not str or len(key.encode()) > 128 for key in value):
+                    raise ValueError("data")
+                value = value.values()
+            pending.extend((item, depth + 1) for item in value)
+        elif type(value) is str:
+            if len(value.encode()) > 4096:
+                raise ValueError("data")
+        elif not (value is None or type(value) in (bool, int)
+                  or type(value) is float and math.isfinite(value)):
+            raise ValueError("data")
+
+
+def validate(value: object, *, bounded: bool = False) -> dict[str, Any]:
     """Return the canonical ``{"data", "label"?}`` object or raise ``ValueError``.
 
     The error's first argument is the reason: ``keys``, ``label``, ``data``, or
@@ -50,12 +75,15 @@ def validate(value: object) -> dict[str, Any]:
         and label.isprintable()
     ):
         raise ValueError("label")
+    if bounded:
+        _bounded_json(value["data"])
     try:
         canonical = _canonical(value)
+        byte_count = len(canonical.encode())
     except (TypeError, ValueError, RecursionError):
         raise ValueError("data") from None
-    if len(canonical.encode()) > MAX_BYTES:
-        raise ValueError("too_large")
+    if byte_count > MAX_BYTES:
+        raise ValueError("too_large", byte_count)
     return json.loads(canonical)
 
 

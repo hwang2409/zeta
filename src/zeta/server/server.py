@@ -77,7 +77,6 @@ from .session_controllers import (
 from .session_replay import ReplayScopeId
 from .session_visibility import ReadScope, read_scope
 from .transport import TcpDiscovery, WebSocketServer, _UnixSocketListener
-from .turn_context import PendingTurnContexts
 
 logger = logging.getLogger(__name__)
 
@@ -253,7 +252,6 @@ class ZetaServer:
         self._frame_writes = FrameWriteOwner()
         self._idle_drain: asyncio.Task[None] | None = None
         self._close_task: CloseOnce | None = None
-        self.turn_contexts = PendingTurnContexts()
         self.foreground_event_publisher = foreground_event_publisher or ForegroundEventPublisher()
         self._account_homes = None if self._borrowed else runtime.account_homes
         control = ServeControl(self, runtime, self.foreground_event_publisher)
@@ -1394,6 +1392,10 @@ class _Client:
             self.server.manager._storage_lease.observed_epoch, StorageFeature.DELIVERY_TOOL_POLICY_ACCEPTANCE,
         ):
             offered.discard("delivery_tool_policy_v1")
+        if protocol_version == "1.1" or not feature_enabled(
+            self.server.manager._storage_lease.observed_epoch, StorageFeature.NOTIFICATION_CONTEXT,
+        ):
+            offered.discard("notification_context_v1")
         accepted = negotiated_features(offered)
         role = params.get("role", "controller")
         if role == "controller" and self.max_role == "observer":

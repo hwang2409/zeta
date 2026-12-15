@@ -12,7 +12,6 @@ from typing import Literal
 from ..core.abort import AbortSignal as ToolAbortSignal
 from ..core.store import ConversationStore
 from ..core.store._child_runs import run_row_identity
-from ..protocol import host_context
 from ..protocol.types import (
     Message,
     MessageOrigin,
@@ -30,14 +29,6 @@ from .pending_delivery import (
 from .turn_limit import project_notification_data
 
 WakeState = Literal["idle", "scheduled", "running"]
-
-
-def _turn_context_message(text: str) -> Message:
-    return Message(
-        MessageRole.SYSTEM,
-        [TextContent(host_context.framed_text({"text": text}))],
-        metadata={"turn_context": True},
-    )
 
 
 class AgentNotificationMixin:
@@ -207,19 +198,13 @@ class AgentNotificationMixin:
         persist_user_message: bool = True,
         abort_signal: ToolAbortSignal | None = None,
         notification_turn: bool = False,
-        turn_context: str | None = None,
         system_message: Message | None = None,
-        on_turn_context_persisted: Callable[[], None] | None = None,
         host_environment: Mapping[str, str] | None = None,
         host_instruction: str = "",
         allow_assistant_reset: bool = True,
         task_deadline: float | None = None,
         inbox_delivery: set[str] | None = None,
     ) -> AsyncIterator[StreamEvent]:
-        if turn_context is not None:
-            if system_message is not None:
-                raise ValueError("pass only one system message")
-            system_message = _turn_context_message(turn_context)
         self._notification_turn_scheduled = False
         self._turn_active = True
         turn_id = None
@@ -257,7 +242,6 @@ class AgentNotificationMixin:
                 persist_user_message=persist_user_message,
                 abort_signal=abort_signal,
                 system_message=system_message,
-                on_persisted=on_turn_context_persisted,
                 notification_turn=notification_turn,
                 host_environment=host_environment,
                 host_instruction=host_instruction,
@@ -410,8 +394,6 @@ class AgentNotificationMixin:
         self,
         *,
         abort_signal: ToolAbortSignal | None = None,
-        turn_context: str | None = None,
-        on_turn_context_persisted: Callable[[], None] | None = None,
         host_environment: Mapping[str, str] | None = None,
         host_instruction: str = "",
         task_deadline: float | None = None,
@@ -430,8 +412,6 @@ class AgentNotificationMixin:
             abort_signal=abort_signal,
             notification_turn=True,
             inbox_delivery=inbox_delivery,
-            turn_context=turn_context,
-            on_turn_context_persisted=on_turn_context_persisted,
             host_environment=host_environment,
             host_instruction=host_instruction,
             task_deadline=task_deadline,
