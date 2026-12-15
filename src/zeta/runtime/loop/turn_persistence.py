@@ -172,5 +172,5 @@ class TurnPersistenceMixin:
         results = self._finalize_tool_results(calls, [None] * len(calls))
         for result in results:
             if result.is_canceled:
-                decision(self.capture_recorder, Kind.TOOL, Decision.CANCEL, result=Result.CANCELLED,
+                decision(self.capture_recorder, Kind.TOOL, Decision.CANCEL_PERSISTED, result=Result.CANCELLED,
                          link=LinkFact('tool', result.tool_call_id))

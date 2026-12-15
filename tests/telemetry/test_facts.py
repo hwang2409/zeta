@@ -944,3 +944,65 @@ def test_owner_change_between_fact_liveness_reads_rolls_back(tmp_path, monkeypat
                                       (opening.operation_id,)).fetchone() is None
             assert connection.execute('SELECT 1 FROM fact_generations WHERE generation=?',
                                       (opening.anchor.generation,)).fetchone() is None
+
+
+@pytest.mark.platform
+@pytest.mark.asyncio
+async def test_tool_cancel_request_and_partial_receipt_at_receiver(source_projection):
+    import asyncio
+
+    from tests.support.branch_reads import branch_messages
+    from tests.support.fake_backend import FakeBackend
+    from tests.support.owned import await_or_fail
+    from zeta.core.abort import AbortSignal
+    from zeta.core.store import ConversationStore
+    from zeta.protocol.types import ToolCall, ToolUseContent
+    from zeta.runtime.execution import run_handler_with_abort
+    from zeta.runtime.loop import AgentLoop
+    from zeta.skills import SkillCatalog
+    from zeta.storage_format import advance
+    from zeta.telemetry.final_body import tool_observation_scope
+
+    recorder, rows = source_projection
+    advance(recorder.home, expected_epoch=0)
+    session_dir = recorder.home / 'sessions' / recorder.owner.source_session_id
+    call = ToolCall('mirror-cancelled-tool', 'cancel_me', {})
+    entered, release, interrupted = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def handler(_arguments):
+        entered.set()
+        try:
+            await await_or_fail(release.wait(), what='cancelled tool fixture release')
+        except asyncio.CancelledError:
+            interrupted.set()
+            raise
+        return 'not cancelled'
+
+    with ConversationStore(session_dir) as conversation:
+        loop = AgentLoop(FakeBackend([]), conversation, skill_catalog=SkillCatalog.empty(), capture_recorder=recorder)
+        signal = AbortSignal()
+        try:
+            with tool_observation_scope(recorder, 'b' * 32, call.id):
+                task = asyncio.create_task(run_handler_with_abort(handler, {}, signal, None, call.id))
+                try:
+                    await await_or_fail(entered.wait(), what='tool handler entered')
+                    signal.abort()
+                    result = await await_or_fail(task, what='tool cancellation completes')
+                    assert interrupted.is_set() and result.is_canceled
+                finally:
+                    release.set()
+                    await await_or_fail(asyncio.gather(task, return_exceptions=True), what='tool handler joined')
+            requested, = rows()
+            assert requested['terminal_kind'] == 'cancelled'
+            # test-contract: seam exercise the partial-turn persistence owner, not a fabricated result fact.
+            loop._persist_partial_with_cancelled_tools([ToolUseContent(call)], None)
+            receipt, = [msg.tool_result for msg in branch_messages(conversation) if msg.tool_result is not None]
+            assert receipt.tool_call_id == call.id and receipt.is_canceled
+        finally:
+            await loop.close()
+    assert [(row['operation_kind'], row['terminal_kind'], [r['subtype'] for r in row['records']
+            if r['record_kind'] == 'decision'], [r['scalar'] for r in row['records'] if r['record_kind'] == 'link'])
+            for row in rows()] == [
+                ('tool', 'cancelled', [trigger], [{'kind': 'tool', 'identity': call.id}])
+                for trigger in ('cancel', 'cancel_persisted')
+            ]

@@ -126,6 +126,7 @@ class Decision(StrEnum):
     ABORT_RACE = 'abort_race'
     CLEANUP = 'cleanup'
     CANCEL = 'cancel'
+    CANCEL_PERSISTED = 'cancel_persisted'
     RESUME = 'resume'
     RESTART = 'restart'
     DELETE = 'delete'
@@ -538,6 +539,8 @@ def validate_member(kind: Kind, fact: Scalar, offset: int, started: int) -> None
             legal |= _PROVIDER | {Decision.RESUME}
         if kind in {Kind.APPROVAL, Kind.TOOL}:
             legal |= _APPROVAL | {Decision.PUBLISH}
+        if kind is Kind.TOOL:
+            legal.add(Decision.CANCEL_PERSISTED)
         if kind is Kind.SESSION:
             legal |= {Decision.ACCOUNT_SWITCH, Decision.MODEL_SWITCH}
         if kind in {Kind.SESSION, Kind.TURN, Kind.RESTART}:
