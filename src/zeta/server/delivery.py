@@ -113,7 +113,8 @@ class DeliveryRequests:
         request = _policy_request(params, features)
         control = self._control
         runtime = control.runtime
-        if runtime.loop is None or runtime.opened is None:
+        loop = runtime.loop
+        if loop is None or runtime.opened is None:
             raise ProtocolError(ErrorDescriptor.NO_ACTIVE_SESSION, "no active session")
         delivery_id = self._delivery_id(params, features)
         context = _host_context(params, features)
@@ -181,11 +182,11 @@ class DeliveryRequests:
         def start() -> None:
             binding = CausalToolPolicyOwner(published_policy) if published_policy is not None else None
             self._published_policy = (control._turn_generation + 1, binding) if binding is not None else None
-            control.start_turn(
-                value.text, origin=value.origin, user_message=message,
-                persist_user_message=False, allow_assistant_reset="assistant_reset" in features,
-                delivery_policy=binding,
-            )
+            with loop.tool_registry.delivery_turn(binding):
+                control.start_turn(
+                    value.text, origin=value.origin, user_message=message,
+                    persist_user_message=False, allow_assistant_reset="assistant_reset" in features,
+                )
 
         await _deliver_after_commit(
             lambda: control.user_message(

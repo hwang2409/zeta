@@ -18,7 +18,6 @@ from ..core.approval import (
     SessionGrantNotFound,
 )
 from ..core.commands.slash_registry import SlashLock
-from ..core.delivery_tool_policy import CausalToolPolicyOwner
 from ..core.permission_grants import (
     permission_snapshot,
     revoke_session_grants,
@@ -153,7 +152,6 @@ class ServeControl:
         origin: MessageOrigin = MessageOrigin.USER,
         persist_user_message: bool = True,
         allow_assistant_reset: bool = True,
-        delivery_policy: CausalToolPolicyOwner | None = None,
     ) -> None:
         host_commands = self._active_host_commands
         loop = self.runtime.loop
@@ -168,20 +166,17 @@ class ServeControl:
                 notification_task.cancel()
         self._turn_generation += 1
         self._abort_claim = None
-        turn = self._run_turn(
-            text,
-            user_message,
-            origin=origin,
-            persist_user_message=persist_user_message,
-            host_commands=host_commands,
-            turn_id=uuid.uuid4().hex,
-            allow_assistant_reset=allow_assistant_reset,
+        self._turn_task = asyncio.create_task(
+            self._run_turn(
+                text,
+                user_message,
+                origin=origin,
+                persist_user_message=persist_user_message,
+                host_commands=host_commands,
+                turn_id=uuid.uuid4().hex,
+                allow_assistant_reset=allow_assistant_reset,
+            )
         )
-        if loop is None:
-            self._turn_task = asyncio.create_task(turn)
-        else:
-            with loop.tool_registry.delivery_turn(delivery_policy):
-                self._turn_task = asyncio.create_task(turn)
         self._turn_task.add_done_callback(self._turn_done)
         connections = self.server.connections
         session_id = self.runtime.session_id

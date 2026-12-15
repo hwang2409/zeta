@@ -9,8 +9,7 @@ from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import dataclass, replace
-from enum import StrEnum
-from typing import Literal, Protocol
+from typing import Protocol
 
 from ...path_identity import same_physical_path
 from ...protocol.types import (
@@ -38,6 +37,13 @@ from ._sessions_guard import (
     SESSIONS_PROTECTED,
     capability_mutates_sessions,
     guarded_root,
+)
+from ._values import (
+    ApprovalDecision,
+    ApprovalOrigin,
+    PermissionSnapshot,
+    SessionGrantChange,
+    SessionGrantNotFound,
 )
 
 __all__ = [
@@ -67,39 +73,6 @@ PENDING_APPROVAL_LIMIT = 64
 
 def child_instance_in_subtree(candidate: str, root: str) -> bool:
     return candidate == root or candidate.startswith(f"{root}:")
-
-
-ApprovalOrigin = Literal["automatic", "user"]
-
-
-class ApprovalDecision(StrEnum):
-    ALLOW = "allow"
-    DENY = "deny"
-    ASK = "ask"
-
-
-@dataclass(frozen=True, slots=True)
-class PermissionSnapshot:
-    default: ApprovalDecision
-    precedence: tuple[str, ...]
-    deny: tuple[str, ...]
-    ask: tuple[str, ...]
-    allow: tuple[str, ...]
-    session_grants: tuple[str, ...]
-
-
-@dataclass(frozen=True, slots=True)
-class SessionGrantChange:
-    change: Literal["grant", "revoke", "clear", "reset"]
-    changed: tuple[str, ...]
-    snapshot: PermissionSnapshot
-
-class SessionGrantNotFound(ValueError):
-    """The exact displayed session grant is no longer active."""
-
-    def __init__(self, grant: str) -> None:
-        super().__init__(grant)
-        self.grant = grant
 
 
 ApprovalKey = str | tuple[str, str]

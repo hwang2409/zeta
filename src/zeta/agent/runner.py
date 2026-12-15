@@ -873,15 +873,12 @@ async def _run_child(
     setup_task = asyncio.current_task()
     assert setup_task is not None
     store_bound = False
-
     binding = loop.tool_registry.delivery_policy
     selected_accounts = child_account_pins.snapshot() if child_account_pins is not None else {}
     resume = None
     if external_child is not None:
         resume = external_child.resume_descriptor(child_cwd, description, child_depth, requested_max_turns)
-    elif background and loop.store.child_recovery_enabled and (
-        binding is None or loop.store.child_delivery_policy_enabled
-    ):
+    elif background and loop.store.child_recovery_enabled and (binding is None or loop.store.child_delivery_policy_enabled):
         provider = getattr(child_backend, "provider", None)
         resume = {
             "preset": preset_snapshot(preset), "requested_model": admission.requested_model,
@@ -892,10 +889,8 @@ async def _run_child(
             "follow_up": follow_up_loop, "explicit_finish": explicit_finish,
             "account_pins": "selected",
             "selected_accounts": {name: str(account) for name, account in selected_accounts.items()},
+            **({"delivery_tool_policy": binding.current.to_stored()} if binding is not None else {}),
         }
-
-    if resume is not None and binding is not None:
-        resume["delivery_tool_policy"] = binding.current.to_stored()
 
     async def register_run() -> ChildRunTransitionOwner:
         await loop.store._commit_storage_command(_RegisterAgentChildCommand(

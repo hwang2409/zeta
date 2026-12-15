@@ -15,8 +15,6 @@ import uuid
 import weakref
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from contextlib import contextmanager
-from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from enum import Enum, auto
 from functools import partial
@@ -27,7 +25,6 @@ from ..agent.receipt import MIN_AGENT_RECEIPT_BYTES
 from ..config.tool_policy import (
     MCP_TOOL_SEPARATOR,
     ToolPolicy,
-    filter_tool_schema,
     parse_tool_selector,
 )
 from ..core.abort import AbortGenerationRegistry
@@ -80,6 +77,7 @@ from ._action_metadata import (
 )
 from ._call_preparation import _CallPreparationMixin
 from ._live_config import _LiveConfigRegistryMixin
+from ._registry_policy import _RegistryPolicyMixin
 from ._results import (
     _apply_error_governance,
     _BoundedText,  # noqa: F401 - preserve the registry import
@@ -120,11 +118,6 @@ AbortSignal = ToolAbortSignal
 ToolHook = Callable[[str, dict[str, Any]], bool | str | Awaitable[bool | str] | None]
 ToolHandlerFactory = Callable[["ToolRegistry"], ToolHandler]
 HandlerBinding = Literal["loop", "shared"]
-_turn_policy: ContextVar[tuple[ToolRegistry, CausalToolPolicyOwner] | None] = ContextVar(
-    "turn_delivery_tool_policy", default=None,
-)
-
-
 def _bind_handler(handler: ToolHandler, registry: ToolRegistry) -> ToolHandler:
     return partial(handler, registry)
 def _discover_tool_modules() -> list[str]:
@@ -230,7 +223,7 @@ def _open_directory_fd(path: Path) -> tuple[int, tuple[int, int]]:
     return cwd_fd, (cwd_stat.st_dev, cwd_stat.st_ino)
 
 
-class ToolRegistry(_CallPreparationMixin, _LiveConfigRegistryMixin):
+class ToolRegistry(_RegistryPolicyMixin, _CallPreparationMixin, _LiveConfigRegistryMixin):
     """One provider-neutral registry for built-in and custom tools."""
     def __init__(
         self,
@@ -381,49 +374,6 @@ class ToolRegistry(_CallPreparationMixin, _LiveConfigRegistryMixin):
     def tool_deny(self) -> tuple[str, ...]:
         return self.tool_policy.deny
     @property
-    def delivery_policy(self) -> CausalToolPolicyOwner | None:
-        scoped = _turn_policy.get()
-        return scoped[1] if scoped is not None and scoped[0] is self else self._delivery_policy
-
-    @contextmanager
-    def delivery_turn(self, binding: CausalToolPolicyOwner | None):
-        token = _turn_policy.set((self, binding) if binding is not None else None)
-        try:
-            yield
-        finally:
-            _turn_policy.reset(token)
-
-    def _allows_call(self, capability: ResolvedCapability) -> bool:
-        binding = self.delivery_policy
-        return self.tool_policy.allows_call(capability) and (
-            binding is None or binding.current.overlay.contains(capability.tool, capability.action)
-        )
-
-    def _filter_delivery_schema(self, schema: ToolSchema) -> ToolSchema | None:
-        binding = self.delivery_policy
-        return schema if binding is None else filter_tool_schema(schema, binding.current.overlay.contains)
-
-    def tool_is_allowed_by_policy(self, name: str) -> bool:
-        definition = self._tools.get(name)
-        actions = (
-            tuple(definition.actions) if definition and definition.actions else None
-        )
-        if not self.tool_policy.allows_tool(name, actions):
-            return False
-        binding = self.delivery_policy
-        return binding is None or any(
-            self.tool_policy.allows_tool(name, None if action is None else (action,))
-            and binding.current.overlay.contains(name, action)
-            for action in ((None,) if actions is None else actions)
-        )
-    def tool_is_allowed(self, name: str) -> bool:
-        if (
-            self._profile_tool_allow is not None
-            and name not in self._profile_tool_allow
-        ):
-            return False
-        return self.tool_is_allowed_by_policy(name)
-    @property
     def missing_required_tools(self) -> tuple[str, ...]:
         registered = self.registered_names
         missing: list[str] = []
@@ -450,45 +400,6 @@ class ToolRegistry(_CallPreparationMixin, _LiveConfigRegistryMixin):
             ):
                 missing.append(selector_text)
         return tuple(missing)
-    @property
-    def schemas(self) -> list[ToolSchema]:
-        schemas: list[ToolSchema] = []
-        for name, definition in self._tools.items():
-            if name in self._mcp_hidden or definition.code_only or not self.tool_is_allowed(name):
-                continue
-            schema = definition.schema()
-            if definition.actions is not None:
-                filtered = self.tool_policy.filter_schema(schema)
-                if filtered is None:
-                    continue
-                schema = filtered
-            if (filtered := self._filter_delivery_schema(schema)) is not None:
-                schemas.append(filtered)
-        if self.is_code_mode_call():
-            from ..runtime.loop.nested_tools import describe_code
-
-            schemas = describe_code(self, schemas)
-        return schemas
-    @property
-    def tool_schemas(self) -> list[ToolSchema]:
-        return self.schemas
-    def allowed_schemas(
-        self, schemas: Sequence[ToolSchema]
-    ) -> list[ToolSchema]:
-        """Filter an external schema snapshot through this registry's policy."""
-        allowed: list[ToolSchema] = []
-        for schema in schemas:
-            name = schema.get("name")
-            if not isinstance(name, str) or not self.tool_is_allowed(name):
-                continue
-            definition = self._tools.get(name)
-            if definition is not None and definition.actions is not None:
-                filtered = self.tool_policy.filter_schema(schema)
-            else:
-                filtered = copy.deepcopy(schema)
-            if filtered is not None and (filtered := self._filter_delivery_schema(filtered)) is not None:
-                allowed.append(filtered)
-        return allowed
     @property
     def definitions(self) -> tuple[ToolDefinition, ...]:
         return tuple(
