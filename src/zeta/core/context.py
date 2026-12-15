@@ -765,6 +765,8 @@ class ContextAssembler(ContextMarkerMixin):
             )
         except ValueError as exc:
             raise StaleBranchError("active branch changed during compaction") from exc
+        decision(self.capture_recorder, Kind.COMPACTION, Decision.CACHE_BREAK,
+                 before=committed_tokens, after=proposed.token_count)
         self._request_budget.reset_provider_total()
         self.last_context = proposed
         # a committed compaction replaces the last request's context on display
@@ -916,7 +918,11 @@ class ContextAssembler(ContextMarkerMixin):
                 except ValueError:
                     stale = True
                 else:
-                    decision(self.capture_recorder, Kind.CONTEXT, Decision.EVICTION_MARKER, after=plan.context.token_count)
+                    if self.capture_recorder is not None:
+                        operation = self.capture_recorder.begin_operation(Operation(Kind.CONTEXT))
+                        operation.decision(DecisionFact(Decision.EVICTION_MARKER, after=plan.context.token_count))
+                        operation.decision(DecisionFact(Decision.CACHE_BREAK, after=plan.context.token_count))
+                        operation.finish(OperationOutcome(Kind.CONTEXT, Result.SUCCESS))
                     self._record_compaction_telemetry(plan.telemetry or {})
                     self._request_budget.reset_provider_total()
                     self._display_tokens = self.store.current_request_estimate()
