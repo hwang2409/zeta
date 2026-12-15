@@ -27,6 +27,7 @@ from ..telemetry.facts import (
     Decision,
     Kind,
     LinkFact,
+    NotificationKind,
     Operation,
     OperationOutcome,
     Result,
@@ -74,9 +75,17 @@ class AgentNotificationMixin:
         )
         self.step_delivery = flow
 
-    def _delivery_fact(self, trigger: Decision, notification_id: str | None = None) -> None:
+    def _delivery_fact(self, trigger: Decision, notification_id: str | None = None,
+                       source_kind: object = None) -> None:
+        kind = None
+        if notification_id is not None:
+            try:
+                kind = NotificationKind(source_kind)
+            except ValueError:
+                kind = NotificationKind.OTHER
         decision(getattr(self, 'capture_recorder', None), Kind.NOTIFICATION, trigger,
-                 link=LinkFact('notification', notification_id) if notification_id is not None else None)
+                 link=LinkFact('notification', notification_id) if notification_id is not None else None,
+                 notification_kind=kind)
 
     def _delivery_publication_events(
         self, publications: object
@@ -99,7 +108,7 @@ class AgentNotificationMixin:
             for notification in publications.notifications
         ]
         for notification in publications.notifications:
-            self._delivery_fact(Decision.PUBLISH, notification.id)
+            self._delivery_fact(Decision.PUBLISH, notification.id, notification.data.get("kind", "agent_completion"))
         prompt = publications.delivered_prompt
         if prompt is not None and self.agent_instance_id is not None:
             events.append(
@@ -125,7 +134,7 @@ class AgentNotificationMixin:
         publications = await flow.acknowledge_active()
         self._delivering_prompt_id = None
         for notification in publications.notifications:
-            self._delivery_fact(Decision.ACKNOWLEDGE, notification.id)
+            self._delivery_fact(Decision.ACKNOWLEDGE, notification.id, notification.data.get("kind", "agent_completion"))
         return publications
 
     def _on_step_delivery_edge(self, _source: str) -> None:

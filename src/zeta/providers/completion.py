@@ -796,6 +796,8 @@ class CompletionRun(AsyncIterator[StreamEvent]):
         ):
             self._fact(Decision.RETRY_EXHAUSTED, result=Result.REFUSED, before=self._control.budget.attempts)
             return False
+        self._fact(Decision.PROBE_OPENED if self._rate_limit_hold else Decision.ATTEMPT_OPENED,
+                   before=self._control.budget.attempts)
         self._rate_limit_hold = False
         self._attempt_salvaged = False
         with use_logical_call(self._logical_call):

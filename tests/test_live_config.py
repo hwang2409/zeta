@@ -798,7 +798,7 @@ async def test_live_refresh_installs_neon_profile_in_both_agent_schema_views(tmp
 
 @pytest.mark.platform
 @pytest.mark.asyncio
-async def test_live_config_source_mirror(tmp_path):
+async def test_live_config_source_mirror(tmp_path, monkeypatch):
     from tests.support.owned import hang_guard
     from tests.telemetry.test_capture_v2 import _capture_env
     from zeta.telemetry.attempt_output import _WRITER
@@ -826,6 +826,28 @@ async def test_live_config_source_mirror(tmp_path):
                 'tool_schema': loop.tool_schemas,
             }
             assert actual == {key: canonicalize(value).hash.removeprefix('v2:') for key, value in installed.items()}
+            watcher = loop._live_config_watcher
+            assert watcher is not None
+            manifest = watcher.manifest
+
+            def fail_preparation(_base, *, force):
+                raise OSError('candidate read failed')
+
+            # test-contract: preparation I/O fails before the live commit cut.
+            monkeypatch.setattr(watcher, 'prepare', fail_preparation)
+            with pytest.raises(OSError, match='candidate read failed'):
+                await _refresh(loop)
+            assert watcher.manifest is manifest
+            assert loop.tool_schemas is installed['tool_schema']
+            await asyncio.to_thread(lambda: _WRITER.submit(lambda: None).result(hang_guard()))
+            committed, failed = [entry for entry in await asyncio.to_thread(iter_operations, env.home, env.owner)
+                                 if entry['operation_kind'] == 'session']
+            assert committed == row
+            assert failed['terminal_kind'] == 'failed'
+            assert {record['scalar']['dimension']: (record['scalar']['value'], record['scalar']['reason'])
+                    for record in failed['records'] if record['record_kind'] == 'version'} == {
+                        key: (None, 'unavailable') for key in installed
+                    }
         finally:
             loop.store.close()
             await loop.close()

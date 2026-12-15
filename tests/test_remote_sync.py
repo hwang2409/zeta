@@ -3633,6 +3633,8 @@ async def test_republication_never_reveals_displaced_content(tmp_path, monkeypat
 @pytest.mark.platform
 @pytest.mark.parametrize('transport_kind', ['local', 'ssh'])
 def test_session_publication_source_mirror(tmp_path, monkeypatch, transport_kind):
+    from hashlib import sha256
+
     from tests.support.owned import hang_guard
     from tests.telemetry.test_capture_v2 import _capture_env
     from zeta.session_incarnation import current_owner
@@ -3656,7 +3658,7 @@ def test_session_publication_source_mirror(tmp_path, monkeypatch, transport_kind
             _install_ssh_shim(tmp_path, monkeypatch)
             (source / 'settings.toml').write_text(f'[remotes]\ncloud = "ssh://fixture{destination}"\n')
             transport = resolve_transport(source, 'cloud')
-        _, opened = _session(source, repo)
+        opened = SessionManager(source).create(provider="codex", model="fake", cwd=repo)
         session_id = opened.metadata.session_id
         opened.store.close()
         observed = []
@@ -3667,16 +3669,28 @@ def test_session_publication_source_mirror(tmp_path, monkeypatch, transport_kind
             _WRITER.submit(lambda: None).result(hang_guard())
         first, last = observed
         assert first is not None and last is not None and first != last
+        # The actual local/remote installer must leave the active owner untouched.
+        active = SessionManager(destination).open(session_id)
+        try:
+            with pytest.raises(RemoteSyncError, match='remote session is active'):
+                push_session(source, transport, session_id=session_id, force=True)
+        finally:
+            active.store.close()
+        _WRITER.submit(lambda: None).result(hang_guard())
+        assert current_owner(destination, session_id) == last
         rows = [row for row in iter_operations(env.home, HomeOwner('a' * 32))
                 if row['operation_kind'] == 'publication']
-        assert [row['terminal_kind'] for row in rows] == ['success', 'success']
+        assert [row['terminal_kind'] for row in rows] == ['success', 'success', 'refused' if transport_kind == 'local' else 'failed']
         decisions = [[record['subtype'] for record in row['records'] if record['record_kind'] == 'decision']
                      for row in rows]
         if transport_kind == 'local':
-            assert decisions == [['publish'], ['force', 'replacement']]
+            assert decisions == [['publish'], ['force', 'replacement'], ['force', 'publish']]
             assert first.source_incarnation_id in str(rows)
             assert last.source_incarnation_id in str(rows)
         else:
-            assert decisions == [['not_observable', 'publish'], ['not_observable', 'force', 'publish']]
+            assert decisions == [['not_observable', 'publish'], ['not_observable', 'force', 'publish'],
+                                 ['not_observable', 'force', 'publish']]
             assert 'fixture' not in str(rows)
-            assert all(any(record['scalar'].get('kind') == 'target' for record in row['records']) for row in rows)
+            digest = sha256(f"{transport.host}\0{transport.remote_home}".encode()).hexdigest()[:32]
+            assert [[record['scalar'] for record in row['records'] if record['record_kind'] == 'link']
+                    for row in rows] == [[{'kind': 'target', 'identity': digest}]] * 3

@@ -564,7 +564,7 @@ async def test_provider_hold_wake_mirror(source_projection, tmp_path, branch, wa
             event = await run.__anext__()
             assert event.type is StreamEventType.RETRY
             assert event.data['kind'] == 'provider_rate_limit_hold'
-            selected, = rows()
+            opened, selected = rows()
             if branch == 'switch':
                 with pytest.raises(ProviderAccountSwitched):
                     await run.__anext__()
@@ -572,6 +572,8 @@ async def test_provider_hold_wake_mirror(source_projection, tmp_path, branch, wa
                 assert (await run.__anext__()).type is StreamEventType.MESSAGE_END
         finally:
             await run.aclose()
+    assert any(record['scalar'].get('trigger') == 'attempt_opened'
+               and record['scalar']['before'] == 1 for record in opened['records'])
     hold, = [record['scalar'] for record in selected['records'] if record['record_kind'] == 'decision']
     assert hold['retry_stage'] == 'selected'
     assert selected['terminal_kind'] == 'success'
@@ -581,10 +583,19 @@ async def test_provider_hold_wake_mirror(source_projection, tmp_path, branch, wa
     assert hold['delay_ms'] == round(event.data['delay'] * 1000)
     if branch == 'abandoned':
         assert not waits
-        assert rows() == [selected]
+        assert rows() == [opened, selected]
         return
     assert sum(waits) == (event.data['delay'] if branch == 'elapsed' else 5)
-    _, wait_row, wake_row = rows()
+    _, _, wait_row, wake_row, *successor = rows()
+    if branch == 'switch':
+        assert not successor
+    else:
+        following, = successor
+        opened_fact, = [record['scalar'] for record in following['records'] if record['record_kind'] == 'decision']
+        product_attempt = control.budget.attempt_records[-1]
+        assert (opened_fact['trigger'], opened_fact['before']) == (
+            'probe_opened' if product_attempt.get('probe') else 'attempt_opened', product_attempt['attempt'],
+        )
     assert wait_row['terminal_kind'] == wait_result
     executed, = [record['scalar'] for record in wait_row['records'] if record['record_kind'] == 'decision']
     assert executed == {**hold, 'retry_stage': 'wait'}
@@ -626,8 +637,9 @@ async def test_protected_session_denial_mirror(source_projection, tmp_path, cut)
 
 
 @pytest.mark.platform
-@pytest.mark.parametrize('refused', [False, True])
-async def test_request_admission_and_dispatch_mirror(source_projection, refused):
+@pytest.mark.parametrize('branch', ['open', 'refused', 'exhausted'])
+async def test_request_admission_and_dispatch_mirror(source_projection, branch):
+    refused = branch == 'refused'
     from tests.test_completion_owner import (
         _AttemptBackend,
         _ManualClock,
@@ -668,13 +680,19 @@ async def test_request_admission_and_dispatch_mirror(source_projection, refused)
         assert not started and backend.created == 0
     else:
         request = await admission.admit(messages, [])
-        control = CompletionControl(None, ResetPolicy.NO_RESET, CompletionRetryBudget(), None)
+        budget = CompletionRetryBudget(max_attempts=0 if branch == 'exhausted' else 1)
+        control = CompletionControl(None, ResetPolicy.NO_RESET, budget, None)
         run = admission.dispatch(backend, request, control=control)
         try:
-            assert (await run.__anext__()).type is StreamEventType.MESSAGE_END
+            if branch == 'exhausted':
+                with pytest.raises(RuntimeError, match='provider retry budget exhausted'):
+                    await run.__anext__()
+            else:
+                assert (await run.__anext__()).type is StreamEventType.MESSAGE_END
         finally:
             await run.aclose()
-        assert started == [(request.messages, 12)] and backend.created == 1
+        assert started == [(request.messages, 12)]
+        assert backend.created == (0 if branch == 'exhausted' else 1)
     admitted, *dispatched = rows()
     scalar, = [record['scalar'] for record in admitted['records'] if record['record_kind'] == 'decision']
     assert (scalar['trigger'], scalar['before'], scalar['after'], admitted['terminal_kind']) == (
@@ -683,12 +701,21 @@ async def test_request_admission_and_dispatch_mirror(source_projection, refused)
     if refused:
         assert not dispatched
     else:
-        dispatch, = dispatched
+        dispatch, attempt = dispatched
         assert dispatch['terminal_kind'] == 'success'
         assert [(record['record_kind'], record['subtype']) for record in dispatch['records']] == [
             ('open', 'context'), ('link', 'call'), ('phase', 'dispatch'), ('terminal', 'context'),
         ]
         assert dispatch['records'][-1]['scalar']['count'] == request.estimated_tokens
+        assert attempt['operation_kind'] == 'logical_call'
+        dispatch_link, = [record['scalar'] for record in dispatch['records'] if record['record_kind'] == 'link']
+        attempt_link, = [record['scalar'] for record in attempt['records'] if record['record_kind'] == 'link']
+        assert dispatch_link == attempt_link
+        attempt_fact, = [record['scalar'] for record in attempt['records'] if record['record_kind'] == 'decision']
+        assert (attempt_fact['trigger'], attempt_fact['before'], attempt['terminal_kind']) == (
+            ('retry_exhausted', budget.attempts, 'refused') if budget.exhausted
+            else ('attempt_opened', budget.attempt_records[0]['attempt'], 'success')
+        )
 
 
 @pytest.mark.platform
@@ -749,7 +776,12 @@ async def test_compaction_phases_and_summary_terminal_mirror(source_projection, 
     from zeta.protocol.types import Message, MessageRole, TextContent
 
     recorder, rows = source_projection
-    backend = FakeBackend([ScriptedTurn([TextContent(value)]) for value in outputs])
+    def serialize(_messages, _tools):
+        # Drain preceding facts between model calls, not by changing capacity.
+        rows()
+        return b'{}'
+
+    backend = FakeBackend([ScriptedTurn([TextContent(value)]) for value in outputs], request_serializer=serialize)
     policy = CompactionPolicy(backend, capture_recorder=recorder)
     result = await policy.summarize_chunked(
         [Message(MessageRole.USER, [TextContent('x' * size)]) for size in source_sizes],
@@ -798,7 +830,8 @@ async def test_model_cancel_source_mirror(source_projection):
                 read.cancel()
             await await_or_fail(asyncio.gather(read, return_exceptions=True), what='model read joined')
             await run.aclose()
-    cancelled, = rows()
+    opened, cancelled = rows()
+    assert any(record['subtype'] == 'attempt_opened' for record in opened['records'])
     assert cancelled['operation_kind'] == 'logical_call'
     assert cancelled['terminal_kind'] == 'cancelled'
     assert [(record['subtype'], record['scalar']) for record in cancelled['records']
@@ -820,9 +853,13 @@ async def test_notification_wake_publication_and_ack_at_receiver(source_projecti
     recorder, rows = source_projection
     advance(recorder.home, expected_epoch=0)
     session_dir = recorder.home / 'sessions' / recorder.owner.source_session_id
+    def serialize(_messages, _tools):
+        rows()  # Admission and assembly submit facts before the provider starts.
+        return b'{}'
+
     with ConversationStore(session_dir) as conversation:
         loop = AgentLoop(
-            FakeBackend([ScriptedTurn([TextContent('done')])]), conversation, max_turns=1,
+            FakeBackend([ScriptedTurn([TextContent('done')])], request_serializer=serialize), conversation, max_turns=1,
             agent_instance_id='root:1', skill_catalog=SkillCatalog.empty(), capture_recorder=recorder,
         )
         try:
@@ -834,7 +871,10 @@ async def test_notification_wake_publication_and_ack_at_receiver(source_projecti
             loop.cancel_scheduled_notification_turn()
             loop.cancel_scheduled_notification_turn()
             rows()
-            events = [event async for event in loop.run_turn('start', origin=MessageOrigin.USER)]
+            events = []
+            async for event in loop.run_turn('start', origin=MessageOrigin.USER):
+                events.append(event)
+                rows()  # Keep the mirror below the separately tested dispatch limit.
             published, = [event for event in events if event.type is StreamEventType.AGENT_NOTIFICATION]
             assert published.data['notification_id'] == entry.id
             assert conversation.agent_notifications() == []
@@ -843,11 +883,19 @@ async def test_notification_wake_publication_and_ack_at_receiver(source_projecti
     observed = []
     for row in rows():
         if row['operation_kind'] == 'notification':
-            triggers = [record['subtype'] for record in row['records'] if record['record_kind'] == 'decision']
-            assert len(triggers) == 1, row
-            trigger, = triggers
+            detail, = [record['scalar'] for record in row['records'] if record['record_kind'] == 'decision']
             links = [record['scalar'] for record in row['records'] if record['record_kind'] == 'link']
-            observed.append((trigger, links, row['terminal_kind']))
+            observed.append((detail['trigger'], detail['notification_kind'], links, row['terminal_kind']))
     link = [{'kind': 'notification', 'identity': entry.id}]
-    assert observed == [('schedule', [], 'success'), ('cancel', [], 'success'),
-                        ('publish', link, 'success'), ('acknowledge', link, 'success')]
+    assert published.data['kind'] == entry.data['kind'] == 'task_exited'
+    assert observed == [('schedule', None, [], 'success'), ('cancel', None, [], 'success'),
+                        ('publish', published.data['kind'], link, 'success'),
+                        ('acknowledge', entry.data['kind'], link, 'success')]
+
+
+
+def test_notification_kind_vocabulary_matches_durable_source():
+    from zeta.core.store._validation import NOTIFICATION_KINDS
+    from zeta.telemetry.facts import NotificationKind
+
+    assert {kind.value for kind in NotificationKind if kind is not NotificationKind.OTHER} == set(NOTIFICATION_KINDS)

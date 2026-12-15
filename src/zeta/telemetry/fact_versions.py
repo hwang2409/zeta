@@ -11,6 +11,7 @@ from .facts import (
     Dimension,
     Kind,
     LinkFact,
+    NotificationKind,
     Operation,
     OperationOutcome,
     Result,
@@ -52,10 +53,11 @@ def publication(home: Path, spec: Operation, *, target: str | None = None,
 def decision(recorder: ObservationRecorder | None, kind: Kind, trigger: Decision,
              *, result: Result = Result.SUCCESS, before: int | None = None,
              after: int | None = None, link: LinkFact | None = None,
+             notification_kind: NotificationKind | None = None,
              socket_path: Path | None = None) -> None:
     if recorder is not None:
         op = recorder.begin_operation(Operation(kind), socket_path=socket_path)
         if link is not None:
             op.link(link)
-        op.decision(DecisionFact(trigger, before, after))
+        op.decision(DecisionFact(trigger, before, after, notification_kind=notification_kind))
         op.finish(OperationOutcome(kind, result))

@@ -25,6 +25,20 @@ ChildRefusalClass = Literal[
 ]
 
 
+class NotificationKind(StrEnum):
+    AGENT_COMPLETION = 'agent_completion'
+    CHILD_IDLE = 'child_idle'
+    CHILD_HOLD = 'child_hold'
+    CHILD_STALL = 'child_stall'
+    CHILD_RECOVERED = 'child_recovered'
+    CHILD_SUSPENDED = 'child_suspended'
+    CHILD_QUESTION = 'child_question'
+    CHILD_QUESTION_WITHDRAWN = 'child_question_withdrawn'
+    PROJECT_INBOX = 'project_inbox'
+    TASK_EXITED = 'task_exited'
+    OTHER = 'other'
+
+
 class ResumeBranch(StrEnum):
     DEFAULT = 'default'
     EXPLICIT = 'explicit'
@@ -91,6 +105,8 @@ class Decision(StrEnum):
     COMPACTION_REQUIRED = 'compaction_required'
     COMPACTION_SKIPPED = 'compaction_skipped'
     RETRY = 'retry'
+    ATTEMPT_OPENED = 'attempt_opened'
+    PROBE_OPENED = 'probe_opened'
     RETRY_EXHAUSTED = 'retry_exhausted'
     HOLD = 'hold'
     HOLD_OUTWAITED = 'hold_outwaited'
@@ -258,6 +274,7 @@ class DecisionFact:
     resume_notice: ResumeNotice | None = None
     assistant_reset: bool | None = None
     retry_stage: RetryStage | None = None
+    notification_kind: NotificationKind | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -382,7 +399,7 @@ def validate(fact: Scalar) -> None:
             )):
                 raise ValueError('invalid owner transition')
             number(observed)
-        case DecisionFact(trigger, before, after, retry, delay, code, binding, scope, child_refusal, resume_branch, resume_notice, assistant_reset, retry_stage):
+        case DecisionFact(trigger, before, after, retry, delay, code, binding, scope, child_refusal, resume_branch, resume_notice, assistant_reset, retry_stage, notification_kind):
             if not isinstance(trigger, Decision):
                 raise TypeError('unknown decision')
             for value in (before, after):
@@ -411,6 +428,11 @@ def validate(fact: Scalar) -> None:
                 raise ValueError('invalid resume detail')
             if assistant_reset is not None and (trigger is not Decision.REPLAY or type(assistant_reset) is not bool):
                 raise ValueError('invalid replay reset detail')
+            if notification_kind is not None and (
+                trigger not in {Decision.PUBLISH, Decision.ACKNOWLEDGE}
+                or not isinstance(notification_kind, NotificationKind)
+            ):
+                raise ValueError('invalid notification kind')
         case PhaseFact(name, start, end):
             if name not in ('dispatch', 'wait', 'execute', 'chunk', 'map', 'reduce', 'fallback', 'cleanup'):
                 raise ValueError('unknown phase')
@@ -489,6 +511,7 @@ _CONTEXT = {
 }
 _PROVIDER = {
     Decision.RETRY, Decision.RETRY_EXHAUSTED, Decision.HOLD, Decision.HOLD_OUTWAITED,
+    Decision.ATTEMPT_OPENED, Decision.PROBE_OPENED,
     Decision.ACCOUNT_SWITCH, Decision.MODEL_SWITCH, Decision.RESET, Decision.REPLAY, Decision.STALL,
 }
 _APPROVAL = {
@@ -531,7 +554,8 @@ def validate_member(kind: Kind, fact: Scalar, offset: int, started: int) -> None
                 or fact.binding is not None and kind is not Kind.APPROVAL
                 or fact.child_refusal is not None and kind is not Kind.CHILD
                 or fact.resume_branch is not None and kind is not Kind.SESSION
-                or fact.assistant_reset is not None and kind is not Kind.ATTEMPT):
+                or fact.assistant_reset is not None and kind is not Kind.ATTEMPT
+                or fact.notification_kind is not None and kind is not Kind.NOTIFICATION):
             raise ValueError('illegal decision detail family')
         if fact.trigger not in legal:
             raise ValueError('illegal decision family')
@@ -592,7 +616,7 @@ def _decode_fact(tag: str, data: dict) -> Scalar:
     if cls is DecisionFact:
         data['trigger'] = Decision(data['trigger'])
         for key, enum in (('retry_reason', RetryReason), ('retry_stage', RetryStage), ('binding', ApprovalBinding), ('scope', ApprovalScope),
-                          ('resume_branch', ResumeBranch), ('resume_notice', ResumeNotice)):
+                          ('resume_branch', ResumeBranch), ('resume_notice', ResumeNotice), ('notification_kind', NotificationKind)):
             if data[key] is not None:
                 data[key] = enum(data[key])
     if cls is VersionFact:
