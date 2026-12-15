@@ -122,6 +122,7 @@ class Decision(StrEnum):
     SESSION_GRANT = 'session_grant'
     DEFAULT_POLICY = 'default_policy'
     HEADLESS_ASK_DENIED = 'headless_ask_denied'
+    BINDING_UNAVAILABLE = 'binding_unavailable'
     USER_RESOLUTION = 'user_resolution'
     ABORT_RACE = 'abort_race'
     CLEANUP = 'cleanup'
@@ -566,6 +567,8 @@ def validate_member(kind: Kind, fact: Scalar, offset: int, started: int) -> None
             legal |= _PROVIDER | {Decision.RESUME}
         if kind in {Kind.APPROVAL, Kind.TOOL}:
             legal |= _APPROVAL | {Decision.PUBLISH}
+        if kind is Kind.APPROVAL:
+            legal.add(Decision.BINDING_UNAVAILABLE)
         if kind is Kind.TOOL:
             legal.add(Decision.CANCEL_PERSISTED)
         if kind is Kind.SESSION:

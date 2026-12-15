@@ -1445,3 +1445,54 @@ async def test_retained_session_grant_at_receiver(source_projection, tmp_path, d
     assert row['terminal_kind'] == 'authorized'
     fact, = [r['scalar'] for r in row['records'] if r['subtype'] == 'session_grant']
     assert (fact['binding'], fact['scope']) == ('path', 'scoped')
+
+
+@pytest.mark.platform
+@pytest.mark.parametrize('recover', [False, True])
+async def test_settled_path_approval_terminal_at_receiver(source_projection, tmp_path, recover):
+    from zeta.core.abort import AbortSignal
+    from zeta.core.approval import ApprovalPolicy, ApprovalRequest
+    from zeta.core.store import ConversationStore
+    from zeta.protocol.types import Message, MessageRole, ToolCall, ToolUseContent
+    from zeta.storage_format import advance
+    from zeta.tools._action_metadata import ApprovalBinding, ResolvedCapability
+
+    recorder, rows = source_projection
+    advance(tmp_path, expected_epoch=0)
+    path = tmp_path / 'bound.txt'
+    path.write_text('fixture')
+    with ConversationStore(tmp_path / 'approval-store', cwd=tmp_path) as store:
+        policy = ApprovalPolicy(store=store)
+        policy.capture_recorder = recorder
+        call = ToolCall('bound-terminal', 'demo', {})
+        capability = ResolvedCapability('demo', None, True, 'target', str(path), ApprovalBinding.PATH, None)
+        if recover:
+            await store.append_message_with_approval_requests_async(
+                Message(MessageRole.ASSISTANT, [ToolUseContent(call)]), [ApprovalRequest(call.id, call).audit_record()],
+            )
+            assert policy.resolve(call.id, 'allow')
+        else:
+            request = await policy.prepare_request(store, call, capability, key=call.id,
+                                                   rule_cwd=str(tmp_path), target_cwd=lambda: str(tmp_path))
+            assert request.resolved_path == str(path.resolve())
+
+        def resolve():
+            assert not recover
+            assert policy.resolve(call.id, 'allow')
+
+        decision = await policy.authorize(call, AbortSignal(), capability=capability,
+                                          execution_token=call.id, on_pending=resolve)
+        assert await policy.durable_decision(call.id) == 'allow'
+        binding = policy.consume_execution_binding(call.id)
+        if recover:
+            assert decision == 'deny' and binding is None
+            assert policy.denial_reason(call.id) == 'approval binding unavailable; submit a new tool request'
+        else:
+            assert decision == 'allow' and binding.target == request.resolved_path
+            assert policy.denial_reason(call.id) is None
+    trigger = 'binding_unavailable' if recover else 'accepted'
+    terminal, = [row for row in rows() if any(r['subtype'] == trigger for r in row['records'])]
+    assert terminal['terminal_kind'] == ('refused' if recover else 'authorized')
+    assert {'kind': 'tool', 'identity': call.id} in [r['scalar'] for r in terminal['records']]
+    detail, = [r['scalar'] for r in terminal['records'] if r['subtype'] == trigger]
+    assert detail['binding'] == 'path'

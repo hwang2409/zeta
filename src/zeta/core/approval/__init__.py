@@ -1411,7 +1411,7 @@ class ApprovalPolicy(ApprovalAbortPolicy):
         call_id = key[1] if isinstance(key, tuple) else key
         if self._binding_required(key, capability) and not self._has_ask_binding(key):
             self._denial_reasons[key] = _BINDING_UNAVAILABLE
-            return self._observed_decision("policy_refused", ApprovalDecision.DENY, call_id,
+            return self._observed_decision("binding_unavailable", ApprovalDecision.DENY, call_id,
                                            binding=str(capability.binding))
         retained = self._retained(key)
         self._pending.pop(key, None)
