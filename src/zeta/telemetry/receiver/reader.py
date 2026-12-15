@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from ...read_page import InvalidParams, Key, resume
+from ..effects import is_effect_group, validate_effect_series
 from ..health import STORAGE_NUMBERS, CapacityState, CapacityWarning, CapState
 from ..owner import CaptureOwner, SessionOwner, owner_liveness
 from ..runtime import _SESSION_ID
@@ -695,7 +696,17 @@ def completed_attempt_output(home: Path, owner: CaptureOwner, attempt: str) -> c
         result = _snapshot(home, lambda db: content._read_completed_output(db, owner, attempt))
     except Unavailable:
         result = content.Result("unavailable")
-    return result if owner_liveness(owner, home) == "live" else content.Result("deleted")
+    if owner_liveness(owner, home) != "live":
+        return content.Result("deleted")
+    if is_effect_group(attempt) and isinstance(result.content, content.CompletedAttemptOutput):
+        output = result.content
+        if output.incomplete_reason is not None:
+            return content.Result("unavailable", output.incomplete_reason)
+        try:
+            validate_effect_series(output.records, output.terminal)
+        except (ValueError, TypeError):
+            return content.Result("unavailable", "content_invalid")
+    return result
 
 
 def attempt_output_state(home: Path, owner: CaptureOwner, attempt: str) -> content.Result:

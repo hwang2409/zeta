@@ -7,6 +7,7 @@ SQLite writer thread) after encryption keys and staging ciphertext are destroyed
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import re
@@ -29,11 +30,17 @@ from ..capture_client import (
     CaptureFacts,
     FrameType,
     ProtocolFrameError,
+    _unique_fields,
     decode_json_payload,
     send_json_frame,
 )
 from ..capture_control import ControlRefused, fields, integer
 from ..capture_path import capture_address
+from ..effects import (
+    is_effect_group,
+    validate_effect_batch,
+    validate_redacted_effect_batch,
+)
 from ..encrypted_stage import (
     CaptureCancelledError,
     FaultCallback,
@@ -47,7 +54,7 @@ from ..owner import (
     owner_liveness,
     owner_storage_key,
 )
-from ..redaction import ContentInvalidError, canonicalize
+from ..redaction import canonicalize
 from ..spool import (
     CAPTURE_SOCKET_NAME,
     CapacityRefused,
@@ -104,7 +111,7 @@ def _output_header(packet: bytes, extra: str) -> tuple:
         attempt, terminal = raw["attempt_id"], raw["terminal"]
         if not isinstance(attempt, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", attempt):
             raise ValueError("invalid attempt")
-        if terminal is not None and (terminal == "process_lost" or terminal not in ATTEMPT_TERMINALS):
+        if terminal is not None and terminal not in ATTEMPT_TERMINALS:
             raise ValueError("invalid terminal")
         pid = integer(raw["pid"], 2**31 - 1, 1)
         birth = raw["birth"]
@@ -403,14 +410,18 @@ class CaptureServer:
             if not self._writer.capacity.admits_raw():
                 raise ControlRefused("capacity_refused")
             try:
+                if is_effect_group(attempt):
+                    validate_effect_batch(json.loads(body, object_pairs_hook=_unique_fields))
                 canonical = canonicalize(body, media_type="application/json")
+                if is_effect_group(attempt):
+                    validate_redacted_effect_batch(json.loads(canonical.data))
                 self._writer.commit_output(content.OutputBatch(
                     owner, attempt, ordinal, terminal, pid, birth, canonical, content._stream_compress_bytes(canonical.data),
                 ))
-            except ContentInvalidError:
-                raise ControlRefused("content_invalid") from None
             except content.ContentRefused as exc:
                 raise ControlRefused(str(exc)) from None
+            except (ProtocolFrameError, ValueError, RecursionError):
+                raise ControlRefused("content_invalid") from None
             if self._fault_hook is not None:
                 self._fault_hook("after_commit_before_ack", {"attempt_id": f"{attempt}-o{ordinal}"})
         finally:

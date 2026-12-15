@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING
 from ..protocol.types import StreamEvent, StreamEventType, ThinkingContent
 from ..tools._shared._external_identity import identity
 from .capture_client import (
+    ATTEMPT_TERMINALS,
     OUTPUT_RECEIPT_REASONS,
     FrameType,
     encode_frame,
@@ -127,6 +128,7 @@ class AttemptOutput:
         self._pending_bytes = 0
         self._terminal: str | None = None
         self._worker = False
+        self._discarded = False
         self._loss = None if self._admitted else "output_active_limit"
         self._ordinal = 0
         self._fragments: dict[tuple[object, ...], list[tuple[int, str]] | None] = {}
@@ -135,6 +137,26 @@ class AttemptOutput:
         self._channel_overflow = False
         self._record_ordinal = 0
         self.observe("open", opening)
+
+    @property
+    def admitted(self) -> bool:
+        return self._admitted
+
+    def reject_record(self) -> None:
+        """Do not publish a malformed series as complete."""
+        sender_for(self._home).count("content_invalid")
+        with self._lock:
+            if self._terminal is None and self._loss is None:
+                self._loss = "content_invalid"
+
+    def discard(self) -> None:
+        """Release the lane without inventing a producer terminal."""
+        with self._lock:
+            self._discarded = True
+            self._pending.clear()
+            self._pending_bytes = 0
+            if self._admitted:
+                self._schedule()
 
     def observe(self, disposition: str, value: object, *, incomplete: str | None = None) -> None:
         if self._loss is not None:
@@ -295,6 +317,10 @@ class AttemptOutput:
     def finish(self, terminal: str) -> None:
         if self._terminal is not None:
             return
+        if type(terminal) is not str or terminal not in ATTEMPT_TERMINALS:
+            self.reject_record()
+            self.discard()
+            return
         self.close_scalar()
         with self._lock:
             self._terminal = terminal
@@ -387,6 +413,9 @@ class AttemptOutput:
 
     def _take_batch(self) -> tuple[list[bytes | _Digest], str | None, str | None] | None:
         with self._lock:
+            if self._discarded:
+                _ACTIVE.release()
+                return None
             if not self._pending and self._terminal is None:
                 self._worker = False
                 return None

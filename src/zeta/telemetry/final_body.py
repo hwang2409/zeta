@@ -11,6 +11,7 @@ from pathlib import Path
 
 from .attempt_output import AttemptOutput, outage_counter
 from .capture_client import BytesBodyRef, CaptureFacts
+from .effects import EffectHandle, EffectLink, EffectSpec
 from .recorder import ObservationRecorder
 
 _PROCESS_GENERATION = secrets.token_hex(16)
@@ -81,23 +82,36 @@ _CURRENT_CALL: ContextVar[LogicalCallContext | None] = ContextVar(
 _CAPTURE_HOME: ContextVar[tuple[Path, Path | None] | None] = ContextVar(
     "zeta_telemetry_capture_home", default=None
 )
-_TOOL_RECORDER: ContextVar[ObservationRecorder | None] = ContextVar(
-    "zeta_telemetry_tool_recorder", default=None
+_TOOL_OBSERVATION: ContextVar[tuple[ObservationRecorder, EffectLink] | None] = ContextVar(
+    "zeta_telemetry_tool_observation", default=None
 )
 
 
 def current_tool_recorder() -> ObservationRecorder | None:
-    return _TOOL_RECORDER.get()
+    scope = _TOOL_OBSERVATION.get()
+    return scope[0] if scope is not None else None
+
+
+def current_effect_link() -> EffectLink | None:
+    scope = _TOOL_OBSERVATION.get()
+    return scope[1] if scope is not None else None
+
+
+def begin_current_effect(spec: EffectSpec) -> EffectHandle:
+    scope = _TOOL_OBSERVATION.get()
+    return scope[0].begin_effect(spec, link=scope[1]) if scope is not None else EffectHandle()
 
 
 @contextmanager
-def tool_recorder_scope(recorder: ObservationRecorder | None) -> Iterator[None]:
-    """Bind the executing session's recorder without opening a model call."""
-    token = _TOOL_RECORDER.set(recorder)
+def tool_observation_scope(recorder: ObservationRecorder | None, activity_id: str | None,
+                           tool_call_id: str) -> Iterator[None]:
+    """Bind the native activity and its recorder for the real handler invocation."""
+    scope = (recorder, EffectLink(activity_id, tool_call_id)) if recorder is not None and activity_id is not None else None
+    token = _TOOL_OBSERVATION.set(scope)
     try:
         yield
     finally:
-        _TOOL_RECORDER.reset(token)
+        _TOOL_OBSERVATION.reset(token)
 
 
 def current_logical_call() -> LogicalCallContext | None:
@@ -199,13 +213,15 @@ def observe_final_body(
 
 __all__ = [
     "LogicalCallContext",
+    "begin_current_effect",
     "capture_home_scope",
     "current_capture_home",
+    "current_effect_link",
     "current_logical_call",
     "current_tool_recorder",
     "logical_call_scope",
     "observe_final_body",
     "process_generation",
-    "tool_recorder_scope",
+    "tool_observation_scope",
     "use_logical_call",
 ]
