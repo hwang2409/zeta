@@ -417,8 +417,8 @@ class DeliveryRequests:
             TurnOutcome.DISCONNECTED: "disconnect",
         }.get(outcome)
         if reason is not None:
-                self._published_policy = None
-        await self._drop_steering(session_id, state, reason)
+            self._published_policy = None
+            await self._drop_steering(session_id, state, reason)
         turn_reason = {
             TurnOutcome.COMPLETED: "completed",
             TurnOutcome.FOREGROUND_CANCELED: "user_stop",

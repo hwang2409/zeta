@@ -367,3 +367,34 @@ async def test_partial_ordinary_digest_renders_newest_unacknowledged_owned_updat
         assert store.active_branch_head_sequence() == before
         await flow.acknowledge_active()
         assert not store.delivery_fold.active_notifications
+
+
+@pytest.mark.asyncio
+@pytest.mark.platform
+async def test_budgeted_retry_keeps_exact_notification_selection(tmp_path) -> None:
+    from tests.support.notification_fixtures import notification_payloads
+    from zeta.core.store import ConversationStore
+
+    async def admit(messages, schemas):
+        return SimpleNamespace(messages=messages, tool_schemas=schemas)
+
+    assembler = SimpleNamespace(
+        estimator_token_budget=100,
+        delivery_notification_budget=10,
+        estimate_messages=len,
+        estimate_tool_schemas=len,
+        admit_request=admit,
+    )
+    payload = notification_payloads()["child_idle"]
+    with ConversationStore(tmp_path) as store:
+        flow = StepDeliveryFlow(store, context_assembler=assembler)
+        prepared = await flow.prepare_request("after_tools", [])
+        assert prepared.notification_ids == ()
+        later = await flow.produce(NotificationInput("child_idle", payload))
+
+        retry = await flow.prepare_request("retry", [])
+        assert retry.notification_ids == (), "retry must not add an unclaimed notification to an empty batch"
+        assert retry.messages == prepared.messages
+        await flow.acknowledge_active()
+        following = await flow.prepare_request("after_tools", [])
+        assert following.notification_ids == (later.entries[0].id,)

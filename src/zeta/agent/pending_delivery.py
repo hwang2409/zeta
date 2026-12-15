@@ -362,8 +362,9 @@ class StepDeliveryFlow:
         await self.initialize()
         assembler = self._context_assembler
         include_update_digest = include_update_digest and steering is None
-        if cause == "retry" and self._active is not None:
-            staged = self._active
+        frozen = self._active if cause == "retry" else None
+        if frozen is not None:
+            staged = frozen
         else:
             staged = await self._stage_new_request(
                 cause, assembler, notification_context, prefer_question_answer, include_update_digest,
@@ -379,6 +380,7 @@ class StepDeliveryFlow:
             notification_context,
             prefer_question_answer,
             include_update_digest,
+            frozen=frozen is not None,
         )
         if prepared.overflow_message is None:
             from ..core.context import BudgetExceeded
@@ -437,6 +439,8 @@ class StepDeliveryFlow:
         notification_context: Message | None,
         prefer_question_answer: bool,
         include_update_digest: bool,
+        *,
+        frozen: bool,
     ) -> PreparedRequest:
         assembler = self._context_assembler
         assert assembler is not None
@@ -463,6 +467,7 @@ class StepDeliveryFlow:
                 notification_context,
                 prefer_question_answer,
                 include_update_digest,
+                frozen=frozen,
             )
         context = await self._reserved_context(
             tool_tokens + prompt_tokens + steering_tokens
@@ -479,6 +484,7 @@ class StepDeliveryFlow:
                 notification_context,
                 prefer_question_answer,
                 include_update_digest,
+                frozen=frozen,
             )
         return self._defer_fixed_suffix(
             staged,
@@ -607,9 +613,15 @@ class StepDeliveryFlow:
         notification_context: Message | None,
         prefer_question_answer: bool,
         include_update_digest: bool,
+        *,
+        frozen: bool,
     ) -> PreparedRequest:
         assembler = self._context_assembler
         assert assembler is not None
+        if frozen:
+            # Retrying a request is not a new delivery claim, even if its
+            # original notification selection was empty.
+            return self._compose(staged, context, steering)
         context_tokens = (
             await asyncio.to_thread(
                 assembler.estimate_messages, (notification_context,)
