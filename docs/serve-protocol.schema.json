@@ -532,6 +532,30 @@
           "type": "object"
         },
         {
+          "additionalProperties": false,
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/NotificationContextClaim"
+            },
+            "event": {
+              "const": "notification_context_claimed"
+            },
+            "id": {
+              "type": "string"
+            },
+            "role": {
+              "const": "system"
+            }
+          },
+          "required": [
+            "data",
+            "event",
+            "id",
+            "role"
+          ],
+          "type": "object"
+        },
+        {
           "properties": {
             "event": {
               "type": "string"
@@ -837,6 +861,74 @@
       "required": [
         "content",
         "role"
+      ],
+      "type": "object"
+    },
+    "NotificationContextClaim": {
+      "additionalProperties": false,
+      "properties": {
+        "items": {
+          "items": {
+            "additionalProperties": false,
+            "properties": {
+              "correlation_key": {
+                "maxLength": 256,
+                "minLength": 1,
+                "type": "string"
+              },
+              "work": {
+                "oneOf": [
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "id": {
+                        "maxLength": 256,
+                        "pattern": "^[^:]+(?::[1-9][0-9]*){1,64}$",
+                        "type": "string"
+                      },
+                      "kind": {
+                        "const": "child_run"
+                      }
+                    },
+                    "required": [
+                      "id",
+                      "kind"
+                    ],
+                    "type": "object"
+                  },
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "id": {
+                        "pattern": "^task-[0-9a-f]{12}$",
+                        "type": "string"
+                      },
+                      "kind": {
+                        "const": "background_task"
+                      }
+                    },
+                    "required": [
+                      "id",
+                      "kind"
+                    ],
+                    "type": "object"
+                  }
+                ]
+              }
+            },
+            "required": [
+              "correlation_key",
+              "work"
+            ],
+            "type": "object"
+          },
+          "maxItems": 256,
+          "minItems": 1,
+          "type": "array"
+        }
+      },
+      "required": [
+        "items"
       ],
       "type": "object"
     },
@@ -4532,6 +4624,35 @@
           },
           "event": {
             "const": "message_start"
+          }
+        },
+        "required": [
+          "data",
+          "event"
+        ],
+        "type": "object"
+      }
+    },
+    "notification_context_claimed": {
+      "access": "read",
+      "destination": "session",
+      "features": [
+        "notification_context_v1"
+      ],
+      "field_features": {},
+      "legacy_observers": false,
+      "params": {
+        "allOf": [
+          {
+            "$ref": "#/$defs/EventParams"
+          }
+        ],
+        "properties": {
+          "data": {
+            "$ref": "#/$defs/NotificationContextClaim"
+          },
+          "event": {
+            "const": "notification_context_claimed"
           }
         },
         "required": [

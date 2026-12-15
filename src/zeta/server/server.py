@@ -696,6 +696,8 @@ class _Client:
         # holder and the refused connection (no behavior change).
         self._request: tuple[str, str | int, float] | None = None
         self._run_task: asyncio.Task[object] | None = None
+        self._resume_wake: ServeControl | None = None
+        self._resume_scope = contextlib.ExitStack()
         self._chunk_read: asyncio.Task[bytes] | None = None
         # read while an ordinary request runs: running control-lane tasks, and the rest in wire order
         self._control: set[asyncio.Task[bool]] = set()
@@ -900,7 +902,17 @@ class _Client:
     async def _handle(self, request: dict[str, Any]) -> bool:
         """Return whether a rejected hello may be retried on this socket."""
         with request_settlement() as settlement:
-            return await self._handle_request(request, settlement)
+            if request["method"] != "resume":
+                return await self._handle_request(request, settlement)
+            with self._resume_scope:
+                try:
+                    return await self._handle_request(request, settlement)
+                finally:
+                    self._resume_wake = None
+
+    def hold_resume_wake(self, control: ServeControl) -> None:
+        self._resume_scope.enter_context(control.hold_wake_attach(self))
+        self._resume_wake = control
 
     async def _handle_request(
         self, request: dict[str, Any], settlement: RequestSettlement,
@@ -939,6 +951,11 @@ class _Client:
                 )
             else:
                 written = await self._write(self.codec.response(request_id, result))
+            if (
+                written and request["method"] == "resume" and self._resume_wake is not None
+                and isinstance(result, dict) and result.get("attached") == "live_turn"
+            ):
+                self._resume_wake.replay_wake_start(self)
             if (
                 written
                 and request["method"] == "hello"

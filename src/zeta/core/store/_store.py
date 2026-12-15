@@ -607,7 +607,18 @@ class ConversationStore(
 
     def _validate_entry_payload(self, entry: ConversationEntry) -> object | None:
         try:
-            return validate_conversation_entry(self, entry)
+            payload = validate_conversation_entry(self, entry)
+            if isinstance(payload, Message):
+                from .notification_context import (
+                    STAGED_CONTEXT,
+                    NotificationContextRegistry,
+                )
+
+                if STAGED_CONTEXT in payload.metadata:
+                    if not feature_enabled(self._storage_lease.observed_epoch, StorageFeature.STAGED_NOTIFICATION_CONTEXT):
+                        raise ValueError("notification context claim requires epoch 22")
+                    NotificationContextRegistry(self).validate_staged(entry, payload)
+            return payload
         except (KeyError, TypeError, ValueError) as exc:
             raise ConversationIntegrityError(
                 f"invalid payload for conversation entry {entry.id}"

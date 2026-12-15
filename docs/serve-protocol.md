@@ -1135,8 +1135,11 @@ bound servers' tools. If the turn ends
 while the bindings are re-supplied, the result has no `attached` field, as for
 an idle resume, and a pending notification starts its turn as usual.
 
-The result adds `attached: "live_turn"`. The client then reads the current
-state with `status` or `session_history_and_subscribe`; pending approvals are
+The result adds `attached: "live_turn"`. If the controller missed the current
+notification wake's durable `turn_start`, the server replays it to that
+connection after the resume reply. Repeating resume on the same connection
+does not resend the start. The client then reads the current state with
+`status` or `session_history_and_subscribe`; pending approvals are
 in that result and can be answered. With `in_flight_replay`, the join also
 starts with the reply streamed so far (see "joining during a reply").
 `resume` of a different session during a
@@ -2068,8 +2071,7 @@ Servers without this feature ignore unknown `send` params, so a client must send
 
 Requires protocol 1.2, a controller with the attached root session, and storage
 writer epoch 21. The method can run while work is active. It stores untrusted
-host data; it does not start a turn, change policy or routing, or deliver data to
-the model in this slice.
+host data; it does not start a turn or change policy or routing.
 
 ```json
 {"jsonrpc":"2.0","id":7,"method":"notification_context_register","params":{"session_id":"abc123","work":{"kind":"child_run","id":"abc123:1"},"correlation_key":"item-7","context":{"data":{"reply_style":"brief"}}}}
@@ -2102,6 +2104,21 @@ returns the original expiry with `duplicate: true`, even after expiration or
 retirement. A different active registration for the same work conflicts; an
 expired registration cannot be replaced. Active limits are 256 per session and
 64 per correlation key. Deleting the session deletes its registrations.
+
+At writer epoch 22, a model-visible child completion or background task exit
+can carry the registered context. The selector charges the entire escaped
+notification message before staging. A message that does not fit does not
+consume the registration. Once staged, the registration is consumed even if
+model dispatch is deferred or retried. A branch switch does not undo consumption.
+
+After `turn_start` and after staging, but before preparing the model request,
+serve publishes `notification_context_claimed` to session readers that negotiated
+`notification_context_v1`. Its `data` has only ordered `items`, each with
+`correlation_key` and `work`. History puts the same event next to the source
+message on the active branch, with ID `<message-id>:notification_context_claimed`.
+Older clients do not get the event. Ordinary message content on both clients
+may contain the escaped model frame; the event has no context payload.
+
 
 | response | `error.data` |
 | --- | --- |
@@ -3897,6 +3914,7 @@ Event routing is:
 | `turn_end` | none | `read` | session | no | none |
 | `served_turn_end` | none | `read` | session | no | none |
 | `agent_end` | none | `read` | session | no | none |
+| `notification_context_claimed` | `notification_context_v1` | `read` | session | no | none |
 | `delivery_tool_policy_changed` | `delivery_tool_policy_v1` | `read` | session | no | none |
 | `session_tree_budget_changed` | `session_tree_budget_v1` | `read` | session | no | none |
 | `error` | none | `read` | session | no | none |
@@ -4631,7 +4649,7 @@ negotiate a feature sees the behavior from before the feature existed.
 | `projects` | none | none | adds `list_projects`, `project_show`, `project_memory_log`, and `project_inbox`; `list_sessions` accepts `project_id` |
 | `projects-memory-v2` | `projects` | none | `project_show` and `project_memory_log` return the entry-memory views |
 | `abort_scope` | none | none | `abort` accepts `scope: "session" \| "foreground"`; adds `clear_steering` |
-| `notification_context_v1` | none | none | adds durable, work-keyed `notification_context_register` |
+| `notification_context_v1` | none | none | adds `notification_context_register` and `notification_context_claimed` |
 | `send_host_context` | none | none | `send` accepts `host_context`, bounded host data stored with that user message and framed for the model as data; `steer` and `send_images` reject it |
 | `delivery_tool_policy_v1` | none | none | enforces [delivery-scoped tool narrowing](#delivery-scoped-tool-policy) and enables its bounded result, status, event, and history projections |
 | `delivery_id` | none | none | `send` and `steer` accept durable idempotency IDs; with `send_images_delivery_id`, `send_images` does too; adds `delivery_status`; with `session_history_fidelity`, also the `delivery_status` event |

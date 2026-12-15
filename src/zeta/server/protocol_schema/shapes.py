@@ -282,6 +282,7 @@ _EVENT_FIELDS: dict[str, tuple[dict[str, object], dict[str, object]]] = {
     "error": ({"error": _object({"code": STRING, "message": STRING})}, {
         "data": _object(optional={"session_tree_budget": _ref("SessionTreeBudget")}),
     }),
+    "notification_context_claimed": ({"data": _ref("NotificationContextClaim")}, {}),
     "delivery_tool_policy_changed": ({"data": _ref("DeliveryToolPolicySummary")}, {}),
     "session_tree_budget_changed": ({"data": _object({
         "transition": _enum("warning", "exhausted"), "metric": _enum(*_BUDGET_METRICS),

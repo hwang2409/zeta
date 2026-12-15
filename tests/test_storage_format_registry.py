@@ -279,6 +279,13 @@ def test_strict_production_validators_are_bound_to_registry(
         "correlation_key": "item", "context": {"data": None}, "ttl_seconds": 60,
         "registered_at": "2026-12-01T00:00:00.000Z", "expires_at": "2026-12-01T00:01:00.000Z",
     }
+    from zeta.core.store.notification_context import validate_matches
+
+    match = {
+        "registration_row_id": "registration", "work": {"kind": "background_task", "id": "task-000000000001"},
+        "correlation_key": "ref", "notification_ids": ["notification"],
+    }
+    claim = {"version": 1, "matches": [match]}
     validate_registration = store_entry("notification_context_registered")
 
     def exact(label: str, fields: set[str]) -> Validator:
@@ -638,6 +645,18 @@ def test_strict_production_validators_are_bound_to_registry(
             todo,
             {"content": "ship", "status": "pending"},
             frozenset({"content", "status"}),
+        ),
+        ShapeCase(
+            "zeta.notification_context_v1",
+            lambda payload: validate_matches("root", payload),
+            claim,
+            frozenset({"version", "matches"}),
+        ),
+        ShapeCase(
+            "notification_context_match",
+            lambda payload: validate_matches("root", {**claim, "matches": [payload]}),
+            match,
+            frozenset(match),
         ),
         ShapeCase(
             "notification_context_registered",

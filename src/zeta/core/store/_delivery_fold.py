@@ -49,6 +49,7 @@ def staged_notification_ids(metadata: Mapping[str, object]) -> tuple[str, ...]:
 class StagedNotificationBatch:
     message: Message
     notification_ids: tuple[str, ...]
+    source: tuple[str, int]
 
 
 @dataclass(frozen=True, slots=True)
@@ -57,7 +58,7 @@ class StagedNotificationBatches:
 
     newest_first: tuple[StagedNotificationBatch, ...] = ()
 
-    def staged(self, message: Message, active_ids: AbstractSet[str]) -> StagedNotificationBatches:
+    def staged(self, message: Message, active_ids: AbstractSet[str], source: tuple[str, int]) -> StagedNotificationBatches:
         ids = tuple(
             item for item in staged_notification_ids(message.metadata) if item in active_ids
         )
@@ -68,7 +69,7 @@ class StagedNotificationBatches:
             batch for batch in self.newest_first
             if not represented.issuperset(batch.notification_ids)
         )
-        return StagedNotificationBatches((StagedNotificationBatch(message, ids), *older))
+        return StagedNotificationBatches((StagedNotificationBatch(message, ids, source), *older))
 
     def acknowledged(self, notification_id: str) -> StagedNotificationBatches:
         if not any(notification_id in batch.notification_ids for batch in self.newest_first):
@@ -79,7 +80,7 @@ class StagedNotificationBatches:
             if ids and ids not in remaining:
                 remaining[ids] = (
                     batch if ids == batch.notification_ids
-                    else StagedNotificationBatch(batch.message, ids)
+                    else StagedNotificationBatch(batch.message, ids, batch.source)
                 )
         return StagedNotificationBatches(tuple(remaining.values()))
 
@@ -336,7 +337,7 @@ class DeliveryFold:
         if type(prompt_id) is str:
             self.prompt_messages[prompt_id] = message
         self.staged_notification_batches = self.staged_notification_batches.staged(
-            message, self.active_notifications.keys()
+            message, self.active_notifications.keys(), (entry.id, entry.seq)
         )
         if staged_notification_ids(message.metadata):
             from ...agent._delivery_notifications import update_digest_prepared_at

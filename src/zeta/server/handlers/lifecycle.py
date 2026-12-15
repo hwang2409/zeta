@@ -673,6 +673,7 @@ async def _attach_live_turn(
     if parked is not None:
         # one step after the last await: the pair cannot start closing first
         controller = self.server.attach(parked, self)
+    self.hold_resume_wake(control)
     # Bind host commands before the await, so a turn that ends meanwhile never
     # sees a half-attached session. The running turn keeps its snapshot.
     with control.hold_binding_transition():
