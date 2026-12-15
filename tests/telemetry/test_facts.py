@@ -571,3 +571,69 @@ async def test_protected_session_denial_mirror(source_projection, tmp_path, cut)
     assert (scalar['trigger'], scalar['binding'], scalar['scope'], row['terminal_kind']) == (
         'sessions_protected', 'path', 'unscoped', 'refused',
     )
+
+
+@pytest.mark.platform
+@pytest.mark.parametrize('refused', [False, True])
+async def test_request_admission_and_dispatch_mirror(source_projection, refused):
+    from tests.test_completion_owner import (
+        _AttemptBackend,
+        _ManualClock,
+        _SequenceAttempt,
+    )
+    from zeta.core.context_parts.admission import (
+        RequestBudgetExceeded,
+        SessionRequestAdmission,
+    )
+    from zeta.protocol.types import (
+        Message,
+        MessageRole,
+        StreamEvent,
+        StreamEventType,
+        TextContent,
+    )
+    from zeta.providers.completion import (
+        AttemptSignal,
+        CompletionControl,
+        CompletionRetryBudget,
+        ResetPolicy,
+        TransportActivity,
+    )
+
+    recorder, rows = source_projection
+    end = AttemptSignal(TransportActivity.MODEL_PROGRESS, StreamEvent(StreamEventType.MESSAGE_END))
+    backend = _AttemptBackend([_SequenceAttempt(end)], _ManualClock())
+    started = []
+    messages = [Message(MessageRole.USER, [TextContent('ready')])]
+    admission = SessionRequestAdmission(
+        estimate=lambda _messages, _tools: 12, budget=lambda: 11 if refused else 12,
+        begin_attempt=lambda final, tokens: started.append((final, tokens)), backend=backend,
+        inference_span=lambda _backend: None, capture_recorder=recorder,
+    )
+    if refused:
+        with pytest.raises(RequestBudgetExceeded, match='12 of 11 tokens'):
+            await admission.admit(messages, [])
+        assert not started and backend.created == 0
+    else:
+        request = await admission.admit(messages, [])
+        control = CompletionControl(None, ResetPolicy.NO_RESET, CompletionRetryBudget(), None)
+        run = admission.dispatch(backend, request, control=control)
+        try:
+            assert (await run.__anext__()).type is StreamEventType.MESSAGE_END
+        finally:
+            await run.aclose()
+        assert started == [(request.messages, 12)] and backend.created == 1
+    admitted, *dispatched = rows()
+    scalar, = [record['scalar'] for record in admitted['records'] if record['record_kind'] == 'decision']
+    assert (scalar['trigger'], scalar['before'], scalar['after'], admitted['terminal_kind']) == (
+        ('budget_refused', 12, 11, 'refused') if refused else ('accepted', 12, 12, 'success')
+    )
+    if refused:
+        assert not dispatched
+    else:
+        dispatch, = dispatched
+        assert dispatch['terminal_kind'] == 'success'
+        assert [(record['record_kind'], record['subtype']) for record in dispatch['records']] == [
+            ('open', 'context'), ('link', 'call'), ('phase', 'dispatch'), ('terminal', 'context'),
+        ]
+        assert dispatch['records'][-1]['scalar']['count'] == request.estimated_tokens
