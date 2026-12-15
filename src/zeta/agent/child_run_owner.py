@@ -11,6 +11,12 @@ from typing import TYPE_CHECKING, Any, Literal
 from ..core.agent_state import LoadedAgentLifecycle, MissingAgentLifecycle
 from ..core.child_lifecycle import resolve_recorded_child_model
 from ..core.child_runs import TERMINAL_AGENT_STATES, read_child_lifecycle
+from ..core.delivery_tool_policy import (
+    DELIVERY_POLICY_BOUNDS,
+    DeliveryPolicyBinding,
+    current_policy_bounds,
+    public_notification_fields,
+)
 from ..core.store import ConversationStore
 from ..core.store._async_writes import (
     _ChildQuestionsCommand,
@@ -61,6 +67,7 @@ class ChildRunTransitionOwner:
         tool_call_id: str,
         *,
         explicit_finish: bool = False,
+        delivery_policy: DeliveryPolicyBinding | None = None,
         background: bool = False,
         notification_pending: Callable[[], bool] = lambda: False,
         persisted_notification_ids: Callable[[], frozenset[str]] = frozenset,
@@ -70,6 +77,7 @@ class ChildRunTransitionOwner:
         self._store = store
         self._tool_call_id = tool_call_id
         self._explicit_finish = explicit_finish
+        self._delivery_policy = delivery_policy
         self._background = background
         self._cancellation: CancellationRequest | None = None
         self._winner: str | None = None
@@ -155,9 +163,11 @@ class ChildRunTransitionOwner:
         """Snapshot execution identity before publishing a notice for this run."""
         if not self.run_id or data.get("child_instance_id") != self.run_id or {"harness", "execution_kind", "model"} & data.keys():
             raise ValueError("invalid child lifecycle notice identity")
+        bounds = current_policy_bounds(self._delivery_policy)
         identity = resolve_recorded_child_model(self._store.agent_lifecycle() or {})
         return {
             **data,
+            **({DELIVERY_POLICY_BOUNDS: [bound.to_stored() for bound in bounds]} if bounds else {}),
             **({"harness": identity.harness} if identity.harness is not None else {}),
             **({"model": identity.model} if data.get("kind") == "agent_completion" and identity.model is not None else {}),
         }
@@ -259,7 +269,7 @@ class ChildRunTransitionOwner:
         notice, created = await store._commit_storage_command(_AppendChildRecoveredCommand(data=data))
         if created:
             self._tree.publish_event(StreamEvent(
-                StreamEventType.AGENT_NOTIFICATION, data={"notification_id": notice.id, **notice.data}, row_seq=notice.seq,
+                StreamEventType.AGENT_NOTIFICATION, data={"notification_id": notice.id, **public_notification_fields(notice.data)}, row_seq=notice.seq,
             ))
 
     def restore_provider_window(self, state: dict) -> None:

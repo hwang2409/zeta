@@ -27,7 +27,7 @@ from ._unix_permissions import make_private_directory
 from .locking import format_lock, open_created, shape_lock
 
 # Additive development epoch on feature/serve-multichannel. Collapse at the main port.
-WRITER_EPOCH: Final = 19
+WRITER_EPOCH: Final = 20
 P06_FEATURE_EPOCH: Final = 6
 CHILD_QUESTION_STATES: Final = frozenset({"pending", "answered", "withdrawn"})
 
@@ -50,6 +50,7 @@ class StorageFeature(StrEnum):
     CHILD_QUESTION_HOLD = "child_question_hold"
     SESSION_TREE_BUDGET = "session_tree_budget"
     DELIVERY_TOOL_POLICY = "delivery_tool_policy"
+    DELIVERY_TOOL_POLICY_DEFERRED = "delivery_tool_policy_deferred"
     DELIVERY_TOOL_POLICY_CHILD = "delivery_tool_policy_child"
     DELIVERY_TOOL_POLICY_ACCEPTANCE = "delivery_tool_policy_acceptance"
     GOOGLE_ACCOUNT = "google_account"  # stored google entries stay readable; no writer
@@ -71,6 +72,7 @@ FEATURE_EPOCHS: Final[dict[StorageFeature, int]] = {
     StorageFeature.SESSION_TREE_BUDGET: 16,
     StorageFeature.DELIVERY_TOOL_POLICY: 17,  # reserved root/revision format
     StorageFeature.DELIVERY_TOOL_POLICY_ACCEPTANCE: 18,  # live delivery rows
+    StorageFeature.DELIVERY_TOOL_POLICY_DEFERRED: 20,
     StorageFeature.DELIVERY_TOOL_POLICY_CHILD: 19,  # child resume lower bound and non-replayable approvals
     StorageFeature.CHILD_QUESTION_HOLD: 13,
     StorageFeature.PROVIDER_RECOVERY: 13,
@@ -168,7 +170,7 @@ ACCEPTED_KEY_SETS: Final[dict[str, frozenset[str]]] = {
         "harness", "process", "depth", "cwd", "description", "session_id", "prompt_seq", "prompt_state",
         "effective_max_turns",
     }),
-    "child_resume_policy_binding": frozenset({"delivery_tool_policy"}),
+    "child_resume_policy_binding": frozenset({"delivery_tool_policy", "delivery_policy_bounds"}),
     "child_resume_preset": frozenset({
         "name", "source", "tool_names", "preamble", "prompt_suffix", "allow_delegation",
         "accepts_follow_ups", "explicit_finish", "max_child_depth", "max_turns",

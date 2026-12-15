@@ -40,7 +40,7 @@ from ..core.approval import (
     parse_approval_rule,
 )
 from ..core.approval import canceled_result as _canceled_result
-from ..core.delivery_tool_policy import CausalToolPolicyOwner
+from ..core.delivery_tool_policy import DeliveryPolicyBinding
 from ..core.store import ConversationStore
 from ..media.image_policy import ANTHROPIC_IMAGE_POLICY, ImagePolicy
 from ..protocol.types import StructuredToolResult, ToolCall, ToolResult, ToolSchema
@@ -263,7 +263,7 @@ class ToolRegistry(_RegistryPolicyMixin, _CallPreparationMixin, _LiveConfigRegis
         self.image_policy = image_policy
         self.account_context = account_context
         self.mcp_limits = mcp_limits
-        self._delivery_policy: CausalToolPolicyOwner | None = None
+        self._delivery_policy: DeliveryPolicyBinding | None = None
         self.tool_policy = ToolPolicy.create(
             tool_allow, tool_deny, allow_layers=tool_allow_layers
         )

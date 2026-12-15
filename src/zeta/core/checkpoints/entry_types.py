@@ -164,6 +164,7 @@ def _turn_end(_context: EntryValidationContext, entry: Any) -> None:
 
 
 def _notification(_context: EntryValidationContext, entry: Any) -> None:
+    from ..delivery_tool_policy import DELIVERY_POLICY_BOUNDS
     from ..store._validation import (
         AGENT_COMPLETION_NOTIFICATION_KIND,
         NOTIFICATION_KINDS,
@@ -171,7 +172,7 @@ def _notification(_context: EntryValidationContext, entry: Any) -> None:
     )
 
     kind = entry.data.get("kind", AGENT_COMPLETION_NOTIFICATION_KIND)
-    if kind in NOTIFICATION_KINDS:
+    if kind in NOTIFICATION_KINDS or DELIVERY_POLICY_BOUNDS in entry.data:
         validate_notification_data(entry.data)
 
 

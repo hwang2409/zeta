@@ -9,14 +9,14 @@ from contextvars import ContextVar
 from typing import TYPE_CHECKING, cast
 
 from ..config.tool_policy import ResolvedToolCapability, ToolPolicy, filter_tool_schema
-from ..core.delivery_tool_policy import CausalToolPolicyOwner
+from ..core.delivery_tool_policy import DeliveryPolicyBinding
 from ..protocol.types import ToolSchema
 
 if TYPE_CHECKING:
     from .registry import ToolDefinition, ToolRegistry
 
 
-_turn_policy: ContextVar[tuple[_RegistryPolicyMixin, CausalToolPolicyOwner] | None] = ContextVar(
+_turn_policy: ContextVar[tuple[_RegistryPolicyMixin, DeliveryPolicyBinding | None] | None] = ContextVar(
     "turn_delivery_tool_policy", default=None,
 )
 
@@ -24,19 +24,19 @@ _turn_policy: ContextVar[tuple[_RegistryPolicyMixin, CausalToolPolicyOwner] | No
 
 class _RegistryPolicyMixin:
     _tools: dict[str, ToolDefinition]
-    _delivery_policy: CausalToolPolicyOwner | None
+    _delivery_policy: DeliveryPolicyBinding | None
     _profile_tool_allow: frozenset[str] | None
     _mcp_hidden: set[str]
     tool_policy: ToolPolicy
 
     @property
-    def delivery_policy(self) -> CausalToolPolicyOwner | None:
+    def delivery_policy(self) -> DeliveryPolicyBinding | None:
         scoped = _turn_policy.get()
         return scoped[1] if scoped is not None and scoped[0] is self else self._delivery_policy
 
     @contextmanager
-    def delivery_turn(self, binding: CausalToolPolicyOwner | None) -> Iterator[None]:
-        token = _turn_policy.set((self, binding) if binding is not None else None)
+    def delivery_turn(self, binding: DeliveryPolicyBinding | None) -> Iterator[None]:
+        token = _turn_policy.set((self, binding))
         try:
             yield
         finally:

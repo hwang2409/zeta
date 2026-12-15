@@ -72,13 +72,17 @@ class DeliveryRequests:
         self._published_policy: tuple[int, CausalToolPolicyOwner] | None = None
 
     def active_policy(self) -> PolicyRevision | None:
+        binding = self._active_binding()
+        return binding.current if binding is not None else None
+
+    def _active_binding(self) -> CausalToolPolicyOwner | None:
         published = self._published_policy
         if (
             published is not None
             and published[0] == self._control._turn_generation
             and published[1].current.root_session_id == self._control.runtime.session_id
         ):
-            return published[1].current
+            return published[1]
         return None
 
     # Each request runs as one completion that owns the request's session use:
@@ -181,7 +185,7 @@ class DeliveryRequests:
         )
 
         def start() -> None:
-            binding = CausalToolPolicyOwner(published_policy) if published_policy is not None else None
+            binding = loop._background_owner.deferred_policies.register(published_policy) if published_policy is not None else None
             self._published_policy = (control._turn_generation + 1, binding) if binding is not None else None
             with (loop.tool_registry.delivery_turn(binding) if binding is not None else nullcontext()):
                 control.start_turn(
@@ -339,25 +343,27 @@ class DeliveryRequests:
                 raise ProtocolError(
                     ErrorDescriptor.STATE_UNAVAILABLE, "no turn is running"
                 )
-            policy = self.active_policy()
-            generation = control._turn_generation if policy is not None else None
-            policy = _steer_policy(policy, request, digest)
-            message = with_message_origin(
-                Message(MessageRole.USER, [TextContent(text)]), MessageOrigin.USER
-            )
-            delivery_id = requested_delivery_id or secrets.token_hex(16)
-            outcome: dict[str, object] = {"accepted": True}
-            if policy is not None:
-                outcome["delivery_tool_policy"] = policy.overlay.summary(inherited=False)
-            published_policy, canceled = await _commit_delivery(
-                runtime.opened.store, delivery_id, "steer", "queued", outcome,
-                accepted_message=message, policy=policy,
-                digest=digest if policy is not None or _POLICY_FEATURE in features else None,
-            )
-            if published_policy is not None and request is not None:
-                assert self._published_policy is not None and self._published_policy[0] == generation
-                self._published_policy[1].publish(published_policy)
-            loop.steer(tag_client_delivery(message, delivery_id))
+            binding = self._active_binding()
+            async with (binding.publication_lock if binding is not None else nullcontext()):
+                if self._active_binding() is not binding:
+                    raise ProtocolError(ErrorDescriptor.STATE_UNAVAILABLE, "no turn is running")
+                policy = _steer_policy(binding.current if binding is not None else None, request, digest)
+                message = with_message_origin(
+                    Message(MessageRole.USER, [TextContent(text)]), MessageOrigin.USER
+                )
+                delivery_id = requested_delivery_id or secrets.token_hex(16)
+                outcome: dict[str, object] = {"accepted": True}
+                if policy is not None:
+                    outcome["delivery_tool_policy"] = policy.overlay.summary(inherited=False)
+                published_policy, canceled = await _commit_delivery(
+                    runtime.opened.store, delivery_id, "steer", "queued", outcome,
+                    accepted_message=message, policy=policy,
+                    digest=digest if policy is not None or _POLICY_FEATURE in features else None,
+                )
+                if published_policy is not None and request is not None:
+                    assert binding is not None
+                    binding.publish(published_policy)
+                loop.steer(tag_client_delivery(message, delivery_id))
 
         await _deliver_after_commit(
             lambda: control.user_message(
@@ -412,6 +418,7 @@ class DeliveryRequests:
             TurnOutcome.DISCONNECTED: "disconnect",
         }.get(outcome)
         if reason is not None:
+            self._published_policy = None
             await self._drop_steering(session_id, state, reason)
         turn_reason = {
             TurnOutcome.COMPLETED: "completed",
@@ -507,6 +514,7 @@ class DeliveryRequests:
                 return
             steering = state.opened.store.pending_client_steering()
             if not steering:
+                self._published_policy = None
                 control._schedule_background_wake(session_id)
                 return
             controllers = control.server.controllers
@@ -522,18 +530,19 @@ class DeliveryRequests:
             ):
                 # the next turn's first provider request drains the queue,
                 # so each steer becomes delivered exactly as a mid-turn steer.
-                if (policy := self.active_policy()) is not None:
-                    self._published_policy = (control._turn_generation + 1, policy)
-                control.start_turn(
-                    "\n\n".join(
-                        block.text
-                        for message in steering
-                        for block in message.content
-                        if isinstance(block, TextContent)
-                    ),
-                    persist_user_message=False,
-                    allow_assistant_reset=allow_assistant_reset,
-                )
+                binding = self._active_binding()
+                self._published_policy = (control._turn_generation + 1, binding) if binding is not None else None
+                with control.runtime.loop.tool_registry.delivery_turn(binding):
+                    control.start_turn(
+                        "\n\n".join(
+                            block.text
+                            for message in steering
+                            for block in message.content
+                            if isinstance(block, TextContent)
+                        ),
+                        persist_user_message=False,
+                        allow_assistant_reset=allow_assistant_reset,
+                    )
                 return
             if not shutting_down and not controller_present:
                 # The finished turn's record need not still own the session.
@@ -544,6 +553,7 @@ class DeliveryRequests:
             reason: DeliveryDropReason = (
                 "turn_end" if controller_present and not shutting_down else "disconnect"
             )
+            self._published_policy = None
         await self._drop_steering(session_id, state, reason)
 
     async def _drop_steering(

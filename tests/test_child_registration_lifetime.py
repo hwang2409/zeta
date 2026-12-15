@@ -416,7 +416,7 @@ async def test_resumed_child_success_releases_everything(tmp_path, monkeypatch, 
         try:
             await await_or_fail(activate_agent_children(loop), what="resume child")
             # A second pass for the same marker is a no-op while the child runs.
-            await await_or_fail(resume_child.resume_agent_children(loop), what="repeat resume")
+            await await_or_fail(resume_child.resume_agent_children(loop, {}), what="repeat resume")
             await await_or_fail(owner.wait(), what="resumed child completes")
             assert len(backend.calls) == 1
             await assert_released(owner, registry)
@@ -486,7 +486,7 @@ async def test_resume_interrupted_at_each_await_leaks_nothing(tmp_path, monkeypa
                 # The same run id registers again in this process.
                 seams.undo()
                 _resumed_backend(monkeypatch)
-                await await_or_fail(resume_child.resume_agent_children(loop), what="resume again")
+                await await_or_fail(resume_child.resume_agent_children(loop, {}), what="resume again")
                 assert owner.owns_running(run_id), "the second resume of a released id is refused"
             elif point in NOT_INSTALLED:
                 await assert_released(owner, registry)

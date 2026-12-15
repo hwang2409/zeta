@@ -7,9 +7,11 @@ chain nor that it is current. Live authority is published by the causal owner af
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Literal, Self, TypedDict
 
@@ -237,11 +239,31 @@ class PolicyRevision:
             self.overlay._require_narrower_than(previous.overlay)
 
 
+DELIVERY_POLICY_BOUNDS = "delivery_policy_bounds"
+
+
+def read_policy_bounds(data: Mapping[str, object]) -> tuple[PolicyRevision, ...]:
+    if DELIVERY_POLICY_BOUNDS not in data:
+        return ()
+    raw = data[DELIVERY_POLICY_BOUNDS]
+    if type(raw) is not list or not 1 <= len(raw) <= _MAX_TOOLS:
+        raise PolicyError
+    bounds = tuple(PolicyRevision.from_stored(item) for item in raw)
+    if len({(bound.root_session_id, bound.causal_policy_id) for bound in bounds}) != len(bounds):
+        raise PolicyError
+    return bounds
+
+
+def public_notification_fields(data: Mapping[str, object]) -> dict:
+    return {key: value for key, value in data.items() if key != DELIVERY_POLICY_BOUNDS}
+
+
 class CausalToolPolicyOwner:
     """One cause's live binding. Children retain this owner, not a revision copy."""
 
-    def __init__(self, initial: PolicyRevision) -> None:
+    def __init__(self, initial: PolicyRevision, *, publication_lock: asyncio.Lock | None = None) -> None:
         self._current = initial
+        self.publication_lock = asyncio.Lock() if publication_lock is None else publication_lock
 
     @property
     def current(self) -> PolicyRevision:
@@ -250,6 +272,50 @@ class CausalToolPolicyOwner:
     def publish(self, revision: PolicyRevision) -> None:
         revision.require_successor_of(self._current)
         self._current = revision
+
+
+@dataclass(frozen=True, slots=True)
+class CompositeRevision:
+    bounds: tuple[PolicyRevision, ...]
+    overlay: PolicyOverlay
+
+
+class CompositeDeliveryPolicyOwner:
+    """An intersection that never snapshots authority across an await."""
+
+    def __init__(self, owners: tuple[CausalToolPolicyOwner, ...]) -> None:
+        self.owners = owners
+        self._cached: CompositeRevision | None = None
+
+    @property
+    def current(self) -> CompositeRevision:
+        bounds = tuple(owner.current for owner in self.owners)
+        if self._cached is None or self._cached.bounds != bounds:
+            sets = [bound.overlay._tools for bound in bounds if bound.overlay._tools is not None]
+            tools = frozenset.intersection(*sets) if sets else None
+            approval = max((bound.overlay.approval_mode for bound in bounds), key=_APPROVAL_RANK.__getitem__)
+            self._cached = CompositeRevision(bounds, PolicyOverlay(tools, approval))
+        return self._cached
+
+
+DeliveryPolicyBinding = CausalToolPolicyOwner | CompositeDeliveryPolicyOwner
+
+
+def binding_owners(binding: DeliveryPolicyBinding | None) -> tuple[CausalToolPolicyOwner, ...]:
+    if binding is None:
+        return ()
+    return binding.owners if isinstance(binding, CompositeDeliveryPolicyOwner) else (binding,)
+
+
+def current_policy_bounds(binding: DeliveryPolicyBinding | None) -> tuple[PolicyRevision, ...]:
+    return tuple(owner.current for owner in binding_owners(binding))
+
+
+def combine_policy_owners(owners: tuple[CausalToolPolicyOwner, ...]) -> DeliveryPolicyBinding | None:
+    distinct = tuple(dict.fromkeys(owners))
+    if len(distinct) < 2:
+        return distinct[0] if distinct else None
+    return CompositeDeliveryPolicyOwner(distinct)
 
 
 EXTERNAL_HARNESS_CODE = "delivery_tool_policy_external_harness"

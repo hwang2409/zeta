@@ -1584,10 +1584,10 @@ async def test_pre_dispatch_stall_is_visible_while_durable_stage_is_shielded(
         await _request(reader, writer, 3, "send", {"text": "start"})
         await await_or_fail(entered.wait(), what="child delivery committed before install")
         assert child_store is not None
-        assert child_store.agent_lifecycle()["current_step"] == "turn 1: admitting request"
+        assert child_store.agent_lifecycle()["current_step"] == "turn 1: claiming delivery"
         clock.advance(15 * 60)
         await await_or_fail(cancelled.wait(), what="watchdog cancelled durable stage")
-        step = "turn 1: stalled 15m in request admission, cancelling"
+        step = "turn 1: stalled 15m in delivery claim, cancelling"
         assert child_store.agent_lifecycle()["current_step"] == step
         assert backend.child_prompts == []
         assert not release.is_set()
@@ -1599,7 +1599,7 @@ async def test_pre_dispatch_stall_is_visible_while_durable_stage_is_shielded(
         )
         notice = frames[-1]["params"]["data"]
         assert notice["text"] == (
-            "turn stalled for 15 min while admitting request (stage: request admission)"
+            "turn stalled for 15 min while claiming delivery (stage: delivery claim)"
         )
         assert any(
             frame.get("params", {}).get("data", {}).get("step") == step

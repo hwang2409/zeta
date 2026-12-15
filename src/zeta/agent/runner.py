@@ -880,6 +880,8 @@ async def _run_child(
         background=background, follow_up=follow_up_loop, explicit_finish=explicit_finish, selected_accounts=selected_accounts,
     )
 
+    delivery_policy = loop.tool_registry.delivery_policy
+
     async def register_run() -> ChildRunTransitionOwner:
         await loop.store._commit_storage_command(_RegisterAgentChildCommand(
             tool_call=tool_call, child_session_path=child_path, description=description,
@@ -891,7 +893,7 @@ async def _run_child(
             child_instance_id, child_store, tool_call.id, setup_task, prepare_setup_cancel,
             parent_store=loop.store, parent_instance_id=loop.agent_instance_id,
             description=description if background else None, explicit_finish=explicit_finish,
-            background=background,
+            background=background, delivery_policy=delivery_policy,
         )
 
     # Join a submitted marker commit and register its owner even if interrupted.

@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any, Literal
 from ...protocol.types import Message, MessageOrigin, MessageRole, TextContent
 from ..checkpoints import ConversationEntry
 from ..child_questions import answer_question_id
+from ..delivery_tool_policy import DELIVERY_POLICY_BOUNDS
 from ._pending_prompts import PENDING_PROMPT_ID_METADATA
 from ._validation import (
     AGENT_COMPLETION_NOTIFICATION_KIND,
@@ -389,7 +390,7 @@ def _child_question_mutation_rows(
                         "child_instance_id": child_id,
                         "question_id": entry.data["question_id"],
                         "description": "child question withdrawn",
-                        **{key: entry.data[key] for key in ("agent_description", "harness") if key in entry.data},
+                        **{key: entry.data[key] for key in ("agent_description", "harness", DELIVERY_POLICY_BOUNDS) if key in entry.data},
                         "status": "withdrawn",
                         "text": (
                             "question withdrawn: child "

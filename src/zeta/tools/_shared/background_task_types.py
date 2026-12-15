@@ -6,6 +6,7 @@ import asyncio
 from dataclasses import dataclass
 from typing import Literal
 
+from ...core.delivery_tool_policy import DELIVERY_POLICY_BOUNDS, PolicyRevision
 from ...core.process.shell import ToolProcess
 from .process_output import command_headline
 
@@ -57,6 +58,7 @@ class _BackgroundRecord:
     notify_on_exit: bool = True
     receipt_pending: bool = False
     tui_presented: bool = False
+    policy_bounds: tuple[PolicyRevision, ...] = ()
     owner: str = "run_background"
     terminal_phase: Literal["natural_exit", "task_kill", "session_shutdown"] | None = (
         None
@@ -81,6 +83,7 @@ class TaskExitInput:
     output_tail: str = ""
     log_path: str | None = None
     note: str | None = None
+    policy_bounds: tuple[PolicyRevision, ...] = ()
     owner: str = "run_background"
     phase: str = "natural_exit"
     tui_presented: bool = False
@@ -94,6 +97,8 @@ class TaskExitInput:
             "background_owner": self.owner,
             "background_phase": self.phase,
         }
+        if self.policy_bounds:
+            data[DELIVERY_POLICY_BOUNDS] = [bound.to_stored() for bound in self.policy_bounds]
         if self.log_path is not None:
             data["log_path"] = self.log_path
         if self.note is not None:

@@ -388,10 +388,10 @@ async def _resume_counting_recovery_reloads(
         reloads += recovering.is_set()
         original_full(store, *args, **kwargs)
 
-    async def flag_offloop(loop: object) -> None:
+    async def flag_offloop(loop: object):
         recovering.set()
         try:
-            await original_offloop(loop)
+            return await original_offloop(loop)
         finally:
             recovering.clear()
 
@@ -403,12 +403,12 @@ async def _resume_counting_recovery_reloads(
                 Message(MessageRole.USER, [TextContent("tail after snapshot")]), MessageOrigin.USER))
         return state
 
-    def capture(loop: object, *args: object, **kwargs: object) -> None:
+    def capture(loop: object, *args: object, **kwargs: object):
         worker_texts.extend(
             block.text for message in branch_messages(loop.store) for block in message.content
             if isinstance(block, TextContent)
         )
-        original_recover(loop, *args, **kwargs)
+        return original_recover(loop, *args, **kwargs)
 
     # test-contract: seam the claim is "no full parse in recovery", which only the loader call shows
     monkeypatch.setattr(ConversationStore, "_load_full", count_full)
