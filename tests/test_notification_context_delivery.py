@@ -214,6 +214,8 @@ async def test_serve_claim_precedes_refresh_and_is_negotiated(tmp_path, monkeypa
         assert live["data"] == observed["data"] == expected
         assert type(observed["seq"]) is int
         await await_or_fail(entered.wait(), what="MCP refresh after the claim")
+        # test-contract: seam the recording backend proves no provider work has started.
+
         assert not backend.calls
         for client in (observer, old):
             history = await client.request(5, "session_history", {"session_id": session})
