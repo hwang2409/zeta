@@ -79,10 +79,12 @@ class DeferredPolicies:
         rejected: set[str] = set()
         for bound in matching:
             owner = self._live.get(bound.causal_policy_id)
-            if owner is None:
-                cold.add(bound)
-            elif owner.current.covers(bound):
+            if owner is not None and owner.current == bound:
                 found[bound.causal_policy_id] = owner
+            elif owner is None or owner.current.covers(bound):
+                # Monotonicity is not evidence that this historical revision
+                # ever committed. Verify the exact bound in the physical log.
+                cold.add(bound)
             else:
                 rejected.add(bound.causal_policy_id)
         if cold:
@@ -90,6 +92,15 @@ class DeferredPolicies:
                 revisions = await await_joined_offload(_scan, self.root, cold)
             except (OSError, ValueError):
                 revisions = {}
-            for revision in revisions.values():
-                found[revision.causal_policy_id] = self.register(revision)
+            rejected.update(bound.causal_policy_id for bound in cold if bound.causal_policy_id not in revisions)
+            for cause, revision in revisions.items():
+                if cause in rejected:
+                    continue
+                owner = self._live.get(cause)
+                if owner is None:
+                    found[cause] = self.register(revision)
+                elif owner.current == revision:
+                    found[cause] = owner
+                else:
+                    rejected.add(cause)
         return {cause: owner for cause, owner in found.items() if cause not in rejected}
