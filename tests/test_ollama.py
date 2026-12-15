@@ -1880,3 +1880,69 @@ async def test_ollama_rejects_malformed_thinking_before_events() -> None:
             async for event in OllamaBackend(client=client).complete([], [], control=completion_control()):
                 events.append(event)
     assert events == []
+
+
+@pytest.mark.platform
+@pytest.mark.asyncio
+@pytest.mark.parametrize('resuming', [False, True])
+async def test_runtime_composition_versions_at_receiver(tmp_path: Path, resuming: bool) -> None:
+    from tests.support.owned import hang_guard
+    from tests.telemetry.test_capture_v2 import _capture_env
+    from zeta.storage_format import advance, writer_epoch
+    from zeta.telemetry import Telemetry
+    from zeta.telemetry.attempt_output import _WRITER
+    from zeta.telemetry.receiver.reader import iter_operations
+    from zeta.telemetry.redaction import canonicalize
+
+    with _capture_env(tmp_path, use_default_socket=True) as env:
+        (env.telemetry_dir / 'home-id').write_text('a' * 32 + '\n')
+
+        def compose():
+            advance(env.home, expected_epoch=0)
+            manager = SessionManager(env.home)
+            try:
+                opened = manager.create(provider='ollama', model=DEFAULT_OLLAMA_MODEL, cwd=tmp_path) if resuming else None
+                config = resolve(load_settings(home=env.home).settings, cli_provider='ollama',
+                                 cli_model=None, cli_yolo=None, cli_token_budget=6000, default_provider='codex')
+                return compose_runtime(
+                    home=env.home, cwd=tmp_path, manager=manager, config=config, provider='ollama',
+                    model=DEFAULT_OLLAMA_MODEL, project_context=ProjectContext('system', ()),
+                    backend_builder=build_interactive_backend, opened=opened,
+                    skill_catalog=SkillCatalog.empty(), agent_catalog=AgentCatalog.empty(),
+                    telemetry=Telemetry(capture_home=env.home), auto_project=False,
+                ), config
+            finally:
+                manager._release_storage_lease()
+
+        composition, config = await asyncio.to_thread(compose)
+        try:
+            loop = composition.loop
+            owner = loop.capture_recorder.owner
+            await asyncio.to_thread(lambda: _WRITER.submit(lambda: None).result(hang_guard()))
+            actual_rows = iter_operations(env.home, owner)
+            assert actual_rows
+            operation, = [row for row in actual_rows
+                          if row['operation_kind'] == ('restart' if resuming else 'session')
+                          and any(r['scalar'].get('dimension') == 'writer_epoch' for r in row['records'])]
+            assert operation['terminal_kind'] == 'success'
+            dimensions = {r['scalar']['dimension']: (r['scalar']['value'], r['scalar']['reason'])
+                          for r in operation['records'] if r['record_kind'] == 'version'}
+
+            def digest(value: object) -> tuple[str, None]:
+                return canonicalize(value).hash.removeprefix('v2:'), None
+
+            assert dimensions == {
+                'writer_epoch': (writer_epoch(), None), 'provider': ('ollama', None),
+                'model': (loop.backend.model, None), 'account': (None, 'not_observable'),
+                'behavior': digest({
+                    'token_budget': 6000, 'stall_seconds': config.stream_stall_seconds,
+                    'stall_retries': config.stream_stall_retries, 'approvals': config.enforce_approvals,
+                    'max_child_depth': config.agents_max_depth, 'external_tools': config.allow_external_tools,
+                }),
+                'tool_schema': digest(loop.tool_schemas),
+                'tool_registry': digest(tuple(schema.get('name') for schema in loop.tool_schemas)),
+                'skill_catalog': digest(SkillCatalog.empty().to_snapshot()),
+                'profile': (None, 'profile_unavailable'), 'instruction': (None, 'legacy_unowned_prompt'),
+            }
+        finally:
+            await close_session(composition.loop)
