@@ -88,8 +88,12 @@ def test_home_owner_cannot_open_model_operation(operation):
 
 
 @pytest.mark.platform
-@pytest.mark.parametrize('fault_stage', ['before_fact_commit', 'after_fact_commit_before_ack'])
-def test_lost_ack_orders_queued_facts_after_receiver_receipt(operation, fault_stage):
+@pytest.mark.parametrize(('fault_stage', 'fault_at'), [
+    ('before_fact_commit', 2),
+    ('after_fact_commit_before_ack', 2),
+    ('after_fact_commit_before_ack', 1),
+])
+def test_lost_ack_orders_queued_facts_after_receiver_receipt(operation, fault_stage, fault_at):
     from tests.support.owned import hang_guard
     from tests.support.sockets import short_socket_path
     from zeta.telemetry.attempt_output import _WRITER
@@ -99,14 +103,14 @@ def test_lost_ack_orders_queued_facts_after_receiver_receipt(operation, fault_st
     home, _, opening = operation
     path = home / 'telemetry'
     socket_path = short_socket_path(home, 'facts')
-    committed_openings = 0
+    observed_batches = 0
     sent_fault = False
 
     def fault(stage, _payload):
-        nonlocal committed_openings, sent_fault
+        nonlocal observed_batches, sent_fault
         if stage == fault_stage:
-            committed_openings += 1
-            if committed_openings == 2:
+            observed_batches += 1
+            if observed_batches == fault_at:
                 sent_fault = True
                 raise EOFError('dropped receipt')
 
