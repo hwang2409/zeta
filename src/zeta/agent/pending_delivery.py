@@ -495,8 +495,19 @@ class StepDeliveryFlow:
         try:
             admitted = await assembler.admit_request(request.messages, tool_schemas)
         except BudgetExceeded:
-            request_tokens = await asyncio.to_thread(assembler.estimate_request, request.messages, tool_schemas)
-            return self._request_overflow(staged, steering, request_tokens, assembler.estimator_token_budget)
+            # The caller's context may not reserve this claim's schemas and
+            # suffix. Rebuild it once for the same frozen claim; never restage.
+            reserve = await self.reserved_claim_tokens(claim, tool_schemas)
+            try:
+                context = await assembler.assemble(force=True, emergency=True, reserved_estimator_tokens=reserve)
+            except BudgetExceeded:
+                context = await assembler.assemble(force=True, emergency=True)
+            request = self._compose(staged, context, steering)
+            try:
+                admitted = await assembler.admit_request(request.messages, tool_schemas)
+            except BudgetExceeded:
+                request_tokens = await asyncio.to_thread(assembler.estimate_request, request.messages, tool_schemas)
+                return self._request_overflow(staged, steering, request_tokens, assembler.estimator_token_budget)
         return replace(self._mark_capacity(request, staged), admitted_request=admitted)
 
     def _request_overflow(

@@ -404,10 +404,10 @@ def _publish_recovered_end(
         publish_child_ended(handle, receipt.seq, child_store.agent_lifecycle())
 
 
-def recover_agent_children(loop: AgentLoopForRecovery, home_epoch: int) -> None:
-    """Resolve child markers left by a process exit before resuming."""
+def recover_agent_children(loop: AgentLoopForRecovery, home_epoch: int) -> set[PolicyRevision]:
+    """Resolve child markers left by a process exit; return retained causal bounds."""
 
-    _recover_agent_children(loop, home_epoch)
+    return _recover_agent_children(loop, home_epoch)
 
 def _recover_agent_children(
     loop: AgentLoopForRecovery,
