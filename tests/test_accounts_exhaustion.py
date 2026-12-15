@@ -1253,6 +1253,8 @@ async def test_switch_after_recency_refresh_applies(tmp_path: Path) -> None:
 @pytest.mark.platform
 @pytest.mark.asyncio
 async def test_account_switch_at_receiver(tmp_path: Path) -> None:
+    from dataclasses import replace
+
     from tests.support.owned import hang_guard
     from tests.telemetry.test_capture_v2 import _capture_env
     from zeta.telemetry.attempt_output import _WRITER
@@ -1281,6 +1283,22 @@ async def test_account_switch_at_receiver(tmp_path: Path) -> None:
             assert dimensions == {
                 'provider': 'codex', 'model': opened.metadata.model,
                 'account': canonicalize(str(second)).hash.removeprefix('v2:'),
+            }
+            next_backend = object()
+            committed = await context.switch_model(
+                loop, prepare=lambda metadata: replace(metadata, model='gpt-5.6-sol'),
+                build_backend=lambda _: next_backend,
+            )
+            persisted = await asyncio.to_thread(context.manager.read_metadata, committed.session_id)
+            assert persisted.model == committed.model == 'gpt-5.6-sol'
+            assert loop.backend is next_backend
+            await asyncio.to_thread(lambda: _WRITER.submit(lambda: None).result(hang_guard()))
+            initial, switched = iter_operations(env.home, recorder.owner)
+            assert initial == row and switched['terminal_kind'] == 'success'
+            assert [r['subtype'] for r in switched['records'] if r['record_kind'] == 'decision'] == ['model_switch']
+            assert {r['subtype']: r['scalar']['value'] for r in switched['records'] if r['record_kind'] == 'version'} == {
+                'provider': persisted.provider, 'model': persisted.model,
+                'account': canonicalize(str(await asyncio.to_thread(context.resolve, persisted.provider))).hash.removeprefix('v2:'),
             }
         finally:
             opened.store.close()
