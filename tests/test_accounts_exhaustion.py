@@ -1303,3 +1303,46 @@ async def test_account_switch_at_receiver(tmp_path: Path) -> None:
         finally:
             opened.store.close()
             context.manager._release_storage_lease()
+
+
+@pytest.mark.platform
+@pytest.mark.parametrize('selection', ['reuse', 'commit', 'unpinned'])
+def test_account_resolve_at_receiver(tmp_path, selection):
+    from tests.support.owned import hang_guard
+    from tests.telemetry.test_capture_v2 import _capture_env
+    from zeta.telemetry.attempt_output import _WRITER
+    from zeta.telemetry.receiver.reader import iter_operations
+    from zeta.telemetry.recorder import ObservationRecorder
+    from zeta.telemetry.redaction import canonicalize
+
+    with _capture_env(tmp_path, use_default_socket=True) as env:
+        (env.telemetry_dir / 'home-id').write_text('a' * 32 + '\n')
+        advance(env.home, expected_epoch=0)
+        account = AccountId('codex', 'selected' if selection != 'unpinned' else 'default')
+        if selection != 'unpinned':
+            named_account_credentials(env.home, account.provider, account.name).save(
+                OAuthTokens(_codex_token(account.name), 'refresh', 4_000_000_000),
+            )
+            AccountStore(env.home).set_default(account)
+        manager = SessionManager(env.home)
+        try:
+            opened = manager.create(provider='codex', model='gpt-5.6-luna', cwd=tmp_path)
+            with opened.store:
+                if selection == 'reuse':
+                    manager.record_account_selection(opened.metadata, account, boundary=0)
+                context = SessionAccountContext.load(env.home, manager, opened.metadata)
+                recorder = ObservationRecorder.capture(env.home, opened.metadata.session_id)
+                assert recorder is not None
+                assert context.resolve('codex', recorder=recorder) == account
+                metadata = manager.read_metadata(opened.metadata.session_id)
+                assert metadata.selected_accounts == ({} if selection == 'unpinned' else {'codex': str(account)})
+                _WRITER.submit(lambda: None).result(hang_guard())
+                row, = iter_operations(env.home, recorder.owner)
+                assert row['terminal_kind'] == 'success'
+                detail, = [record['scalar'] for record in row['records'] if record['record_kind'] == 'decision']
+                assert detail['trigger'] == {'reuse': 'account_pin_reused', 'commit': 'account_pin_committed',
+                                             'unpinned': 'account_unpinned'}[selection]
+                versions = {r['subtype']: r['scalar']['value'] for r in row['records'] if r['record_kind'] == 'version'}
+                assert versions == {'provider': account.provider, 'account': canonicalize(str(account)).hash.removeprefix('v2:')}
+        finally:
+            manager._release_storage_lease()

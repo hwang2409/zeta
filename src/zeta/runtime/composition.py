@@ -191,13 +191,19 @@ def compose_runtime(
             )
             cleanup.enter_context(opened.store)
         metadata = opened.metadata
+        capture_home = telemetry.capture_home() if telemetry is not None else None
+        capture_recorder = (
+            ObservationRecorder.capture(capture_home, metadata.session_id)
+            if capture_home is not None
+            else None
+        )
         homes = account_homes if account_homes is not None else AccountHomes()
         account_context = SessionAccountContext.load(
             home, manager, metadata, account_runtime=homes.open(account_home(home))
         )
         if require_selected_account:
-            account_context.require_active_available(provider)
-        backend_kwargs.update(account_context.backend_kwargs(provider))
+            account_context.require_active_available(provider, recorder=capture_recorder)
+        backend_kwargs.update(account_context.backend_kwargs(provider, recorder=capture_recorder if not require_selected_account else None))
         backend, selected_model = backend_builder(
             provider, session_model, **backend_kwargs
         )
@@ -341,12 +347,6 @@ def compose_runtime(
             registry.unregister("request_attention")
             register_fork(registry)
         cleanup.callback(registry.background_tasks.release_directory)
-        capture_home = telemetry.capture_home() if telemetry is not None else None
-        capture_recorder = (
-            ObservationRecorder.capture(capture_home, metadata.session_id)
-            if capture_home is not None
-            else None
-        )
         policy.capture_recorder = capture_recorder
         loop = AgentLoop(
             backend,

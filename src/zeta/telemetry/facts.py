@@ -111,6 +111,9 @@ class Decision(StrEnum):
     RETRY_EXHAUSTED = 'retry_exhausted'
     HOLD = 'hold'
     HOLD_OUTWAITED = 'hold_outwaited'
+    ACCOUNT_PIN_REUSED = 'account_pin_reused'
+    ACCOUNT_PIN_COMMITTED = 'account_pin_committed'
+    ACCOUNT_UNPINNED = 'account_unpinned'
     ACCOUNT_SWITCH = 'account_switch'
     MODEL_SWITCH = 'model_switch'
     RESET = 'reset'
@@ -573,7 +576,8 @@ def validate_member(kind: Kind, fact: Scalar, offset: int, started: int) -> None
         if kind is Kind.TOOL:
             legal.add(Decision.CANCEL_PERSISTED)
         if kind is Kind.SESSION:
-            legal |= {Decision.ACCOUNT_SWITCH, Decision.MODEL_SWITCH}
+            legal |= {Decision.ACCOUNT_SWITCH, Decision.MODEL_SWITCH, Decision.ACCOUNT_PIN_REUSED,
+                      Decision.ACCOUNT_PIN_COMMITTED, Decision.ACCOUNT_UNPINNED}
         if kind in {Kind.SESSION, Kind.TURN, Kind.RESTART}:
             legal |= {Decision.RESET, Decision.REPLAY, Decision.RESTART, Decision.RESUME}
         if kind is Kind.NOTIFICATION:
