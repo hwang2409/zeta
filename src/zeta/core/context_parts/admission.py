@@ -14,6 +14,16 @@ from ...protocol.types import (
     StreamEvent,
     StreamEventType,
 )
+from ...telemetry.fact_versions import decision
+from ...telemetry.facts import (
+    Decision,
+    Kind,
+    LinkFact,
+    Operation,
+    OperationOutcome,
+    PhaseFact,
+    Result,
+)
 from ...telemetry.final_body import current_logical_call, logical_call_scope
 from ...telemetry.owner import SessionOwner
 
@@ -90,7 +100,12 @@ class SessionRequestAdmission:
         estimated_tokens = await asyncio.to_thread(
             self._estimate, final_messages, final_tools
         )
-        if estimated_tokens > token_budget:
+        refused = estimated_tokens > token_budget
+        decision(self.capture_recorder, Kind.CONTEXT,
+                 Decision.BUDGET_REFUSED if refused else Decision.ACCEPTED,
+                 result=Result.REFUSED if refused else Result.SUCCESS,
+                 before=estimated_tokens, after=token_budget)
+        if refused:
             raise RequestBudgetExceeded(
                 "provider request exceeds the current context window "
                 f"({estimated_tokens} of {token_budget} tokens)"
@@ -125,11 +140,23 @@ class SessionRequestAdmission:
             recorder=recorder,
             logical_owner_class=logical_owner_class,
             socket_path=socket_path,
-        ):
-            self._begin_attempt(request.messages, request.estimated_tokens)
-            return backend.complete(
-                request.messages, request.tool_schemas, control=control
-            )
+        ) as call:
+            operation = recorder.begin_operation(Operation(Kind.CONTEXT), socket_path=socket_path) if recorder else None
+            if operation is not None:
+                if call is not None:
+                    operation.link(LinkFact('call', call.group_id))
+                start = operation.offset_ns()
+            outcome = Result.SUCCESS
+            try:
+                self._begin_attempt(request.messages, request.estimated_tokens)
+                return backend.complete(request.messages, request.tool_schemas, control=control)
+            except BaseException as exc:
+                outcome = Result.CANCELLED if isinstance(exc, asyncio.CancelledError) else Result.FAILED
+                raise
+            finally:
+                if operation is not None:
+                    operation.phase(PhaseFact('dispatch', start, operation.offset_ns()))
+                    operation.finish(OperationOutcome(Kind.CONTEXT, outcome, request.estimated_tokens))
 
     def update_backend(self, backend: CompletionBackend) -> None:
         """Replace the backend used by admitted compaction requests."""

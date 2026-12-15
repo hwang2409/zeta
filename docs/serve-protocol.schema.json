@@ -1822,7 +1822,8 @@
                       "kind": {
                         "enum": [
                           "otlp_request",
-                          "span"
+                          "span",
+                          "fact"
                         ]
                       },
                       "outcome": {
@@ -1850,6 +1851,10 @@
                           "export_failed",
                           "store_failed",
                           "disconnected",
+                          "facts_internal_commit_failed",
+                          "facts_expired_report",
+                          "facts_expired_record",
+                          "facts_idempotence_conflict",
                           "capacity_refused"
                         ]
                       }
@@ -1862,7 +1867,7 @@
                     ],
                     "type": "object"
                   },
-                  "maxItems": 128,
+                  "maxItems": 240,
                   "type": "array"
                 },
                 "process_generation": {
@@ -1960,7 +1965,8 @@
                       "kind": {
                         "enum": [
                           "otlp_request",
-                          "span"
+                          "span",
+                          "fact"
                         ]
                       },
                       "outcome": {
@@ -1988,6 +1994,10 @@
                           "export_failed",
                           "store_failed",
                           "disconnected",
+                          "facts_internal_commit_failed",
+                          "facts_expired_report",
+                          "facts_expired_record",
+                          "facts_idempotence_conflict",
                           "capacity_refused"
                         ]
                       }
@@ -2000,7 +2010,7 @@
                     ],
                     "type": "object"
                   },
-                  "maxItems": 128,
+                  "maxItems": 240,
                   "type": "array"
                 },
                 "process_generation": {

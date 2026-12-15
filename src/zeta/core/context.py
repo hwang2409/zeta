@@ -3,8 +3,9 @@
 from __future__ import annotations
 import asyncio
 import logging
+from collections import Counter
+from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from dataclasses import replace
-from collections.abc import Collection, Awaitable, Callable, Mapping, Sequence
 from typing import Any, NoReturn
 from .context_parts.budget import ContextRequestBudget
 from .context_parts.markers import ContextMarkerMixin
@@ -15,7 +16,7 @@ from .context_parts.types import (
     _ContextItem,
     _EvictionPlan,
 )
-from .context_parts.tool_results import truncate_tool_results
+from .context_parts.tool_results import truncate_tool_results, with_interrupted_results
 from .context_usage import SessionUsage
 from ..context_accounting import (
     MessageTokenCounts,
@@ -28,7 +29,6 @@ from .context_parts.admission import (
     SessionRequestAdmission,
     ollama_model_window_guidance,
 )
-from .context_parts.code_audit import code_projection, nested_approval_anchors
 from .store import ConversationEntry, ConversationStore
 from .store._client_delivery import without_client_delivery_marker
 from .store._delivery_fold import staged_notification_ids
@@ -49,13 +49,16 @@ from ..context_eviction.notification_lanes import (
 )
 from ..compaction import (
     CompactionPolicy,
+    compaction_fact_children,
     SUMMARY_SOURCE_TOKEN_LIMIT,
     SummaryCompletionError as _SummaryCompletionError,
     SummaryInputTooLarge as _SummaryInputTooLarge,
 )
-from ..protocol.tool_batches import interrupted_tool_result, repair_tool_batches
 from ..protocol.usage import TOKEN_USAGE_KEYS
 from ..telemetry import SpanHandle, Telemetry
+from ..telemetry.fact_versions import decision
+from ..telemetry.facts import Decision, DecisionFact, Kind, LinkFact, Operation, OperationOutcome, PhaseFact, Result
+from ..telemetry.operation import OperationHandle
 from ..telemetry.recorder import ObservationRecorder
 from ..protocol.types import (
     ASSISTANT_RESPONSE_COMPLETED,
@@ -79,50 +82,6 @@ EMERGENCY_TARGET_RATIO = 0.5
 
 
 BudgetExceeded = RequestBudgetExceeded
-
-
-def _with_interrupted_results(
-    items: list[_ContextItem], entries: Sequence[ConversationEntry]
-) -> list[_ContextItem]:
-    """Repair batches a dead process left open, with this branch's approval facts.
-
-    A call whose durable approval request never got ``allow`` did not run; any
-    other call with no result may have run.
-    """
-    allowed = {
-        entry.data.get("request_id")
-        for entry in entries
-        if entry.type == "approval_resolution" and entry.data.get("decision") == "allow"
-    }
-    requested = {
-        request["request_id"]
-        for entry in entries
-        if entry.type == "message"
-        for request in entry.data.get("approval_requests", ())
-    }
-    nested = nested_approval_anchors(entries)
-    if nested:
-        anchors = set(nested.values())
-        items = [item for item in items if (
-            (item.entry is None or item.entry.id not in anchors)
-            and (item.message.tool_result is None or item.message.tool_result.tool_call_id not in nested)
-        )]
-    for i, item in enumerate(items):
-        result = item.message.tool_result
-        if result is not None and code_projection(result.structured_content):
-            items[i] = replace(item, message=replace(
-                item.message, tool_result=replace(result, structured_content=None),
-            ), count_source=None)
-    return repair_tool_batches(
-        items,
-        lambda item: item.message,
-        lambda call_id: _ContextItem(
-            None,
-            interrupted_tool_result(
-                call_id, not_run=call_id in requested and call_id not in allowed
-            ),
-        ),
-    )
 
 
 class StaleBranchError(RuntimeError):
@@ -549,17 +508,38 @@ class ContextAssembler(ContextMarkerMixin):
         with self.telemetry.context_span(
             emergency=emergency, tokens_before=prepared_context.token_count
         ) as span:
-            context = await self._compact(
-                branch,
-                preparation,
-                assembly_budget,
-                backend=backend,
-                force=force,
-                bypass_eviction_hysteresis=bypass_eviction_hysteresis or fresh,
-                emergency=emergency,
-                reserved_estimator_tokens=reserved_estimator_tokens,
-                system_append=system_append,
-            )
+            op = (self.capture_recorder.begin_operation(Operation(Kind.COMPACTION))
+                  if self.capture_recorder is not None else None)
+            started = op.offset_ns() if op is not None else 0
+            result = Result.SUCCESS
+            count = None
+            try:
+                context = await self._compact(
+                    branch,
+                    preparation,
+                    assembly_budget,
+                    backend=backend,
+                    force=force,
+                    bypass_eviction_hysteresis=bypass_eviction_hysteresis or fresh,
+                    emergency=emergency,
+                    reserved_estimator_tokens=reserved_estimator_tokens,
+                    system_append=system_append,
+                    operation=op,
+                )
+                count = context.token_count
+            except asyncio.CancelledError:
+                result = Result.CANCELLED
+                raise
+            except BudgetExceeded:
+                result = Result.REFUSED
+                raise
+            except BaseException:
+                result = Result.FAILED
+                raise
+            finally:
+                if op is not None:
+                    op.phase(PhaseFact('execute', started, op.offset_ns()))
+                    op.finish(OperationOutcome(Kind.COMPACTION, result, count))
             # telemetry only records values the code already has: no store reads here
             span.set_compaction(tokens_after=context.token_count)
         return context
@@ -584,6 +564,7 @@ class ContextAssembler(ContextMarkerMixin):
         emergency: bool,
         reserved_estimator_tokens: int,
         system_append: str,
+        operation: OperationHandle | None = None,
     ) -> AssembledContext:
         branch_id = self._branch_id(branch)
         items = preparation.items
@@ -604,7 +585,7 @@ class ContextAssembler(ContextMarkerMixin):
             and any(item.fixed for item in items[:boundary])
         ):
             fitted_tail = self._fit_tool_results(
-                committed_messages, assembly_budget, result_seqs
+                committed_messages, assembly_budget, result_seqs, before_tokens=committed_tokens
             )
             if fitted_tail is not None:
                 return fitted_tail
@@ -629,13 +610,14 @@ class ContextAssembler(ContextMarkerMixin):
             assembly_budget=assembly_budget,
             reserved_estimator_tokens=reserved_estimator_tokens,
             system_append=system_append,
+            operation=operation,
         )
         if evicted is not None:
             return evicted
         if emergency:
             # overflow recovery stays deterministic: no summary, only truncation
             fitted_all = self._fit_tool_results(
-                all_messages, assembly_budget, result_seqs
+                all_messages, assembly_budget, result_seqs, before_tokens=preparation.context.token_count
             )
             if fitted_all is None:
                 self._raise_over_budget(
@@ -647,7 +629,7 @@ class ContextAssembler(ContextMarkerMixin):
             return fitted_all
         if not candidates and adaptive_tail:
             fitted_tail = self._fit_tool_results(
-                committed_messages, assembly_budget, result_seqs
+                committed_messages, assembly_budget, result_seqs, before_tokens=committed_tokens
             )
             if fitted_tail is not None:
                 return fitted_tail
@@ -678,6 +660,8 @@ class ContextAssembler(ContextMarkerMixin):
         ]
         source_start = min(start for start, _ in source_ranges)
         source_end = max(end for _, end in source_ranges)
+        if operation is not None:
+            operation.link(LinkFact('source', f'seq-{source_start}-{source_end}'))
         replaces = [
             entry.id for entry in source_entries.values() if entry.type == "compaction"
         ]
@@ -731,18 +715,19 @@ class ContextAssembler(ContextMarkerMixin):
         if summary_backend is not None:
             self._request_admission.update_backend(summary_backend)
             admitted_backend = self._request_admission
-        summary = await self.compaction_policy.summarize_chunked(
-            [item.message for item in candidates],
-            backend=admitted_backend,
-            max_fallback_chars=low,
-            # Product backends can expose smaller windows than model cards.
-            # Bound each request and summarize larger ranges in chunks.
-            # Keep the budget-relative bound for small configured budgets.
-            max_source_tokens=max_source_tokens,
-            on_success=self.on_completion_success,
-            on_usage=self._record_session_usage,
-            on_telemetry=self._record_compaction_telemetry,
-        )
+        with compaction_fact_children(operation.operation_id if operation is not None else None):
+            summary = await self.compaction_policy.summarize_chunked(
+                [item.message for item in candidates],
+                backend=admitted_backend,
+                max_fallback_chars=low,
+                # Product backends can expose smaller windows than model cards.
+                # Bound each request and summarize larger ranges in chunks.
+                # Keep the budget-relative bound for small configured budgets.
+                max_source_tokens=max_source_tokens,
+                on_success=self.on_completion_success,
+                on_usage=self._record_session_usage,
+                on_telemetry=self._record_compaction_telemetry,
+            )
         if self.store.active_branch_head_id() != branch_id:
             raise StaleBranchError("active branch changed during compaction")
 
@@ -753,7 +738,7 @@ class ContextAssembler(ContextMarkerMixin):
         proposed = fitted(summary)
 
         try:
-            self.store.append_compaction_marker(
+            marker = self.store.append_compaction_marker(
                 summary,
                 source_start,
                 source_end,
@@ -763,6 +748,9 @@ class ContextAssembler(ContextMarkerMixin):
             )
         except ValueError as exc:
             raise StaleBranchError("active branch changed during compaction") from exc
+        if operation is not None:
+            operation.link(LinkFact('target', marker.id))
+            operation.decision(DecisionFact(Decision.CACHE_BREAK, committed_tokens, proposed.token_count))
         self._request_budget.reset_provider_total()
         self.last_context = proposed
         # a committed compaction replaces the last request's context on display
@@ -782,8 +770,11 @@ class ContextAssembler(ContextMarkerMixin):
     ) -> _AssemblyPreparation:
         """Build the immutable inputs for compaction without store access."""
 
+        recorder = self.capture_recorder
+        excluded: Counter[Decision] | None = Counter() if recorder is not None else None
         items = self._visible_items(
-            branch, active_source_seqs=active_source_seqs, pinned_source_seqs=pinned_source_seqs
+            branch, active_source_seqs=active_source_seqs, pinned_source_seqs=pinned_source_seqs,
+            excluded=excluded,
         )
         self._track_token_counts(items)
         result_seqs = {
@@ -838,6 +829,16 @@ class ContextAssembler(ContextMarkerMixin):
             not item.fixed and index != latest_user
             for index, item in enumerate(items[:boundary])
         )
+        if recorder is not None:
+            op = recorder.begin_operation(Operation(Kind.CONTEXT))
+            op.decision(DecisionFact(Decision.INCLUDED, len(branch), len(items)))
+            for trigger, count in (excluded or {}).items():
+                op.decision(DecisionFact(trigger, after=count))
+            op.decision(DecisionFact(Decision.COMPACTION_REQUIRED if should_compact else Decision.COMPACTION_SKIPPED,
+                                     total_tokens, assembly_budget))
+            if adaptive_tail:
+                op.decision(DecisionFact(Decision.TAIL_TRUNCATED, after=committed_tokens))
+            op.finish(OperationOutcome(Kind.CONTEXT, Result.SUCCESS))
         return _AssemblyPreparation(
             items,
             result_seqs,
@@ -867,6 +868,7 @@ class ContextAssembler(ContextMarkerMixin):
         backend: CompletionBackend | None,
         force: bool,
         system_append: str,
+        operation: OperationHandle | None = None,
         **kwargs: Any,
     ) -> AssembledContext | None:
         """Plan eviction off-loop, then commit only a still-current plan."""
@@ -896,7 +898,7 @@ class ContextAssembler(ContextMarkerMixin):
                 self.on_before_eviction(plan.source_start, plan.source_end)
             if self._notification_stamp_matches(stamp):
                 try:
-                    self.store.commit_compaction_marker(
+                    marker_id = self.store.commit_compaction_marker(
                         "[deterministic semantic eviction view]", plan.source_start, plan.source_end,
                         replaces=list(plan.replaces), pinned_message=plan.pinned_message,
                         expected_parent_id=snapshot["branch_id"], kind=EVICTION_KIND,
@@ -905,6 +907,13 @@ class ContextAssembler(ContextMarkerMixin):
                 except ValueError:
                     stale = True
                 else:
+                    if operation is not None:
+                        operation.link(LinkFact('source', f'seq-{plan.source_start}-{plan.source_end}'))
+                        operation.link(LinkFact('target', marker_id))
+                        operation.decision(DecisionFact(Decision.EVICTION_MARKER, after=plan.context.token_count))
+                        operation.decision(DecisionFact(Decision.CACHE_BREAK, after=plan.context.token_count))
+                        if plan.telemetry and (floor_tokens := plan.telemetry.get('fact_floor_tokens')) is not None:
+                            operation.decision(DecisionFact(Decision.FACT_FLOOR, after=floor_tokens))
                     self._record_compaction_telemetry(plan.telemetry or {})
                     self._request_budget.reset_provider_total()
                     self._display_tokens = self.store.current_request_estimate()
@@ -917,11 +926,13 @@ class ContextAssembler(ContextMarkerMixin):
                 emergency=kwargs["target_ratio"] == EMERGENCY_TARGET_RATIO,
                 reserved_estimator_tokens=kwargs["reserved_estimator_tokens"], system_append=system_append,
             )
+        if operation is not None and plan.outcome in {"reuse", "none-fallback"}:
+            operation.decision(DecisionFact(Decision.EVICTION_REUSED if plan.context is not None else Decision.EVICTION_FALLBACK,
+                                             after=plan.context.token_count if plan.context is not None else None))
         if plan.outcome in {"marker", "reuse"}:
             self.last_context = plan.context
             return plan.context
         return None
-
     def _plan_eviction(
         self,
         *,
@@ -967,7 +978,6 @@ class ContextAssembler(ContextMarkerMixin):
                 reuse = self._plan_reuse_eviction(
                     branch, active_source_seqs, pinned_source_seqs, system_messages, assembly_budget
                 )
-                # an old view that no longer fits gets a new eviction plan, not a summary
                 if reuse.outcome == "reuse":
                     return reuse
         candidates = [item for index, item in enumerate(items) if index != latest_user]
@@ -1035,7 +1045,6 @@ class ContextAssembler(ContextMarkerMixin):
             allows=lambda seq: seq not in unconsumed and source_start <= seq <= source_end,
         )
         records = lanes.records
-        # A raw source loaded for another receipt must not replace the packed view.
         for seq, message in records:
             if is_notification_receipt(message):
                 source_messages.pop(seq, None)
@@ -1091,7 +1100,7 @@ class ContextAssembler(ContextMarkerMixin):
         }
         # Interrupted results have no source row. Recreate them in the provider
         # projection with the same repair used when replaying the marker.
-        repaired = _with_interrupted_results(
+        repaired = with_interrupted_results(
             [_ContextItem(None, message) for message in view_messages], branch
         )
         proposed = floor_plan.proposed_messages(
@@ -1273,13 +1282,19 @@ class ContextAssembler(ContextMarkerMixin):
         )
 
     def _fit_tool_results(
-        self, messages: list[Message], budget: int, result_seqs: Mapping[int, int]
+        self, messages: list[Message], budget: int, result_seqs: Mapping[int, int], *, before_tokens: int
     ) -> AssembledContext | None:
         """Save ``messages`` with tool results truncated to fit, or None if they cannot."""
         truncated = truncate_tool_results(
             messages, budget, result_seqs, self.token_counter
         )
-        return None if truncated is None else self._save(truncated, False)
+        if truncated is None:
+            return None
+        context = self._save(truncated, False)
+        if self.capture_recorder is not None and truncated != messages:
+            decision(self.capture_recorder, Kind.CONTEXT, Decision.TOOL_RESULT_TRUNCATED,
+                     before=before_tokens, after=context.token_count)
+        return context
 
     def _raise_over_budget(
         self, committed_tokens: int, budget: int, overflow: str
@@ -1354,6 +1369,7 @@ class ContextAssembler(ContextMarkerMixin):
         *,
         active_source_seqs: Collection[int],
         pinned_source_seqs: Mapping[str, int | None] | None = None,
+        excluded: Counter[Decision] | None = None,
     ) -> list[_ContextItem]:
         all_markers = [entry for entry in entries if entry.type == "compaction"]
         superseded_ids: set[str] = set()
@@ -1366,6 +1382,11 @@ class ContextAssembler(ContextMarkerMixin):
             if entry.data.get("kind") != EVICTION_KIND
             or valid_eviction_view(entry, active_source_seqs)
         ]
+        if excluded is not None:
+            if len(all_markers) != len(markers):
+                excluded[Decision.EXCLUDED_SUPERSEDED] = len(all_markers) - len(markers)
+            if len(markers) != len(valid_markers):
+                excluded[Decision.EXCLUDED_BRANCH] = len(markers) - len(valid_markers)
         compacted_ranges = [
             (entry.data["source_seq_start"], entry.data["source_seq_end"])
             for entry in valid_markers
@@ -1394,9 +1415,9 @@ class ContextAssembler(ContextMarkerMixin):
                 emitted_marker_ids.add(marker.id)
             if entry.type == "compaction":
                 continue
-            if entry.type in {"warning", "checkpoint", "fork"}:
-                continue
             if entry.type != "message":
+                if excluded is not None:
+                    excluded[Decision.EXCLUDED_ROLE] += 1
                 continue
             raw_message = entry.data["message"]
             raw_metadata = raw_message.get("metadata", {})
@@ -1409,9 +1430,14 @@ class ContextAssembler(ContextMarkerMixin):
                 and not raw_metadata.get(FAILED_TURN_MARKER)
                 and not self._is_pending_delivery_metadata(raw_metadata)
             ):
+                if excluded is not None:
+                    excluded[Decision.EXCLUDED_SUPERSEDED] += 1
                 continue
             message = Message.from_dict(raw_message)
             if self._is_pending_delivery_metadata(message.metadata):
+                if excluded is not None:
+                    excluded[Decision.EXCLUDED_ROLE] += 1
+                    excluded[Decision.NOTIFICATION_PENDING] += len(staged_notification_ids(message.metadata))
                 continue
             if message.metadata.get(FAILED_TURN_MARKER):
                 failed_tool_call_ids.update(
@@ -1421,6 +1447,8 @@ class ContextAssembler(ContextMarkerMixin):
                 )
                 continue
             if covered:
+                if excluded is not None:
+                    excluded[Decision.EXCLUDED_SUPERSEDED] += 1
                 continue
             if (
                 message.role is MessageRole.TOOL_RESULT
@@ -1428,6 +1456,8 @@ class ContextAssembler(ContextMarkerMixin):
                 and message.tool_result.tool_call_id in failed_tool_call_ids
             ):
                 continue
+            if excluded is not None and (notifications := staged_notification_ids(message.metadata)):
+                excluded[Decision.NOTIFICATION_INCLUDED] += len(notifications)
             items.append(
                 _ContextItem(
                     entry, without_client_delivery_marker(message), count_source=entry
@@ -1443,8 +1473,7 @@ class ContextAssembler(ContextMarkerMixin):
                         legacy_pinned_seq=pinned_source_seqs.get(marker.id),
                     )
                 )
-        return _with_interrupted_results(items, entries)
-
+        return with_interrupted_results(items, entries)
     @staticmethod
     def _branch_id(entries: Sequence[ConversationEntry]) -> str | None:
         return entries[-1].id if entries else None

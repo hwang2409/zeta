@@ -1880,3 +1880,135 @@ async def test_ollama_rejects_malformed_thinking_before_events() -> None:
             async for event in OllamaBackend(client=client).complete([], [], control=completion_control()):
                 events.append(event)
     assert events == []
+
+
+@pytest.mark.platform
+@pytest.mark.asyncio
+@pytest.mark.parametrize('resuming', [False, True])
+@pytest.mark.parametrize('backend_fails', [False, True])
+async def test_runtime_composition_versions_at_receiver(tmp_path: Path, resuming: bool, backend_fails: bool) -> None:
+    from tests.support.credentials import named_account_credentials
+    from tests.support.fake_backend import FakeBackend
+    from tests.support.owned import hang_guard
+    from tests.telemetry.test_capture_v2 import _capture_env
+    from tests.test_accounts_exhaustion import _codex_token
+    from zeta.accounts import AccountId, AccountStore
+    from zeta.agent.presets import AgentPreset
+    from zeta.oauth import OAuthTokens
+    from zeta.storage_format import advance, writer_epoch
+    from zeta.telemetry import Telemetry
+    from zeta.telemetry.attempt_output import _WRITER
+    from zeta.telemetry.receiver.reader import iter_operations
+    from zeta.telemetry.redaction import canonicalize
+
+    with _capture_env(tmp_path, use_default_socket=True) as env:
+        (env.telemetry_dir / 'home-id').write_text('a' * 32 + '\n')
+
+        class BackendConstructionFailed(RuntimeError):
+            pass
+
+        def refuse_backend(*args, **kwargs):
+            raise BackendConstructionFailed
+
+        from zeta.runtime.prompt import owned_span
+
+        prompt = 'identity\nproject instructions' if resuming else 'legacy prompt'
+        spans = {'identity': owned_span(prompt, 0, 8), 'default_context': owned_span(prompt)} if resuming else {}
+        context = ProjectContext(
+            prompt, (), prompt_recipe='default' if resuming else None,
+            prompt_components={name: {'offset': span.offset, 'length': span.length, 'digest': span.digest}
+                               for name, span in spans.items()},
+        )
+
+        catalog = (AgentCatalog((AgentPreset('zeta', None, 'profile prompt', 'selection guidance'),))
+                   if resuming else AgentCatalog.empty())
+
+        account = AccountId('codex', 'named-mirror') if resuming else None
+        provider = 'codex' if account else 'ollama'
+        model = 'gpt-5.6-luna' if account else DEFAULT_OLLAMA_MODEL
+        selected_accounts = []
+
+        def build_backend(provider, model, **kwargs):
+            if provider == 'codex':
+                selected_accounts.append(kwargs['account'])
+                backend = FakeBackend([])
+                backend.model = model
+                return backend, model
+            return build_interactive_backend(provider, model, **kwargs)
+
+        def compose():
+            advance(env.home, expected_epoch=0)
+            if account is not None:
+                named_account_credentials(env.home, account.provider, account.name).save(
+                    OAuthTokens(_codex_token(account.name), 'refresh', 4_000_000_000),
+                )
+                AccountStore(env.home).set_default(account)
+            manager = SessionManager(env.home)
+            try:
+                opened = manager.create(provider=provider, model=model, cwd=tmp_path) if resuming else None
+                config = resolve(load_settings(home=env.home).settings, cli_provider=provider,
+                                 cli_model=None, cli_yolo=None, cli_token_budget=6000, default_provider='codex')
+                try:
+                    return compose_runtime(
+                        home=env.home, cwd=tmp_path, manager=manager, config=config, provider=provider,
+                        model=model, project_context=context,
+                        backend_builder=refuse_backend if backend_fails else build_backend, opened=opened,
+                        skill_catalog=SkillCatalog.empty(), agent_catalog=catalog,
+                        telemetry=Telemetry(capture_home=env.home), auto_project=False,
+                    ), config
+                finally:
+                    if opened is not None and backend_fails:
+                        opened.store.close()
+            finally:
+                manager._release_storage_lease()
+
+        if backend_fails:
+            from zeta.session_incarnation import current_owner
+
+            with pytest.raises(BackendConstructionFailed):
+                await asyncio.to_thread(compose)
+            await asyncio.to_thread(lambda: _WRITER.submit(lambda: None).result(hang_guard()))
+            owners = [current_owner(env.home, directory.name) for directory in (env.home / 'sessions').iterdir()
+                      if directory.is_dir() and directory.name != env.owner.source_session_id]
+            failed_owner, = owners
+            assert failed_owner is not None
+            assert not [row for row in iter_operations(env.home, failed_owner)
+                        if any(r['scalar'].get('dimension') == 'writer_epoch' for r in row['records'])]
+            return
+        composition, config = await asyncio.to_thread(compose)
+        try:
+            loop = composition.loop
+            owner = loop.capture_recorder.owner
+            await asyncio.to_thread(lambda: _WRITER.submit(lambda: None).result(hang_guard()))
+            actual_rows = iter_operations(env.home, owner)
+            assert actual_rows
+            operation, = [row for row in actual_rows
+                          if row['operation_kind'] == ('restart' if resuming else 'session')
+                          and any(r['scalar'].get('dimension') == 'writer_epoch' for r in row['records'])]
+            assert operation['terminal_kind'] == 'success'
+            dimensions = {r['scalar']['dimension']: (r['scalar']['value'], r['scalar']['reason'])
+                          for r in operation['records'] if r['record_kind'] == 'version' and r['scalar']['dimension'] != 'instruction'}
+
+            def digest(value: object) -> tuple[str, None]:
+                return canonicalize(value).hash.removeprefix('v2:'), None
+
+            assert selected_accounts == ([account] if account else [])
+            assert dimensions == {
+                'writer_epoch': (writer_epoch(), None), 'provider': (provider, None),
+                'model': (loop.backend.model, None), 'account': digest(str(account)) if account else (None, 'not_observable'),
+                'behavior': digest({
+                    'token_budget': 6000, 'stall_seconds': config.stream_stall_seconds,
+                    'stall_retries': config.stream_stall_retries, 'approvals': config.enforce_approvals,
+                    'max_child_depth': config.agents_max_depth, 'external_tools': config.allow_external_tools,
+                }),
+                'tool_schema': digest(loop.tool_schemas),
+                'tool_registry': digest(tuple(schema.get('name') for schema in loop.tool_schemas)),
+                'skill_catalog': digest(SkillCatalog.empty().to_snapshot()),
+                'profile': digest(catalog.to_snapshot()[0]) if resuming else (None, 'profile_unavailable'),
+            }
+            instructions = {(r['scalar'].get('instruction_component'), r['scalar']['value'], r['scalar']['reason'])
+                            for r in operation['records'] if r['scalar'].get('dimension') == 'instruction'}
+            assert instructions == ({('identity', *digest('identity')), ('default_context', *digest(prompt))}
+                                    if resuming else {(None, None, 'legacy_unowned_prompt')})
+        finally:
+            await close_session(composition.loop)

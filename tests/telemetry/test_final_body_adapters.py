@@ -190,6 +190,7 @@ def _capture_env(
     telemetry_dir = home / "telemetry"
     telemetry_dir.mkdir(mode=0o700, exist_ok=True)
     os.chmod(telemetry_dir, 0o700)
+    (telemetry_dir / "home-id").write_text("a" * 32 + "\n")
     sock_path = short_socket_path(home, "c2e")
 
     if with_session:

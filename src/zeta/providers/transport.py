@@ -489,6 +489,7 @@ class CodexResponsesTransport:
         *, header_timeout: float | None = None,
         endpoint_class: str = "responses",
         serializer_version: str = "codex-responses-v1",
+        model: str | None = None,
         observe_attempt: Callable[[AttemptOutput | None], None] | None = None,
     ) -> AsyncIterator[httpx.Response]:
         # Build the request directly: client defaults, cookies and auth are not part of Responses.
@@ -497,6 +498,7 @@ class CodexResponsesTransport:
             payload,
             endpoint_class=endpoint_class,
             serializer_version=serializer_version,
+            adapter="codex-responses", provider="codex", model=model,
         )
         observation = bind_transport_output(observation, observe_attempt)
         primary = None

@@ -55,6 +55,7 @@ from ..providers.rate_limit_hold import (
 )
 from ..runtime.offload import await_joined_offload
 from ..runtime.prompt import RuntimePrompt
+from ..telemetry.facts import Decision
 from ..telemetry.final_body import current_effect_link, tool_observation_scope
 from ..tools import ToolRegistry, ToolStreamPublisher
 from ..tools.agent import ChildApprovalPolicy, agent_stats
@@ -63,7 +64,7 @@ from ..tools.finish import bind_finish_checks
 from ..tools.finish import register as register_finish
 from ..tools.registry import ToolExecutionContext
 from ..worktrees import child as child_worktree
-from . import budget, run_consumer
+from . import _child_spawn, budget, run_consumer
 from . import child_context as _child_context
 from ._child_spawn import observe_child_setup, publish_child_start
 from .background_lifecycle import (
@@ -123,7 +124,6 @@ if TYPE_CHECKING:
     from ..runtime.loop import AgentLoop
     from ..telemetry.effects import ChildRefusalClass
     from ._child_spawn import ChildSpawnObservation
-
 
 async def consume_child(
     child_loop: AgentLoop,
@@ -203,7 +203,10 @@ async def consume_child(
             stream.observe(event)
             forward_nested_agent_start(child_loop, event)
             if await hold_wake.observe(event):
-                if not background and caller_outwaited(event.data):
+                outwaited = not background and caller_outwaited(event.data)
+                _child_spawn.child_observed(getattr(child_loop, 'capture_recorder', None), child_loop.agent_instance_id,
+                               Decision.HOLD_OUTWAITED if outwaited else Decision.HOLD)
+                if outwaited:
                     raise ForegroundChildHeld(foreground_hold_text(event.data))
                 account_text = hold_wake.held_account_text()
                 hold_text = rate_limit_hold_text(event.data, pinned=account_text is not None)
@@ -1097,6 +1100,7 @@ async def _run_installed_child(
 
     def report_pre_dispatch_stall(step: str, error: str) -> None:
         set_pre_dispatch_step(step)
+        _child_spawn.child_observed(getattr(loop, "capture_recorder", None), child_instance_id, Decision.STALL)
 
         async def notify_parent() -> None:
             try:
@@ -1131,7 +1135,6 @@ async def _run_installed_child(
             return agent_stats(child_store.agent_lifecycle(), turns_used=turns_used)
         terminal_state, terminal_text = state, text
         return _foreground_terminal_stats(child_store, state, turns_used)
-
     def child_result(
         text: str,
         *,
@@ -1283,7 +1286,7 @@ async def _run_installed_child(
             terminal_state, text or terminal_text, child_turns(), canonical=text is not None,
             terminal_error=read_terminal_error(structured.get("terminal_error")) if isinstance(structured, dict) else None,
         )
-
+        _child_spawn.child_terminal(getattr(loop, "capture_recorder", None), child_instance_id, terminal_state, child_turns())
     turn_context = (
         external_child.open_turns(loop.store, child_store, run_owner, child_policy, publish_lifecycle)
         if external_child is not None else nullcontext((None, {}))
@@ -1305,6 +1308,7 @@ async def _run_installed_child(
         progress_saver = loop._create_task(save_progress_while_running()) if run_owner.recoverable else None
         stall_wake = loop._create_task(StallWake(
             loop._background_owner.conversation_channel, child_instance_id, child_store.session_dir, description, loop.stall_notice_minutes * 60,
+            observe_stall=partial(_child_spawn.child_observed, loop.capture_recorder, child_instance_id, Decision.STALL),
         ).run()) if background and loop.stall_notice_minutes > 0 else None
         try:
             async with turn_context as (external_turn, idle_wait):

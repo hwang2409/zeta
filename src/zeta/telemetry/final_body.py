@@ -4,15 +4,28 @@ from __future__ import annotations
 
 import secrets
 import threading
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from .attempt_output import AttemptOutput, outage_counter
 from .capture_client import BytesBodyRef, CaptureFacts
 from .effects import EffectHandle, EffectLink, EffectSpec
+from .facts import (
+    Decision,
+    DecisionFact,
+    Dimension,
+    Kind,
+    LinkFact,
+    Operation,
+    VersionFact,
+)
 from .recorder import ObservationRecorder
+
+if TYPE_CHECKING:
+    from .operation import OperationHandle
 
 _PROCESS_GENERATION = secrets.token_hex(16)
 
@@ -33,6 +46,7 @@ class LogicalCallContext:
         "_assistant_reset",
         "_lock",
         "_next_ordinal",
+        "_opening_outage",
         "_previous_attempt",
         "group_id",
         "logical_owner_class",
@@ -56,8 +70,20 @@ class LogicalCallContext:
         self._lock = threading.Lock()
         self._next_ordinal = 0
         self._previous_attempt: str | None = None
+        self._opening_outage: Callable[[], None] | None = None
         self._assistant_reset = False
         self.output: AttemptOutput | None = None
+
+    def open_budget_attempt(self) -> Callable[[], None]:
+        """Share outage accounting between budget admission and the first send."""
+        with self._lock:
+            self._opening_outage = outage_counter(self.recorder.home)
+            return self._opening_outage
+
+    def body_outage_counter(self) -> Callable[[], None]:
+        with self._lock:
+            counter, self._opening_outage = self._opening_outage, None
+        return counter if counter is not None else outage_counter(self.recorder.home)
 
     def note_assistant_reset(self) -> None:
         with self._lock:
@@ -170,6 +196,10 @@ def observe_final_body(
     *,
     endpoint_class: str,
     serializer_version: str,
+    adapter: str,
+    provider: str,
+    model: str | None,
+    on_body_only_attempt: Callable[[OperationHandle], None] | None = None,
     logical_owner_class: str | None = None,
 ) -> AttemptOutput | None:
     """Offer the existing transport bytes without waiting for capture or commit."""
@@ -177,7 +207,7 @@ def observe_final_body(
     if active is None:
         return None
     try:
-        on_unavailable = outage_counter(active.recorder.home)
+        on_unavailable = active.body_outage_counter()
         lease = BytesBodyRef(body)
         try:
             attempt_id, ordinal, previous, reset = active.next_attempt()
@@ -198,14 +228,39 @@ def observe_final_body(
         except Exception:
             lease.release()
             raise
+        output = None
         if endpoint_class != "websearch":
             output = active.recorder.begin_attempt_output(
                 attempt_id, facts, socket_path=active.socket_path, on_unavailable=on_unavailable,
             )
             active.output = output
-            if previous is not None:
+        operation = active.recorder.begin_operation(
+            Operation(Kind.ATTEMPT, attempt_ordinal=facts.attempt_ordinal),
+            socket_path=active.socket_path, on_unavailable=on_unavailable,
+        )
+        if output is not None:
+            output.observe_operation(operation)
+        operation.link(LinkFact('call', active.group_id))
+        operation.link(LinkFact('attempt', attempt_id))
+        for fact in (
+            VersionFact(Dimension.ENDPOINT, facts.endpoint_class),
+            VersionFact(Dimension.SERIALIZER, facts.serializer_version),
+            VersionFact(Dimension.METHOD, facts.method),
+            VersionFact(Dimension.MEDIA_TYPE, facts.media_type),
+            VersionFact(Dimension.ADAPTER, adapter),
+            VersionFact(Dimension.PROVIDER, provider),
+            VersionFact(Dimension.MODEL, model) if model is not None
+            else VersionFact(Dimension.MODEL, reason='not_observable'),
+        ):
+            operation.version(fact)
+        if previous is not None:
+            operation.link(LinkFact('predecessor', previous))
+            operation.decision(DecisionFact(Decision.REPLAY, assistant_reset=reset))
+            if output is not None:
                 output.observe("replay", {"previous_attempt": previous, "assistant_reset": reset})
-            return output
+        if on_body_only_attempt is not None:
+            on_body_only_attempt(operation)
+        return output
     except Exception:  # noqa: BLE001 - capture must not alter provider sends
         return None
     return None

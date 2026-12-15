@@ -24,7 +24,7 @@ def recover(conn: socket.socket, generation: str, write: Callable[[Request], dic
     conn.settimeout(1)
     while True:
         kind, payload = recv_frame(conn)
-        if kind in (FrameType.OUTPUT_BATCH, FrameType.OUTPUT_LINK, FrameType.OUTPUT_RECEIPT) and incarnation is None:
+        if kind in (FrameType.OUTPUT_BATCH, FrameType.OUTPUT_LINK, FrameType.OUTPUT_RECEIPT, FrameType.FACT_BATCH) and incarnation is None:
             return kind, payload
         if kind == FrameType.HELLO:
             if incarnation is None or drained is None:

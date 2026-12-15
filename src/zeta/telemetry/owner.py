@@ -72,11 +72,23 @@ class ProbeOwner:
         return cls(digest[:32], process_generation)
 
 
+@dataclass(frozen=True, slots=True)
+class HomeOwner:
+    """Durable receiver home identity; legal only on the facts lane."""
+
+    home_id: str
+
+    def __post_init__(self) -> None:
+        _check_hex32(self.home_id, "home_id")
+
+
 type CaptureOwner = SessionOwner | ProjectOwner | ProxyOwner | ProbeOwner
 
 
-def owner_scope(owner: CaptureOwner) -> str:
+def owner_scope(owner: CaptureOwner | HomeOwner) -> str:
     """Return the closed scope name for one typed capture owner."""
+    if isinstance(owner, HomeOwner):
+        return "home"
     if isinstance(owner, SessionOwner):
         return "session"
     if isinstance(owner, ProjectOwner):
@@ -88,12 +100,14 @@ def owner_scope(owner: CaptureOwner) -> str:
     raise TypeError(f"unsupported capture owner: {type(owner).__name__}")
 
 
-def owner_storage_key(owner: CaptureOwner) -> tuple[str, str]:
+def owner_storage_key(owner: CaptureOwner | HomeOwner) -> tuple[str, str]:
     """Return the collision-free storage/tag pair for ``owner``.
 
     ``SessionOwner.source_session_id`` forbids ``/``, so ``<scope>/<id>`` keys
     for non-session scopes can never collide with any session owner.
     """
+    if isinstance(owner, HomeOwner):
+        return (f"home/{owner.home_id}", owner.home_id)
     if isinstance(owner, SessionOwner):
         return (owner.source_session_id, owner.source_incarnation_id)
     if isinstance(owner, ProjectOwner):
@@ -123,7 +137,7 @@ def owner_from_storage_key(id_key: str, incarnation_key: str) -> CaptureOwner:
     raise ValueError(f"unsupported owner scope: {scope!r}")
 
 
-def owner_to_wire(owner: CaptureOwner) -> dict[str, str]:
+def owner_to_wire(owner: CaptureOwner | HomeOwner) -> dict[str, str]:
     id_key, incarnation_key = owner_storage_key(owner)
     return {
         "owner_scope": owner_scope(owner),
@@ -132,11 +146,13 @@ def owner_to_wire(owner: CaptureOwner) -> dict[str, str]:
     }
 
 
-def owner_from_wire(raw: Mapping[str, object]) -> CaptureOwner:
+def owner_from_wire(raw: Mapping[str, object], *, allow_home: bool = False) -> CaptureOwner | HomeOwner:
     """Parse and strictly cross-check the wire owner fields in a capture HELLO frame."""
     scope = raw.get("owner_scope")
     id_key = raw.get("source_session_id")
     incarnation_key = raw.get("source_incarnation_id")
+    if allow_home and scope == "home" and isinstance(incarnation_key, str) and id_key == f"home/{incarnation_key}":
+        return HomeOwner(incarnation_key)
     if scope not in OWNER_SCOPES or not isinstance(id_key, str) or not isinstance(incarnation_key, str):
         raise ValueError("invalid wire capture owner")
     owner = owner_from_storage_key(id_key, incarnation_key)
@@ -162,6 +178,7 @@ def owner_liveness(owner: CaptureOwner, home: Path) -> str:
 __all__ = [
     "OWNER_SCOPES",
     "CaptureOwner",
+    "HomeOwner",
     "ProbeOwner",
     "ProjectOwner",
     "ProxyOwner",

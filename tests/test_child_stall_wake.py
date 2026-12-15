@@ -185,7 +185,7 @@ class _FakeTimer:
         return await await_or_fail(self.sleeps.get(), what="stall check")
 
 
-async def _spawn_gated_child(tmp_path: Path, minutes: int) -> tuple[AgentLoop, PerActorFakeBackend, ConversationStore]:
+async def _spawn_gated_child(tmp_path: Path, minutes: int, *, recorder=None) -> tuple[AgentLoop, PerActorFakeBackend, ConversationStore]:
     store = ConversationStore(tmp_path)
     call = ToolCall(
         "background-agent", "agent",
@@ -198,7 +198,7 @@ async def _spawn_gated_child(tmp_path: Path, minutes: int) -> tuple[AgentLoop, P
         gated_child_prompts={"inspect"},
         parent_waits_for_children=False,
     )
-    loop = AgentLoop(backend, store, max_turns=1, skill_catalog=SkillCatalog.empty())
+    loop = AgentLoop(backend, store, max_turns=1, skill_catalog=SkillCatalog.empty(), capture_recorder=recorder)
     loop.stall_notice_minutes = minutes
     await _collect(loop.run_turn("start", origin=MessageOrigin.USER))
     await await_or_fail(backend.child_started["inspect"].wait(), what="child model call")
@@ -267,3 +267,38 @@ async def test_zero_minutes_starts_no_stall_timer(
     finally:
         await loop.close()
         store.close()
+
+
+@pytest.mark.platform
+@pytest.mark.asyncio
+async def test_background_stall_at_receiver(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from tests.telemetry.test_capture_v2 import _capture_env
+    from zeta.storage_format import advance
+    from zeta.telemetry.attempt_output import _WRITER
+    from zeta.telemetry.receiver.reader import iter_operations
+
+    timer = _FakeTimer()
+    monkeypatch.setattr(runner_module, 'StallWake', partial(StallWake, clock=timer.clock, sleep=timer.sleep))
+    with _capture_env(tmp_path, use_default_socket=True, seed_db=lambda path: advance(path.parent.parent, expected_epoch=0)) as env:
+        (env.telemetry_dir / 'home-id').write_text('a' * 32 + '\n')
+        session_dir = env.home / 'sessions' / env.owner.source_session_id
+        loop, backend, store = await _spawn_gated_child(session_dir, 30, recorder=env.recorder)
+        try:
+            first = await timer.next_sleep()
+            await asyncio.to_thread(lambda: _WRITER.submit(lambda: None).result(hang_guard()))
+            timer.now += 32 * 60
+            first.set()
+            second = await timer.next_sleep()
+            second.set()
+            await timer.next_sleep()
+            notice, = _stalls(store)
+            await asyncio.to_thread(lambda: _WRITER.submit(lambda: None).result(hang_guard()))
+            stalled, = [row for row in iter_operations(env.home, env.owner) if row['operation_kind'] == 'child'
+                        and any(record['subtype'] == 'stall' for record in row['records'])]
+            assert stalled['terminal_kind'] == 'success'
+            link, = [record['scalar'] for record in stalled['records'] if record['record_kind'] == 'link']
+            assert link == {'kind': 'child', 'identity': notice['child_instance_id']}
+        finally:
+            backend.release_children.set()
+            await loop.close()
+            store.close()

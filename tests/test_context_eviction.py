@@ -6,7 +6,7 @@ import threading
 from collections.abc import AsyncIterator, Callable, Collection, Mapping, Sequence
 from pathlib import Path
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -50,6 +50,16 @@ from zeta.providers.completion import owned_completion
 from zeta.providers.ollama import _messages as build_ollama_messages
 from zeta.runtime.loop import AgentLoop
 from zeta.skills import SkillCatalog
+from zeta.telemetry.facts import (
+    Decision,
+    DecisionFact,
+    Kind,
+    LinkFact,
+    OperationOutcome,
+    Result,
+)
+from zeta.telemetry.operation import OperationHandle
+from zeta.telemetry.recorder import ObservationRecorder
 from zeta.tools import ToolRegistry
 
 
@@ -3455,8 +3465,8 @@ class RecordingSummaryPolicy(CompactionPolicy):
 @pytest.mark.asyncio
 async def test_answered_latest_user_is_summarized_not_dropped(tmp_path: Path) -> None:
     store = ConversationStore(tmp_path)
-    store.append_message(with_message_origin(text(MessageRole.USER, "answered request"), MessageOrigin.USER))
-    store.append_message(text(MessageRole.ASSISTANT, "completed answer"))
+    first = store.append_message(with_message_origin(text(MessageRole.USER, "answered request"), MessageOrigin.USER))
+    last = store.append_message(text(MessageRole.ASSISTANT, "completed answer"))
     store.append_message(text(MessageRole.SYSTEM, "later background update"))
     policy = RecordingSummaryPolicy()
     assembler = ContextAssembler(
@@ -3465,6 +3475,19 @@ async def test_answered_latest_user_is_summarized_not_dropped(tmp_path: Path) ->
         retained_tail=1,
         compaction_policy=policy,
     )
+
+    operations = {}
+
+    def begin(spec):
+        operation = Mock(spec=OperationHandle)
+        operation.offset_ns.return_value = 1
+        operation.operation_id = spec.kind.value
+        operations[spec.kind] = operation
+        return operation
+
+    recorder = Mock(spec=ObservationRecorder)
+    recorder.begin_operation.side_effect = begin
+    assembler.capture_recorder = recorder
 
     async def no_eviction(**kwargs):  # type: ignore[no-untyped-def]
         return None
@@ -3481,6 +3504,25 @@ async def test_answered_latest_user_is_summarized_not_dropped(tmp_path: Path) ->
     assert rendered.count("answered request") == 1
     assert "completed answer" in rendered
     assert "later background update" in rendered
+    await assembler.assemble_context()
+    # test-contract: seam a covered source row yields an exclusion count at assembly
+    assert any(call.args[0].trigger is Decision.EXCLUDED_SUPERSEDED
+               and call.args[0].after == 2
+               for call in operations[Kind.CONTEXT].decision.call_args_list)
+    marker = next(entry for entry in branch_entries(store) if entry.type == 'compaction')
+    compaction = operations[Kind.COMPACTION]
+    # test-contract: seam the recorder receives exact typed source and target refs
+    assert [call.args[0] for call in compaction.link.call_args_list] == [
+        LinkFact('source', f'seq-{first.seq}-{last.seq}'),
+        LinkFact('target', marker.id),
+    ]
+    cache_break = compaction.decision.call_args.args[0]
+    assert cache_break == DecisionFact(Decision.CACHE_BREAK, cache_break.before, context.token_count)
+    phase = compaction.phase.call_args.args[0]
+    # test-contract: seam the compaction lifecycle times the actual execution
+    assert phase.name == 'execute'
+    # test-contract: seam the lifecycle terminal is a compaction outcome, not an effect
+    compaction.finish.assert_called_once_with(OperationOutcome(Kind.COMPACTION, Result.SUCCESS, context.token_count))
 
 
 @pytest.mark.asyncio
@@ -4157,3 +4199,77 @@ def test_persisted_reasoning_receipts_do_not_raise_the_eviction_floor() -> None:
         assert result.reached_target is True
         assert result.tokens_after <= 1
         records = list(zip(result.source_seqs, result.messages, strict=True))
+
+
+@pytest.mark.platform
+@pytest.mark.asyncio
+async def test_context_eviction_source_mirror(tmp_path):
+    from tests.support.owned import hang_guard
+    from tests.telemetry.test_capture_v2 import _capture_env
+    from zeta.telemetry.attempt_output import _WRITER
+    from zeta.telemetry.receiver.reader import iter_operations
+
+    with _capture_env(tmp_path, use_default_socket=True) as env:
+        (env.telemetry_dir / 'home-id').write_text('a' * 32 + '\n')
+        store = ConversationStore(tmp_path / 'store')
+        try:
+            store.append_message(text(MessageRole.USER, 'old request'))
+            assembler = ContextAssembler(store, token_budget=1000, retained_tail=8)
+            assembler.capture_recorder = env.recorder
+            await assembler.assemble_context()
+            for message in tool_pair('read', 'old-read', 'old output\n' * 3000):
+                store.append_message(message)
+            store.append_message(text(MessageRole.USER, 'latest request'))
+            for message in tool_pair('read', 'read-latest', 'output\n' * 3000):
+                store.append_message(message)
+            store.append_message(text(MessageRole.ASSISTANT, 'done'))
+            context = await assembler.assemble_context(force=True, bypass_eviction_hysteresis=True)
+            assert context.compacted
+            marker, = [entry for entry in branch_entries(store) if entry.type == 'compaction']
+            await asyncio.to_thread(lambda: _WRITER.submit(lambda: None).result(hang_guard()))
+            rows = await asyncio.to_thread(iter_operations, env.home, env.owner)
+            assembly = [row for row in rows if row['operation_kind'] == 'context']
+            assert {'compaction_skipped', 'compaction_required', 'included'} <= {
+                entry['subtype'] for row in assembly for entry in row['records']
+            }
+            compact, = [row for row in rows if row['operation_kind'] == 'compaction']
+            assert compact['terminal_kind'] == 'success'
+            facts = compact['records']
+            assert {'eviction_marker', 'cache_break'} <= {fact['subtype'] for fact in facts}
+            links = {fact['scalar']['kind']: fact['scalar']['identity'] for fact in facts if fact['record_kind'] == 'link'}
+            start, end = (marker.data[key] for key in ('source_seq_start', 'source_seq_end'))
+            assert links == {'source': f'seq-{start}-{end}', 'target': marker.id}
+        finally:
+            store.close()
+
+
+@pytest.mark.platform
+@pytest.mark.asyncio
+async def test_tool_fit_source_mirror(tmp_path):
+    from tests.support.owned import hang_guard
+    from tests.telemetry.test_capture_v2 import _capture_env
+    from zeta.telemetry.attempt_output import _WRITER
+    from zeta.telemetry.receiver.reader import iter_operations
+
+    with _capture_env(tmp_path, use_default_socket=True) as env:
+        (env.telemetry_dir / 'home-id').write_text('a' * 32 + '\n')
+        store = ConversationStore(tmp_path / 'store')
+        try:
+            store.append_message(text(MessageRole.USER, 'old request'))
+            for message in tool_pair('bash', 'oversize-result', 'x' * 4000):
+                store.append_message(message)
+            assembler = ContextAssembler(store, token_budget=240, retained_tail=8)
+            assembler.capture_recorder = env.recorder
+            context = await assembler.assemble_context(emergency=True)
+            assert context.token_count <= 240
+            assert len(context.messages[-1].tool_result.content) < 4000
+            await asyncio.to_thread(lambda: _WRITER.submit(lambda: None).result(hang_guard()))
+            rows = await asyncio.to_thread(iter_operations, env.home, env.owner)
+            decisions = {r['subtype']: r['scalar'] for row in rows for r in row['records']
+                         if r['record_kind'] == 'decision'}
+            required = decisions['compaction_required']
+            fit = decisions['tool_result_truncated']
+            assert fit['before'] == required['before'] > required['after'] == 240
+            assert fit['after'] == context.token_count
+        finally:
+            store.close()

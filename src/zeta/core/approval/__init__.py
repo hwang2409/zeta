@@ -22,8 +22,8 @@ from ...protocol.types import (
     ToolUseContent,
 )
 from ...runtime._async_close import task_is_cancelling
-from ..bash_commands import _bash_subjects
 from ..store import ConversationStore
+from ._bash import decide_bash_command
 from ._path import (
     ApprovedCwdExecution,
     ApprovedExecution,
@@ -33,6 +33,7 @@ from ._path import (
     _canonical_path,
     _match_path_pattern,
 )
+from ._poll import _poll_approval_resolution
 from ._rule import ApprovalRule, exact_pattern, parse_approval_rule
 from ._sessions_guard import (
     SESSIONS_PROTECTED,
@@ -190,36 +191,6 @@ class _AbortSignal(Protocol):
     async def wait(self) -> None: ...
 
 
-async def _poll_approval_resolution(
-    abort_signal: _AbortSignal,
-    *,
-    current: Callable[[], Awaitable[tuple[bool, ApprovalDecision | None]]],
-    abort_or_winner: Callable[[], Awaitable[ApprovalDecision | None]],
-) -> ApprovalDecision | None:
-    while True:
-        resolved, decision = await current()
-        if resolved:
-            return decision
-        if abort_signal.is_set():
-            return await abort_or_winner()
-        abort_task = asyncio.create_task(abort_signal.wait())
-        poll_task = asyncio.create_task(asyncio.sleep(0.05))
-        try:
-            done, pending = await asyncio.wait(
-                {abort_task, poll_task},
-                return_when=asyncio.FIRST_COMPLETED,
-            )
-        except asyncio.CancelledError:
-            abort_task.cancel()
-            poll_task.cancel()
-            await asyncio.gather(abort_task, poll_task, return_exceptions=True)
-            raise
-        for task in pending:
-            task.cancel()
-        await asyncio.gather(*pending, return_exceptions=True)
-        if abort_task in done:
-            return await abort_or_winner()
-
 
 class ApprovalAbortPolicy(Protocol):
     """Interface shared by top-level and delegated approval policies."""
@@ -305,7 +276,7 @@ class ApprovalPolicy(ApprovalAbortPolicy):
         self._authorizing: dict[ApprovalKey, ToolCall] = {}
         self._execution: dict[str, ApprovedExecution] = {}
         self._denial_reasons: dict[ApprovalKey, str] = {}
-
+        self.capture_recorder = None
     def bind_store(self, store: ConversationStore) -> None:
         self._store = store
 
@@ -521,12 +492,15 @@ class ApprovalPolicy(ApprovalAbortPolicy):
         """Loud configuration notices for rejected rules."""
 
         return tuple(self._notices)
+    def _observed_decision(self, trigger, value, call_id=None, *, binding='none', scoped=False):
+        from ._facts import approval_fact
+        return approval_fact(self, trigger, value, call_id, binding=binding, scoped=scoped)
 
     def decide(self, capability: ApprovalCapability) -> ApprovalDecision:
         """Match one registry-resolved capability against parsed rules."""
 
         if self._mutates_sessions(capability):
-            return ApprovalDecision.DENY
+            return self._observed_decision("sessions_protected", ApprovalDecision.DENY, binding=str(capability.binding))
         if capability.tool == "bash" or isinstance(capability.subject_value, BashApprovalBatch):
             decision, _ = self._decide_bash(capability)
             return decision
@@ -536,13 +510,19 @@ class ApprovalPolicy(ApprovalAbortPolicy):
                 capability, rule_cwd=cwd, target_cwd=cwd, preserve_raw_restrictions=True
             )
             return decision
-        if self._matches(self._always_deny, capability, unreadable=True):
-            return ApprovalDecision.DENY
-        if self._matches(self._always_ask, capability, unreadable=True):
-            return ApprovalDecision.ASK
-        if self._matches(self.always_allow, capability, unreadable=False):
-            return ApprovalDecision.ALLOW
-        return self.default
+        return self._decide_rule(capability)
+
+    def _decide_rule(self, capability: ApprovalCapability) -> ApprovalDecision:
+        binding = str(capability.binding)
+        for rules, trigger, value in (
+            (self._always_deny, "deny_rule", ApprovalDecision.DENY),
+            (self._always_ask, "ask_rule", ApprovalDecision.ASK),
+            (self._always_allow, "allow_rule", ApprovalDecision.ALLOW),
+            (self._session_allow, "session_grant", ApprovalDecision.ALLOW),
+        ):
+            if rule := self._matching_rule(rules, capability, unreadable=value is not ApprovalDecision.ALLOW):
+                return self._observed_decision(trigger, value, binding=binding, scoped=rule.pattern is not None)
+        return self._observed_decision("default_policy", self.default, binding=binding)
 
     async def explicit_deny(
         self, capability: ApprovalCapability, *,
@@ -554,10 +534,9 @@ class ApprovalPolicy(ApprovalAbortPolicy):
                 capability, None if delegated_cwd is None else delegated_cwd[1]()
             )
         ):
-            return Authorization(ApprovalDecision.DENY, reason=SESSIONS_PROTECTED)
+            return Authorization(self._observed_decision("sessions_protected", ApprovalDecision.DENY, binding=str(capability.binding)), reason=SESSIONS_PROTECTED)
         denied = await self._matches_deny_rule(capability, delegated_cwd)
         return Authorization(ApprovalDecision.DENY) if denied else None
-
     async def _matches_deny_rule(
         self, capability: ApprovalCapability,
         delegated_cwd: tuple[str, Callable[[], str]] | None,
@@ -580,8 +559,7 @@ class ApprovalPolicy(ApprovalAbortPolicy):
                 return decision is ApprovalDecision.DENY
 
             return await asyncio.to_thread(match_path)
-        return self._matches(self._always_deny, capability, unreadable=True)
-
+        return self._matching_rule(self._always_deny, capability, unreadable=True) is not None
     def _evaluate_capability(
         self,
         capability: ApprovalCapability,
@@ -589,9 +567,10 @@ class ApprovalPolicy(ApprovalAbortPolicy):
         target_cwd: str | None,
         delegated: bool,
     ) -> Authorization:
-        if self._mutates_sessions(capability, target_cwd if delegated else None):
-            return Authorization(ApprovalDecision.DENY, reason=SESSIONS_PROTECTED)
         kind = str(capability.binding)
+        if self._mutates_sessions(capability, target_cwd if delegated else None):
+            return Authorization(self._observed_decision("sessions_protected", ApprovalDecision.DENY, binding=kind),
+                                 reason=SESSIONS_PROTECTED)
         if kind == "path":
             decision, target, scoped = self._decide_path(
                 capability, rule_cwd=rule_cwd, target_cwd=target_cwd,
@@ -603,18 +582,24 @@ class ApprovalPolicy(ApprovalAbortPolicy):
                         and same_physical_path(rule_cwd, target_cwd))
             if capability.tool == "bash":
                 decision, scoped = self._decide_bash(capability, allow_scoped=same_cwd)
-            elif self._matches(self._always_deny, capability, unreadable=True):
-                return Authorization(ApprovalDecision.DENY)
-            elif self._matches(self._always_ask, capability, unreadable=True):
-                decision, scoped = ApprovalDecision.ASK, False
+            elif rule := self._matching_rule(self._always_deny, capability, unreadable=True):
+                return Authorization(self._observed_decision("deny_rule", ApprovalDecision.DENY, binding=kind,
+                                                             scoped=rule.pattern is not None))
+            elif rule := self._matching_rule(self._always_ask, capability, unreadable=True):
+                decision = self._observed_decision("ask_rule", ApprovalDecision.ASK, binding=kind,
+                                                   scoped=rule.pattern is not None)
+                scoped = False
             else:
                 matching = [
                     rule for rule in self.always_allow
                     if (rule.pattern is None or same_cwd)
-                    and self._matches(frozenset({rule}), capability, unreadable=False)
+                    and self._matching_rule(frozenset({rule}), capability, unreadable=False)
                 ]
                 decision = ApprovalDecision.ALLOW if matching else self.default
                 scoped = bool(matching) and all(rule.pattern is not None for rule in matching)
+                trigger = ("default_policy" if not matching else "allow_rule"
+                           if any(rule in self._always_allow for rule in matching) else "session_grant")
+                self._observed_decision(trigger, decision, binding=kind, scoped=scoped)
             target = os.path.realpath(target_cwd) if target_cwd is not None else None
             bind = _bind_approved_cwd
         else:
@@ -628,7 +613,6 @@ class ApprovalPolicy(ApprovalAbortPolicy):
                 return Authorization(ApprovalDecision.DENY, reason=reason)
             return Authorization(decision, binding)
         return Authorization(decision)
-
     async def authorize_capability(
         self,
         tool_call: ToolCall,
@@ -691,6 +675,7 @@ class ApprovalPolicy(ApprovalAbortPolicy):
         """Decide once for both callers; report whether the allow needs cwd binding."""
 
         fallback = ApprovalDecision.ASK if deny_only else self.default
+        binding = str(capability.binding)
         deny, ask, allow = (
             {
                 rule.pattern
@@ -708,8 +693,8 @@ class ApprovalPolicy(ApprovalAbortPolicy):
         if isinstance(value, BashApprovalBatch):
             decision, scoped = ApprovalDecision.ALLOW, False
             for command in value.commands:
-                span_decision, span_scoped = self._decide_bash_command(
-                    command or None, deny, ask, allow, allow_scoped=allow_scoped, fallback=fallback,
+                span_decision, span_scoped = decide_bash_command(
+                    self, command or None, deny, ask, allow, allow_scoped=allow_scoped, fallback=fallback, binding=binding, deny_only=deny_only,
                 )
                 if span_decision is ApprovalDecision.DENY:
                     return ApprovalDecision.DENY, False
@@ -719,50 +704,9 @@ class ApprovalPolicy(ApprovalAbortPolicy):
             return decision, scoped
         # Legacy cmd alone has no canonical approval subject.
         command = value if isinstance(value, str) and value else None
-        return self._decide_bash_command(
-            command, deny, ask, allow, allow_scoped=allow_scoped, fallback=fallback,
+        return decide_bash_command(
+            self, command, deny, ask, allow, allow_scoped=allow_scoped, fallback=fallback, binding=binding, deny_only=deny_only,
         )
-
-    def _decide_bash_command(
-        self,
-        command: str | None,
-        deny: set[str | None],
-        ask: set[str | None],
-        allow: set[str | None],
-        *,
-        allow_scoped: bool,
-        fallback: ApprovalDecision,
-    ) -> tuple[ApprovalDecision, bool]:
-        if not (deny or ask or allow):
-            return fallback, False
-        subjects, allow_subjects, opaque = (
-            _bash_subjects(command, restrictive=bool(deny or ask))
-            if command is not None else (set(), [], False)
-        )
-        for patterns, decision in ((deny, ApprovalDecision.DENY), (ask, ApprovalDecision.ASK)):
-            if not patterns:
-                continue
-            if None in patterns or command is None:
-                return decision, False
-            # fnmatchcase uses atomic groups between stars, so a fixed rule scans subjects
-            # without combinatorial backtracking. Keep the original 1a glob semantics.
-            if any(
-                fnmatch.fnmatchcase(subject, pattern)
-                for pattern in patterns if pattern is not None
-                for subject in subjects
-            ):
-                return decision, False
-        if opaque:
-            # A deny or ask rule may match a command the text hides, so no allow applies.
-            return _stricter_than_ask(fallback), False
-        if None in allow:
-            return ApprovalDecision.ALLOW, False
-        if allow_scoped and allow and allow_subjects and all(
-            any(fnmatch.fnmatchcase(subject, pattern) for pattern in allow if pattern is not None)
-            for subject in allow_subjects
-        ):
-            return ApprovalDecision.ALLOW, True
-        return fallback, False
 
     def _decide_path(
         self,
@@ -786,6 +730,7 @@ class ApprovalPolicy(ApprovalAbortPolicy):
             (self.always_allow, ApprovalDecision.ALLOW),
         )
         fallback = ApprovalDecision.ASK if deny_only else self.default
+
         for rules, decision in tiers[:1] if deny_only else tiers:
             result = self._match_path_tier(
                 rules,
@@ -798,9 +743,17 @@ class ApprovalPolicy(ApprovalAbortPolicy):
             if result is not None:
                 if result[0] is None:
                     # An unresolvable rule could have matched; never answer looser than default.
-                    return _stricter_than_ask(fallback), target, False
+                    return self._observed_decision("policy_refused", _stricter_than_ask(fallback), binding='path'), target, False
+                trigger = {ApprovalDecision.DENY: "deny_rule", ApprovalDecision.ASK: "ask_rule",
+                           ApprovalDecision.ALLOW: "allow_rule"}[decision]
+                matched = result[2]
+                assert matched is not None
+                if decision is ApprovalDecision.ALLOW and matched in self._session_allow and matched not in self._always_allow:
+                    trigger = "session_grant"
+                self._observed_decision(trigger, result[0], binding='path', scoped=matched.pattern is not None)
                 return result[0], target, result[1]
-        return (fallback if target is not None else _stricter_than_ask(fallback)), target, False
+        value = fallback if target is not None else _stricter_than_ask(fallback)
+        return (value if deny_only else self._observed_decision("default_policy", value, binding='path')), target, False
 
     @staticmethod
     def _match_path_tier(
@@ -811,8 +764,8 @@ class ApprovalPolicy(ApprovalAbortPolicy):
         target: str | None,
         rule_cwd: str | None,
         raw: str | None,
-    ) -> tuple[ApprovalDecision | None, bool] | None:
-        """Return the tier's decision, `(None, False)` when only an unresolvable rule could match."""
+    ) -> tuple[ApprovalDecision | None, bool, ApprovalRule | None] | None:
+        """Return the tier's decision, execution scope, and precisely matched rule."""
         restrictive = decision is not ApprovalDecision.ALLOW
         unsafe = False
         for rule in sorted(rules, key=lambda candidate: candidate.pattern is not None):
@@ -821,25 +774,22 @@ class ApprovalPolicy(ApprovalAbortPolicy):
             ):
                 continue
             if rule.pattern is None:
-                return (decision if restrictive or target is not None else ApprovalDecision.ASK), False
+                return (decision if restrictive or target is not None else ApprovalDecision.ASK), False, rule
             matches = _match_path_pattern(rule.pattern, target, rule_cwd, raw, restrictive)
             if matches is None:
                 unsafe = True
             elif matches:
-                return decision, not restrictive
-        return (None, False) if unsafe else None
+                return decision, not restrictive, rule
+        return (None, False, None) if unsafe else None
 
     @staticmethod
-    def _matches(
+    def _matching_rule(
         rules: frozenset[ApprovalRule],
         capability: ApprovalCapability,
         *,
         unreadable: bool,
-    ) -> bool:
-        """Report whether one rule tier matches resolved authorization facts."""
-
-        if not rules:
-            return False
+    ) -> ApprovalRule | None:
+        """Return the rule that matched resolved authorization facts."""
         value = capability.subject_value
         for rule in rules:
             if rule.tool != capability.tool or (
@@ -847,13 +797,13 @@ class ApprovalPolicy(ApprovalAbortPolicy):
             ):
                 continue
             if rule.pattern is None:
-                return True
+                return rule
             if isinstance(value, str):
                 if fnmatch.fnmatchcase(value, rule.pattern):
-                    return True
+                    return rule
             elif unreadable:
-                return True
-        return False
+                return rule
+        return None
 
     async def pending_requests(self) -> list[ApprovalRequest]:
         """Return strict pending state for decisions and server actions."""
@@ -1224,7 +1174,10 @@ class ApprovalPolicy(ApprovalAbortPolicy):
             state = store.approval_state_now(tool_call.id)
             if (state is None and authorization.decision is ApprovalDecision.ASK
                     and self._retained(key) is authorization):
-                return self._bound_request(key, tool_call, action=capability.action, label=label)
+                request = self._bound_request(key, tool_call, action=capability.action, label=label)
+                self._observed_decision("publish", ApprovalDecision.ASK, request.request_id,
+                                        binding=str(capability.binding), scoped=None)
+                return request
         if state is not None and state[0] != tool_call:
             raise ValueError(f"approval request tool call mismatch: {tool_call.id}")
         return None
@@ -1391,7 +1344,7 @@ class ApprovalPolicy(ApprovalAbortPolicy):
         current_decision: Callable[[str], ApprovalDecision | None],
     ) -> ApprovalDecision | None:
         if self.asks_deny:
-            return ApprovalDecision.DENY
+            return self._observed_decision("headless_ask_denied", ApprovalDecision.DENY, request.request_id)
         request_id = request.request_id
         delegated = isinstance(key, tuple)
 
@@ -1425,8 +1378,12 @@ class ApprovalPolicy(ApprovalAbortPolicy):
                 self.register_delegated(request, store, child_instance_id=key[0])
             if on_pending is not None:
                 on_pending()
-            return await _poll_approval_resolution(
-                abort_signal, current=current, abort_or_winner=abort_or_winner,
+            from ._facts import observe_wait
+
+            return await observe_wait(
+                self, request_id,
+                lambda settle: _poll_approval_resolution(abort_signal, current=current, abort_or_winner=settle),
+                abort_or_winner,
             )
         except Exception:
             # A publisher can raise after the durable request was written.
@@ -1439,7 +1396,6 @@ class ApprovalPolicy(ApprovalAbortPolicy):
         return str(capability.binding) == "path" or (
             isinstance(key, tuple) and str(capability.binding) == "cwd"
         )
-
     def _has_ask_binding(self, key: ApprovalKey) -> bool:
         retained = self._retained(key)
         return (retained is not None and retained.decision is ApprovalDecision.ASK
@@ -1452,14 +1408,18 @@ class ApprovalPolicy(ApprovalAbortPolicy):
     def finish_approval(
         self, key: ApprovalKey, capability: ApprovalCapability, token: str | None,
     ) -> ApprovalDecision:
+        call_id = key[1] if isinstance(key, tuple) else key
         if self._binding_required(key, capability) and not self._has_ask_binding(key):
             self._denial_reasons[key] = _BINDING_UNAVAILABLE
-            return ApprovalDecision.DENY
+            return self._observed_decision("binding_unavailable", ApprovalDecision.DENY, call_id,
+                                           binding=str(capability.binding))
         retained = self._retained(key)
         self._pending.pop(key, None)
         if retained is not None:
             self._publish_execution(token, retained.execution)
-        return ApprovalDecision.ALLOW
+        return self._observed_decision("accepted", ApprovalDecision.ALLOW, call_id,
+                                       binding=str(capability.binding),
+                                       scoped=None)
 
     def forget_ephemeral(self, request_id: str) -> None:
         """Remove one non-durable approval after its owner finishes."""

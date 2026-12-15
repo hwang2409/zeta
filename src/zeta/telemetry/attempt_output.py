@@ -33,6 +33,7 @@ from .spool import CAPTURE_SOCKET_NAME
 
 if TYPE_CHECKING:
     from ..core.checkpoints import ConversationEntry
+    from .operation import OperationHandle
 
 TELEMETRY_RECORD_PREFIX_BYTES = 64 * 1024
 _BATCH_BYTES = 2 * TELEMETRY_RECORD_PREFIX_BYTES
@@ -41,6 +42,42 @@ _ACTIVE = threading.BoundedSemaphore(16)
 _RECEIPTS = threading.BoundedSemaphore(32)
 _LINKS = threading.BoundedSemaphore(4)
 _WRITER = ThreadPoolExecutor(max_workers=1, thread_name_prefix="zeta-attempt-output")
+
+
+def _exchange(home: Path, socket_path: Path | None, frame: bytes, *, tries: int) -> str | None:
+    target = socket_path or (home / "telemetry" / CAPTURE_SOCKET_NAME)
+    # A local disconnect can happen after commit but before the receipt.
+    # Repeat exactly the same frame; the receiver checks the ordinal and hash.
+    for _ in range(tries):
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn, capture_address(target) as address:
+                conn.settimeout(5)
+                conn.connect(address)
+                conn.sendall(frame)
+                kind, result = recv_frame(conn)
+            break
+        except (OSError, EOFError):
+            continue
+    else:
+        return "receiver_unavailable"
+    return None if kind is FrameType.COMPLETE else json.loads(result)["reason"]
+
+def _dispatch_fact(run: Callable[..., None], *args: object) -> bool:
+    if not _ACTIVE.acquire(blocking=False):
+        return False
+
+    def write() -> None:
+        try:
+            run(*args)
+        finally:
+            _ACTIVE.release()
+
+    try:
+        _WRITER.submit(write)
+    except RuntimeError:
+        _ACTIVE.release()
+        return False
+    return True
 
 
 @lru_cache(maxsize=1)
@@ -117,6 +154,7 @@ class AttemptOutput:
                  socket_path: Path | None, on_unavailable: Callable[[], None] | None, *,
                  activity: bool = False) -> None:
         self._activity = activity
+        self._operation: OperationHandle | None = None
         self._admitted = _ACTIVE.acquire(blocking=False)
         self._on_unavailable = on_unavailable or outage_counter(home)
         self._home = home
@@ -314,6 +352,9 @@ class AttemptOutput:
         self._scalar_count = 0
         self._channel_overflow = False
 
+    def observe_operation(self, operation: OperationHandle) -> None:
+        self._operation = operation
+
     def finish(self, terminal: str) -> None:
         if self._terminal is not None:
             return
@@ -321,6 +362,13 @@ class AttemptOutput:
             self.reject_record()
             self.discard()
             return
+        if self._operation is not None:
+            from .facts import Kind, OperationOutcome, ProviderTerminal, Result
+
+            result = {'success': Result.SUCCESS, 'cancelled': Result.CANCELLED,
+                      'refused': Result.REFUSED}.get(terminal, Result.FAILED)
+            self._operation.finish(OperationOutcome(Kind.ATTEMPT, result, terminal_code=ProviderTerminal(terminal)))
+            self._operation = None
         self.close_scalar()
         with self._lock:
             self._terminal = terminal
@@ -394,22 +442,7 @@ class AttemptOutput:
             sender_for(self._home).count(reason)
 
     def _exchange(self, frame: bytes) -> str | None:
-        target = self._socket_path or (self._home / "telemetry" / CAPTURE_SOCKET_NAME)
-        # A local disconnect can happen after commit but before the receipt.
-        # Repeat exactly the same frame; the receiver checks the ordinal and hash.
-        for _ in range(2):
-            try:
-                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn, capture_address(target) as address:
-                    conn.settimeout(5)
-                    conn.connect(address)
-                    conn.sendall(frame)
-                    kind, result = recv_frame(conn)
-                break
-            except (OSError, EOFError):
-                continue
-        else:
-            return "receiver_unavailable"
-        return None if kind is FrameType.COMPLETE else json.loads(result)["reason"]
+        return _exchange(self._home, self._socket_path, frame, tries=2)
 
     def _take_batch(self) -> tuple[list[bytes | _Digest], str | None, str | None] | None:
         with self._lock:

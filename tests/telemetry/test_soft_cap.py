@@ -259,6 +259,7 @@ def test_scaled_32mib_normal_path_real_socket_worker_writer_reclaim_checkpoint_a
     owner = _make_owner(home, "session")
     recorder = ObservationRecorder.capture(home, "session")
     assert recorder is not None
+    (tdir / "home-id").write_text(HOME_ID + "\n")
     sock_path = short_socket_path(home, "cap32")
 
     snapshots: list[CapacitySnapshot] = []
@@ -439,6 +440,16 @@ def test_scaled_32mib_normal_path_real_socket_worker_writer_reclaim_checkpoint_a
                 assert db.execute(
                     "SELECT count(*) FROM content_attempts WHERE attempt_id='att-refused-1mib'",
                 ).fetchone()[0] == 0
+        from zeta.telemetry.owner import HomeOwner
+
+        reclaim = [row for row in reader.iter_operations(home, HomeOwner(HOME_ID))
+                   if row['operation_kind'] == 'reclaim']
+        decisions = [record['scalar'] for row in reclaim for record in row['records']
+                     if record['record_kind'] == 'decision']
+        triggers = [entry['trigger'] for entry in decisions]
+        assert triggers.index('capacity_refused') < triggers.index('reclaim') < triggers.index('resume')
+        assert any(entry['trigger'] == 'checkpoint' and entry['before'] is not None for entry in decisions)
+        assert next(entry['after'] for entry in decisions if entry['trigger'] == 'resume') < low
     finally:
         release_pinned.set()
         release_reclaim.set()
@@ -755,8 +766,10 @@ def test_restart_above_cap_refuses_until_reclaim_below_low_water(tmp_path: Path)
 
 
 @pytest.mark.platform
-def test_pinned_reader_warning_exceeding_allowance_and_recovery(tmp_path: Path) -> None:
+def test_pinned_reader_warning_exceeding_allowance_and_recovery(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Real pinned reader makes checkpoint busy -> pinned_reader warning, stays refused past allowance, then recovers."""
+    from zeta.telemetry.owner import HomeOwner
+
     home = tmp_path / "home"
     tdir = home / "telemetry"
     tdir.mkdir(parents=True, mode=0o700)
@@ -764,6 +777,7 @@ def test_pinned_reader_warning_exceeding_allowance_and_recovery(tmp_path: Path) 
     owner = _make_owner(home, "session")
     recorder = ObservationRecorder.capture(home, "session")
     assert recorder is not None
+    (tdir / "home-id").write_text(HOME_ID + "\n")
     sock_path = short_socket_path(home, "pin")
 
     cap = 1 << 20
@@ -771,7 +785,14 @@ def test_pinned_reader_warning_exceeding_allowance_and_recovery(tmp_path: Path) 
 
     writer = store.Writer(database_path(home), max_bytes=cap, sample_interval=0.05)
     writer.start()
+    fact_frames = []
+
+    def track_fact_frame(_connection, packet):
+        fact_frames.append(packet)
+
     server = CaptureServer(tdir, writer, home=home, socket_path=sock_path)
+    # test-contract: seam watch raw fact frames on the receiver socket; local writer facts bypass it.
+    monkeypatch.setattr(server, '_serve_facts', track_fact_frame)
     server.start()
     writer.start_capacity_timer()
     pin_spool = tdir / "capture-stage-overshootpin.enc"
@@ -803,6 +824,15 @@ def test_pinned_reader_warning_exceeding_allowance_and_recovery(tmp_path: Path) 
             warned = writer.capacity.snapshot()
             assert warned.capacity_state == CapacityState.RECLAIM_STALLED
             assert warned.warning_since_ns is not None
+            refused = recorder.begin_final_body(
+                owner, "pin-refused", BytesBodyRef(b"blocked"),
+                _facts(7, group_id="pin-refused"), socket_path=sock_path,
+            ).wait(timeout=hang_guard(20))
+            assert refused.status == "capacity_refused"
+            refusal, = [record['scalar'] for row in reader.iter_operations(home, HomeOwner(HOME_ID))
+                        if row['operation_kind'] == 'reclaim' for record in row['records']
+                        if record['subtype'] == 'capacity_refused']
+            assert refusal['before'] <= cap < refusal['after']
 
             # Grow past cap + normal_overshoot_bytes while pinned_reader is active -> stays pinned_reader (NOT normal_path_overshoot)!
             fd2 = os.open(pin_spool, os.O_WRONLY | os.O_APPEND)
@@ -830,11 +860,21 @@ def test_pinned_reader_warning_exceeding_allowance_and_recovery(tmp_path: Path) 
         assert recovered.capacity_warning is None
         assert recovered.warning_since_ns is None
         assert recovered.peak_bytes is None
+        # Closing joins the writer, including its final capacity observation.
     finally:
         writer.stop_capacity_timer()
         server.close()
         writer.close()
 
+
+    reclaim = [row for row in reader.iter_operations(home, HomeOwner(HOME_ID)) if row['operation_kind'] == 'reclaim']
+    stages = [(record['scalar'], row['terminal_kind']) for row in reclaim for record in row['records']
+              if record['record_kind'] == 'decision']
+    busy = [detail for detail, result in stages if detail['trigger'] == 'checkpoint_busy' and result == 'refused']
+    stalled = [detail for detail, result in stages if detail['trigger'] == 'stall' and result == 'success']
+    assert busy and all(d['before'] is not None and d['after'] is not None for d in busy)
+    assert stalled and all(d['after'] is not None for d in stalled)
+    assert fact_frames == []
 
 @pytest.mark.platform
 def test_schema_or_page_size_change_warning_and_recovery(tmp_path: Path) -> None:
@@ -1039,3 +1079,71 @@ def test_owner_deletion_queued_behind_admitted_commit_purges_before_resume(tmp_p
         writer.stop_capacity_timer()
         server.close()
         writer.close()
+
+
+@pytest.mark.platform
+@pytest.mark.parametrize('deny_checkpoint', [False, True])
+def test_reclaim_quantities_at_receiver(tmp_path, deny_checkpoint):
+    from zeta.telemetry.owner import HomeOwner
+
+    home = tmp_path / 'home'
+    path = database_path(home)
+    path.parent.mkdir(parents=True, mode=0o700)
+    initialized = store.Writer(path)
+    initialized.start()
+    initialized.close()
+    path.with_name('home-id').write_text(HOME_ID + '\n')
+    writer = store.Writer(path, max_bytes=128 << 10)
+    with closing(store._connect(path)) as db:
+        # No writer thread is active. Drive one real maintenance cut on this connection.
+        writer._connection = db
+        writer._incremental = db.execute('PRAGMA auto_vacuum').fetchone()[0] == 2
+        assert writer._incremental
+        with db:
+            db.executemany('''INSERT INTO spans (trace_id, span_id, operation, kind, start_ns, end_ns,
+                            duration_ns, status, service_version, scope_version)
+                            VALUES (zeroblob(16), ?, 'chat', 0, 0, 0, 0, 'ok', ?, 'test')''',
+                           [(i.to_bytes(8, 'big'), 'x' * 8192) for i in range(12)])
+        rows_before = db.execute('SELECT count(*) FROM spans').fetchone()[0]
+        before = measure_retained_files(path, None).used_bytes
+        assert writer.capacity.sample('reclaim').used_bytes == before
+        assert writer.capacity.begin_reclaim().capacity_state == CapacityState.RECLAIMING
+        page_counts = []
+        checkpoint = writer._checkpoint_and_vacuum
+
+        def observe_checkpoint():
+            page_counts.append(db.execute('PRAGMA page_count').fetchone()[0])
+            if deny_checkpoint:
+                def authorize(action, argument, *_):
+                    return sqlite3.SQLITE_DENY if action == sqlite3.SQLITE_PRAGMA and argument == 'wal_checkpoint' else sqlite3.SQLITE_OK
+
+                db.set_authorizer(authorize)
+            try:
+                return checkpoint()
+            finally:
+                db.set_authorizer(None)
+                page_counts.append(db.execute('PRAGMA page_count').fetchone()[0])
+                measured_after.append(measure_retained_files(path, None).used_bytes)
+
+        measured_after = []
+        writer._checkpoint_and_vacuum = observe_checkpoint
+        if deny_checkpoint:
+            with pytest.raises(sqlite3.DatabaseError, match='not authorized') as error:
+                writer._size_step(before, 128 << 10)
+            assert error.value.sqlite_errorcode == sqlite3.SQLITE_AUTH
+        else:
+            deleted, _ = writer._size_step(before, 128 << 10)
+            assert deleted == rows_before
+        remaining = db.execute('SELECT count(*) FROM spans').fetchone()[0]
+        assert remaining == 0
+        reclaim, = [row for row in reader.iter_operations(home, HomeOwner(HOME_ID)) if row['operation_kind'] == 'reclaim']
+        detail, = [r['scalar'] for r in reclaim['records'] if r['subtype'] == 'checkpoint']
+        assert detail['deleted_rows'] == rows_before - remaining
+        assert detail['before'] == before
+        if deny_checkpoint:
+            assert reclaim['terminal_kind'] == 'failed'
+            assert detail['after'] is None and detail['reclaimed_pages'] is None
+        else:
+            assert reclaim['terminal_kind'] == 'success'
+            assert detail['after'] == measured_after[0] < before
+            assert detail['reclaimed_pages'] == page_counts[0] - page_counts[1] > 0

@@ -794,3 +794,60 @@ async def test_live_refresh_installs_neon_profile_in_both_agent_schema_views(tmp
     finally:
         await loop.close()
         loop.store.close()
+
+
+@pytest.mark.platform
+@pytest.mark.asyncio
+async def test_live_config_source_mirror(tmp_path, monkeypatch):
+    from tests.support.owned import hang_guard
+    from tests.telemetry.test_capture_v2 import _capture_env
+    from zeta.telemetry.attempt_output import _WRITER
+    from zeta.telemetry.receiver.reader import iter_operations
+    from zeta.telemetry.redaction import canonicalize
+
+    with _capture_env(tmp_path, use_default_socket=True) as env:
+        (env.telemetry_dir / 'home-id').write_text('a' * 32 + '\n')
+        loop, home, _ = _loop(tmp_path)
+        try:
+            loop.capture_recorder = env.recorder
+            _write_skill(home / 'skills' / 'added.md', 'added')
+            _write_agent(home / 'agents' / 'specialist.md', 'specialist', 'local agent')
+            await _refresh(loop)
+            await _refresh(loop)  # No publication on the unchanged scan.
+            await asyncio.to_thread(lambda: _WRITER.submit(lambda: None).result(hang_guard()))
+            row, = [row for row in await asyncio.to_thread(iter_operations, env.home, env.owner)
+                    if row['operation_kind'] == 'session']
+            assert row['terminal_kind'] == 'success'
+            actual = {record['scalar']['dimension']: record['scalar']['value']
+                      for record in row['records'] if record['record_kind'] == 'version'}
+            installed = {
+                'agent_catalog': loop.agent_catalog.to_snapshot(),
+                'skill_catalog': loop.tool_registry.skill_catalog.to_snapshot(),
+                'tool_schema': loop.tool_schemas,
+            }
+            assert actual == {key: canonicalize(value).hash.removeprefix('v2:') for key, value in installed.items()}
+            watcher = loop._live_config_watcher
+            assert watcher is not None
+            manifest = watcher.manifest
+
+            def fail_preparation(_base, *, force):
+                raise OSError('candidate read failed')
+
+            # test-contract: preparation I/O fails before the live commit cut.
+            monkeypatch.setattr(watcher, 'prepare', fail_preparation)
+            with pytest.raises(OSError, match='candidate read failed'):
+                await _refresh(loop)
+            assert watcher.manifest is manifest
+            assert loop.tool_schemas is installed['tool_schema']
+            await asyncio.to_thread(lambda: _WRITER.submit(lambda: None).result(hang_guard()))
+            committed, failed = [entry for entry in await asyncio.to_thread(iter_operations, env.home, env.owner)
+                                 if entry['operation_kind'] == 'session']
+            assert committed == row
+            assert failed['terminal_kind'] == 'failed'
+            assert {record['scalar']['dimension']: (record['scalar']['value'], record['scalar']['reason'])
+                    for record in failed['records'] if record['record_kind'] == 'version'} == {
+                        key: (None, 'unavailable') for key in installed
+                    }
+        finally:
+            loop.store.close()
+            await loop.close()

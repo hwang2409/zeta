@@ -19,6 +19,14 @@ from ..protocol.types import (
     ToolResult,
 )
 from ..telemetry import SpanHandle, Telemetry
+from ..telemetry.facts import (
+    Kind,
+    LinkFact,
+    Operation,
+    OperationOutcome,
+    PhaseFact,
+    Result,
+)
 from ..telemetry.final_body import tool_observation_scope
 from ..telemetry.recorder import Activity
 from .abort import AbortSignal
@@ -246,11 +254,25 @@ async def _traced_execute(
         conversation_id=loop.conversation_id,
     ) as span:
         recorder = loop.capture_recorder
+        operation = recorder.begin_operation(Operation(Kind.TOOL)) if recorder is not None else None
+        if operation is not None:
+            operation.link(LinkFact('tool', tool_call.id))
+        started = operation.offset_ns() if operation is not None else 0
         with Activity(recorder, "native_tool", {
             "call_id": tool_call.id, "name": name, "conversation_id": loop.conversation_id,
         }) as activity, tool_observation_scope(recorder, activity.id, tool_call.id):
             activity.observe("arguments", tool_call.arguments)
-            result = await registry.execute(tool_call, _span=span, **options)
+            try:
+                result = await registry.execute(tool_call, _span=span, **options)
+                outcome = (Result.CANCELLED if result.get('isCanceled') else
+                           Result.FAILED if result.get('isError') else Result.SUCCESS)
+            except BaseException as exc:
+                outcome = Result.CANCELLED if isinstance(exc, asyncio.CancelledError) else Result.FAILED
+                raise
+            finally:
+                if operation is not None:
+                    operation.phase(PhaseFact('execute', started, operation.offset_ns()))
+                    operation.finish(OperationOutcome(Kind.TOOL, outcome))
             activity.tool_result(result)
         if result.get("isError"):
             span.fail(None, code="tool_error")

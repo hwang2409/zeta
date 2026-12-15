@@ -22,6 +22,16 @@ from ..protocol.types import (
     TextContent,
 )
 from ..telemetry import SpanHandle
+from ..telemetry.fact_versions import decision
+from ..telemetry.facts import (
+    Decision,
+    Kind,
+    LinkFact,
+    NotificationKind,
+    Operation,
+    OperationOutcome,
+    Result,
+)
 from .pending_delivery import (
     DeliveryPublications,
     StepDeliveryFlow,
@@ -65,6 +75,18 @@ class AgentNotificationMixin:
         )
         self.step_delivery = flow
 
+    def _delivery_fact(self, trigger: Decision, notification_id: str | None = None,
+                       source_kind: object = None) -> None:
+        kind = None
+        if notification_id is not None:
+            try:
+                kind = NotificationKind(source_kind)
+            except ValueError:
+                kind = NotificationKind.OTHER
+        decision(getattr(self, 'capture_recorder', None), Kind.NOTIFICATION, trigger,
+                 link=LinkFact('notification', notification_id) if notification_id is not None else None,
+                 notification_kind=kind)
+
     def _delivery_publication_events(
         self, publications: object
     ) -> tuple[StreamEvent, ...]:
@@ -85,6 +107,8 @@ class AgentNotificationMixin:
             )
             for notification in publications.notifications
         ]
+        for notification in publications.notifications:
+            self._delivery_fact(Decision.PUBLISH, notification.id, notification.data.get("kind", "agent_completion"))
         prompt = publications.delivered_prompt
         if prompt is not None and self.agent_instance_id is not None:
             events.append(
@@ -109,6 +133,8 @@ class AgentNotificationMixin:
                 inbox_delivery.update(entry.data.get("message_ids", ()))
         publications = await flow.acknowledge_active()
         self._delivering_prompt_id = None
+        for notification in publications.notifications:
+            self._delivery_fact(Decision.ACKNOWLEDGE, notification.id, notification.data.get("kind", "agent_completion"))
         return publications
 
     def _on_step_delivery_edge(self, _source: str) -> None:
@@ -223,6 +249,8 @@ class AgentNotificationMixin:
         turn_id = None
         telemetry = self.telemetry
         turn_span: SpanHandle | None = None
+        turn_operation = None
+        recorder = getattr(self, "capture_recorder", None)
         run_id = self.agent_instance_id
         outcome = "finished"
         failure: object | None = None
@@ -234,6 +262,15 @@ class AgentNotificationMixin:
                 span.fail(failure)
 
         def close_turn(turn_outcome: str, exc: BaseException | None = None) -> None:
+            nonlocal turn_operation
+            if turn_operation is not None:
+                result = {
+                    "finished": Result.SUCCESS, "failed": Result.FAILED, "turn_limit": Result.TURN_LIMIT,
+                    "cancelled": Result.CANCELLED, "redispatched": Result.INTERRUPTED,
+                    "interrupted": Result.INTERRUPTED,
+                }[turn_outcome]
+                turn_operation.finish(OperationOutcome(Kind.TURN, result))
+                turn_operation = None
             if turn_span is not None:
                 settle(turn_span, turn_outcome)
                 turn_span.__exit__(None if exc is None else type(exc), exc, None)
@@ -278,6 +315,10 @@ class AgentNotificationMixin:
                                 notification=notification_turn,
                             )
                             turn_span.__enter__()
+                            if recorder is not None:
+                                turn_operation = recorder.begin_operation(Operation(
+                                    Kind.TURN, turn_id=turn_id, turn_number=event.data.get("turn", 0),
+                                ))
                         elif event.type is StreamEventType.TURN_END and turn_span is not None:
                             turn_span.set_tool_count(tool_count=event.data.get("tool_calls", 0))
                             close_turn("finished")
@@ -376,9 +417,12 @@ class AgentNotificationMixin:
         if flow is None or not flow.has_pending_edge:
             return False
         self._notification_turn_scheduled = True
+        self._delivery_fact(Decision.SCHEDULE)
         return True
 
     def cancel_scheduled_notification_turn(self) -> None:
+        if self._notification_turn_scheduled:
+            self._delivery_fact(Decision.CANCEL)
         self._notification_turn_scheduled = False
 
     def schedule_notification_history_retry(self) -> None:

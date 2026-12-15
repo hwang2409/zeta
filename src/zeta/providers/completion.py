@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import errno
+import math
 import random
 import time
 from collections import deque
@@ -29,6 +30,20 @@ from ..protocol.types import (
     ToolUseContent,
 )
 from ..runtime._async_close import is_control_exception, merge_exception
+from ..telemetry.fact_versions import decision
+from ..telemetry.facts import (
+    Decision,
+    DecisionFact,
+    Kind,
+    LinkFact,
+    Operation,
+    OperationOutcome,
+    PhaseFact,
+    Result,
+    RetryReason,
+    RetryStage,
+    open_provider_code,
+)
 from ..telemetry.final_body import current_logical_call, use_logical_call
 from .must_complete_close import (
     DeadlineClock,
@@ -693,7 +708,7 @@ class CompletionRun(AsyncIterator[StreamEvent]):
             if self._pending_retry is not None:
                 plan = self._pending_retry
                 self._pending_retry = None
-                await self._wait_for_retry(plan.delay)
+                await self._wait_for_retry(plan)
                 self._control.budget.record_retry(plan)
             if self._attempt is None and not self._open_attempt():
                 self._closed = True
@@ -718,6 +733,7 @@ class CompletionRun(AsyncIterator[StreamEvent]):
                 if isinstance(error, asyncio.CancelledError):
                     # the canceller owns the outcome: the finish gate's timeout_at
                     # turns its own cancel into TimeoutError, an outside cancel stays
+                    self._fact(Decision.CANCEL, result=Result.CANCELLED)
                     await self._finish_attempt(error)
                     self._closed = True
                     raise
@@ -765,6 +781,13 @@ class CompletionRun(AsyncIterator[StreamEvent]):
                 self._closed = True
             return event
 
+    def _fact(self, trigger: Decision, *, result: Result = Result.SUCCESS,
+              before: int | None = None, after: int | None = None,
+              on_unavailable: Callable[[], None] | None = None) -> None:
+        if (call := self._logical_call) is not None:
+            decision(call.recorder, Kind.MODEL, trigger, result=result, before=before, after=after,
+                     link=LinkFact('call', call.group_id), socket_path=call.socket_path, on_unavailable=on_unavailable)
+
     def _open_attempt(self) -> bool:
         now = self._clock.now()
         if not self._control.budget.start_attempt(
@@ -772,7 +795,11 @@ class CompletionRun(AsyncIterator[StreamEvent]):
             now,
             is_rate_limit_hold=self._rate_limit_hold,
         ):
+            self._fact(Decision.RETRY_EXHAUSTED, result=Result.REFUSED, before=self._control.budget.attempts)
             return False
+        if (call := self._logical_call) is not None:
+            self._fact(Decision.PROBE_OPENED if self._rate_limit_hold else Decision.ATTEMPT_OPENED,
+                       before=self._control.budget.attempts, on_unavailable=call.open_budget_attempt())
         self._rate_limit_hold = False
         self._attempt_salvaged = False
         with use_logical_call(self._logical_call):
@@ -926,8 +953,12 @@ class CompletionRun(AsyncIterator[StreamEvent]):
         plan = self._control.budget.plan(
             error, self._clock.now(), event_data=event_data
         )
+        if plan is not None and (selected := self._observe_retry(plan, RetryStage.SELECTED)) is not None:
+            selected.finish(OperationOutcome(Kind.MODEL, Result.SUCCESS))
         await self._record_failure_decision(error, will_retry=plan is not None)
         if plan is None:
+            if self._control.budget.exhausted:
+                self._fact(Decision.RETRY_EXHAUSTED, result=Result.REFUSED, before=self._control.budget.attempts)
             if retryable:
                 record_exhausted = getattr(
                     self._adapter, "_record_retry_exhausted", None
@@ -959,6 +990,7 @@ class CompletionRun(AsyncIterator[StreamEvent]):
         if self._emitted:
             if self._logical_call is not None:
                 self._logical_call.note_assistant_reset()
+                self._fact(Decision.RESET)
             self._pending.append(StreamEvent(StreamEventType.ASSISTANT_RESET))
             self._emitted = False
 
@@ -969,11 +1001,41 @@ class CompletionRun(AsyncIterator[StreamEvent]):
             account() if account is not None else None,
         )
 
-    async def _wait_for_retry(self, delay: float) -> None:
-        if self._rate_limit_hold:
-            await self._wait_for_rate_limit_hold(delay)
-            return
-        await self._wait_step(delay)
+    def _observe_retry(self, plan: RetryPlan, stage: RetryStage):
+        call = self._logical_call
+        operation = call.recorder.begin_operation(Operation(Kind.MODEL), socket_path=call.socket_path) if call else None
+        if operation is not None:
+            operation.link(LinkFact('call', call.group_id))
+            trigger = Decision.HOLD if plan.is_rate_limit_hold else Decision.STALL if plan.is_stall else Decision.RETRY
+            try:
+                reason = RetryReason(plan.reason)
+            except ValueError:
+                reason = RetryReason.OTHER
+            milliseconds = plan.delay * 1000
+            if math.isfinite(milliseconds) and 0 <= milliseconds <= 2**31 - 1:
+                operation.decision(DecisionFact(
+                    trigger, retry_reason=reason, delay_ms=round(milliseconds), retry_stage=stage,
+                    provider_code=open_provider_code(plan.reason) if reason is RetryReason.OTHER else None,
+                ))
+        return operation
+
+    async def _wait_for_retry(self, plan: RetryPlan) -> None:
+        operation = self._observe_retry(plan, RetryStage.WAIT)
+        if operation is not None:
+            start = operation.offset_ns()
+        result = Result.SUCCESS
+        try:
+            if self._rate_limit_hold:
+                await self._wait_for_rate_limit_hold(plan.delay)
+            else:
+                await self._wait_step(plan.delay)
+        except BaseException as exc:
+            result = Result.CANCELLED if isinstance(exc, asyncio.CancelledError) else Result.FAILED
+            raise
+        finally:
+            if operation is not None:
+                operation.phase(PhaseFact('wait', start, operation.offset_ns()))
+                operation.finish(OperationOutcome(Kind.MODEL, result))
 
     async def _wait_for_rate_limit_hold(self, delay: float) -> None:
         """Wait out a hold; a re-login wakes it, an account switch ends this run."""
@@ -988,13 +1050,16 @@ class CompletionRun(AsyncIterator[StreamEvent]):
             if account != initial[1]:
                 # this adapter belongs to the old account; the caller redispatches
                 self._closed = True
+                self._fact(Decision.ACCOUNT_SWITCH)
                 raise ProviderAccountSwitched("session account changed during rate-limit hold")
             if credential != initial[0]:
                 # a re-login replaces any token this run refreshed before the hold
                 self._token = None
                 self._refreshed = False
+                self._fact(Decision.RESUME)
                 return
             remaining -= step
+        self._fact(Decision.HOLD_OUTWAITED)
 
     async def _wait_step(self, delay: float) -> None:
         await self._await_step(

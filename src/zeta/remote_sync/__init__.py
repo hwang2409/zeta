@@ -36,9 +36,11 @@ from ..core.session_metadata import SessionMetadata
 from ..core.store import ConversationStore
 from ..core.transcript_recovery import RepairTarget, validate_recovery_records
 from ..locking import shape_lock
-from ..session_incarnation import LOCAL_NAMES, create_incarnation
+from ..session_incarnation import LOCAL_NAMES, create_incarnation, current_owner
 from ..session_retention.pin import RETENTION_PIN_FILENAME
 from ..storage_format import WriterLease, open_writer
+from ..telemetry.fact_versions import publication
+from ..telemetry.facts import Kind, Operation, Result
 from .errors import RemoteSyncError
 from .memory import (
     MemoryTransferResult,
@@ -129,8 +131,10 @@ class LocalTransport:
             if destination.exists()
             else nullcontext()
         )
+        previous = None
         try:
             with lease:
+                previous = current_owner(self.home, session_id)
                 if destination.exists():
                     source_state = _tree_state(snapshot)
                     destination_state = _tree_state(destination)
@@ -149,12 +153,21 @@ class LocalTransport:
                 _map_missing_cwd(staging, self.home / "remote-workspaces" / session_id)
                 create_incarnation(staging)
                 _atomic_replace_directory(staging, destination)
+                installed = current_owner(self.home, session_id)
+                if installed is not None and installed != previous:
+                    publication(self.home, Operation(Kind.PUBLICATION, subject_owner=previous, current_owner=installed),
+                                force=force)
         except SessionInUseError as exc:
+            publication(self.home, Operation(Kind.PUBLICATION), force=force, result=Result.REFUSED)
             raise RemoteSyncError(
                 "remote session is active; stop it before replacement"
             ) from exc
         except SessionError as exc:
+            publication(self.home, Operation(Kind.PUBLICATION, subject_owner=previous), force=force, result=Result.FAILED)
             raise RemoteSyncError(str(exc)) from exc
+        except (OSError, RemoteSyncError):
+            publication(self.home, Operation(Kind.PUBLICATION, subject_owner=previous), force=force, result=Result.FAILED)
+            raise
         return destination
 
     def fetch_session(self, session_id: str, destination: Path) -> Path:
@@ -207,7 +220,7 @@ def resolve_transport(
     if configured is not None:
         if not isinstance(configured, str):
             raise RemoteSyncError(f"remote {target!r} must be an ssh:// URL")
-        transport = SshTransport.from_url(target, configured)
+        transport = SshTransport.from_url(target, configured, local_home=Path(home).expanduser())
         if remote_home is not None:
             transport.remote_home = remote_home
         return transport
@@ -215,7 +228,7 @@ def resolve_transport(
         raise RemoteSyncError(
             "unknown remote URL; configure an alias or pass an SSH host explicitly"
         )
-    return SshTransport(target, remote_home or "~/.zeta", name=target)
+    return SshTransport(target, remote_home or "~/.zeta", name=target, local_home=Path(home).expanduser())
 
 
 def push_session(

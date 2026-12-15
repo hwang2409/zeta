@@ -678,6 +678,7 @@ async def test_child_effect_at_real_spawn_seams(tmp_path, monkeypatch, caplog, m
     from zeta.agent.child_run_owner import ChildControlError
     from zeta.agent.presets import AGENT_PRESETS, GENERAL_PRESET
     from zeta.core.abort import AbortSignal
+    from zeta.core.child_runs import read_child_lifecycle
     from zeta.core.store import ConversationStore
     from zeta.protocol.types import TextContent
     from zeta.runtime.loop import AgentLoop
@@ -709,7 +710,11 @@ async def test_child_effect_at_real_spawn_seams(tmp_path, monkeypatch, caplog, m
         await asyncio.wait_for(asyncio.Future(), hang_guard())
 
     backend = FakeBackend([] if mode == "failed" else [ScriptedTurn(content=[TextContent(secret)])])
-    with _capture_env(tmp_path, use_default_socket=True) as env:
+
+    def seed_home_id(db_path):
+        db_path.with_name("home-id").write_text("a" * 32 + "\n")
+
+    with _capture_env(tmp_path, use_default_socket=True, seed_db=seed_home_id) as env:
         store = ConversationStore(tmp_path / "sessions", cwd=tmp_path)
         loop = AgentLoop(
             backend, store, skill_catalog=SkillCatalog.empty(), skip_mcp_mount=True,
@@ -767,7 +772,10 @@ async def test_child_effect_at_real_spawn_seams(tmp_path, monkeypatch, caplog, m
                     assert result["isError"] is (mode in get_args(e.ChildRefusalClass) or mode in {"failed", "partial"})
                     assert result.get("isCanceled", False) is (mode == "cancelled")
             records = await effect_records(env, "child")
+            operations = await asyncio.to_thread(reader.iter_operations, env.home, env.owner)
+            child_facts = [row for row in operations if row["operation_kind"] == "child"]
             if mode in {"programmatic", "unlinked"}:
+                assert child_facts == []
                 assert records == []
                 assert await effect_records(env, "store") == []
                 return
@@ -775,11 +783,25 @@ async def test_child_effect_at_real_spawn_seams(tmp_path, monkeypatch, caplog, m
             assert all(row["link"] == {"tool_activity_id": LINK.tool_activity_id, "tool_call_id": call.id} for row in records)
             facts = [row["facts"] for row in records]
             if mode in get_args(e.ChildRefusalClass):
+                row, = child_facts
+                assert not store.agent_children()
+                assert row["terminal_kind"] == "refused"
+                assert row["records"][1]["subtype"] == "policy_refused"
+                assert row["records"][1]["scalar"]["child_refusal"] == mode
                 assert facts == [
                     {"kind": "child", "operation": "spawn", "shape": "admission_refusal", "refusal_class": mode},
                     {"terminal": "refused", "refusal_class": mode},
                 ]
                 return
+            spawned, = [row for row in child_facts if row["records"][1]["subtype"] == "accepted"]
+            assert spawned["terminal_kind"] == {
+                "completed": "success", "background": "success", "failed": "failed",
+                "setup_failed": "failed", "cancelled": "cancelled", "setup_cancelled": "cancelled",
+                "partial": "interrupted",
+            }[mode]
+            assert any(item["scalar"] == {"kind": "child", "identity": f"{store.session_id}:1"}
+                       for item in spawned["records"]), spawned["records"]
+            assert any(item["subtype"] == "dispatch" for item in spawned["records"]) is not mode.startswith("setup_")
             assert facts[0] == {"kind": "child", "operation": "spawn", "shape": "submitted_spawn",
                                 "preset": GENERAL_PRESET.name, "background": background,
                                 "model": backend.model, "harness": None, "child_depth": 1}
@@ -794,6 +816,14 @@ async def test_child_effect_at_real_spawn_seams(tmp_path, monkeypatch, caplog, m
                 "setup_cancelled": {"terminal": "cancelled", "child_state": "cancelled"},
                 "partial": {"terminal": "partial", "child_state": "running", "partial_reason": "child_committed_setup_incomplete"},
             }[mode]
+            child_id = f"{store.session_id}:1"
+            lifecycle, _ = read_child_lifecycle(store, store.session_dir.absolute() / "agents" / "1")
+            if mode.startswith("setup_"):
+                assert not store.agent_children()
+            else:
+                assert lifecycle.value["handle"] == child_id
+                if not background and mode != "partial":
+                    assert lifecycle.value["state"] == ("canceled" if mode == "cancelled" else facts[-1]["child_state"])
             assert secret not in str(facts)
             if mode == "completed":
                 await asyncio.to_thread(assert_effect_secret_absent, env, secret, caplog.text)
@@ -1133,6 +1163,8 @@ async def test_cross_module_store_transcript_parity_and_cardinality(tmp_path, mo
                     monkeypatch.setattr(fetch_tool.socket, "getaddrinfo", lambda *args, **kwargs: [
                         (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("192.0.2.1", 0))
                     ])
+                    # This checks cross-module cardinality, not the bounded queue's overflow.
+                    await asyncio.to_thread(lambda: _WRITER.submit(lambda: None).result(hang_guard()))
                     for name, arguments in (
                         ("bash", {"command": "printf ok"}),
                         ("edit", {"path": str(target), "old_string": "before", "new_string": "after"}),

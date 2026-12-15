@@ -13,6 +13,7 @@ from urllib.parse import unquote, urlsplit
 
 from .attempt_output import TELEMETRY_RECORD_PREFIX_BYTES, AttemptOutput
 from .capture_sender import sender_for
+from .facts import ChildRefusalClass
 from .owner import CaptureOwner
 
 EffectTerminal = Literal["success", "refused", "failed", "cancelled", "partial"]
@@ -74,13 +75,6 @@ class ExternalToolEffectSpec:
     tool: str
     generation: int
     request_disposition: Literal["submitted", "refused"]
-
-ChildRefusalClass = Literal[
-    "invalid_prompt", "invalid_description", "model_policy", "plan_mode",
-    "invalid_max_turns", "directory_prepare", "invalid_background",
-    "nesting_limit", "external_harness_selection", "backend_resolution",
-    "held_backend", "mcp_setup",
-]
 
 @dataclass(frozen=True, slots=True)
 class ChildAdmissionRefusalSpec:

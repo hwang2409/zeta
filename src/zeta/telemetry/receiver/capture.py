@@ -46,6 +46,7 @@ from ..encrypted_stage import (
     FaultCallback,
     TransformIntegrityError,
 )
+from ..facts import decode as decode_fact_batch
 from ..health import CapacityState, CaptureMode, CaptureState, _capture_health
 from ..owner import (
     CaptureOwner,
@@ -227,6 +228,7 @@ class CaptureServer:
         try:
             self._writer.capacity.sample("startup")
             self._worker.start()
+            self._writer.record_sandbox_ready()
             self._bind_socket()
         except BaseException:
             with self._lock:
@@ -395,6 +397,24 @@ class CaptureServer:
             },
         )
 
+    def _serve_facts(self, conn: socket.socket, packet: bytes) -> None:
+        if not self._output_admission.acquire(blocking=False):
+            raise ControlRefused("capacity_refused")
+        try:
+            try:
+                batch = decode_fact_batch(packet)
+            except (ValueError, TypeError, KeyError, AttributeError, RecursionError) as exc:
+                raise ControlRefused("content_invalid") from exc
+            if self._fault_hook is not None:
+                self._fault_hook("before_fact_commit", {"operation_id": batch.operation_id})
+            if (reason := self._writer.commit_facts(batch)) is not None:
+                raise ControlRefused(reason)
+            if self._fault_hook is not None:
+                self._fault_hook("after_fact_commit_before_ack", {"operation_id": batch.operation_id})
+        finally:
+            self._output_admission.release()
+        send_json_frame(conn, FrameType.COMPLETE, {})
+
     def _serve_output(self, conn: socket.socket, packet: bytes) -> None:
         if not self._output_admission.acquire(blocking=False):
             raise ControlRefused("capacity_refused")
@@ -505,6 +525,9 @@ class CaptureServer:
             raise ControlRefused("stopping")
         generation = self.generation
         kind, packet = recover(conn, generation, self._writer.capture_control, self._fault_hook)
+        if kind is FrameType.FACT_BATCH:
+            self._serve_facts(conn, packet)
+            return
         if kind is FrameType.OUTPUT_BATCH:
             self._serve_output(conn, packet)
             return
