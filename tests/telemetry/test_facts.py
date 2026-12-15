@@ -1191,3 +1191,48 @@ async def test_context_notification_visibility_at_receiver(source_projection):
         counts = [fact['scalar']['after'] for row in state if row['operation_kind'] == 'context'
                   for fact in row['records'] if fact['subtype'] == trigger]
         assert counts == [len(entry_ids)]
+
+
+@pytest.mark.platform
+async def test_context_assembly_exclusions_at_receiver(source_projection):
+    from tests.test_agent import _task_exit_input
+    from zeta.agent.pending_delivery import StepDeliveryFlow
+    from zeta.core.context import ContextAssembler
+    from zeta.core.store import ConversationStore
+    from zeta.protocol.types import (
+        Message,
+        MessageOrigin,
+        MessageRole,
+        TextContent,
+        with_message_origin,
+    )
+    from zeta.storage_format import advance
+
+    recorder, rows = source_projection
+    advance(recorder.home, expected_epoch=0)
+    with ConversationStore(recorder.home / 'sessions' / recorder.owner.source_session_id) as store:
+        source = store.append_message(Message(MessageRole.ASSISTANT, [TextContent('covered history')]))
+        old = store.append_compaction_marker('obsolete summary', source.seq, source.seq)
+        store.append_compaction_marker('active summary', source.seq, source.seq, replaces=[old.id])
+        tail = store.append_message(with_message_origin(Message(MessageRole.USER, [TextContent('current request')]), MessageOrigin.USER))
+        corrupted = Message(MessageRole.ASSISTANT, [TextContent('invalid view')]).to_dict()
+        store.append_compaction_marker('invalid marker', source.seq, tail.seq, kind='evict',
+                                       view=[{'seq': source.seq, 'message': corrupted}] * 2)
+        flow = StepDeliveryFlow(store)
+        assert len((await flow.produce(_task_exit_input('not-visible'))).entries) == 1
+        assembler = ContextAssembler(store, token_budget=8000)
+        assembler.capture_recorder = recorder
+        assembled = await assembler.assemble()
+        branch_size = len(store.context_refs())
+        projected, = [row for row in rows() if row['operation_kind'] == 'context']
+
+    assert len(assembled) == 3
+    assert assembled[0].role is MessageRole.COMPACTION
+    assert assembled[1].content == [TextContent('active summary')]
+    assert assembled[-1].content == [TextContent('current request')]
+    observed = {r['subtype']: (r['scalar']['before'], r['scalar']['after']) for r in projected['records']
+                if r['record_kind'] == 'decision' and r['subtype'] != 'compaction_skipped'}
+    assert observed == {
+        'included': (branch_size, len(assembled)),
+        'excluded_branch': (None, 1), 'excluded_role': (None, 1), 'excluded_superseded': (None, 1),
+    }
