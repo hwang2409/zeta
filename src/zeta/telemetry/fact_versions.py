@@ -28,11 +28,12 @@ def artifact(dimension: Dimension, value: object) -> VersionFact:
         return VersionFact(dimension, reason='unavailable')
 
 
-def versions(recorder: ObservationRecorder, kind: Kind, values: Sequence[VersionFact]) -> None:
+def versions(recorder: ObservationRecorder, kind: Kind, values: Sequence[VersionFact],
+             *, result: Result = Result.SUCCESS) -> None:
     op = recorder.begin_operation(Operation(kind))
     for fact in values:
         op.version(fact)
-    op.finish(OperationOutcome(kind, Result.SUCCESS))
+    op.finish(OperationOutcome(kind, result))
 
 
 def publication(home: Path, spec: Operation, *, target: str | None = None,
@@ -41,15 +42,17 @@ def publication(home: Path, spec: Operation, *, target: str | None = None,
     if target is not None:
         op.link(LinkFact('target', target))
         op.decision(DecisionFact(Decision.NOT_OBSERVABLE))  # remote incarnation
-    op.decision(DecisionFact(Decision.PUBLISH))
+    op.decision(DecisionFact(Decision.REPLACEMENT if spec.subject_owner is not None
+                             and spec.current_owner is not None else Decision.PUBLISH))
     op.finish(OperationOutcome(Kind.PUBLICATION, result))
 
 
 def decision(recorder: ObservationRecorder | None, kind: Kind, trigger: Decision,
              *, result: Result = Result.SUCCESS, before: int | None = None,
-             after: int | None = None, link: LinkFact | None = None) -> None:
+             after: int | None = None, link: LinkFact | None = None,
+             socket_path: Path | None = None) -> None:
     if recorder is not None:
-        op = recorder.begin_operation(Operation(kind))
+        op = recorder.begin_operation(Operation(kind), socket_path=socket_path)
         if link is not None:
             op.link(link)
         op.decision(DecisionFact(trigger, before, after))

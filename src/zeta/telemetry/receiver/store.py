@@ -1007,14 +1007,17 @@ class Writer:
             finally:
                 self._connection.execute(f"PRAGMA busy_timeout = {BUSY_TIMEOUT_MS}")
 
-    def _maintain_capacity(self) -> None:
-        snap = self._capacity.snapshot()
+    def _observe_capacity(self, snap) -> None:
         if self._fact_capacity.capacity_state != snap.capacity_state:
             try:
                 facts.capacity(self._connection, self._home, self._fact_capacity, snap)
             except (OSError, RuntimeError, ValueError, sqlite3.Error):
                 self._counts.add(Kind.FACT, Outcome.FAILED, Reason.FACTS_INTERNAL_COMMIT_FAILED)
             self._fact_capacity = snap
+
+    def _maintain_capacity(self) -> None:
+        snap = self._capacity.snapshot()
+        self._observe_capacity(snap)
         if snap.capacity_state == CapacityState.AVAILABLE:
             self._reclaim_wake.clear()
             self._reclaim_pending_blobs.clear()
@@ -1034,7 +1037,7 @@ class Writer:
                 self._update_sql_meta(now_ns, stalled=True)
                 return
 
-        self._capacity.begin_reclaim()
+        self._observe_capacity(self._capacity.begin_reclaim())
 
         # 1. Exact-owner deletion has priority over size reclamation and must finish before resume.
         if self._content_sweep is None and self._consume_owner_sweep_request():
@@ -1231,7 +1234,13 @@ class Writer:
         )
         if reduced:
             self._last_reclaim_ns = self._clock_ns()
-        self._capacity.record_checkpoint(succeeded=checkpointed, busy=busy, bytes_reduced=reduced)
+        snap = self._capacity.record_checkpoint(succeeded=checkpointed, busy=busy, bytes_reduced=reduced)
+        if snap.capacity_state != CapacityState.AVAILABLE:
+            try:
+                facts.checkpoint(self._connection, self._home, succeeded=checkpointed, busy=busy,
+                                 before=before_bytes, after=after_bytes)
+            except (OSError, RuntimeError, ValueError, sqlite3.Error):
+                self._counts.add(Kind.FACT, Outcome.FAILED, Reason.FACTS_INTERNAL_COMMIT_FAILED)
         return checkpointed
 
     def _checkpoint_and_vacuum(self) -> tuple[bool, bool]:

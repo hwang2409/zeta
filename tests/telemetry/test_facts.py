@@ -202,3 +202,39 @@ def test_approval_binding_vocabulary_mirrors_tool_registry():
     from zeta.tools.registry import ApprovalBinding
 
     assert {binding.value for binding in facts.ApprovalBinding} == {binding.value for binding in ApprovalBinding} | {'other'}
+
+
+@pytest.mark.parametrize(('succeeded', 'busy', 'trigger', 'result'), [
+    (True, False, 'checkpoint', 'success'),
+    (False, True, 'checkpoint_busy', 'refused'),
+    (False, False, 'checkpoint', 'failed'),
+])
+def test_checkpoint_source_mirror(operation, succeeded, busy, trigger, result):
+    home, db, _ = operation
+    projection.checkpoint(db, home, succeeded=succeeded, busy=busy, before=17000, after=15000)
+    row, = iter_operations(home, HomeOwner('a' * 32))
+    assert row['terminal_kind'] == result
+    scalar = row['records'][1]['scalar']
+    assert (scalar['trigger'], scalar['before'], scalar['after']) == (trigger, 17000, 15000)
+
+
+def test_capacity_state_source_mirror(operation):
+    from types import SimpleNamespace
+
+    from zeta.telemetry.health import CapacityState
+
+    home, db, _ = operation
+    expected = {
+        CapacityState.REFUSING: 'capacity_refused',
+        CapacityState.RECLAIMING: 'reclaim',
+        CapacityState.RECLAIM_STALLED: 'stall',
+        CapacityState.AVAILABLE: 'resume',
+    }
+    assert set(expected) == set(CapacityState)
+    before = SimpleNamespace(capacity_state=CapacityState.AVAILABLE, used_bytes=100)
+    for after_state, trigger in expected.items():
+        after = SimpleNamespace(capacity_state=after_state, used_bytes=99)
+        projection.capacity(db, home, before, after)
+        rows = iter_operations(home, HomeOwner('a' * 32))
+        assert rows[-1]['records'][1]['scalar']['trigger'] == trigger
+        before = after

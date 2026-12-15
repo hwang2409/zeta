@@ -780,9 +780,11 @@ class CompletionRun(AsyncIterator[StreamEvent]):
                 self._closed = True
             return event
 
-    def _fact(self, trigger: Decision, *, result: Result = Result.SUCCESS) -> None:
+    def _fact(self, trigger: Decision, *, result: Result = Result.SUCCESS,
+              before: int | None = None, after: int | None = None) -> None:
         if (call := self._logical_call) is not None:
-            decision(call.recorder, Kind.MODEL, trigger, result=result, link=LinkFact('call', call.group_id))
+            decision(call.recorder, Kind.MODEL, trigger, result=result, before=before, after=after,
+                     link=LinkFact('call', call.group_id), socket_path=call.socket_path)
 
     def _open_attempt(self) -> bool:
         now = self._clock.now()
@@ -791,7 +793,7 @@ class CompletionRun(AsyncIterator[StreamEvent]):
             now,
             is_rate_limit_hold=self._rate_limit_hold,
         ):
-            self._fact(Decision.RETRY_EXHAUSTED, result=Result.REFUSED)
+            self._fact(Decision.RETRY_EXHAUSTED, result=Result.REFUSED, before=self._control.budget.attempts)
             return False
         self._rate_limit_hold = False
         self._attempt_salvaged = False

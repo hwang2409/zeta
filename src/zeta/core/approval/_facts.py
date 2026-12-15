@@ -27,7 +27,7 @@ _OUTCOMES = {'ask': Result.ASK_REQUIRED, 'allow': Result.AUTHORIZED, 'deny': Res
 
 
 def approval_fact(policy, trigger: str, value, call_id: str | None, *,
-                  binding: str = 'none', scoped: bool = False):
+                  binding: str = 'none', scoped: bool | None = False):
     recorder = policy.capture_recorder
     if recorder is not None:
         result = _OUTCOMES[value.value] if value is not None else Result.CANCELLED
@@ -39,7 +39,7 @@ def approval_fact(policy, trigger: str, value, call_id: str | None, *,
         if call_id is not None:
             op.link(LinkFact('tool', call_id))
         op.decision(DecisionFact(Decision(trigger), binding=binding_kind,
-                                 scope=ApprovalScope.SCOPED if scoped else ApprovalScope.UNSCOPED))
+                                 scope=ApprovalScope.OTHER if scoped is None else ApprovalScope.SCOPED if scoped else ApprovalScope.UNSCOPED))
         op.finish(OperationOutcome(Kind.APPROVAL, result))
     return value
 

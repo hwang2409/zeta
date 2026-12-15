@@ -1205,7 +1205,10 @@ class ApprovalPolicy(ApprovalAbortPolicy):
             state = store.approval_state_now(tool_call.id)
             if (state is None and authorization.decision is ApprovalDecision.ASK
                     and self._retained(key) is authorization):
-                return self._bound_request(key, tool_call, action=capability.action, label=label)
+                request = self._bound_request(key, tool_call, action=capability.action, label=label)
+                self._observed_decision("publish", ApprovalDecision.ASK, request.request_id,
+                                        binding=str(capability.binding), scoped=None)
+                return request
         if state is not None and state[0] != tool_call:
             raise ValueError(f"approval request tool call mismatch: {tool_call.id}")
         return None
@@ -1436,14 +1439,18 @@ class ApprovalPolicy(ApprovalAbortPolicy):
     def finish_approval(
         self, key: ApprovalKey, capability: ApprovalCapability, token: str | None,
     ) -> ApprovalDecision:
+        call_id = key[1] if isinstance(key, tuple) else key
         if self._binding_required(key, capability) and not self._has_ask_binding(key):
             self._denial_reasons[key] = _BINDING_UNAVAILABLE
-            return ApprovalDecision.DENY
+            return self._observed_decision("policy_refused", ApprovalDecision.DENY, call_id,
+                                           binding=str(capability.binding))
         retained = self._retained(key)
         self._pending.pop(key, None)
         if retained is not None:
             self._publish_execution(token, retained.execution)
-        return ApprovalDecision.ALLOW
+        return self._observed_decision("accepted", ApprovalDecision.ALLOW, call_id,
+                                       binding=str(capability.binding),
+                                       scoped=None)
 
     def forget_ephemeral(self, request_id: str) -> None:
         """Remove one non-durable approval after its owner finishes."""

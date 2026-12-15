@@ -45,6 +45,21 @@ if TYPE_CHECKING:
     from ..presets import AgentPreset
 
 
+def child_observed(recorder, child_id: str | None, trigger: Decision, result: Result = Result.SUCCESS) -> None:
+    decision(recorder, Kind.CHILD, trigger, result=result, link=LinkFact('child', child_id) if child_id else None)
+
+
+_CHILD_TERMINAL = {'completed': Result.SUCCESS, 'failed': Result.FAILED, 'canceled': Result.CANCELLED}
+
+
+def child_terminal(recorder, child_id: str | None, state: str, turns: int) -> None:
+    if recorder is not None and state in _CHILD_TERMINAL:
+        operation = recorder.begin_operation(Operation(Kind.CHILD))
+        if child_id:
+            operation.link(LinkFact('child', child_id))
+        operation.finish(OperationOutcome(Kind.CHILD, _CHILD_TERMINAL[state], count=turns))
+
+
 @dataclass(slots=True)
 class ChildSpawnObservation:
     _effect: EffectHandle | None = None

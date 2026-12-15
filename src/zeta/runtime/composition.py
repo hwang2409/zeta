@@ -564,7 +564,7 @@ def compose_runtime(
             profile = next((entry for entry in agent_catalog.to_snapshot()
                             if entry.get('name') == loop.agent_profile), None)
             values.append(artifact(Dimension.PROFILE, profile) if profile is not None else
-                          VersionFact(Dimension.PROFILE, reason='unavailable'))
+                          VersionFact(Dimension.PROFILE, reason='profile_unavailable'))
             versions(capture_recorder, Kind.RESTART if resuming else Kind.SESSION, values)
         return composition
 

@@ -17,7 +17,7 @@ from ...protocol.types import StreamEvent, StreamEventType, harness_notice
 from ...skills import SkillCatalog
 from ...skills.agent_catalog import AgentCatalog
 from ...telemetry.fact_versions import artifact, versions
-from ...telemetry.facts import Dimension, Kind
+from ...telemetry.facts import Dimension, Kind, Result, VersionFact
 from ..prompt import RuntimePrompt
 
 
@@ -142,12 +142,21 @@ class LiveConfigMixin:
                 values = ()
                 if recorder is not None and candidate is not None and candidate.changed:
                     values = (
-                        artifact(Dimension.SKILL_CATALOG, candidate.skill_snapshot),
+                        artifact(Dimension.SKILL_CATALOG, candidate.skill_snapshot) if candidate.skill_snapshot is not None
+                        else VersionFact(Dimension.SKILL_CATALOG, reason='unavailable'),
                         artifact(Dimension.TOOL_SCHEMA, candidate.tool_schemas),
                     )
                 return candidate, values
 
-            candidate, facts = await asyncio.to_thread(prepare)
+            try:
+                candidate, facts = await asyncio.to_thread(prepare)
+            except Exception:  # Observe the failed preparation, then preserve its exception.
+                if recorder is not None:
+                    versions(recorder, Kind.SESSION, (
+                        VersionFact(Dimension.SKILL_CATALOG, reason='unavailable'),
+                        VersionFact(Dimension.TOOL_SCHEMA, reason='unavailable'),
+                    ), result=Result.FAILED)
+                raise
             if candidate is None or not self._live_config_base_is_current(base):
                 return
             watcher.commit(candidate)

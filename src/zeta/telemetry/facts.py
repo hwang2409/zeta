@@ -53,6 +53,13 @@ class Decision(StrEnum):
     TAIL_TRUNCATED = 'tail_truncated'
     CACHE_BREAK = 'cache_break'
     EVICTION_MARKER = 'eviction_marker'
+    EVICTION_REUSED = 'eviction_reused'
+    EVICTION_FALLBACK = 'eviction_fallback'
+    NOTIFICATION_INCLUDED = 'notification_included'
+    NOTIFICATION_PENDING = 'notification_pending'
+    CHECKPOINT = 'checkpoint'
+    CHECKPOINT_BUSY = 'checkpoint_busy'
+    REPLACEMENT = 'replacement'
     COMPACTION_REQUIRED = 'compaction_required'
     COMPACTION_SKIPPED = 'compaction_skipped'
     RETRY = 'retry'
@@ -222,7 +229,7 @@ class PhaseFact:
 class VersionFact:
     dimension: Dimension
     value: str | int | None = None
-    reason: Literal['unavailable', 'not_observable', 'legacy_unowned_prompt'] | None = None
+    reason: Literal['unavailable', 'not_observable', 'legacy_unowned_prompt', 'skill_unavailable', 'skill_read_failed', 'profile_unavailable'] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -357,7 +364,12 @@ def validate(fact: Scalar) -> None:
             if not isinstance(dimension, Dimension):
                 raise TypeError('unknown dimension')
             if value is None:
-                if reason not in ('unavailable', 'not_observable', 'legacy_unowned_prompt'):
+                if reason not in ('unavailable', 'not_observable', 'legacy_unowned_prompt') and (
+                    (dimension, reason) not in {
+                        (Dimension.SKILL, 'skill_unavailable'), (Dimension.SKILL, 'skill_read_failed'),
+                        (Dimension.PROFILE, 'profile_unavailable'),
+                    }
+                ):
                     raise ValueError('missing version reason')
             elif reason is not None:
                 raise ValueError('known version has reason')
@@ -414,7 +426,8 @@ def validate_owner(owner: FactOwner, kind: Kind) -> None:
 _CONTEXT = {
     Decision.INCLUDED, Decision.EXCLUDED_ROLE, Decision.EXCLUDED_BRANCH, Decision.EXCLUDED_SUPERSEDED,
     Decision.TOOL_RESULT_TRUNCATED, Decision.TAIL_TRUNCATED, Decision.CACHE_BREAK, Decision.EVICTION_MARKER,
-    Decision.COMPACTION_REQUIRED, Decision.COMPACTION_SKIPPED,
+    Decision.COMPACTION_REQUIRED, Decision.COMPACTION_SKIPPED, Decision.EVICTION_REUSED,
+    Decision.EVICTION_FALLBACK, Decision.NOTIFICATION_INCLUDED, Decision.NOTIFICATION_PENDING,
 }
 _PROVIDER = {
     Decision.RETRY, Decision.RETRY_EXHAUSTED, Decision.HOLD, Decision.HOLD_OUTWAITED,
@@ -443,7 +456,7 @@ def validate_member(kind: Kind, fact: Scalar, offset: int, started: int) -> None
         if kind in {Kind.MODEL, Kind.ATTEMPT, Kind.CHILD, Kind.SUMMARY}:
             legal |= _PROVIDER | {Decision.RESUME}
         if kind in {Kind.APPROVAL, Kind.TOOL}:
-            legal |= _APPROVAL
+            legal |= _APPROVAL | {Decision.PUBLISH}
         if kind is Kind.SESSION:
             legal |= {Decision.ACCOUNT_SWITCH, Decision.MODEL_SWITCH}
         if kind in {Kind.SESSION, Kind.TURN, Kind.RESTART}:
@@ -451,7 +464,9 @@ def validate_member(kind: Kind, fact: Scalar, offset: int, started: int) -> None
         if kind is Kind.NOTIFICATION:
             legal |= {Decision.PUBLISH, Decision.ACKNOWLEDGE, Decision.SCHEDULE}
         if kind is Kind.RECLAIM:
-            legal.add(Decision.STALL)
+            legal |= {Decision.STALL, Decision.CHECKPOINT, Decision.CHECKPOINT_BUSY}
+        if kind is Kind.PUBLICATION:
+            legal.add(Decision.REPLACEMENT)
         if kind in _HOME_KINDS:
             legal |= {Decision.DELETE, Decision.RECLAIM, Decision.RESUME, Decision.PUBLISH}
         if (fact.retry_reason is not None and kind not in {Kind.MODEL, Kind.ATTEMPT}

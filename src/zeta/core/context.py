@@ -924,11 +924,13 @@ class ContextAssembler(ContextMarkerMixin):
                 emergency=kwargs["target_ratio"] == EMERGENCY_TARGET_RATIO,
                 reserved_estimator_tokens=kwargs["reserved_estimator_tokens"], system_append=system_append,
             )
+        if operation is not None and plan.outcome in {"reuse", "none-fallback"}:
+            operation.decision(DecisionFact(Decision.EVICTION_REUSED if plan.context is not None else Decision.EVICTION_FALLBACK,
+                                             after=plan.context.token_count if plan.context is not None else None))
         if plan.outcome in {"marker", "reuse"}:
             self.last_context = plan.context
             return plan.context
         return None
-
     def _plan_eviction(
         self,
         *,
@@ -1435,6 +1437,7 @@ class ContextAssembler(ContextMarkerMixin):
             if self._is_pending_delivery_metadata(message.metadata):
                 if excluded is not None:
                     excluded[Decision.EXCLUDED_ROLE] += 1
+                    excluded[Decision.NOTIFICATION_PENDING] += len(staged_notification_ids(message.metadata))
                 continue
             if message.metadata.get(FAILED_TURN_MARKER):
                 failed_tool_call_ids.update(
@@ -1453,6 +1456,8 @@ class ContextAssembler(ContextMarkerMixin):
                 and message.tool_result.tool_call_id in failed_tool_call_ids
             ):
                 continue
+            if excluded is not None and (notifications := staged_notification_ids(message.metadata)):
+                excluded[Decision.NOTIFICATION_INCLUDED] += len(notifications)
             items.append(
                 _ContextItem(
                     entry, without_client_delivery_marker(message), count_source=entry
@@ -1469,7 +1474,6 @@ class ContextAssembler(ContextMarkerMixin):
                     )
                 )
         return with_interrupted_results(items, entries)
-
     @staticmethod
     def _branch_id(entries: Sequence[ConversationEntry]) -> str | None:
         return entries[-1].id if entries else None

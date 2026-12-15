@@ -330,7 +330,8 @@ def sweep(db: sqlite3.Connection, home: Path, after: int) -> int | None:
     return rows[-1][0] if rows else None
 
 
-def internal(db: sqlite3.Connection, home: Path, kind: Kind, facts: tuple[Scalar, ...]) -> None:
+def internal(db: sqlite3.Connection, home: Path, kind: Kind, facts: tuple[Scalar, ...],
+             *, result: Result = Result.SUCCESS) -> None:
     """Write a finite receiver observation on the same writer as external batches."""
     try:
         owner = HomeOwner(_read_home_id(home / 'telemetry' / 'home-id'))
@@ -340,7 +341,7 @@ def internal(db: sqlite3.Connection, home: Path, kind: Kind, facts: tuple[Scalar
     operation_id = uuid4().hex
     with db:
         db.execute('BEGIN IMMEDIATE')
-        for ordinal, fact in enumerate((Operation(kind), *facts, OperationOutcome(kind, Result.SUCCESS))):
+        for ordinal, fact in enumerate((Operation(kind), *facts, OperationOutcome(kind, result))):
             _insert(db, Batch(owner, operation_id, anchor, offset, Record(ordinal, offset, fact)), home)
 
 
@@ -364,3 +365,10 @@ def capacity(db: sqlite3.Connection, home: Path, before, after) -> None:
         CapacityState.AVAILABLE: Decision.RESUME,
     }[after.capacity_state]
     internal(db, home, Kind.RECLAIM, (DecisionFact(trigger, before.used_bytes, after.used_bytes),))
+
+
+def checkpoint(db: sqlite3.Connection, home: Path, *, succeeded: bool, busy: bool,
+               before: int | None, after: int | None) -> None:
+    internal(db, home, Kind.RECLAIM, (
+        DecisionFact(Decision.CHECKPOINT_BUSY if busy else Decision.CHECKPOINT, before, after),
+    ), result=Result.SUCCESS if succeeded else Result.REFUSED if busy else Result.FAILED)
