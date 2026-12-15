@@ -207,9 +207,6 @@ async def test_serve_claim_precedes_refresh_and_is_negotiated(tmp_path, monkeypa
             assert "result" in joined, joined
         runtime = server.controllers.attached().runtime
         store = runtime.opened.store
-        anchor = await store.append_message_async(with_message_origin(
-            Message(MessageRole.USER, [TextContent("history anchor")]), MessageOrigin.USER,
-        ))
         _task_catalog(store, [TASK])
         params = _params(session, context={"data": "private payload"})
         registered = await controller.request(3, "notification_context_register", params)
@@ -221,9 +218,13 @@ async def test_serve_claim_precedes_refresh_and_is_negotiated(tmp_path, monkeypa
 
         # test-contract: seam observe the committed claim at the real pre-dispatch boundary.
         monkeypatch.setattr(runtime.loop, "_wait_for_pending_mcp_refreshes", refresh)
-        await runtime.loop.step_delivery.produce(NotificationInput(
+        await store.commit_delivery_input(NotificationInput(
             "task_exit", {"task_id": TASK, "headline": "finished", "exit_code": 0}, dedupe_key=TASK,
         ))
+        anchor = await store.append_message_async(with_message_origin(
+            Message(MessageRole.USER, [TextContent("history anchor")]), MessageOrigin.USER,
+        ))
+        runtime.loop.notify_background_persisted()
         assert (await controller.event("turn_start"))["session_id"] == session
         live = await controller.event("notification_context_claimed")
         observed = await observer.event("notification_context_claimed")
@@ -272,9 +273,6 @@ async def test_serve_claim_precedes_refresh_and_is_negotiated(tmp_path, monkeypa
         await store.append_message_fork_async(anchor.id)
         backwards = (await observer.request(7, "session_history", {"session_id": session, "before": None}))["result"]
         assert all(item.get("event") != "notification_context_claimed" for item in backwards["messages"])
-        await store.commit_delivery_input(NotificationInput(
-            "task_exit", {"task_id": TASK, "headline": "finished", "exit_code": 0}, dedupe_key=TASK,
-        ))
         forked = await _stage(store)
         assert forked.notification_message is not None and claimed_event(forked.notification_message) is None
     finally:
