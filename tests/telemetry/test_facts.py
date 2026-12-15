@@ -637,3 +637,49 @@ async def test_request_admission_and_dispatch_mirror(source_projection, refused)
             ('open', 'context'), ('link', 'call'), ('phase', 'dispatch'), ('terminal', 'context'),
         ]
         assert dispatch['records'][-1]['scalar']['count'] == request.estimated_tokens
+
+
+@pytest.mark.platform
+def test_retention_quarantine_is_observed_without_attributing_stage(tmp_path):
+    from tests.support.owned import hang_guard
+    from tests.telemetry.test_capture_v2 import _capture_env
+    from tests.test_session_retention import (
+        _arm_fault_fixture,
+        _drive_fault_transaction,
+    )
+    from zeta.storage_format import advance
+    from zeta.telemetry.attempt_output import _WRITER
+    from zeta.telemetry.fact_versions import decision
+    from zeta.telemetry.recorder import ObservationRecorder
+
+    def seed_identity(path):
+        advance(path.parent.parent, expected_epoch=0)
+        (path.parent / 'home-id').write_text('a' * 32 + '\n')
+
+    with _capture_env(tmp_path, seed_db=seed_identity) as env:
+        placeholder = env.home / 'sessions' / env.owner.source_session_id
+        (placeholder / '.session-incarnation').unlink()
+        placeholder.rmdir()
+        root = _arm_fault_fixture(env.home)['root']
+        recorder = ObservationRecorder.capture(env.home, root)
+        assert recorder is not None
+        decision(recorder, facts.Kind.SESSION, facts.Decision.ACCEPTED, socket_path=env.socket_path)
+        _WRITER.submit(lambda: None).result(hang_guard())
+        before, = iter_operations(env.home, recorder.owner)
+        assert before['terminal_kind'] == 'success'
+
+    assert not _drive_fault_transaction(env.home, root)
+    assert iter_operations(env.home, recorder.owner) == []
+    writer = store.Writer(env.telemetry_dir / 'telemetry.sqlite3')
+    writer.start()
+    try:
+        rows = iter_operations(env.home, HomeOwner('a' * 32))
+        transition, = [row for row in rows if row['operation_kind'] == 'owner_transition']
+        assert transition['terminal_kind'] == 'source_absent'
+        opening = transition['records'][0]['scalar']
+        assert opening['subject_owner'] == asdict(recorder.owner)
+        assert opening['current_owner'] is None
+        assert set(opening) == {'subject_owner', 'current_owner', 'observed_at_ns'}
+        assert not [row for row in rows if row['operation_kind'] == 'retention']
+    finally:
+        writer.close()
