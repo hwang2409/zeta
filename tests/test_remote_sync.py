@@ -3628,3 +3628,55 @@ async def test_republication_never_reveals_displaced_content(tmp_path, monkeypat
     finally:
         release.set()
         await await_or_fail(asyncio.to_thread(writer.close), what="shut down test receiver")
+
+
+@pytest.mark.platform
+@pytest.mark.parametrize('transport_kind', ['local', 'ssh'])
+def test_session_publication_source_mirror(tmp_path, monkeypatch, transport_kind):
+    from tests.support.owned import hang_guard
+    from tests.telemetry.test_capture_v2 import _capture_env
+    from zeta.session_incarnation import current_owner
+    from zeta.storage_format import advance
+    from zeta.telemetry.attempt_output import _WRITER
+    from zeta.telemetry.owner import HomeOwner
+    from zeta.telemetry.receiver.reader import iter_operations
+
+    with _capture_env(tmp_path, use_default_socket=True) as env:
+        advance(env.home, expected_epoch=0)
+        (env.telemetry_dir / 'home-id').write_text('a' * 32 + '\n')
+        repo = tmp_path / 'repo'
+        _git_repo(repo)
+        if transport_kind == 'local':
+            source = initialize_storage_home(tmp_path / 'source')
+            destination = initialize_storage_home(env.home)
+            transport = LocalTransport(destination)
+        else:
+            source = initialize_storage_home(env.home)
+            destination = initialize_storage_home(tmp_path / 'destination')
+            _install_ssh_shim(tmp_path, monkeypatch)
+            (source / 'settings.toml').write_text(f'[remotes]\ncloud = "ssh://fixture{destination}"\n')
+            transport = resolve_transport(source, 'cloud')
+        _, opened = _session(source, repo)
+        session_id = opened.metadata.session_id
+        opened.store.close()
+        observed = []
+        for force in (False, True):
+            result = push_session(source, transport, session_id=session_id, force=force)
+            assert result.session_id == session_id
+            observed.append(current_owner(destination, session_id))
+            _WRITER.submit(lambda: None).result(hang_guard())
+        first, last = observed
+        assert first is not None and last is not None and first != last
+        rows = [row for row in iter_operations(env.home, HomeOwner('a' * 32))
+                if row['operation_kind'] == 'publication']
+        assert [row['terminal_kind'] for row in rows] == ['success', 'success']
+        decisions = [[record['subtype'] for record in row['records'] if record['record_kind'] == 'decision']
+                     for row in rows]
+        if transport_kind == 'local':
+            assert decisions == [['publish'], ['force', 'replacement']]
+            assert first.source_incarnation_id in str(rows)
+            assert last.source_incarnation_id in str(rows)
+        else:
+            assert decisions == [['not_observable', 'publish'], ['not_observable', 'force', 'publish']]
+            assert 'fixture' not in str(rows)
+            assert all(any(record['scalar'].get('kind') == 'target' for record in row['records']) for row in rows)

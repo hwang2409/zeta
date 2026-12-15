@@ -29,7 +29,6 @@ from ..project_context.projection import (
 from ..project_registry import Project, ProjectRegistry
 from ..skills import SkillCatalog, discover_session_skills
 from ..skills.agent_catalog import AgentCatalog, discover_session_agents
-from ..telemetry.fact_details import ResumeBranch, ResumeNotice
 from ..telemetry.facts import (
     Decision,
     DecisionFact,
@@ -37,6 +36,8 @@ from ..telemetry.facts import (
     Operation,
     OperationOutcome,
     Result,
+    ResumeBranch,
+    ResumeNotice,
 )
 from ..telemetry.recorder import ObservationRecorder
 from .project_registry_state import ProjectRegistryState

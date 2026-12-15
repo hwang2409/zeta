@@ -13,7 +13,7 @@ from urllib.parse import unquote, urlsplit
 
 from .attempt_output import TELEMETRY_RECORD_PREFIX_BYTES, AttemptOutput
 from .capture_sender import sender_for
-from .fact_details import ChildRefusalClass
+from .facts import ChildRefusalClass
 from .owner import CaptureOwner
 
 EffectTerminal = Literal["success", "refused", "failed", "cancelled", "partial"]
