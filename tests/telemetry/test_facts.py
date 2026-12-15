@@ -395,10 +395,27 @@ async def test_approval_settlement_source_mirror(source_projection, tmp_path, br
             assert policy.resolve(call.id, decision)
 
     try:
+        prepared = await policy.prepare_request(
+            store, call, capability, key=call.id, rule_cwd=str(tmp_path), target_cwd=lambda: str(tmp_path),
+        )
+        if branch == 'headless_ask_denied':
+            assert prepared is None
+        else:
+            assert prepared is not None
+            assert prepared.request_id == call.id
         result = await policy.authorize(call, abort, capability=capability, on_pending=settle)
         assert result == decision
     finally:
         store.close()
+    published = [row for row in rows() if any(r['scalar'].get('trigger') == 'publish' for r in row['records'])]
+    if prepared is None:
+        assert published == []
+    else:
+        publication, = published
+        assert publication['terminal_kind'] == 'ask_required'
+        assert any(r['scalar'] == {'kind': 'tool', 'identity': prepared.request_id} for r in publication['records'])
+        detail, = [r['scalar'] for r in publication['records'] if r['record_kind'] == 'decision']
+        assert (detail['binding'], detail['scope']) == ('none', 'other')
     row, = [row for row in rows() if any(record['scalar'].get('trigger') == branch for record in row['records'])]
     assert row['terminal_kind'] == terminal
     assert any(record['scalar'] == {'kind': 'tool', 'identity': call.id} for record in row['records'])
