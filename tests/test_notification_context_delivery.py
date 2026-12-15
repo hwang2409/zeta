@@ -202,7 +202,7 @@ async def test_serve_claim_precedes_refresh_and_is_negotiated(tmp_path, monkeypa
             entered.set()
             await await_or_fail(release.wait(), what="release MCP refresh")
 
-        # test-contract: observe the committed claim at the real pre-dispatch boundary.
+        # test-contract: seam observe the committed claim at the real pre-dispatch boundary.
         monkeypatch.setattr(runtime.loop, "_wait_for_pending_mcp_refreshes", refresh)
         await runtime.loop.step_delivery.produce(NotificationInput(
             "task_exit", {"task_id": TASK, "headline": "finished", "exit_code": 0}, dedupe_key=TASK,
@@ -215,7 +215,6 @@ async def test_serve_claim_precedes_refresh_and_is_negotiated(tmp_path, monkeypa
         assert type(observed["seq"]) is int
         await await_or_fail(entered.wait(), what="MCP refresh after the claim")
         # test-contract: seam the recording backend proves no provider work has started.
-
         assert not backend.calls
         for client in (observer, old):
             history = await client.request(5, "session_history", {"session_id": session})
