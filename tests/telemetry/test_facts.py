@@ -326,20 +326,29 @@ async def test_skill_load_source_mirror(source_projection, tmp_path, state, reas
 
 
 @pytest.mark.platform
-@pytest.mark.parametrize(('reason', 'stall', 'trigger', 'closed', 'raw'), [
-    ('rate_limit_error', False, 'retry', 'rate_limit_error', None),
-    ('stream_stall', True, 'stall', 'stream_stall', None),
-    ('new_provider_code', False, 'retry', 'other', 'new_provider_code'),
+@pytest.mark.parametrize(('reason', 'event_kind'), [
+    ('server_error', 'provider_retry'), ('timeout', 'provider_retry'),
+    ('transport_error', 'provider_retry'), ('http_error', 'provider_retry'),
+    ('stream_error', 'provider_retry'), ('invalid_request_error', 'provider_retry'),
+    ('rate_limit_error', 'provider_retry'), ('overloaded_error', 'provider_retry'),
+    ('backend_error', 'provider_retry'), ('stream_stall', 'provider_stall'),
+    ('account_lock_timeout', 'account_lock_wait'), ('new_provider_code', 'provider_retry'),
 ])
-async def test_retry_wait_source_mirror(source_projection, reason, stall, trigger, closed, raw):
-    from types import SimpleNamespace
+async def test_retry_wait_source_mirror(source_projection, reason, event_kind):
+    from contextlib import aclosing
 
+    from tests.test_completion_owner import (
+        _AttemptBackend,
+        _ManualClock,
+        _SequenceAttempt,
+    )
+    from zeta.protocol.types import StreamEvent, StreamEventType
     from zeta.providers.completion import (
+        AttemptSignal,
         CompletionControl,
         CompletionRetryBudget,
-        CompletionRun,
         ResetPolicy,
-        RetryPlan,
+        TransportActivity,
     )
     from zeta.telemetry.final_body import logical_call_scope
 
@@ -349,20 +358,43 @@ async def test_retry_wait_source_mirror(source_projection, reason, stall, trigge
     async def wait(delay):
         waits.append(delay)
 
+    class Failure(RuntimeError):
+        retryable = True
+        retry_after = 1.375
+        is_stall = reason == 'stream_stall'
+
+    failure = Failure('retry fixture')
+    if reason in {'stream_error', 'invalid_request_error', 'overloaded_error', 'rate_limit_error'}:
+        failure.retry_reason = reason
+    elif reason == 'http_error':
+        failure.status_code = 503
+    elif reason != 'backend_error':
+        failure.code = reason
+    sentinel = AttemptSignal(TransportActivity.MODEL_PROGRESS, StreamEvent(StreamEventType.MESSAGE_END))
+    backend = _AttemptBackend([_SequenceAttempt(failure), _SequenceAttempt(sentinel)], _ManualClock(), wait=wait)
     control = CompletionControl(None, ResetPolicy.NO_RESET, CompletionRetryBudget(), None)
     with logical_call_scope(recorder=recorder, logical_owner_class='session'):
-        run = CompletionRun(SimpleNamespace(provider='test'), [], [], control, wait=wait)
-        try:
-            await run._wait_for_retry(RetryPlan(attempt=2, reason=reason, delay=1.375, is_stall=stall))
-        finally:
-            await run.aclose()
-    assert waits == [1.375]
-    row, = rows()
-    scalar = next(record['scalar'] for record in row['records'] if record['record_kind'] == 'decision')
-    assert (scalar['trigger'], scalar['retry_reason'], scalar['delay_ms'], scalar['provider_code']) == (
-        trigger, closed, 1375, raw,
+        async with aclosing(backend.complete([], [], control=control)) as run:
+            retry = await anext(run)
+            assert retry.type is StreamEventType.RETRY and retry.data['kind'] == event_kind
+            assert retry.data['reason'] == reason and retry.data['delay'] == 1.375
+            selected = [r['scalar'] for row in rows() for r in row['records'] if r['scalar'].get('retry_stage')]
+            assert [r['retry_stage'] for r in selected] == ['selected']
+            assert backend.created == 1 and waits == []
+            assert (await anext(run)).type is StreamEventType.MESSAGE_END
+    assert backend.created == 2 and waits == [retry.data['delay']]
+    assert control.budget.records[-1] == {
+        'attempt': 2, 'reason': reason, 'delay': retry.data['delay'], 'decision': 'retried',
+    }
+    executed, = [(row, r['scalar']) for row in rows() for r in row['records'] if r['scalar'].get('retry_stage') == 'wait']
+    assert executed[0]['terminal_kind'] == 'success'
+    assert executed[1] == {**selected[0], 'retry_stage': 'wait'}
+    assert (executed[1]['trigger'], executed[1]['retry_reason'], executed[1]['delay_ms'], executed[1]['provider_code']) == (
+        'stall' if reason == 'stream_stall' else 'retry',
+        'other' if reason == 'new_provider_code' else reason,
+        round(retry.data['delay'] * 1000),
+        reason if reason == 'new_provider_code' else None,
     )
-    assert row['terminal_kind'] == 'success'
 
 
 @pytest.mark.platform

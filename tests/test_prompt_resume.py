@@ -1042,3 +1042,84 @@ def test_resume_source_mirror(tmp_path, branch):
                 (branch, notice) for notice in expected
             ]
             assert 'private fixture' not in str(row)
+
+
+@pytest.mark.platform
+@pytest.mark.parametrize(('case', 'expected'), [
+    ('ignored', {'repo_instructions_ignored'}),
+    ('changed', {'project_instructions_changed'}),
+    ('removed', {'project_instructions_removed'}),
+    ('instruction_budget', {'instruction_budget'}),
+    ('memory_budget', {'memory_budget'}),
+    ('seed_failed', {'identity_seed_failed'}),
+    ('memory_unavailable', {'memory_unavailable'}),
+])
+def test_resume_actual_notice_owners_at_receiver(tmp_path, monkeypatch, case, expected):
+    from dataclasses import replace
+
+    from tests.support.owned import hang_guard
+    from tests.telemetry.test_capture_v2 import _capture_env
+    from zeta.core import project_context
+    from zeta.telemetry.attempt_output import _WRITER
+    from zeta.telemetry.receiver.reader import iter_operations
+    from zeta.telemetry.recorder import ObservationRecorder
+
+    with _capture_env(tmp_path, use_default_socket=True) as env:
+        advance(env.home, expected_epoch=0)
+        (env.telemetry_dir / 'home-id').write_text('a' * 32 + '\n')
+        repo = tmp_path / 'repo'
+        repo.mkdir()
+        manager = SessionManager(env.home)
+        try:
+            registry = manager.project_registry
+            assert registry is not None
+            project = registry.create_project('demo', 'scope', repo)
+            if case == 'ignored':
+                project = replace(project, repo_agents='ignore')
+            private_instructions = env.home / 'projects' / project.project_id / 'AGENTS.md'
+            private_instructions.parent.mkdir(parents=True, exist_ok=True)
+            if case == 'changed':
+                private_instructions.write_text('updated')
+            if case == 'instruction_budget':
+                (repo / 'AGENTS.md').write_text('optional instructions')
+            if case in {'ignored', 'changed', 'removed', 'seed_failed', 'memory_budget'}:
+                registry.initialize_memory(project.project_id)
+            if case == 'memory_unavailable':
+                def unavailable(*args, **kwargs):
+                    raise OSError('private memory failure')
+
+                monkeypatch.setattr(type(registry.memory_transactions), 'read', unavailable)
+            if case == 'seed_failed':
+                (env.home / 'AGENTS.md').unlink(missing_ok=True)
+
+                def deny_identity_seed(*args, **kwargs):
+                    raise PermissionError('private identity failure')
+
+                monkeypatch.setattr(project_context.os, 'link', deny_identity_seed)
+            opened = manager.create(
+                provider='codex', model='offline', cwd=repo, system_prompt='stored prompt',
+                prompt_recipe='default', auto_project=False,
+                context_files=[str(private_instructions)] if case in {'changed', 'removed'} else [],
+            )
+            opened.store.close()
+            opened = manager.open(opened.metadata.session_id)
+            with opened.store as store:
+                recorder = ObservationRecorder.capture(env.home, opened.metadata.session_id)
+                assert recorder is not None
+                resumed = resume_prompt(
+                    opened.metadata, manager=manager, store=store, home=env.home,
+                    repo_root=repo, inbox_enabled=False, cwd_project=project,
+                    session_project=project if case in {'memory_budget', 'memory_unavailable'} else None,
+                    registry=manager.project_registry_state, capture_home=env.home,
+                    context_loader=partial(project_context.load_project_context,
+                                           byte_cap=0 if case.endswith('_budget') else 65536),
+                )
+                assert resumed.context.notices
+                _WRITER.submit(lambda: None).result(hang_guard())
+                row, = iter_operations(env.home, recorder.owner)
+                assert row['terminal_kind'] == 'success'
+                observed = {r['scalar']['resume_notice'] for r in row['records'] if r['subtype'] == 'resume'}
+                assert observed == {None, *expected}, resumed.context.notices
+                assert not any(notice in str(row) for notice in resumed.context.notices)
+        finally:
+            manager._release_storage_lease()
