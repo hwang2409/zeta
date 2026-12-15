@@ -6,7 +6,7 @@ import json
 import os
 import sqlite3
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from functools import lru_cache
 from pathlib import Path
 from uuid import uuid4
@@ -253,14 +253,19 @@ def page(db: sqlite3.Connection, owner: FactOwner, after: tuple[int, str], limit
         AND (operation_sequence,operation_id) > (?,?) ORDER BY operation_sequence,operation_id LIMIT ?
     ''', (*_key(owner), *values, *after, limit)).fetchall()
     operations = {row['operation_id']: {**dict(row), 'records': []} for row in rows}
-    if operations:
-        marks = ','.join('?' for _ in operations)
+    for row in _records(db, tuple(operations)):
+        operations[row['operation_id']]['records'].append(row)
+    return list(operations.values())
+
+
+def _records(db: sqlite3.Connection, operation_ids: tuple[str, ...]) -> Iterator[dict]:
+    if operation_ids:
+        marks = ','.join('?' for _ in operation_ids)
         for record in db.execute(f'''SELECT * FROM fact_records WHERE operation_id IN ({marks})
-            ORDER BY operation_id,ordinal''', tuple(operations)):
+            ORDER BY operation_id,ordinal''', operation_ids):
             row = dict(record)
             row['scalar'] = json.loads(row.pop('scalar_json'))
-            operations[row['operation_id']]['records'].append(row)
-    return list(operations.values())
+            yield row
 
 
 @lru_cache(maxsize=1)
