@@ -510,7 +510,8 @@ def _plain(renderable: object) -> str:
 
 @pytest.mark.platform
 @pytest.mark.asyncio
-async def test_child_hold_and_background_terminal_at_receiver(tmp_path: Path, monkeypatch) -> None:
+@pytest.mark.parametrize('background', [True, False])
+async def test_child_hold_and_terminal_at_receiver(tmp_path: Path, monkeypatch, background) -> None:
     from tests.support.owned import hang_guard
     from tests.telemetry.test_capture_v2 import _capture_env
     from zeta.telemetry.attempt_output import _WRITER
@@ -530,25 +531,36 @@ async def test_child_hold_and_background_terminal_at_receiver(tmp_path: Path, mo
 
     with _capture_env(tmp_path, use_default_socket=True) as env:
         (env.telemetry_dir / 'home-id').write_text('a' * 32 + '\n')
-        backend = HeldChildBackend([_rate_limited(LONG_RETRY_AFTER)], parent_turns=1)
+        backend = HeldChildBackend([_rate_limited(LONG_RETRY_AFTER)], parent_turns=1, background=background)
         tree = await asyncio.to_thread(HeldTree, tmp_path, backend, lambda cwd: _account_context(cwd, home=env.home))
         try:
             recorder = ObservationRecorder.capture(env.home, tree.opened.store.session_id)
             assert recorder is not None
             tree.loop.capture_recorder = recorder
-            await tree.start_and_hold(wait_for_wake=True)
-            state = await tree.child_state()
-            assert state['state'] == 'running'
-            backend.release.set()
-            assert tree.child_ended is not None
-            await await_or_fail(tree.child_ended, what='held child terminal')
+            if background:
+                await tree.start_and_hold(wait_for_wake=True)
+                state = await tree.child_state()
+                assert state['state'] == 'running'
+                backend.release.set()
+                assert tree.child_ended is not None
+                await await_or_fail(tree.child_ended, what='held child terminal')
+            else:
+                events = await await_or_fail(
+                    _collect(tree.loop.run_turn('start', origin=MessageOrigin.USER)),
+                    what='foreground parent turn',
+                )
+                assert any(event.tool_result and event.tool_result.is_error
+                           and 'foreground child not run' in event.tool_result.content for event in events)
+                assert not backend.waits
             await asyncio.to_thread(lambda: _WRITER.submit(lambda: None).result(hang_guard()))
             rows = [row for row in iter_operations(env.home, recorder.owner) if row['operation_kind'] == 'child']
-            holds = [row for row in rows if any(record['subtype'] == 'hold' for record in row['records'])]
+            trigger = 'hold' if background else 'hold_outwaited'
+            holds = [row for row in rows if any(record['subtype'] == trigger for record in row['records'])]
             assert holds, [(row['terminal_kind'], [record['subtype'] for record in row['records']]) for row in rows]
             held, = holds
-            terminal, = [row for row in rows if any(record['scalar'].get('count') == 1 for record in row['records'])]
-            assert held['terminal_kind'] == terminal['terminal_kind'] == 'success'
+            terminal, = [row for row in rows if any(record['scalar'].get('count') == int(background) for record in row['records'])]
+            assert held['terminal_kind'] == 'success'
+            assert terminal['terminal_kind'] == ('success' if background else 'failed')
             held_link, = [record['scalar']['identity'] for record in held['records'] if record['record_kind'] == 'link' and record['subtype'] == 'child']
             terminal_link, = [record['scalar']['identity'] for record in terminal['records'] if record['record_kind'] == 'link' and record['subtype'] == 'child']
             assert held_link == terminal_link
