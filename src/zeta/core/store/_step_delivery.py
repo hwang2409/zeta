@@ -433,45 +433,6 @@ def _select_prompt_delivery(
     )
 
 
-def _attach_notification_context(
-    notification_message: Message | None,
-    notification_persisted: bool,
-    notification_context: Message | None,
-) -> tuple[Message | None, bool]:
-    if (
-        notification_context is None
-        or notification_message is None
-        or notification_message.metadata.get("turn_context") is True
-    ):
-        return notification_message, notification_persisted
-    metadata = {
-        **notification_message.metadata,
-        **notification_context.metadata,
-    }
-    persisted = notification_persisted
-    if persisted:
-        persisted = False
-    return (
-        Message(
-            MessageRole.SYSTEM,
-            [
-                TextContent(
-                    "\n".join(
-                        block.text
-                        for block in (
-                            *notification_context.content,
-                            *notification_message.content,
-                        )
-                        if isinstance(block, TextContent)
-                    )
-                )
-            ],
-            metadata=metadata,
-        ),
-        persisted,
-    )
-
-
 def _persist_staged_messages(
     store: ConversationStore,
     selections: Sequence[tuple[Message | None, bool]],
@@ -490,7 +451,6 @@ def _stage_delivery_request(
     notification_budget: int | None,
     token_counter: Callable[[Sequence[Message]], int] | None,
     notification_selector: NotificationSelector,
-    notification_context: Message | None = None,
     ignore_prompts: bool = False,
     prefer_question_answer: bool = False,
     include_update_digest: bool = False,
@@ -515,11 +475,6 @@ def _stage_delivery_request(
             notification_selector(
                 store, priority, notification_budget, token_counter, include_update_digest,
             )
-        )
-        notification_message, notification_persisted = _attach_notification_context(
-            notification_message,
-            notification_persisted,
-            notification_context,
         )
         _persist_staged_messages(
             store,
@@ -739,7 +694,6 @@ class StepDeliveryStoreMixin:
         notification_budget: int | None,
         token_counter: Callable[[Sequence[Message]], int] | None,
         notification_selector: NotificationSelector,
-        notification_context: Message | None = None,
         ignore_prompts: bool = False,
         prefer_question_answer: bool = False,
         include_update_digest: bool = False,
@@ -749,7 +703,6 @@ class StepDeliveryStoreMixin:
             notification_budget,
             token_counter,
             notification_selector,
-            notification_context,
             ignore_prompts,
             prefer_question_answer,
             include_update_digest,

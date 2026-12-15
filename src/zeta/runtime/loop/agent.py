@@ -31,7 +31,6 @@ from ...agent.pending_delivery import (
     SHUTDOWN_DELIVERY_TIMEOUT_SECONDS,
     NotificationInput,
     ProducerResult,
-    complete_notification_context_staging,
     delivery_disposition,
 )
 from ...agent.plan_mode import (
@@ -769,7 +768,6 @@ class AgentLoop(
         persist_user_message: bool = True,
         abort_signal: ToolAbortSignal | None = None,
         system_message: Message | None = None,
-        on_persisted: Callable[[], None] | None = None,
         notification_turn: bool = False,
         host_environment: Mapping[str, str] | None = None,
         host_instruction: str = "",
@@ -800,7 +798,7 @@ class AgentLoop(
         if self.hooks is not None and system_message is None and not notification_turn:
             self.hooks.user_prompt_submit(user_text)
         if system_message is not None and not notification_turn:
-            await self._append_turn_message(system_message, on_persisted=on_persisted)
+            await self._append_turn_message(system_message)
         elif system_message is None and not notification_turn and persist_user_message:
             user_message = user_message_for_turn(
                 user_text,
@@ -945,7 +943,7 @@ class AgentLoop(
                             self, step_delivery, watchdog, delivery_scope, foreground,
                             DeliveryPreparation(
                                 "after_tools" if new_request else "retry", turn_number,
-                                host_instruction, notification_turn, system_message,
+                                host_instruction,
                                 turn_number == 1 and not notification_turn and system_message is None
                                 and origin in {MessageOrigin.USER, MessageOrigin.SKILL_EXPANSION, MessageOrigin.SLASH_EXPANSION},
                                 retrying_context, overflow_context_tokens,
@@ -956,9 +954,6 @@ class AgentLoop(
                                     yield result
                                 else:
                                     prepared_delivery = result
-                        system_message, on_persisted = complete_notification_context_staging(
-                            prepared_delivery, system_message, notification_turn, on_persisted
-                        )
                         self._delivery_wake_pending = False
                         self._delivering_prompt_id = prepared_delivery.prompt_id
                         disposition = delivery_disposition(

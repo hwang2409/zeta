@@ -19,7 +19,7 @@ from .types import (
 def is_harness_notification(message: Message) -> bool:
     """Return whether a message is harness data, always sent marked.
 
-    Notifications, nudges, host context, and turn context are data from the
+    Notifications, nudges, and host context are data from the
     harness or a client, never part of the system prompt.
     """
     metadata = message.metadata
@@ -28,7 +28,6 @@ def is_harness_notification(message: Message) -> bool:
         and (
             metadata.get(MESSAGE_ORIGIN_METADATA) == MessageOrigin.HARNESS_NUDGE.value
             or metadata.get(host_context.HOST_CONTEXT_METADATA) is True
-            or metadata.get("turn_context") is True
         )
     )
 

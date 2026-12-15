@@ -2322,6 +2322,145 @@
       "data_code": null,
       "meaning": "no active session, or the active session requires a host binding"
     },
+    "notification_context_capacity": {
+      "code": -32005,
+      "data": {
+        "properties": {
+          "code": {
+            "const": "notification_context_capacity"
+          },
+          "limit": {
+            "const": 256
+          }
+        },
+        "required": [
+          "code",
+          "limit"
+        ],
+        "type": "object"
+      },
+      "data_code": "notification_context_capacity",
+      "meaning": "notification context capacity reached"
+    },
+    "notification_context_conflict": {
+      "code": -32005,
+      "data": {
+        "properties": {
+          "code": {
+            "const": "notification_context_conflict"
+          }
+        },
+        "required": [
+          "code"
+        ],
+        "type": "object"
+      },
+      "data_code": "notification_context_conflict",
+      "meaning": "work already has a different registration"
+    },
+    "notification_context_invalid": {
+      "code": -32602,
+      "data": {
+        "properties": {
+          "code": {
+            "const": "notification_context_invalid"
+          },
+          "reason": {
+            "enum": [
+              "keys",
+              "work",
+              "correlation_key",
+              "context",
+              "depth",
+              "count",
+              "ttl"
+            ]
+          }
+        },
+        "required": [
+          "code",
+          "reason"
+        ],
+        "type": "object"
+      },
+      "data_code": "notification_context_invalid",
+      "meaning": "invalid notification context registration"
+    },
+    "notification_context_too_large": {
+      "code": -32602,
+      "data": {
+        "properties": {
+          "bytes": {
+            "type": "integer"
+          },
+          "code": {
+            "const": "notification_context_too_large"
+          },
+          "limit_bytes": {
+            "const": 16384
+          }
+        },
+        "required": [
+          "bytes",
+          "code",
+          "limit_bytes"
+        ],
+        "type": "object"
+      },
+      "data_code": "notification_context_too_large",
+      "meaning": "notification context is too large"
+    },
+    "notification_context_work_not_found": {
+      "code": -32012,
+      "data": {
+        "properties": {
+          "code": {
+            "const": "notification_context_work_not_found"
+          },
+          "work": {
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "kind": {
+                "enum": [
+                  "child_run",
+                  "background_task"
+                ]
+              }
+            },
+            "required": [
+              "id",
+              "kind"
+            ],
+            "type": "object"
+          }
+        },
+        "required": [
+          "code",
+          "work"
+        ],
+        "type": "object"
+      },
+      "data_code": "notification_context_work_not_found",
+      "meaning": "notification context work was not found"
+    },
+    "notification_context_work_retired": {
+      "code": -32005,
+      "data": {
+        "properties": {
+          "code": {
+            "const": "notification_context_work_retired"
+          }
+        },
+        "required": [
+          "code"
+        ],
+        "type": "object"
+      },
+      "data_code": "notification_context_work_retired",
+      "meaning": "notification context work is retired"
+    },
     "observer_output_overflow": {
       "code": -32011,
       "data": {
@@ -6286,6 +6425,10 @@
       "implies": [],
       "requires": []
     },
+    "notification_context_v1": {
+      "implies": [],
+      "requires": []
+    },
     "otel": {
       "implies": [],
       "requires": []
@@ -6414,10 +6557,6 @@
       "requires": []
     },
     "tool_approval_origin": {
-      "implies": [],
-      "requires": []
-    },
-    "turn_context": {
       "implies": [],
       "requires": []
     },
@@ -9345,6 +9484,164 @@
       },
       "since": "1.0"
     },
+    "notification_context_register": {
+      "access": "session_mutation",
+      "control_lane": false,
+      "feature": "notification_context_v1",
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "context": {
+            "additionalProperties": false,
+            "properties": {
+              "data": {},
+              "label": {
+                "maxLength": 80,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "data"
+            ],
+            "type": "object"
+          },
+          "correlation_key": {
+            "maxLength": 256,
+            "minLength": 1,
+            "type": "string"
+          },
+          "session_id": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "ttl_seconds": {
+            "default": 604800,
+            "maximum": 2592000,
+            "minimum": 60,
+            "type": "integer"
+          },
+          "work": {
+            "oneOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "id": {
+                    "maxLength": 256,
+                    "pattern": "^[^:]+(?::[1-9][0-9]*){1,64}$",
+                    "type": "string"
+                  },
+                  "kind": {
+                    "const": "child_run"
+                  }
+                },
+                "required": [
+                  "id",
+                  "kind"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "id": {
+                    "pattern": "^task-[0-9a-f]{12}$",
+                    "type": "string"
+                  },
+                  "kind": {
+                    "const": "background_task"
+                  }
+                },
+                "required": [
+                  "id",
+                  "kind"
+                ],
+                "type": "object"
+              }
+            ]
+          }
+        },
+        "required": [
+          "context",
+          "correlation_key",
+          "session_id",
+          "work"
+        ],
+        "type": "object"
+      },
+      "result": {
+        "additionalProperties": false,
+        "properties": {
+          "accepted": {
+            "const": true
+          },
+          "correlation_key": {
+            "maxLength": 256,
+            "minLength": 1,
+            "type": "string"
+          },
+          "duplicate": {
+            "type": "boolean"
+          },
+          "expires_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "session_id": {
+            "type": "string"
+          },
+          "work": {
+            "oneOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "id": {
+                    "maxLength": 256,
+                    "pattern": "^[^:]+(?::[1-9][0-9]*){1,64}$",
+                    "type": "string"
+                  },
+                  "kind": {
+                    "const": "child_run"
+                  }
+                },
+                "required": [
+                  "id",
+                  "kind"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "id": {
+                    "pattern": "^task-[0-9a-f]{12}$",
+                    "type": "string"
+                  },
+                  "kind": {
+                    "const": "background_task"
+                  }
+                },
+                "required": [
+                  "id",
+                  "kind"
+                ],
+                "type": "object"
+              }
+            ]
+          }
+        },
+        "required": [
+          "accepted",
+          "correlation_key",
+          "duplicate",
+          "expires_at",
+          "session_id",
+          "work"
+        ],
+        "type": "object"
+      },
+      "since": "1.2"
+    },
     "path_complete": {
       "access": "controller_read",
       "control_lane": false,
@@ -10850,49 +11147,6 @@
         "required": [
           "approval_mode",
           "model"
-        ],
-        "type": "object"
-      },
-      "since": "1.1"
-    },
-    "set_turn_context": {
-      "access": "session_mutation",
-      "control_lane": false,
-      "feature": "turn_context",
-      "params": {
-        "properties": {
-          "text": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          }
-        },
-        "required": [
-          "text"
-        ],
-        "type": "object"
-      },
-      "result": {
-        "properties": {
-          "accepted": {
-            "type": "boolean"
-          },
-          "pending": {
-            "type": "boolean"
-          },
-          "session_id": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "accepted",
-          "pending",
-          "session_id"
         ],
         "type": "object"
       },

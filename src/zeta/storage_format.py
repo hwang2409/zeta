@@ -27,7 +27,7 @@ from ._unix_permissions import make_private_directory
 from .locking import format_lock, open_created, shape_lock
 
 # Additive development epoch on feature/serve-multichannel. Collapse at the main port.
-WRITER_EPOCH: Final = 20
+WRITER_EPOCH: Final = 21
 P06_FEATURE_EPOCH: Final = 6
 CHILD_QUESTION_STATES: Final = frozenset({"pending", "answered", "withdrawn"})
 
@@ -53,6 +53,7 @@ class StorageFeature(StrEnum):
     DELIVERY_TOOL_POLICY_DEFERRED = "delivery_tool_policy_deferred"
     DELIVERY_TOOL_POLICY_CHILD = "delivery_tool_policy_child"
     DELIVERY_TOOL_POLICY_ACCEPTANCE = "delivery_tool_policy_acceptance"
+    NOTIFICATION_CONTEXT = "notification_context"
     GOOGLE_ACCOUNT = "google_account"  # stored google entries stay readable; no writer
 
 
@@ -73,6 +74,7 @@ FEATURE_EPOCHS: Final[dict[StorageFeature, int]] = {
     StorageFeature.DELIVERY_TOOL_POLICY: 17,  # reserved root/revision format
     StorageFeature.DELIVERY_TOOL_POLICY_ACCEPTANCE: 18,  # live delivery rows
     StorageFeature.DELIVERY_TOOL_POLICY_DEFERRED: 20,
+    StorageFeature.NOTIFICATION_CONTEXT: 21,
     StorageFeature.DELIVERY_TOOL_POLICY_CHILD: 19,  # child resume lower bound and non-replayable approvals
     StorageFeature.CHILD_QUESTION_HOLD: 13,
     StorageFeature.PROVIDER_RECOVERY: 13,
@@ -177,6 +179,11 @@ ACCEPTED_KEY_SETS: Final[dict[str, frozenset[str]]] = {
     }),
     "hook_config": frozenset({"hook"}),
     "hook_record": frozenset({"event", "command", "timeout_seconds", "tools", "on_error"}),
+    "notification_context_registered": frozenset({
+        "version", "work", "correlation_key", "context", "ttl_seconds", "registered_at", "expires_at",
+    }),
+    "notification_context_work": frozenset({"kind", "id"}),
+    "notification_context_envelope": frozenset({"data", "label"}),
     "notification_marker": frozenset({"notification_id"}),
     "turn_history": frozenset({"turn_id", "reason"}),
     "prompt_component": frozenset({"offset", "length", "digest"}),

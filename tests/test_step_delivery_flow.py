@@ -121,7 +121,7 @@ async def test_digest_staging_priority_budget_and_resume(tmp_path) -> None:
 
         first = await store.stage_delivery_request(
             1, lambda messages: 1 + ("Ordinary child updates" in messages[0].content[0].text),
-            _select_notification_delivery, None, include_update_digest=True,
+            _select_notification_delivery, include_update_digest=True,
         )
         assert first.notification_ids == tuple(entry.id for entry in priority)
         assert not first.more_notifications

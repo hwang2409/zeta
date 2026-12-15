@@ -826,19 +826,18 @@ def _host_context(
     value = params["host_context"]
     try:
         return host_context.validate(value)
-    except ValueError as exc:
-        reason = str(exc)
-    if reason == "too_large":
+    except host_context.HostContextError as exc:
+        if exc.byte_count is not None:
+            raise ProtocolError(
+                ErrorDescriptor.HOST_CONTEXT_TOO_LARGE,
+                f"host_context exceeds {host_context.MAX_BYTES} bytes",
+                {"limit_bytes": host_context.MAX_BYTES, "bytes": exc.byte_count},
+            ) from None
         raise ProtocolError(
-            ErrorDescriptor.HOST_CONTEXT_TOO_LARGE,
-            f"host_context exceeds {host_context.MAX_BYTES} bytes",
-            {"limit_bytes": host_context.MAX_BYTES, "bytes": host_context.size(value)},
-        )
-    raise ProtocolError(
-        ErrorDescriptor.HOST_CONTEXT_INVALID,
-        "host_context must be an object with data and an optional one-line label",
-        {"reason": reason},
-    )
+            ErrorDescriptor.HOST_CONTEXT_INVALID,
+            "host_context must be an object with data and an optional one-line label",
+            {"reason": exc.reason},
+        ) from None
 
 
 def _reject_host_context(params: dict[str, Any]) -> None:

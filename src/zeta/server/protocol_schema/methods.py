@@ -8,6 +8,7 @@ fields stay valid. Legacy methods read only the params they know, so their param
 from __future__ import annotations
 
 from ...core.child_runs import NONTERMINAL_AGENT_STATES, TERMINAL_AGENT_STATES
+from ...core.store.notification_context import DEFAULT_TTL, MAX_TTL, MIN_TTL
 from ...project_inbox import KINDS
 from ...telemetry.health import (
     STORAGE_NUMBERS,
@@ -45,6 +46,14 @@ _OFFSET = {"type": "integer", "minimum": 0}
 def _params(required: dict[str, object] | None = None, optional: dict[str, object] | None = None) -> dict[str, object]:
     """A closed params object: ``require_params`` rejects every undeclared field."""
     return {**_object(required, optional), "additionalProperties": False}
+
+
+_NOTIFICATION_WORK = {"oneOf": [
+    _params({"kind": {"const": "child_run"}, "id": {"type": "string", "maxLength": 256,
+             "pattern": "^[^:]+(?::[1-9][0-9]*){1,64}$"}}),
+    _params({"kind": {"const": "background_task"}, "id": {"type": "string", "pattern": "^task-[0-9a-f]{12}$"}}),
+]}
+_NOTIFICATION_CORRELATION = {"type": "string", "minLength": 1, "maxLength": 256}
 
 
 def _array(items: dict[str, object]) -> dict[str, object]:
@@ -452,7 +461,18 @@ _SESSION = {
         _object({"delivery_id": {"type": "string", "pattern": "^[A-Za-z0-9_.:-]{1,128}$"}}),
         _object({"delivery_id": STRING, "status": STRING}, {"outcome": STRING}),
     ),
-    "set_turn_context": (_object({"text": _nullable(STRING)}), _object({"accepted": BOOLEAN, "session_id": STRING, "pending": BOOLEAN})),
+    "notification_context_register": (
+        _params({
+            "session_id": _TEXT, "work": _NOTIFICATION_WORK,
+            "correlation_key": _NOTIFICATION_CORRELATION,
+            "context": _params({"data": {}}, {"label": {"type": "string", "minLength": 1, "maxLength": 80}}),
+        }, {"ttl_seconds": {"type": "integer", "minimum": MIN_TTL, "maximum": MAX_TTL, "default": DEFAULT_TTL}}),
+        _params({
+            "accepted": {"const": True}, "duplicate": BOOLEAN, "session_id": STRING,
+            "work": _NOTIFICATION_WORK, "correlation_key": _NOTIFICATION_CORRELATION,
+            "expires_at": {"type": "string", "format": "date-time"},
+        }),
+    ),
     "session_tree": (_object(_SESSION_ID), _BRANCHES),
     "switch_branch": (_object({**_SESSION_ID, "head_id": _TEXT}), _BRANCHES),
     "fork_message": (_object({**_SESSION_ID, "message_id": _TEXT}), _BRANCHES),

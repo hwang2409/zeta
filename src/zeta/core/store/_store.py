@@ -613,7 +613,11 @@ class ConversationStore(
                 f"invalid payload for conversation entry {entry.id}"
             ) from exc
 
-    def _validate_notification_write(self, entry_type: str, data: Mapping[str, Any]) -> None:
+    def _validate_row_write(self, entry_type: str, data: Mapping[str, Any]) -> None:
+        if entry_type == "notification_context_registered" and not feature_enabled(
+            self._storage_lease.observed_epoch, StorageFeature.NOTIFICATION_CONTEXT
+        ):
+            raise StorageFormatError("notification context requires an advanced storage epoch")
         if entry_type != "notification":
             return
         kind = data.get("kind", AGENT_COMPLETION_NOTIFICATION_KIND)
@@ -674,7 +678,7 @@ class ConversationStore(
         entries: list[ConversationEntry] = []
         validated_messages: list[Message | None] = []
         for index, (entry_type, data) in enumerate(rows):
-            self._validate_notification_write(entry_type, data)
+            self._validate_row_write(entry_type, data)
             entry_id = uuid.uuid4().hex
             if entry_id in prior_ids or entry_id in batch_ids:
                 raise ConversationIntegrityError(
@@ -749,7 +753,7 @@ class ConversationStore(
             assert entry_type == "notification"
             data = json.loads(data.payload)
             copy_data = False
-        self._validate_notification_write(entry_type, data)
+        self._validate_row_write(entry_type, data)
         prior_ids = self._entry_ids
         if parent_id is not None and parent_id not in prior_ids:
             raise ConversationIntegrityError(f"missing prior parent {parent_id}")

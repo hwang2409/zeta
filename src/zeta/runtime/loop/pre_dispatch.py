@@ -13,7 +13,7 @@ from ...agent.pending_delivery import PreparedRequest, RequestCause, StepDeliver
 from ...agent.plan_mode import plan_mode_messages
 from ...core.context import BudgetExceeded
 from ...core.delivery_tool_policy import DeliveryPolicyBinding
-from ...protocol.types import Message, StreamEvent, StreamEventType
+from ...protocol.types import StreamEvent, StreamEventType
 from ...providers.must_complete_close import DeadlineClock
 from ._completion import ensure_context_reduced
 
@@ -80,8 +80,6 @@ class DeliveryPreparation:
     cause: RequestCause
     turn: int
     host_instruction: str
-    notification_turn: bool
-    system_message: Message | None
     include_update_digest: bool
     retrying_context: bool
     overflow_context_tokens: int | None
@@ -103,7 +101,6 @@ async def prepare_delivery(
     claim = await watchdog.wait(
         "delivery claim", "claiming delivery",
         partial(flow.claim_request, options.cause, foreground=foreground,
-                notification_context=options.system_message if options.notification_turn else None,
                 include_update_digest=options.include_update_digest),
     )
     loop._set_pre_dispatch_step("preparing context")

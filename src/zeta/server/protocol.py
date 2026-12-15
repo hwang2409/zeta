@@ -41,6 +41,12 @@ class ErrorDescriptor(Enum):
         "external harness child refused: session tree usage budget is configured",
     )
     SESSION_TREE_BUDGET_ENABLE_BUSY = (-32004, "session_tree_budget_enable_busy", "session tree is not idle")
+    NOTIFICATION_CONTEXT_INVALID = (-32602, "notification_context_invalid", "invalid notification context registration")
+    NOTIFICATION_CONTEXT_TOO_LARGE = (-32602, "notification_context_too_large", "notification context is too large")
+    NOTIFICATION_CONTEXT_WORK_NOT_FOUND = (-32012, "notification_context_work_not_found", "notification context work was not found")
+    NOTIFICATION_CONTEXT_CONFLICT = (-32005, "notification_context_conflict", "work already has a different registration")
+    NOTIFICATION_CONTEXT_WORK_RETIRED = (-32005, "notification_context_work_retired", "notification context work is retired")
+    NOTIFICATION_CONTEXT_CAPACITY = (-32005, "notification_context_capacity", "notification context capacity reached")
     INTERNAL_ERROR = (-32000, None, "unexpected server or storage failure")
     CONNECTION_CAPACITY = (
         -32001,
@@ -288,7 +294,7 @@ class FeatureDescriptor(StrEnum):
     PROJECTS = "projects"
     PROJECTS_MEMORY_V2 = "projects-memory-v2", ("projects",)
     ABORT_SCOPE = "abort_scope"
-    TURN_CONTEXT = "turn_context"
+    NOTIFICATION_CONTEXT_V1 = "notification_context_v1"
     SEND_HOST_CONTEXT = "send_host_context"
     DELIVERY_TOOL_POLICY_V1 = "delivery_tool_policy_v1"
     DELIVERY_ID = "delivery_id"
@@ -535,10 +541,6 @@ class MethodDescriptor(Enum):
     LOGIN_CANCEL = ("login_cancel", "1.1", None, Access.CONTROLLER_WRITE, "login is unavailable on this server")
     LOGIN_PROVIDERS = ("login_providers", "1.1", None, Access.CONTROLLER_READ, "login is unavailable on this server")
     PING = _Method("ping", "1.1", "ping", Access.READ, "ping requires the negotiated ping feature", control_lane=True)
-    SET_TURN_CONTEXT = (
-        "set_turn_context", "1.1", "turn_context", Access.SESSION_MUTATION,
-        "set_turn_context requires negotiated turn_context feature",
-    )
     LIST_PROJECTS = (
         "list_projects", "1.1", "projects", Access.CONTROLLER_READ,
         "list_projects requires the negotiated projects feature",

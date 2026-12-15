@@ -5313,7 +5313,7 @@ async def test_session_swap_rejects_pending_notification_handoff(
     notification_captured = asyncio.Event()
     release_notification = asyncio.Event()
     original_notify = server.controllers.attached().control._notify
-    original_notification_turn = server.turn_contexts.run_notification_turn
+    original_notification_turn = AgentLoop.run_notification_turn
 
     async def notify(event: str, *args: object, **kwargs: object) -> None:
         await original_notify(event, *args, **kwargs)
@@ -5324,12 +5324,14 @@ async def test_session_swap_rejects_pending_notification_handoff(
     async def gated_notification_turn(*args: object, **kwargs: object):
         notification_captured.set()
         await asyncio.wait_for(release_notification.wait(), TIMEOUT)
-        return await original_notification_turn(*args, **kwargs)
+        async with aclosing(original_notification_turn(*args, **kwargs)) as events:
+            async for event in events:
+                yield event
 
     # test-contract: seam serve has no public agent-end publication gate
     monkeypatch.setattr(server.controllers.attached().control, "_notify", notify)
     monkeypatch.setattr(
-        server.turn_contexts, "run_notification_turn", gated_notification_turn
+        AgentLoop, "run_notification_turn", gated_notification_turn
     )  # test-contract: seam serve has no public notification-turn start gate
     notification_turn: asyncio.Task[None] | None = None
     try:
@@ -5433,7 +5435,7 @@ async def test_session_swap_reserves_child_completion_during_setup(
     original_run_setup = server.controllers.attached().runtime._run_setup
     original_terminate_approvals = server.controllers.attached().control._terminate_pending_approvals
     original_schedule_wake = server.controllers.attached().control._schedule_background_wake
-    original_notification_turn = server.turn_contexts.run_notification_turn
+    original_notification_turn = AgentLoop.run_notification_turn
     setup_calls = 0
     termination_calls = 0
     watcher: asyncio.Task[None] | None = None
@@ -5465,7 +5467,9 @@ async def test_session_swap_reserves_child_completion_during_setup(
     async def gated_notification_turn(*args: object, **kwargs: object):
         notification_captured.set()
         await asyncio.wait_for(release_notification.wait(), TIMEOUT)
-        return await original_notification_turn(*args, **kwargs)
+        async with aclosing(original_notification_turn(*args, **kwargs)) as events:
+            async for event in events:
+                yield event
 
     # test-contract: seam serve has no public session-setup gate
     monkeypatch.setattr(server.controllers.attached().runtime, "_run_setup", gated_run_setup)
@@ -5478,7 +5482,7 @@ async def test_session_swap_reserves_child_completion_during_setup(
         server.controllers.attached().control, "_schedule_background_wake", observe_schedule_wake
     )
     monkeypatch.setattr(
-        server.turn_contexts, "run_notification_turn", gated_notification_turn
+        AgentLoop, "run_notification_turn", gated_notification_turn
     )  # test-contract: seam serve has no public notification-turn start gate
     try:
         await _request(reader, writer, 3, "send", {"text": "start child"})

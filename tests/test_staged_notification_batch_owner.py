@@ -16,12 +16,11 @@ from zeta.core.checkpoints import ConversationEntry
 from zeta.core.checkpoints.mutation import ConversationGenerationConflict
 from zeta.core.store import ConversationStore
 from zeta.core.store._step_delivery import StagedDelivery
-from zeta.protocol.types import Message, MessageRole, TextContent
+from zeta.protocol.types import Message, TextContent
 
 CASES = (
     ("partial-overlap", None, None, 0),
-    ("disjoint-and-nested", None, None, 0),
-    ("duplicate-stage", None, None, 0),
+    ("disjoint-and-overlap", None, None, 0),
     ("duplicate-ack", None, None, 0),
     ("coalesced-remainder", None, None, 0),
     ("stage-lock", "stage", "lock", 0),
@@ -50,14 +49,13 @@ def _text(message: Message) -> str:
 
 async def _stage(
     store: ConversationStore,
-    context: str,
     budget: int | None = None,
     *,
     only: tuple[str, ...] = (),
-    reject_context: str = "",
+    reject_batch: tuple[str, ...] = (),
 ) -> StagedDelivery:
     def count(messages: Sequence[Message]) -> int:
-        if reject_context and any(_text(msg).startswith(reject_context) for msg in messages):
+        if reject_batch and any(_receipt_ids(msg) == reject_batch for msg in messages):
             return 100
         return sum(len(_receipt_ids(message)) for message in messages)
 
@@ -65,10 +63,7 @@ async def _stage(
         relevant = [entry for entry in pending if not only or entry.id in only]
         return _select_notification_delivery(writer, relevant, limit, counter, include_update_digest)
 
-    return await store.stage_delivery_request(
-        budget, count, select,
-        Message(MessageRole.SYSTEM, [TextContent(context)], metadata={"turn_context": True}),
-    )
+    return await store.stage_delivery_request(budget, count, select)
 
 
 async def _publish(store: ConversationStore, name: str) -> ConversationEntry:
@@ -207,9 +202,9 @@ async def test_staged_notification_batch_lifecycle(
         notifications[entry.id] = entry
         return entry.id
 
-    async def recover(expected: tuple[str, ...], context: str) -> None:
+    async def recover(expected: tuple[str, ...]) -> None:
         before = store.active_branch_head_sequence()
-        recovered = await _stage(store, "retry context")
+        recovered = await _stage(store)
         assert recovered.notification_ids == expected
         assert store.active_branch_head_sequence() == before, "recovery must not append a third receipt"
         message = recovered.notification_message
@@ -219,21 +214,20 @@ async def test_staged_notification_batch_lifecycle(
         assert message is not None
         assert _receipt_ids(message) == expected
         text = _text(message)
-        assert text.startswith(f"{context}\n")
         assert {
             item for item, entry in notifications.items() if entry.data["question"] in text
         } == set(expected)
 
     try:
         a, b = await publish("A"), await publish("B")
-        first = await _stage(store, "first context")
+        first = await _stage(store)
         assert first.notification_ids == (a, b)
         await restart(a, b)
 
         if seam is not None:
             head = store.active_branch_head_sequence()
             invoke = (
-                partial(_stage, store, "newer context", 1)
+                partial(_stage, store, 1)
                 if operation == "stage" else partial(store.acknowledge_staged_delivery, None, (a,))
             )
             with monkeypatch.context() as patch:
@@ -249,16 +243,16 @@ async def test_staged_notification_batch_lifecycle(
             # A retry completes an uncommitted write or reuses the durable result.
             if operation == "stage":
                 head = store.active_branch_head_sequence()
-                assert (await _stage(store, "newer context", 1)).notification_ids == (a,)
+                assert (await _stage(store, 1)).notification_ids == (a,)
                 assert store.active_branch_head_sequence() == head + (1 - writes)
                 await restart(a, b)
             head = store.active_branch_head_sequence()
             await store.acknowledge_staged_delivery(None, (a,))
             assert store.active_branch_head_sequence() == head + (not already_acked)
             await restart(b)
-        elif case in {"disjoint-and-nested", "coalesced-remainder"}:
+        elif case in {"disjoint-and-overlap", "coalesced-remainder"}:
             c = await publish("C")
-            crossed = await _stage(store, "crossed context", only=(b, c), reject_context="first context", budget=2)
+            crossed = await _stage(store, only=(b, c), reject_batch=(b,), budget=2)
             assert crossed.notification_ids == (b, c)
             if case == "coalesced-remainder":
                 # Both overlap sources become [B]; the newer source wins.
@@ -266,40 +260,27 @@ async def test_staged_notification_batch_lifecycle(
                 await store.acknowledge_staged_delivery(None, (a, c))
                 await restart(b)
                 assert [ids for ids, _ in _batches(store)] == [(b,)]
-                await recover((b,), "crossed context")
+                await recover((b,))
                 await store.acknowledge_staged_delivery(None, (b,))
                 await restart()
-                await recover((), "")
+                await recover(())
                 return
             d = await publish("D")
-            disjoint = await _stage(store, "disjoint context", only=(d,))
+            disjoint = await _stage(store, only=(d,))
             assert disjoint.notification_ids == (d,)
             await restart(a, b, c, d)
-            nested = await _stage(store, "nested context", budget=1, only=(b,), reject_context="crossed context")
-            assert nested.notification_ids == (b,)
-            await restart(a, b, c, d)
-            await store.acknowledge_staged_delivery(None, nested.notification_ids)
+            await store.acknowledge_staged_delivery(None, (b,))
             await restart(a, c, d)
-            for ids, context, active in [
-                ((d,), "disjoint context", (a, c)),
-                ((c,), "crossed context", (a,)),
-                ((a,), "first context", ()),
+            for ids, active in [
+                ((d,), (a, c)),
+                ((c,), (a,)),
+                ((a,), ()),
             ]:
-                await recover(ids, context)
+                await recover(ids)
                 await store.acknowledge_staged_delivery(None, ids)
                 await restart(*active)
-        elif case == "duplicate-stage":
-            head = store.active_branch_head_sequence()
-            second = await _stage(store, "newer context", 2, reject_context="first context")
-            assert second.notification_ids == (a, b)
-            assert store.active_branch_head_sequence() == head + 1
-            await restart(a, b)
-            assert [ids for ids, _ in _batches(store)] == [(a, b)]
-            await recover((a, b), "newer context")
-            await store.acknowledge_staged_delivery(None, (a, b))
-            await restart()
         else:
-            newer = await _stage(store, "newer context", budget=1)
+            newer = await _stage(store, budget=1)
             assert newer.notification_ids == (a,)
             await restart(a, b)
             head = store.active_branch_head_sequence()
@@ -314,10 +295,10 @@ async def test_staged_notification_batch_lifecycle(
                 await restart(b, durable_head=head + 1)
 
         if b in store.delivery_fold.active_notifications:
-            await recover((b,), "first context")
+            await recover((b,))
             await restart(b)
             await store.acknowledge_staged_delivery(None, (b,))
             await restart()
-        await recover((), "")
+        await recover(())
     finally:
         await asyncio.to_thread(store.close)

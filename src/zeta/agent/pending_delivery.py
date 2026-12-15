@@ -100,9 +100,6 @@ class PreparedRequest:
     def has_active_delivery(self) -> bool:
         return bool(self.prompt_id or self.notification_ids)
 
-    @property
-    def contains_turn_context(self) -> bool:
-        return any(message.metadata.get("turn_context") for message in self.messages)
 
 
 @dataclass(frozen=True, slots=True)
@@ -115,19 +112,6 @@ class DeliveryClaim:
 class TerminalResult:
     pending: bool
     closed_empty: bool
-
-
-def complete_notification_context_staging(
-    prepared: PreparedRequest,
-    system_message: Message | None,
-    notification_turn: bool,
-    on_persisted: Callable[[], None] | None,
-) -> tuple[Message | None, Callable[[], None] | None]:
-    if not notification_turn or not prepared.contains_turn_context:
-        return system_message, on_persisted
-    if on_persisted is not None:
-        on_persisted()
-    return None, None
 
 
 def delivery_disposition(
@@ -358,13 +342,12 @@ class StepDeliveryFlow:
     async def prepare_request(
         self, cause: RequestCause, assembled: Sequence[Message],
         tool_schemas: Sequence[Mapping[str, Any]] = (), *,
-        notification_context: Message | None = None,
         prefer_question_answer: bool = False,
         include_update_digest: bool = False,
     ) -> PreparedRequest:
         """Prepare a delivery-only request for a consumer without native tools."""
         claim = await self.claim_request(
-            cause, notification_context=notification_context,
+            cause,
             prefer_question_answer=prefer_question_answer, include_update_digest=include_update_digest,
         )
         if claim.binding is not None:
@@ -385,7 +368,6 @@ class StepDeliveryFlow:
         cause: RequestCause,
         *,
         foreground: DeliveryPolicyBinding | None = None,
-        notification_context: Message | None = None,
         prefer_question_answer: bool = False,
         include_update_digest: bool = False,
     ) -> DeliveryClaim:
@@ -404,7 +386,7 @@ class StepDeliveryFlow:
             staged = await self.store.stage_delivery_request(
                 None if assembler is None else assembler.delivery_notification_budget,
                 None if assembler is None else assembler.estimate_messages,
-                _select_notification_delivery, notification_context,
+                _select_notification_delivery,
                 ignore_prompts=self.question_settlement,
                 prefer_question_answer=prefer_question_answer,
                 include_update_digest=include_update_digest and self._active_steering is None,
