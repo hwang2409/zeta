@@ -12,6 +12,7 @@ import subprocess
 import tarfile
 import tempfile
 from dataclasses import dataclass, field
+from hashlib import sha256
 from pathlib import Path
 from typing import BinaryIO
 from urllib.parse import unquote, urlparse
@@ -106,6 +107,7 @@ _REMOTE_LEASE_HOME = "\n".join(
 
 _REMOTE_WRITER_EPOCH = rf'''
 import contextlib, fcntl, json, os, pathlib, secrets, stat, sys, time
+from hashlib import sha256
 from pathlib import Path
 _PROJECT_LOCKS_FEATURE_EPOCH = {FEATURE_EPOCHS[StorageFeature.PROJECT_LOCKS]}
 _WRITER_EPOCH = WRITER_EPOCH = {writer_epoch()}
@@ -629,6 +631,7 @@ class SshTransport:
     name: str | None = None
     max_archive_bytes: int = DEFAULT_MAX_ARCHIVE_BYTES
     max_archive_members: int = DEFAULT_MAX_ARCHIVE_MEMBERS
+    local_home: Path | None = field(default=None, kw_only=True)
     _resolved_home: str | None = field(default=None, init=False, repr=False)
 
     def __post_init__(self) -> None:
@@ -645,13 +648,13 @@ class SshTransport:
             raise RemoteSyncError("archive member limit must be positive")
 
     @classmethod
-    def from_url(cls, name: str, value: str) -> SshTransport:
+    def from_url(cls, name: str, value: str, *, local_home: Path | None = None) -> SshTransport:
         parsed = urlparse(value)
         if parsed.scheme != "ssh" or not parsed.hostname or parsed.query or parsed.fragment:
             raise RemoteSyncError(f"remote {name!r} must be an ssh:// URL")
         host = parsed.netloc
         path = unquote(parsed.path) if parsed.path else "~/.zeta"
-        return cls(host=host, remote_home=path, name=name)
+        return cls(host=host, remote_home=path, name=name, local_home=local_home)
 
     @property
     def machine_id(self) -> str:
@@ -676,6 +679,12 @@ class SshTransport:
             )
             expected = self._existing_session_state(session_id, outgoing, force)
             self._install_session(session_id, outgoing, expected)
+            if self.local_home is not None:
+                from ..telemetry.fact_versions import publication
+                from ..telemetry.facts import Kind, Operation
+
+                target = sha256(f"{self.host}\0{self.remote_home}".encode()).hexdigest()[:32]
+                publication(self.local_home, Operation(Kind.PUBLICATION), target=target)
             shutil.copyfile(outgoing / "transfer.json", snapshot / "transfer.json")
         return snapshot
 

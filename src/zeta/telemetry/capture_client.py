@@ -75,6 +75,7 @@ class FrameType(IntEnum):
     OUTPUT_BATCH = 26
     OUTPUT_LINK = 27
     OUTPUT_RECEIPT = 28
+    FACT_BATCH = 29
 
 
 class ProtocolFrameError(RuntimeError):

@@ -2,7 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
+
 from ...skills import load_skill_prompt
+from ...telemetry.fact_versions import artifact, versions
+from ...telemetry.facts import Dimension, Kind
+from ...telemetry.final_body import current_tool_recorder
 from ..registry import ToolRegistry
 
 
@@ -13,7 +18,11 @@ async def _load(registry: ToolRegistry, arguments: dict[str, str]) -> str:
     except ValueError:
         await registry.refresh_live_config(force=True)
         meta = registry.skill_catalog.find(name)
-    return load_skill_prompt(meta)
+    text = load_skill_prompt(meta)
+    if (recorder := current_tool_recorder()) is not None:
+        version = await asyncio.to_thread(artifact, Dimension.SKILL, text)
+        versions(recorder, Kind.TOOL, (version,))
+    return text
 
 
 def register(registry: ToolRegistry) -> None:

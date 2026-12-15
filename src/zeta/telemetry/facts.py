@@ -1,0 +1,452 @@
+"""Closed scalar facts shared by the producer and the receiver."""
+
+from __future__ import annotations
+
+import json
+import re
+from dataclasses import asdict, dataclass
+from enum import StrEnum
+from typing import Literal
+
+from .capture_client import _unique_fields
+from .owner import CaptureOwner, HomeOwner, SessionOwner, owner_from_wire, owner_to_wire
+
+MAX_RECORDS = 256
+MAX_RECORD_BYTES = 16 * 1024
+MAX_OPERATION_BYTES = 64 * 1024
+MAX_BATCH_BYTES = MAX_RECORD_BYTES + 4096
+
+
+class Kind(StrEnum):
+    SESSION = 'session'
+    TURN = 'turn'
+    CONTEXT = 'context'
+    COMPACTION = 'compaction'
+    SUMMARY = 'summary'
+    MODEL = 'logical_call'
+    ATTEMPT = 'provider_attempt'
+    APPROVAL = 'approval'
+    TOOL = 'tool'
+    PROCESS = 'process'
+    NETWORK = 'network'
+    STORE = 'store'
+    CHILD = 'child'
+    NOTIFICATION = 'notification'
+    RETENTION = 'retention'
+    RECLAIM = 'reclaim'
+    PUBLICATION = 'publication'
+    RESTART = 'restart'
+    OWNER_TRANSITION = 'owner_transition'
+
+
+class Decision(StrEnum):
+    ACCEPTED = 'accepted'
+    BUDGET_REFUSED = 'budget_refused'
+    CAPACITY_REFUSED = 'capacity_refused'
+    QUEUE_REFUSED = 'queue_refused'
+    POLICY_REFUSED = 'policy_refused'
+    INCLUDED = 'included'
+    EXCLUDED_ROLE = 'excluded_role'
+    EXCLUDED_BRANCH = 'excluded_branch'
+    EXCLUDED_SUPERSEDED = 'excluded_superseded'
+    TOOL_RESULT_TRUNCATED = 'tool_result_truncated'
+    TAIL_TRUNCATED = 'tail_truncated'
+    CACHE_BREAK = 'cache_break'
+    EVICTION_MARKER = 'eviction_marker'
+    COMPACTION_REQUIRED = 'compaction_required'
+    COMPACTION_SKIPPED = 'compaction_skipped'
+    RETRY = 'retry'
+    RETRY_EXHAUSTED = 'retry_exhausted'
+    HOLD = 'hold'
+    HOLD_OUTWAITED = 'hold_outwaited'
+    ACCOUNT_SWITCH = 'account_switch'
+    MODEL_SWITCH = 'model_switch'
+    RESET = 'reset'
+    REPLAY = 'replay'
+    STALL = 'stall'
+    DENY_RULE = 'deny_rule'
+    ASK_RULE = 'ask_rule'
+    ALLOW_RULE = 'allow_rule'
+    SESSION_GRANT = 'session_grant'
+    DEFAULT_POLICY = 'default_policy'
+    HEADLESS_ASK_DENIED = 'headless_ask_denied'
+    USER_RESOLUTION = 'user_resolution'
+    ABORT_RACE = 'abort_race'
+    CLEANUP = 'cleanup'
+    CANCEL = 'cancel'
+    RESUME = 'resume'
+    RESTART = 'restart'
+    DELETE = 'delete'
+    RECLAIM = 'reclaim'
+    PUBLISH = 'publish'
+    NOT_OBSERVABLE = 'not_observable'
+
+
+class Result(StrEnum):
+    SUCCESS = 'success'
+    FAILED = 'failed'
+    REFUSED = 'refused'
+    CANCELLED = 'cancelled'
+    AUTHORIZED = 'authorized'
+    SOURCE_ABSENT = 'source_absent'
+    SOURCE_REPLACED = 'source_replaced'
+
+
+class Dimension(StrEnum):
+    ZETA = 'zeta'
+    BUILD = 'build'
+    DIRTY = 'dirty'
+    PYTHON = 'python'
+    PLATFORM = 'platform'
+    WRITER_EPOCH = 'writer_epoch'
+    TELEMETRY_SCHEMA = 'telemetry_schema'
+    PAGE_SIZE = 'page_size'
+    FACT_SCHEMA = 'fact_schema'
+    REDACTION = 'redaction'
+    ADAPTER = 'adapter'
+    SERIALIZER = 'serializer'
+    MODEL = 'model'
+    PROVIDER = 'provider'
+    ACCOUNT = 'account'
+    ENDPOINT = 'endpoint'
+    METHOD = 'method'
+    MEDIA_TYPE = 'media_type'
+    SANDBOX = 'sandbox'
+    TOOL_REGISTRY = 'tool_registry'
+    BEHAVIOR = 'behavior'
+    PROFILE = 'profile'
+    SKILL = 'skill'
+    SKILL_CATALOG = 'skill_catalog'
+    INSTRUCTION = 'instruction'
+    TOOL_SCHEMA = 'tool_schema'
+
+
+@dataclass(frozen=True, slots=True)
+class Operation:
+    kind: Kind
+    parent_id: str | None = None
+    turn_id: str | None = None
+    turn_number: int | None = None
+    subject_owner: SessionOwner | None = None
+    current_owner: SessionOwner | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class OwnerTransitionSpec:
+    subject_owner: SessionOwner
+    current_owner: SessionOwner | None
+    observed_at_ns: int
+
+    @property
+    def kind(self) -> Kind:
+        return Kind.OWNER_TRANSITION
+
+
+type OperationSpec = Operation | OwnerTransitionSpec
+
+
+@dataclass(frozen=True, slots=True)
+class DecisionFact:
+    trigger: Decision
+    before: int | None = None
+    after: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class PhaseFact:
+    name: Literal['dispatch', 'wait', 'execute', 'chunk', 'map', 'reduce', 'fallback', 'cleanup']
+    start_ns: int
+    end_ns: int
+
+
+@dataclass(frozen=True, slots=True)
+class VersionFact:
+    dimension: Dimension
+    value: str | int | None = None
+    reason: Literal['unavailable', 'not_observable', 'legacy_unowned_prompt'] | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class LinkFact:
+    kind: Literal['call', 'attempt', 'predecessor', 'successor', 'tool', 'effect', 'child', 'notification', 'delivery', 'source', 'target']
+    identity: str
+
+
+@dataclass(frozen=True, slots=True)
+class OperationOutcome:
+    kind: Kind
+    result: Result
+    count: int | None = None
+
+
+type FactOwner = CaptureOwner | HomeOwner
+type Scalar = OperationSpec | DecisionFact | PhaseFact | VersionFact | LinkFact | OperationOutcome
+
+
+@dataclass(frozen=True, slots=True)
+class Anchor:
+    generation: str
+    pid: int
+    birth: tuple[int, ...]
+    wall_ns: int
+    monotonic_ns: int
+    process_kind: Literal['runtime', 'receiver', 'remote_sync', 'retention'] = 'runtime'
+    predecessor: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class Record:
+    ordinal: int
+    offset_ns: int
+    fact: Scalar
+
+
+@dataclass(frozen=True, slots=True)
+class Uncertain:
+    first: int
+    last: int
+    offset_ns: int
+
+
+@dataclass(frozen=True, slots=True)
+class Batch:
+    owner: FactOwner
+    operation_id: str
+    anchor: Anchor
+    started_ns: int  # generation-relative monotonic sample from the opening
+    record: Record | None
+    uncertain: Uncertain | None = None
+
+
+_TYPES = {
+    'open': Operation, 'owner_transition': OwnerTransitionSpec, 'decision': DecisionFact,
+    'phase': PhaseFact, 'version': VersionFact, 'link': LinkFact, 'terminal': OperationOutcome,
+}
+_TAGS = {cls: tag for tag, cls in _TYPES.items()}
+_HOME_KINDS = {Kind.RETENTION, Kind.RECLAIM, Kind.PUBLICATION, Kind.OWNER_TRANSITION}
+_HEX = re.compile('[0-9a-f]{32}')
+_KEY = re.compile('[a-zA-Z0-9_-]{1,100}')
+_DIGEST = re.compile('[0-9a-f]{64}')
+_VERSION = re.compile('[a-zA-Z0-9][a-zA-Z0-9_.+:-]{0,95}')
+
+
+def number(value: object, maximum: int = 2**63 - 1) -> None:
+    if type(value) is not int or not 0 <= value <= maximum:
+        raise ValueError('invalid fact integer')
+
+
+def token(value: object, pattern: re.Pattern = _KEY) -> None:
+    if not isinstance(value, str) or len(value) > 100 or not pattern.fullmatch(value):
+        raise ValueError('invalid fact identity')
+
+
+def _subject(owner: object) -> None:
+    if owner is not None and not isinstance(owner, SessionOwner):
+        raise ValueError('invalid fact subject')
+
+
+def validate(fact: Scalar) -> None:
+    if type(fact) not in _TAGS:
+        raise ValueError('unknown fact type')
+    match fact:
+        case Operation(kind, parent, turn, turn_number, subject, current):
+            if not isinstance(kind, Kind) or kind is Kind.OWNER_TRANSITION:
+                raise ValueError('invalid operation kind')
+            for value in (parent, turn):
+                if value is not None:
+                    token(value)
+            if turn_number is not None:
+                number(turn_number)
+            _subject(subject)
+            _subject(current)
+            if kind is not Kind.PUBLICATION and (subject is not None or current is not None):
+                raise ValueError('unexpected subject')
+        case OwnerTransitionSpec(subject, current, observed):
+            if not isinstance(subject, SessionOwner) or (current is not None and (
+                not isinstance(current, SessionOwner) or current == subject
+                or current.source_session_id != subject.source_session_id
+            )):
+                raise ValueError('invalid owner transition')
+            number(observed)
+        case DecisionFact(trigger, before, after):
+            if not isinstance(trigger, Decision):
+                raise TypeError('unknown decision')
+            for value in (before, after):
+                if value is not None:
+                    number(value)
+        case PhaseFact(name, start, end):
+            if name not in ('dispatch', 'wait', 'execute', 'chunk', 'map', 'reduce', 'fallback', 'cleanup'):
+                raise ValueError('unknown phase')
+            number(start)
+            number(end)
+            if start > end:
+                raise ValueError('decreasing phase')
+        case VersionFact(dimension, value, reason):
+            if not isinstance(dimension, Dimension):
+                raise TypeError('unknown dimension')
+            if value is None:
+                if reason not in ('unavailable', 'not_observable', 'legacy_unowned_prompt'):
+                    raise ValueError('missing version reason')
+            elif reason is not None:
+                raise ValueError('known version has reason')
+            elif dimension in _INTEGER_VERSIONS:
+                number(value)
+            else:
+                token(value, _DIGEST if dimension in _DIGEST_VERSIONS else _VERSION)
+        case LinkFact(kind, key):
+            if kind not in ('call', 'attempt', 'predecessor', 'successor', 'tool', 'effect', 'child', 'notification', 'delivery', 'source', 'target'):
+                raise ValueError('unknown link')
+            token(key)
+        case OperationOutcome(kind, result, count):
+            if not isinstance(kind, Kind) or not isinstance(result, Result):
+                raise TypeError('unknown outcome')
+            if count is not None:
+                number(count)
+
+
+_INTEGER_VERSIONS = {Dimension.WRITER_EPOCH, Dimension.TELEMETRY_SCHEMA, Dimension.PAGE_SIZE, Dimension.FACT_SCHEMA}
+_DIGEST_VERSIONS = {Dimension.ACCOUNT, Dimension.TOOL_REGISTRY, Dimension.BEHAVIOR, Dimension.PROFILE,
+                    Dimension.SKILL, Dimension.SKILL_CATALOG, Dimension.INSTRUCTION, Dimension.TOOL_SCHEMA}
+
+
+def validate_owner(owner: FactOwner, kind: Kind) -> None:
+    if isinstance(owner, HomeOwner):
+        legal = kind in _HOME_KINDS or kind is Kind.RESTART
+    elif isinstance(owner, SessionOwner):
+        legal = kind not in _HOME_KINDS
+    else:
+        legal = kind in {Kind.MODEL, Kind.ATTEMPT}
+    if not legal:
+        raise ValueError('illegal fact owner')
+
+
+_CONTEXT = set(list(Decision)[5:15])
+_PROVIDER = set(list(Decision)[15:24])
+_APPROVAL = set(list(Decision)[24:32])
+_ADMISSION = set(list(Decision)[:5])
+
+
+def validate_member(kind: Kind, fact: Scalar, offset: int, started: int) -> None:
+    if isinstance(fact, OperationOutcome):
+        special = {Result.SOURCE_ABSENT, Result.SOURCE_REPLACED}
+        if (kind is not fact.kind or (fact.result is Result.AUTHORIZED and kind is not Kind.APPROVAL)
+                or ((fact.result in special) != (kind is Kind.OWNER_TRANSITION))
+                or (kind is Kind.APPROVAL and fact.result is Result.SUCCESS)):
+            raise ValueError('illegal operation outcome')
+    if isinstance(fact, DecisionFact):
+        legal = _ADMISSION | {Decision.CLEANUP, Decision.CANCEL, Decision.NOT_OBSERVABLE}
+        if kind in {Kind.SESSION, Kind.TURN, Kind.CONTEXT, Kind.COMPACTION, Kind.SUMMARY}:
+            legal |= _CONTEXT
+        if kind in {Kind.MODEL, Kind.ATTEMPT, Kind.CHILD, Kind.SUMMARY}:
+            legal |= _PROVIDER | {Decision.RESUME}
+        if kind in {Kind.APPROVAL, Kind.TOOL}:
+            legal |= _APPROVAL
+        if kind in {Kind.SESSION, Kind.TURN, Kind.RESTART}:
+            legal |= {Decision.RESET, Decision.REPLAY, Decision.RESTART, Decision.RESUME}
+        if kind in _HOME_KINDS:
+            legal |= {Decision.DELETE, Decision.RECLAIM, Decision.RESUME, Decision.PUBLISH}
+        if fact.trigger not in legal:
+            raise ValueError('illegal decision family')
+    if isinstance(fact, PhaseFact):
+        if not started <= fact.start_ns <= fact.end_ns <= offset:
+            raise ValueError('phase outside operation')
+        if fact.name in ('chunk', 'map', 'reduce', 'fallback') and kind not in {Kind.SUMMARY, Kind.COMPACTION}:
+            raise ValueError('illegal phase family')
+
+
+def canonical(value: object) -> str:
+    return json.dumps(value, sort_keys=True, separators=(',', ':'), ensure_ascii=True, allow_nan=False)
+
+
+def _safe_strings(value: object) -> None:
+    from .lexical import LexicalDecision, LexicalSuppressor
+
+    if isinstance(value, str):
+        redactor = LexicalSuppressor()
+        redactor.feed(value)
+        if redactor.finish() is LexicalDecision.SUPPRESS:
+            raise ValueError('sensitive fact scalar')
+    elif isinstance(value, dict):
+        for child in value.values():
+            _safe_strings(child)
+
+
+def scalar(fact: Scalar) -> tuple[str, str]:
+    values = asdict(fact)
+    _safe_strings(values)
+    data = canonical(values)
+    if len(data) > MAX_RECORD_BYTES:
+        raise ValueError('fact record budget')
+    return _TAGS[type(fact)], data
+
+
+def encode(batch: Batch) -> bytes:
+    data = asdict(batch)
+    data['schema'] = 1
+    data['owner'] = owner_to_wire(batch.owner)
+    _safe_strings(data['owner'])
+    if batch.record is not None:
+        tag, safe = scalar(batch.record.fact)
+        data['record']['fact'] = [tag, json.loads(safe)]
+    return canonical(data).encode()
+
+
+def _decode_fact(tag: str, data: dict) -> Scalar:
+    cls = _TYPES.get(tag)
+    if cls is None or not isinstance(data, dict):
+        raise ValueError('invalid fact tag')
+    if cls in (Operation, OperationOutcome):
+        data['kind'] = Kind(data['kind'])
+    if cls is OperationOutcome:
+        data['result'] = Result(data['result'])
+    if cls is DecisionFact:
+        data['trigger'] = Decision(data['trigger'])
+    if cls is VersionFact:
+        data['dimension'] = Dimension(data['dimension'])
+    if cls in (Operation, OwnerTransitionSpec):
+        for key in ('subject_owner', 'current_owner'):
+            if data[key] is not None:
+                data[key] = SessionOwner(**data[key])
+    fact = cls(**data)
+    validate(fact)
+    return fact
+
+
+def decode(packet: bytes) -> Batch:
+    if not 0 < len(packet) <= MAX_BATCH_BYTES:
+        raise ValueError('fact batch size')
+    raw = json.loads(packet, object_pairs_hook=_unique_fields)
+    if type(schema := raw.pop('schema')) is not int or schema != 1:
+        raise ValueError('invalid fact schema')
+    owner = owner_from_wire(raw.pop('owner'), allow_home=True)
+    anchor = raw.pop('anchor')
+    anchor['birth'] = tuple(anchor['birth'])
+    anchor = Anchor(**anchor)
+    token(anchor.generation, _HEX)
+    number(anchor.pid, 2**31 - 1)
+    if not anchor.pid or len(anchor.birth) > 2 or anchor.process_kind not in ('runtime', 'receiver', 'remote_sync', 'retention'):
+        raise ValueError('invalid generation')
+    for value in (*anchor.birth, anchor.wall_ns, anchor.monotonic_ns):
+        number(value)
+    if anchor.predecessor is not None:
+        token(anchor.predecessor, _HEX)
+    record = raw.pop('record')
+    if record is not None:
+        record['fact'] = _decode_fact(*record['fact'])
+        record = Record(**record)
+        number(record.ordinal, MAX_RECORDS - 1)
+        number(record.offset_ns)
+    uncertain = raw.pop('uncertain')
+    if uncertain is not None:
+        uncertain = Uncertain(**uncertain)
+        number(uncertain.first, MAX_RECORDS - 1)
+        number(uncertain.last, MAX_RECORDS - 1)
+        number(uncertain.offset_ns)
+        if uncertain.first > uncertain.last:
+            raise ValueError('invalid uncertain range')
+    batch = Batch(owner, anchor=anchor, record=record, uncertain=uncertain, **raw)
+    token(batch.operation_id, _HEX)
+    number(batch.started_ns, 2**63 - 1 - anchor.wall_ns)
+    if record is None and uncertain is None or encode(batch) != packet:
+        raise ValueError('noncanonical fact batch')
+    return batch

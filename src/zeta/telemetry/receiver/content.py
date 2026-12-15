@@ -922,6 +922,7 @@ class Sweep:
         self.blob_limit = _MAX_BLOBS
         self.owners_done = False
         self.pending: list[str] = []
+        self.fact_sequence: int | None = 0
         self.output_key: tuple[str, str, str] | None = ("", "", "")
 
     def step(self, connection: sqlite3.Connection) -> bool:
@@ -931,6 +932,11 @@ class Sweep:
         if self.owners_done:
             if self.output_key is not None:
                 self.output_key = _repair_open_output(connection, self.output_key)
+                return False
+            if self.fact_sequence is not None:
+                from .facts import sweep
+
+                self.fact_sequence = sweep(connection, self.home, self.fact_sequence)
                 return False
             return self._orphans(connection, pending=False)
         # Bound the number of filesystem checks even when all owners are live.

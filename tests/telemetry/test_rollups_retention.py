@@ -160,7 +160,7 @@ CASES = (
     Case("a file over the vacuum bound migrates without vacuum", schema=2, seed=(span(1, NOW - DAY),), vacuum_max=0,
          expect={"PRAGMA auto_vacuum": 0, "PRAGMA user_version": store.SCHEMA_VERSION, "spans": 1, "hourly_series": 3}),
     Case("schema 3 migrates to an indexed span range", schema=3, seed=(span(1, NOW - DAY),),
-         expect={"PRAGMA auto_vacuum": 2, "PRAGMA user_version": store.SCHEMA_VERSION, "SELECT schema_version FROM viewer_meta": 5,
+         expect={"PRAGMA auto_vacuum": 2, "PRAGMA user_version": store.SCHEMA_VERSION, "SELECT schema_version FROM viewer_meta": 10,
                  "SELECT start_ns FROM spans": NOW - DAY, "SELECT sum(spans) FROM hourly_series": 3}),
     Case("late duplicate after a migrated prune is not recounted", schema=2, seed=(span(1, NOW - 30 * DAY),), start_at_now=True,
          late=(span(1, NOW - 30 * DAY),),

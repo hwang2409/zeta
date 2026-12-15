@@ -23,7 +23,7 @@ TERMINALS = frozenset({
     "redacted_conflict", "source_absent", "source_replaced", "stopping", "transform_integrity_failed",
     "transform_mismatch", "unsupported_format",
 })
-COUNTERS = (TERMINALS - {"available"}) | {"queue_full", "control_history_lost", "control_outcome_unknown"}
+COUNTERS = (TERMINALS - {"available"}) | {"queue_full", "control_history_lost", "control_outcome_unknown", "facts_open_handle_limit", "facts_record_limit"}
 _IDENTITY = re.compile(r"[0-9a-f]{32}")
 _SAFE_ID = re.compile(r"[a-zA-Z0-9_-]{1,128}")
 

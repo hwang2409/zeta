@@ -1,0 +1,319 @@
+"""SQLite adapter for scalar facts; all mutations run on the receiver writer."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from collections.abc import Callable
+from pathlib import Path
+
+from ..capture_control import ControlRefused
+from ..facts import (
+    MAX_OPERATION_BYTES,
+    Batch,
+    FactOwner,
+    Kind,
+    Operation,
+    OperationOutcome,
+    OwnerTransitionSpec,
+    Record,
+    Result,
+    canonical,
+    scalar,
+    validate_member,
+    validate_owner,
+)
+from ..owner import (
+    HomeOwner,
+    SessionOwner,
+    owner_liveness,
+    owner_scope,
+    owner_storage_key,
+)
+from .process import _read_home_id
+
+SCHEMA = (
+    """CREATE TABLE fact_generations (
+        generation TEXT PRIMARY KEY, home_id TEXT NOT NULL, pid INTEGER NOT NULL,
+        birth TEXT NOT NULL, wall_ns INTEGER NOT NULL, monotonic_ns INTEGER NOT NULL,
+        process_kind TEXT NOT NULL, predecessor TEXT, anchor_sequence INTEGER NOT NULL UNIQUE,
+        order_state TEXT NOT NULL
+    ) STRICT""",
+    """CREATE TABLE fact_operations (
+        operation_id TEXT PRIMARY KEY, owner_scope TEXT NOT NULL CHECK(owner_scope IN ('session','home','project','proxy','probe')),
+        owner_id TEXT NOT NULL, incarnation TEXT NOT NULL,
+        subject_id TEXT, subject_incarnation TEXT,
+        generation TEXT NOT NULL REFERENCES fact_generations,
+        operation_sequence INTEGER NOT NULL UNIQUE, operation_kind TEXT NOT NULL,
+        parent_id TEXT, turn_id TEXT, turn_number INTEGER,
+        start_offset INTEGER NOT NULL, started_wall INTEGER NOT NULL,
+        terminal_kind TEXT, completeness TEXT NOT NULL,
+        last_ordinal INTEGER NOT NULL
+    ) STRICT""",
+    """CREATE TABLE fact_records (
+        operation_id TEXT NOT NULL REFERENCES fact_operations ON DELETE CASCADE,
+        ordinal INTEGER NOT NULL CHECK(ordinal BETWEEN 0 AND 255),
+        record_kind TEXT NOT NULL, subtype TEXT NOT NULL, offset_ns INTEGER NOT NULL CHECK(offset_ns >= 0),
+        scalar_json TEXT NOT NULL CHECK(length(scalar_json) BETWEEN 2 AND 16384),
+        PRIMARY KEY(operation_id, ordinal)
+    ) STRICT""",
+    "CREATE INDEX fact_owner_page ON fact_operations(owner_scope, owner_id, incarnation, operation_sequence, operation_id)",
+    """CREATE INDEX fact_turn_page ON fact_operations(owner_scope, owner_id, incarnation, turn_id,
+        operation_sequence, operation_id) WHERE turn_id IS NOT NULL""",
+    """CREATE INDEX fact_parent_page ON fact_operations(owner_scope, owner_id, incarnation, parent_id,
+        operation_sequence, operation_id) WHERE parent_id IS NOT NULL""",
+    "CREATE INDEX fact_subject ON fact_operations(subject_id, subject_incarnation)",
+)
+
+
+def liveness(owner: FactOwner, home: Path) -> str:
+    if not isinstance(owner, HomeOwner):
+        return owner_liveness(owner, home)
+    try:
+        return 'live' if _read_home_id(home / 'telemetry' / 'home-id') == owner.home_id else 'content_invalid'
+    except (OSError, RuntimeError):
+        return 'content_invalid'
+
+
+def _sequence(db: sqlite3.Connection) -> int:
+    return db.execute('UPDATE viewer_meta SET committed_sequence=committed_sequence+1 RETURNING committed_sequence').fetchone()[0]
+
+
+def _anchor(db: sqlite3.Connection, home: Path, batch: Batch) -> None:
+    a = batch.anchor
+    home_id = _read_home_id(home / 'telemetry' / 'home-id')
+    identity = (home_id, a.pid, canonical(a.birth), a.wall_ns, a.monotonic_ns, a.process_kind, a.predecessor)
+    prior = db.execute('SELECT home_id,pid,birth,wall_ns,monotonic_ns,process_kind,predecessor FROM fact_generations WHERE generation=?',
+                       (a.generation,)).fetchone()
+    if prior is not None:
+        if tuple(prior) != identity:
+            raise ValueError('generation anchor conflict')
+        return
+    order = 'observed_only'
+    if a.predecessor is not None:
+        valid = db.execute('SELECT 1 FROM fact_generations WHERE generation=? AND home_id=?',
+                           (a.predecessor, home_id)).fetchone()
+        order = 'causal_predecessor' if valid and a.predecessor != a.generation else 'unknown_order'
+    db.execute('INSERT INTO fact_generations VALUES (?,?,?,?,?,?,?,?,?,?)', (a.generation, *identity, _sequence(db), order))
+
+
+def _key(owner: FactOwner) -> tuple[str, str, str]:
+    return owner_scope(owner), *owner_storage_key(owner)
+
+
+def _open(db: sqlite3.Connection, batch: Batch, spec: Operation | OwnerTransitionSpec) -> None:
+    validate_owner(batch.owner, spec.kind)
+    subject = spec.subject_owner
+    parent, turn, number = (spec.parent_id, spec.turn_id, spec.turn_number) if isinstance(spec, Operation) else (None, None, None)
+    db.execute('''INSERT INTO fact_operations VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)''', (
+        batch.operation_id, *_key(batch.owner), *(owner_storage_key(subject) if subject else (None, None)),
+        batch.anchor.generation, _sequence(db), spec.kind, parent, turn, number, batch.started_ns,
+        batch.anchor.wall_ns + batch.started_ns, None, 'open', -1,
+    ))
+
+
+def _insert(db: sqlite3.Connection, batch: Batch, home: Path, cutoff: int) -> str | None:
+    record, uncertain = batch.record, batch.uncertain
+    if batch.anchor.wall_ns + batch.started_ns < cutoff:
+        return 'facts_expired_report' if uncertain is not None else 'facts_expired_record'
+    operation_id = batch.operation_id
+    row = db.execute('''SELECT owner_scope,owner_id,incarnation,generation,start_offset,operation_kind,
+                               completeness,last_ordinal,terminal_kind
+                        FROM fact_operations WHERE operation_id=?''', (operation_id,)).fetchone()
+    if row is None and (record is None or record.ordinal != 0):
+        # Capacity can evict an opening before its age cutoff. Never resurrect it.
+        if uncertain is not None:
+            return 'facts_expired_report'
+        raise ValueError('opening not retained')
+    _anchor(db, home, batch)
+    identity = (*_key(batch.owner), batch.anchor.generation, batch.started_ns)
+    if row is None:
+        if not isinstance(record.fact, (Operation, OwnerTransitionSpec)) or record.offset_ns != batch.started_ns:
+            raise ValueError('invalid opening')
+        _open(db, batch, record.fact)
+        kind, completeness, committed, terminal = record.fact.kind, 'open', -1, None
+    else:
+        if tuple(row[:5]) != identity:
+            raise ValueError('operation identity conflict')
+        kind, completeness, committed, terminal = Kind(row[5]), *row[6:]
+    previous = db.execute('SELECT offset_ns FROM fact_records WHERE operation_id=? AND ordinal=?',
+                          (operation_id, committed)).fetchone()
+    offset = previous[0] if previous else batch.started_ns
+    if record is not None:
+        fact = record.fact
+        tag, data = scalar(fact)
+        subtype = (fact.kind.value if isinstance(fact, (Operation, OwnerTransitionSpec, OperationOutcome))
+                   else tag)
+        # Subtypes are closed typed dimensions, not arbitrary scalar values.
+        if tag in ('decision', 'phase', 'version', 'link'):
+            subtype = getattr(fact, {'decision': 'trigger', 'phase': 'name', 'version': 'dimension', 'link': 'kind'}[tag])
+        payload = ('open' if tag == 'owner_transition' else tag, subtype, record.offset_ns, data)
+        if record.ordinal <= committed:
+            stored = db.execute('SELECT record_kind,subtype,offset_ns,scalar_json FROM fact_records WHERE operation_id=? AND ordinal=?',
+                                (operation_id, record.ordinal)).fetchone()
+            if stored is None or tuple(stored) != payload:
+                db.execute("UPDATE fact_operations SET completeness='telemetry_loss' WHERE operation_id=?", (operation_id,))
+                return 'facts_idempotence_conflict'
+            return None
+    if record is None and uncertain.last <= committed:
+        return None
+    if uncertain is not None and uncertain.last > committed:
+        if (uncertain.first > committed + 1 or committed < 0 or terminal is not None
+                or uncertain.offset_ns < offset or record is not None and uncertain.last >= record.ordinal):
+            raise ValueError('invalid reconciliation suffix')
+        db.executemany('INSERT INTO fact_records VALUES (?,?,?,?,?,?)', (
+            (operation_id, ordinal, 'loss', 'uncertain', uncertain.offset_ns, '{}')
+            for ordinal in range(committed + 1, uncertain.last + 1)
+        ))
+        committed, offset, completeness = uncertain.last, uncertain.offset_ns, 'telemetry_loss'
+    if record is not None:
+        if record.ordinal != committed + 1 or record.offset_ns < offset or terminal is not None:
+            raise ValueError('invalid fact position')
+        if isinstance(record.fact, (Operation, OwnerTransitionSpec)) != (record.ordinal == 0):
+            raise ValueError('unexpected opening')
+        validate_member(kind, record.fact, record.offset_ns, batch.started_ns)
+        used = db.execute('SELECT COALESCE(SUM(length(scalar_json)),0) FROM fact_records WHERE operation_id=?',
+                          (operation_id,)).fetchone()[0]
+        if used + len(payload[-1]) > MAX_OPERATION_BYTES:
+            raise ValueError('fact operation budget')
+        db.execute('INSERT INTO fact_records VALUES (?,?,?,?,?,?)', (operation_id, record.ordinal, *payload))
+        committed = record.ordinal
+        if isinstance(record.fact, OperationOutcome):
+            terminal = record.fact.result
+            if completeness == 'open':
+                completeness = 'complete'
+    db.execute('UPDATE fact_operations SET last_ordinal=?,completeness=?,terminal_kind=? WHERE operation_id=?',
+               (committed, completeness, terminal, operation_id))
+    return None
+
+
+def commit(db: sqlite3.Connection, home: Path, batch: Batch, cutoff: int, *, admits_raw: Callable[[], bool]) -> str | None:
+    db.execute('BEGIN IMMEDIATE')
+    try:
+        state = liveness(batch.owner, home)
+        if state != 'live':
+            raise ControlRefused(state)
+        if not admits_raw() and batch.anchor.wall_ns + batch.started_ns >= cutoff:
+            raise ControlRefused('capacity_refused')
+        result = _insert(db, batch, home, cutoff)
+        state = liveness(batch.owner, home)
+        if state != 'live':
+            raise ControlRefused(state)
+        db.commit()
+        return result
+    except (TypeError, ValueError, KeyError) as exc:
+        db.rollback()
+        raise ControlRefused('content_invalid') from exc
+    except BaseException:
+        db.rollback()
+        raise
+
+
+def prune(db: sqlite3.Connection, cutoff: int | None) -> int:
+    where, values = ('WHERE started_wall < ?', (cutoff,)) if cutoff is not None else ('', ())
+    # Limit operation count as one operation can carry up to 256 records.
+    with db:
+        deleted = db.execute(f'''DELETE FROM fact_operations WHERE operation_id IN (
+            SELECT operation_id FROM fact_operations {where} ORDER BY operation_sequence LIMIT 16
+        )''', values).rowcount
+        db.execute('''DELETE FROM fact_generations WHERE generation IN (
+            SELECT g.generation FROM fact_generations g WHERE NOT EXISTS (
+                SELECT 1 FROM fact_operations o WHERE o.generation=g.generation
+            ) LIMIT 16
+        )''')
+    return deleted
+
+
+def page(db: sqlite3.Connection, owner: FactOwner, after: tuple[int, str], limit: int,
+         turn_id: str | None, parent_operation_id: str | None) -> list[dict]:
+    match turn_id, parent_operation_id:
+        case str(), None:
+            where, values = 'AND turn_id=?', (turn_id,)
+        case None, str():
+            where, values = 'AND parent_id=?', (parent_operation_id,)
+        case _:
+            where, values = '', ()
+    rows = db.execute(f'''SELECT o.*, g.order_state, g.anchor_sequence, g.wall_ns, g.monotonic_ns
+        FROM fact_operations o JOIN fact_generations g USING (generation)
+        WHERE owner_scope=? AND owner_id=? AND incarnation=? {where}
+        AND (operation_sequence,operation_id) > (?,?) ORDER BY operation_sequence,operation_id LIMIT ?
+    ''', (*_key(owner), *values, *after, limit)).fetchall()
+    operations = {row['operation_id']: {**dict(row), 'records': []} for row in rows}
+    if operations:
+        marks = ','.join('?' for _ in operations)
+        for record in db.execute(f'''SELECT * FROM fact_records WHERE operation_id IN ({marks})
+            ORDER BY operation_id,ordinal''', tuple(operations)):
+            row = dict(record)
+            row['scalar'] = json.loads(row.pop('scalar_json'))
+            operations[row['operation_id']]['records'].append(row)
+    return list(operations.values())
+
+
+def receiver_anchor():
+    import os
+    import time
+    from dataclasses import replace
+
+    from ..attempt_output import _birth
+    from ..operation import _anchor
+
+    a = _anchor(os.getpid())
+    return replace(a, process_kind='receiver', birth=_birth(a.pid)), time.monotonic_ns() - a.monotonic_ns
+
+
+def owner_transition(db: sqlite3.Connection, home: Path, subject: SessionOwner, current: SessionOwner | None) -> None:
+    """Project a stale owner observation in the caller's purge transaction."""
+    import time
+    from hashlib import sha256
+
+    try:
+        owner = HomeOwner(_read_home_id(home / 'telemetry' / 'home-id'))
+    except (OSError, RuntimeError):
+        return
+    key = 'owner-transition', owner.home_id, owner_storage_key(subject), owner_storage_key(current) if current else None
+    operation_id = sha256(canonical(key).encode()).hexdigest()[:32]
+    if db.execute('SELECT 1 FROM fact_operations WHERE operation_id=?', (operation_id,)).fetchone():
+        return
+    anchor, offset = receiver_anchor()
+    spec = OwnerTransitionSpec(subject, current, time.time_ns())
+    outcome = OperationOutcome(spec.kind, Result.SOURCE_ABSENT if current is None else Result.SOURCE_REPLACED)
+    batch = Batch(owner, operation_id, anchor, offset, Record(0, offset, spec))
+    _insert(db, batch, home, 0)
+    _insert(db, Batch(owner, operation_id, anchor, offset, Record(1, offset, outcome)), home, 0)
+
+
+def sweep(db: sqlite3.Connection, home: Path, after: int) -> int | None:
+    """Advance a bounded maintenance cursor over exact owner and process identities."""
+    from ...session_incarnation import current_owner
+    from ...tools._shared._external_identity import identity
+
+    rows = db.execute('''SELECT operation_sequence, operation_id, owner_scope, owner_id, incarnation,
+                                pid, birth, terminal_kind, completeness
+                         FROM fact_operations JOIN fact_generations USING (generation)
+                         WHERE operation_sequence > ? ORDER BY operation_sequence LIMIT 16''', (after,)).fetchall()
+    for _, operation, scope, owner_id, incarnation, pid, birth, terminal, completeness in rows:
+        if scope == 'session':
+            subject = SessionOwner(owner_id, incarnation)
+            current = current_owner(home, owner_id)
+            if current != subject:
+                with db:
+                    db.execute('BEGIN IMMEDIATE')
+                    db.execute('DELETE FROM fact_operations WHERE operation_id=?', (operation,))
+                    # Keep purge independent of whether an observation can be written.
+                    db.execute('SAVEPOINT owner_fact')
+                    try:
+                        owner_transition(db, home, subject, current)
+                    except (sqlite3.Error, OSError, ValueError):
+                        db.execute('ROLLBACK TO owner_fact')
+                    finally:
+                        db.execute('RELEASE owner_fact')
+                continue
+        birth = tuple(json.loads(birth))
+        if terminal is None and completeness == 'open' and birth:
+            try:
+                actor = identity(pid)
+            except OSError:
+                continue
+            if actor is None or actor.zombie or actor.birth != birth:
+                db.execute("UPDATE fact_operations SET completeness='process_loss' WHERE operation_id=?", (operation,))
+    return rows[-1][0] if rows else None

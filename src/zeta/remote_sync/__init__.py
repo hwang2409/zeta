@@ -36,9 +36,11 @@ from ..core.session_metadata import SessionMetadata
 from ..core.store import ConversationStore
 from ..core.transcript_recovery import RepairTarget, validate_recovery_records
 from ..locking import shape_lock
-from ..session_incarnation import LOCAL_NAMES, create_incarnation
+from ..session_incarnation import LOCAL_NAMES, create_incarnation, current_owner
 from ..session_retention.pin import RETENTION_PIN_FILENAME
 from ..storage_format import WriterLease, open_writer
+from ..telemetry.fact_versions import publication
+from ..telemetry.facts import Kind, Operation
 from .errors import RemoteSyncError
 from .memory import (
     MemoryTransferResult,
@@ -116,7 +118,11 @@ class LocalTransport:
                 installed_ids=installed_ids,
                 referenced_ids=referenced_ids,
             ):
-                return self._publish_session(snapshot, force=force)
+                previous = current_owner(self.home, manifest["session_id"])
+                published = self._publish_session(snapshot, force=force)
+                if (installed := current_owner(self.home, published.name)) is not None and installed != previous:
+                    publication(self.home, Operation(Kind.PUBLICATION, subject_owner=previous, current_owner=installed))
+                return published
 
     def _publish_session(self, snapshot: Path, *, force: bool) -> Path:
         manifest = _read_manifest(snapshot)
@@ -207,7 +213,7 @@ def resolve_transport(
     if configured is not None:
         if not isinstance(configured, str):
             raise RemoteSyncError(f"remote {target!r} must be an ssh:// URL")
-        transport = SshTransport.from_url(target, configured)
+        transport = SshTransport.from_url(target, configured, local_home=Path(home).expanduser())
         if remote_home is not None:
             transport.remote_home = remote_home
         return transport
@@ -215,7 +221,7 @@ def resolve_transport(
         raise RemoteSyncError(
             "unknown remote URL; configure an alias or pass an SSH host explicitly"
         )
-    return SshTransport(target, remote_home or "~/.zeta", name=target)
+    return SshTransport(target, remote_home or "~/.zeta", name=target, local_home=Path(home).expanduser())
 
 
 def push_session(

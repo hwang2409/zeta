@@ -22,7 +22,7 @@ from ..health import STORAGE_NUMBERS, CapacityState, CapacityWarning, CapState
 from ..owner import CaptureOwner, SessionOwner, owner_liveness
 from ..runtime import _SESSION_ID
 from ..spool import UnsafeSpoolError
-from . import content
+from . import content, facts
 from .capacity import low_water_bytes, measure_retained_files, normal_overshoot_bytes
 from .page import keyset_page
 from .paths import MAX_BYTES, RAW_DAYS, ROLLUP_DAYS, database_path
@@ -668,6 +668,20 @@ def _status(home: Path, endpoint: str | None, live: Mapping[str, Any], connectio
         "over_cap": over_cap,
         "health": {**live["health"], "storage": storage},
     }
+
+
+def iter_operations(home: Path, owner: facts.FactOwner, *, after: tuple[int, str] = (0, ""),
+                    limit: int = 100, turn_id: str | None = None,
+                    parent_operation_id: str | None = None) -> list[dict]:
+    """Fetch indexed facts for one exact live owner, without reading content blobs."""
+    if type(limit) is not int or not 1 <= limit <= 100:
+        raise ValueError("invalid fact page limit")
+    if turn_id is not None and parent_operation_id is not None:
+        raise ValueError("choose at most one fact filter")
+    if facts.liveness(owner, home) != "live":
+        return []
+    rows = _snapshot(home, lambda db: facts.page(db, owner, after, limit, turn_id, parent_operation_id))
+    return rows if facts.liveness(owner, home) == "live" else []
 
 
 def observation_content(home: Path, owner: CaptureOwner, group_id: str, kind: str, ordinal: int,

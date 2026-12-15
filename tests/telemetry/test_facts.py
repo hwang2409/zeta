@@ -1,0 +1,87 @@
+"""The committed ordinal is the only authority for lost receipts."""
+
+from dataclasses import replace
+
+import pytest
+
+from zeta.telemetry import facts
+from zeta.telemetry.owner import HomeOwner, ProjectOwner
+from zeta.telemetry.receiver import facts as projection
+from zeta.telemetry.receiver import store
+from zeta.telemetry.receiver.reader import iter_operations
+
+
+@pytest.fixture
+def operation(tmp_path):
+    telemetry = tmp_path / 'telemetry'
+    telemetry.mkdir()
+    (telemetry / 'home-id').write_text('a' * 32 + '\n')
+    path = telemetry / 'telemetry.sqlite3'
+    store.open_database(path)
+    db = store._connect(path)
+    owner = ProjectOwner.for_project('sample')
+    opening = facts.Batch(owner, 'b' * 32, facts.Anchor('c' * 32, 1, (), 100, 50), 0,
+                          facts.Record(0, 0, facts.Operation(facts.Kind.MODEL, turn_id='turn', parent_id='parent')))
+    try:
+        yield tmp_path, db, opening
+    finally:
+        db.close()
+
+
+def commit(db, home, batch, cutoff=0):
+    return projection.commit(db, home, facts.decode(facts.encode(batch)), cutoff, admits_raw=lambda: True)
+
+
+@pytest.mark.parametrize('committed_before_ack_loss', [True, False])
+def test_reconcile_only_missing_suffix(operation, committed_before_ack_loss):
+    home, db, opening = operation
+    commit(db, home, opening)
+    decision = replace(opening, record=facts.Record(1, 1, facts.DecisionFact(facts.Decision.RETRY)))
+    if committed_before_ack_loss:
+        commit(db, home, decision)
+    report = replace(opening, record=None, uncertain=facts.Uncertain(1, 1, 2))
+    commit(db, home, report)
+    changes = db.total_changes
+    commit(db, home, report)
+    assert db.total_changes == changes
+    terminal = replace(opening, record=facts.Record(2, 3, facts.OperationOutcome(facts.Kind.MODEL, facts.Result.SUCCESS)))
+    commit(db, home, terminal)
+    page, = iter_operations(home, opening.owner, turn_id='turn')
+    assert [row['record_kind'] for row in page['records']] == [
+        'open', 'decision' if committed_before_ack_loss else 'loss', 'terminal',
+    ]
+    assert page['terminal_kind'] == 'success'
+    assert page['completeness'] == ('complete' if committed_before_ack_loss else 'telemetry_loss')
+    assert iter_operations(home, opening.owner, parent_operation_id='parent') == [page]
+    assert iter_operations(home, opening.owner, after=(page['operation_sequence'], page['operation_id'])) == []
+
+
+def test_expired_report_does_not_recreate_pruned_operation(operation):
+    home, db, opening = operation
+    commit(db, home, opening)
+    assert projection.prune(db, 101) == 1
+    report = replace(opening, record=None, uncertain=facts.Uncertain(1, 2, 3))
+    for _ in range(2):
+        assert commit(db, home, report, cutoff=101) == 'facts_expired_report'
+    assert iter_operations(home, opening.owner) == []
+    assert db.execute('SELECT count(*) FROM fact_generations').fetchone()[0] == 0
+
+
+def test_typed_duplicate_conflict_leaves_committed_record_unchanged(operation):
+    home, db, opening = operation
+    commit(db, home, opening)
+    decision = replace(opening, record=facts.Record(1, 1, facts.DecisionFact(facts.Decision.RETRY)))
+    commit(db, home, decision)
+    assert commit(db, home, decision) is None
+    conflict = replace(decision, record=facts.Record(1, 1, facts.DecisionFact(facts.Decision.STALL)))
+    assert commit(db, home, conflict) == 'facts_idempotence_conflict'
+    page, = iter_operations(home, opening.owner)
+    assert page['records'][1]['scalar']['trigger'] == 'retry'
+    assert page['completeness'] == 'telemetry_loss'
+
+
+def test_home_owner_cannot_open_model_operation(operation):
+    home, db, opening = operation
+    with pytest.raises(store.control.ControlRefused, match='content_invalid'):
+        commit(db, home, replace(opening, owner=HomeOwner('a' * 32)))
+    assert db.execute('SELECT count(*) FROM fact_operations').fetchone()[0] == 0

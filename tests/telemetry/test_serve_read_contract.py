@@ -554,7 +554,7 @@ async def _v4_backfill(root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     await _write(root, [])  # Restarting again must not repeat the backfill.
     with closing(sqlite3.connect(path)) as db:
         assert db.execute("PRAGMA user_version").fetchone() == (store.SCHEMA_VERSION,)
-        assert db.execute("SELECT schema_version FROM viewer_meta").fetchone() == (5,)
+        assert db.execute("SELECT schema_version FROM viewer_meta").fetchone() == (10,)
     params = {"start_ns": retained, "end_ns": retained + HOUR}
     async with _serve(root) as client:
         models, _ = await _call(client, METHODS["models"], **params)

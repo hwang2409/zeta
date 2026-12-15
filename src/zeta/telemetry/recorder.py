@@ -20,6 +20,8 @@ from .capture_client import (
     start_capture,
 )
 from .effects import EffectHandle, EffectLink, EffectSpec, _open_effect
+from .facts import OperationSpec
+from .operation import OperationHandle
 from .owner import CaptureOwner, owner_liveness, owner_scope
 
 
@@ -53,6 +55,15 @@ class ObservationRecorder:
         """Bind one validated typed owner from the closed owner union."""
         owner_scope(owner)
         return cls(home, owner)
+
+    def begin_operation(self, spec: OperationSpec) -> OperationHandle:
+        """Offer a bounded operation under this recorder's immutable owner."""
+        return OperationHandle(self._home, self._owner, spec)
+
+    @staticmethod
+    def begin_home_operation(home: Path, spec: OperationSpec) -> OperationHandle:
+        """Resolve durable home identity on the shared worker after admission."""
+        return OperationHandle(home, None, spec)
 
     def submit_on_worker(self, send: Callable[[CaptureOwner], None]) -> str:
         """Check before invoking the worker's redaction/submission operation.
