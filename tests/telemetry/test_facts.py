@@ -241,35 +241,22 @@ def test_capacity_state_source_mirror(operation):
 
 
 @pytest.fixture
-def source_projection(operation):
-    from uuid import uuid4
+def source_projection(tmp_path):
+    from tests.support.owned import hang_guard
+    from tests.telemetry.test_capture_v2 import _capture_env
+    from zeta.telemetry.attempt_output import _WRITER
 
-    home, db, opening = operation
-    session = home / 'sessions' / 'session'
-    session.mkdir(parents=True)
-    create_incarnation(session)
-    owner = current_owner(home, session.name)
-    assert owner is not None
+    with _capture_env(tmp_path, use_default_socket=True) as env:
+        (env.telemetry_dir / 'home-id').write_text('a' * 32 + '\n')
 
-    class ScalarSink:
-        def __init__(self, spec):
-            self.batch = replace(opening, owner=owner, operation_id=uuid4().hex)
-            self.ordinal = 0
-            self.write(spec)
+        def readback():
+            _WRITER.submit(lambda: None).result(hang_guard())
+            return iter_operations(env.home, env.owner)
 
-        def write(self, scalar):
-            ordinal = self.ordinal
-            commit(db, home, replace(self.batch, record=facts.Record(ordinal, ordinal, scalar)))
-            self.ordinal += 1
-
-        def offset_ns(self):
-            return self.ordinal
-
-        decision = version = link = phase = finish = write
-
-    return ScalarSink, lambda: iter_operations(home, owner)
+        yield env.recorder, readback
 
 
+@pytest.mark.platform
 @pytest.mark.parametrize(('branch', 'expected', 'decision'), [
     ('deny_rule', 'scoped', 'deny'),
     ('ask_rule', 'scoped', 'ask'),
@@ -278,13 +265,11 @@ def source_projection(operation):
     ('default_policy', 'unscoped', 'ask'),
 ])
 def test_approval_rule_source_mirror(source_projection, branch, expected, decision):
-    from types import SimpleNamespace
-
     from zeta.core.approval import ApprovalPolicy, ApprovalRequest, ApprovalRule
     from zeta.protocol.types import ToolCall
     from zeta.tools._action_metadata import ApprovalBinding, ResolvedCapability
 
-    sink, rows = source_projection
+    recorder, rows = source_projection
     rule = ApprovalRule('demo', 'selected-*')
     rules = {
         'deny_rule': {'always_deny': (rule,)},
@@ -292,7 +277,7 @@ def test_approval_rule_source_mirror(source_projection, branch, expected, decisi
         'allow_rule': {'always_allow': (rule,)},
     }
     policy = ApprovalPolicy(**rules.get(branch, {}))
-    policy.capture_recorder = SimpleNamespace(begin_operation=sink)
+    policy.capture_recorder = recorder
     if branch == 'session_grant':
         policy.remember_allow(ApprovalRequest('request', ToolCall('request', 'demo', {})))
     capability = ResolvedCapability('demo', None, True, 'arg', 'selected-id', ApprovalBinding.NONE, None)
@@ -302,6 +287,7 @@ def test_approval_rule_source_mirror(source_projection, branch, expected, decisi
     assert (scalar['trigger'], scalar['binding'], scalar['scope']) == (branch, 'none', expected)
 
 
+@pytest.mark.platform
 @pytest.mark.parametrize(('state', 'reason'), [
     ('loaded', None), ('missing', 'skill_unavailable'), ('read_failed', 'skill_read_failed'),
 ])
@@ -313,7 +299,7 @@ async def test_skill_load_source_mirror(source_projection, tmp_path, state, reas
     from zeta.telemetry.final_body import tool_observation_scope
     from zeta.tools.skill import _load
 
-    sink, rows = source_projection
+    recorder, rows = source_projection
     path = tmp_path / 'skill.md'
     if state == 'loaded':
         path.write_text('---\nname: sample\ndescription: sample skill\n---\nactual loaded body\n')
@@ -323,7 +309,7 @@ async def test_skill_load_source_mirror(source_projection, tmp_path, state, reas
 
     catalog = SkillCatalog.empty() if state == 'missing' else SkillCatalog((SkillMeta('sample', 'sample skill', [], path),))
     registry = SimpleNamespace(skill_catalog=catalog, refresh_live_config=refresh)
-    with tool_observation_scope(SimpleNamespace(begin_operation=sink), 'activity', 'sample-call'):
+    with tool_observation_scope(recorder, 'activity', 'sample-call'):
         if state == 'loaded':
             loaded = await _load(registry, {'name': 'sample'})
             assert loaded.strip() == 'actual loaded body'
@@ -337,6 +323,7 @@ async def test_skill_load_source_mirror(source_projection, tmp_path, state, reas
     assert row['records'][1]['scalar'] == {'dimension': 'skill', 'value': expected_digest, 'reason': reason}
 
 
+@pytest.mark.platform
 @pytest.mark.parametrize(('reason', 'stall', 'trigger', 'closed', 'raw'), [
     ('rate_limit_error', False, 'retry', 'rate_limit_error', None),
     ('stream_stall', True, 'stall', 'stream_stall', None),
@@ -354,14 +341,14 @@ async def test_retry_wait_source_mirror(source_projection, reason, stall, trigge
     )
     from zeta.telemetry.final_body import logical_call_scope
 
-    sink, rows = source_projection
+    recorder, rows = source_projection
     waits = []
 
     async def wait(delay):
         waits.append(delay)
 
     control = CompletionControl(None, ResetPolicy.NO_RESET, CompletionRetryBudget(), None)
-    with logical_call_scope(recorder=SimpleNamespace(begin_operation=lambda spec, **_: sink(spec)), logical_owner_class='session'):
+    with logical_call_scope(recorder=recorder, logical_owner_class='session'):
         run = CompletionRun(SimpleNamespace(provider='test'), [], [], control, wait=wait)
         try:
             await run._wait_for_retry(RetryPlan(attempt=2, reason=reason, delay=1.375, is_stall=stall))
@@ -376,6 +363,7 @@ async def test_retry_wait_source_mirror(source_projection, reason, stall, trigge
     assert row['terminal_kind'] == 'success'
 
 
+@pytest.mark.platform
 @pytest.mark.parametrize(('branch', 'decision', 'terminal'), [
     ('headless_ask_denied', 'deny', 'refused'),
     ('user_resolution', 'deny', 'refused'),
@@ -383,8 +371,6 @@ async def test_retry_wait_source_mirror(source_projection, reason, stall, trigge
     ('abort_race', None, 'cancelled'),
 ])
 async def test_approval_settlement_source_mirror(source_projection, tmp_path, branch, decision, terminal):
-    from types import SimpleNamespace
-
     from zeta.core.abort import AbortSignal
     from zeta.core.approval import ApprovalPolicy
     from zeta.core.store import ConversationStore
@@ -392,12 +378,12 @@ async def test_approval_settlement_source_mirror(source_projection, tmp_path, br
     from zeta.storage_format import advance
     from zeta.tools._action_metadata import ApprovalBinding, ResolvedCapability
 
-    sink, rows = source_projection
+    recorder, rows = source_projection
     abort = AbortSignal()
     advance(tmp_path, expected_epoch=0)
     store = ConversationStore(tmp_path / 'approval-store', cwd=tmp_path)
     policy = ApprovalPolicy(store=store)
-    policy.capture_recorder = SimpleNamespace(begin_operation=sink)
+    policy.capture_recorder = recorder
     policy.asks_deny = branch == 'headless_ask_denied'
     call = ToolCall('request', 'demo', {})
     capability = ResolvedCapability('demo', None, True, None, None, ApprovalBinding.NONE, None)
