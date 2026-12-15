@@ -514,20 +514,33 @@ def _plain(renderable: object) -> str:
 async def test_child_hold_and_terminal_at_receiver(tmp_path: Path, monkeypatch, background, cancel) -> None:
     from tests.support.owned import hang_guard
     from tests.telemetry.test_capture_v2 import _capture_env
+    from zeta.agent import background_lifecycle
     from zeta.telemetry.attempt_output import _WRITER
     from zeta.telemetry.receiver.reader import iter_operations
     from zeta.telemetry.recorder import ObservationRecorder
 
     observe = HoldWake.observe
+    child_terminal = background_lifecycle.child_terminal
+
+    def drain_facts():
+        _WRITER.submit(lambda: None).result(hang_guard())
 
     async def observe_and_drain(wake, event):
         held = await observe(wake, event)
         if held:
-            await asyncio.to_thread(lambda: _WRITER.submit(lambda: None).result(hang_guard()))
+            await asyncio.to_thread(drain_facts)
         return held
 
-    # test-contract: preserve the real child hold decision; drain unrelated launch facts before the hold tap.
+    def drain_and_record_terminal(recorder, child_id, state, turns):
+        # The resumed probe and turn can fill the bounded dispatcher. Fence
+        # before the offer: draining after child exit can't recover a dropped fact.
+        drain_facts()
+        child_terminal(recorder, child_id, state, turns)
+
+    # test-contract: drain preceding facts at the real hold and terminal taps.
+    # Keep both taps, bounded admission, and receiver commits intact.
     monkeypatch.setattr(HoldWake, 'observe', observe_and_drain)
+    monkeypatch.setattr(background_lifecycle, 'child_terminal', drain_and_record_terminal)
 
     with _capture_env(tmp_path, use_default_socket=True) as env:
         (env.telemetry_dir / 'home-id').write_text('a' * 32 + '\n')
@@ -562,7 +575,7 @@ async def test_child_hold_and_terminal_at_receiver(tmp_path: Path, monkeypatch, 
                 assert any(event.tool_result and event.tool_result.is_error
                            and 'foreground child not run' in event.tool_result.content for event in events)
                 assert not backend.waits
-            await asyncio.to_thread(lambda: _WRITER.submit(lambda: None).result(hang_guard()))
+            await asyncio.to_thread(drain_facts)
             rows = [row for row in iter_operations(env.home, recorder.owner) if row['operation_kind'] == 'child']
             trigger = 'hold' if background else 'hold_outwaited'
             holds = [row for row in rows if any(record['subtype'] == trigger for record in row['records'])]
