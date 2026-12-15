@@ -14,6 +14,7 @@ from ..core.agent_progress import live_agent_lifecycle, publish_child_ended
 from ..core.checkpoints.mutation import AppendConversationRows, ConversationRow
 from ..core.child_runs import marker_supports_recovery
 from ..core.context_parts.code_audit import nested_call_data
+from ..core.delivery_tool_policy import PolicyRevision
 from ..core.store import ConversationEntry, ConversationStore
 from ..protocol.terminal_error import read_terminal_error
 from ..protocol.types import (
@@ -239,6 +240,7 @@ def _decide_recovered_child(
     stores: dict[Path, ConversationStore],
     home_epoch: int,
     surviving: set[str],
+    policy_bounds: set[PolicyRevision],
 ) -> None:
     """Decide one child of ``parent`` after a restart, post-order.
 
@@ -262,10 +264,13 @@ def _decide_recovered_child(
     if child_store is not None:
         for nested_key, nested in child_store.agent_children().items():
             _decide_recovered_child(
-                loop, child_store, nested_key, nested, stores, home_epoch, surviving
+                loop, child_store, nested_key, nested, stores, home_epoch, surviving, policy_bounds
             )
     if _recoverable_marker(marker, child_store, parent):
         surviving.add(child_instance_id)
+        saved = marker.get("resume", {})
+        if "harness" not in saved and "delivery_tool_policy" in saved:
+            policy_bounds.add(PolicyRevision.from_stored(saved["delivery_tool_policy"]))
         return
     if child_store is not None:
         adopt_agent_children(child_store, parent)
@@ -406,15 +411,16 @@ def _recover_agent_children(
     home_epoch: int,
     *,
     should_stop: Callable[[], bool] | None = None,
-) -> None:
+) -> set[PolicyRevision]:
+    policy_bounds: set[PolicyRevision] = set()
     child_markers = loop.store.agent_children()
     if not child_markers:
         recover_orphaned_questions(loop.store)
-        return
+        return policy_bounds
     surviving: set[str] = set()
     for marker_key, marker in child_markers.items():
         if should_stop is not None and should_stop():
-            return
+            return policy_bounds
         child_path = Path(marker["child_session_path"])
         recovery_stores: dict[Path, ConversationStore] = {}
         with ExitStack() as recovery_leases:
@@ -427,9 +433,10 @@ def _recover_agent_children(
                 ))
                 continue
             _decide_recovered_child(
-                loop, loop.store, marker_key, marker, recovery_stores, home_epoch, surviving
+                loop, loop.store, marker_key, marker, recovery_stores, home_epoch, surviving, policy_bounds
             )
     recover_orphaned_questions(loop.store, excluded_child_subtrees=surviving)
+    return policy_bounds
 
 BuildResult = Callable[..., dict[str, object]]
 

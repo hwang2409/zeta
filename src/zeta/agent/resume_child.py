@@ -48,6 +48,9 @@ from .tool_results import validated_tool_result
 from .turn_limit import turn_control_for
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
+
+    from ..core.delivery_tool_policy import CausalToolPolicyOwner
     from ..core.store import ConversationStore
     from ..runtime.loop import AgentLoop
 
@@ -76,7 +79,9 @@ async def _close_child_approval_history(
         await root._commit_storage_command(_CloseChildApprovalHistoryCommand(payload=payload))
 
 
-async def resume_agent_children(loop: AgentLoop) -> None:
+async def resume_agent_children(
+    loop: AgentLoop, bindings: Mapping[PolicyRevision, CausalToolPolicyOwner],
+) -> None:
     for marker in loop.store.agent_children().values():
         if not marker.get("background") or "resume" not in marker:
             continue
@@ -91,7 +96,7 @@ async def resume_agent_children(loop: AgentLoop) -> None:
             if acquired and path in stores:
                 current = loop.store.agent_children().get(marker["child_instance_id"])
                 if current is not None and current["child_session_path"] == str(path) and "resume" in current:
-                    await _resume_child(loop, current, stores[path], stores, retained)
+                    await _resume_child(loop, current, stores[path], stores, retained, bindings)
         finally:
             await await_joined_offload(leases.close)
 
@@ -99,6 +104,7 @@ async def resume_agent_children(loop: AgentLoop) -> None:
 async def _resume_child(
     parent: AgentLoop, marker: dict[str, Any], store: ConversationStore,
     stores: dict[Path, ConversationStore], retained: set[ConversationStore],
+    bindings: Mapping[PolicyRevision, CausalToolPolicyOwner],
 ) -> None:
     tree = parent._background_owner
     run_id = marker["child_instance_id"]
@@ -114,8 +120,7 @@ async def _resume_child(
     binding = None
     if lower_bound is not None:
         required = PolicyRevision.from_stored(lower_bound)
-        resolved = await tree.deferred_policies.resolve((required,))
-        binding = resolved.get(required.causal_policy_id)
+        binding = bindings.get(required)
         if binding is None:
             await store._commit_storage_command(_ChildSuspensionCommand(
                 blocked="latest delivery tool policy is unavailable",
@@ -235,7 +240,7 @@ async def _resume_child(
             await owner.publish_suspension_notice(episode, suspension)
         for descendant in store.agent_children().values():
             if nested := stores.get(Path(descendant["child_session_path"])):
-                await _resume_child(child, descendant, nested, stores, retained)
+                await _resume_child(child, descendant, nested, stores, retained, bindings)
         await owner.reconcile_questions()
         await owner.activate_recovered(episode)
         # The resumed loop can assemble as soon as its activation gate opens.
