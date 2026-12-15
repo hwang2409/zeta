@@ -1308,6 +1308,7 @@ async def _run_installed_child(
         progress_saver = loop._create_task(save_progress_while_running()) if run_owner.recoverable else None
         stall_wake = loop._create_task(StallWake(
             loop._background_owner.conversation_channel, child_instance_id, child_store.session_dir, description, loop.stall_notice_minutes * 60,
+            observe_stall=partial(_child_spawn.child_observed, loop.capture_recorder, child_instance_id, Decision.STALL),
         ).run()) if background and loop.stall_notice_minutes > 0 else None
         try:
             async with turn_context as (external_turn, idle_wait):
