@@ -1345,3 +1345,64 @@ async def test_delegated_resolution_at_receiver(source_projection, tmp_path, dec
     row, = [row for row in rows() if any(fact['subtype'] == 'user_resolution' for fact in row['records'])]
     assert row['terminal_kind'] == ('authorized' if decision == 'allow' else 'refused')
     assert {'kind': 'tool', 'identity': call.id} in [fact['scalar'] for fact in row['records']]
+
+
+@pytest.mark.platform
+def test_runtime_generation_survives_producer_restart(source_projection):
+    import json
+    import subprocess
+    import sys
+
+    from tests.support.owned import hang_guard
+    from zeta.storage_format import advance
+
+    recorder, rows = source_projection
+    advance(recorder.home, expected_epoch=0)
+    producer = '''
+import asyncio
+import json
+import sys
+import time
+from pathlib import Path
+from zeta.core.context import ContextAssembler
+from zeta.core.store import ConversationStore
+from zeta.telemetry.attempt_output import _WRITER
+from zeta.telemetry.final_body import process_generation
+from zeta.telemetry.recorder import ObservationRecorder
+from zeta.telemetry.owner import SessionOwner
+
+async def main(store, recorder):
+    assembler = ContextAssembler(store, token_budget=8000)
+    assembler.capture_recorder = recorder
+    before = time.time_ns(), time.monotonic_ns()
+    for _ in range(2):
+        await assembler.assemble()
+        _WRITER.submit(lambda: None).result(timeout=10)
+    print(json.dumps((process_generation(), before, (time.time_ns(), time.monotonic_ns()))))
+
+home, session, incarnation = sys.argv[1:]
+home = Path(home)
+with ConversationStore(home / 'sessions' / session) as store:
+    asyncio.run(main(store, ObservationRecorder(home, SessionOwner(session, incarnation))))
+'''
+
+    def produce():
+        return json.loads(subprocess.check_output(
+            [sys.executable, '-c', producer, str(recorder.home), recorder.owner.source_session_id,
+             recorder.owner.source_incarnation_id], text=True, timeout=hang_guard(),
+        ))
+
+    first, second = produce(), produce()
+    assert first[0] != second[0]
+    publications = [row for row in rows() if row['operation_kind'] == 'context']
+    assert [row['generation'] for row in publications] == [first[0]] * 2 + [second[0]] * 2
+    anchors = []
+    for sample, pair in zip((first, second), (publications[:2], publications[2:]), strict=True):
+        opening, following = pair
+        assert opening['anchor_sequence'] == following['anchor_sequence']
+        assert opening['order_state'] == following['order_state'] == 'observed_only'
+        assert sample[1][0] <= opening['wall_ns'] == following['wall_ns'] <= sample[2][0]
+        assert sample[1][1] <= opening['monotonic_ns'] == following['monotonic_ns'] <= sample[2][1]
+        assert 0 <= opening['start_offset'] < following['start_offset']
+        anchors.append(opening['anchor_sequence'])
+    assert anchors[0] < anchors[1]
