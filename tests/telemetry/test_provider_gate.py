@@ -43,7 +43,7 @@ def test_provider_terminal_vocabulary_matches_output_source():
 
 @pytest.mark.parametrize(('case', 'expected'), [
     ('anthropic', ['success']), ('codex', ['success']), ('ollama', ['success']),
-    ('websearch', ['success']), ('raw', ['frame_rejected']), ('raw_connect', ['connect_replay', 'frame_rejected']),
+    ('ollama_reset', ['transport_error', 'success']), ('websearch', ['success']), ('raw', ['frame_rejected']), ('raw_connect', ['connect_replay', 'frame_rejected']),
     ('raw_auth', ['auth_replay', 'frame_rejected']), ('raw_transient', ['transient_replay', 'frame_rejected']),
 ])
 async def test_provider_source_mirror_at_reader(case, expected, tmp_path):
@@ -115,7 +115,7 @@ async def test_provider_source_mirror_at_reader(case, expected, tmp_path):
             else:
                 assert links['predecessor'] == previous
                 detail, = replay
-                assert detail['assistant_reset'] is False
+                assert detail['assistant_reset'] is (case == 'ollama_reset')
             previous = links['attempt']
 
 

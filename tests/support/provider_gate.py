@@ -157,6 +157,13 @@ class ProviderWorkload:
             sent.append(Send(started, stamp, id(body), len(body), body if keep_body else None))
             if after_send is not None:
                 await after_send(len(sent))
+            if len(sent) == 1 and self.case == 'ollama_reset':
+                class BrokenOutput(httpx.AsyncByteStream):
+                    async def __aiter__(self):
+                        yield b'{"message":{"role":"assistant","content":"partial"},"done":false}\n'
+                        raise httpx.ReadError('synthetic stream disconnect', request=request)
+
+                return httpx.Response(200, stream=BrokenOutput())
             if len(sent) == 1:
                 if self.case == 'raw_connect':
                     raise httpx.ConnectError('synthetic connect failure', request=request)
@@ -197,9 +204,11 @@ class ProviderWorkload:
                 with logical_call_scope(recorder=recorder, logical_owner_class='session', socket_path=socket_path):
                     started = monotonic_ns()
                     events = [event async for event in backend.complete(messages, self.tools, control=control)]
+                if self.case == 'ollama_reset':
+                    assert [event.type.name for event in events].count('ASSISTANT_RESET') == 1
                 if not any(event.type.name == 'MESSAGE_END' for event in events):
                     raise RuntimeError('fixture completion did not reach message end')
-        if len(sent) != (2 if self.case.startswith('raw_') else 1):
+        if len(sent) != (2 if self.case.startswith('raw_') or self.case == 'ollama_reset' else 1):
             raise RuntimeError('fixture model send/replay count mismatch')
         return sent
 
