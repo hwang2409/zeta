@@ -3,8 +3,9 @@
 from __future__ import annotations
 import asyncio
 import logging
+from collections import Counter
+from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from dataclasses import replace
-from collections.abc import Collection, Awaitable, Callable, Mapping, Sequence
 from typing import Any, NoReturn
 from .context_parts.budget import ContextRequestBudget
 from .context_parts.markers import ContextMarkerMixin
@@ -769,8 +770,11 @@ class ContextAssembler(ContextMarkerMixin):
     ) -> _AssemblyPreparation:
         """Build the immutable inputs for compaction without store access."""
 
+        recorder = self.capture_recorder
+        excluded: Counter[Decision] | None = Counter() if recorder is not None else None
         items = self._visible_items(
-            branch, active_source_seqs=active_source_seqs, pinned_source_seqs=pinned_source_seqs
+            branch, active_source_seqs=active_source_seqs, pinned_source_seqs=pinned_source_seqs,
+            excluded=excluded,
         )
         self._track_token_counts(items)
         result_seqs = {
@@ -825,10 +829,11 @@ class ContextAssembler(ContextMarkerMixin):
             not item.fixed and index != latest_user
             for index, item in enumerate(items[:boundary])
         )
-        recorder = self.capture_recorder
         if recorder is not None:
             op = recorder.begin_operation(Operation(Kind.CONTEXT))
             op.decision(DecisionFact(Decision.INCLUDED, len(branch), len(items)))
+            for trigger, count in (excluded or {}).items():
+                op.decision(DecisionFact(trigger, after=count))
             op.decision(DecisionFact(Decision.COMPACTION_REQUIRED if should_compact else Decision.COMPACTION_SKIPPED,
                                      total_tokens, assembly_budget))
             if adaptive_tail:
@@ -1362,6 +1367,7 @@ class ContextAssembler(ContextMarkerMixin):
         *,
         active_source_seqs: Collection[int],
         pinned_source_seqs: Mapping[str, int | None] | None = None,
+        excluded: Counter[Decision] | None = None,
     ) -> list[_ContextItem]:
         all_markers = [entry for entry in entries if entry.type == "compaction"]
         superseded_ids: set[str] = set()
@@ -1374,6 +1380,11 @@ class ContextAssembler(ContextMarkerMixin):
             if entry.data.get("kind") != EVICTION_KIND
             or valid_eviction_view(entry, active_source_seqs)
         ]
+        if excluded is not None:
+            if len(all_markers) != len(markers):
+                excluded[Decision.EXCLUDED_SUPERSEDED] = len(all_markers) - len(markers)
+            if len(markers) != len(valid_markers):
+                excluded[Decision.EXCLUDED_BRANCH] = len(markers) - len(valid_markers)
         compacted_ranges = [
             (entry.data["source_seq_start"], entry.data["source_seq_end"])
             for entry in valid_markers
@@ -1402,9 +1413,9 @@ class ContextAssembler(ContextMarkerMixin):
                 emitted_marker_ids.add(marker.id)
             if entry.type == "compaction":
                 continue
-            if entry.type in {"warning", "checkpoint", "fork"}:
-                continue
             if entry.type != "message":
+                if excluded is not None:
+                    excluded[Decision.EXCLUDED_ROLE] += 1
                 continue
             raw_message = entry.data["message"]
             raw_metadata = raw_message.get("metadata", {})
@@ -1417,9 +1428,13 @@ class ContextAssembler(ContextMarkerMixin):
                 and not raw_metadata.get(FAILED_TURN_MARKER)
                 and not self._is_pending_delivery_metadata(raw_metadata)
             ):
+                if excluded is not None:
+                    excluded[Decision.EXCLUDED_SUPERSEDED] += 1
                 continue
             message = Message.from_dict(raw_message)
             if self._is_pending_delivery_metadata(message.metadata):
+                if excluded is not None:
+                    excluded[Decision.EXCLUDED_ROLE] += 1
                 continue
             if message.metadata.get(FAILED_TURN_MARKER):
                 failed_tool_call_ids.update(
@@ -1429,6 +1444,8 @@ class ContextAssembler(ContextMarkerMixin):
                 )
                 continue
             if covered:
+                if excluded is not None:
+                    excluded[Decision.EXCLUDED_SUPERSEDED] += 1
                 continue
             if (
                 message.role is MessageRole.TOOL_RESULT

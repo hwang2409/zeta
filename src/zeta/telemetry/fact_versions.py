@@ -35,11 +35,14 @@ def versions(recorder: ObservationRecorder, kind: Kind, values: Sequence[Version
     op.finish(OperationOutcome(kind, Result.SUCCESS))
 
 
-def publication(home: Path, spec: Operation, *, target: str | None = None) -> None:
+def publication(home: Path, spec: Operation, *, target: str | None = None,
+                result: Result = Result.SUCCESS) -> None:
     op = ObservationRecorder.begin_home_operation(home, spec)
     if target is not None:
         op.link(LinkFact('target', target))
-    op.finish(OperationOutcome(Kind.PUBLICATION, Result.SUCCESS))
+        op.decision(DecisionFact(Decision.NOT_OBSERVABLE))  # remote incarnation
+    op.decision(DecisionFact(Decision.PUBLISH))
+    op.finish(OperationOutcome(Kind.PUBLICATION, result))
 
 
 def decision(recorder: ObservationRecorder | None, kind: Kind, trigger: Decision,

@@ -677,13 +677,19 @@ class SshTransport:
                 _make_manifest(outgoing, str(remote_cwd), previous=previous),
             )
             expected = self._existing_session_state(session_id, outgoing, force)
-            self._install_session(session_id, outgoing, expected)
-            if self.local_home is not None:
+            if self.local_home is None:
+                self._install_session(session_id, outgoing, expected)
+            else:
                 from ..telemetry.fact_versions import publication
-                from ..telemetry.facts import Kind, Operation
+                from ..telemetry.facts import Kind, Operation, Result
 
                 target = sha256(f"{self.host}\0{self.remote_home}".encode()).hexdigest()[:32]
-                publication(self.local_home, Operation(Kind.PUBLICATION), target=target)
+                outcome = Result.FAILED
+                try:
+                    self._install_session(session_id, outgoing, expected)
+                    outcome = Result.SUCCESS
+                finally:
+                    publication(self.local_home, Operation(Kind.PUBLICATION), target=target, result=outcome)
             shutil.copyfile(outgoing / "transfer.json", snapshot / "transfer.json")
         return snapshot
 

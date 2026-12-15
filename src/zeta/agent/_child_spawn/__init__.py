@@ -29,6 +29,7 @@ from ...telemetry.facts import (
     LinkFact,
     Operation,
     OperationOutcome,
+    PhaseFact,
     Result,
 )
 from ...telemetry.final_body import (
@@ -48,6 +49,7 @@ if TYPE_CHECKING:
 class ChildSpawnObservation:
     _effect: EffectHandle | None = None
     _operation: OperationHandle | None = None
+    _submitted_ns: int = 0
     _started: bool = False
     _foreground_installed: bool = False
 
@@ -61,6 +63,7 @@ class ChildSpawnObservation:
         if (recorder := current_tool_recorder()) is not None:
             self._operation = recorder.begin_operation(Operation(Kind.CHILD))
             self._operation.decision(DecisionFact(Decision.ACCEPTED))
+            self._submitted_ns = self._operation.offset_ns()
         self._effect = begin_current_effect(ChildSubmittedSpawnSpec(
             "child", "spawn", "submitted_spawn", preset.name, background,
             model, preset.harness, depth,
@@ -73,8 +76,10 @@ class ChildSpawnObservation:
             self._effect.observe(ChildAllocated(child_id))
 
     def started(self) -> None:
+        self._started = True
+        if self._operation is not None:
+            self._operation.phase(PhaseFact('dispatch', self._submitted_ns, self._operation.offset_ns()))
         if self._effect is not None:
-            self._started = True
             self._effect.observe(ChildStarted("running"))
 
     def installed(self, *, background: bool) -> None:

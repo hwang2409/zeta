@@ -3504,6 +3504,11 @@ async def test_answered_latest_user_is_summarized_not_dropped(tmp_path: Path) ->
     assert rendered.count("answered request") == 1
     assert "completed answer" in rendered
     assert "later background update" in rendered
+    await assembler.assemble_context()
+    # test-contract: seam a covered source row yields an exclusion count at assembly
+    assert any(call.args[0].trigger is Decision.EXCLUDED_SUPERSEDED
+               and call.args[0].after == 2
+               for call in operations[Kind.CONTEXT].decision.call_args_list)
     marker = next(entry for entry in branch_entries(store) if entry.type == 'compaction')
     compaction = operations[Kind.COMPACTION]
     # test-contract: seam the recorder receives exact typed source and target refs

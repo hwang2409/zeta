@@ -40,7 +40,7 @@ from ..session_incarnation import LOCAL_NAMES, create_incarnation, current_owner
 from ..session_retention.pin import RETENTION_PIN_FILENAME
 from ..storage_format import WriterLease, open_writer
 from ..telemetry.fact_versions import publication
-from ..telemetry.facts import Kind, Operation
+from ..telemetry.facts import Kind, Operation, Result
 from .errors import RemoteSyncError
 from .memory import (
     MemoryTransferResult,
@@ -119,7 +119,11 @@ class LocalTransport:
                 referenced_ids=referenced_ids,
             ):
                 previous = current_owner(self.home, manifest["session_id"])
-                published = self._publish_session(snapshot, force=force)
+                try:
+                    published = self._publish_session(snapshot, force=force)
+                except (OSError, RemoteSyncError):
+                    publication(self.home, Operation(Kind.PUBLICATION, subject_owner=previous), result=Result.FAILED)
+                    raise
                 if (installed := current_owner(self.home, published.name)) is not None and installed != previous:
                     publication(self.home, Operation(Kind.PUBLICATION, subject_owner=previous, current_owner=installed))
                 return published
