@@ -719,14 +719,34 @@ class SessionAccountContext:
         retired = loop.apply_backend_state(state.backend_state)
         recorder = getattr(loop, 'capture_recorder', None)
         if recorder is not None:
-            from ..telemetry.fact_versions import decision
-            from ..telemetry.facts import Decision, Kind
+            from ..telemetry.fact_versions import artifact
+            from ..telemetry.facts import (
+                Decision,
+                DecisionFact,
+                Dimension,
+                Kind,
+                Operation,
+                OperationOutcome,
+                Result,
+                VersionFact,
+            )
 
             old, new = state.previous_metadata, state.metadata
+            triggers = []
             if old.selected_accounts != new.selected_accounts:
-                decision(recorder, Kind.SESSION, Decision.ACCOUNT_SWITCH)
+                triggers.append(Decision.ACCOUNT_SWITCH)
             if (old.provider, old.model) != (new.provider, new.model):
-                decision(recorder, Kind.SESSION, Decision.MODEL_SWITCH)
+                triggers.append(Decision.MODEL_SWITCH)
+            if triggers:
+                operation = recorder.begin_operation(Operation(Kind.SESSION))
+                for trigger in triggers:
+                    operation.decision(DecisionFact(trigger))
+                operation.version(VersionFact(Dimension.PROVIDER, new.provider))
+                operation.version(VersionFact(Dimension.MODEL, new.model))
+                account = state.pins.get(state.active_provider) if state.active_provider is not None else None
+                operation.version(artifact(Dimension.ACCOUNT, str(account)) if account is not None else
+                                  VersionFact(Dimension.ACCOUNT, reason='not_observable'))
+                operation.finish(OperationOutcome(Kind.SESSION, Result.SUCCESS))
         self._account_state_unknown = False
         self._unknown_state = None
         return retired

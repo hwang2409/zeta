@@ -1248,3 +1248,40 @@ async def test_switch_after_recency_refresh_applies(tmp_path: Path) -> None:
     assert not context.account_state_unknown
     _assert_switch_state(context, second, second_backend, loop, sequence=1, boundary=4)
     opened.store.close()
+
+
+@pytest.mark.platform
+@pytest.mark.asyncio
+async def test_account_switch_at_receiver(tmp_path: Path) -> None:
+    from tests.support.owned import hang_guard
+    from tests.telemetry.test_capture_v2 import _capture_env
+    from zeta.telemetry.attempt_output import _WRITER
+    from zeta.telemetry.receiver.reader import iter_operations
+    from zeta.telemetry.recorder import ObservationRecorder
+    from zeta.telemetry.redaction import canonicalize
+
+    with _capture_env(tmp_path, use_default_socket=True) as env:
+        (env.telemetry_dir / 'home-id').write_text('a' * 32 + '\n')
+        context, opened, first, second = await asyncio.to_thread(_account_context, tmp_path, home=env.home)
+        try:
+            loop = _switch_loop(object())
+            backend = object()
+            recorder = ObservationRecorder.capture(env.home, opened.store.session_id)
+            assert recorder is not None
+            loop.capture_recorder = recorder
+            assert await asyncio.to_thread(context.resolve, 'codex') == first
+            await context.switch_active(loop, second, boundary=4, provider='codex', build_backend=lambda _a: backend)
+            await asyncio.to_thread(_assert_switch_state, context, second, backend, loop, sequence=1, boundary=4)
+            await asyncio.to_thread(lambda: _WRITER.submit(lambda: None).result(hang_guard()))
+            row, = iter_operations(env.home, recorder.owner)
+            assert row['terminal_kind'] == 'success'
+            triggers = [r['scalar']['trigger'] for r in row['records'] if r['record_kind'] == 'decision']
+            assert triggers == ['account_switch']
+            dimensions = {r['scalar']['dimension']: r['scalar']['value'] for r in row['records'] if r['record_kind'] == 'version'}
+            assert dimensions == {
+                'provider': 'codex', 'model': opened.metadata.model,
+                'account': canonicalize(str(second)).hash.removeprefix('v2:'),
+            }
+        finally:
+            opened.store.close()
+            context.manager._release_storage_lease()
