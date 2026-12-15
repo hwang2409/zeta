@@ -217,11 +217,11 @@ async def _cancel_retry(store: ConversationStore, monkeypatch: pytest.MonkeyPatc
     real = store._commit_async_unlocked
     calls = [0]
 
-    async def conflict_once(command: object, expected: int) -> object:
+    async def conflict_once(command: object, expected: int, *args: object) -> object:
         calls[0] += 1
         if calls[0] == 1:
             raise ConversationGenerationConflict(expected, expected + 1)
-        return await real(command, expected)
+        return await real(command, expected, *args)
 
     # test-contract: seam force one generation conflict so the command takes its retry path.
     monkeypatch.setattr(store, "_commit_async_unlocked", conflict_once)
