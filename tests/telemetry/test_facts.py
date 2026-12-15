@@ -1,6 +1,6 @@
 """The committed ordinal is the only authority for lost receipts."""
 
-from dataclasses import replace
+from dataclasses import asdict, replace
 
 import pytest
 
@@ -402,3 +402,68 @@ async def test_approval_settlement_source_mirror(source_projection, tmp_path, br
     row, = [row for row in rows() if any(record['scalar'].get('trigger') == branch for record in row['records'])]
     assert row['terminal_kind'] == terminal
     assert any(record['scalar'] == {'kind': 'tool', 'identity': call.id} for record in row['records'])
+
+
+@pytest.mark.platform
+@pytest.mark.parametrize('reuse', [False, True])
+def test_writer_startup_mirrors_schema_sandbox_and_exact_owner_transition(tmp_path, reuse):
+    import sys
+
+    from tests.support.owned import hang_guard
+    from tests.telemetry.test_capture_v2 import _capture_env
+    from zeta.core.session import SessionManager
+    from zeta.storage_format import advance
+    from zeta.telemetry.attempt_output import _WRITER
+    from zeta.telemetry.fact_versions import decision
+
+    def seed_identity(path):
+        advance(path.parent.parent, expected_epoch=0)
+        (path.parent / 'home-id').write_text('a' * 32 + '\n')
+
+    home_owner = HomeOwner('a' * 32)
+    with _capture_env(tmp_path, use_default_socket=False, seed_db=seed_identity) as env:
+        decision(env.recorder, facts.Kind.SESSION, facts.Decision.ACCEPTED, socket_path=env.socket_path)
+        _WRITER.submit(lambda: None).result(hang_guard())
+        live, = iter_operations(env.home, env.owner)
+        assert live['terminal_kind'] == 'success'
+        startup = [row for row in iter_operations(env.home, home_owner) if row['operation_kind'] == 'restart']
+        versions = {record['scalar']['dimension']: record['scalar']['value']
+                    for row in startup for record in row['records'] if record['record_kind'] == 'version'}
+        path = env.telemetry_dir / 'telemetry.sqlite3'
+        connection = store._connect(path)
+        try:
+            page_size = connection.execute('PRAGMA page_size').fetchone()[0]
+        finally:
+            connection.close()
+        assert versions == {
+            'fact_schema': 1, 'telemetry_schema': store.SCHEMA_VERSION, 'page_size': page_size,
+            'sandbox': {'darwin': 'darwin_descriptor_only', 'linux': 'linux_descriptor_only'}[sys.platform],
+        }
+
+    manager = SessionManager(env.home)
+    try:
+        assert manager.delete(env.owner.source_session_id) is None
+    finally:
+        manager._release_storage_lease()
+    assert iter_operations(env.home, env.owner) == []
+    new_owner = None
+    if reuse:
+        session = env.home / 'sessions' / env.owner.source_session_id
+        session.mkdir()
+        create_incarnation(session)
+        new_owner = current_owner(env.home, env.owner.source_session_id)
+        assert new_owner is not None and new_owner != env.owner
+        assert iter_operations(env.home, new_owner) == []
+
+    writer = store.Writer(path)
+    writer.start()
+    try:
+        transition, = [row for row in iter_operations(env.home, home_owner)
+                       if row['operation_kind'] == 'owner_transition']
+        assert transition['terminal_kind'] == ('source_replaced' if reuse else 'source_absent')
+        opening = transition['records'][0]['scalar']
+        assert opening['subject_owner'] == asdict(env.owner)
+        assert opening['current_owner'] == (asdict(new_owner) if new_owner else None)
+        assert iter_operations(env.home, env.owner) == []
+    finally:
+        writer.close()
