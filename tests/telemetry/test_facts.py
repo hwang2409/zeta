@@ -4,6 +4,7 @@ from dataclasses import replace
 
 import pytest
 
+from zeta.session_incarnation import create_incarnation, current_owner
 from zeta.telemetry import facts
 from zeta.telemetry.owner import HomeOwner, ProjectOwner
 from zeta.telemetry.receiver import facts as projection
@@ -173,6 +174,13 @@ def test_v9_migration_keeps_observation_sequence_and_starts_with_empty_facts(ope
 ])
 def test_source_details_are_queryable(operation, kind, detail, expected):
     home, db, opening = operation
+    if kind is facts.Kind.APPROVAL:
+        session = home / 'sessions' / 'session'
+        session.mkdir(parents=True)
+        create_incarnation(session)
+        owner = current_owner(home, session.name)
+        assert owner is not None
+        opening = replace(opening, owner=owner)
     commit(db, home, replace(opening, record=facts.Record(0, 0, facts.Operation(kind))))
     commit(db, home, replace(opening, record=facts.Record(1, 1, detail)))
     page, = iter_operations(home, opening.owner)
