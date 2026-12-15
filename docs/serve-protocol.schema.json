@@ -77,6 +77,9 @@
         "current_step": {
           "type": "string"
         },
+        "delivery_tool_policy": {
+          "$ref": "#/$defs/DeliveryToolPolicySummary"
+        },
         "description": {
           "type": "string"
         },
@@ -284,6 +287,50 @@
         }
       ]
     },
+    "DeliveryToolPolicySummary": {
+      "additionalProperties": false,
+      "not": {
+        "properties": {
+          "approval_mode": {
+            "const": "base"
+          },
+          "tools": {
+            "const": "base"
+          }
+        }
+      },
+      "properties": {
+        "active": {
+          "const": true
+        },
+        "approval_mode": {
+          "enum": [
+            "base",
+            "ask",
+            "deny"
+          ]
+        },
+        "source": {
+          "enum": [
+            "local",
+            "root"
+          ]
+        },
+        "tools": {
+          "enum": [
+            "base",
+            "narrowed"
+          ]
+        }
+      },
+      "required": [
+        "active",
+        "approval_mode",
+        "source",
+        "tools"
+      ],
+      "type": "object"
+    },
     "EventParams": {
       "properties": {
         "event": {
@@ -438,6 +485,35 @@
             "id",
             "role",
             "tool_result"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/DeliveryToolPolicySummary",
+              "properties": {
+                "source": {
+                  "const": "local"
+                }
+              }
+            },
+            "event": {
+              "const": "delivery_tool_policy_changed"
+            },
+            "id": {
+              "type": "string"
+            },
+            "role": {
+              "const": "system"
+            }
+          },
+          "required": [
+            "data",
+            "event",
+            "id",
+            "role"
           ],
           "type": "object"
         },
@@ -4180,6 +4256,35 @@
           "method",
           "role",
           "status"
+        ],
+        "type": "object"
+      }
+    },
+    "delivery_tool_policy_changed": {
+      "access": "read",
+      "destination": "session",
+      "features": [
+        "delivery_tool_policy_v1"
+      ],
+      "field_features": {},
+      "legacy_observers": false,
+      "params": {
+        "allOf": [
+          {
+            "$ref": "#/$defs/EventParams"
+          }
+        ],
+        "properties": {
+          "data": {
+            "$ref": "#/$defs/DeliveryToolPolicySummary"
+          },
+          "event": {
+            "const": "delivery_tool_policy_changed"
+          }
+        },
+        "required": [
+          "data",
+          "event"
         ],
         "type": "object"
       }
@@ -10186,35 +10291,12 @@
             "type": "boolean"
           },
           "delivery_tool_policy": {
-            "additionalProperties": false,
+            "$ref": "#/$defs/DeliveryToolPolicySummary",
             "properties": {
-              "active": {
-                "const": true
-              },
-              "approval_mode": {
-                "enum": [
-                  "ask",
-                  "deny",
-                  "base"
-                ]
-              },
               "source": {
                 "const": "local"
-              },
-              "tools": {
-                "enum": [
-                  "base",
-                  "narrowed"
-                ]
               }
-            },
-            "required": [
-              "active",
-              "approval_mode",
-              "source",
-              "tools"
-            ],
-            "type": "object"
+            }
           },
           "duplicate": {
             "type": "boolean"
@@ -12242,6 +12324,9 @@
           "compaction_markers": {
             "type": "integer"
           },
+          "delivery_tool_policy": {
+            "$ref": "#/$defs/DeliveryToolPolicySummary"
+          },
           "explicit_finish": {
             "type": "boolean"
           },
@@ -12397,35 +12482,12 @@
             "type": "boolean"
           },
           "delivery_tool_policy": {
-            "additionalProperties": false,
+            "$ref": "#/$defs/DeliveryToolPolicySummary",
             "properties": {
-              "active": {
-                "const": true
-              },
-              "approval_mode": {
-                "enum": [
-                  "ask",
-                  "deny",
-                  "base"
-                ]
-              },
               "source": {
                 "const": "local"
-              },
-              "tools": {
-                "enum": [
-                  "base",
-                  "narrowed"
-                ]
               }
-            },
-            "required": [
-              "active",
-              "approval_mode",
-              "source",
-              "tools"
-            ],
-            "type": "object"
+            }
           },
           "duplicate": {
             "type": "boolean"

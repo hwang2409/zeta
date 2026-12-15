@@ -15,6 +15,7 @@ from rich.panel import Panel
 from rich.syntax import Syntax
 from rich.text import Text
 
+from ..core.delivery_tool_policy import parse_policy_summary
 from ..core.session_tree_budget import BudgetError, parse_crossing
 from ..memory.safety import redact_secrets
 from ..protocol.types import (
@@ -519,6 +520,7 @@ BACKGROUND_EVENTS_RENDERED_IMMEDIATELY = frozenset({
     StreamEventType.CHILD_MESSAGE_DELIVERED,
 })
 STREAM_EVENTS_RENDERED = frozenset({
+    StreamEventType.DELIVERY_TOOL_POLICY_CHANGED,
     StreamEventType.SESSION_TREE_BUDGET_CHANGED,
     StreamEventType.SESSION_SETTINGS_CHANGED,
     StreamEventType.MESSAGE_END,
@@ -589,6 +591,7 @@ EVENT_ROWS: dict[StreamEventType, EventRow | Callable[[StreamEvent, bool], Event
     StreamEventType.MESSAGE_END: _message_end_row,
     StreamEventType.TURN_END: _turn_end_row,
     StreamEventType.ERROR: _error_row,
+    StreamEventType.DELIVERY_TOOL_POLICY_CHANGED: EventRow.NOTICE,
     StreamEventType.SESSION_TREE_BUDGET_CHANGED: EventRow.NOTICE,
     StreamEventType.RETRY: _retry_row,
     StreamEventType.AGENT_NOTIFICATION: _notification_row,
@@ -836,6 +839,9 @@ def render_event(
     Text deltas return None. The app owns their newline buffer and status bar.
     """
 
+    if event.type is StreamEventType.DELIVERY_TOOL_POLICY_CHANGED:
+        label = delivery_policy_label(event.data)
+        return Text(label, style=theme.WARNING) if label else None
     if event.type is StreamEventType.SESSION_TREE_BUDGET_CHANGED:
         try:
             crossing, snapshot = parse_crossing(event.data)
@@ -975,6 +981,14 @@ def display_state(state: str) -> str:
     )
 
 
+def delivery_policy_label(value: object) -> str:
+    summary = parse_policy_summary(value)
+    if summary is None:
+        return ""
+    prefix = "root policy" if summary["source"] == "root" else "policy"
+    return f"{prefix}: tools {summary['tools']}, approval {summary['approval_mode']}"
+
+
 def format_status(
     provider: str,
     model: str,
@@ -1007,6 +1021,7 @@ def format_status(
     cwd: str | Path | None = None,
     parent_state: str | None = None,
     budget_label: str = "",
+    delivery_tool_policy: object = None,
 ) -> Text:
     """Format the compact status bar shown below the composer.
 
@@ -1098,6 +1113,8 @@ def format_status(
             segments.append(state_segment)
         if budget_label:
             segments.append(budget_label)
+        if label := delivery_policy_label(delivery_tool_policy):
+            segments.append(label)
         if background_count > 0:
             segments.append(f"bg {background_count}")
         if decisions_error is not None:

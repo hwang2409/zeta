@@ -1849,6 +1849,66 @@ A `send` that arrives right after
 because that turn has already started; the client should then retry the text as
 a `steer`.
 
+### delivery-scoped tool policy
+
+Negotiate `delivery_tool_policy_v1` to use `delivery_tool_policy` on `send`
+and `steer`. The request is a closed object with at least one of `tools`
+(a list of exact capability IDs, where `[]` permits none) or `approval_mode`
+(`"ask"` or `"deny"`). An ID is `tool` or `tool(action)`, not a wildcard.
+IDs use ASCII letters, digits, `_`, `-`, `.`, and `:` and begin with a letter,
+digit, or `_`. Admission is independent of the private tool catalog.
+
+The first policy must be on `send`. A policy-bearing `steer` may only narrow
+that active cause: it cannot widen either axis and must narrow at least one.
+A steer with no policy leaves the restriction unchanged. The overlay is
+always intersected with the private base. `ask` forces fresh approval for
+otherwise permitted calls that require approval; `deny` rejects those calls.
+Neither grants base-denied tools or changes no-approval tools.
+
+Malformed, widening, equal, or first-activation steer policy returns
+`{"code":-32602,"message":"delivery tool policy is invalid or not a narrowing","data":{"code":"delivery_tool_policy_invalid"}}`.
+No text or policy commits on rejection. Without negotiation the request
+field is an ordinary invalid parameter. Exact idempotent replay returns the
+original result without rechecking inventory and does not emit a second event.
+
+A bound `send` or `steer` success adds the four-field summary to the existing
+result under `delivery_tool_policy`; `steer` does not add `session_id`:
+
+```json
+{"active":true,"tools":"narrowed","approval_mode":"base","source":"local"}
+```
+
+`tools` is `base` or `narrowed`; `approval_mode` is `base`, `ask`, or `deny`.
+`base` means the overlay leaves that axis unchanged, not what the private
+settings are. `status` and live child run views omit the summary when no
+restriction applies to the viewed session. `source` is `local` for the root
+cause and `root` for inherited child or deferred authority, including
+intersections. The TUI labels inherited state as `root policy`. A policy
+change emits `delivery_tool_policy_changed` with only the summary in `data`,
+after durable commit and publication to the live owner, before delivery.
+The accepted policy row supplies the matching history event; ordinary
+steers and duplicates do not add change events. Unnegotiated clients see no
+policy extension, but enforcement continues. No selector, count, digest,
+causal identity, private base, inventory, mount state, or stored bound is
+projected.
+
+The restriction belongs to the causal delivery, not to the session settings.
+It cannot be removed from that cause. It follows retries, compaction, native
+children, recovery, and deferred notifications. Independent sends start with
+their own authority. External harness spawn and recovery are refused for a
+policy-bound cause because zeta cannot enforce its policy there. After a
+restart, deferred consumers resolve every stored causal bound to the newest
+committed revision before provider or tool work. Missing bounds, torn rows,
+invalid order, and widening revisions fail closed.
+
+The root log is the sole authority. Loss of a complete tail row also loses
+that row's steer and actions; a surviving valid prefix is indistinguishable
+from a log that ended there and is treated as the apparent head. A reference
+to an absent row still fails closed. Development storage epoch 20 includes
+the private causal-bound keys used by child resume and deferred work. There
+is no independent policy-head artifact. This slice does not change stored
+keys or collapse the feature-branch epochs for the final port to main.
+
 ### delivery session guard (`delivery_session_guard` feature)
 
 `send`, `steer`, and `send_images` accept an optional `session_id`: the session
@@ -3818,6 +3878,7 @@ Event routing is:
 | `turn_end` | none | `read` | session | no | none |
 | `served_turn_end` | none | `read` | session | no | none |
 | `agent_end` | none | `read` | session | no | none |
+| `delivery_tool_policy_changed` | `delivery_tool_policy_v1` | `read` | session | no | none |
 | `session_tree_budget_changed` | `session_tree_budget_v1` | `read` | session | no | none |
 | `error` | none | `read` | session | no | none |
 | `delivery_status` | `delivery_id`, `session_history_fidelity` | `read` | session | no | none |
@@ -4553,7 +4614,7 @@ negotiate a feature sees the behavior from before the feature existed.
 | `abort_scope` | none | none | `abort` accepts `scope: "session" \| "foreground"`; adds `clear_steering` |
 | `turn_context` | none | none | adds `set_turn_context` for one-shot context on the next server-started turn |
 | `send_host_context` | none | none | `send` accepts `host_context`, bounded host data stored with that user message and framed for the model as data; `steer` and `send_images` reject it |
-| `delivery_tool_policy_v1` | none | none | `send` and `steer` accept durable delivery policy metadata with a privacy-safe result; requires a home at the delivery policy storage epoch; does not enforce tools or approvals in this slice |
+| `delivery_tool_policy_v1` | none | none | enforces [delivery-scoped tool narrowing](#delivery-scoped-tool-policy) and enables its bounded result, status, event, and history projections |
 | `delivery_id` | none | none | `send` and `steer` accept durable idempotency IDs; with `send_images_delivery_id`, `send_images` does too; adds `delivery_status`; with `session_history_fidelity`, also the `delivery_status` event |
 | `serve_observers` | none | none | `hello` accepts `role: "observer"` for a read-only connection (see "read-only observers"); observers use the same `list_sessions` catalog projection as controllers |
 | `approval_history` | none | none | advertises that `session_history` includes durable `approval_request` and `approval_end` rows; no rows then means the session had no approvals, and a failed decision or history write marks approval persistence unhealthy. it changes no output |

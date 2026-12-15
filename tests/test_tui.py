@@ -2430,6 +2430,10 @@ def test_scrollback_stream_events_render() -> None:
                 },
             },
         ),
+        StreamEventType.DELIVERY_TOOL_POLICY_CHANGED: StreamEvent(
+            StreamEventType.DELIVERY_TOOL_POLICY_CHANGED,
+            data={"active": True, "tools": "base", "approval_mode": "ask", "source": "local"},
+        ),
         StreamEventType.SESSION_SETTINGS_CHANGED: StreamEvent(
             StreamEventType.SESSION_SETTINGS_CHANGED, data={"approval_mode": "allow"}
         ),

@@ -7,10 +7,34 @@ from enum import Enum, auto
 
 from ..core.checkpoints import ConversationEntry
 from ..core.child_lifecycle import resolve_recorded_child_model
+from ..core.delivery_tool_policy import (
+    PolicyError,
+    PolicyRevision,
+    parse_policy_summary,
+)
 from ..core.session_tree_budget import BudgetError, BudgetSnapshot, parse_crossing
 from ..protocol.types import Message, StreamEvent, StreamEventType
 from .handlers.resources.account_list import FEATURE as ACCOUNT_FEATURE
 from .protocol import TOOL_OUTPUT_MAX_BYTES, EventDescriptor, bounded
+
+
+def delivery_policy_history_row(entry: ConversationEntry) -> dict[str, object] | None:
+    """An acceptance row is the only history owner of a policy change."""
+    data = entry.data
+    outcome = data.get("outcome")
+    if "delivery_tool_policy" not in data or not isinstance(outcome, dict):
+        return None
+    try:
+        revision = PolicyRevision.from_stored(data["delivery_tool_policy"])
+    except PolicyError:
+        return None
+    # An ordinary steer may persist an inherited snapshot without publishing a change.
+    if data.get("policy_request_digest") != revision.policy_request_digest:
+        return None
+    summary = parse_policy_summary(outcome.get("delivery_tool_policy"))
+    if summary != revision.overlay.summary(inherited=False):
+        return None
+    return {"id": entry.id, "role": "system", "event": EventDescriptor.DELIVERY_TOOL_POLICY_CHANGED, "data": summary}
 
 
 async def publish_budget_event(
@@ -373,6 +397,7 @@ STREAM_EVENT_WIRE_EVENTS = {
     StreamEventType.ACCOUNT_STATE_UNKNOWN: EventDescriptor.ACCOUNT_STATE_UNKNOWN,
     StreamEventType.TURN_END: EventDescriptor.TURN_END,
     StreamEventType.AGENT_END: EventDescriptor.AGENT_END,
+    StreamEventType.DELIVERY_TOOL_POLICY_CHANGED: EventDescriptor.DELIVERY_TOOL_POLICY_CHANGED,
     StreamEventType.SESSION_TREE_BUDGET_CHANGED: EventDescriptor.SESSION_TREE_BUDGET_CHANGED,
     StreamEventType.ERROR: EventDescriptor.ERROR,
 }

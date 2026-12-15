@@ -95,6 +95,7 @@ _HISTORY_ROW_FEATURES = (
     "served_turn_end",
     "child_runs",
     "approval_origin",
+    "delivery_policy",
 )
 
 
@@ -106,6 +107,7 @@ def _history_feature_key(
     served_turn_end: bool,
     child_runs: bool,
     approval_origin: bool = False,
+    delivery_policy: bool = False,
 ) -> tuple[bool, ...]:
     values = locals()
     return tuple(values[name] for name in _HISTORY_ROW_FEATURES)
@@ -136,6 +138,7 @@ def _cache(
     served_turn_end: bool,
     child_runs: bool = False,
     approval_origin: bool = False,
+    delivery_policy: bool = False,
 ) -> _CachedProjection | None:
     cache = getattr(store, "_serve_history_projections", {})
     return cache.get(
@@ -146,6 +149,7 @@ def _cache(
             served_turn_end=served_turn_end,
             child_runs=child_runs,
             approval_origin=approval_origin,
+            delivery_policy=delivery_policy,
         )
     )
 
@@ -160,6 +164,7 @@ def _publish_cache(
     cached: _CachedProjection,
     child_runs: bool = False,
     approval_origin: bool = False,
+    delivery_policy: bool = False,
 ) -> None:
     cache = getattr(store, "_serve_history_projections", None)
     if cache is None:
@@ -173,6 +178,7 @@ def _publish_cache(
             served_turn_end=served_turn_end,
             child_runs=child_runs,
             approval_origin=approval_origin,
+            delivery_policy=delivery_policy,
         )
     ] = cached
 
@@ -329,6 +335,7 @@ def history_projection(
     served_turn_end: bool = False,
     child_runs: bool = False,
     approval_origin: bool = False,
+    delivery_policy: bool = False,
 ) -> HistoryProjection:
     """Return one immutable wire projection for the store's generation."""
     cached = _cache(
@@ -339,6 +346,7 @@ def history_projection(
         served_turn_end=served_turn_end,
         child_runs=child_runs,
         approval_origin=approval_origin,
+        delivery_policy=delivery_policy,
     )
     generation = _generation(store)
     closed = _closed(store)
@@ -452,6 +460,7 @@ def history_projection(
             served_turn_end=served_turn_end,
             child_runs=child_runs,
             approval_origin=approval_origin,
+            delivery_policy=delivery_policy,
         )
         if cached is None or cached.generation != generation or cached.closed != closed:
             _publish_cache(
@@ -462,6 +471,7 @@ def history_projection(
                 served_turn_end=served_turn_end,
                 child_runs=child_runs,
                 approval_origin=approval_origin,
+                delivery_policy=delivery_policy,
                 cached=_CachedProjection(generation, built, closed),
             )
             return built
@@ -559,6 +569,7 @@ def _history_entry_rows(
     fidelity: bool = False,
     content_read: bool = False,
     approval_origin: bool = False,
+    delivery_policy: bool = False,
 ) -> list[dict[str, object]]:
     """Project one durable entry to one atomic group of history rows."""
 
@@ -566,6 +577,8 @@ def _history_entry_rows(
     if entry_type in {"child_run_started", "child_ended"}:
         return child_run_lifecycle.history_rows(entry)
     if entry_type == "client_delivery":
+        if delivery_policy and (row := event_contract.delivery_policy_history_row(entry)) is not None:
+            return [row]
         if not fidelity:
             return []
         data = entry.data
@@ -765,6 +778,7 @@ def _history_group(
     content_read: bool,
     approval_origin: bool,
     backward: bool,
+    delivery_policy: bool = False,
     validator: dict[str, object] | None,
     codec: FrameCodec | None = None,
     request_id: str | None = None,
@@ -782,6 +796,7 @@ def _history_group(
             fidelity=fidelity,
             content_read=content_read,
             approval_origin=approval_origin,
+            delivery_policy=delivery_policy,
         )
     ]
     if codec is None:
@@ -830,6 +845,7 @@ def _history_group_fits(
     fidelity: bool = False,
     content_read: bool = False,
     approval_origin: bool = False,
+    delivery_policy: bool = False,
     empty_page_size: int | None = None,
 ) -> tuple[bool, tuple[dict[str, object], ...], int]:
     candidate = body_size + int(bool(rows and group)) + size
@@ -856,6 +872,7 @@ def _history_group_fits(
             fidelity=fidelity,
             content_read=content_read,
             approval_origin=approval_origin,
+            delivery_policy=delivery_policy,
         )
     ]
     group, size = _project_history_group(

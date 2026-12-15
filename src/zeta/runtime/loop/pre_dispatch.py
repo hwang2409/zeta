@@ -112,6 +112,7 @@ async def prepare_delivery(
         if loop.tool_registry.delivery_policy is not claim.binding:
             scope.close()
             scope.enter_context(loop.tool_registry.delivery_turn(claim.binding))
+        loop._viewed_delivery_binding = claim.binding
         schemas = loop._active_tool_schemas()
         reserve = await flow.reserved_claim_tokens(claim, schemas)
         try:

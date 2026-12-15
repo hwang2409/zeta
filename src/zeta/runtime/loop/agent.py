@@ -46,6 +46,7 @@ from ...core.abort import AbortSignal as ToolAbortSignal
 from ...core.approval import ApprovalPolicy
 from ...core.context import ContextAssembler
 from ...core.context_parts.code_audit import branch_nested_approval_anchors
+from ...core.delivery_tool_policy import DeliveryPolicyBinding
 from ...core.hooks import HookManager
 from ...core.session_links import ChildLineagePublisher
 from ...core.session_tree_budget import BudgetRefusal, BudgetSnapshot, SessionTreeBudget
@@ -337,6 +338,8 @@ class AgentLoop(
             on_completion_success=on_completion_success,
             usage_sink=usage_sink,
         )
+        self._viewed_delivery_binding: DeliveryPolicyBinding | None = None
+        self._local_delivery_binding: DeliveryPolicyBinding | None = None
         self.session_tree_budget_snapshot: BudgetSnapshot | None = None
         self._budget_home = budget_home
         self._budget_startup = asyncio.Lock() if budget_home is not None else None
@@ -778,6 +781,8 @@ class AgentLoop(
         self._reset_turn_annotations()
         step_delivery = await self._ensure_step_delivery()
         foreground = self.tool_registry.delivery_policy
+        self._viewed_delivery_binding = foreground
+        self._local_delivery_binding = foreground
         cause = step_delivery.wake_turn_cause() if notification_turn else None
         self._advance_project_context_recovery()
         reload_child_profile = CHILD_PROFILE_BODY in self._skill_prompt_base().prompt_components

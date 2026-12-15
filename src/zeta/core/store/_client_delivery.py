@@ -333,6 +333,11 @@ class ClientDeliveryMixin:
             raise ConversationIntegrityError("missing policy delivery acceptance")
         return _accepted_delivery(data, _BYTE_OUTCOMES[pointer[:1]])
 
+    def client_delivery_acceptance_seq(self: ConversationStore, delivery_id: str) -> int | None:
+        """Locate the durable acceptance for a policy change replay frame."""
+        pointer = self._client_delivery_outcomes.get(_delivery_digest(delivery_id), b"")
+        return int.from_bytes(pointer[1:]) if len(pointer) > 1 else None
+
     def client_delivery_outcome(
         self: ConversationStore, delivery_id: str
     ) -> DeliveryStatus | None:

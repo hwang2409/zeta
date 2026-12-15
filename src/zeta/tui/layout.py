@@ -536,6 +536,8 @@ def viewed_session_status(app: Any) -> dict[str, Any]:
     state (plan mode, root tasks, undo) is left out, and the root loop state
     is labeled as the parent's.
     """
+    from ..runtime.status import viewed_delivery_policy
+
     child = app._agent_navigation.child_metadata()
     budget = getattr(app.loop, "session_tree_budget_snapshot", None)
     budget_label = ""
@@ -554,6 +556,7 @@ def viewed_session_status(app: Any) -> dict[str, Any]:
         )
         return {
             "budget_label": budget_label,
+            "delivery_tool_policy": viewed_delivery_policy(app.loop),
             "provider": app.provider,
             "model": app.model,
             "loop_state": app._root_loop_state(),
@@ -597,6 +600,7 @@ def viewed_session_status(app: Any) -> dict[str, Any]:
         "spinner_active": False,
         "budget_label": budget_label,
         "parent_state": parent_state,
+        "delivery_tool_policy": viewed_delivery_policy(app.loop, handle if isinstance(handle, str) else ""),
         "cwd": cwd if type(cwd) is str and cwd else None,
     }
 

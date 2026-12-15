@@ -8,6 +8,7 @@ from types import MappingProxyType
 from typing import Any
 
 from ..context_accounting import message_token_count
+from ..core.delivery_tool_policy import PolicySummary
 from ..core.slash import (
     MODEL_CONTEXT_WINDOWS,
     SlashStatus,
@@ -16,6 +17,25 @@ from ..core.slash import (
 )
 from ..core.todo import todo_count_tuple
 from .loop import AgentLoop
+
+
+def viewed_delivery_policy(loop: AgentLoop | None, child_run_id: str | None = None) -> PolicySummary | None:
+    """Project only the selected loop's live authority, without inspecting storage or inventory."""
+    if loop is None:
+        return None
+    child = child_run_id is not None
+    if child:
+        owner = getattr(loop, "_background_owner", None)
+        loop = owner.loop_for_run(child_run_id) if owner is not None else None
+        if loop is None:
+            return None
+    binding = getattr(loop, "_viewed_delivery_binding", None)
+    if binding is None and child:
+        binding = loop.tool_registry.delivery_policy
+    if binding is None:
+        return None
+    inherited = child or binding is not loop._local_delivery_binding
+    return binding.current.overlay.summary(inherited=inherited)
 
 
 def capture_slash_status(

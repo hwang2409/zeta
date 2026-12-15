@@ -44,6 +44,21 @@ class PolicySummary(TypedDict):
     source: Literal["local", "root"]
 
 
+def parse_policy_summary(value: object) -> PolicySummary | None:
+    """Accept only a closed, constant-sized public projection."""
+    if type(value) is not dict or len(value) != 4 or value.get("active") is not True:
+        return None
+    tools, approval, source = (value.get(key) for key in ("tools", "approval_mode", "source"))
+    if not (
+        type(tools) is str and tools in ("base", "narrowed")
+        and type(approval) is str and approval in ("base", "ask", "deny")
+        and type(source) is str and source in ("local", "root")
+        and (tools, approval) != ("base", "base")
+    ):
+        return None
+    return {"active": True, "tools": tools, "approval_mode": approval, "source": source}
+
+
 def _tools(value: object) -> _ExactTools:
     if type(value) is not list or len(value) > _MAX_TOOLS:
         raise PolicyError

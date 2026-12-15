@@ -18,6 +18,7 @@ from ..core.delivery_tool_policy import (
     PolicyError,
     PolicyRequest,
     PolicyRevision,
+    parse_policy_summary,
 )
 from ..core.store._client_delivery import (
     DeliveryDropReason,
@@ -38,7 +39,7 @@ from ..protocol.types import (
 )
 from . import event_contract
 from .handlers import validation
-from .protocol import ErrorDescriptor, ProtocolError
+from .protocol import ErrorDescriptor, EventDescriptor, ProtocolError
 from .session_replay import image_echo_handles
 from .session_replay.rows import RowFacts
 
@@ -84,6 +85,15 @@ class DeliveryRequests:
         ):
             return published[1]
         return None
+
+    def _publish_policy(self, store: ConversationStore, delivery_id: str, revision: PolicyRevision) -> None:
+        control = self._control
+        control.server.publish_session_event(
+            control.event_source(control.runtime.session_id),
+            EventDescriptor.DELIVERY_TOOL_POLICY_CHANGED,
+            replay_row=RowFacts(seq=store.client_delivery_acceptance_seq(delivery_id)),
+            data=revision.overlay.summary(inherited=False),
+        )
 
     # Each request runs as one completion that owns the request's session use:
     # the commit, its echo, and its turn start finish even after the request is
@@ -184,9 +194,15 @@ class DeliveryRequests:
             digest=digest if _POLICY_FEATURE in features else None,
         )
 
+        binding = loop._background_owner.deferred_policies.register(published_policy) if published_policy is not None else None
+        if published_policy is not None and binding is not None:
+            self._published_policy = (control._turn_generation + 1, binding)
+            loop._viewed_delivery_binding = loop._local_delivery_binding = binding
+            self._publish_policy(store, delivery_id, published_policy)
+        else:
+            self._published_policy = None
+
         def start() -> None:
-            binding = loop._background_owner.deferred_policies.register(published_policy) if published_policy is not None else None
-            self._published_policy = (control._turn_generation + 1, binding) if binding is not None else None
             with (loop.tool_registry.delivery_turn(binding) if binding is not None else nullcontext()):
                 control.start_turn(
                     value.text, origin=value.origin, user_message=message,
@@ -363,6 +379,7 @@ class DeliveryRequests:
                 if published_policy is not None and request is not None:
                     assert binding is not None
                     binding.publish(published_policy)
+                    self._publish_policy(runtime.opened.store, delivery_id, published_policy)
                 loop.steer(tag_client_delivery(message, delivery_id))
 
         await _deliver_after_commit(
@@ -696,9 +713,14 @@ def _policy_digest(
 
 
 def _policy_result(outcome: dict[str, object], features: frozenset[str]) -> dict[str, object]:
-    if _POLICY_FEATURE in features or _POLICY_FIELD not in outcome:
+    if _POLICY_FIELD not in outcome:
         return outcome
-    return {key: value for key, value in outcome.items() if key != _POLICY_FIELD}
+    result = {key: value for key, value in outcome.items() if key != _POLICY_FIELD}
+    if _POLICY_FEATURE in features:
+        summary = parse_policy_summary(outcome[_POLICY_FIELD])
+        if summary is not None and summary["source"] == "local":
+            result[_POLICY_FIELD] = summary
+    return result
 
 
 async def _commit_delivery(

@@ -881,6 +881,7 @@ class StreamEventType(StrEnum):
     ACCOUNT_STATE_UNKNOWN = "account_state_unknown"
     TURN_END = "turn_end"
     AGENT_END = "agent_end"
+    DELIVERY_TOOL_POLICY_CHANGED = "delivery_tool_policy_changed"
     SESSION_TREE_BUDGET_CHANGED = "session_tree_budget_changed"
     ERROR = "error"
 

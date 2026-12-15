@@ -110,6 +110,7 @@ class BackgroundAgentOwner:
         self._parent_stores: dict[str, ConversationStore] = {}
         self._child_stores: dict[str, ConversationStore] = {}
         self.project_context_loops: dict[str, Any] = {}
+        self._loops_by_run: dict[str, Any] = {}
         self._descriptions: dict[str, str] = {}
         # idle children that published their stall, with their own wake check
         self._stalled: dict[str, Callable[[], bool]] = {}
@@ -464,6 +465,11 @@ class BackgroundAgentOwner:
     def attach_loop(self, loop: Any) -> None:
         """Record a built child loop for project-context reads; ``unregister`` drops it."""
         self.project_context_loops[loop.store.session_id] = loop
+        if loop.agent_instance_id is not None:
+            self._loops_by_run[loop.agent_instance_id] = loop
+
+    def loop_for_run(self, run_id: str) -> Any | None:
+        return self._loops_by_run.get(run_id)
 
     def unregister(self, instance_id: str) -> None:
         """Release every registration of one child; synchronous and idempotent."""
@@ -473,6 +479,7 @@ class BackgroundAgentOwner:
         self._cancellers.pop(instance_id, None)
         self._watchers.pop(instance_id, None)
         self._parent_stores.pop(instance_id, None)
+        self._loops_by_run.pop(instance_id, None)
         if (store := self._child_stores.pop(instance_id, None)) is not None:
             self.project_context_loops.pop(store.session_id, None)
             self._ready_views.discard(store)
