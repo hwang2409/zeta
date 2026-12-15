@@ -21,7 +21,12 @@ from ...protocol.types import (
     TextContent,
     require_new_message_origin,
 )
-from ...storage_format import reject_unknown_keys
+from ...storage_format import (
+    StorageFeature,
+    StorageFormatError,
+    feature_enabled,
+    reject_unknown_keys,
+)
 from ..checkpoints import ConversationIntegrityError
 from ..delivery_tool_policy import PolicyRevision
 from ._async_writes import (
@@ -317,6 +322,10 @@ class ClientDeliveryMixin:
     ) -> ClientDelivery:
         """Atomically append one acceptance and its optional user message."""
 
+        if (policy_request_digest is not None or delivery_tool_policy is not None) and not feature_enabled(
+            self._storage_lease.observed_epoch, StorageFeature.DELIVERY_TOOL_POLICY,
+        ):
+            raise StorageFormatError("delivery tool policy requires an advanced storage epoch")
         if delivery_tool_policy is not None and method == "send" and (
             message is None or message.role is not MessageRole.USER
         ):

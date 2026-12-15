@@ -74,7 +74,7 @@ FEATURE_EFFECTS: dict[FeatureDescriptor, str] = {
     ),
     FeatureDescriptor.DELIVERY_TOOL_POLICY_V1: (
         "`send` and `steer` accept durable delivery policy metadata with a privacy-safe result; "
-        "does not enforce tools or approvals in this slice"
+        "requires a home at the delivery policy storage epoch; does not enforce tools or approvals in this slice"
     ),
     FeatureDescriptor.DELIVERY_ID: (
         '`send` and `steer` accept durable idempotency IDs; with `send_images_delivery_id`, `send_images` '

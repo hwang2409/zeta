@@ -4553,7 +4553,7 @@ negotiate a feature sees the behavior from before the feature existed.
 | `abort_scope` | none | none | `abort` accepts `scope: "session" \| "foreground"`; adds `clear_steering` |
 | `turn_context` | none | none | adds `set_turn_context` for one-shot context on the next server-started turn |
 | `send_host_context` | none | none | `send` accepts `host_context`, bounded host data stored with that user message and framed for the model as data; `steer` and `send_images` reject it |
-| `delivery_tool_policy_v1` | none | none | `send` and `steer` accept durable delivery policy metadata with a privacy-safe result; does not enforce tools or approvals in this slice |
+| `delivery_tool_policy_v1` | none | none | `send` and `steer` accept durable delivery policy metadata with a privacy-safe result; requires a home at the delivery policy storage epoch; does not enforce tools or approvals in this slice |
 | `delivery_id` | none | none | `send` and `steer` accept durable idempotency IDs; with `send_images_delivery_id`, `send_images` does too; adds `delivery_status`; with `session_history_fidelity`, also the `delivery_status` event |
 | `serve_observers` | none | none | `hello` accepts `role: "observer"` for a read-only connection (see "read-only observers"); observers use the same `list_sessions` catalog projection as controllers |
 | `approval_history` | none | none | advertises that `session_history` includes durable `approval_request` and `approval_end` rows; no rows then means the session had no approvals, and a failed decision or history write marks approval persistence unhealthy. it changes no output |

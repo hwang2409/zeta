@@ -1390,6 +1390,10 @@ class _Client:
             offered = {item for item in offered if not item.startswith("projects")}
         if self.server._borrowed:
             offered.discard("session_park")
+        if not feature_enabled(
+            self.server.manager._storage_lease.observed_epoch, StorageFeature.DELIVERY_TOOL_POLICY,
+        ):
+            offered.discard("delivery_tool_policy_v1")
         accepted = negotiated_features(offered)
         role = params.get("role", "controller")
         if role == "controller" and self.max_role == "observer":
