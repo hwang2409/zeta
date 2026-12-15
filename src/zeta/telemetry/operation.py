@@ -5,12 +5,14 @@ from __future__ import annotations
 import os
 import threading
 import time
+import weakref
 from collections.abc import Callable
 from dataclasses import replace
 from functools import lru_cache
 from pathlib import Path
 from uuid import uuid4
 
+from ..storage_format import release_later
 from .attempt_output import _birth, _dispatch_fact, _exchange
 from .capture_client import FrameType, encode_frame
 from .capture_sender import sender_for
@@ -51,16 +53,18 @@ def _anchor(pid: int) -> Anchor:
 
 _RECEIVER_COUNTED = {'facts_expired_report', 'facts_expired_record', 'facts_idempotence_conflict'}
 
+
 class OperationHandle:
     """No output lease between records; only the worker interprets receipts."""
 
     __slots__ = (
+        '__weakref__',
         '_anchor',
         '_closed',
         '_disabled',
         '_home',
         '_kind',
-        '_leased',
+        '_lease',
         '_lock',
         '_next',
         '_on_unavailable',
@@ -77,7 +81,7 @@ class OperationHandle:
         self._home, self._owner, self._socket = home, owner, socket_path
         self._on_unavailable = on_unavailable
         self._lock = threading.Lock()
-        self._leased = False
+        self._lease: weakref.finalize | None = None
         self._disabled = self._closed = False
         self._next, self._received = 0, -1
         try:
@@ -92,18 +96,18 @@ class OperationHandle:
             self._disabled = True
             sender_for(home).count('content_invalid')
             return
-        self._leased = _OPEN.acquire(blocking=False)
-        if not self._leased:
+        if not _OPEN.acquire(blocking=False):
             self._disabled = True
             sender_for(home).count('facts_open_handle_limit')
             return
+        self._lease = weakref.finalize(self, release_later, _OPEN.release)
         self._anchor = _anchor(os.getpid())
         self._started = self.offset_ns()
         self._offer(spec)
 
     def offset_ns(self) -> int:
         """Take a phase boundary in this producer generation's clock."""
-        return time.monotonic_ns() - self._anchor.monotonic_ns if self._leased else 0
+        return time.monotonic_ns() - self._anchor.monotonic_ns if self._lease is not None else 0
 
     def decision(self, fact: DecisionFact) -> None:
         self._offer(fact)
@@ -111,7 +115,8 @@ class OperationHandle:
     def phase(self, fact: PhaseFact) -> None:
         self._offer(fact)
 
-    def version(self, fact: VersionFact) -> None:
+    def version(self, fact: VersionFact | Callable[[], VersionFact]) -> None:
+        """Offer one version; a builder runs only after admission on the writer."""
         self._offer(fact)
 
     def link(self, fact: LinkFact) -> None:
@@ -120,7 +125,7 @@ class OperationHandle:
     def finish(self, outcome: OperationOutcome) -> None:
         self._offer(outcome, finish=True)
 
-    def _offer(self, fact: Scalar, *, finish: bool = False) -> None:
+    def _offer(self, fact: Scalar | Callable[[], VersionFact], *, finish: bool = False) -> None:
         with self._lock:
             if self._disabled or self._closed:
                 return
@@ -129,13 +134,17 @@ class OperationHandle:
                     sender_for(self._home).count('facts_record_limit')
                     return
                 offset = self._started if not self._next else self.offset_ns()
-                validate(fact)
-                validate_member(self._kind, fact, offset, self._started)
-                record = Record(self._next, offset, fact)
+                ordinal = self._next
+                if callable(fact):
+                    admitted = _dispatch_fact(self._write_version, ordinal, offset, fact)
+                else:
+                    validate(fact)
+                    validate_member(self._kind, fact, offset, self._started)
+                    admitted = _dispatch_fact(self._write, Record(ordinal, offset, fact))
                 self._next += 1
-                if not _dispatch_fact(self._write, record):
+                if not admitted:
                     sender_for(self._home).count('queue_full')
-                    if record.ordinal == 0:
+                    if ordinal == 0:
                         self._disabled = True
                         self._release()
             except (ValueError, TypeError):
@@ -144,6 +153,18 @@ class OperationHandle:
                 if finish:
                     self._closed = True
                     self._release()
+
+    def _write_version(self, ordinal: int, offset: int, build: Callable[[], VersionFact]) -> None:
+        if self._disabled:
+            return
+        try:
+            fact = build()
+            validate(fact)
+            validate_member(self._kind, fact, offset, self._started)
+        except (ValueError, TypeError):
+            sender_for(self._home).count('content_invalid')
+            return
+        self._write(Record(ordinal, offset, fact))
 
     def _write(self, record: Record) -> None:
         # The dispatcher is serial. Never take the producer lock during I/O.
@@ -197,14 +218,12 @@ class OperationHandle:
         return _exchange(self._home, self._socket, encode_frame(FrameType.FACT_BATCH, encode(batch)), tries=1)
 
     def _release(self) -> None:
-        if self._leased:
-            self._leased = False
+        if self._lease is not None:
+            self._lease.detach()
+            self._lease = None
             _OPEN.release()
 
     def discard(self) -> None:
         with self._lock:
             self._closed = True
             self._release()
-
-    def __del__(self) -> None:
-        self._release()

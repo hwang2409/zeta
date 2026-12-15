@@ -400,118 +400,171 @@ def validate(fact: Scalar) -> None:
     if type(fact) not in _TAGS:
         raise ValueError('unknown fact type')
     match fact:
-        case Operation(kind, parent, turn, turn_number, subject, current, attempt_ordinal):
-            if not isinstance(kind, Kind) or kind is Kind.OWNER_TRANSITION:
-                raise ValueError('invalid operation kind')
-            for value in (parent, turn):
-                if value is not None:
-                    token(value)
-            if turn_number is not None:
-                number(turn_number)
-            if attempt_ordinal is not None:
-                if kind is not Kind.ATTEMPT:
-                    raise ValueError('unexpected attempt ordinal')
-                number(attempt_ordinal)
-            _subject(subject)
-            _subject(current)
-            if kind is not Kind.PUBLICATION and (subject is not None or current is not None):
-                raise ValueError('unexpected subject')
-        case OwnerTransitionSpec(subject, current, observed):
-            if not isinstance(subject, SessionOwner) or (current is not None and (
-                not isinstance(current, SessionOwner) or current == subject
-                or current.source_session_id != subject.source_session_id
-            )):
-                raise ValueError('invalid owner transition')
-            number(observed)
-        case DecisionFact(trigger, before, after, retry, delay, code, binding, scope, child_refusal, resume_branch, resume_notice, assistant_reset, retry_stage, notification_kind, deleted_rows, reclaimed_pages):
-            if not isinstance(trigger, Decision):
-                raise TypeError('unknown decision')
-            for value in (before, after):
-                if value is not None:
-                    number(value)
-            if retry is not None or delay is not None or code is not None:
-                if trigger not in {Decision.RETRY, Decision.HOLD, Decision.STALL} or not isinstance(retry, RetryReason):
-                    raise ValueError('illegal retry detail')
-                number(delay, 2**31 - 1)
-                if code is not None:
-                    if retry is not RetryReason.OTHER:
-                        raise ValueError('unexpected open provider code')
-                    token(code, _PROVIDER_CODE)
-            if retry_stage is not None and (not isinstance(retry_stage, RetryStage) or retry is None):
-                raise ValueError('invalid retry stage')
-            if (binding is not None or scope is not None) and (
-                not isinstance(binding, ApprovalBinding) or not isinstance(scope, ApprovalScope)
-            ):
-                raise ValueError('invalid approval detail')
-            if child_refusal is not None and (trigger is not Decision.POLICY_REFUSED or child_refusal not in get_args(ChildRefusalClass)):
-                raise ValueError('invalid child refusal detail')
-            if (resume_branch is not None or resume_notice is not None) and (
-                trigger is not Decision.RESUME or not isinstance(resume_branch, ResumeBranch)
-                or (resume_notice is not None and not isinstance(resume_notice, ResumeNotice))
-            ):
-                raise ValueError('invalid resume detail')
-            if assistant_reset is not None and (trigger is not Decision.REPLAY or type(assistant_reset) is not bool):
-                raise ValueError('invalid replay reset detail')
-            if notification_kind is not None and (
-                trigger not in {Decision.PUBLISH, Decision.ACKNOWLEDGE}
-                or not isinstance(notification_kind, NotificationKind)
-            ):
-                raise ValueError('invalid notification kind')
-            for quantity in (deleted_rows, reclaimed_pages):
-                if quantity is not None:
-                    if trigger not in {Decision.CHECKPOINT, Decision.CHECKPOINT_BUSY}:
-                        raise ValueError('illegal reclaim quantity')
-                    number(quantity)
-        case PhaseFact(name, start, end, chunks, reason):
-            if name not in ('dispatch', 'wait', 'execute', 'chunk', 'map', 'reduce', 'fallback', 'cleanup'):
-                raise ValueError('unknown phase')
-            number(start)
-            number(end)
-            if start > end:
-                raise ValueError('decreasing phase')
-            if chunks is not None:
-                number(chunks)
-                if name not in {'chunk', 'map', 'reduce'} or chunks == 0:
-                    raise ValueError('invalid phase chunk count')
-            if reason is not None and (name != 'fallback' or not isinstance(reason, FallbackReason)):
-                raise ValueError('invalid fallback reason')
-        case VersionFact(dimension, value, reason, component):
-            if component is not None and (dimension is not Dimension.INSTRUCTION
-                                          or not isinstance(component, InstructionComponent)):
-                raise ValueError('invalid instruction component')
-            if dimension is Dimension.INSTRUCTION and (component is None) != (reason == 'legacy_unowned_prompt'):
-                raise ValueError('instruction ownership is required')
-            if not isinstance(dimension, Dimension):
-                raise TypeError('unknown dimension')
-            if value is None:
-                if reason not in ('unavailable', 'not_observable', 'legacy_unowned_prompt') and (
-                    (dimension, reason) not in {
-                        (Dimension.SKILL, 'skill_unavailable'), (Dimension.SKILL, 'skill_read_failed'),
-                        (Dimension.PROFILE, 'profile_unavailable'),
-                    }
-                ):
-                    raise ValueError('missing version reason')
-            elif reason is not None:
-                raise ValueError('known version has reason')
-            elif dimension in _INTEGER_VERSIONS:
-                number(value)
-            else:
-                if dimension is Dimension.MEDIA_TYPE:
-                    if value not in ('application/json', 'text/plain', 'text/event-stream'):
-                        raise ValueError('unknown media class')
-                else:
-                    token(value, _DIGEST if dimension in _DIGEST_VERSIONS else _VERSION)
-        case LinkFact(kind, key):
-            if kind not in ('call', 'attempt', 'predecessor', 'successor', 'tool', 'effect', 'child', 'notification', 'delivery', 'source', 'target'):
-                raise ValueError('unknown link')
-            token(key, _CHILD_KEY if kind == 'child' and isinstance(key, str) and ':' in key else _KEY)
-        case OperationOutcome(kind, result, count, terminal):
-            if not isinstance(kind, Kind) or not isinstance(result, Result):
-                raise TypeError('unknown outcome')
-            if count is not None:
-                number(count)
-            if terminal is not None and (kind is not Kind.ATTEMPT or not isinstance(terminal, ProviderTerminal)):
-                raise ValueError('illegal provider terminal detail')
+        case Operation():
+            _validate_operation(fact)
+        case OwnerTransitionSpec():
+            _validate_owner_transition(fact)
+        case DecisionFact():
+            _validate_decision(fact)
+        case PhaseFact():
+            _validate_phase(fact)
+        case VersionFact():
+            _validate_version(fact)
+        case LinkFact():
+            _validate_link(fact)
+        case OperationOutcome():
+            _validate_outcome(fact)
+
+
+def _validate_operation(fact: Operation) -> None:
+    kind = fact.kind
+    subject = fact.subject_owner
+    current = fact.current_owner
+    if not isinstance(kind, Kind) or kind is Kind.OWNER_TRANSITION:
+        raise ValueError('invalid operation kind')
+    for value in (fact.parent_id, fact.turn_id):
+        if value is not None:
+            token(value)
+    if fact.turn_number is not None:
+        number(fact.turn_number)
+    if fact.attempt_ordinal is not None:
+        if kind is not Kind.ATTEMPT:
+            raise ValueError('unexpected attempt ordinal')
+        number(fact.attempt_ordinal)
+    _subject(subject)
+    _subject(current)
+    if kind is not Kind.PUBLICATION and (subject is not None or current is not None):
+        raise ValueError('unexpected subject')
+
+
+def _validate_owner_transition(fact: OwnerTransitionSpec) -> None:
+    subject = fact.subject_owner
+    current = fact.current_owner
+    if not isinstance(subject, SessionOwner) or (current is not None and (
+        not isinstance(current, SessionOwner) or current == subject
+        or current.source_session_id != subject.source_session_id
+    )):
+        raise ValueError('invalid owner transition')
+    number(fact.observed_at_ns)
+
+
+def _validate_decision(fact: DecisionFact) -> None:
+    trigger = fact.trigger
+    binding = fact.binding
+    scope = fact.scope
+    resume_branch = fact.resume_branch
+    resume_notice = fact.resume_notice
+    notification_kind = fact.notification_kind
+    if not isinstance(trigger, Decision):
+        raise TypeError('unknown decision')
+    for value in (fact.before, fact.after):
+        if value is not None:
+            number(value)
+    _validate_retry_detail(fact)
+    if (binding is not None or scope is not None) and (
+        not isinstance(binding, ApprovalBinding) or not isinstance(scope, ApprovalScope)
+    ):
+        raise ValueError('invalid approval detail')
+    if fact.child_refusal is not None and (trigger is not Decision.POLICY_REFUSED or fact.child_refusal not in get_args(ChildRefusalClass)):
+        raise ValueError('invalid child refusal detail')
+    if (resume_branch is not None or resume_notice is not None) and (
+        trigger is not Decision.RESUME or not isinstance(resume_branch, ResumeBranch)
+        or (resume_notice is not None and not isinstance(resume_notice, ResumeNotice))
+    ):
+        raise ValueError('invalid resume detail')
+    if fact.assistant_reset is not None and (trigger is not Decision.REPLAY or type(fact.assistant_reset) is not bool):
+        raise ValueError('invalid replay reset detail')
+    if notification_kind is not None and (
+        trigger not in {Decision.PUBLISH, Decision.ACKNOWLEDGE}
+        or not isinstance(notification_kind, NotificationKind)
+    ):
+        raise ValueError('invalid notification kind')
+    for quantity in (fact.deleted_rows, fact.reclaimed_pages):
+        if quantity is not None:
+            if trigger not in {Decision.CHECKPOINT, Decision.CHECKPOINT_BUSY}:
+                raise ValueError('illegal reclaim quantity')
+            number(quantity)
+
+
+def _validate_retry_detail(fact: DecisionFact) -> None:
+    trigger, retry, code = fact.trigger, fact.retry_reason, fact.provider_code
+    if retry is not None or fact.delay_ms is not None or code is not None:
+        if trigger not in {Decision.RETRY, Decision.HOLD, Decision.STALL} or not isinstance(retry, RetryReason):
+            raise ValueError('illegal retry detail')
+        number(fact.delay_ms, 2**31 - 1)
+        if code is not None:
+            if retry is not RetryReason.OTHER:
+                raise ValueError('unexpected open provider code')
+            token(code, _PROVIDER_CODE)
+    if fact.retry_stage is not None and (not isinstance(fact.retry_stage, RetryStage) or retry is None):
+        raise ValueError('invalid retry stage')
+
+def _validate_phase(fact: PhaseFact) -> None:
+    name = fact.name
+    chunks = fact.chunk_count
+    reason = fact.fallback_reason
+    if name not in ('dispatch', 'wait', 'execute', 'chunk', 'map', 'reduce', 'fallback', 'cleanup'):
+        raise ValueError('unknown phase')
+    number(fact.start_ns)
+    number(fact.end_ns)
+    if fact.start_ns > fact.end_ns:
+        raise ValueError('decreasing phase')
+    if chunks is not None:
+        number(chunks)
+        if name not in {'chunk', 'map', 'reduce'} or chunks == 0:
+            raise ValueError('invalid phase chunk count')
+    if reason is not None and (name != 'fallback' or not isinstance(reason, FallbackReason)):
+        raise ValueError('invalid fallback reason')
+
+
+def _validate_version(fact: VersionFact) -> None:
+    dimension = fact.dimension
+    value = fact.value
+    reason = fact.reason
+    component = fact.instruction_component
+    if component is not None and (dimension is not Dimension.INSTRUCTION
+                                  or not isinstance(component, InstructionComponent)):
+        raise ValueError('invalid instruction component')
+    if dimension is Dimension.INSTRUCTION and (component is None) != (reason == 'legacy_unowned_prompt'):
+        raise ValueError('instruction ownership is required')
+    if not isinstance(dimension, Dimension):
+        raise TypeError('unknown dimension')
+    if value is None:
+        if reason not in ('unavailable', 'not_observable', 'legacy_unowned_prompt') and (
+            (dimension, reason) not in {
+                (Dimension.SKILL, 'skill_unavailable'), (Dimension.SKILL, 'skill_read_failed'),
+                (Dimension.PROFILE, 'profile_unavailable'),
+            }
+        ):
+            raise ValueError('missing version reason')
+    elif reason is not None:
+        raise ValueError('known version has reason')
+    elif dimension in _INTEGER_VERSIONS:
+        number(value)
+    elif dimension is Dimension.MEDIA_TYPE:
+        if value not in ('application/json', 'text/plain', 'text/event-stream'):
+            raise ValueError('unknown media class')
+    else:
+        token(value, _DIGEST if dimension in _DIGEST_VERSIONS else _VERSION)
+
+
+def _validate_link(fact: LinkFact) -> None:
+    kind = fact.kind
+    key = fact.identity
+    if kind not in ('call', 'attempt', 'predecessor', 'successor', 'tool', 'effect', 'child', 'notification', 'delivery', 'source', 'target'):
+        raise ValueError('unknown link')
+    token(key, _CHILD_KEY if kind == 'child' and isinstance(key, str) and ':' in key else _KEY)
+
+
+def _validate_outcome(fact: OperationOutcome) -> None:
+    kind = fact.kind
+    terminal = fact.terminal_code
+    if not isinstance(kind, Kind) or not isinstance(fact.result, Result):
+        raise TypeError('unknown outcome')
+    if fact.count is not None:
+        number(fact.count)
+    if terminal is not None and (kind is not Kind.ATTEMPT or not isinstance(terminal, ProviderTerminal)):
+        raise ValueError('illegal provider terminal detail')
 
 
 _PROVIDER_CODE = re.compile(r"[A-Za-z][A-Za-z0-9_.-]{0,63}")

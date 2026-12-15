@@ -291,13 +291,16 @@ def test_approval_rule_source_mirror(source_projection, branch, expected, decisi
 @pytest.mark.parametrize(('state', 'reason'), [
     ('loaded', None), ('missing', 'skill_unavailable'), ('read_failed', 'skill_read_failed'),
 ])
-async def test_skill_load_source_mirror(source_projection, tmp_path, state, reason):
+async def test_skill_load_source_mirror(source_projection, tmp_path, monkeypatch, state, reason):
+    import asyncio
+    import threading
     from types import SimpleNamespace
 
+    from tests.support.owned import await_or_fail, hang_guard
     from zeta.skills.catalog import SkillCatalog, SkillMeta
     from zeta.telemetry.fact_versions import artifact
     from zeta.telemetry.final_body import tool_observation_scope
-    from zeta.tools.skill import _load
+    from zeta.tools import skill
 
     recorder, rows = source_projection
     path = tmp_path / 'skill.md'
@@ -309,15 +312,40 @@ async def test_skill_load_source_mirror(source_projection, tmp_path, state, reas
 
     catalog = SkillCatalog.empty() if state == 'missing' else SkillCatalog((SkillMeta('sample', 'sample skill', [], path),))
     registry = SimpleNamespace(skill_catalog=catalog, refresh_live_config=refresh)
-    with tool_observation_scope(recorder, 'activity', 'sample-call'):
-        if state == 'loaded':
-            loaded = await _load(registry, {'name': 'sample'})
+    if state == 'loaded':
+        loop = asyncio.get_running_loop()
+        entered = loop.create_future()
+        release = threading.Event()
+
+        def blocked_digest(dimension, text):
+            loop.call_soon_threadsafe(entered.set_result, threading.get_ident())
+            assert release.wait(hang_guard()), 'test did not release skill digest'
+            return artifact(dimension, text)
+
+        monkeypatch.setattr(skill, 'artifact', blocked_digest)
+        with tool_observation_scope(recorder, 'activity', 'sample-call'):
+            task = asyncio.create_task(skill._load(registry, {'name': 'sample'}))
+        try:
+            digest_thread = await await_or_fail(entered, what='skill digest started')
+            assert digest_thread != threading.get_ident()
+            assert task.done(), 'successful skill load is still waiting for the blocked telemetry digest'
+            assert not task.cancel(), 'telemetry left the successful tool vulnerable to cancellation'
+            loaded = task.result()
             assert loaded.strip() == 'actual loaded body'
             expected_digest = artifact(facts.Dimension.SKILL, loaded).value
-        else:
-            with pytest.raises(ValueError if state == 'missing' else FileNotFoundError):
-                await _load(registry, {'name': 'sample'})
-            expected_digest = None
+        finally:
+            release.set()
+            if not task.done():
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await await_or_fail(task, what='skill load cancellation')
+    else:
+        with (
+            tool_observation_scope(recorder, 'activity', 'sample-call'),
+            pytest.raises(ValueError if state == 'missing' else FileNotFoundError),
+        ):
+            await skill._load(registry, {'name': 'sample'})
+        expected_digest = None
     row, = rows()
     assert row['terminal_kind'] == ('success' if state == 'loaded' else 'failed')
     assert row['records'][1]['scalar'] == {

@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
-import asyncio
-
 from ...skills import load_skill_prompt
 from ...telemetry.fact_versions import artifact, versions
-from ...telemetry.facts import Dimension, Kind, Result, VersionFact
+from ...telemetry.facts import (
+    Dimension,
+    Kind,
+    Operation,
+    OperationOutcome,
+    Result,
+    VersionFact,
+)
 from ...telemetry.final_body import current_tool_recorder
 from ..registry import ToolRegistry
 
@@ -33,8 +38,9 @@ async def _load(registry: ToolRegistry, arguments: dict[str, str]) -> str:
                      result=Result.FAILED)
         raise
     if recorder is not None:
-        version = await asyncio.to_thread(artifact, Dimension.SKILL, text)
-        versions(recorder, Kind.TOOL, (version,))
+        operation = recorder.begin_operation(Operation(Kind.TOOL))
+        operation.version(lambda: artifact(Dimension.SKILL, text))
+        operation.finish(OperationOutcome(Kind.TOOL, Result.SUCCESS))
     return text
 
 

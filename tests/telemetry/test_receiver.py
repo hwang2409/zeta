@@ -392,23 +392,46 @@ def test_health_response_reaches_the_tui_status_card(receiver):
 
 @pytest.mark.asyncio
 async def test_receiver_health_reaches_the_serve_wire(tmp_path, receiver, monkeypatch):
-    from tests.telemetry.test_serve_read_contract import _serve
-    from zeta.telemetry.receiver import process
+    import asyncio
 
-    client, _, _ = receiver
+    from tests.support.serve_contract import validate_reply
+    from tests.telemetry.test_serve_read_contract import _serve
+    from zeta.core.slash import SlashStatus
+    from zeta.telemetry.facts import Anchor, Batch, Uncertain
+    from zeta.telemetry.owner import HomeOwner
+    from zeta.telemetry.receiver import process
+    from zeta.tui.app import _status_card_lines
+
+    client, app, _ = receiver
     (tmp_path / "telemetry" / "home-id").write_text(HOME_ID + "\n")
+    report = Batch(HomeOwner(HOME_ID), "a" * 32, Anchor("b" * 32, 1, (), 1, 1), 0, None, Uncertain(0, 0, 0))
+    assert await asyncio.to_thread(app.state.writer.commit_facts, report) == "facts_expired_report"
     payload = client.get("/health").json()
     # test-contract: seam the loopback transport only; the payload comes from the actual ASGI health handler
     monkeypatch.setattr(process, "running_health", lambda host, port: payload)
     async with _serve(tmp_path) as serve:
         reply = await serve.request("health", "telemetry_status")
+        overview = await serve.request("overview", "telemetry_overview")
 
+    validate_reply("telemetry_status", {}, reply)
+    validate_reply("telemetry_overview", {}, overview)
     result = reply["result"]
     assert result["receiver"] == "ready"
     assert result["health"]["receiver"] == payload["health"]["receiver"]
     assert result["health"]["storage"]["raw_cutoff_ns"] == payload["storage"]["raw_cutoff_ns"]
     assert result["health"]["storage"]["logical_bytes"] > 0
     assert set(result["health"]) == {"receiver", "exporter", "storage", "capture"}
+    observations = result["health"]["receiver"]["observations"]
+    assert observations == overview["result"]["status"]["health"]["receiver"]["observations"]
+    assert {"kind": "fact", "outcome": "dropped", "reason": "facts_expired_report", "count": 1} in observations
+
+    status = SlashStatus(
+        session_id="status", provider="codex", model="test", retained_tail=0,
+        tokens_used_this_session=0, tokens_in_current_context=0, compaction_marker_count=0,
+        pending_approvals=(), otel_live=result,
+    )
+    rendered = "\n".join("".join(text for _, text in row) for row in _status_card_lines(status, width=80))
+    assert "fact dropped/facts_expired_report: 1" in rendered
 
 
 def test_duplicate_batch_and_span_count_once(receiver):
