@@ -467,3 +467,75 @@ def test_writer_startup_mirrors_schema_sandbox_and_exact_owner_transition(tmp_pa
         assert iter_operations(env.home, env.owner) == []
     finally:
         writer.close()
+
+
+@pytest.mark.platform
+@pytest.mark.parametrize(('branch', 'wake', 'wait_result'), [
+    ('elapsed', 'hold_outwaited', 'success'),
+    ('relogin', 'resume', 'success'),
+    ('switch', 'account_switch', 'failed'),
+])
+async def test_provider_hold_wake_mirror(source_projection, tmp_path, branch, wake, wait_result):
+    from types import SimpleNamespace
+
+    from tests.test_completion_owner import (
+        _AttemptBackend,
+        _ManualClock,
+        _SequenceAttempt,
+    )
+    from tests.test_rate_limit_hold import LongRateLimitError
+    from zeta.protocol.types import StreamEvent, StreamEventType
+    from zeta.providers.completion import (
+        AttemptSignal,
+        CompletionControl,
+        CompletionRetryBudget,
+        ProviderAccountSwitched,
+        ResetPolicy,
+        TransportActivity,
+    )
+    from zeta.telemetry.final_body import logical_call_scope
+
+    recorder, rows = source_projection
+    credential = tmp_path / 'credential'
+    credential.write_text('old')
+    account = 1
+    waits = []
+
+    async def wait(delay):
+        nonlocal account
+        waits.append(delay)
+        if branch == 'relogin':
+            credential.write_text('new generation')
+        elif branch == 'switch':
+            account = 2
+            credential.write_text('new generation')  # account change takes precedence
+
+    failure = _SequenceAttempt(LongRateLimitError('held'))
+    success = _SequenceAttempt(AttemptSignal(TransportActivity.MODEL_PROGRESS, StreamEvent(StreamEventType.MESSAGE_END)))
+    backend = _AttemptBackend([failure, success], _ManualClock(), wait=wait)
+    backend.token_store = SimpleNamespace(path=credential)
+    control = CompletionControl(None, ResetPolicy.NO_RESET, CompletionRetryBudget(), None, account_generation=lambda: account)
+    with logical_call_scope(recorder=recorder, logical_owner_class='session', group_id='held-call'):
+        run = backend.complete([], [], control=control)
+        try:
+            event = await run.__anext__()
+            assert event.type is StreamEventType.RETRY
+            assert event.data['kind'] == 'provider_rate_limit_hold'
+            if branch == 'switch':
+                with pytest.raises(ProviderAccountSwitched):
+                    await run.__anext__()
+            else:
+                assert (await run.__anext__()).type is StreamEventType.MESSAGE_END
+        finally:
+            await run.aclose()
+    assert sum(waits) == (event.data['delay'] if branch == 'elapsed' else 5)
+    wait_row, wake_row = rows()
+    hold, = [record['scalar'] for record in wait_row['records'] if record['record_kind'] == 'decision']
+    assert hold['trigger'] == 'hold'
+    actual_reason = hold['provider_code'] if hold['retry_reason'] == 'other' else hold['retry_reason']
+    assert actual_reason == event.data['reason']
+    assert hold['delay_ms'] == round(event.data['delay'] * 1000)
+    assert wait_row['terminal_kind'] == wait_result
+    assert [record['subtype'] for record in wake_row['records'] if record['record_kind'] == 'decision'] == [wake]
+    for row in (wait_row, wake_row):
+        assert any(record['scalar'] == {'kind': 'call', 'identity': 'held-call'} for record in row['records'])
