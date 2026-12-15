@@ -343,10 +343,11 @@ class DeliveryRequests:
                 raise ProtocolError(
                     ErrorDescriptor.STATE_UNAVAILABLE, "no turn is running"
                 )
-            async with loop._background_owner.deferred_policies.publication_lock:
-                policy = self.active_policy()
-                generation = control._turn_generation if policy is not None else None
-                policy = _steer_policy(policy, request, digest)
+            binding = self._active_binding()
+            async with (binding.publication_lock if binding is not None else nullcontext()):
+                if self._active_binding() is not binding:
+                    raise ProtocolError(ErrorDescriptor.STATE_UNAVAILABLE, "no turn is running")
+                policy = _steer_policy(binding.current if binding is not None else None, request, digest)
                 message = with_message_origin(
                     Message(MessageRole.USER, [TextContent(text)]), MessageOrigin.USER
                 )
@@ -360,8 +361,8 @@ class DeliveryRequests:
                     digest=digest if policy is not None or _POLICY_FEATURE in features else None,
                 )
                 if published_policy is not None and request is not None:
-                    assert self._published_policy is not None and self._published_policy[0] == generation
-                    self._published_policy[1].publish(published_policy)
+                    assert binding is not None
+                    binding.publish(published_policy)
                 loop.steer(tag_client_delivery(message, delivery_id))
 
         await _deliver_after_commit(
