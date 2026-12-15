@@ -238,9 +238,9 @@ def _codex_token(account_id: str) -> str:
 
 
 def _account_context(
-    tmp_path: Path,
+    tmp_path: Path, *, home: Path | None = None,
 ) -> tuple[SessionAccountContext, object, AccountId, AccountId]:
-    home = tmp_path / "home"
+    home = home if home is not None else tmp_path / "home"
     advance(home, expected_epoch=0)
     first = AccountId("codex", "first")
     second = AccountId("codex", "second")

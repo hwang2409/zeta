@@ -506,3 +506,52 @@ def _plain(renderable: object) -> str:
     console = Console(width=160, record=True, color_system=None)
     console.print(renderable)
     return console.export_text()
+
+
+@pytest.mark.platform
+@pytest.mark.asyncio
+async def test_child_hold_and_background_terminal_at_receiver(tmp_path: Path, monkeypatch) -> None:
+    from tests.support.owned import hang_guard
+    from tests.telemetry.test_capture_v2 import _capture_env
+    from zeta.telemetry.attempt_output import _WRITER
+    from zeta.telemetry.receiver.reader import iter_operations
+    from zeta.telemetry.recorder import ObservationRecorder
+
+    observe = HoldWake.observe
+
+    async def observe_and_drain(wake, event):
+        held = await observe(wake, event)
+        if held:
+            await asyncio.to_thread(lambda: _WRITER.submit(lambda: None).result(hang_guard()))
+        return held
+
+    # test-contract: preserve the real child hold decision; drain unrelated launch facts before the hold tap.
+    monkeypatch.setattr(HoldWake, 'observe', observe_and_drain)
+
+    with _capture_env(tmp_path, use_default_socket=True) as env:
+        (env.telemetry_dir / 'home-id').write_text('a' * 32 + '\n')
+        backend = HeldChildBackend([_rate_limited(LONG_RETRY_AFTER)], parent_turns=1)
+        tree = await asyncio.to_thread(HeldTree, tmp_path, backend, lambda cwd: _account_context(cwd, home=env.home))
+        try:
+            recorder = ObservationRecorder.capture(env.home, tree.opened.store.session_id)
+            assert recorder is not None
+            tree.loop.capture_recorder = recorder
+            await tree.start_and_hold(wait_for_wake=True)
+            state = await tree.child_state()
+            assert state['state'] == 'running'
+            backend.release.set()
+            assert tree.child_ended is not None
+            await await_or_fail(tree.child_ended, what='held child terminal')
+            await asyncio.to_thread(lambda: _WRITER.submit(lambda: None).result(hang_guard()))
+            rows = [row for row in iter_operations(env.home, recorder.owner) if row['operation_kind'] == 'child']
+            holds = [row for row in rows if any(record['subtype'] == 'hold' for record in row['records'])]
+            assert holds, [(row['terminal_kind'], [record['subtype'] for record in row['records']]) for row in rows]
+            held, = holds
+            terminal, = [row for row in rows if any(record['scalar'].get('count') == 1 for record in row['records'])]
+            assert held['terminal_kind'] == terminal['terminal_kind'] == 'success'
+            held_link, = [record['scalar']['identity'] for record in held['records'] if record['record_kind'] == 'link' and record['subtype'] == 'child']
+            terminal_link, = [record['scalar']['identity'] for record in terminal['records'] if record['record_kind'] == 'link' and record['subtype'] == 'child']
+            assert held_link == terminal_link
+        finally:
+            backend.release.set()
+            await tree.close()
