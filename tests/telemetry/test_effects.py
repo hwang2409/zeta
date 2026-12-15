@@ -785,6 +785,7 @@ async def test_child_effect_at_real_spawn_seams(tmp_path, monkeypatch, caplog, m
                 row, = child_facts
                 assert row["terminal_kind"] == "refused"
                 assert row["records"][1]["subtype"] == "policy_refused"
+                assert row["records"][1]["scalar"]["child_refusal"] == mode
                 assert facts == [
                     {"kind": "child", "operation": "spawn", "shape": "admission_refusal", "refusal_class": mode},
                     {"terminal": "refused", "refusal_class": mode},

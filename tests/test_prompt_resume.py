@@ -990,3 +990,55 @@ def test_p06_8_prompt_resume_process_progress(tmp_path: Path) -> None:
     assert not resume.is_alive()
     assert holder is not None and holder.returncode == 0
     _assert_resumed_with(manager, session_id, outcome)
+
+
+@pytest.mark.platform
+@pytest.mark.parametrize('branch', ['default', 'explicit', 'conservative', 'adopted'])
+def test_resume_source_mirror(tmp_path, branch):
+    from tests.support.owned import hang_guard
+    from tests.telemetry.test_capture_v2 import _capture_env
+    from zeta.session_incarnation import current_owner
+    from zeta.telemetry.attempt_output import _WRITER
+    from zeta.telemetry.receiver.reader import iter_operations
+
+    with _capture_env(tmp_path, use_default_socket=True) as env:
+        advance(env.home, expected_epoch=0)
+        (env.telemetry_dir / "home-id").write_text("a" * 32 + "\n")
+
+
+        manager, session_id = _manager_with_prompt(
+            env.home, tmp_path, system_prompt='stored prompt',
+            prompt_recipe='custom' if branch == 'conservative' else 'default',
+        )
+        opened = manager.open(session_id)
+        with opened.store as store:
+            metadata = opened.metadata
+
+            def rebuild(**kwargs):
+                assert branch != 'conservative'
+                return ProjectContext('new prompt', (), notices=('context · project memory unavailable: private fixture',))
+
+            options = {"manager": manager, "store": store, "home": env.home, "repo_root": tmp_path,
+                           "inbox_enabled": False, "context_loader": rebuild, "registry": manager.project_registry_state}
+            if branch == 'adopted':
+                resume_prompt(metadata, **options)
+            resume_prompt(metadata, capture_home=env.home,
+                          system_override='explicit prompt' if branch == 'explicit' else None, **options)
+            _WRITER.submit(lambda: None).result(hang_guard())
+            owner = current_owner(env.home, session_id)
+            assert owner is not None
+            rows = iter_operations(env.home, owner)
+            assert rows, env.server.health_snapshot
+            row, = [row for row in rows if row['operation_kind'] == 'session']
+            assert row['terminal_kind'] == 'success'
+            decisions = [record['scalar'] for record in row['records'] if record['subtype'] == 'resume']
+            expected = {
+                'default': [None, 'memory_unavailable', 'legacy_skill_index'],
+                'explicit': [None, 'memory_unavailable', 'legacy_skill_index'],
+                'conservative': [None, 'legacy_skill_index'],
+                'adopted': [None],
+            }[branch]
+            assert [(record['resume_branch'], record.get('resume_notice')) for record in decisions] == [
+                (branch, notice) for notice in expected
+            ]
+            assert 'private fixture' not in str(row)

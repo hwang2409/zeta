@@ -69,7 +69,10 @@ class ChildSpawnObservation:
     _foreground_installed: bool = False
 
     def refuse(self, refusal: ChildRefusalClass) -> None:
-        decision(current_tool_recorder(), Kind.CHILD, Decision.POLICY_REFUSED, result=Result.REFUSED)
+        if (recorder := current_tool_recorder()) is not None:
+            operation = recorder.begin_operation(Operation(Kind.CHILD))
+            operation.decision(DecisionFact(Decision.POLICY_REFUSED, child_refusal=refusal))
+            operation.finish(OperationOutcome(Kind.CHILD, Result.REFUSED))
         begin_current_effect(ChildAdmissionRefusalSpec(
             "child", "spawn", "admission_refusal", refusal,
         )).finish(ChildAdmissionRefused("refused", refusal))

@@ -6,9 +6,10 @@ import json
 import re
 from dataclasses import asdict, dataclass
 from enum import StrEnum
-from typing import Literal
+from typing import Literal, get_args
 
 from .capture_client import _unique_fields
+from .fact_details import ChildRefusalClass, ResumeBranch, ResumeNotice
 from .owner import CaptureOwner, HomeOwner, SessionOwner, owner_from_wire, owner_to_wire
 
 MAX_RECORDS = 256
@@ -218,6 +219,9 @@ class DecisionFact:
     provider_code: str | None = None
     binding: ApprovalBinding | None = None
     scope: ApprovalScope | None = None
+    child_refusal: ChildRefusalClass | None = None
+    resume_branch: ResumeBranch | None = None
+    resume_notice: ResumeNotice | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -338,7 +342,7 @@ def validate(fact: Scalar) -> None:
             )):
                 raise ValueError('invalid owner transition')
             number(observed)
-        case DecisionFact(trigger, before, after, retry, delay, code, binding, scope):
+        case DecisionFact(trigger, before, after, retry, delay, code, binding, scope, child_refusal, resume_branch, resume_notice):
             if not isinstance(trigger, Decision):
                 raise TypeError('unknown decision')
             for value in (before, after):
@@ -356,6 +360,13 @@ def validate(fact: Scalar) -> None:
                 not isinstance(binding, ApprovalBinding) or not isinstance(scope, ApprovalScope)
             ):
                 raise ValueError('invalid approval detail')
+            if child_refusal is not None and (trigger is not Decision.POLICY_REFUSED or child_refusal not in get_args(ChildRefusalClass)):
+                raise ValueError('invalid child refusal detail')
+            if (resume_branch is not None or resume_notice is not None) and (
+                trigger is not Decision.RESUME or not isinstance(resume_branch, ResumeBranch)
+                or (resume_notice is not None and not isinstance(resume_notice, ResumeNotice))
+            ):
+                raise ValueError('invalid resume detail')
         case PhaseFact(name, start, end):
             if name not in ('dispatch', 'wait', 'execute', 'chunk', 'map', 'reduce', 'fallback', 'cleanup'):
                 raise ValueError('unknown phase')
@@ -473,7 +484,9 @@ def validate_member(kind: Kind, fact: Scalar, offset: int, started: int) -> None
         if kind in _HOME_KINDS:
             legal |= {Decision.DELETE, Decision.RECLAIM, Decision.RESUME, Decision.PUBLISH}
         if (fact.retry_reason is not None and kind not in {Kind.MODEL, Kind.ATTEMPT}
-                or fact.binding is not None and kind is not Kind.APPROVAL):
+                or fact.binding is not None and kind is not Kind.APPROVAL
+                or fact.child_refusal is not None and kind is not Kind.CHILD
+                or fact.resume_branch is not None and kind is not Kind.SESSION):
             raise ValueError('illegal decision detail family')
         if fact.trigger not in legal:
             raise ValueError('illegal decision family')
@@ -533,7 +546,8 @@ def _decode_fact(tag: str, data: dict) -> Scalar:
             data['terminal_code'] = ProviderTerminal(data['terminal_code'])
     if cls is DecisionFact:
         data['trigger'] = Decision(data['trigger'])
-        for key, enum in (('retry_reason', RetryReason), ('binding', ApprovalBinding), ('scope', ApprovalScope)):
+        for key, enum in (('retry_reason', RetryReason), ('binding', ApprovalBinding), ('scope', ApprovalScope),
+                          ('resume_branch', ResumeBranch), ('resume_notice', ResumeNotice)):
             if data[key] is not None:
                 data[key] = enum(data[key])
     if cls is VersionFact:
