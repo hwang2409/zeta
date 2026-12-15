@@ -11,6 +11,7 @@ from ...project_inbox_sent.notifications import NEUTRAL_INBOX_TEXT
 from ...protocol.terminal_error import TerminalError
 from ...protocol.types import MessageOrigin
 from ..checkpoints import ConversationEntry
+from ..delivery_tool_policy import DELIVERY_POLICY_BOUNDS
 from ._async_writes import (
     _AppendAgentNotificationIfAbsentCommand,
     _PresentNotificationsCommand,
@@ -237,7 +238,7 @@ class NotificationStateMixin:
                                 "child_instance_id": child_instance_id,
                                 "question_id": question.data["question_id"],
                                 "description": "child question withdrawn",
-                                **{key: question.data[key] for key in ("agent_description", "harness") if key in question.data},
+                                **{key: question.data[key] for key in ("agent_description", "harness", DELIVERY_POLICY_BOUNDS) if key in question.data},
                                 "status": "withdrawn",
                                 "text": f"question withdrawn: child {reason}",
                             },

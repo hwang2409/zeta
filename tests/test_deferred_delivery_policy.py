@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import replace
 
 import pytest
@@ -209,3 +210,188 @@ async def test_recovered_notification_policy_spans_tool_continuations(tmp_path) 
             assert {schema["name"] for schema in backend.calls[-1][1]} >= {"probe", "later", "other"}
         finally:
             await await_or_fail(loop.close(), what="close continuation policy runtime")
+
+
+_WORK = Message(MessageRole.USER, [TextContent("work")], metadata={"zeta.origin": MessageOrigin.USER.value})
+
+
+def _send(store, cause: str, wire: dict) -> PolicyRevision:
+    request = PolicyRequest.from_wire(wire)
+    bound = PolicyRevision(cause, store.session_id, 1, 0, request.admit_send(), request.digest())
+    store.append_client_delivery(
+        f"send-{cause}", "send", "delivered",
+        {"accepted": True, "session_id": store.session_id, "delivery_tool_policy": bound.overlay.summary(inherited=False)},
+        message=_WORK, policy_request_digest=bound.policy_request_digest, delivery_tool_policy=bound,
+    )
+    return bound
+
+
+def _steer(store, bound: PolicyRevision, wire: dict) -> PolicyRevision:
+    patch = PolicyRequest.from_wire(wire)
+    latest = replace(bound, revision=bound.revision + 1, previous_revision=bound.revision,
+                     overlay=bound.overlay.narrow(patch), policy_request_digest=patch.digest())
+    store.append_client_delivery(
+        f"steer-{bound.causal_policy_id}-{latest.revision}", "steer", "queued",
+        {"accepted": True, "delivery_tool_policy": latest.overlay.summary(inherited=False)},
+        accepted_message=_WORK, policy_request_digest=latest.policy_request_digest, delivery_tool_policy=latest,
+    )
+    return latest
+
+
+def _notify(store, *bounds: PolicyRevision, text: str = "child finished") -> None:
+    store.append_agent_notification_if_absent({
+        **notification_payloads()["agent_completion"],
+        "child_instance_id": f"child-{text.replace(' ', '-')}",
+        "text": text,
+        "delivery_policy_bounds": [bound.to_stored() for bound in bounds],
+    })
+
+
+@pytest.mark.asyncio
+@pytest.mark.platform
+@pytest.mark.parametrize("order", ["steer_before_claim", "claim_before_steer", "cold_restart"])
+async def test_notification_batch_uses_newest_root_revisions(tmp_path, order) -> None:
+    from zeta.agent.pending_delivery import StepDeliveryFlow
+    from zeta.skills import SkillCatalog
+    from zeta.tools.registry import ToolRegistry
+
+    with ConversationStore(tmp_path) as store:
+        # Only the newest send's cause can be steered.
+        second = _send(store, "b" * 32, {"tools": ["probe", "later", "other"], "approval_mode": "deny"})
+        _notify(store, second, text="second finished")
+        first = _send(store, "a" * 32, {"tools": ["probe", "later"], "approval_mode": "ask"})
+        _notify(store, first, text="first finished")
+        policies = DeferredPolicies(store)
+        live = policies.register(first)
+        if order != "claim_before_steer":
+            async with policies.publication_lock:
+                live.publish(_steer(store, first, {"tools": ["probe"]}))
+    with ConversationStore(tmp_path, session_id=store.session_id) as reopened:
+        flow = StepDeliveryFlow(reopened, deferred_policies=None if order == "cold_restart" else policies)
+        registry = ToolRegistry(tmp_path, session_store=reopened, skill_catalog=SkillCatalog.empty())
+        for name in ("probe", "later", "other"):
+            registry.register(name, lambda args: "ok")
+        try:
+            claim = await flow.claim_request("idle_start")
+            assert len(claim.staged.notification_ids) == 2
+            binding = claim.binding
+            assert binding is not None and len(binding.owners) == 2
+            with registry.delivery_turn(binding):
+                if order == "claim_before_steer":
+                    assert registry.tool_is_allowed("later")
+                    async with policies.publication_lock:
+                        live.publish(_steer(reopened, first, {"tools": ["probe"]}))
+                assert {bound.revision for bound in binding.current.bounds} == {2, 1}, (
+                    "a deferred row at N must be consumed at the newest committed revision"
+                )
+                assert not registry.tool_is_allowed("later"), "not-yet-started work must observe the newest revision"
+                assert not registry.tool_is_allowed("other"), "a batch must intersect every selected cause"
+                assert registry.tool_is_allowed("probe")
+                assert binding.current.overlay.approval_mode == "deny", "a batch takes the strictest approval"
+        finally:
+            flow.release_active()
+
+
+@pytest.mark.asyncio
+@pytest.mark.platform
+@pytest.mark.parametrize("defect", ["absent_root_row", "other_root"])
+async def test_unprovable_cause_fails_the_whole_notification_turn_closed(tmp_path, defect) -> None:
+    from tests.support.fake_backend import FakeBackend, ScriptedTurn
+    from zeta.protocol.types import StreamEventType
+    from zeta.runtime.loop import AgentLoop
+    from zeta.skills import SkillCatalog
+    from zeta.tools.registry import ToolRegistry
+
+    with ConversationStore(tmp_path) as store:
+        known = _send(store, "a" * 32, {"tools": ["read"]})
+        bad = replace(known, causal_policy_id="c" * 32) if defect == "absent_root_row" else replace(
+            known, root_session_id="d" * 32,
+        )
+        _notify(store, known, text="known finished")
+        _notify(store, bad, text="unprovable finished")
+        pending = [entry.id for entry in store.agent_notifications()]
+        skills = SkillCatalog.empty()
+        registry = ToolRegistry(tmp_path, session_store=store, skill_catalog=skills)
+        backend = FakeBackend([ScriptedTurn(content=[TextContent("must not run")])])
+        loop = AgentLoop(backend, store, registry=registry, skill_catalog=skills)
+        try:
+            errors = [
+                event.error async for event in loop.run_notification_turn()
+                if event.type is StreamEventType.ERROR
+            ]
+            assert backend.calls == [], "an unprovable cause must stop schema and provider work"
+            assert [error.message for error in errors] == ["delivery tool policy is invalid or not a narrowing"]
+            assert len(pending) == 2 and all(store.is_agent_notification_active(entry) for entry in pending), (
+                "a closed failure must leave every selected notification undelivered"
+            )
+        finally:
+            await await_or_fail(loop.close(), what="close fail-closed policy runtime")
+
+
+@pytest.mark.asyncio
+@pytest.mark.platform
+@pytest.mark.parametrize("damage", ["whole_row_tail", "torn_tail", "out_of_order", "widened", "corrupt_middle"])
+async def test_root_log_is_the_only_policy_truth(tmp_path, damage) -> None:
+    from zeta.agent.pending_delivery import StepDeliveryFlow
+    from zeta.core.store import TranscriptLoadError
+
+    with ConversationStore(tmp_path) as store:
+        root, path = store.session_id, store.path
+        initial = _send(store, "a" * 32, {"tools": ["read", "write"]})
+        _notify(store, initial)
+        prefix = path.read_bytes()
+        _steer(store, initial, {"tools": ["read"]})
+        steered = path.read_bytes()
+        if damage == "corrupt_middle":
+            _notify(store, initial, text="later finished")
+    data = path.read_bytes()
+    # test-contract: durability damage an isolated synthetic root log.
+    if damage == "whole_row_tail":
+        data = prefix
+    elif damage == "torn_tail":
+        data = steered[: len(prefix) + (len(steered) - len(prefix)) // 2]
+    elif damage == "out_of_order":
+        data = data.replace(b'"previous_revision":1,"revision":2', b'"previous_revision":2,"revision":3')
+    elif damage == "widened":
+        row = data.index(b'"method":"steer"')
+        data = data[:row].replace(b'"tools":["read"]', b'"tools":["read","write","bash"]') + data[row:]
+    else:
+        row = data.index(b'"method":"steer"')
+        data = data[:row] + b'"method":"stxer"' + data[row + len(b'"method":"steer"'):]
+    path.write_bytes(data)
+
+    scanned = await DeferredPolicies(store).resolve((initial,))
+    if damage == "whole_row_tail":
+        # Stated limit: the valid whole-row prefix is the apparent head.
+        assert scanned[initial.causal_policy_id].current == initial
+    else:
+        assert scanned == {}, "a damaged root log must not prove any revision"
+    if damage in {"out_of_order", "widened", "corrupt_middle"}:
+        with pytest.raises(TranscriptLoadError):
+            ConversationStore(tmp_path, session_id=root)
+        return
+    # A torn final row never committed; the writer drops it on open.
+    repair = pytest.warns(RuntimeWarning, match="dropped torn final") if damage == "torn_tail" else nullcontext()
+    with repair, ConversationStore(tmp_path, session_id=root) as reopened:
+        flow = StepDeliveryFlow(reopened)
+        try:
+            claim = await flow.claim_request("idle_start")
+            assert claim.binding is not None and claim.binding.current == initial
+        finally:
+            flow.release_active()
+
+
+@pytest.mark.platform
+def test_closing_a_child_question_keeps_its_cause(tmp_path) -> None:
+    from zeta.core.delivery_tool_policy import read_policy_bounds
+
+    with ConversationStore(tmp_path) as store:
+        bound = _send(store, "a" * 32, {"tools": ["read"]})
+        store._append_row("notification", {
+            **notification_payloads()["child_question"], "child_instance_id": "child-q",
+            "delivery_policy_bounds": [bound.to_stored()],
+        })
+        assert store.close_child_questions("child-q", reason="finished") == 1
+        (withdrawn,) = store.agent_notifications()
+        assert withdrawn.data["kind"] == "child_question_withdrawn"
+        assert read_policy_bounds(withdrawn.data) == (bound,), "a withdrawal must keep the question's cause"
