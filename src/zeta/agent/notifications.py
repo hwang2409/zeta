@@ -23,7 +23,7 @@ from ..protocol.types import (
 )
 from ..telemetry import SpanHandle
 from ..telemetry.fact_versions import decision
-from ..telemetry.facts import Decision, Kind, LinkFact
+from ..telemetry.facts import Decision, Kind, LinkFact, Operation, OperationOutcome, Result
 from .pending_delivery import (
     DeliveryPublications,
     StepDeliveryFlow,
@@ -233,6 +233,8 @@ class AgentNotificationMixin:
         turn_id = None
         telemetry = self.telemetry
         turn_span: SpanHandle | None = None
+        turn_operation = None
+        recorder = getattr(self, "capture_recorder", None)
         run_id = self.agent_instance_id
         outcome = "finished"
         failure: object | None = None
@@ -244,6 +246,15 @@ class AgentNotificationMixin:
                 span.fail(failure)
 
         def close_turn(turn_outcome: str, exc: BaseException | None = None) -> None:
+            nonlocal turn_operation
+            if turn_operation is not None:
+                result = {
+                    "finished": Result.SUCCESS, "failed": Result.FAILED, "turn_limit": Result.TURN_LIMIT,
+                    "cancelled": Result.CANCELLED, "redispatched": Result.INTERRUPTED,
+                    "interrupted": Result.INTERRUPTED,
+                }[turn_outcome]
+                turn_operation.finish(OperationOutcome(Kind.TURN, result))
+                turn_operation = None
             if turn_span is not None:
                 settle(turn_span, turn_outcome)
                 turn_span.__exit__(None if exc is None else type(exc), exc, None)
@@ -288,6 +299,10 @@ class AgentNotificationMixin:
                                 notification=notification_turn,
                             )
                             turn_span.__enter__()
+                            if recorder is not None:
+                                turn_operation = recorder.begin_operation(Operation(
+                                    Kind.TURN, turn_id=turn_id, turn_number=event.data.get("turn", 0),
+                                ))
                         elif event.type is StreamEventType.TURN_END and turn_span is not None:
                             turn_span.set_tool_count(tool_count=event.data.get("tool_calls", 0))
                             close_turn("finished")

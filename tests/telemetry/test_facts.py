@@ -128,3 +128,19 @@ def test_lost_ack_orders_queued_facts_after_receiver_receipt(operation, fault_st
     finally:
         server.close()
         writer.close()
+
+
+def test_v9_migration_keeps_observation_sequence_and_starts_with_empty_facts(operation):
+    home, db, _ = operation
+    with db:
+        for table in ('fact_records', 'fact_operations', 'fact_generations'):
+            db.execute(f'DROP TABLE {table}')
+        db.execute('PRAGMA user_version=9')
+        db.execute('UPDATE viewer_meta SET committed_sequence=37, schema_version=9')
+    path = home / 'telemetry' / 'telemetry.sqlite3'
+    for _ in range(2):
+        store.open_database(path)
+        assert db.execute('PRAGMA user_version').fetchone()[0] == 10
+        assert tuple(db.execute('SELECT schema_version, committed_sequence FROM viewer_meta').fetchone()) == (10, 37)
+        for table in ('fact_records', 'fact_operations', 'fact_generations'):
+            assert db.execute(f'SELECT count(*) FROM {table}').fetchone()[0] == 0

@@ -90,6 +90,7 @@ class Result(StrEnum):
     REFUSED = 'refused'
     CANCELLED = 'cancelled'
     INTERRUPTED = 'interrupted'
+    TURN_LIMIT = 'turn_limit'
     AUTHORIZED = 'authorized'
     ASK_REQUIRED = 'ask_required'
     SOURCE_ABSENT = 'source_absent'
@@ -350,7 +351,8 @@ def validate_member(kind: Kind, fact: Scalar, offset: int, started: int) -> None
         special = {Result.SOURCE_ABSENT, Result.SOURCE_REPLACED}
         if (kind is not fact.kind or (fact.result in {Result.AUTHORIZED, Result.ASK_REQUIRED} and kind is not Kind.APPROVAL)
                 or ((fact.result in special) != (kind is Kind.OWNER_TRANSITION))
-                or (kind is Kind.APPROVAL and fact.result is Result.SUCCESS)):
+                or (kind is Kind.APPROVAL and fact.result is Result.SUCCESS)
+                or (fact.result is Result.TURN_LIMIT and kind is not Kind.TURN)):
             raise ValueError('illegal operation outcome')
     if isinstance(fact, DecisionFact):
         legal = _ADMISSION | {Decision.CLEANUP, Decision.CANCEL, Decision.NOT_OBSERVABLE}
