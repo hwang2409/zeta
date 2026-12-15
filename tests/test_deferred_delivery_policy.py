@@ -395,3 +395,31 @@ def test_closing_a_child_question_keeps_its_cause(tmp_path) -> None:
         (withdrawn,) = store.agent_notifications()
         assert withdrawn.data["kind"] == "child_question_withdrawn"
         assert read_policy_bounds(withdrawn.data) == (bound,), "a withdrawal must keep the question's cause"
+
+
+@pytest.mark.asyncio
+@pytest.mark.platform
+async def test_notification_appended_after_claim_waits_for_the_next_request(tmp_path) -> None:
+    from zeta.agent.pending_delivery import StepDeliveryFlow
+
+    with ConversationStore(tmp_path) as store:
+        early = _send(store, "a" * 32, {"tools": ["read", "write"]})
+        _notify(store, early, text="early finished")
+        late = _send(store, "b" * 32, {"tools": ["read"]})
+        flow = StepDeliveryFlow(store)
+        try:
+            claim = await flow.claim_request("idle_start")
+            _notify(store, late, text="late finished")
+            request = await flow.materialize_claim(claim, ())
+            rendered = repr(request.messages)
+            assert "early finished" in rendered and "late finished" not in rendered
+            assert claim.binding is not None and claim.binding.current == early, (
+                "a claim's authority covers exactly its selected notifications"
+            )
+            await flow.acknowledge_active()
+            (pending,) = store.agent_notifications()
+            assert pending.data["text"] == "late finished"
+            following = await flow.claim_request("after_tools")
+            assert following.binding is not None and following.binding.current == late
+        finally:
+            flow.release_active()
