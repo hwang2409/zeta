@@ -122,10 +122,8 @@ def _open(db: sqlite3.Connection, batch: Batch, spec: Operation | OwnerTransitio
     ))
 
 
-def _insert(db: sqlite3.Connection, batch: Batch, home: Path, cutoff: int) -> str | None:
+def _insert(db: sqlite3.Connection, batch: Batch, home: Path) -> str | None:
     record, uncertain = batch.record, batch.uncertain
-    if batch.anchor.wall_ns + batch.started_ns < cutoff:
-        return 'facts_expired_report' if uncertain is not None else 'facts_expired_record'
     operation_id = batch.operation_id
     row = db.execute('''SELECT owner_scope,owner_id,incarnation,generation,start_offset,operation_kind,
                                completeness,last_ordinal,terminal_kind
@@ -200,12 +198,15 @@ def _insert(db: sqlite3.Connection, batch: Batch, home: Path, cutoff: int) -> st
 def commit(db: sqlite3.Connection, home: Path, batch: Batch, cutoff: int, *, admits_raw: Callable[[], bool]) -> str | None:
     db.execute('BEGIN IMMEDIATE')
     try:
+        if batch.anchor.wall_ns + batch.started_ns < cutoff:
+            db.rollback()
+            return 'facts_expired_report' if batch.uncertain is not None else 'facts_expired_record'
         state = liveness(batch.owner, home)
         if state != 'live':
             raise ControlRefused(state)
         if not admits_raw() and batch.anchor.wall_ns + batch.started_ns >= cutoff:
             raise ControlRefused('capacity_refused')
-        result = _insert(db, batch, home, cutoff)
+        result = _insert(db, batch, home)
         state = liveness(batch.owner, home)
         if state != 'live':
             raise ControlRefused(state)
@@ -288,8 +289,8 @@ def owner_transition(db: sqlite3.Connection, home: Path, subject: SessionOwner, 
     spec = OwnerTransitionSpec(subject, current, time.time_ns())
     outcome = OperationOutcome(spec.kind, Result.SOURCE_ABSENT if current is None else Result.SOURCE_REPLACED)
     batch = Batch(owner, operation_id, anchor, offset, Record(0, offset, spec))
-    _insert(db, batch, home, 0)
-    _insert(db, Batch(owner, operation_id, anchor, offset, Record(1, offset, outcome)), home, 0)
+    _insert(db, batch, home)
+    _insert(db, Batch(owner, operation_id, anchor, offset, Record(1, offset, outcome)), home)
 
 
 def sweep(db: sqlite3.Connection, home: Path, after: int) -> int | None:
@@ -340,7 +341,7 @@ def internal(db: sqlite3.Connection, home: Path, kind: Kind, facts: tuple[Scalar
     with db:
         db.execute('BEGIN IMMEDIATE')
         for ordinal, fact in enumerate((Operation(kind), *facts, OperationOutcome(kind, Result.SUCCESS))):
-            _insert(db, Batch(owner, operation_id, anchor, offset, Record(ordinal, offset, fact)), home, 0)
+            _insert(db, Batch(owner, operation_id, anchor, offset, Record(ordinal, offset, fact)), home)
 
 
 def startup(db: sqlite3.Connection, home: Path, schema_version: int) -> None:

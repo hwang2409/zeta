@@ -1117,6 +1117,7 @@ class ContextAssembler(ContextMarkerMixin):
         telemetry = floor_plan.telemetry(
             result, context.token_count, self.token_counter
         )
+        decision(self.capture_recorder, Kind.CONTEXT, Decision.EVICTION_MARKER, after=context.token_count)
         return _EvictionPlan(
             "marker",
             context,

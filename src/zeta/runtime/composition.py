@@ -346,6 +346,7 @@ def compose_runtime(
             if capture_home is not None
             else None
         )
+        policy.capture_recorder = capture_recorder
         loop = AgentLoop(
             backend,
             opened.store,

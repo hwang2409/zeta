@@ -305,7 +305,7 @@ class ApprovalPolicy(ApprovalAbortPolicy):
         self._authorizing: dict[ApprovalKey, ToolCall] = {}
         self._execution: dict[str, ApprovedExecution] = {}
         self._denial_reasons: dict[ApprovalKey, str] = {}
-
+        self.capture_recorder = None
     def bind_store(self, store: ConversationStore) -> None:
         self._store = store
 
@@ -521,12 +521,15 @@ class ApprovalPolicy(ApprovalAbortPolicy):
         """Loud configuration notices for rejected rules."""
 
         return tuple(self._notices)
+    def _observed_decision(self, trigger: str, value: ApprovalDecision, call_id: str | None = None) -> ApprovalDecision:
+        from ._facts import approval_fact
+        return approval_fact(self, trigger, value, call_id)
 
     def decide(self, capability: ApprovalCapability) -> ApprovalDecision:
         """Match one registry-resolved capability against parsed rules."""
 
         if self._mutates_sessions(capability):
-            return ApprovalDecision.DENY
+            return self._observed_decision("policy_refused", ApprovalDecision.DENY)
         if capability.tool == "bash" or isinstance(capability.subject_value, BashApprovalBatch):
             decision, _ = self._decide_bash(capability)
             return decision
@@ -537,12 +540,12 @@ class ApprovalPolicy(ApprovalAbortPolicy):
             )
             return decision
         if self._matches(self._always_deny, capability, unreadable=True):
-            return ApprovalDecision.DENY
+            return self._observed_decision("deny_rule", ApprovalDecision.DENY)
         if self._matches(self._always_ask, capability, unreadable=True):
-            return ApprovalDecision.ASK
+            return self._observed_decision("ask_rule", ApprovalDecision.ASK)
         if self._matches(self.always_allow, capability, unreadable=False):
-            return ApprovalDecision.ALLOW
-        return self.default
+            return self._observed_decision("allow_rule", ApprovalDecision.ALLOW)
+        return self._observed_decision("default_policy", self.default)
 
     async def explicit_deny(
         self, capability: ApprovalCapability, *,
@@ -557,7 +560,6 @@ class ApprovalPolicy(ApprovalAbortPolicy):
             return Authorization(ApprovalDecision.DENY, reason=SESSIONS_PROTECTED)
         denied = await self._matches_deny_rule(capability, delegated_cwd)
         return Authorization(ApprovalDecision.DENY) if denied else None
-
     async def _matches_deny_rule(
         self, capability: ApprovalCapability,
         delegated_cwd: tuple[str, Callable[[], str]] | None,
@@ -581,7 +583,6 @@ class ApprovalPolicy(ApprovalAbortPolicy):
 
             return await asyncio.to_thread(match_path)
         return self._matches(self._always_deny, capability, unreadable=True)
-
     def _evaluate_capability(
         self,
         capability: ApprovalCapability,
@@ -628,7 +629,6 @@ class ApprovalPolicy(ApprovalAbortPolicy):
                 return Authorization(ApprovalDecision.DENY, reason=reason)
             return Authorization(decision, binding)
         return Authorization(decision)
-
     async def authorize_capability(
         self,
         tool_call: ToolCall,
@@ -1391,7 +1391,7 @@ class ApprovalPolicy(ApprovalAbortPolicy):
         current_decision: Callable[[str], ApprovalDecision | None],
     ) -> ApprovalDecision | None:
         if self.asks_deny:
-            return ApprovalDecision.DENY
+            return self._observed_decision("headless_ask_denied", ApprovalDecision.DENY, request.request_id)
         request_id = request.request_id
         delegated = isinstance(key, tuple)
 
@@ -1425,9 +1425,10 @@ class ApprovalPolicy(ApprovalAbortPolicy):
                 self.register_delegated(request, store, child_instance_id=key[0])
             if on_pending is not None:
                 on_pending()
-            return await _poll_approval_resolution(
+            resolved = await _poll_approval_resolution(
                 abort_signal, current=current, abort_or_winner=abort_or_winner,
             )
+            return self._observed_decision("user_resolution", resolved, request_id) if resolved is not None else None
         except Exception:
             # A publisher can raise after the durable request was written.
             if persist_request and not store.closed:
@@ -1439,7 +1440,6 @@ class ApprovalPolicy(ApprovalAbortPolicy):
         return str(capability.binding) == "path" or (
             isinstance(key, tuple) and str(capability.binding) == "cwd"
         )
-
     def _has_ask_binding(self, key: ApprovalKey) -> bool:
         retained = self._retained(key)
         return (retained is not None and retained.decision is ApprovalDecision.ASK

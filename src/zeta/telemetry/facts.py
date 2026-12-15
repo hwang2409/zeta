@@ -89,7 +89,9 @@ class Result(StrEnum):
     FAILED = 'failed'
     REFUSED = 'refused'
     CANCELLED = 'cancelled'
+    INTERRUPTED = 'interrupted'
     AUTHORIZED = 'authorized'
+    ASK_REQUIRED = 'ask_required'
     SOURCE_ABSENT = 'source_absent'
     SOURCE_REPLACED = 'source_replaced'
 
@@ -326,16 +328,27 @@ def validate_owner(owner: FactOwner, kind: Kind) -> None:
         raise ValueError('illegal fact owner')
 
 
-_CONTEXT = set(list(Decision)[5:15])
-_PROVIDER = set(list(Decision)[15:24])
-_APPROVAL = set(list(Decision)[24:32])
-_ADMISSION = set(list(Decision)[:5])
-
+_CONTEXT = {
+    Decision.INCLUDED, Decision.EXCLUDED_ROLE, Decision.EXCLUDED_BRANCH, Decision.EXCLUDED_SUPERSEDED,
+    Decision.TOOL_RESULT_TRUNCATED, Decision.TAIL_TRUNCATED, Decision.CACHE_BREAK, Decision.EVICTION_MARKER,
+    Decision.COMPACTION_REQUIRED, Decision.COMPACTION_SKIPPED,
+}
+_PROVIDER = {
+    Decision.RETRY, Decision.RETRY_EXHAUSTED, Decision.HOLD, Decision.HOLD_OUTWAITED,
+    Decision.ACCOUNT_SWITCH, Decision.MODEL_SWITCH, Decision.RESET, Decision.REPLAY, Decision.STALL,
+}
+_APPROVAL = {
+    Decision.DENY_RULE, Decision.ASK_RULE, Decision.ALLOW_RULE, Decision.SESSION_GRANT,
+    Decision.DEFAULT_POLICY, Decision.HEADLESS_ASK_DENIED, Decision.USER_RESOLUTION, Decision.ABORT_RACE,
+}
+_ADMISSION = {
+    Decision.ACCEPTED, Decision.BUDGET_REFUSED, Decision.CAPACITY_REFUSED, Decision.QUEUE_REFUSED, Decision.POLICY_REFUSED,
+}
 
 def validate_member(kind: Kind, fact: Scalar, offset: int, started: int) -> None:
     if isinstance(fact, OperationOutcome):
         special = {Result.SOURCE_ABSENT, Result.SOURCE_REPLACED}
-        if (kind is not fact.kind or (fact.result is Result.AUTHORIZED and kind is not Kind.APPROVAL)
+        if (kind is not fact.kind or (fact.result in {Result.AUTHORIZED, Result.ASK_REQUIRED} and kind is not Kind.APPROVAL)
                 or ((fact.result in special) != (kind is Kind.OWNER_TRANSITION))
                 or (kind is Kind.APPROVAL and fact.result is Result.SUCCESS)):
             raise ValueError('illegal operation outcome')

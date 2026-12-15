@@ -21,35 +21,54 @@ from ...telemetry.effects import (
     ChildSubmittedSpawnSpec,
     EffectHandle,
 )
+from ...telemetry.fact_versions import decision
+from ...telemetry.facts import (
+    Decision,
+    DecisionFact,
+    Kind,
+    LinkFact,
+    Operation,
+    OperationOutcome,
+    Result,
+)
 from ...telemetry.final_body import (
     begin_current_effect,
     current_effect_link,
+    current_tool_recorder,
 )
 
 if TYPE_CHECKING:
     from ...core.checkpoints import ConversationEntry
     from ...core.store import ConversationStore
+    from ...telemetry.operation import OperationHandle
     from ..presets import AgentPreset
 
 
 @dataclass(slots=True)
 class ChildSpawnObservation:
     _effect: EffectHandle | None = None
+    _operation: OperationHandle | None = None
     _started: bool = False
     _foreground_installed: bool = False
 
     def refuse(self, refusal: ChildRefusalClass) -> None:
+        decision(current_tool_recorder(), Kind.CHILD, Decision.POLICY_REFUSED, result=Result.REFUSED)
         begin_current_effect(ChildAdmissionRefusalSpec(
             "child", "spawn", "admission_refusal", refusal,
         )).finish(ChildAdmissionRefused("refused", refusal))
 
     def submit(self, preset: AgentPreset, background: bool, model: str, depth: int) -> None:
+        if (recorder := current_tool_recorder()) is not None:
+            self._operation = recorder.begin_operation(Operation(Kind.CHILD))
+            self._operation.decision(DecisionFact(Decision.ACCEPTED))
         self._effect = begin_current_effect(ChildSubmittedSpawnSpec(
             "child", "spawn", "submitted_spawn", preset.name, background,
             model, preset.harness, depth,
         ))
 
     def allocated(self, child_id: str) -> None:
+        if self._operation is not None:
+            self._operation.link(LinkFact('child', child_id))
         if self._effect is not None:
             self._effect.observe(ChildAllocated(child_id))
 
@@ -75,6 +94,12 @@ class ChildSpawnObservation:
         else:
             facts = ChildSpawnFailed("failed", "failed", "foreground" if self._foreground_installed else "setup")
         self._effect.finish(facts)
+        if self._operation is not None:
+            terminal = (Result.SUCCESS if isinstance(facts, ChildSpawnSuccess) else
+                        Result.CANCELLED if isinstance(facts, ChildSpawnCancelled) else
+                        Result.INTERRUPTED if isinstance(facts, ChildSpawnPartial) else Result.FAILED)
+            self._operation.finish(OperationOutcome(Kind.CHILD, terminal))
+            self._operation = None
 
 
 async def observe_child_setup(
