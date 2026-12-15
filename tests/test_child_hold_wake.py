@@ -510,8 +510,8 @@ def _plain(renderable: object) -> str:
 
 @pytest.mark.platform
 @pytest.mark.asyncio
-@pytest.mark.parametrize('background', [True, False])
-async def test_child_hold_and_terminal_at_receiver(tmp_path: Path, monkeypatch, background) -> None:
+@pytest.mark.parametrize(('background', 'cancel'), [(True, False), (False, False), (True, True)])
+async def test_child_hold_and_terminal_at_receiver(tmp_path: Path, monkeypatch, background, cancel) -> None:
     from tests.support.owned import hang_guard
     from tests.telemetry.test_capture_v2 import _capture_env
     from zeta.telemetry.attempt_output import _WRITER
@@ -541,9 +541,19 @@ async def test_child_hold_and_terminal_at_receiver(tmp_path: Path, monkeypatch, 
                 await tree.start_and_hold(wait_for_wake=True)
                 state = await tree.child_state()
                 assert state['state'] == 'running'
-                backend.release.set()
+                if cancel:
+                    response = await tree.loop.tool_registry.execute(
+                        ToolCall('cancel-held-child', 'agent_cancel', {'handle': state['handle']})
+                    )
+                    assert not response.get('isError'), response
+                else:
+                    backend.release.set()
                 assert tree.child_ended is not None
                 await await_or_fail(tree.child_ended, what='held child terminal')
+                status = await tree.loop.tool_registry.execute(ToolCall('status-after-hold', 'agent_status', {}))
+                child, = status['structuredContent']['recent_terminal']
+                assert child['handle'] == state['handle']
+                assert child['state'] == ('canceled' if cancel else 'completed')
             else:
                 events = await await_or_fail(
                     _collect(tree.loop.run_turn('start', origin=MessageOrigin.USER)),
@@ -558,9 +568,12 @@ async def test_child_hold_and_terminal_at_receiver(tmp_path: Path, monkeypatch, 
             holds = [row for row in rows if any(record['subtype'] == trigger for record in row['records'])]
             assert holds, [(row['terminal_kind'], [record['subtype'] for record in row['records']]) for row in rows]
             held, = holds
-            terminal, = [row for row in rows if any(record['scalar'].get('count') == int(background) for record in row['records'])]
+            terminals = [row for row in rows if any(record['scalar'].get('count') is not None for record in row['records'])]
+            assert len(terminals) == 1, rows
+            terminal, = terminals
             assert held['terminal_kind'] == 'success'
-            assert terminal['terminal_kind'] == ('success' if background else 'failed')
+            assert terminal['terminal_kind'] == ('cancelled' if cancel else 'success' if background else 'failed')
+            assert terminal['records'][-1]['scalar']['count'] == int(background and not cancel)
             held_link, = [record['scalar']['identity'] for record in held['records'] if record['record_kind'] == 'link' and record['subtype'] == 'child']
             terminal_link, = [record['scalar']['identity'] for record in terminal['records'] if record['record_kind'] == 'link' and record['subtype'] == 'child']
             assert held_link == terminal_link
