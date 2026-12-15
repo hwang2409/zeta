@@ -443,6 +443,7 @@ class ConnectionRegistry(ReplayOutput):
         replay_scope: ReplayScopeId | None = None,
         covers: int | None = None,
         legacy_observers: bool = False,
+        owner_only: bool = False,
         wait_for_write: bool = False,
         keep_admitted: bool = False,
         finalizer: bool = False,
@@ -459,7 +460,7 @@ class ConnectionRegistry(ReplayOutput):
         coverage = (self._replay_covers(event, session_id, fields, replay_row, required_feature)
                     if replay_scope is None else covers)
         state = self._connections.get(owner)
-        if not isinstance(coverage, DeferredFrame):
+        if not owner_only and not isinstance(coverage, DeferredFrame):
             self._publish_replay_subscribers(
                 event, session_id, required_feature, fields, coverage, replay_row,
                 exclude=owner, scope=replay_scope, feature_fields=feature_fields,

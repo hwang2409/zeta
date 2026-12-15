@@ -1135,8 +1135,11 @@ bound servers' tools. If the turn ends
 while the bindings are re-supplied, the result has no `attached` field, as for
 an idle resume, and a pending notification starts its turn as usual.
 
-The result adds `attached: "live_turn"`. The client then reads the current
-state with `status` or `session_history_and_subscribe`; pending approvals are
+The result adds `attached: "live_turn"`. If the controller missed the current
+notification wake's durable `turn_start`, the server replays it to that
+connection after the resume reply. Repeating resume on the same connection
+does not resend the start. The client then reads the current state with
+`status` or `session_history_and_subscribe`; pending approvals are
 in that result and can be answered. With `in_flight_replay`, the join also
 starts with the reply streamed so far (see "joining during a reply").
 `resume` of a different session during a
