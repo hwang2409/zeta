@@ -766,7 +766,7 @@ def test_restart_above_cap_refuses_until_reclaim_below_low_water(tmp_path: Path)
 
 
 @pytest.mark.platform
-def test_pinned_reader_warning_exceeding_allowance_and_recovery(tmp_path: Path) -> None:
+def test_pinned_reader_warning_exceeding_allowance_and_recovery(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Real pinned reader makes checkpoint busy -> pinned_reader warning, stays refused past allowance, then recovers."""
     from zeta.telemetry.owner import HomeOwner
 
@@ -785,7 +785,14 @@ def test_pinned_reader_warning_exceeding_allowance_and_recovery(tmp_path: Path) 
 
     writer = store.Writer(database_path(home), max_bytes=cap, sample_interval=0.05)
     writer.start()
+    fact_frames = []
+
+    def track_fact_frame(_connection, packet):
+        fact_frames.append(packet)
+
     server = CaptureServer(tdir, writer, home=home, socket_path=sock_path)
+    # test-contract: seam watch raw fact frames on the receiver socket; local writer facts bypass it.
+    monkeypatch.setattr(server, '_serve_facts', track_fact_frame)
     server.start()
     writer.start_capacity_timer()
     pin_spool = tdir / "capture-stage-overshootpin.enc"
@@ -817,6 +824,15 @@ def test_pinned_reader_warning_exceeding_allowance_and_recovery(tmp_path: Path) 
             warned = writer.capacity.snapshot()
             assert warned.capacity_state == CapacityState.RECLAIM_STALLED
             assert warned.warning_since_ns is not None
+            refused = recorder.begin_final_body(
+                owner, "pin-refused", BytesBodyRef(b"blocked"),
+                _facts(7, group_id="pin-refused"), socket_path=sock_path,
+            ).wait(timeout=hang_guard(20))
+            assert refused.status == "capacity_refused"
+            refusal, = [record['scalar'] for row in reader.iter_operations(home, HomeOwner(HOME_ID))
+                        if row['operation_kind'] == 'reclaim' for record in row['records']
+                        if record['subtype'] == 'capacity_refused']
+            assert refusal['before'] <= cap < refusal['after']
 
             # Grow past cap + normal_overshoot_bytes while pinned_reader is active -> stays pinned_reader (NOT normal_path_overshoot)!
             fd2 = os.open(pin_spool, os.O_WRONLY | os.O_APPEND)
@@ -858,6 +874,7 @@ def test_pinned_reader_warning_exceeding_allowance_and_recovery(tmp_path: Path) 
     stalled = [detail for detail, result in stages if detail['trigger'] == 'stall' and result == 'success']
     assert busy and all(d['before'] is not None and d['after'] is not None for d in busy)
     assert stalled and all(d['after'] is not None for d in stalled)
+    assert fact_frames == []
 
 @pytest.mark.platform
 def test_schema_or_page_size_change_warning_and_recovery(tmp_path: Path) -> None:
