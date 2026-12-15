@@ -670,6 +670,7 @@ class AnthropicBackend(CompletionBackend):
                 body,
                 endpoint_class="probe" if probe else "messages",
                 serializer_version="anthropic-messages-v1",
+                adapter="anthropic-messages", provider=self.provider, model=self.model,
             )
             stream_context = client.stream(
                 "POST",

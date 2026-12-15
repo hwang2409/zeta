@@ -23,7 +23,9 @@ from ...codex import (
 )
 from ...core.abort import AbortSignal
 from ...core.session import account_home
+from ...telemetry.facts import Kind, OperationOutcome, Result
 from ...telemetry.final_body import observe_final_body
+from ...telemetry.operation import OperationHandle
 from .._web_clients import SessionWebClients
 
 CODEX_SEARCH_MODEL = DEFAULT_CODEX_MODEL
@@ -202,6 +204,13 @@ async def _search_with_account(
     web_clients: SessionWebClients,
 ) -> CodexSearchResult:
     timeout = httpx.Timeout(CODEX_SEARCH_TIMEOUT)
+    attempt: OperationHandle | None = None
+    attempt_result = Result.FAILED
+
+    def bind_attempt(operation: OperationHandle) -> None:
+        nonlocal attempt
+        attempt = operation
+
     try:
         async with asyncio.timeout(CODEX_SEARCH_DEADLINE):
             # A deadline or caller cancellation stops this search; the account home owns
@@ -237,6 +246,8 @@ async def _search_with_account(
                 body,
                 endpoint_class="websearch",
                 serializer_version="codex-websearch-v1",
+                adapter="codex-websearch", provider="codex", model=CODEX_SEARCH_MODEL,
+                on_body_only_attempt=bind_attempt,
                 logical_owner_class="model_tool",
             )
             async with web_clients.codex(timeout) as client, client.stream(
@@ -250,8 +261,16 @@ async def _search_with_account(
                 accumulator = _SearchAccumulator.empty()
                 async for event in _events(response, abort_signal):
                     accumulator.consume(event)
-                return accumulator.result()
+                result = accumulator.result()
+            attempt_result = Result.SUCCESS
+            return result
+    except asyncio.CancelledError:
+        attempt_result = Result.CANCELLED
+        raise
     except (httpx.TimeoutException, TimeoutError) as exc:
         raise CodexBackendError("Codex search timed out") from exc
     except httpx.HTTPError as exc:
         raise CodexBackendError("Codex search request failed") from exc
+    finally:
+        if attempt is not None:
+            attempt.finish(OperationOutcome(Kind.ATTEMPT, attempt_result))

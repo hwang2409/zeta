@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import secrets
 import threading
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from .attempt_output import AttemptOutput, outage_counter
 from .capture_client import BytesBodyRef, CaptureFacts
@@ -22,6 +23,9 @@ from .facts import (
     VersionFact,
 )
 from .recorder import ObservationRecorder
+
+if TYPE_CHECKING:
+    from .operation import OperationHandle
 
 _PROCESS_GENERATION = secrets.token_hex(16)
 
@@ -179,6 +183,10 @@ def observe_final_body(
     *,
     endpoint_class: str,
     serializer_version: str,
+    adapter: str,
+    provider: str,
+    model: str | None,
+    on_body_only_attempt: Callable[[OperationHandle], None] | None = None,
     logical_owner_class: str | None = None,
 ) -> AttemptOutput | None:
     """Offer the existing transport bytes without waiting for capture or commit."""
@@ -207,26 +215,38 @@ def observe_final_body(
         except Exception:
             lease.release()
             raise
+        output = None
         if endpoint_class != "websearch":
             output = active.recorder.begin_attempt_output(
                 attempt_id, facts, socket_path=active.socket_path, on_unavailable=on_unavailable,
             )
             active.output = output
-            operation = active.recorder.begin_operation(
-                Operation(Kind.ATTEMPT), socket_path=active.socket_path, on_unavailable=on_unavailable,
-            )
+        operation = active.recorder.begin_operation(
+            Operation(Kind.ATTEMPT), socket_path=active.socket_path, on_unavailable=on_unavailable,
+        )
+        if output is not None:
             output.observe_operation(operation)
-            operation.link(LinkFact('call', active.group_id))
-            operation.link(LinkFact('attempt', attempt_id))
-            operation.version(VersionFact(Dimension.ENDPOINT, facts.endpoint_class))
-            operation.version(VersionFact(Dimension.SERIALIZER, facts.serializer_version))
-            operation.version(VersionFact(Dimension.METHOD, facts.method))
-            operation.version(VersionFact(Dimension.MEDIA_TYPE, facts.media_type))
-            if previous is not None:
-                operation.link(LinkFact('predecessor', previous))
-                operation.decision(DecisionFact(Decision.REPLAY))
+        operation.link(LinkFact('call', active.group_id))
+        operation.link(LinkFact('attempt', attempt_id))
+        for fact in (
+            VersionFact(Dimension.ENDPOINT, facts.endpoint_class),
+            VersionFact(Dimension.SERIALIZER, facts.serializer_version),
+            VersionFact(Dimension.METHOD, facts.method),
+            VersionFact(Dimension.MEDIA_TYPE, facts.media_type),
+            VersionFact(Dimension.ADAPTER, adapter),
+            VersionFact(Dimension.PROVIDER, provider),
+            VersionFact(Dimension.MODEL, model) if model is not None
+            else VersionFact(Dimension.MODEL, reason='not_observable'),
+        ):
+            operation.version(fact)
+        if previous is not None:
+            operation.link(LinkFact('predecessor', previous))
+            operation.decision(DecisionFact(Decision.REPLAY))
+            if output is not None:
                 output.observe("replay", {"previous_attempt": previous, "assistant_reset": reset})
-            return output
+        if on_body_only_attempt is not None:
+            on_body_only_attempt(operation)
+        return output
     except Exception:  # noqa: BLE001 - capture must not alter provider sends
         return None
     return None

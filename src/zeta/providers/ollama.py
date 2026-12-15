@@ -370,6 +370,7 @@ class OllamaBackend(CompletionBackend):
                 body,
                 endpoint_class="probe" if probe else "chat",
                 serializer_version="ollama-chat-v1",
+                adapter="ollama-chat", provider=self.provider, model=self.model,
             )
             stream = client.stream(
                 "POST",
