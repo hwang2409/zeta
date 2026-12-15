@@ -40,8 +40,9 @@ def validate_child_resume(value: object) -> None:
             raise ValueError("invalid child resume descriptor")
 
     if type(value) is dict and "delivery_tool_policy" in value:
+        binding_fields = ACCEPTED_KEY_SETS["child_resume_policy_binding"]
         PolicyRevision.from_stored(value["delivery_tool_policy"])
-        value = {key: item for key, item in value.items() if key != "delivery_tool_policy"}
+        value = {key: item for key, item in value.items() if key not in binding_fields}
     if type(value) is dict and "harness" in value:
         require(set(value) == ACCEPTED_KEY_SETS["external_child_resume"])
         require(bounded_child_harness(value["harness"]) is not None)

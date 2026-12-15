@@ -168,7 +168,6 @@ ACCEPTED_KEY_SETS: Final[dict[str, frozenset[str]]] = {
         "harness", "process", "depth", "cwd", "description", "session_id", "prompt_seq", "prompt_state",
         "effective_max_turns",
     }),
-    "policy_bound_approval_message_metadata": frozenset({"delivery_tool_policy_bound"}),
     "child_resume_policy_binding": frozenset({"delivery_tool_policy"}),
     "child_resume_preset": frozenset({
         "name", "source", "tool_names", "preamble", "prompt_suffix", "allow_delegation",
