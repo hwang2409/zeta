@@ -123,13 +123,13 @@ async def test_child_recovery_respects_spawn_tool_policy(
                 if block_reason == "committed-policy":
                     message = Message(MessageRole.USER, [TextContent("root")], metadata={"zeta.origin": MessageOrigin.USER.value})
                     store.append_client_delivery(
-                        "root", "send", "delivered", {"accepted": True, "session_id": session_id, "delivery_tool_policy": revision.overlay.summary(inherited=False)},
+                        "root", "send", "delivered", {"accepted": True, "session_id": session_id, "delivery_tool_policy": revision.overlay.stored_outcome_summary()},
                         message=message, policy_request_digest=revision.policy_request_digest, delivery_tool_policy=revision,
                     )
                     request = PolicyRequest.from_wire({"tools": []})
                     narrowed = replace(revision, revision=2, previous_revision=1, overlay=revision.overlay.narrow(request), policy_request_digest=request.digest())
                     store.append_client_delivery(
-                        "steer", "steer", "queued", {"accepted": True, "delivery_tool_policy": narrowed.overlay.summary(inherited=False)},
+                        "steer", "steer", "queued", {"accepted": True, "delivery_tool_policy": narrowed.overlay.stored_outcome_summary()},
                         accepted_message=message, policy_request_digest=narrowed.policy_request_digest, delivery_tool_policy=narrowed,
                     )
                 # test-contract: durability write a native descriptor without a live causal owner
@@ -143,7 +143,7 @@ async def test_child_recovery_respects_spawn_tool_policy(
                     store._write_session_state(store.bash_cwd, store._todo_items)
                 if second is not None:
                     store.append_client_delivery(
-                        "second", "send", "delivered", {"accepted": True, "session_id": session_id, "delivery_tool_policy": second_revision.overlay.summary(inherited=False)},
+                        "second", "send", "delivered", {"accepted": True, "session_id": session_id, "delivery_tool_policy": second_revision.overlay.stored_outcome_summary()},
                         message=message, policy_request_digest=second_revision.policy_request_digest, delivery_tool_policy=second_revision,
                     )
 

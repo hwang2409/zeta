@@ -1148,6 +1148,8 @@ class ServeControl:
             and state.session_id == session_id
         )
         kind = event.type
+        if kind is StreamEventType.DELIVERY_TOOL_POLICY_CHANGED:
+            return  # Delivery admission owns publication with the committed row sequence.
         if await event_contract.publish_budget_event(event, session_id, state.session_id if state else None, self._notify):
             return
         if kind is StreamEventType.CONFIG_CHANGED:

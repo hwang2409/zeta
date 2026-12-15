@@ -38,7 +38,7 @@ from ..protocol.types import (
 )
 from . import event_contract
 from .handlers import validation
-from .protocol import ErrorDescriptor, ProtocolError
+from .protocol import ErrorDescriptor, EventDescriptor, ProtocolError
 from .session_replay import image_echo_handles
 from .session_replay.rows import RowFacts
 
@@ -84,6 +84,15 @@ class DeliveryRequests:
         ):
             return published[1]
         return None
+
+    def _publish_policy(self, store: ConversationStore, delivery_id: str, revision: PolicyRevision) -> None:
+        control = self._control
+        control.server.publish_session_event(
+            control.event_source(control.runtime.session_id),
+            EventDescriptor.DELIVERY_TOOL_POLICY_CHANGED,
+            replay_row=RowFacts(seq=store.client_delivery_acceptance_seq(delivery_id)),
+            data=revision.summary(),
+        )
 
     # Each request runs as one completion that owns the request's session use:
     # the commit, its echo, and its turn start finish even after the request is
@@ -175,8 +184,6 @@ class DeliveryRequests:
             "session_id": runtime.session_id,
         }
 
-        if policy is not None:
-            outcome["delivery_tool_policy"] = policy.overlay.summary(inherited=False)
         store = runtime.opened.store
         published_policy, canceled = await _commit_delivery(
             store, delivery_id, "send", "delivered", outcome,
@@ -184,9 +191,15 @@ class DeliveryRequests:
             digest=digest if _POLICY_FEATURE in features else None,
         )
 
+        binding = loop._background_owner.deferred_policies.register(published_policy) if published_policy is not None else None
+        if published_policy is not None and binding is not None:
+            self._published_policy = (control._turn_generation + 1, binding)
+            loop._viewed_delivery_binding = binding
+            self._publish_policy(store, delivery_id, published_policy)
+        else:
+            self._published_policy = None
+
         def start() -> None:
-            binding = loop._background_owner.deferred_policies.register(published_policy) if published_policy is not None else None
-            self._published_policy = (control._turn_generation + 1, binding) if binding is not None else None
             with (loop.tool_registry.delivery_turn(binding) if binding is not None else nullcontext()):
                 control.start_turn(
                     value.text, origin=value.origin, user_message=message,
@@ -201,7 +214,7 @@ class DeliveryRequests:
             start,
             canceled=canceled,
         )
-        return outcome
+        return _policy_result(outcome, published_policy, features)
 
     async def _send_images(
         self, params: dict[str, Any], features: frozenset[str]
@@ -353,8 +366,6 @@ class DeliveryRequests:
                 )
                 delivery_id = requested_delivery_id or secrets.token_hex(16)
                 outcome: dict[str, object] = {"accepted": True}
-                if policy is not None:
-                    outcome["delivery_tool_policy"] = policy.overlay.summary(inherited=False)
                 published_policy, canceled = await _commit_delivery(
                     runtime.opened.store, delivery_id, "steer", "queued", outcome,
                     accepted_message=message, policy=policy,
@@ -363,6 +374,7 @@ class DeliveryRequests:
                 if published_policy is not None and request is not None:
                     assert binding is not None
                     binding.publish(published_policy)
+                    self._publish_policy(runtime.opened.store, delivery_id, published_policy)
                 loop.steer(tag_client_delivery(message, delivery_id))
 
         await _deliver_after_commit(
@@ -372,7 +384,7 @@ class DeliveryRequests:
             lambda: None,
             canceled=canceled,
         )
-        return _policy_result(outcome, features)
+        return _policy_result(outcome, published_policy, features)
 
     async def finalize_turn(
         self,
@@ -635,8 +647,8 @@ class DeliveryRequests:
                 )
             if delivery.status == "dropped":
                 outcome = {**delivery.outcome, "accepted": False, "duplicate": True, "status": "dropped"}
-                return _policy_result(outcome, features)
-            return _policy_result({**delivery.outcome, "duplicate": True}, features)
+                return _policy_result(outcome, delivery.delivery_tool_policy, features)
+            return _policy_result({**delivery.outcome, "duplicate": True}, delivery.delivery_tool_policy, features)
         outcome = store.client_delivery_outcome(delivery_id)
         if outcome is not None:
             raise ProtocolError(
@@ -695,10 +707,13 @@ def _policy_digest(
     return hashlib.sha256(json.dumps(material, sort_keys=True, separators=(",", ":")).encode("ascii")).hexdigest()
 
 
-def _policy_result(outcome: dict[str, object], features: frozenset[str]) -> dict[str, object]:
-    if _POLICY_FEATURE in features or _POLICY_FIELD not in outcome:
-        return outcome
-    return {key: value for key, value in outcome.items() if key != _POLICY_FIELD}
+def _policy_result(
+    outcome: dict[str, object], revision: PolicyRevision | None, features: frozenset[str],
+) -> dict[str, object]:
+    result = {key: value for key, value in outcome.items() if key != _POLICY_FIELD}
+    if revision is not None and _POLICY_FEATURE in features:
+        result[_POLICY_FIELD] = revision.summary()
+    return result
 
 
 async def _commit_delivery(
@@ -706,9 +721,12 @@ async def _commit_delivery(
     outcome: dict[str, object], *, message: Message | None = None,
     accepted_message: Message | None = None, policy: PolicyRevision | None, digest: str | None,
 ) -> tuple[PolicyRevision | None, bool]:
+    stored_outcome = outcome if policy is None else {
+        **outcome, _POLICY_FIELD: policy.overlay.stored_outcome_summary(),
+    }
     try:
         accepted = await store.append_client_delivery_async(
-            delivery_id, method, status, outcome, message=message, accepted_message=accepted_message,
+            delivery_id, method, status, stored_outcome, message=message, accepted_message=accepted_message,
             delivery_tool_policy=policy, policy_request_digest=digest,
         )
     except (Exception, asyncio.CancelledError) as exc:

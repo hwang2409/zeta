@@ -11,7 +11,8 @@ import pytest
 from tests.support.branch_reads import resident_entries
 from tests.support.owned import await_or_fail, hang_guard
 from tests.support.serve_close import close_serve
-from tests.support.server_client import request
+from tests.support.serve_contract import validate_reply
+from tests.support.server_client import read_until, request, send
 from tests.support.sockets import short_socket_path
 from zeta.core.abort import AbortSignal
 from zeta.core.approval import ApprovalPolicy
@@ -36,8 +37,7 @@ FIELD = "delivery_tool_policy"
 FEATURE = "delivery_tool_policy_v1"
 INVALID = {
     "code": -32602,
-    "message": "delivery tool policy is invalid or not a narrowing",
-    "data": {"code": "delivery_tool_policy_invalid"},
+    "message": "invalid delivery_tool_policy",
 }
 
 
@@ -46,10 +46,13 @@ class Backend:
         self.started = asyncio.Event()
         self.release = asyncio.Event()
         self.calls = 0
+        self.on_start = None
 
     @owned_completion
     async def complete(self, messages, tool_schemas):
         self.calls += 1
+        if self.on_start is not None:
+            self.on_start()
         self.started.set()
         await asyncio.wait_for(self.release.wait(), hang_guard(10))
         yield StreamEvent(
@@ -60,7 +63,7 @@ class Backend:
 
 @asynccontextmanager
 async def serve(
-    home, *, features=(FEATURE, "delivery_id", "user_message_event"), resume=None, policy_available=True,
+    home, *, features=(FEATURE, "delivery_id", "user_message_event"), resume=None, policy_available=True, capture_events=False,
 ):
     backend = Backend()
     server = ZetaServer(
@@ -74,7 +77,11 @@ async def serve(
     async def rpc(method, **params):
         nonlocal number
         number += 1
-        frames = await asyncio.wait_for(request(reader, writer, number, method, params), hang_guard(10))
+        if capture_events:
+            await send(reader, writer, number, method, params)
+            frames = await read_until(reader, lambda frame: frame.get("id") == number, what=f"{method} response")
+        else:
+            frames = await asyncio.wait_for(request(reader, writer, number, method, params), hang_guard(10))
         return frames[-1], frames[:-1]
 
     try:
@@ -92,16 +99,19 @@ async def serve(
         await close_serve(server, writer)
 
 
-def summary(tools, approval):
-    return {"active": True, "tools": tools, "approval_mode": approval, "source": "local"}
+def summary(tools, approval, *, count=None, revision=1):
+    expected = {"tools": tools, "approval_mode": approval, "revision": revision}
+    if count is not None:
+        expected["tool_count"] = count
+    return expected
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("patch", "expected"), [
     ({"approval_mode": "ask"}, summary("base", "ask")),
     ({"approval_mode": "deny"}, summary("base", "deny")),
-    ({"tools": []}, summary("narrowed", "base")),
-    *[({"tools": [name]}, summary("narrowed", "base")) for name in (
+    ({"tools": []}, summary("restricted", "base", count=0)),
+    *[({"tools": [name]}, summary("restricted", "base", count=1)) for name in (
         "known", "unknown", "hidden", "denied", "code_only", "server__tool(action)",
     )],
 ])
@@ -120,8 +130,10 @@ async def test_send_strict_and_inventory_independent(tmp_path, monkeypatch, patc
         monkeypatch.setattr(control, "_run_turn", run_turn)
         for name in ("resolve_tool_call_capability", "tool_is_allowed_by_policy", "allowed_schemas"):
             monkeypatch.setattr(ToolRegistry, name, unexpected)
-        response, _ = await rpc("send", text="root", delivery_tool_policy=patch)
+        params = {"text": "root", FIELD: patch}
+        response, _ = await rpc("send", **params)
         assert response["result"] == {"accepted": True, "session_id": control.runtime.session_id, FIELD: expected}
+        validate_reply("send", params, response)
         await asyncio.wait_for(backend.started.wait(), hang_guard(10))
         store = control.runtime.opened.store
         entries = resident_entries(store)
@@ -137,7 +149,7 @@ async def test_bad_policies_and_non_delivery_methods_do_not_mutate(tmp_path):
         store = control.runtime.opened.store
         before = resident_entries(store)
         for patch in (
-            None, [], {}, {"approval_mode": "allow"}, {"unknown": True},
+            None, [], {}, {"approval_mode": "allow"}, {"approval_mode": "base"}, {"unknown": True},
             {"tools": "read"}, {"tools": ["é"]}, {"tools": ["a(b(c))"]},
             {"tools": ["a*", "a,bc"]}, {"tools": ["a" * 129]}, {"tools": ["a"] * 257},
             {"tools": [f"{i:03}" + "x" * 125 for i in range(256)]},
@@ -181,7 +193,7 @@ async def test_narrowing_chain_conflict_and_restart_replay(tmp_path, monkeypatch
             {"tools": []},
         ), 2):
             result, _ = await rpc("steer", text=f"steer {idx}", delivery_id=f"steer-{idx}", delivery_tool_policy=patch)
-            assert result["result"] == {"accepted": True, FIELD: summary("narrowed", "deny")}
+            assert result["result"] == {"accepted": True, FIELD: summary("restricted", "deny", count=len(patch["tools"]), revision=idx)}
             revision = store.client_delivery(f"steer-{idx}").delivery_tool_policy
             assert (revision.causal_policy_id, revision.previous_revision, revision.revision) == (first.causal_policy_id, idx - 1, idx)
             assert control.deliveries.active_policy() == revision
@@ -190,7 +202,7 @@ async def test_narrowing_chain_conflict_and_restart_replay(tmp_path, monkeypatch
         rejected, _ = await rpc("steer", text="invalid", delivery_tool_policy={"approval_mode": "ask"})
         assert rejected["error"] == INVALID
         inherited, _ = await rpc("steer", text="no policy")
-        assert inherited["result"] == {"accepted": True, FIELD: summary("narrowed", "deny")}
+        assert inherited["result"] == {"accepted": True, FIELD: summary("restricted", "deny", count=0, revision=4)}
         [row] = [row for row in resident_entries(store) if row.type == "client_delivery"
                  and row.data.get("accepted_message", {}).get("content") == [{"type": "text", "text": "no policy"}]]
         assert row.data[FIELD] == revision.to_stored()
@@ -217,7 +229,7 @@ async def test_narrowing_chain_conflict_and_restart_replay(tmp_path, monkeypatch
         replay, _ = await rpc("send", **payload)
         assert replay["result"] == {**sent["result"], "duplicate": True}
         dropped, _ = await rpc("steer", text="steer 4", delivery_id="steer-4", delivery_tool_policy={"tools": []})
-        assert dropped["result"] == {"accepted": False, "duplicate": True, "status": "dropped", FIELD: summary("narrowed", "deny")}
+        assert dropped["result"] == {"accepted": False, "duplicate": True, "status": "dropped", FIELD: summary("restricted", "deny", count=0, revision=4)}
         assert backend.calls == 0
 
 
@@ -253,7 +265,7 @@ async def test_top_to_finite_steer_without_client_id(tmp_path):
         await rpc("send", text="root", delivery_tool_policy={"approval_mode": "ask"})
         await asyncio.wait_for(backend.started.wait(), hang_guard(10))
         steered, _ = await rpc("steer", text="action only", delivery_tool_policy={"tools": ["inbox(list)"]})
-        assert steered["result"] == {"accepted": True, FIELD: summary("narrowed", "ask")}
+        assert steered["result"] == {"accepted": True, FIELD: summary("restricted", "ask", count=1, revision=2)}
         store = control.runtime.opened.store
         [row] = [row for row in resident_entries(store) if row.type == "client_delivery" and row.data["method"] == "steer"]
         snapshot = store.client_delivery(row.data["delivery_id"]).delivery_tool_policy
@@ -335,11 +347,17 @@ async def test_policy_commit_faults(tmp_path, monkeypatch, method, fault):
                     )
         await asyncio.wait_for(backend.started.wait(), hang_guard(10))
         row = store.client_delivery("faulted")
-        assert row.delivery_tool_policy.overlay.summary(inherited=False)["tools"] == "narrowed"
+        assert row.delivery_tool_policy.overlay.stored_outcome_summary()["tools"] == "narrowed"
         assert control.deliveries.active_policy() == row.delivery_tool_policy
         assert store.has_pending_client_steering == (method == "steer")
         replay, _ = await rpc(method, **params)
-        assert replay["result"] == {**row.outcome, "duplicate": True}
+        expected = {"accepted": True, "duplicate": True, FIELD: (
+            summary("restricted", "base", count=0) if method == "send"
+            else summary("restricted", "ask", count=0, revision=2)
+        )}
+        if method == "send":
+            expected["session_id"] = control.runtime.session_id
+        assert replay["result"] == expected
 
 
 @pytest.mark.asyncio
@@ -685,3 +703,153 @@ async def test_action_schema_and_dispatch_intersect_private_and_public(tmp_path,
         assert actions == [["output"], ["output"]]
         assert denied.get("isError")
         assert not allowed.get("isError")
+
+
+@pytest.mark.asyncio
+async def test_policy_surfaces_serve_replay_and_tui(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from zeta.agent import runner
+    from zeta.tui.layout import viewed_session_status
+    from zeta.tui.render import format_status, render_event
+
+    changed = "delivery_tool_policy_changed"
+    features = (FEATURE, "delivery_id", "user_message_event", "child_runs", "child_run_history", "child_run_events", "session_replay_seq", "serve_observers")
+    child_backend = Backend()
+    monkeypatch.setattr(runner, "resolve_child_backend", lambda *a, **kw: (child_backend, None))
+    selector = "fixture_private_selector"
+    payload = {"text": "root prompt", "delivery_id": "root", FIELD: {"tools": ["agent", selector]}}
+
+    def changes(frames):
+        return [frame["params"] for frame in frames if frame.get("params", {}).get("event") == changed]
+
+    async with serve(tmp_path, features=features, capture_events=True) as (rpc, control, backend):
+        child_task = None
+        observer = None
+        loop = control.runtime.loop
+        sid = control.runtime.session_id
+        def start_child():
+            nonlocal child_task
+            args = {"preset": "general", "prompt": "child prompt", "description": "child", "background": True, "model": "gpt-5.6-sol"}
+            child_task = asyncio.create_task(runner.run_agent_tool(
+                loop, ToolCall("spawn", "agent", args), args, AbortSignal(),
+                None, runner.validated_tool_result, str,
+            ))
+            backend.on_start = None
+
+        backend.on_start = start_child
+        try:
+            sent, frames = await rpc("send", **payload)
+            await await_or_fail(backend.started.wait(), what="root provider started")
+            spawned = await await_or_fail(child_task, what="native child spawn completed")
+            assert not spawned.get("isError"), spawned
+            await await_or_fail(child_backend.started.wait(), what="native child provider started")
+            root_status, _ = await rpc("status")
+            [child] = (await rpc("child_run_list", session_id=sid))[0]["result"]["runs"]
+            app = SimpleNamespace(
+                loop=loop, _agent_navigation=SimpleNamespace(child_metadata=lambda: None),
+                provider="codex", model="offline", _usage={}, _streaming=False,
+                _spinner_active=False, _undo_candidate=None, _root_loop_state=lambda: "streaming",
+                viewed_child_approvals=(), pending_approvals=(), _loop_state="streaming",
+            )
+            assert format_status(**viewed_session_status(app), width=20).plain == "streaming  policy"
+            child_metadata = {"handle": child["run_id"], "state": "waiting", "model": "offline"}
+            app._agent_navigation.child_metadata = lambda: child_metadata
+            child_view = viewed_session_status(app)
+            assert format_status(**child_view, width=25).plain == "waiting  root policy"
+            assert format_status(**child_view, width=20).plain == "waiting  root policy"
+            assert format_status(**child_view, width=15).plain == "root policy"
+
+            initial = summary("restricted", "base", count=2)
+            assert sent["result"] == {"accepted": True, "session_id": sid, FIELD: initial}
+            [event] = changes(frames)
+            assert event == {"event": changed, "session_id": sid, "data": initial}
+            assert frames.index(next(frame for frame in frames if frame["params"] == event)) < next(
+                i for i, frame in enumerate(frames) if frame["params"]["event"] == "user_message"
+            )
+            assert root_status["result"][FIELD] == initial
+            assert child[FIELD] == initial
+
+            reader, observer = await await_or_fail(asyncio.open_unix_connection(control.server.socket_path), what="legacy observer connected")
+            hello = await await_or_fail(request(reader, observer, 1, "hello", {
+                "protocol_version": "1.2", "role": "observer", "features": ["serve_observers", "child_runs", "child_run_history", "child_run_events", "session_replay_seq"],
+            }), what="legacy hello")
+            assert "result" in hello[-1], hello
+            joined = await await_or_fail(request(reader, observer, 2, "session_history_and_subscribe", {
+                "session_id": sid,
+            }), what="legacy starts replay stream")
+            assert "result" in joined[-1], joined
+            assert FIELD not in str(joined) and changed not in str(joined)
+
+            steer = {"text": "steer prompt", "delivery_id": "steer", FIELD: {"approval_mode": "deny"}}
+            steered, frames = await rpc("steer", **steer)
+            final = summary("restricted", "deny", count=2, revision=2)
+            assert steered["result"] == {"accepted": True, FIELD: final}
+            [event] = changes(frames)
+            assert event == {"event": changed, "session_id": sid, "data": final}
+            replay, frames = await rpc("steer", **steer)
+            assert replay["result"] == {**steered["result"], "duplicate": True}
+            assert not changes(frames)
+            original, frames = await rpc("send", **payload)
+            assert original["result"] == {**sent["result"], "duplicate": True}
+            assert not changes(frames)
+            unchanged, frames = await rpc("steer", text="ordinary steer")
+            assert unchanged["result"] == steered["result"]
+            assert not changes(frames)
+            history, _ = await rpc("session_history", session_id=sid)
+            rows = [row for row in history["result"]["messages"] if row.get("event") == changed]
+            assert [{k: v for k, v in row.items() if k != "id"} for row in rows] == [
+                {"role": "system", "event": changed, "data": value} for value in (initial, final)
+            ]
+
+            status, _ = await rpc("status")
+            child_page, _ = await rpc("child_run_list", session_id=sid)
+            [child] = child_page["result"]["runs"]
+            assert status["result"][FIELD] == final
+            assert child[FIELD] == final
+            notice = render_event(StreamEvent(StreamEventType(changed), data=event["data"]))
+            assert notice.plain == "policy: tools restricted, approval deny"
+            assert render_event(StreamEvent(StreamEventType(changed), data={**event["data"], "private": selector})) is None
+            app._agent_navigation.child_metadata = lambda: None
+            root_text = format_status(**viewed_session_status(app), width=120).plain
+            assert "policy: tools restricted, approval deny" in root_text
+            app._agent_navigation.child_metadata = lambda: child_metadata
+            viewed = format_status(**viewed_session_status(app), width=120).plain
+            assert "waiting  parent: streaming" in viewed
+            assert "root policy: tools restricted, approval deny" in viewed
+            sibling = "not-a-live-run"
+            app._agent_navigation.child_metadata = lambda: {"handle": sibling, "state": "waiting", "model": "offline"}
+            assert "policy" not in format_status(**viewed_session_status(app)).plain
+
+            child_join, _ = await rpc("child_run_events", session_id=sid, run_id=child["run_id"])
+            assert "result" in child_join, child_join
+            assert child_join["result"]["child"][FIELD] == final
+            for n, (method, params) in enumerate((
+                ("status", {}),
+                ("session_history", {"session_id": sid}),
+                ("child_run_list", {"session_id": sid}),
+                ("child_run_events", {"session_id": sid, "run_id": child["run_id"]}),
+            ), 3):
+                await send(reader, observer, n, method, params)
+                frames = await read_until(reader, lambda frame, n=n: frame.get("id") == n, what=f"legacy {method}")
+                assert "result" in frames[-1], frames[-1]
+                assert FIELD not in str(frames) and not changes(frames)
+            wire_and_text = str((sent, steered, status, history, child_page, event, root_text, viewed))
+            revision = control.deliveries.active_policy()
+            for secret in (selector, "causal_policy_id", "policy_request_digest", "delivery_policy_bounds", revision.causal_policy_id, revision.policy_request_digest):
+                assert secret not in wire_and_text
+        finally:
+            backend.release.set()
+            child_backend.release.set()
+            if child_task is not None:
+                await await_or_fail(asyncio.gather(child_task, return_exceptions=True), what="native child spawn cleanup")
+            if observer is not None:
+                observer.close()
+                await observer.wait_closed()
+
+    async with serve(tmp_path, features=features, resume=sid, capture_events=True) as (rpc, _, _):
+        duplicate, frames = await rpc("send", **payload)
+        assert duplicate["result"] == {**sent["result"], "duplicate": True}
+        history, _ = await rpc("session_history_and_subscribe", session_id=sid)
+        assert [row for row in history["result"]["messages"] if row.get("event") == changed] == rows
+        assert not changes(frames)

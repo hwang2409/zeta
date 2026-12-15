@@ -963,6 +963,11 @@ async def status(
         status.update(await _budget_projection(self, controller))
     except BudgetError:
         raise ProtocolError(ErrorDescriptor.INTERNAL_ERROR, "session tree budget unavailable") from None
+    if "delivery_tool_policy_v1" in self.features:
+        from ...runtime.status import viewed_delivery_policy
+
+        if (summary := viewed_delivery_policy(loop)) is not None:
+            status["delivery_tool_policy"] = summary
     return status
 
 

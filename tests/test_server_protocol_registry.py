@@ -1227,12 +1227,6 @@ STRUCTURED_ERROR_FIXTURES = (
         b'{"jsonrpc":"2.0","id":7,"error":{"code":-32004,"message":"external harness child refused: session tree usage budget is configured","data":{"code":"session_tree_budget_external_harness"}}}\n',
     ),
     (
-        ErrorDescriptor.DELIVERY_TOOL_POLICY_INVALID,
-        "delivery tool policy is invalid or not a narrowing",
-        None,
-        b'{"jsonrpc":"2.0","id":7,"error":{"code":-32602,"message":"delivery tool policy is invalid or not a narrowing","data":{"code":"delivery_tool_policy_invalid"}}}\n',
-    ),
-    (
         ErrorDescriptor.SESSION_TREE_BUDGET_CONFLICT,
         "session tree budget limits are immutable",
         {"request_limit": 10, "token_limit": 20, "provider_turn_limit": 30},

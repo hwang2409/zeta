@@ -108,7 +108,7 @@ def validate_client_delivery_data(data: Mapping[str, object], session_id: str) -
         expected: dict[str, object] = {"accepted": True}
         policy = _validate_policy_acceptance(data, session_id)
         if policy is not None:
-            expected["delivery_tool_policy"] = policy.overlay.summary(inherited=False)
+            expected["delivery_tool_policy"] = policy.overlay.stored_outcome_summary()
         if method == "send":
             expected["session_id"] = session_id
             reject_unknown_keys(data, "client_delivery_send_acceptance")
@@ -332,6 +332,11 @@ class ClientDeliveryMixin:
         if entry.type != "client_delivery" or data.get("delivery_id") != delivery_id or "outcome" not in data:
             raise ConversationIntegrityError("missing policy delivery acceptance")
         return _accepted_delivery(data, _BYTE_OUTCOMES[pointer[:1]])
+
+    def client_delivery_acceptance_seq(self: ConversationStore, delivery_id: str) -> int | None:
+        """Locate the durable acceptance for a policy change replay frame."""
+        pointer = self._client_delivery_outcomes.get(_delivery_digest(delivery_id), b"")
+        return int.from_bytes(pointer[1:]) if len(pointer) > 1 else None
 
     def client_delivery_outcome(
         self: ConversationStore, delivery_id: str

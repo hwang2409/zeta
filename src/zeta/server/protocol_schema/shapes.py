@@ -50,6 +50,17 @@ _BUDGET_METRICS = ("requests", "tokens", "provider_turns")
 _BUDGET_SOURCE = {"type": "string", "pattern": "^[A-Za-z0-9_:-]{1,128}$"}
 
 DEFS: dict[str, dict[str, object]] = {
+    "DeliveryToolPolicySummary": {
+        **_object({
+            "tools": _enum("base", "restricted"),
+            "approval_mode": _enum("base", "ask", "deny"),
+            "revision": {"type": "integer", "minimum": 1, "maximum": 2**63 - 1},
+        }, {"tool_count": {"type": "integer", "minimum": 0, "maximum": 256}}, closed=True),
+        "if": {"properties": {"tools": {"const": "restricted"}}},
+        "then": {"required": ["tool_count"]},
+        "else": {"not": {"required": ["tool_count"]}},
+        "not": {"properties": {"tools": {"const": "base"}, "approval_mode": {"const": "base"}}},
+    },
     "SessionTreeBudgetLimits": _object(dict.fromkeys(
         ("request_limit", "token_limit", "provider_turn_limit"), _BUDGET_LIMIT,
     ), closed=True),
@@ -271,6 +282,7 @@ _EVENT_FIELDS: dict[str, tuple[dict[str, object], dict[str, object]]] = {
     "error": ({"error": _object({"code": STRING, "message": STRING})}, {
         "data": _object(optional={"session_tree_budget": _ref("SessionTreeBudget")}),
     }),
+    "delivery_tool_policy_changed": ({"data": _ref("DeliveryToolPolicySummary")}, {}),
     "session_tree_budget_changed": ({"data": _object({
         "transition": _enum("warning", "exhausted"), "metric": _enum(*_BUDGET_METRICS),
         "source_session_id": _BUDGET_SOURCE,

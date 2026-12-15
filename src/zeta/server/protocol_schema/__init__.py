@@ -73,8 +73,8 @@ FEATURE_EFFECTS: dict[FeatureDescriptor, str] = {
         'model as data; `steer` and `send_images` reject it'
     ),
     FeatureDescriptor.DELIVERY_TOOL_POLICY_V1: (
-        "`send` and `steer` accept durable delivery policy metadata with a privacy-safe result; "
-        "requires a home at the delivery policy storage epoch; does not enforce tools or approvals in this slice"
+        "enforces [delivery-scoped tool narrowing](#delivery-scoped-tool-policy) and enables its bounded result, "
+        "status, event, and history projections"
     ),
     FeatureDescriptor.DELIVERY_ID: (
         '`send` and `steer` accept durable idempotency IDs; with `send_images_delivery_id`, `send_images` '

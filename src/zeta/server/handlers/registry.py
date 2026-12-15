@@ -385,7 +385,8 @@ async def child_run_events(client, request_id, params, controller):
             )
             result = connections.finish_replay_join(pending, history, frontier_seq, None)
             current = connections.child_runs.current(params["run_id"])
-            return {**result, "child": current[0] if current is not None else row, "revision": current[1] if current is not None else 0}
+            child = child_runs.project_policy(client, selected.runtime.loop, current[0] if current is not None else row)
+            return {**result, "child": child, "revision": current[1] if current is not None else 0}
 
 
 async def _mutable_store(controller, params):

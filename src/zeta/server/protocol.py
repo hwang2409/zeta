@@ -33,7 +33,7 @@ class ErrorDescriptor(Enum):
         "params have the wrong shape, value, or negotiated capability",
     )
     DELIVERY_TOOL_POLICY_INVALID = (
-        -32602, "delivery_tool_policy_invalid", "delivery tool policy is invalid or not a narrowing",
+        -32602, None, "invalid delivery_tool_policy",
     )
     SESSION_TREE_BUDGET_CONFLICT = (-32005, "session_tree_budget_conflict", "session tree budget limits are immutable")
     SESSION_TREE_BUDGET_EXTERNAL_HARNESS = (
@@ -411,6 +411,7 @@ class EventDescriptor(StrEnum):
     TURN_END = "turn_end"
     SERVED_TURN_END = "served_turn_end"
     AGENT_END = "agent_end"
+    DELIVERY_TOOL_POLICY_CHANGED = "delivery_tool_policy_changed", _EventRoute(("delivery_tool_policy_v1",))
     SESSION_TREE_BUDGET_CHANGED = "session_tree_budget_changed", _EventRoute(("session_tree_budget_v1",))
     ERROR = "error"
     DELIVERY_STATUS = "delivery_status", _EventRoute(("session_history_fidelity", "delivery_id"))

@@ -58,6 +58,7 @@ pytest_plugins = ("tests.support.socket_fixtures",)
 TRANSPORTS: tuple[Transport, ...] = ("unix", "websocket")
 CONTROLLER_FEATURES = (
     "delivery_id",
+    "delivery_tool_policy_v1",
     "user_message_event",
     "user_message_delivery_id",
     "model_input_ids",
@@ -140,7 +141,7 @@ async def _serve(
     await negotiate(controller, extra=CONTROLLER_FEATURES + controller_extra, protocol_version="1.2")
     created = await controller.request(2, "new_session", {"provider": "codex"})
     await negotiate(
-        observer, observer=True, extra=("child_runs", "child_recovery", "content_read", "delivery_id"), protocol_version="1.2",
+        observer, observer=True, extra=("child_runs", "child_recovery", "content_read", "delivery_id", "delivery_tool_policy_v1"), protocol_version="1.2",
     )
     serve = Serve(server, transport, controller, observer, created["result"]["session"]["session_id"])
     assert server.connections is not None
@@ -215,6 +216,8 @@ def _history_rows_for(
             for row in history
             if row.get("event") == event.value and row.get("request_id") == fields["request_id"]
         ]
+    if event is EventDescriptor.DELIVERY_TOOL_POLICY_CHANGED:
+        return [row for row in history if row.get("event") == event.value and row.get("data") == data]
     if event is EventDescriptor.DELIVERY_STATUS:
         return [
             row
@@ -303,7 +306,12 @@ class BlockingBackend:
 
 
 async def _delivery(serve: Serve) -> None:
-    await serve.controller.request(serve.request_id(), "send", {"text": "delivery-marker", "delivery_id": "d-1"})
+    sent = await serve.controller.request(serve.request_id(), "send", {
+        "text": "delivery-marker", "delivery_id": "d-1", "delivery_tool_policy": {"tools": []},
+    })
+    assert "result" in sent, sent
+    change = await _wait_event(serve.observer, "delivery_tool_policy_changed")
+    assert change["data"] == sent["result"]["delivery_tool_policy"]
     await _wait_event(serve.observer, "user_message", text="delivery-marker")
     await _wait_event(serve.observer, "agent_end")
 
@@ -606,6 +614,7 @@ PREMISE_SCENARIOS: dict[Route, tuple[str, ...]] = {
     (EventDescriptor.APPROVAL_END, "foreground"): ("foreground_tool",),
     (EventDescriptor.APPROVAL_END, "delegated"): ("background_child_idle",),
     (EventDescriptor.DELIVERY_STATUS, ""): ("dropped_steer",),
+    (EventDescriptor.DELIVERY_TOOL_POLICY_CHANGED, ""): ("delivery_idle",),
     (EventDescriptor.CHILD_STARTED, ""): ("background_child",),
     (EventDescriptor.CHILD_ENDED, ""): ("background_child",),
     **{(event, "durable"): (f"notification_{event.value}",)
