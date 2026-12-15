@@ -295,6 +295,7 @@ _TAGS = {cls: tag for tag, cls in _TYPES.items()}
 _HOME_KINDS = {Kind.RETENTION, Kind.RECLAIM, Kind.PUBLICATION, Kind.OWNER_TRANSITION}
 _HEX = re.compile('[0-9a-f]{32}')
 _KEY = re.compile('[a-zA-Z0-9_-]{1,128}')
+_CHILD_KEY = re.compile('[a-zA-Z0-9_-]+:[1-9][0-9]*')
 _DIGEST = re.compile('[0-9a-f]{64}')
 _VERSION = re.compile('[a-zA-Z0-9][a-zA-Z0-9_.+:-]{0,95}')
 
@@ -386,7 +387,7 @@ def validate(fact: Scalar) -> None:
         case LinkFact(kind, key):
             if kind not in ('call', 'attempt', 'predecessor', 'successor', 'tool', 'effect', 'child', 'notification', 'delivery', 'source', 'target'):
                 raise ValueError('unknown link')
-            token(key)
+            token(key, _CHILD_KEY if kind == 'child' and isinstance(key, str) and ':' in key else _KEY)
         case OperationOutcome(kind, result, count, terminal):
             if not isinstance(kind, Kind) or not isinstance(result, Result):
                 raise TypeError('unknown outcome')

@@ -709,7 +709,11 @@ async def test_child_effect_at_real_spawn_seams(tmp_path, monkeypatch, caplog, m
         await asyncio.wait_for(asyncio.Future(), hang_guard())
 
     backend = FakeBackend([] if mode == "failed" else [ScriptedTurn(content=[TextContent(secret)])])
-    with _capture_env(tmp_path, use_default_socket=True) as env:
+
+    def seed_home_id(db_path):
+        db_path.with_name("home-id").write_text("a" * 32 + "\n")
+
+    with _capture_env(tmp_path, use_default_socket=True, seed_db=seed_home_id) as env:
         store = ConversationStore(tmp_path / "sessions", cwd=tmp_path)
         loop = AgentLoop(
             backend, store, skill_catalog=SkillCatalog.empty(), skip_mcp_mount=True,
@@ -767,7 +771,10 @@ async def test_child_effect_at_real_spawn_seams(tmp_path, monkeypatch, caplog, m
                     assert result["isError"] is (mode in get_args(e.ChildRefusalClass) or mode in {"failed", "partial"})
                     assert result.get("isCanceled", False) is (mode == "cancelled")
             records = await effect_records(env, "child")
+            operations = await asyncio.to_thread(reader.iter_operations, env.home, env.owner)
+            child_facts = [row for row in operations if row["operation_kind"] == "child"]
             if mode in {"programmatic", "unlinked"}:
+                assert child_facts == []
                 assert records == []
                 assert await effect_records(env, "store") == []
                 return
@@ -775,11 +782,23 @@ async def test_child_effect_at_real_spawn_seams(tmp_path, monkeypatch, caplog, m
             assert all(row["link"] == {"tool_activity_id": LINK.tool_activity_id, "tool_call_id": call.id} for row in records)
             facts = [row["facts"] for row in records]
             if mode in get_args(e.ChildRefusalClass):
+                row, = child_facts
+                assert row["terminal_kind"] == "refused"
+                assert row["records"][1]["subtype"] == "policy_refused"
                 assert facts == [
                     {"kind": "child", "operation": "spawn", "shape": "admission_refusal", "refusal_class": mode},
                     {"terminal": "refused", "refusal_class": mode},
                 ]
                 return
+            spawned, = [row for row in child_facts if row["records"][1]["subtype"] == "accepted"]
+            assert spawned["terminal_kind"] == {
+                "completed": "success", "background": "success", "failed": "failed",
+                "setup_failed": "failed", "cancelled": "cancelled", "setup_cancelled": "cancelled",
+                "partial": "interrupted",
+            }[mode]
+            assert any(item["scalar"] == {"kind": "child", "identity": f"{store.session_id}:1"}
+                       for item in spawned["records"]), spawned["records"]
+            assert any(item["subtype"] == "dispatch" for item in spawned["records"]) is not mode.startswith("setup_")
             assert facts[0] == {"kind": "child", "operation": "spawn", "shape": "submitted_spawn",
                                 "preset": GENERAL_PRESET.name, "background": background,
                                 "model": backend.model, "harness": None, "child_depth": 1}
