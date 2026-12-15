@@ -422,6 +422,13 @@ async def test_approval_settlement_source_mirror(source_projection, tmp_path, mo
         result = await policy.authorize(call, abort, capability=capability, on_pending=settle)
         assert result == decision
         saved = await store.approval_state(call.id)
+        durable = await policy.durable_resolution(call.id)
+        durable_decision = await policy.durable_decision(call.id)
+        if branch == 'headless_ask_denied':
+            assert durable is None and durable_decision is None
+        else:
+            assert durable is not None and durable['request_id'] == call.id
+            assert durable['decision'] == durable_decision == (decision or 'abort')
         if branch == 'headless_ask_denied':
             assert saved is None
         else:
