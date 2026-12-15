@@ -25,6 +25,7 @@ from zeta.core.approval import (
     BashApprovalBatch,
     parse_approval_rule,
 )
+from zeta.core.approval import _bash as approval_bash
 from zeta.core.store import ConversationIntegrityError, ConversationStore
 from zeta.core.tool_dispatch import ToolBatchOutcome, dispatch_tool_calls
 from zeta.protocol.types import (
@@ -198,14 +199,14 @@ async def _abort_during_recheck(
 async def test_exempt_bash_batch_deny_matching_runs_off_loop(tier, monkeypatch):
     loop_thread = get_ident()
     match_threads = []
-    bash_subjects = approval._bash_subjects
+    bash_subjects = approval_bash._bash_subjects
 
     def record_thread(command, *, restrictive):
         match_threads.append(get_ident())
         return bash_subjects(command, restrictive=restrictive)
 
     # test-contract: seam observe the thread without replacing shell matching
-    monkeypatch.setattr(approval, "_bash_subjects", record_thread)
+    monkeypatch.setattr(approval_bash, "_bash_subjects", record_thread)
     policy = ApprovalPolicy(
         default=ApprovalDecision.ASK,
         always_deny={"bash(echo deny)"},
