@@ -9,7 +9,7 @@ import weakref
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, replace
 from dataclasses import field as dataclass_field
-from typing import TYPE_CHECKING, Any, ClassVar, Literal
+from typing import TYPE_CHECKING, Any, ClassVar
 
 from ...agent.receipt import encode_json
 from ...protocol.terminal_error import TerminalError
@@ -33,9 +33,9 @@ from ._step_delivery import TerminalTargetSealedError
 from ._validation import _ValidatedAgentNotification
 
 if TYPE_CHECKING:
-    from ...telemetry.effects import EffectHandle, StoreMutationLabel
     from ..checkpoints import ConversationEntry
     from ._log import _DetachedLogState
+    from ._mutation_effect import StoreMutationEffect
     from ._store import ConversationStore
 
 
@@ -677,68 +677,6 @@ class _AppendPendingPromptCommand(_StoreMutationCommand):
         return store.append_pending_prompt(self.text)
 
 
-_STORE_EFFECT_LABELS: dict[type[_StoreMutationCommand], StoreMutationLabel] = {
-    _RefreshCommand: "refresh",
-    _BranchOperationCommand: "branch_operation",
-    _AppendMessageCommand: "append_message",
-    _AppendMessageWithApprovalsCommand: "append_message_with_approvals",
-    _AppendChildRunStartedCommand: "append_child_run_started",
-    _AppendApprovalHistoryCommand: "append_approval_history",
-    _AppendClientDeliveryCommand: "append_client_delivery",
-    _DeliverClientSteeringCommand: "deliver_client_steering",
-    _DropClientSteeringCommand: "drop_client_steering",
-    _AppendWakeStartCommand: "append_wake_start",
-    _AppendTurnEndCommand: "append_turn_end",
-    _RecordNotificationDeliveryCommand: "record_notification_delivery",
-    _PresentNotificationsCommand: "present_notifications",
-    _WarmStepDeliveryCommand: "warm_step_delivery",
-    _CommitDeliveryInputCommand: "commit_delivery_input",
-    _StageDeliveryRequestCommand: "stage_delivery_request",
-    _AcknowledgeStagedDeliveryCommand: "acknowledge_staged_delivery",
-    _AdmitStepDeliveryTerminalCommand: "admit_step_delivery_terminal",
-    _SettleStepDeliveryTerminalCommand: "settle_step_delivery_terminal",
-    _DrainStepDeliveryTerminalCommand: "drain_step_delivery_terminal",
-    _AcceptExplicitFinishCommand: "accept_explicit_finish",
-    _CancelExplicitChildCommand: "cancel_explicit_child",
-    _ExplicitFinishReportCommand: "explicit_finish_report",
-    _TerminalTransitionCommand: "terminal_transition",
-    _IdleNudgeEligibleCommand: "idle_nudge_eligible",
-    _ResolveApprovalCommand: "resolve_approval",
-    _SetBashCwdCommand: "set_bash_cwd",
-    _MarkAgentCanceledCommand: "mark_agent_cancelled",
-    _AllocateAgentIndexCommand: "allocate_agent_index",
-    _RegisterAgentChildCommand: "register_agent_child",
-    _CheckpointExternalChildCommand: "checkpoint_external_child",
-    _SelectChildAccountsCommand: "select_child_accounts",
-    _SwitchChildModelCommand: "switch_child_model",
-    _RecordProviderSwitchCommand: "record_provider_switch",
-    _RecordWorktreeStateCommand: "record_worktree_state",
-    _ChildTurnsCommand: "child_turns",
-    _ReserveQuestionSettlementCommand: "reserve_question_settlement",
-    _ChildQuestionsCommand: "child_questions",
-    _ChildActivityCommand: "child_activity",
-    _ChildSuspensionCommand: "child_suspension",
-    _RepairChildInterruptionCommand: "repair_child_interruption",
-    _CloseChildApprovalHistoryCommand: "close_child_approval_history",
-    _AppendAgentNotificationIfAbsentCommand: "append_agent_notification_if_absent",
-    _AppendChildRecoveredCommand: "append_child_recovered",
-    _FinishAgentChildCommand: "finish_agent_child",
-    _FinishAgentParentCommand: "finish_agent_parent",
-    _EnsureTurnLimitHandoffCommand: "ensure_turn_limit_handoff",
-    _FinishAgentLifecycleCommand: "finish_agent_lifecycle",
-    _UpdateAgentLifecycleResultCommand: "update_agent_lifecycle_result",
-    _AppendPendingPromptCommand: "append_pending_prompt",
-}
-
-
-@dataclass(slots=True)
-class _StoreEffect:
-    handle: EffectHandle
-    committed: bool = False
-    submission_failed: bool = False
-    retried: bool = False
-
-
 class _MutationCancellation:
     def __init__(self, context: object | None = None) -> None:
         self.context = context
@@ -826,7 +764,7 @@ async def _submit_durable_mutation[DurableT, ResultT](
     submission_failed: Callable[[], None] | None = None,
     cancelled: Callable[[MutationCancellationPolicy], None] | None = None,
     return_committed_on_cancel: bool = False,
-    effect: _StoreEffect | None = None,
+    effect: StoreMutationEffect | None = None,
 ) -> ResultT:
     """Submit one durable mutation and enforce its cancellation policy."""
     cancellation = _MutationCancellation(worker_context)
@@ -835,7 +773,7 @@ async def _submit_durable_mutation[DurableT, ResultT](
             before_submit()
         except BaseException:
             if effect is not None:
-                effect.submission_failed = True
+                effect.submission_failed()
             raise
     try:
         worker_future = asyncio.get_running_loop().run_in_executor(
@@ -848,7 +786,7 @@ async def _submit_durable_mutation[DurableT, ResultT](
         )
     except BaseException:
         if effect is not None:
-            effect.submission_failed = True
+            effect.submission_failed()
         if submission_failed is not None:
             submission_failed()
         raise
@@ -1235,17 +1173,10 @@ class AsyncDurableWritesMixin:
         command: ConversationMutation[Any],
         outcome: _SubmittedMutationOutcome,
         baseline: _ResidentMutationBaseline,
-        effect: _StoreEffect | None = None,
+        effect: StoreMutationEffect | None = None,
     ) -> CommittedDelta[Any]:
-        if effect is not None and not effect.committed and outcome.error is None and outcome.delta is not None:
-            from ...telemetry.effects import StoreCommitted
-
-            delta = outcome.delta
-            effect.committed = True
-            effect.handle.finish(StoreCommitted(
-                "success", delta.generation_before, delta.generation_after,
-                len(delta.committed_entries), delta.duplicate,
-            ))
+        if effect is not None and outcome.error is None and outcome.delta is not None:
+            effect.committed(outcome.delta)
         await self._before_committed_install()
         with self._durable_write_condition:
             if not self._closing and not self._closed:
@@ -1267,7 +1198,7 @@ class AsyncDurableWritesMixin:
         self: ConversationStore,
         command: ConversationMutation[Any],
         expected_generation: int,
-        effect: _StoreEffect | None = None,
+        effect: StoreMutationEffect | None = None,
     ) -> CommittedDelta[Any]:
         baseline_patch = (
             dict(command.baseline_patch)
@@ -1323,37 +1254,12 @@ class AsyncDurableWritesMixin:
         self: ConversationStore, command: _StoreMutationCommand
     ) -> Any:
         # Telemetry reaches the tool registry; keep it out of store initialization.
-        from ...telemetry.effects import (
-            StoreCancelledBeforeSubmission,
-            StoreEffectSpec,
-            StoreNoCommitFailed,
-        )
-        from ...telemetry.final_body import begin_current_effect, current_effect_link
+        from ._mutation_effect import observe_storage_command
 
-        label = _STORE_EFFECT_LABELS.get(type(command)) if current_effect_link() is not None else None
-        effect = _StoreEffect(begin_current_effect(StoreEffectSpec("store", "mutation", label))) if label is not None else None
-        entered = False
-        try:
-            async with self._async_write_lock:
-                entered = True
-                return await self._commit_storage_command_unlocked(command, effect)
-        except BaseException as exc:
-            if effect is not None and not effect.committed:
-                if not entered and isinstance(exc, asyncio.CancelledError):
-                    effect.handle.finish(StoreCancelledBeforeSubmission("cancelled"))
-                else:
-                    failure: Literal["submission", "generation_conflict", "mutation"]
-                    if effect.retried or isinstance(exc, ConversationGenerationConflict):
-                        failure = "generation_conflict"
-                    elif effect.submission_failed:
-                        failure = "submission"
-                    else:
-                        failure = "mutation"
-                    effect.handle.finish(StoreNoCommitFailed("failed", failure))
-            raise
+        return await observe_storage_command(self._async_write_lock, command, self._commit_storage_command_unlocked)
 
     async def _commit_storage_command_unlocked(
-        self: ConversationStore, command: _StoreMutationCommand, effect: _StoreEffect | None = None,
+        self: ConversationStore, command: _StoreMutationCommand, effect: StoreMutationEffect | None = None,
     ) -> Any:
         command = replace(
             command,
@@ -1368,7 +1274,7 @@ class AsyncDurableWritesMixin:
             if command.accept_external_generation:
                 raise
             if effect is not None:
-                effect.retried = True
+                effect.retrying()
             if self.conversation_generation != resident_generation:
                 command = replace(
                     command,

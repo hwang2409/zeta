@@ -7,7 +7,6 @@ import json
 import logging
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextlib import nullcontext
-from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
 from types import MappingProxyType
@@ -16,7 +15,6 @@ from uuid import uuid4
 
 from ..acp._child import _ExternalChild
 from ..core.abort import AbortSignal as ToolAbortSignal
-from ..core.agent_progress import publish_child_started
 from ..core.checkpoints import _now
 from ..core.context_parts.code_audit import nested_call_data
 from ..core.session_files import SessionFileIntegrityError
@@ -57,24 +55,7 @@ from ..providers.rate_limit_hold import (
 )
 from ..runtime.offload import await_joined_offload
 from ..runtime.prompt import RuntimePrompt
-from ..telemetry.effects import (
-    ChildAdmissionRefusalSpec,
-    ChildAdmissionRefused,
-    ChildAllocated,
-    ChildRefusalClass,
-    ChildSpawnCancelled,
-    ChildSpawnFailed,
-    ChildSpawnPartial,
-    ChildSpawnSuccess,
-    ChildStarted,
-    ChildSubmittedSpawnSpec,
-    EffectHandle,
-)
-from ..telemetry.final_body import (
-    begin_current_effect,
-    current_effect_link,
-    tool_observation_scope,
-)
+from ..telemetry.final_body import current_effect_link, tool_observation_scope
 from ..tools import ToolRegistry, ToolStreamPublisher
 from ..tools.agent import ChildApprovalPolicy, agent_stats
 from ..tools.ask_parent import register_ask_parent
@@ -84,6 +65,7 @@ from ..tools.registry import ToolExecutionContext
 from ..worktrees import child as child_worktree
 from . import budget, run_consumer
 from . import child_context as _child_context
+from ._child_spawn import observe_child_setup, publish_child_start
 from .background_lifecycle import (
     _complete_despite_cancellation,
     _publish_background_start,
@@ -139,6 +121,8 @@ _EMPTY_METADATA: Mapping[str, object] = MappingProxyType({})
 if TYPE_CHECKING:
     from ..acp._child import _ExternalTurn
     from ..runtime.loop import AgentLoop
+    from ..telemetry.effects import ChildRefusalClass
+    from ._child_spawn import ChildSpawnObservation
 
 
 async def consume_child(
@@ -625,28 +609,6 @@ async def _build_child_loop(
         raise
 
 
-@dataclass(slots=True)
-class _ChildSpawnObservation:
-    effect: EffectHandle | None = None
-    started: bool = False
-    foreground_installed: bool = False
-
-    def finish(self, result: dict[str, object] | None = None, *, cancelled: bool = False) -> None:
-        if self.effect is None:
-            return
-        if result is not None and result.get("isError") is not True and result.get("isCanceled") is not True:
-            structured = result.get("structuredContent")
-            running = isinstance(structured, dict) and structured.get("status") == "running"
-            facts = ChildSpawnSuccess("success", "running" if running else "completed")
-        elif self.started and not self.foreground_installed:
-            facts = ChildSpawnPartial("partial", "child_committed_setup_incomplete", "running")
-        elif cancelled or (result is not None and result.get("isCanceled") is True):
-            facts = ChildSpawnCancelled("cancelled", "cancelled")
-        else:
-            facts = ChildSpawnFailed("failed", "failed", "foreground" if self.foreground_installed else "setup")
-        self.effect.finish(facts)
-
-
 async def run_agent_tool(
     loop: AgentLoop,
     tool_call: ToolCall,
@@ -657,23 +619,12 @@ async def run_agent_tool(
     error_message: Callable[[BaseException], str],
     execution_context: ToolExecutionContext | None = None,
 ) -> dict[str, object]:
-    async def setup() -> dict[str, object]:
-        observation = _ChildSpawnObservation() if current_effect_link() is not None else None
-        try:
-            result = await _run_child(
-                loop, tool_call, arguments, abort_signal, publisher, validate_result,
-                error_message, execution_context, observation=observation,
-            )
-        except BaseException as exc:
-            if observation is not None:
-                observation.finish(cancelled=isinstance(exc, asyncio.CancelledError))
-            raise
-        assert isinstance(result, dict)
-        if observation is not None:
-            observation.finish(result)
-        return result
-
-    return await loop._background_owner.start_child_setup(setup)
+    return await loop._background_owner.start_child_setup(lambda: observe_child_setup(
+        lambda observation: _run_child(
+            loop, tool_call, arguments, abort_signal, publisher, validate_result,
+            error_message, execution_context, observation=observation,
+        ),
+    ))
 
 
 async def spawn_child(
@@ -709,7 +660,7 @@ async def _run_child(
     validate_result: Callable[[object, str], ToolResult],
     error_message: Callable[[BaseException], str],
     execution_context: ToolExecutionContext | None = None,
-    *, directory: child_worktree.ChildDirectory, observation: _ChildSpawnObservation | None = None,
+    *, directory: child_worktree.ChildDirectory, observation: ChildSpawnObservation | None = None,
 ) -> dict[str, object] | str:
     external = tool_call is None
     if external or current_effect_link() is None:
@@ -725,9 +676,7 @@ async def _run_child(
         if external:
             raise ChildControlError(code, detail=text if public_detail else None)
         if observation is not None and refusal is not None:
-            begin_current_effect(ChildAdmissionRefusalSpec(
-                "child", "spawn", "admission_refusal", refusal,
-            )).finish(ChildAdmissionRefused("refused", refusal))
+            observation.refuse(refusal)
         return loop._child_result_payload(tool_call.id, text, state="failed")
 
     prompt = arguments.get("prompt")
@@ -834,15 +783,12 @@ async def _run_child(
         else preset.name
     )
     if observation is not None:
-        observation.effect = begin_current_effect(ChildSubmittedSpawnSpec(
-            "child", "spawn", "submitted_spawn", preset.name, background,
-            effective_model, preset.harness, child_depth,
-        ))
+        observation.submit(preset, background, effective_model, child_depth)
     child_number = await loop.store._commit_storage_command(_AllocateAgentIndexCommand())
     parent_identity = loop.agent_instance_id or loop.store.session_id
     child_instance_id = f"{parent_identity}:{child_number}"
-    if observation is not None and observation.effect is not None:
-        observation.effect.observe(ChildAllocated(child_instance_id))
+    if observation is not None:
+        observation.allocated(child_instance_id)
     if (worktree_error := await directory.create(loop.tool_registry, child_instance_id)) is not None:
         return failure(f"agent error: worktree: {worktree_error}")
     child_cwd = directory.cwd_override or str(loop.store.cwd)
@@ -1004,29 +950,7 @@ async def _run_child(
                 _now(),
             )
 
-            def publish_start(lifecycle: dict[str, Any]) -> None:
-                publish_child_started(
-                    child_instance_id,
-                    entry.seq,
-                    entry.data,
-                    lifecycle=lifecycle,
-                    accepts_follow_ups=child_store.accepts_follow_ups,
-                )
-
-            published = False
-
-            def announce_start() -> None:
-                nonlocal published
-                child_store.announce_agent_lifecycle_start(publish_start)
-                published = True
-
-            try:
-                await child_store._to_thread_store(announce_start)
-            finally:
-                # The offload joins before re-delivering caller cancellation.
-                if published and observation is not None and observation.effect is not None:
-                    observation.started = True
-                    observation.effect.observe(ChildStarted("running"))
+            await publish_child_start(child_store, child_instance_id, entry, observation)
 
         await run_owner.start(start_run)
         child_store.bind_owner_thread()
@@ -1095,7 +1019,7 @@ async def _run_child(
         return failure_payload
     directory.installed()
     if observation is not None:
-        observation.foreground_installed = not background
+        observation.installed(background=background)
     return await _run_installed_child(
         loop, child_loop, child_store, run_owner, tool_call,
         prompt=prompt, description=description, preset=preset, child_depth=child_depth,
