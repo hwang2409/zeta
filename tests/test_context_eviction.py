@@ -4199,3 +4199,45 @@ def test_persisted_reasoning_receipts_do_not_raise_the_eviction_floor() -> None:
         assert result.reached_target is True
         assert result.tokens_after <= 1
         records = list(zip(result.source_seqs, result.messages, strict=True))
+
+
+@pytest.mark.platform
+@pytest.mark.asyncio
+async def test_context_eviction_source_mirror(tmp_path):
+    from tests.support.owned import hang_guard
+    from tests.telemetry.test_capture_v2 import _capture_env
+    from zeta.telemetry.attempt_output import _WRITER
+    from zeta.telemetry.receiver.reader import iter_operations
+
+    with _capture_env(tmp_path, use_default_socket=True) as env:
+        (env.telemetry_dir / 'home-id').write_text('a' * 32 + '\n')
+        store = ConversationStore(tmp_path / 'store')
+        try:
+            store.append_message(text(MessageRole.USER, 'old request'))
+            assembler = ContextAssembler(store, token_budget=1000, retained_tail=8)
+            assembler.capture_recorder = env.recorder
+            await assembler.assemble_context()
+            for message in tool_pair('read', 'old-read', 'old output\n' * 3000):
+                store.append_message(message)
+            store.append_message(text(MessageRole.USER, 'latest request'))
+            for message in tool_pair('read', 'read-latest', 'output\n' * 3000):
+                store.append_message(message)
+            store.append_message(text(MessageRole.ASSISTANT, 'done'))
+            context = await assembler.assemble_context(force=True, bypass_eviction_hysteresis=True)
+            assert context.compacted
+            marker, = [entry for entry in branch_entries(store) if entry.type == 'compaction']
+            await asyncio.to_thread(lambda: _WRITER.submit(lambda: None).result(hang_guard()))
+            rows = await asyncio.to_thread(iter_operations, env.home, env.owner)
+            assembly = [row for row in rows if row['operation_kind'] == 'context']
+            assert {'compaction_skipped', 'compaction_required', 'included'} <= {
+                entry['subtype'] for row in assembly for entry in row['records']
+            }
+            compact, = [row for row in rows if row['operation_kind'] == 'compaction']
+            assert compact['terminal_kind'] == 'success'
+            facts = compact['records']
+            assert {'eviction_marker', 'cache_break'} <= {fact['subtype'] for fact in facts}
+            links = {fact['scalar']['kind']: fact['scalar']['identity'] for fact in facts if fact['record_kind'] == 'link'}
+            start, end = (marker.data[key] for key in ('source_seq_start', 'source_seq_end'))
+            assert links == {'source': f'seq-{start}-{end}', 'target': marker.id}
+        finally:
+            store.close()
