@@ -6,6 +6,7 @@ import json
 import pytest
 
 from scripts.bench.telemetry_capture_gate import snapshot
+from tests.support.owned import await_or_fail
 from tests.support.provider_gate import (
     MATRIX,
     ProviderWorkload,
@@ -14,6 +15,9 @@ from tests.support.provider_gate import (
 )
 from tests.telemetry.test_final_body_adapters import _capture_env
 from zeta.subscription_proxy.request import BODY, decode_json
+from zeta.telemetry.capture_client import ATTEMPT_TERMINALS
+from zeta.telemetry.facts import ProviderTerminal
+from zeta.telemetry.receiver.reader import iter_operations
 
 pytestmark = pytest.mark.platform
 
@@ -30,6 +34,52 @@ async def test_provider_gate_full_tree(case, tmp_path):
             assert rows[0]['facts']['logical_owner_class'] == 'model_tool'
         if case == 'ollama':
             assert json.loads(sent[0].body)['options']['num_ctx'] == 24_576
+
+
+def test_provider_terminal_vocabulary_matches_output_source():
+    assert {code.value for code in ProviderTerminal if code is not ProviderTerminal.OTHER} == ATTEMPT_TERMINALS
+
+
+@pytest.mark.parametrize(('case', 'expected'), [
+    ('anthropic', ['success']), ('codex', ['success']), ('ollama', ['success']),
+    ('websearch', ['success']), ('raw', ['frame_rejected']), ('raw_connect', ['connect_replay', 'frame_rejected']),
+    ('raw_auth', ['auth_replay', 'frame_rejected']), ('raw_transient', ['transient_replay', 'frame_rejected']),
+])
+async def test_provider_source_mirror_at_reader(case, expected, tmp_path):
+    loop = asyncio.get_running_loop()
+    committed = asyncio.Event()
+
+    def notify(stage, _data):
+        if stage == 'after_fact_commit_before_ack':
+            loop.call_soon_threadsafe(committed.set)
+
+    with _capture_env(tmp_path, fault_hook=notify) as env:
+        workload = ProviderWorkload(case, env.home, full=False, num_ctx=24_576)
+        async with observed_offers() as offers:
+            async def wait_for_attempts(predicate):
+                assert offers
+                while True:
+                    committed.clear()
+                    page = await asyncio.to_thread(iter_operations, env.home, offers[0].owner)
+                    attempts = [row for row in page if row['operation_kind'] == 'provider_attempt']
+                    if predicate(attempts):
+                        return attempts
+                    await await_or_fail(committed.wait(), what='provider attempt fact commit')
+
+            async def after_send(ordinal):
+                # Keep this source test below the separately tested 16-slot cap.
+                await wait_for_attempts(lambda attempts: len(attempts) == ordinal and any(
+                    record['subtype'] == 'model'
+                    for record in attempts[-1]['records'] if record['record_kind'] == 'version'
+                ))
+
+            await workload.send(env.session_recorder, socket_path=env.socket_path, after_send=after_send)
+            attempts = await wait_for_attempts(lambda rows: len(rows) == len(expected) and all(
+                row['terminal_kind'] is not None for row in rows
+            ))
+        terminal_codes = [record['scalar']['terminal_code'] for row in attempts
+                          for record in row['records'] if record['record_kind'] == 'terminal']
+        assert terminal_codes == expected
 
 
 @pytest.mark.parametrize(('case', 'scalar_key', 'count', 'size'), [

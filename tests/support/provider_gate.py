@@ -144,17 +144,19 @@ class ProviderWorkload:
                        'parameters': {'type': 'object', 'properties': {'text': {'type': 'string', 'description': ESCAPES}}}}]
         self.system = 'gate context ' + ESCAPES * scale
 
-    async def send(self, recorder=None, *, socket_path=None, keep_body=False):
+    async def send(self, recorder=None, *, socket_path=None, keep_body=False, after_send=None):
         sent = []
         started = 0
 
-        def upstream(request):
+        async def upstream(request):
             stamp = monotonic_ns()  # first instruction at the HTTP transport seam
             if 'oauth/token' in str(request.url):
                 return httpx.Response(200, json={'access_token': codex_jwt('gate'),
                                                  'refresh_token': 'gate-rotated', 'expires_in': 3600})
             body = request.content
             sent.append(Send(started, stamp, id(body), len(body), body if keep_body else None))
+            if after_send is not None:
+                await after_send(len(sent))
             if len(sent) == 1:
                 if self.case == 'raw_connect':
                     raise httpx.ConnectError('synthetic connect failure', request=request)
