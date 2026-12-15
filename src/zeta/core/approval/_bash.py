@@ -62,4 +62,3 @@ def decide_bash_command(
     ):
         return policy._observed_decision("allow_rule", ApprovalDecision.ALLOW, binding=binding, scoped=True), True
     return default()
-

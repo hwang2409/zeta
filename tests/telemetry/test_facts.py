@@ -369,8 +369,10 @@ async def test_retry_wait_source_mirror(source_projection, reason, stall, trigge
     ('user_resolution', 'deny', 'refused'),
     ('user_resolution', 'allow', 'authorized'),
     ('abort_race', None, 'cancelled'),
+    ('abort_race', 'allow', 'authorized'),
+    ('abort_race', 'deny', 'refused'),
 ])
-async def test_approval_settlement_source_mirror(source_projection, tmp_path, branch, decision, terminal):
+async def test_approval_settlement_source_mirror(source_projection, tmp_path, monkeypatch, branch, decision, terminal):
     from zeta.core.abort import AbortSignal
     from zeta.core.approval import ApprovalPolicy
     from zeta.core.store import ConversationStore
@@ -390,6 +392,18 @@ async def test_approval_settlement_source_mirror(source_projection, tmp_path, br
 
     def settle():
         if branch == 'abort_race':
+            if decision is not None:
+                read = store.approval_state
+
+                async def resolve_between_read_and_abort(request_id):
+                    snapshot = await read(request_id)
+                    assert snapshot is not None and snapshot[1] is None
+                    assert policy.resolve(call.id, decision)
+                    monkeypatch.setattr(store, 'approval_state', read)
+                    return snapshot
+
+                # test-contract: seam force a committed resolution after the waiter's unresolved read.
+                monkeypatch.setattr(store, 'approval_state', resolve_between_read_and_abort)
             abort.abort()
         else:
             assert policy.resolve(call.id, decision)
@@ -405,6 +419,11 @@ async def test_approval_settlement_source_mirror(source_projection, tmp_path, br
             assert prepared.request_id == call.id
         result = await policy.authorize(call, abort, capability=capability, on_pending=settle)
         assert result == decision
+        saved = await store.approval_state(call.id)
+        if branch == 'headless_ask_denied':
+            assert saved is None
+        else:
+            assert saved is not None and saved[1] == (decision if decision is not None else 'abort')
     finally:
         store.close()
     published = [row for row in rows() if any(r['scalar'].get('trigger') == 'publish' for r in row['records'])]
