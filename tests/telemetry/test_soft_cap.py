@@ -768,6 +768,8 @@ def test_restart_above_cap_refuses_until_reclaim_below_low_water(tmp_path: Path)
 @pytest.mark.platform
 def test_pinned_reader_warning_exceeding_allowance_and_recovery(tmp_path: Path) -> None:
     """Real pinned reader makes checkpoint busy -> pinned_reader warning, stays refused past allowance, then recovers."""
+    from zeta.telemetry.owner import HomeOwner
+
     home = tmp_path / "home"
     tdir = home / "telemetry"
     tdir.mkdir(parents=True, mode=0o700)
@@ -775,6 +777,7 @@ def test_pinned_reader_warning_exceeding_allowance_and_recovery(tmp_path: Path) 
     owner = _make_owner(home, "session")
     recorder = ObservationRecorder.capture(home, "session")
     assert recorder is not None
+    (tdir / "home-id").write_text(HOME_ID + "\n")
     sock_path = short_socket_path(home, "pin")
 
     cap = 1 << 20
@@ -841,11 +844,20 @@ def test_pinned_reader_warning_exceeding_allowance_and_recovery(tmp_path: Path) 
         assert recovered.capacity_warning is None
         assert recovered.warning_since_ns is None
         assert recovered.peak_bytes is None
+        # Closing joins the writer, including its final capacity observation.
     finally:
         writer.stop_capacity_timer()
         server.close()
         writer.close()
 
+
+    reclaim = [row for row in reader.iter_operations(home, HomeOwner(HOME_ID)) if row['operation_kind'] == 'reclaim']
+    stages = [(record['scalar'], row['terminal_kind']) for row in reclaim for record in row['records']
+              if record['record_kind'] == 'decision']
+    busy = [detail for detail, result in stages if detail['trigger'] == 'checkpoint_busy' and result == 'refused']
+    stalled = [detail for detail, result in stages if detail['trigger'] == 'stall' and result == 'success']
+    assert busy and all(d['before'] is not None and d['after'] is not None for d in busy)
+    assert stalled and all(d['after'] is not None for d in stalled)
 
 @pytest.mark.platform
 def test_schema_or_page_size_change_warning_and_recovery(tmp_path: Path) -> None:
