@@ -146,6 +146,7 @@ class ConversationStore(
         _initialization_execution_ranked: bool = True,
         _on_initialized: Callable[[ConversationStore], None] | None = None,
         _history_index: HistoryIndex | None = None,
+        _on_validated_delivery: Callable[[ConversationEntry], None] | None = None,
         _transcript_observation: TranscriptObservation | None = None,
     ) -> None:
         default_home = Path(os.environ.get("ZETA_HOME", Path.home() / ".zeta"))
@@ -264,7 +265,9 @@ class ConversationStore(
                 if _read_only:
                     # The observer index exists before the load so a current sidecar serves the warm path.
                     self._initialize_history_index(observer=True)
-                    if _transcript_observation is not None:
+                    if _on_validated_delivery is not None:
+                        self._load_full(on_validated_delivery=_on_validated_delivery)
+                    elif _transcript_observation is not None:
                         directory = os.fstat(self.directory_fd)
                         if (directory.st_dev, directory.st_ino) != _transcript_observation.directory_identity:
                             raise ConversationIntegrityError("session directory changed during observation")

@@ -11,39 +11,42 @@ from ...runtime.offload import await_joined_offload
 from . import CausalToolPolicyOwner, PolicyError, PolicyRevision
 
 if TYPE_CHECKING:
+    from ..checkpoints import ConversationEntry
     from ..store import ConversationStore
 
 
 def _scan(store: ConversationStore, bounds: set[PolicyRevision]) -> dict[str, PolicyRevision]:
-    # Open a fresh, read-only store. Neither the replay cache nor the active
-    # model branch is proof of authority, and recovery must not repair a root.
-    from ..store._client_delivery import validate_client_delivery_data
-
     ids = {bound.causal_policy_id for bound in bounds}
     latest: dict[str, PolicyRevision] = {}
     seen: set[PolicyRevision] = set()
     invalid: set[str] = set()
-    with type(store)(store.root_dir, session_id=store.session_id, _read_only=True, _must_exist=True) as root:
-        rows = root._resident_rows
-        for entry in rows.stream_validated_entries(ref for ref in rows.rows if ref.type == "client_delivery"):
-            if "delivery_tool_policy" not in entry.data:
-                continue
-            validate_client_delivery_data(entry.data, store.session_id)
-            revision = PolicyRevision.from_stored(entry.data["delivery_tool_policy"])
-            cause = revision.causal_policy_id
-            if cause not in ids or cause in invalid:
-                continue
-            previous = latest.get(cause)
-            try:
-                if (entry.data["method"] == "send") != (previous is None):
-                    raise PolicyError
-                if previous != revision or entry.data["policy_request_digest"] == revision.policy_request_digest:
-                    revision.require_successor_of(previous)
-                latest[cause] = revision
-            except PolicyError:
-                invalid.add(cause)
-            if revision in bounds:
-                seen.add(revision)
+
+    def accept(entry: ConversationEntry) -> None:
+        if "delivery_tool_policy" not in entry.data:
+            return
+        revision = PolicyRevision.from_stored(entry.data["delivery_tool_policy"])
+        cause = revision.causal_policy_id
+        if cause not in ids or cause in invalid:
+            return
+        previous = latest.get(cause)
+        try:
+            if (entry.data["method"] == "send") != (previous is None):
+                raise PolicyError
+            if previous != revision or entry.data["policy_request_digest"] == revision.policy_request_digest:
+                revision.require_successor_of(previous)
+            latest[cause] = revision
+        except PolicyError:
+            invalid.add(cause)
+        if revision in bounds:
+            seen.add(revision)
+
+    # Use the strict physical load, not the model branch or the replay cache.
+    # Results escape only after the full transcript has passed validation.
+    with type(store)(
+        store.root_dir, session_id=store.session_id, _read_only=True, _must_exist=True,
+        _on_validated_delivery=accept,
+    ):
+        pass
     invalid.update(bound.causal_policy_id for bound in bounds - seen)
     return {cause: revision for cause, revision in latest.items() if cause not in invalid}
 
