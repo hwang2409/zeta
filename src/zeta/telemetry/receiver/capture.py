@@ -228,6 +228,7 @@ class CaptureServer:
         try:
             self._writer.capacity.sample("startup")
             self._worker.start()
+            self._writer.record_sandbox_ready()
             self._bind_socket()
         except BaseException:
             with self._lock:

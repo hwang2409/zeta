@@ -238,3 +238,97 @@ def test_capacity_state_source_mirror(operation):
         rows = iter_operations(home, HomeOwner('a' * 32))
         assert rows[-1]['records'][1]['scalar']['trigger'] == trigger
         before = after
+
+
+@pytest.fixture
+def source_projection(operation):
+    from uuid import uuid4
+
+    home, db, opening = operation
+    session = home / 'sessions' / 'session'
+    session.mkdir(parents=True)
+    create_incarnation(session)
+    owner = current_owner(home, session.name)
+    assert owner is not None
+
+    class ScalarSink:
+        def __init__(self, spec):
+            self.batch = replace(opening, owner=owner, operation_id=uuid4().hex)
+            self.ordinal = 0
+            self.write(spec)
+
+        def write(self, scalar):
+            ordinal = self.ordinal
+            commit(db, home, replace(self.batch, record=facts.Record(ordinal, ordinal, scalar)))
+            self.ordinal += 1
+
+        decision = version = link = finish = write
+
+    return ScalarSink, lambda: iter_operations(home, owner)
+
+
+@pytest.mark.parametrize(('branch', 'expected', 'decision'), [
+    ('deny_rule', 'scoped', 'deny'),
+    ('ask_rule', 'scoped', 'ask'),
+    ('allow_rule', 'scoped', 'allow'),
+    ('session_grant', 'unscoped', 'allow'),
+    ('default_policy', 'unscoped', 'ask'),
+])
+def test_approval_rule_source_mirror(source_projection, branch, expected, decision):
+    from types import SimpleNamespace
+
+    from zeta.core.approval import ApprovalPolicy, ApprovalRequest, ApprovalRule
+    from zeta.protocol.types import ToolCall
+    from zeta.tools._action_metadata import ApprovalBinding, ResolvedCapability
+
+    sink, rows = source_projection
+    rule = ApprovalRule('demo', 'selected-*')
+    rules = {
+        'deny_rule': {'always_deny': (rule,)},
+        'ask_rule': {'always_ask': (rule,)},
+        'allow_rule': {'always_allow': (rule,)},
+    }
+    policy = ApprovalPolicy(**rules.get(branch, {}))
+    policy.capture_recorder = SimpleNamespace(begin_operation=sink)
+    if branch == 'session_grant':
+        policy.remember_allow(ApprovalRequest('request', ToolCall('request', 'demo', {})))
+    capability = ResolvedCapability('demo', None, True, 'arg', 'selected-id', ApprovalBinding.NONE, None)
+    assert policy.decide(capability).value == decision
+    row, = rows()
+    scalar = row['records'][1]['scalar']
+    assert (scalar['trigger'], scalar['binding'], scalar['scope']) == (branch, 'none', expected)
+
+
+@pytest.mark.parametrize(('state', 'reason'), [
+    ('loaded', None), ('missing', 'skill_unavailable'), ('read_failed', 'skill_read_failed'),
+])
+async def test_skill_load_source_mirror(source_projection, tmp_path, state, reason):
+    from types import SimpleNamespace
+
+    from zeta.skills.catalog import SkillCatalog, SkillMeta
+    from zeta.telemetry.fact_versions import artifact
+    from zeta.telemetry.final_body import tool_observation_scope
+    from zeta.tools.skill import _load
+
+    sink, rows = source_projection
+    path = tmp_path / 'skill.md'
+    if state == 'loaded':
+        path.write_text('---\nname: sample\ndescription: sample skill\n---\nactual loaded body\n')
+
+    async def refresh(*, force):
+        assert force
+
+    catalog = SkillCatalog.empty() if state == 'missing' else SkillCatalog((SkillMeta('sample', 'sample skill', [], path),))
+    registry = SimpleNamespace(skill_catalog=catalog, refresh_live_config=refresh)
+    with tool_observation_scope(SimpleNamespace(begin_operation=sink), 'activity', 'sample-call'):
+        if state == 'loaded':
+            loaded = await _load(registry, {'name': 'sample'})
+            assert loaded.strip() == 'actual loaded body'
+            expected_digest = artifact(facts.Dimension.SKILL, loaded).value
+        else:
+            with pytest.raises(ValueError if state == 'missing' else FileNotFoundError):
+                await _load(registry, {'name': 'sample'})
+            expected_digest = None
+    row, = rows()
+    assert row['terminal_kind'] == ('success' if state == 'loaded' else 'failed')
+    assert row['records'][1]['scalar'] == {'dimension': 'skill', 'value': expected_digest, 'reason': reason}

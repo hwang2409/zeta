@@ -428,9 +428,14 @@ class _LookupAttempt:
     facts_json: str
 
 
+@dataclass(frozen=True, slots=True)
+class _SandboxReady:
+    """Internal-only observation after the capture worker's ready receipt."""
+
+
 _WAKE = object()
 type _FinalizedTask = tuple[content.FinalizedObservation, SpoolFile, FaultCallback | None, Callable[[], None] | None]
-type _Payload = list[dict[str, Any]] | content.Observation | _FinalizedTask | control.Request | _LookupAttempt | content.Output | FactBatch
+type _Payload = list[dict[str, Any]] | content.Observation | _FinalizedTask | control.Request | _LookupAttempt | content.Output | FactBatch | _SandboxReady
 type _Work = tuple[_Payload, Callable[[object], None], int]
 
 
@@ -454,7 +459,7 @@ class _IngestQueue(queue.Queue[_Work | None]):
         request = item[0]
         if isinstance(request, control.Request):
             cost = max(1, len(request.batch.entries)) if request.batch else 1
-        elif isinstance(request, (_LookupAttempt, content.Output, FactBatch)):
+        elif isinstance(request, (_LookupAttempt, content.Output, FactBatch, _SandboxReady)):
             cost = 1
         else:
             raise TypeError(f"unexpected control-lane payload {type(request).__name__}")
@@ -739,7 +744,13 @@ class Writer:
         """Execute a safe control operation through the same SQLite writer mailbox."""
         return self._request_control(request, timeout=1)
 
-    def _request_control(self, request: control.Request | content.Output | FactBatch | _LookupAttempt, *, timeout: float) -> Any:
+    def record_sandbox_ready(self) -> None:
+        try:
+            self._request_control(_SandboxReady(), timeout=1)
+        except (control.ControlRefused, OSError, RuntimeError, ValueError, sqlite3.Error):
+            self._counts.add(Kind.FACT, Outcome.FAILED, Reason.FACTS_INTERNAL_COMMIT_FAILED)
+
+    def _request_control(self, request: control.Request | content.Output | FactBatch | _LookupAttempt | _SandboxReady, *, timeout: float) -> Any:
         if self._stopping.is_set() or not self._thread.is_alive():
             raise control.ControlRefused("stopping")
         done = threading.Event()
@@ -900,6 +911,9 @@ class Writer:
                     )
                 elif isinstance(rows, control.Request):
                     outcome = self._control(rows)
+                elif isinstance(rows, _SandboxReady):
+                    outcome = facts.sandbox_ready(self._connection, self._home)
+                    self._capacity.sample("commit")
                 elif isinstance(rows, FactBatch):
                     outcome = self._commit_facts(rows)
                 elif isinstance(rows, (content.Observation, content.Output)):
@@ -1007,7 +1021,7 @@ class Writer:
             finally:
                 self._connection.execute(f"PRAGMA busy_timeout = {BUSY_TIMEOUT_MS}")
 
-    def _observe_capacity(self, snap) -> None:
+    def _observe_capacity(self, snap: CapacitySnapshot) -> None:
         if self._fact_capacity.capacity_state != snap.capacity_state:
             try:
                 facts.capacity(self._connection, self._home, self._fact_capacity, snap)

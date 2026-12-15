@@ -353,6 +353,16 @@ def startup(db: sqlite3.Connection, home: Path, schema_version: int) -> None:
     ))
 
 
+def sandbox_ready(db: sqlite3.Connection, home: Path) -> None:
+    import sys
+
+    # CaptureWorker.start() can succeed only after the descriptor policy takes.
+    backend = {'darwin': 'darwin_descriptor_only', 'linux': 'linux_descriptor_only'}.get(sys.platform)
+    value = (VersionFact(Dimension.SANDBOX, backend) if backend is not None
+             else VersionFact(Dimension.SANDBOX, reason='not_observable'))
+    internal(db, home, Kind.RESTART, (value,))
+
+
 def capacity(db: sqlite3.Connection, home: Path, before, after) -> None:
     from ..health import CapacityState
 
