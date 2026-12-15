@@ -20,6 +20,7 @@ from ..protocol.types import (
 )
 from ..telemetry import SpanHandle, Telemetry
 from ..telemetry.final_body import tool_recorder_scope
+from ..telemetry.recorder import Activity
 from .abort import AbortSignal
 from .agent_progress import read_agent_lifecycle
 
@@ -244,8 +245,13 @@ async def _traced_execute(
         agent_name=loop.agent_profile,
         conversation_id=loop.conversation_id,
     ) as span:
-        with tool_recorder_scope(loop.capture_recorder):
+        recorder = loop.capture_recorder
+        with Activity(recorder, "native_tool", {
+            "call_id": tool_call.id, "name": name, "conversation_id": loop.conversation_id,
+        }) as activity, tool_recorder_scope(recorder):
+            activity.observe("arguments", tool_call.arguments)
             result = await registry.execute(tool_call, _span=span, **options)
+            activity.tool_result(result)
         if result.get("isError"):
             span.fail(None, code="tool_error")
         if loop.telemetry.enabled():

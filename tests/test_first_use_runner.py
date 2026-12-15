@@ -1639,7 +1639,7 @@ async def test_acp_first_use_composes_fresh_child_prompt(mode, tmp_path, monkeyp
     turn = Mock(wraps=_child._turn)
     history = []
 
-    async def send_prompt(_text, _on_tool, _on_text):
+    async def send_prompt(_text, _on_tool, _on_text, *, sequence):
         child_loop = turn.call_args.args[4]
         store = child_loop.store
         history.extend(store.entry(ref).data["message"] for ref in store.branch_refs() if ref.type == "message")
@@ -1647,7 +1647,7 @@ async def test_acp_first_use_composes_fresh_child_prompt(mode, tmp_path, monkeyp
 
     prompt = AsyncMock(side_effect=send_prompt)
     # test-contract: seam replace ACP I/O and observe the entry to real _turn without changing its input
-    monkeypatch.setattr(acp_session, "ACPSession", lambda *_: SimpleNamespace(
+    monkeypatch.setattr(acp_session, "ACPSession", lambda *_, **_options: SimpleNamespace(
         start=AsyncMock(), close=AsyncMock(), prompt=prompt, wait_for_idle_wake=AsyncMock(),
         question=None, record=None, transport=SimpleNamespace(session_id="offline"),
     ))

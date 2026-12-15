@@ -8,9 +8,11 @@ import socket
 import stat
 import subprocess
 import sys
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, suppress
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -24,6 +26,7 @@ from zeta.telemetry.capture_client import (
     recv_frame,
     send_json_frame,
 )
+from zeta.telemetry.receiver import _capture_ipc, _capture_worker
 from zeta.telemetry.receiver.capture import CaptureServer
 from zeta.telemetry.receiver.paths import database_path
 from zeta.telemetry.receiver.store import Writer
@@ -437,6 +440,39 @@ def test_public_initialization_reply_loss_preserves_only_received_identity(tmp_p
 
 
 @pytest.mark.platform
+def test_capture_worker_accepts_slow_startup_ready(monkeypatch):
+    channel, endpoint = socket.socketpair()
+    with channel, endpoint:
+        startup_channel = Mock(wraps=channel)
+        process = Mock()
+        process.poll.return_value = None
+
+        def recvmsg(*args):
+            # Simulate the first reply becoming readable at t=6 without sleeping.
+            if startup_channel.recvmsg.call_count == 1 and channel.gettimeout() < 6:
+                raise TimeoutError("startup deadline expired before ready")
+            return channel.recvmsg(*args)
+
+        startup_channel.recvmsg.side_effect = recvmsg
+        _capture_ipc.send(endpoint, ["ready"])
+        monkeypatch.setattr(_capture_ipc, "time", SimpleNamespace(monotonic=lambda: 0))
+        monkeypatch.setattr(
+            _capture_worker, "socket", SimpleNamespace(socketpair=lambda: (startup_channel, endpoint.dup()))
+        )
+        monkeypatch.setattr(
+            _capture_worker, "subprocess", SimpleNamespace(Popen=Mock(return_value=process), DEVNULL=subprocess.DEVNULL)
+        )
+        worker = _capture_worker.CaptureWorker(bytes(16))
+        try:
+            with suppress(TimeoutError):
+                worker.start()
+            assert worker.alive(), "the receiver must accept a child ready after six simulated seconds"
+            assert channel.gettimeout() == 1, "the startup deadline must not carry over to normal IPC"
+        finally:
+            worker.close()
+
+
+@pytest.mark.platform
 @pytest.mark.parametrize("cut", ["partial_pass1", "partial_pass2", "changed_generation", "duplicate_field"])
 def test_transform_rejects_incomplete_or_invalid_pass(tmp_path, cut):
     from zeta.telemetry.capture_client import (
@@ -459,7 +495,7 @@ def test_transform_rejects_incomplete_or_invalid_pass(tmp_path, cut):
     try:
         server.start()
         with closing(socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)) as client:
-            client.settimeout(4)
+            client.settimeout(hang_guard())
             client.connect(str(path))
             send_json_frame(client, FrameType.INIT_LEASE_REQUEST, {})
             kind, payload = recv_frame(client)

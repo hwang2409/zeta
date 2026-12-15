@@ -7,9 +7,11 @@ import json
 import os
 import socket
 import threading
+import time
 from collections import deque
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -18,7 +20,6 @@ from ..protocol.types import StreamEvent, StreamEventType, ThinkingContent
 from ..tools._shared._external_identity import identity
 from .capture_client import (
     OUTPUT_RECEIPT_REASONS,
-    CaptureFacts,
     FrameType,
     encode_frame,
     recv_frame,
@@ -90,11 +91,31 @@ def _bounded(value: object, budget: list[int], depth: int = 0) -> object:
     return value
 
 
+@dataclass(frozen=True, slots=True)
+class _Digest:
+    disposition: str
+    text: str
+    ordinal: int
+    observed_ns: int
+    size: int
+
+    def __len__(self) -> int:
+        return self.size + 256
+
+    def encode(self) -> bytes:
+        return json.dumps({
+            "disposition": self.disposition, "value": canonicalize(self.text).hash,
+            "record_ordinal": self.ordinal, "observed_ns": self.observed_ns,
+        }, separators=(",", ":")).encode()
+
+
 class AttemptOutput:
     """The parser offers values and seals; the worker writes ordered bounded batches."""
 
-    def __init__(self, home: Path, owner: CaptureOwner, attempt_id: str, facts: CaptureFacts,
-                 socket_path: Path | None, on_unavailable: Callable[[], None] | None) -> None:
+    def __init__(self, home: Path, owner: CaptureOwner, attempt_id: str, opening: object,
+                 socket_path: Path | None, on_unavailable: Callable[[], None] | None, *,
+                 activity: bool = False) -> None:
+        self._activity = activity
         self._admitted = _ACTIVE.acquire(blocking=False)
         self._on_unavailable = on_unavailable or outage_counter(home)
         self._home = home
@@ -102,7 +123,7 @@ class AttemptOutput:
         self.attempt_id = attempt_id
         self._socket_path = socket_path
         self._lock = threading.Lock()
-        self._pending: deque[bytes] = deque()
+        self._pending: deque[bytes | _Digest] = deque()
         self._pending_bytes = 0
         self._terminal: str | None = None
         self._worker = False
@@ -113,28 +134,48 @@ class AttemptOutput:
         self._scalar_count = 0
         self._channel_overflow = False
         self._record_ordinal = 0
-        self.observe("open", {"group_id": facts.group_id, "attempt_ordinal": facts.attempt_ordinal})
+        self.observe("open", opening)
 
     def observe(self, disposition: str, value: object, *, incomplete: str | None = None) -> None:
         if self._loss is not None:
             return
         try:
-            budget = [TELEMETRY_RECORD_PREFIX_BYTES]
-            bounded = _bounded(value, budget)
             ordinal = self._record_ordinal
             self._record_ordinal += 1
+            budget = [TELEMETRY_RECORD_PREFIX_BYTES]
+            bounded = _bounded(value, budget)
             row = {"disposition": disposition, "value": bounded, "record_ordinal": ordinal}
+            if self._activity:
+                row["observed_ns"] = time.time_ns()
+                if budget[0] <= 0:
+                    budget[0] = -1
+                    row["value"] = None  # A truncated credential or URL is not safe to classify.
             if incomplete or budget[0] < 0:
                 row.update(content_incomplete=True, incomplete_reason=incomplete or "telemetry_record_budget")
             body = json.dumps(row, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode("utf-8")
             if len(body) >= _BATCH_BYTES:
-                body = b'{"content_incomplete":true,"incomplete_reason":"telemetry_record_budget"}'
+                row.update(value=None, content_incomplete=True, incomplete_reason="telemetry_record_budget")
+                body = json.dumps(row).encode()
         except Exception:  # noqa: BLE001 - outside input must not affect provider parsing
             sender_for(self._home).count("content_invalid")
+            if self._activity:
+                self._put(json.dumps({"disposition": disposition, "record_ordinal": self._record_ordinal - 1,
+                                      "content_incomplete": True, "incomplete_reason": "unsupported_value"}).encode())
             return
         self._put(body)
 
-    def _put(self, body: bytes) -> None:
+    def digest(self, disposition: str, text: str) -> None:
+        """Record only a digest of the v2-redacted value, never a digest of raw text."""
+        if self._loss is not None:
+            return
+        _, size = _prefix(text, TELEMETRY_RECORD_PREFIX_BYTES)
+        if size > TELEMETRY_RECORD_PREFIX_BYTES:
+            self.observe(disposition, None, incomplete="telemetry_record_budget")
+            return
+        self._put(_Digest(disposition, text, self._record_ordinal, time.time_ns(), size))
+        self._record_ordinal += 1
+
+    def _put(self, body: bytes | _Digest) -> None:
         with self._lock:
             if self._terminal is not None or self._loss is not None:
                 return
@@ -305,9 +346,9 @@ class AttemptOutput:
             "terminal": terminal, "pid": pid, "birth": _birth(pid), **detail,
         }, separators=(",", ":")).encode()
 
-    def _send(self, rows: list[bytes], terminal: str | None) -> str | None:
+    def _send(self, rows: list[bytes | _Digest], terminal: str | None) -> str | None:
         header = self._header(terminal, ordinal=self._ordinal)
-        frame = encode_frame(FrameType.OUTPUT_BATCH, header + b"\n[" + b",".join(rows) + b"]")
+        frame = encode_frame(FrameType.OUTPUT_BATCH, header + b"\n[" + b",".join(row.encode() if isinstance(row, _Digest) else row for row in rows) + b"]")
         reason = self._exchange(frame)
         if reason is None:
             self._ordinal += 1
@@ -344,12 +385,12 @@ class AttemptOutput:
             return "receiver_unavailable"
         return None if kind is FrameType.COMPLETE else json.loads(result)["reason"]
 
-    def _take_batch(self) -> tuple[list[bytes], str | None, str | None] | None:
+    def _take_batch(self) -> tuple[list[bytes | _Digest], str | None, str | None] | None:
         with self._lock:
             if not self._pending and self._terminal is None:
                 self._worker = False
                 return None
-            rows: list[bytes] = []
+            rows: list[bytes | _Digest] = []
             size = 2
             while self._pending and size + len(self._pending[0]) + 1 <= _BATCH_BYTES + 2:
                 row = self._pending.popleft()
