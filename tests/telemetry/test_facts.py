@@ -1406,3 +1406,42 @@ with ConversationStore(home / 'sessions' / session) as store:
         assert 0 <= opening['start_offset'] < following['start_offset']
         anchors.append(opening['anchor_sequence'])
     assert anchors[0] < anchors[1]
+
+
+@pytest.mark.platform
+@pytest.mark.parametrize('delegated', [False, True])
+async def test_retained_session_grant_at_receiver(source_projection, tmp_path, delegated):
+    from zeta.core.abort import AbortSignal
+    from zeta.core.approval import ApprovalPolicy, ApprovalRequest
+    from zeta.core.store import ConversationStore
+    from zeta.protocol.types import ToolCall
+    from zeta.storage_format import advance
+    from zeta.tools._action_metadata import ApprovalBinding, ResolvedCapability
+
+    recorder, rows = source_projection
+    advance(tmp_path, expected_epoch=0)
+    target = tmp_path / 'grant.txt'
+    target.write_text('fixture')
+    with ConversationStore(tmp_path / 'approval-store', cwd=tmp_path) as store:
+        policy = ApprovalPolicy(store=store)
+        policy.capture_recorder = recorder
+        call = ToolCall('session-grant', 'demo', {})
+        policy.remember_allow(ApprovalRequest(call.id, call, subject=str(target.resolve())))
+        capability = ResolvedCapability('demo', None, True, 'target', str(target), ApprovalBinding.PATH, None)
+        key = ('child:1', call.id) if delegated else call.id
+        args = {'rule_cwd': str(tmp_path), 'target_cwd': lambda: str(tmp_path)}
+        grant = await policy.authorize_capability(call, capability, request_key=key, **args)
+        assert grant.decision.value == 'allow' and grant.execution.target == str(target.resolve())
+        assert await policy.prepare_request(store, call, capability, key=key, **args) is None
+        assert await policy.authorize_request(
+            store, call, capability, AbortSignal(), key=key, **args, persist_request=True,
+            execution_token=call.id, on_pending=None, on_resolved=None,
+            abort_or_winner=lambda: pytest.fail('already authorized'),
+        ) == 'allow'
+        assert policy.consume_execution_binding(call.id) is grant.execution
+        assert await store.approval_state(call.id) is None
+
+    row, = rows()
+    assert row['terminal_kind'] == 'authorized'
+    fact, = [r['scalar'] for r in row['records'] if r['subtype'] == 'session_grant']
+    assert (fact['binding'], fact['scope']) == ('path', 'scoped')
