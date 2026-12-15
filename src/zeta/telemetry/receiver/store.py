@@ -849,6 +849,11 @@ class Writer:
                 self._update_sql_meta(self._clock_ns())
                 self._capacity.sample("startup")
                 self._catch_up()
+                try:
+                    facts.startup(self._connection, self._home, SCHEMA_VERSION)
+                except (OSError, RuntimeError, ValueError, sqlite3.Error):
+                    self._counts.add(Kind.FACT, Outcome.FAILED, Reason.FACTS_INTERNAL_COMMIT_FAILED)
+                self._fact_capacity = self._capacity.snapshot()
             except BaseException: self._connection.close(); raise
         except BaseException as exc:  # noqa: BLE001 - start() re-raises it to the lifespan
             self._startup_error = exc; return
@@ -1003,6 +1008,12 @@ class Writer:
 
     def _maintain_capacity(self) -> None:
         snap = self._capacity.snapshot()
+        if self._fact_capacity.capacity_state != snap.capacity_state:
+            try:
+                facts.capacity(self._connection, self._home, self._fact_capacity, snap)
+            except (OSError, RuntimeError, ValueError, sqlite3.Error):
+                self._counts.add(Kind.FACT, Outcome.FAILED, Reason.FACTS_INTERNAL_COMMIT_FAILED)
+            self._fact_capacity = snap
         if snap.capacity_state == CapacityState.AVAILABLE:
             self._reclaim_wake.clear()
             self._reclaim_pending_blobs.clear()

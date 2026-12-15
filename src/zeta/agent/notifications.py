@@ -22,6 +22,8 @@ from ..protocol.types import (
     TextContent,
 )
 from ..telemetry import SpanHandle
+from ..telemetry.fact_versions import decision
+from ..telemetry.facts import Decision, Kind, LinkFact
 from .pending_delivery import (
     DeliveryPublications,
     StepDeliveryFlow,
@@ -65,6 +67,10 @@ class AgentNotificationMixin:
         )
         self.step_delivery = flow
 
+    def _delivery_fact(self, trigger: Decision, notification_id: str | None = None) -> None:
+        decision(getattr(self, 'capture_recorder', None), Kind.NOTIFICATION, trigger,
+                 link=LinkFact('notification', notification_id) if notification_id is not None else None)
+
     def _delivery_publication_events(
         self, publications: object
     ) -> tuple[StreamEvent, ...]:
@@ -85,6 +91,8 @@ class AgentNotificationMixin:
             )
             for notification in publications.notifications
         ]
+        for notification in publications.notifications:
+            self._delivery_fact(Decision.PUBLISH, notification.id)
         prompt = publications.delivered_prompt
         if prompt is not None and self.agent_instance_id is not None:
             events.append(
@@ -109,6 +117,8 @@ class AgentNotificationMixin:
                 inbox_delivery.update(entry.data.get("message_ids", ()))
         publications = await flow.acknowledge_active()
         self._delivering_prompt_id = None
+        for notification in publications.notifications:
+            self._delivery_fact(Decision.ACKNOWLEDGE, notification.id)
         return publications
 
     def _on_step_delivery_edge(self, _source: str) -> None:
@@ -376,9 +386,12 @@ class AgentNotificationMixin:
         if flow is None or not flow.has_pending_edge:
             return False
         self._notification_turn_scheduled = True
+        self._delivery_fact(Decision.SCHEDULE)
         return True
 
     def cancel_scheduled_notification_turn(self) -> None:
+        if self._notification_turn_scheduled:
+            self._delivery_fact(Decision.CANCEL)
         self._notification_turn_scheduled = False
 
     def schedule_notification_history_retry(self) -> None:

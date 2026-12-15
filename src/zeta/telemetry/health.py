@@ -51,6 +51,7 @@ class Reason(StrEnum):
     EXPORT_FAILED = "export_failed"
     STORE_FAILED = "store_failed"
     DISCONNECTED = "disconnected"
+    FACTS_INTERNAL_COMMIT_FAILED = "facts_internal_commit_failed"
     FACTS_EXPIRED_REPORT = "facts_expired_report"
     FACTS_EXPIRED_RECORD = "facts_expired_record"
     FACTS_IDEMPOTENCE_CONFLICT = "facts_idempotence_conflict"

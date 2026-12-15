@@ -80,6 +80,8 @@ class Decision(StrEnum):
     RECLAIM = 'reclaim'
     PUBLISH = 'publish'
     NOT_OBSERVABLE = 'not_observable'
+    ACKNOWLEDGE = 'acknowledge'
+    SCHEDULE = 'schedule'
 
 
 class Result(StrEnum):
@@ -225,7 +227,7 @@ _TYPES = {
 _TAGS = {cls: tag for tag, cls in _TYPES.items()}
 _HOME_KINDS = {Kind.RETENTION, Kind.RECLAIM, Kind.PUBLICATION, Kind.OWNER_TRANSITION}
 _HEX = re.compile('[0-9a-f]{32}')
-_KEY = re.compile('[a-zA-Z0-9_-]{1,100}')
+_KEY = re.compile('[a-zA-Z0-9_-]{1,128}')
 _DIGEST = re.compile('[0-9a-f]{64}')
 _VERSION = re.compile('[a-zA-Z0-9][a-zA-Z0-9_.+:-]{0,95}')
 
@@ -236,7 +238,7 @@ def number(value: object, maximum: int = 2**63 - 1) -> None:
 
 
 def token(value: object, pattern: re.Pattern = _KEY) -> None:
-    if not isinstance(value, str) or len(value) > 100 or not pattern.fullmatch(value):
+    if not isinstance(value, str) or len(value) > 128 or not pattern.fullmatch(value):
         raise ValueError('invalid fact identity')
 
 
@@ -292,7 +294,11 @@ def validate(fact: Scalar) -> None:
             elif dimension in _INTEGER_VERSIONS:
                 number(value)
             else:
-                token(value, _DIGEST if dimension in _DIGEST_VERSIONS else _VERSION)
+                if dimension is Dimension.MEDIA_TYPE:
+                    if value not in ('application/json', 'text/plain', 'text/event-stream'):
+                        raise ValueError('unknown media class')
+                else:
+                    token(value, _DIGEST if dimension in _DIGEST_VERSIONS else _VERSION)
         case LinkFact(kind, key):
             if kind not in ('call', 'attempt', 'predecessor', 'successor', 'tool', 'effect', 'child', 'notification', 'delivery', 'source', 'target'):
                 raise ValueError('unknown link')
@@ -343,6 +349,10 @@ def validate_member(kind: Kind, fact: Scalar, offset: int, started: int) -> None
             legal |= _APPROVAL
         if kind in {Kind.SESSION, Kind.TURN, Kind.RESTART}:
             legal |= {Decision.RESET, Decision.REPLAY, Decision.RESTART, Decision.RESUME}
+        if kind is Kind.NOTIFICATION:
+            legal |= {Decision.PUBLISH, Decision.ACKNOWLEDGE, Decision.SCHEDULE}
+        if kind is Kind.RECLAIM:
+            legal.add(Decision.STALL)
         if kind in _HOME_KINDS:
             legal |= {Decision.DELETE, Decision.RECLAIM, Decision.RESUME, Decision.PUBLISH}
         if fact.trigger not in legal:

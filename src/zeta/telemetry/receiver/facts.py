@@ -3,14 +3,22 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
+import time
 from collections.abc import Callable
+from functools import lru_cache
 from pathlib import Path
+from uuid import uuid4
 
 from ..capture_control import ControlRefused
 from ..facts import (
     MAX_OPERATION_BYTES,
+    Anchor,
     Batch,
+    Decision,
+    DecisionFact,
+    Dimension,
     FactOwner,
     Kind,
     Operation,
@@ -18,6 +26,8 @@ from ..facts import (
     OwnerTransitionSpec,
     Record,
     Result,
+    Scalar,
+    VersionFact,
     canonical,
     scalar,
     validate_member,
@@ -249,21 +259,21 @@ def page(db: sqlite3.Connection, owner: FactOwner, after: tuple[int, str], limit
     return list(operations.values())
 
 
-def receiver_anchor():
-    import os
-    import time
-    from dataclasses import replace
-
+@lru_cache(maxsize=1)
+def _receiver_anchor(pid: int) -> Anchor:
     from ..attempt_output import _birth
-    from ..operation import _anchor
 
-    a = _anchor(os.getpid())
-    return replace(a, process_kind='receiver', birth=_birth(a.pid)), time.monotonic_ns() - a.monotonic_ns
+    wall, monotonic = time.time_ns(), time.monotonic_ns()
+    return Anchor(uuid4().hex, pid, _birth(pid), wall, monotonic, 'receiver')
+
+
+def receiver_anchor() -> tuple[Anchor, int]:
+    anchor = _receiver_anchor(os.getpid())
+    return anchor, time.monotonic_ns() - anchor.monotonic_ns
 
 
 def owner_transition(db: sqlite3.Connection, home: Path, subject: SessionOwner, current: SessionOwner | None) -> None:
     """Project a stale owner observation in the caller's purge transaction."""
-    import time
     from hashlib import sha256
 
     try:
@@ -317,3 +327,39 @@ def sweep(db: sqlite3.Connection, home: Path, after: int) -> int | None:
             if actor is None or actor.zombie or actor.birth != birth:
                 db.execute("UPDATE fact_operations SET completeness='process_loss' WHERE operation_id=?", (operation,))
     return rows[-1][0] if rows else None
+
+
+def internal(db: sqlite3.Connection, home: Path, kind: Kind, facts: tuple[Scalar, ...]) -> None:
+    """Write a finite receiver observation on the same writer as external batches."""
+    try:
+        owner = HomeOwner(_read_home_id(home / 'telemetry' / 'home-id'))
+    except FileNotFoundError:
+        return  # The home has not enabled a receiver identity.
+    anchor, offset = receiver_anchor()
+    operation_id = uuid4().hex
+    with db:
+        db.execute('BEGIN IMMEDIATE')
+        for ordinal, fact in enumerate((Operation(kind), *facts, OperationOutcome(kind, Result.SUCCESS))):
+            _insert(db, Batch(owner, operation_id, anchor, offset, Record(ordinal, offset, fact)), home, 0)
+
+
+def startup(db: sqlite3.Connection, home: Path, schema_version: int) -> None:
+    internal(db, home, Kind.RESTART, (
+        VersionFact(Dimension.FACT_SCHEMA, 1),
+        VersionFact(Dimension.TELEMETRY_SCHEMA, schema_version),
+        VersionFact(Dimension.PAGE_SIZE, db.execute('PRAGMA page_size').fetchone()[0]),
+    ))
+
+
+def capacity(db: sqlite3.Connection, home: Path, before, after) -> None:
+    from ..health import CapacityState
+
+    if before.capacity_state == after.capacity_state:
+        return
+    trigger = {
+        CapacityState.REFUSING: Decision.CAPACITY_REFUSED,
+        CapacityState.RECLAIMING: Decision.RECLAIM,
+        CapacityState.RECLAIM_STALLED: Decision.STALL,
+        CapacityState.AVAILABLE: Decision.RESUME,
+    }[after.capacity_state]
+    internal(db, home, Kind.RECLAIM, (DecisionFact(trigger, before.used_bytes, after.used_bytes),))

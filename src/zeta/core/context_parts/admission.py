@@ -14,6 +14,8 @@ from ...protocol.types import (
     StreamEvent,
     StreamEventType,
 )
+from ...telemetry.fact_versions import decision
+from ...telemetry.facts import Decision, Kind, Result
 from ...telemetry.final_body import current_logical_call, logical_call_scope
 from ...telemetry.owner import SessionOwner
 
@@ -90,7 +92,12 @@ class SessionRequestAdmission:
         estimated_tokens = await asyncio.to_thread(
             self._estimate, final_messages, final_tools
         )
-        if estimated_tokens > token_budget:
+        refused = estimated_tokens > token_budget
+        decision(self.capture_recorder, Kind.CONTEXT,
+                 Decision.BUDGET_REFUSED if refused else Decision.ACCEPTED,
+                 result=Result.REFUSED if refused else Result.SUCCESS,
+                 before=estimated_tokens, after=token_budget)
+        if refused:
             raise RequestBudgetExceeded(
                 "provider request exceeds the current context window "
                 f"({estimated_tokens} of {token_budget} tokens)"

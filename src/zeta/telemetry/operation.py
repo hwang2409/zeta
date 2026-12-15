@@ -157,11 +157,14 @@ class OperationHandle:
                 self._received = record.ordinal
                 return
             sender_for(self._home).count(reason)
-            if reason == 'receiver_unavailable' and (record.ordinal == 0 or isinstance(record.fact, OperationOutcome)):
-                # No later task is guaranteed. Submit only uncertainty, not a guessed terminal.
-                self._send(replace(batch, record=None, uncertain=Uncertain(
+            if reason == 'receiver_unavailable':
+                # A second exchange reports uncertainty, never a guessed record. If this
+                # receipt is lost too, the next task covers the same range idempotently.
+                report = replace(batch, record=None, uncertain=Uncertain(
                     self._received + 1, record.ordinal, record.offset_ns,
-                )))
+                ))
+                if self._send(report) is None and record.ordinal:
+                    self._received = record.ordinal
         except (OSError, RuntimeError, ValueError, TypeError, KeyError):
             sender_for(self._home).count('content_invalid')
         if not record.ordinal:

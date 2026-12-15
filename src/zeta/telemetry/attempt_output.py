@@ -33,6 +33,7 @@ from .spool import CAPTURE_SOCKET_NAME
 
 if TYPE_CHECKING:
     from ..core.checkpoints import ConversationEntry
+    from .operation import OperationHandle
 
 TELEMETRY_RECORD_PREFIX_BYTES = 64 * 1024
 _BATCH_BYTES = 2 * TELEMETRY_RECORD_PREFIX_BYTES
@@ -153,6 +154,7 @@ class AttemptOutput:
                  socket_path: Path | None, on_unavailable: Callable[[], None] | None, *,
                  activity: bool = False) -> None:
         self._activity = activity
+        self._operation: OperationHandle | None = None
         self._admitted = _ACTIVE.acquire(blocking=False)
         self._on_unavailable = on_unavailable or outage_counter(home)
         self._home = home
@@ -350,6 +352,9 @@ class AttemptOutput:
         self._scalar_count = 0
         self._channel_overflow = False
 
+    def observe_operation(self, operation: OperationHandle) -> None:
+        self._operation = operation
+
     def finish(self, terminal: str) -> None:
         if self._terminal is not None:
             return
@@ -357,6 +362,13 @@ class AttemptOutput:
             self.reject_record()
             self.discard()
             return
+        if self._operation is not None:
+            from .facts import Kind, OperationOutcome, Result
+
+            result = {'success': Result.SUCCESS, 'cancelled': Result.CANCELLED,
+                      'refused': Result.REFUSED}.get(terminal, Result.FAILED)
+            self._operation.finish(OperationOutcome(Kind.ATTEMPT, result))
+            self._operation = None
         self.close_scalar()
         with self._lock:
             self._terminal = terminal

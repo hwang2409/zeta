@@ -12,6 +12,15 @@ from pathlib import Path
 from .attempt_output import AttemptOutput, outage_counter
 from .capture_client import BytesBodyRef, CaptureFacts
 from .effects import EffectHandle, EffectLink, EffectSpec
+from .facts import (
+    Decision,
+    DecisionFact,
+    Dimension,
+    Kind,
+    LinkFact,
+    Operation,
+    VersionFact,
+)
 from .recorder import ObservationRecorder
 
 _PROCESS_GENERATION = secrets.token_hex(16)
@@ -203,7 +212,17 @@ def observe_final_body(
                 attempt_id, facts, socket_path=active.socket_path, on_unavailable=on_unavailable,
             )
             active.output = output
+            operation = active.recorder.begin_operation(Operation(Kind.ATTEMPT), socket_path=active.socket_path)
+            output.observe_operation(operation)
+            operation.link(LinkFact('call', active.group_id))
+            operation.link(LinkFact('attempt', attempt_id))
+            operation.version(VersionFact(Dimension.ENDPOINT, facts.endpoint_class))
+            operation.version(VersionFact(Dimension.SERIALIZER, facts.serializer_version))
+            operation.version(VersionFact(Dimension.METHOD, facts.method))
+            operation.version(VersionFact(Dimension.MEDIA_TYPE, facts.media_type))
             if previous is not None:
+                operation.link(LinkFact('predecessor', previous))
+                operation.decision(DecisionFact(Decision.REPLAY))
                 output.observe("replay", {"previous_attempt": previous, "assistant_reset": reset})
             return output
     except Exception:  # noqa: BLE001 - capture must not alter provider sends

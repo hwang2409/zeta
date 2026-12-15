@@ -56,9 +56,9 @@ class ObservationRecorder:
         owner_scope(owner)
         return cls(home, owner)
 
-    def begin_operation(self, spec: OperationSpec) -> OperationHandle:
+    def begin_operation(self, spec: OperationSpec, *, socket_path: Path | None = None) -> OperationHandle:
         """Offer a bounded operation under this recorder's immutable owner."""
-        return OperationHandle(self._home, self._owner, spec)
+        return OperationHandle(self._home, self._owner, spec, socket_path)
 
     @staticmethod
     def begin_home_operation(home: Path, spec: OperationSpec) -> OperationHandle:

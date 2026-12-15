@@ -14,7 +14,7 @@ from zeta.telemetry.receiver.reader import iter_operations
 @pytest.fixture
 def operation(tmp_path):
     telemetry = tmp_path / 'telemetry'
-    telemetry.mkdir()
+    telemetry.mkdir(mode=0o700)
     (telemetry / 'home-id').write_text('a' * 32 + '\n')
     path = telemetry / 'telemetry.sqlite3'
     store.open_database(path)
@@ -85,3 +85,47 @@ def test_home_owner_cannot_open_model_operation(operation):
     with pytest.raises(store.control.ControlRefused, match='content_invalid'):
         commit(db, home, replace(opening, owner=HomeOwner('a' * 32)))
     assert db.execute('SELECT count(*) FROM fact_operations').fetchone()[0] == 0
+
+
+@pytest.mark.platform
+@pytest.mark.parametrize('fault_stage', ['before_fact_commit', 'after_fact_commit_before_ack'])
+def test_lost_ack_orders_queued_facts_after_receiver_receipt(operation, fault_stage):
+    from tests.support.owned import hang_guard
+
+    from tests.support.sockets import short_socket_path
+    from zeta.telemetry.attempt_output import _WRITER
+    from zeta.telemetry.receiver.capture import CaptureServer
+    from zeta.telemetry.recorder import ObservationRecorder
+
+    home, _, opening = operation
+    path = home / 'telemetry'
+    socket_path = short_socket_path(home, 'facts')
+    committed_openings = 0
+    sent_fault = False
+
+    def fault(stage, _payload):
+        nonlocal committed_openings, sent_fault
+        if stage == fault_stage:
+            committed_openings += 1
+            if committed_openings == 2:
+                sent_fault = True
+                raise EOFError('dropped receipt')
+
+    writer = store.Writer(path / 'telemetry.sqlite3')
+    writer.start()
+    server = CaptureServer(path, writer, home=home, socket_path=socket_path, fault_hook=fault)
+    try:
+        server.start()
+        recorder = ObservationRecorder.for_owner(home, opening.owner)
+        handle = recorder.begin_operation(facts.Operation(facts.Kind.MODEL), socket_path=socket_path)
+        handle.decision(facts.DecisionFact(facts.Decision.RETRY))
+        handle.finish(facts.OperationOutcome(facts.Kind.MODEL, facts.Result.SUCCESS))
+        _WRITER.submit(lambda: None).result(timeout=hang_guard(10))
+        assert sent_fault
+        page, = iter_operations(home, opening.owner)
+        middle = 'decision' if fault_stage == 'after_fact_commit_before_ack' else 'loss'
+        assert [row['record_kind'] for row in page['records']] == ['open', middle, 'terminal']
+        assert page['terminal_kind'] == 'success'
+    finally:
+        server.close()
+        writer.close()

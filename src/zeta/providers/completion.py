@@ -29,6 +29,8 @@ from ..protocol.types import (
     ToolUseContent,
 )
 from ..runtime._async_close import is_control_exception, merge_exception
+from ..telemetry.fact_versions import decision
+from ..telemetry.facts import Decision, Kind, LinkFact, Result
 from ..telemetry.final_body import current_logical_call, use_logical_call
 from .must_complete_close import (
     DeadlineClock,
@@ -718,6 +720,7 @@ class CompletionRun(AsyncIterator[StreamEvent]):
                 if isinstance(error, asyncio.CancelledError):
                     # the canceller owns the outcome: the finish gate's timeout_at
                     # turns its own cancel into TimeoutError, an outside cancel stays
+                    self._fact(Decision.CANCEL, result=Result.CANCELLED)
                     await self._finish_attempt(error)
                     self._closed = True
                     raise
@@ -765,6 +768,10 @@ class CompletionRun(AsyncIterator[StreamEvent]):
                 self._closed = True
             return event
 
+    def _fact(self, trigger: Decision, *, result: Result = Result.SUCCESS) -> None:
+        if (call := self._logical_call) is not None:
+            decision(call.recorder, Kind.MODEL, trigger, result=result, link=LinkFact('call', call.group_id))
+
     def _open_attempt(self) -> bool:
         now = self._clock.now()
         if not self._control.budget.start_attempt(
@@ -772,6 +779,7 @@ class CompletionRun(AsyncIterator[StreamEvent]):
             now,
             is_rate_limit_hold=self._rate_limit_hold,
         ):
+            self._fact(Decision.RETRY_EXHAUSTED, result=Result.REFUSED)
             return False
         self._rate_limit_hold = False
         self._attempt_salvaged = False
@@ -938,6 +946,7 @@ class CompletionRun(AsyncIterator[StreamEvent]):
                         max(0, self._control.budget.attempts - 1),
                     )
             return False
+        self._fact(Decision.HOLD if plan.is_rate_limit_hold else Decision.STALL if plan.is_stall else Decision.RETRY)
         notice = self._retry_notice(plan, error)
         if self._retry_usage is not None:
             notice.data["usage"] = self._retry_usage
@@ -959,6 +968,7 @@ class CompletionRun(AsyncIterator[StreamEvent]):
         if self._emitted:
             if self._logical_call is not None:
                 self._logical_call.note_assistant_reset()
+                self._fact(Decision.RESET)
             self._pending.append(StreamEvent(StreamEventType.ASSISTANT_RESET))
             self._emitted = False
 
@@ -988,13 +998,16 @@ class CompletionRun(AsyncIterator[StreamEvent]):
             if account != initial[1]:
                 # this adapter belongs to the old account; the caller redispatches
                 self._closed = True
+                self._fact(Decision.ACCOUNT_SWITCH)
                 raise ProviderAccountSwitched("session account changed during rate-limit hold")
             if credential != initial[0]:
                 # a re-login replaces any token this run refreshed before the hold
                 self._token = None
                 self._refreshed = False
+                self._fact(Decision.RESUME)
                 return
             remaining -= step
+        self._fact(Decision.HOLD_OUTWAITED)
 
     async def _wait_step(self, delay: float) -> None:
         await self._await_step(

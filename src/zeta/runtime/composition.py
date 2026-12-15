@@ -36,8 +36,10 @@ from ..providers.completion import CompletionRetryBudget
 from ..providers.rate_limit_hold import credential_fingerprint
 from ..skills import SkillCatalog
 from ..skills.agent_catalog import AgentCatalog
-from ..storage_format import open_writer
+from ..storage_format import WRITER_EPOCH, open_writer
 from ..telemetry import Telemetry
+from ..telemetry.fact_versions import artifact, versions
+from ..telemetry.facts import Dimension, Kind, VersionFact
 from ..telemetry.recorder import ObservationRecorder
 from ..tools._shared import tool_process_record
 from ..tools._shared.user_discovery import ExternalToolDiscovery, apply_external_tools
@@ -540,6 +542,29 @@ def compose_runtime(
             ),
         )
         cleanup.pop_all()
+        if capture_recorder is not None:
+            values = [
+                VersionFact(Dimension.WRITER_EPOCH, WRITER_EPOCH),
+                VersionFact(Dimension.PROVIDER, provider),
+                VersionFact(Dimension.MODEL, selected_model) if selected_model else
+                VersionFact(Dimension.MODEL, reason='unavailable'),
+                artifact(Dimension.BEHAVIOR, {
+                    'token_budget': effective_budget, 'stall_seconds': config.stream_stall_seconds,
+                    'stall_retries': config.stream_stall_retries, 'approvals': config.enforce_approvals,
+                    'max_child_depth': config.agents_max_depth, 'external_tools': config.allow_external_tools,
+                }),
+                artifact(Dimension.TOOL_SCHEMA, loop.tool_schemas),
+                artifact(Dimension.TOOL_REGISTRY, tuple(schema.get('name') for schema in loop.tool_schemas)),
+                artifact(Dimension.SKILL_CATALOG, skill_catalog.to_snapshot()),
+                artifact(Dimension.INSTRUCTION, dict(project_context.prompt_components)) if project_context.prompt_components else
+                VersionFact(Dimension.INSTRUCTION, reason='legacy_unowned_prompt'),
+            ]
+            # Composition owns the selected profile, not a fresh catalog lookup.
+            profile = next((entry for entry in agent_catalog.to_snapshot()
+                            if entry.get('name') == loop.agent_profile), None)
+            values.append(artifact(Dimension.PROFILE, profile) if profile is not None else
+                          VersionFact(Dimension.PROFILE, reason='unavailable'))
+            versions(capture_recorder, Kind.RESTART if resuming else Kind.SESSION, values)
         return composition
 
 

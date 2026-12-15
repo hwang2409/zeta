@@ -56,6 +56,8 @@ from ..compaction import (
 from ..protocol.tool_batches import interrupted_tool_result, repair_tool_batches
 from ..protocol.usage import TOKEN_USAGE_KEYS
 from ..telemetry import SpanHandle, Telemetry
+from ..telemetry.fact_versions import decision
+from ..telemetry.facts import Decision, DecisionFact, Kind, Operation, OperationOutcome, Result
 from ..telemetry.recorder import ObservationRecorder
 from ..protocol.types import (
     ASSISTANT_RESPONSE_COMPLETED,
@@ -838,6 +840,15 @@ class ContextAssembler(ContextMarkerMixin):
             not item.fixed and index != latest_user
             for index, item in enumerate(items[:boundary])
         )
+        recorder = self.capture_recorder
+        if recorder is not None:
+            op = recorder.begin_operation(Operation(Kind.CONTEXT))
+            op.decision(DecisionFact(Decision.INCLUDED, len(branch), len(items)))
+            op.decision(DecisionFact(Decision.COMPACTION_REQUIRED if should_compact else Decision.COMPACTION_SKIPPED,
+                                     total_tokens, assembly_budget))
+            if adaptive_tail:
+                op.decision(DecisionFact(Decision.TAIL_TRUNCATED, after=committed_tokens))
+            op.finish(OperationOutcome(Kind.CONTEXT, Result.SUCCESS))
         return _AssemblyPreparation(
             items,
             result_seqs,
@@ -1279,7 +1290,13 @@ class ContextAssembler(ContextMarkerMixin):
         truncated = truncate_tool_results(
             messages, budget, result_seqs, self.token_counter
         )
-        return None if truncated is None else self._save(truncated, False)
+        if truncated is None:
+            return None
+        context = self._save(truncated, False)
+        if truncated != messages:
+            decision(self.capture_recorder, Kind.CONTEXT, Decision.TOOL_RESULT_TRUNCATED,
+                     after=context.token_count)
+        return context
 
     def _raise_over_budget(
         self, committed_tokens: int, budget: int, overflow: str

@@ -6,6 +6,8 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from .facts import (
+    Decision,
+    DecisionFact,
     Dimension,
     Kind,
     LinkFact,
@@ -38,3 +40,14 @@ def publication(home: Path, spec: Operation, *, target: str | None = None) -> No
     if target is not None:
         op.link(LinkFact('target', target))
     op.finish(OperationOutcome(Kind.PUBLICATION, Result.SUCCESS))
+
+
+def decision(recorder: ObservationRecorder | None, kind: Kind, trigger: Decision,
+             *, result: Result = Result.SUCCESS, before: int | None = None,
+             after: int | None = None, link: LinkFact | None = None) -> None:
+    if recorder is not None:
+        op = recorder.begin_operation(Operation(kind))
+        if link is not None:
+            op.link(link)
+        op.decision(DecisionFact(trigger, before, after))
+        op.finish(OperationOutcome(kind, result))

@@ -117,6 +117,7 @@ from .protocol.types import (
     ToolUseContent,
     flatten_tool_content,
 )
+from .telemetry.facts import Kind, Operation, OperationOutcome, PhaseFact, Result
 from .telemetry.final_body import current_logical_call, logical_call_scope
 from .telemetry.recorder import ObservationRecorder
 
@@ -636,6 +637,9 @@ class CompactionPolicy:
             prompt,
         ]
 
+        operation = (self.capture_recorder.begin_operation(Operation(Kind.SUMMARY))
+                     if self.capture_recorder is not None else None)
+        started = operation.offset_ns() if operation is not None else 0
         partial: list[ContentBlock] = []
         completed: Message | None = None
         summary_usage: dict[str, Any] = {}
@@ -735,7 +739,12 @@ class CompactionPolicy:
                     failure.status_code = getattr(exc, "status_code", None)
                     raise failure from exc
                 raise SummaryCompletionError("summary completion failed", provider_error=provider_error) from exc
-        except BaseException:
+        except BaseException as exc:
+            if operation is not None:
+                result = (Result.CANCELLED if isinstance(exc, asyncio.CancelledError) else
+                          Result.REFUSED if isinstance(exc, RequestBudgetExceeded) else Result.FAILED)
+                operation.phase(PhaseFact('execute', started, operation.offset_ns()))
+                operation.finish(OperationOutcome(Kind.SUMMARY, result))
             close = getattr(completion, "aclose", None)
             if close is not None:
                 try:
@@ -767,6 +776,9 @@ class CompactionPolicy:
             if inspect.isawaitable(success_result):
                 # test-contract: seam caller owns the compaction callback
                 await success_result
+        if operation is not None:
+            operation.phase(PhaseFact('execute', started, operation.offset_ns()))
+            operation.finish(OperationOutcome(Kind.SUMMARY, Result.SUCCESS, len(summary)))
         return summary
 
     @staticmethod
