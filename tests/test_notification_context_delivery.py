@@ -8,10 +8,12 @@ from pathlib import Path
 import pytest
 from rich.console import Console
 
+import zeta.providers.completion as completion_module
 from tests.support.fake_backend import FakeBackend, ScriptedTurn
 from tests.support.notification_fixtures import notification_payloads
 from tests.support.owned import await_or_fail
 from tests.support.replay_transport import connect_replay, negotiate, replay_server
+from tests.support.serve_contract import check_schema, validate_reply
 from tests.test_notification_context_registry import (
     TASK,
     _new_store,
@@ -30,10 +32,12 @@ from zeta.protocol.types import (
     Message,
     MessageOrigin,
     MessageRole,
+    StreamEvent,
     StreamEventType,
     TextContent,
     with_message_origin,
 )
+from zeta.providers.completion import owned_completion
 from zeta.runtime.loop import AgentLoop
 from zeta.skills import SkillCatalog
 from zeta.storage_format import StorageFormatError, advance, open_writer
@@ -100,14 +104,17 @@ async def test_exact_mixed_claim_survives_retry_restart_and_renders(tmp_path, re
         await _register(store, context={"data": marker, "label": "private label"})
         child = notification_payloads()["agent_completion"]
         if reverse:
-            await _notice(store)
-        await store.append_agent_notification_if_absent_async(child)
+            task_notice = await _notice(store)
+        unrelated = await _notice(store, "task-000000000002")
+        child_notice, _ = await store.append_agent_notification_if_absent_async(child)
         if not reverse:
-            await _notice(store)
+            task_notice = await _notice(store)
         flow = StepDeliveryFlow(store)
         claim = await flow.claim_request("idle_start")
         event = flow.announce_notification_context(claim)
         assert event is not None
+        assert claim.staged.notification_ids == ((task_notice.id, unrelated.id, child_notice.id) if reverse else
+                                                  (unrelated.id, child_notice.id, task_notice.id))
         first, second = [work, _params()["work"]][::(-1 if reverse else 1)]
         assert event.data == {"items": [
             {"correlation_key": "host-event", "work": first},
@@ -168,8 +175,6 @@ async def test_epoch_21_root_opens_and_writer_refuses_epoch_22(tmp_path: Path):
     finally:
         await asyncio.to_thread(store.close)
     await asyncio.to_thread(advance, tmp_path, expected_epoch=21, target_epoch=22)
-    with pytest.raises(StorageFormatError, match="newer than writer capability 21"):
-        await asyncio.to_thread(open_writer, tmp_path, capability=21)
     reopened = await asyncio.to_thread(ConversationStore, tmp_path / "sessions", session_id="root")
     try:
         staged = await _stage(reopened)
@@ -177,6 +182,8 @@ async def test_epoch_21_root_opens_and_writer_refuses_epoch_22(tmp_path: Path):
         assert claimed_event(staged.notification_message) is not None
     finally:
         await asyncio.to_thread(reopened.close)
+    with pytest.raises(StorageFormatError, match="newer than writer capability 21"):
+        await asyncio.to_thread(open_writer, tmp_path, capability=21)
 
 
 @pytest.mark.platform
@@ -192,7 +199,7 @@ async def test_serve_claim_precedes_refresh_and_is_negotiated(tmp_path, monkeypa
         for _ in range(3):
             clients.append(await connect_replay(server, "unix"))
         controller, observer, old = clients
-        await negotiate(controller, replay=False, protocol_version="1.2", extra=("notification_context_v1",))
+        await negotiate(controller, replay=False, protocol_version="1.2", extra=("notification_context_v1", "resume_attach"))
         session = (await controller.request(2, "new_session", {}))["result"]["session"]["session_id"]
         for client, features in ((observer, ("notification_context_v1", "session_history_backward")), (old, ())):
             await negotiate(client, observer=True, protocol_version="1.2", extra=features)
@@ -200,31 +207,36 @@ async def test_serve_claim_precedes_refresh_and_is_negotiated(tmp_path, monkeypa
             assert "result" in joined, joined
         runtime = server.controllers.attached().runtime
         store = runtime.opened.store
-        anchor = await store.append_message_async(with_message_origin(
-            Message(MessageRole.USER, [TextContent("history anchor")]), MessageOrigin.USER,
-        ))
         _task_catalog(store, [TASK])
         params = _params(session, context={"data": "private payload"})
         registered = await controller.request(3, "notification_context_register", params)
         assert registered["result"]["accepted"] is True
+        validate_reply("notification_context_register", params, registered)
         async def refresh():
             entered.set()
             await await_or_fail(release.wait(), what="release MCP refresh")
 
         # test-contract: seam observe the committed claim at the real pre-dispatch boundary.
         monkeypatch.setattr(runtime.loop, "_wait_for_pending_mcp_refreshes", refresh)
-        await runtime.loop.step_delivery.produce(NotificationInput(
+        await store.commit_delivery_input(NotificationInput(
             "task_exit", {"task_id": TASK, "headline": "finished", "exit_code": 0}, dedupe_key=TASK,
         ))
+        anchor = await store.append_message_async(with_message_origin(
+            Message(MessageRole.USER, [TextContent("history anchor")]), MessageOrigin.USER,
+        ))
+        runtime.loop.notify_background_persisted()
         assert (await controller.event("turn_start"))["session_id"] == session
         live = await controller.event("notification_context_claimed")
         observed = await observer.event("notification_context_claimed")
         expected = {"items": [{"correlation_key": "host-event", "work": params["work"]}]}
         assert live["data"] == observed["data"] == expected
         assert type(observed["seq"]) is int
+        check_schema(observed, "/events/notification_context_claimed/params")
         await await_or_fail(entered.wait(), what="MCP refresh after the claim")
         # test-contract: seam the recording backend proves no provider work has started.
         assert not backend.calls
+        attached = await controller.request(5, "resume", {"session_id": session})
+        assert attached["result"]["attached"] == "live_turn"
         for client in (observer, old):
             history = await client.request(5, "session_history", {"session_id": session})
             rows = history["result"]["messages"]
@@ -245,9 +257,24 @@ async def test_serve_claim_precedes_refresh_and_is_negotiated(tmp_path, monkeypa
         release.set()
         await controller.event("turn_end")
         assert len(backend.calls) == 1
+        assert [frame["params"] for frame in controller.wire_received
+                if frame.get("params", {}).get("event") == "notification_context_claimed"] == [live]
+        for index in range(3):
+            await store.append_message_async(Message(MessageRole.ASSISTANT, [TextContent(f"tail {index}")]))
+        assembler = ContextAssembler(store, token_budget=1000, retained_tail=1, token_counter=lambda _: 5)
+        compacted = await await_or_fail(assembler.assemble_context(force=True, bypass_eviction_hysteresis=True),
+                                          what="compact provider context")
+        assert compacted.compacted
+        assert not any(claimed_event(message) for message in compacted.messages)
+        compacted_history = (await observer.request(8, "session_history", {"session_id": session}))["result"]["messages"]
+        assert [item for item in compacted_history if item.get("event") == "notification_context_claimed"] == [row]
+        refused = await controller.request(8, "notification_context_register", {**params, "correlation_key": "other"})
+        assert refused["error"]["data"] == {"code": "notification_context_work_retired"}
         await store.append_message_fork_async(anchor.id)
         backwards = (await observer.request(7, "session_history", {"session_id": session, "before": None}))["result"]
         assert all(item.get("event") != "notification_context_claimed" for item in backwards["messages"])
+        forked = await _stage(store)
+        assert forked.notification_message is not None and claimed_event(forked.notification_message) is None
     finally:
         release.set()
         for client in clients:
@@ -273,93 +300,139 @@ def _claim_rows(store):
 
 @pytest.mark.platform
 @pytest.mark.asyncio
-@pytest.mark.parametrize("cut", ["stage", "mcp"])
-async def test_canceled_notification_wake_recovers_frozen_claim(tmp_path, monkeypatch, cut):
+@pytest.mark.parametrize("cut", ["before-stage", "after-stage", "after-event", "after-ack"])
+async def test_notification_wake_restart_matrix(tmp_path, monkeypatch, cut):
     store = await _new_store(tmp_path, epoch=22)
-    backend = FakeBackend([ScriptedTurn(content=[TextContent("recovered")])])
+    backend = FakeBackend([ScriptedTurn(content=[TextContent("first wake")])])
     loop = AgentLoop(backend, store, skill_catalog=SkillCatalog.empty(), skip_mcp_mount=True)
     entered, release = asyncio.Event(), asyncio.Event()
     events = []
     task = None
     try:
         _task_catalog(store, [TASK])
-        await _register(store)
+        first = await _register(store)
         notice = await _notice(store)
         stage = ConversationStore.stage_delivery_request
 
-        async def stop_after_commit(self, *args, **kwargs):
+        async def gate():
+            entered.set()
+            await await_or_fail(release.wait(), what=f"release {cut}")
+
+        async def held_stage(self, *args, **kwargs):
+            if cut == "before-stage":
+                await gate()
             result = await stage(self, *args, **kwargs)
-            if self is store:
-                entered.set()
-                await await_or_fail(release.wait(), what="release staged result")
+            if cut == "after-stage":
+                await gate()
             return result
 
-        async def stop_in_mcp():
-            entered.set()
-            await await_or_fail(release.wait(), what="release MCP setup")
+        if cut == "after-ack":
+            await await_or_fail(_collect_notification_wake(loop, events), what="consume and acknowledge notification")
+        else:
+            with monkeypatch.context() as patches:
+                if cut == "after-event":
+                    # test-contract: seam stop after publication, before MCP or provider work.
+                    patches.setattr(loop, "_ensure_mcp_servers", gate)
+                else:
+                    # test-contract: seam stop before submission or after the durable result.
+                    patches.setattr(ConversationStore, "stage_delivery_request", held_stage)
+                task = asyncio.create_task(_collect_notification_wake(loop, events))
+                await await_or_fail(entered.wait(), what=f"reach {cut}")
+                assert backend.calls == []
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await await_or_fail(task, what="settle canceled wake")
+        committed = [(ref.id, ref.seq) for ref in _claim_rows(store)]
+        assert len(committed) == int(cut != "before-stage")
+        assert len(_claim_events(events)) == int(cut in {"after-event", "after-ack"})
+        await await_or_fail(loop.close(), what="close first loop")
+        await asyncio.to_thread(store.close)
+        store = await asyncio.to_thread(ConversationStore, tmp_path / "sessions", session_id="root")
 
-        with monkeypatch.context() as patches:
-            # test-contract: seam hold only the result handoff or MCP, not the durable stage.
-            if cut == "stage":
-                # test-contract: seam delay the stage handoff after the real commit.
-                patches.setattr(ConversationStore, "stage_delivery_request", stop_after_commit)
-            else:
-                # test-contract: seam block MCP only after publication.
-                patches.setattr(loop, "_ensure_mcp_servers", stop_in_mcp)
-            task = asyncio.create_task(_collect_notification_wake(loop, events))
-            await await_or_fail(entered.wait(), what=f"reach {cut} cancellation point")
-            (committed,) = _claim_rows(store)
-            assert len(_claim_events(events)) == int(cut == "mcp")
-            task.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await await_or_fail(task, what="finish canceled wake")
-        frozen = await _stage(store)
-        assert frozen.notification_ids == (notice.id,)
-        assert frozen.notification_source == (committed.id, committed.seq)
+        class RetryBackend(FakeBackend):
+            @owned_completion
+            async def complete(self, messages, tool_schemas):
+                if not self.calls:
+                    self.calls.append((list(messages), list(tool_schemas)))
+                    yield StreamEvent(StreamEventType.MESSAGE_UPDATE, content=TextContent("partial"))
+                    return
+                self.calls.append((list(messages), list(tool_schemas)))
+                yield StreamEvent(
+                    StreamEventType.MESSAGE_END,
+                    message=Message(MessageRole.ASSISTANT, [TextContent("recovered")]),
+                )
+
+        monkeypatch.setattr(completion_module, "retry_wait_seconds", lambda *_: 0.0)
+        reopened_backend = RetryBackend([ScriptedTurn(), ScriptedTurn(content=[TextContent("recovered")])])
+        loop = AgentLoop(reopened_backend, store, skill_catalog=SkillCatalog.empty(), skip_mcp_mount=True)
+        assert await _register(store) == {**first, "duplicate": True}
+        assert await _register(store, correlation_key="different") == RegistrationRefusal(
+            "conflict" if cut == "before-stage" else "work_retired",
+        )
+        pending = store.agent_notifications()
+        assert [entry.id for entry in pending] == ([] if cut == "after-ack" else [notice.id])
+        assert (await _notice(store)).id == notice.id  # duplicate producer commit
+        assert [(ref.id, ref.seq) for ref in _claim_rows(store)] == committed
+        recovered = []
+        if cut == "after-ack":
+            assert not loop.schedule_notification_turn()
+        else:
+            await await_or_fail(_collect_notification_wake(loop, recovered), what="wake after reopening")
+        (source,) = _claim_rows(store)
+        if committed:
+            assert [(source.id, source.seq)] == committed
+        if cut == "after-ack":
+            assert not _claim_events(recovered) and not reopened_backend.calls
+        else:
+            (event,) = _claim_events(recovered)
+            message = project_entry(store.entry(source)).message
+            assert (event.row_seq, event.data) == (source.seq, claimed_event(message))
+            assert [item for messages, _ in reopened_backend.calls for item in messages if claimed_event(item)] == [message, message]
+            assert sum(event.type is StreamEventType.RETRY for event in recovered) == 1
+        assert not store.agent_notifications()
         assert await _register(store, correlation_key="different") == RegistrationRefusal("work_retired")
-        await await_or_fail(_collect_notification_wake(loop, events), what="recover canceled notification wake")
-        (event,) = _claim_events(events)
-        assert (event.row_seq, event.data) == (frozen.notification_source[1], claimed_event(frozen.notification_message))
-        # test-contract: seam record the actual provider suffix, not just the retry selector output.
-        assert [message for messages, _ in backend.calls for message in messages if claimed_event(message)] == [frozen.notification_message]
-        assert _claim_rows(store) == [committed]
     finally:
         release.set()
         if task is not None and not task.done():
             task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await await_or_fail(task, what="finish canceled wake")
-        await loop.close()
+        await await_or_fail(loop.close(), what="close notification loop")
         await asyncio.to_thread(store.close)
 
 
 @pytest.mark.platform
 @pytest.mark.asyncio
-async def test_full_request_schema_deferral_keeps_frozen_claim(tmp_path):
+async def test_full_request_schema_deferral_keeps_frozen_claim(tmp_path, monkeypatch):
     store = await _new_store(tmp_path, epoch=22)
+    backend = FakeBackend([ScriptedTurn(content=[TextContent("recovered")])])
+    loop = AgentLoop(backend, store, skill_catalog=SkillCatalog.empty(), skip_mcp_mount=True, token_budget=2000)
     try:
         _task_catalog(store, [TASK])
         await _register(store)
-        await _notice(store)
-        assembler = ContextAssembler(store, token_budget=2000)
-        flow = StepDeliveryFlow(store, context_assembler=assembler)
-        claim = await flow.claim_request("idle_start")
-        event = flow.announce_notification_context(claim)
-        assert event is not None
-        history = [Message(MessageRole.USER, [TextContent("foreground context")])]
-        assert (await flow.materialize_claim(claim, history)).overflow_message is None
-        schema = {"name": "tool", "description": "description " * 2000, "input_schema": {"type": "object"}}
-        assert (await flow.materialize_claim(claim, history, [schema])).overflow_message is not None
-        fallback = flow.defer_claim(claim, None)
-        assert fallback is not None
-        assert (await flow.materialize_claim(fallback, history)).messages == tuple(history)
-        flow.release_active()
-        recovered = await flow.claim_request("idle_start")
-        assert recovered.staged == claim.staged
-        assert claimed_event(recovered.staged.notification_message) == event.data
-        assert flow.announce_notification_context(recovered) is None
+        notice = await _notice(store)
+        schema = {"name": "tool", "description": "description " * 2500, "input_schema": {"type": "object"}}
+        refused = []
+        with monkeypatch.context() as patch:
+            # test-contract: seam supply the dispatch schema without replacing admission.
+            patch.setattr(loop, "_active_tool_schemas", lambda: [schema])
+            await await_or_fail(_collect_notification_wake(loop, refused), what="wake with oversized schema")
+        assert not backend.calls
+        (event,) = _claim_events(refused)
+        staged = await _stage(store)
+        assert staged.notification_ids == (notice.id,)
+        assert (event.row_seq, event.data) == (staged.notification_source[1], claimed_event(staged.notification_message))
         assert await _register(store, correlation_key="different") == RegistrationRefusal("work_retired")
+        with monkeypatch.context() as patch:
+            # test-contract: seam change only the schema to test reuse of the same stage.
+            patch.setattr(loop, "_active_tool_schemas", list)
+            await await_or_fail(_collect_notification_wake(loop, refused), what="recover with fitting schema")
+        assert len(backend.calls) == 1
+        assert [message for message in backend.calls[0][0] if claimed_event(message)] == [staged.notification_message]
+        assert _claim_events(refused) == [event]
+        assert not store.agent_notifications()
     finally:
+        await await_or_fail(loop.close(), what="close admission test loop")
         await asyncio.to_thread(store.close)
 
 

@@ -10,6 +10,7 @@ import pytest
 
 from tests.support.fake_backend import OfflineBackend
 from tests.support.owned import await_or_fail, hang_guard
+from tests.support.replay_transport import connect_replay, negotiate, replay_server
 from tests.support.serve_close import close_serve
 from tests.test_server import _connect, _request
 from zeta.agent._delivery_notifications import _select_notification_delivery
@@ -18,6 +19,7 @@ from zeta.core.store import notification_context as registry
 from zeta.protocol.types import Message, MessageRole, TextContent
 from zeta.server import ZetaServer
 from zeta.storage_format import StorageFormatError, advance, open_writer
+from zeta.tools._shared.process import BackgroundTaskRegistry
 
 FEATURE = "notification_context_v1"
 METHOD = "notification_context_register"
@@ -203,25 +205,176 @@ async def test_terminal_timing_uses_root_receipts_not_task_status(tmp_path, stat
         await asyncio.to_thread(store.close)
 
 
+@pytest.mark.platform
 @pytest.mark.asyncio
 async def test_two_controllers_serialize_and_child_identity_survives(tmp_path):
-    store = await _new_store(tmp_path)
+    await asyncio.to_thread(advance, tmp_path, expected_epoch=0, target_epoch=22)
+    server = replay_server(tmp_path, "unix", lambda *_: (OfflineBackend(), "offline"))
+    clients = []
     try:
-        work = {"kind": "child_run", "id": "root:1"}
-        assert await _register(store, work=work) == registry.RegistrationRefusal("work_not_found")
-        await store.append_child_run_started_async("root:1", None, None, "test child", "2026-12-15T00:00:00Z")
-        other = {"kind": "child_run", "id": "root:2"}
-        await store.append_child_run_started_async("root:2", None, None, "test child", "2026-12-15T00:00:00Z")
-        first, second = await await_or_fail(asyncio.gather(_register(store, work=work), _register(store, work=work)), what="exact concurrent retries")
-        assert sorted([first["duplicate"], second["duplicate"]]) == [False, True]
-        assert first["expires_at"] == second["expires_at"]
-        results = await await_or_fail(asyncio.gather(
-            _register(store, work=other, correlation_key="left"), _register(store, work=other, correlation_key="right"),
-        ), what="conflicting concurrent registrations")
-        assert sum(isinstance(result, dict) for result in results) == 1
-        assert registry.RegistrationRefusal("conflict") in results
-        assert len(_rows(store)) == 2
+        await await_or_fail(server.start(), what="start two-controller server")
+        async def connect():
+            client = await connect_replay(server, "unix")
+            clients.append(client)
+            hello = await negotiate(client, replay=False, protocol_version="1.2", extra=(FEATURE, "multi_controller"))
+            assert FEATURE in hello["result"]["capabilities"]["features"]
+            return client
+
+        left, right = await connect(), await connect()
+        session = (await left.request(2, "new_session", {}))["result"]["session"]["session_id"]
+        store = server.controllers.resident(session).runtime.opened.store
+        assert (await right.request(2, "resume", {"session_id": session}))["error"]["data"]["code"] == "session_controlled"
+        for index in (1, 2):
+            await store.append_child_run_started_async(f"{session}:{index}", None, None, "worker", "2026-12-15T00:00:00Z")
+        exact, conflict = [_params(session, work={"kind": "child_run", "id": f"{session}:{i}"}) for i in (1, 2)]
+        first = (await left.request(3, METHOD, exact))["result"]
+        assert first["duplicate"] is False
+        assert (await left.request(4, METHOD, conflict))["result"]["duplicate"] is False
+        assert "result" in await left.request(5, "new_session", {})
+        assert "result" in await right.request(3, "resume", {"session_id": session})
+        assert (await right.request(4, METHOD, exact))["result"] == {**first, "duplicate": True}
+        refused = await right.request(5, METHOD, {**conflict, "correlation_key": "other"})
+        assert refused["error"]["data"] == {"code": "notification_context_conflict"}
+        assert len(_rows(server.controllers.resident(session).runtime.opened.store)) == 2
     finally:
+        for client in clients:
+            await await_or_fail(client.close(), what="close controller")
+        await await_or_fail(server.close(), what="close two-controller server")
+
+
+@pytest.mark.platform
+@pytest.mark.asyncio
+@pytest.mark.parametrize("notify", [True, False], ids=["terminal-before-notice", "notifications-disabled"])
+async def test_real_task_terminal_is_not_root_retirement(tmp_path, notify):
+    store = await _new_store(tmp_path, epoch=22)
+    terminal, release, published = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def publish(item):
+        terminal.set()
+        await await_or_fail(release.wait(), what="release root notification publication")
+        await asyncio.to_thread(store.append_task_notification, task_id=item.task_id, command=item.command, exit_code=item.exit_code)
+        published.set()
+
+    tasks = None
+    try:
+        with open_writer(tmp_path) as lease:
+            tasks = BackgroundTaskRegistry(
+                session_dir=store.session_dir, directory_fd=store.directory_fd,
+                storage_lease=lease, notification_sink=publish,
+            )
+        task, _ = await await_or_fail(tasks.start("true", tmp_path, notify_on_exit=notify), what="start task")
+        if notify:
+            await await_or_fail(terminal.wait(), what="terminal task about to notify root")
+        else:
+            await await_or_fail(tasks.wait(task), what="task terminal persistence")
+        (record,) = json.loads((store.session_dir / "background_tasks.json").read_text())
+        assert record["task_id"] == task and record["running"] is False and record["exit_code"] == 0
+        assert not store.agent_notifications(pending_only=False)
+        assert (await _register(store, task=task))["duplicate"] is False
+        if notify:
+            release.set()
+            await await_or_fail(published.wait(), what="root notification committed")
+        staged = await store.stage_delivery_request(None, None, _select_notification_delivery)
+        if notify:
+            assert registry.claimed_event(staged.notification_message) == {"items": [{
+                "correlation_key": "host-event", "work": _params(task=task)["work"],
+            }]}
+        else:
+            assert staged.notification_message is None and not terminal.is_set()
+            # Simulate a row from a future writer using the existing fallback reader.
+            notice = await asyncio.to_thread(store.append_task_notification, task_id=task, command="true", exit_code=0)
+            path = store.path
+            await await_or_fail(tasks.close(), what="close disabled background task owner")
+            tasks = None
+            await asyncio.to_thread(store.close)
+            text = path.read_text()
+            assert text.count('"kind":"task_exited"') == 1
+            path.write_text(text.replace('"kind":"task_exited"', '"kind":"future_exit"'))
+            store = await asyncio.to_thread(ConversationStore, tmp_path / "sessions", session_id=ROOT)
+            staged = await store.stage_delivery_request(None, None, _select_notification_delivery)
+            assert staged.notification_ids == (notice.id,)
+            assert registry.claimed_event(staged.notification_message) is None
+            await store.acknowledge_staged_delivery(None, (notice.id,))
+        assert await _register(store, task=task, correlation_key="other") == registry.RegistrationRefusal(
+            "work_retired" if notify else "conflict",
+        )
+    finally:
+        release.set()
+        if tasks is not None:
+            await await_or_fail(tasks.close(), what="close background task owner")
+        await asyncio.to_thread(store.close)
+
+
+@pytest.mark.platform
+@pytest.mark.asyncio
+@pytest.mark.parametrize("race", ["register-first", "stage-first", "duplicate", "conflict"])
+async def test_competing_root_writes_are_serialized(tmp_path, monkeypatch, race):
+    store = await _new_store(tmp_path, epoch=22)
+    held, competing = asyncio.Event(), asyncio.Event()
+    release = threading.Event()
+    loop = asyncio.get_running_loop()
+    commands = []
+    try:
+        _task_catalog(store, [TASK])
+        notice = await asyncio.to_thread(store.append_task_notification, task_id=TASK, command="true", exit_code=0)
+        submit = store._commit_storage_command
+        submissions = 0
+
+        async def observed(command):
+            nonlocal submissions
+            submissions += 1
+            if submissions == 2:
+                competing.set()
+            return await submit(command)
+
+        def hold_first_write():
+            loop.call_soon_threadsafe(held.set)
+            assert release.wait(timeout=hang_guard())
+
+        async def stage():
+            return await store.stage_delivery_request(None, None, _select_notification_delivery)
+
+        with monkeypatch.context() as patch:
+            # test-contract: seam hold the first real writer until its competitor enters the store.
+            patch.setattr(store, "_before_committed_mutation", hold_first_write)
+            # test-contract: seam observe when the competing command reaches the write sequencer.
+            patch.setattr(store, "_commit_storage_command", observed)
+            async def register():
+                return await _register(store)
+
+            async def different():
+                return await _register(store, correlation_key="other")
+
+            operations = {
+                "register-first": (register, stage), "stage-first": (stage, register),
+                "duplicate": (register, register), "conflict": (register, different),
+            }[race]
+            commands.append(asyncio.create_task(operations[0]()))
+            await await_or_fail(held.wait(), what="first command in durable writer")
+            commands.append(asyncio.create_task(operations[1]()))
+            await await_or_fail(competing.wait(), what="competing root-store command")
+            release.set()
+            results = await await_or_fail(asyncio.gather(*commands), what="settle competing root writes")
+        if race in {"duplicate", "conflict"}:
+            first, second = results
+            assert first["duplicate"] is False and first["correlation_key"] == "host-event"
+            assert second == ({**first, "duplicate": True} if race == "duplicate" else registry.RegistrationRefusal("conflict"))
+            assert len(_rows(store)) == 1
+            return
+        result, staged = results if race == "register-first" else results[::-1]
+        assert staged.notification_ids == (notice.id,)
+        if race == "register-first":
+            assert result["duplicate"] is False
+            assert registry.claimed_event(staged.notification_message) == {"items": [{
+                "correlation_key": "host-event", "work": _params()["work"],
+            }]}
+        else:
+            assert result == registry.RegistrationRefusal("work_retired")
+            assert registry.claimed_event(staged.notification_message) is None
+        assert len(_rows(store)) == int(race == "register-first")
+    finally:
+        release.set()
+        await await_or_fail(asyncio.gather(*commands, return_exceptions=True), what="drain store commands")
         await asyncio.to_thread(store.close)
 
 
@@ -235,13 +388,14 @@ async def test_both_caps_expiry_and_epoch20_upgrade(tmp_path, monkeypatch):
     finally:
         await asyncio.to_thread(store.close)
     await asyncio.to_thread(advance, tmp_path, expected_epoch=20, target_epoch=21)
-    with pytest.raises(StorageFormatError, match="newer than writer capability 20"):
-        await asyncio.to_thread(open_writer, tmp_path, capability=20)
     store = await asyncio.to_thread(ConversationStore, tmp_path / "sessions", session_id=ROOT)
     now = NOW
     # test-contract: seam advances the registry clock without waiting out the TTL.
     monkeypatch.setattr(registry, "_now", lambda: now)
     try:
+        (old_row,) = store.branch_refs()
+        assert Message.from_dict(store.entry(old_row).data["message"]).content == [TextContent("existing epoch-20 session")]
+        assert not _rows(store)
         tasks = [f"task-{i:012x}" for i in range(258)]
         await asyncio.to_thread(_task_catalog, store, tasks)
         async with asyncio.timeout(hang_guard(60)):
@@ -257,6 +411,8 @@ async def test_both_caps_expiry_and_epoch20_upgrade(tmp_path, monkeypatch):
             assert (await _register(store, task=tasks[256], correlation_key="group-0"))["expires_at"] == "2026-12-22T00:01:00.000Z"
     finally:
         await asyncio.to_thread(store.close)
+    with pytest.raises(StorageFormatError, match="newer than writer capability 20"):
+        await asyncio.to_thread(open_writer, tmp_path, capability=20)
 
 
 @pytest.mark.platform
@@ -267,7 +423,7 @@ async def test_both_caps_expiry_and_epoch20_upgrade(tmp_path, monkeypatch):
     ("response", True, True), ("response", False, True),
 ])
 async def test_registration_fault_retries(tmp_path, monkeypatch, phase, cancel, committed):
-    store = await _new_store(tmp_path)
+    store = await _new_store(tmp_path, epoch=22)
     reached = asyncio.Event()
     release = threading.Event()
     loop = asyncio.get_running_loop()
@@ -308,8 +464,18 @@ async def test_registration_fault_retries(tmp_path, monkeypatch, phase, cancel, 
             with pytest.raises(asyncio.CancelledError if cancel else OSError):
                 await await_or_fail(task, what=f"settle {phase}")
         assert len(_rows(store)) == int(committed)
-        assert (await _register(store))["duplicate"] is committed
+        await asyncio.to_thread(store.close)
+        store = await asyncio.to_thread(ConversationStore, tmp_path / "sessions", session_id=ROOT)
+        retried = await _register(store)
+        assert retried["duplicate"] is committed
         assert len(_rows(store)) == 1
+        notice = await asyncio.to_thread(store.append_task_notification, task_id=TASK, command="true", exit_code=0)
+        staged = await store.stage_delivery_request(None, None, _select_notification_delivery)
+        assert staged.notification_ids == (notice.id,)
+        assert registry.claimed_event(staged.notification_message) == {"items": [{
+            "correlation_key": "host-event", "work": _params()["work"],
+        }]}
+        assert await _register(store) == {**retried, "duplicate": True}
     finally:
         release.set()
         if task is not None:
