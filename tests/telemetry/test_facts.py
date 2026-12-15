@@ -794,3 +794,50 @@ async def test_model_cancel_source_mirror(source_projection):
     assert [(record['subtype'], record['scalar']) for record in cancelled['records']
             if record['record_kind'] == 'link'] == [('call', {'kind': 'call', 'identity': 'cancel-model'})]
     assert [record['subtype'] for record in cancelled['records'] if record['record_kind'] == 'decision'] == ['cancel']
+
+
+@pytest.mark.platform
+@pytest.mark.asyncio
+async def test_notification_wake_publication_and_ack_at_receiver(source_projection):
+    from tests.support.fake_backend import FakeBackend, ScriptedTurn
+    from tests.test_agent import _task_exit_input
+    from zeta.core.store import ConversationStore
+    from zeta.protocol.types import MessageOrigin, StreamEventType, TextContent
+    from zeta.runtime.loop import AgentLoop
+    from zeta.skills import SkillCatalog
+    from zeta.storage_format import advance
+
+    recorder, rows = source_projection
+    advance(recorder.home, expected_epoch=0)
+    session_dir = recorder.home / 'sessions' / recorder.owner.source_session_id
+    with ConversationStore(session_dir) as conversation:
+        loop = AgentLoop(
+            FakeBackend([ScriptedTurn([TextContent('done')])]), conversation, max_turns=1,
+            agent_instance_id='root:1', skill_catalog=SkillCatalog.empty(), capture_recorder=recorder,
+        )
+        try:
+            result = await loop.step_delivery.produce(_task_exit_input('mirror-task'))
+            entry, = result.entries
+            assert loop.schedule_notification_turn()
+            assert not loop.schedule_notification_turn()
+            rows()
+            loop.cancel_scheduled_notification_turn()
+            loop.cancel_scheduled_notification_turn()
+            rows()
+            events = [event async for event in loop.run_turn('start', origin=MessageOrigin.USER)]
+            published, = [event for event in events if event.type is StreamEventType.AGENT_NOTIFICATION]
+            assert published.data['notification_id'] == entry.id
+            assert conversation.agent_notifications() == []
+        finally:
+            await loop.close()
+    observed = []
+    for row in rows():
+        if row['operation_kind'] == 'notification':
+            triggers = [record['subtype'] for record in row['records'] if record['record_kind'] == 'decision']
+            assert len(triggers) == 1, row
+            trigger, = triggers
+            links = [record['scalar'] for record in row['records'] if record['record_kind'] == 'link']
+            observed.append((trigger, links, row['terminal_kind']))
+    link = [{'kind': 'notification', 'identity': entry.id}]
+    assert observed == [('schedule', [], 'success'), ('cancel', [], 'success'),
+                        ('publish', link, 'success'), ('acknowledge', link, 'success')]
