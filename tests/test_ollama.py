@@ -1885,7 +1885,8 @@ async def test_ollama_rejects_malformed_thinking_before_events() -> None:
 @pytest.mark.platform
 @pytest.mark.asyncio
 @pytest.mark.parametrize('resuming', [False, True])
-async def test_runtime_composition_versions_at_receiver(tmp_path: Path, resuming: bool) -> None:
+@pytest.mark.parametrize('backend_fails', [False, True])
+async def test_runtime_composition_versions_at_receiver(tmp_path: Path, resuming: bool, backend_fails: bool) -> None:
     from tests.support.owned import hang_guard
     from tests.telemetry.test_capture_v2 import _capture_env
     from zeta.storage_format import advance, writer_epoch
@@ -1897,6 +1898,12 @@ async def test_runtime_composition_versions_at_receiver(tmp_path: Path, resuming
     with _capture_env(tmp_path, use_default_socket=True) as env:
         (env.telemetry_dir / 'home-id').write_text('a' * 32 + '\n')
 
+        class BackendConstructionFailed(RuntimeError):
+            pass
+
+        def refuse_backend(*args, **kwargs):
+            raise BackendConstructionFailed
+
         def compose():
             advance(env.home, expected_epoch=0)
             manager = SessionManager(env.home)
@@ -1904,16 +1911,33 @@ async def test_runtime_composition_versions_at_receiver(tmp_path: Path, resuming
                 opened = manager.create(provider='ollama', model=DEFAULT_OLLAMA_MODEL, cwd=tmp_path) if resuming else None
                 config = resolve(load_settings(home=env.home).settings, cli_provider='ollama',
                                  cli_model=None, cli_yolo=None, cli_token_budget=6000, default_provider='codex')
-                return compose_runtime(
-                    home=env.home, cwd=tmp_path, manager=manager, config=config, provider='ollama',
-                    model=DEFAULT_OLLAMA_MODEL, project_context=ProjectContext('system', ()),
-                    backend_builder=build_interactive_backend, opened=opened,
-                    skill_catalog=SkillCatalog.empty(), agent_catalog=AgentCatalog.empty(),
-                    telemetry=Telemetry(capture_home=env.home), auto_project=False,
-                ), config
+                try:
+                    return compose_runtime(
+                        home=env.home, cwd=tmp_path, manager=manager, config=config, provider='ollama',
+                        model=DEFAULT_OLLAMA_MODEL, project_context=ProjectContext('system', ()),
+                        backend_builder=refuse_backend if backend_fails else build_interactive_backend, opened=opened,
+                        skill_catalog=SkillCatalog.empty(), agent_catalog=AgentCatalog.empty(),
+                        telemetry=Telemetry(capture_home=env.home), auto_project=False,
+                    ), config
+                finally:
+                    if opened is not None and backend_fails:
+                        opened.store.close()
             finally:
                 manager._release_storage_lease()
 
+        if backend_fails:
+            from zeta.session_incarnation import current_owner
+
+            with pytest.raises(BackendConstructionFailed):
+                await asyncio.to_thread(compose)
+            await asyncio.to_thread(lambda: _WRITER.submit(lambda: None).result(hang_guard()))
+            owners = [current_owner(env.home, directory.name) for directory in (env.home / 'sessions').iterdir()
+                      if directory.is_dir() and directory.name != env.owner.source_session_id]
+            failed_owner, = owners
+            assert failed_owner is not None
+            assert not [row for row in iter_operations(env.home, failed_owner)
+                        if any(r['scalar'].get('dimension') == 'writer_epoch' for r in row['records'])]
+            return
         composition, config = await asyncio.to_thread(compose)
         try:
             loop = composition.loop
