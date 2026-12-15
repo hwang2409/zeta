@@ -302,7 +302,6 @@ class AgentNotificationMixin:
                         self.child_turn_control.abandon_completion()
                     self.store.retire_terminal_approval_executions()
                     self._viewed_delivery_binding = None
-                    self._local_delivery_binding = None
                     self._turn_active = False
                     self._delivering_prompt_id = None
                     flow = self.step_delivery
