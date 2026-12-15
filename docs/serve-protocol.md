@@ -1854,43 +1854,51 @@ a `steer`.
 Negotiate `delivery_tool_policy_v1` to use `delivery_tool_policy` on `send`
 and `steer`. The request is a closed object with at least one of `tools`
 (a list of exact capability IDs, where `[]` permits none) or `approval_mode`
-(`"ask"` or `"deny"`). An ID is `tool` or `tool(action)`, not a wildcard.
-IDs use ASCII letters, digits, `_`, `-`, `.`, and `:` and begin with a letter,
-digit, or `_`. Admission is independent of the private tool catalog.
+(`"ask"` or `"deny"`; `"base"` is output-only). An ID is `tool` or
+`tool(action)`, not a wildcard. Bare `tool` matches only the exact resolved
+actionless capability. `tool(action)` matches only that exact resolved action;
+bare `tool` never includes its current or future actions. IDs are case-sensitive
+ASCII tokens using letters, digits, `_`, `-`, `.`, and `:`, and begin with a
+letter, digit, or `_`. Admission is independent of the private tool catalog.
 
 The first policy must be on `send`. A policy-bearing `steer` may only narrow
 that active cause: it cannot widen either axis and must narrow at least one.
-A steer with no policy leaves the restriction unchanged. The overlay is
-always intersected with the private base. `ask` forces fresh approval for
-otherwise permitted calls that require approval; `deny` rejects those calls.
-Neither grants base-denied tools or changes no-approval tools.
+Omitting an axis on `send` leaves it at public base. Omitting an axis on
+`steer` preserves its current restriction; omitting the entire policy leaves
+both axes unchanged. The overlay is always intersected with the private base.
+`ask` forces fresh approval for otherwise permitted calls that require approval;
+`deny` rejects those calls. Neither grants base-denied tools or changes
+no-approval tools.
 
 Malformed, widening, equal, or first-activation steer policy returns
-`{"code":-32602,"message":"delivery tool policy is invalid or not a narrowing","data":{"code":"delivery_tool_policy_invalid"}}`.
+`{"code":-32602,"message":"invalid delivery_tool_policy"}`.
 No text or policy commits on rejection. Without negotiation the request
 field is an ordinary invalid parameter. Exact idempotent replay returns the
-original result without rechecking inventory and does not emit a second event.
+original accepted summary, not a later revision, without rechecking inventory
+or emitting a second event.
 
-A bound `send` or `steer` success adds the four-field summary to the existing
-result under `delivery_tool_policy`; `steer` does not add `session_id`:
+A bound `send` or `steer` success adds the summary to the existing result
+under `delivery_tool_policy`; `steer` does not add `session_id`:
 
 ```json
-{"active":true,"tools":"narrowed","approval_mode":"base","source":"local"}
+{"tools":"restricted","tool_count":2,"approval_mode":"base","revision":1}
 ```
 
-`tools` is `base` or `narrowed`; `approval_mode` is `base`, `ask`, or `deny`.
+`tools` is `base` or `restricted`; `approval_mode` is `base`, `ask`, or `deny`.
 `base` means the overlay leaves that axis unchanged, not what the private
-settings are. `status` and live child run views omit the summary when no
-restriction applies to the viewed session. `source` is `local` for the root
-cause and `root` for inherited child or deferred authority, including
-intersections. The TUI labels inherited state as `root policy`. A policy
-change emits `delivery_tool_policy_changed` with only the summary in `data`,
-after durable commit and publication to the live owner, before delivery.
-The accepted policy row supplies the matching history event; ordinary
-steers and duplicates do not add change events. Unnegotiated clients see no
-policy extension, but enforcement continues. No selector, count, digest,
-causal identity, private base, inventory, mount state, or stored bound is
-projected.
+settings are. `tool_count` is present exactly when `tools` is `restricted` and
+counts the distinct requested IDs in the cumulative allow-set, including zero
+for an empty set; it is not a count of available tools. `revision` is the
+positive integer revision of the causal restriction, starting at 1 and
+incrementing only on a policy change. `status` and live child run views omit
+the summary when no restriction applies to the viewed session. The TUI labels
+a child view's restriction as `root policy`, separately from child and parent
+activity. A policy change emits `delivery_tool_policy_changed` with only the
+summary in `data`, after durable commit and publication to the live owner,
+before delivery. The accepted policy row supplies the matching history event;
+ordinary steers and duplicates do not add change events. Unnegotiated clients
+see no policy extension, but enforcement continues. No selector, digest,
+causal identity, private base, inventory, mount state, or stored bound is projected.
 
 The restriction belongs to the causal delivery, not to the session settings.
 It cannot be removed from that cause. It follows retries, compaction, native
@@ -3714,7 +3722,7 @@ Error descriptors are:
 | `invalid_request` | `-32600` | none | invalid JSON-RPC request or duplicate handshake |
 | `method_not_found` | `-32601` | none | method or negotiated feature is not supported |
 | `invalid_params` | `-32602` | none | params have the wrong shape, value, or negotiated capability |
-| `delivery_tool_policy_invalid` | `-32602` | `delivery_tool_policy_invalid` | delivery tool policy is invalid or not a narrowing |
+| `delivery_tool_policy_invalid` | `-32602` | none | invalid delivery_tool_policy |
 | `session_tree_budget_conflict` | `-32005` | `session_tree_budget_conflict` | session tree budget limits are immutable |
 | `session_tree_budget_external_harness` | `-32004` | `session_tree_budget_external_harness` | external harness child refused: session tree usage budget is configured |
 | `session_tree_budget_enable_busy` | `-32004` | `session_tree_budget_enable_busy` | session tree is not idle |

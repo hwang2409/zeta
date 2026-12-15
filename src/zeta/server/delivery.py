@@ -18,7 +18,6 @@ from ..core.delivery_tool_policy import (
     PolicyError,
     PolicyRequest,
     PolicyRevision,
-    parse_policy_summary,
 )
 from ..core.store._client_delivery import (
     DeliveryDropReason,
@@ -92,7 +91,7 @@ class DeliveryRequests:
             control.event_source(control.runtime.session_id),
             EventDescriptor.DELIVERY_TOOL_POLICY_CHANGED,
             replay_row=RowFacts(seq=store.client_delivery_acceptance_seq(delivery_id)),
-            data=revision.overlay.summary(inherited=False),
+            data=revision.summary(),
         )
 
     # Each request runs as one completion that owns the request's session use:
@@ -185,8 +184,6 @@ class DeliveryRequests:
             "session_id": runtime.session_id,
         }
 
-        if policy is not None:
-            outcome["delivery_tool_policy"] = policy.overlay.summary(inherited=False)
         store = runtime.opened.store
         published_policy, canceled = await _commit_delivery(
             store, delivery_id, "send", "delivered", outcome,
@@ -197,7 +194,7 @@ class DeliveryRequests:
         binding = loop._background_owner.deferred_policies.register(published_policy) if published_policy is not None else None
         if published_policy is not None and binding is not None:
             self._published_policy = (control._turn_generation + 1, binding)
-            loop._viewed_delivery_binding = loop._local_delivery_binding = binding
+            loop._viewed_delivery_binding = binding
             self._publish_policy(store, delivery_id, published_policy)
         else:
             self._published_policy = None
@@ -217,7 +214,7 @@ class DeliveryRequests:
             start,
             canceled=canceled,
         )
-        return outcome
+        return _policy_result(outcome, published_policy, features)
 
     async def _send_images(
         self, params: dict[str, Any], features: frozenset[str]
@@ -369,8 +366,6 @@ class DeliveryRequests:
                 )
                 delivery_id = requested_delivery_id or secrets.token_hex(16)
                 outcome: dict[str, object] = {"accepted": True}
-                if policy is not None:
-                    outcome["delivery_tool_policy"] = policy.overlay.summary(inherited=False)
                 published_policy, canceled = await _commit_delivery(
                     runtime.opened.store, delivery_id, "steer", "queued", outcome,
                     accepted_message=message, policy=policy,
@@ -389,7 +384,7 @@ class DeliveryRequests:
             lambda: None,
             canceled=canceled,
         )
-        return _policy_result(outcome, features)
+        return _policy_result(outcome, published_policy, features)
 
     async def finalize_turn(
         self,
@@ -652,8 +647,8 @@ class DeliveryRequests:
                 )
             if delivery.status == "dropped":
                 outcome = {**delivery.outcome, "accepted": False, "duplicate": True, "status": "dropped"}
-                return _policy_result(outcome, features)
-            return _policy_result({**delivery.outcome, "duplicate": True}, features)
+                return _policy_result(outcome, delivery.delivery_tool_policy, features)
+            return _policy_result({**delivery.outcome, "duplicate": True}, delivery.delivery_tool_policy, features)
         outcome = store.client_delivery_outcome(delivery_id)
         if outcome is not None:
             raise ProtocolError(
@@ -712,14 +707,12 @@ def _policy_digest(
     return hashlib.sha256(json.dumps(material, sort_keys=True, separators=(",", ":")).encode("ascii")).hexdigest()
 
 
-def _policy_result(outcome: dict[str, object], features: frozenset[str]) -> dict[str, object]:
-    if _POLICY_FIELD not in outcome:
-        return outcome
+def _policy_result(
+    outcome: dict[str, object], revision: PolicyRevision | None, features: frozenset[str],
+) -> dict[str, object]:
     result = {key: value for key, value in outcome.items() if key != _POLICY_FIELD}
-    if _POLICY_FEATURE in features:
-        summary = parse_policy_summary(outcome[_POLICY_FIELD])
-        if summary is not None and summary["source"] == "local":
-            result[_POLICY_FIELD] = summary
+    if revision is not None and _POLICY_FEATURE in features:
+        result[_POLICY_FIELD] = revision.summary()
     return result
 
 
@@ -728,9 +721,12 @@ async def _commit_delivery(
     outcome: dict[str, object], *, message: Message | None = None,
     accepted_message: Message | None = None, policy: PolicyRevision | None, digest: str | None,
 ) -> tuple[PolicyRevision | None, bool]:
+    stored_outcome = outcome if policy is None else {
+        **outcome, _POLICY_FIELD: policy.overlay.stored_outcome_summary(),
+    }
     try:
         accepted = await store.append_client_delivery_async(
-            delivery_id, method, status, outcome, message=message, accepted_message=accepted_message,
+            delivery_id, method, status, stored_outcome, message=message, accepted_message=accepted_message,
             delivery_tool_policy=policy, policy_request_digest=digest,
         )
     except (Exception, asyncio.CancelledError) as exc:

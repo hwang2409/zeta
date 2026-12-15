@@ -33,7 +33,7 @@ class ErrorDescriptor(Enum):
         "params have the wrong shape, value, or negotiated capability",
     )
     DELIVERY_TOOL_POLICY_INVALID = (
-        -32602, "delivery_tool_policy_invalid", "delivery tool policy is invalid or not a narrowing",
+        -32602, None, "invalid delivery_tool_policy",
     )
     SESSION_TREE_BUDGET_CONFLICT = (-32005, "session_tree_budget_conflict", "session tree budget limits are immutable")
     SESSION_TREE_BUDGET_EXTERNAL_HARNESS = (

@@ -10,7 +10,6 @@ from ..core.child_lifecycle import resolve_recorded_child_model
 from ..core.delivery_tool_policy import (
     PolicyError,
     PolicyRevision,
-    parse_policy_summary,
 )
 from ..core.session_tree_budget import BudgetError, BudgetSnapshot, parse_crossing
 from ..protocol.types import Message, StreamEvent, StreamEventType
@@ -31,10 +30,9 @@ def delivery_policy_history_row(entry: ConversationEntry) -> dict[str, object] |
     # An ordinary steer may persist an inherited snapshot without publishing a change.
     if data.get("policy_request_digest") != revision.policy_request_digest:
         return None
-    summary = parse_policy_summary(outcome.get("delivery_tool_policy"))
-    if summary != revision.overlay.summary(inherited=False):
+    if outcome.get("delivery_tool_policy") != revision.overlay.stored_outcome_summary():
         return None
-    return {"id": entry.id, "role": "system", "event": EventDescriptor.DELIVERY_TOOL_POLICY_CHANGED, "data": summary}
+    return {"id": entry.id, "role": "system", "event": EventDescriptor.DELIVERY_TOOL_POLICY_CHANGED, "data": revision.summary()}
 
 
 async def publish_budget_event(

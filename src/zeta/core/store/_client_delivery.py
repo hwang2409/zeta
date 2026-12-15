@@ -108,7 +108,7 @@ def validate_client_delivery_data(data: Mapping[str, object], session_id: str) -
         expected: dict[str, object] = {"accepted": True}
         policy = _validate_policy_acceptance(data, session_id)
         if policy is not None:
-            expected["delivery_tool_policy"] = policy.overlay.summary(inherited=False)
+            expected["delivery_tool_policy"] = policy.overlay.stored_outcome_summary()
         if method == "send":
             expected["session_id"] = session_id
             reject_unknown_keys(data, "client_delivery_send_acceptance")

@@ -339,7 +339,6 @@ class AgentLoop(
             usage_sink=usage_sink,
         )
         self._viewed_delivery_binding: DeliveryPolicyBinding | None = None
-        self._local_delivery_binding: DeliveryPolicyBinding | None = None
         self.session_tree_budget_snapshot: BudgetSnapshot | None = None
         self._budget_home = budget_home
         self._budget_startup = asyncio.Lock() if budget_home is not None else None
@@ -782,7 +781,6 @@ class AgentLoop(
         step_delivery = await self._ensure_step_delivery()
         foreground = self.tool_registry.delivery_policy
         self._viewed_delivery_binding = foreground
-        self._local_delivery_binding = foreground
         cause = step_delivery.wake_turn_cause() if notification_turn else None
         self._advance_project_context_recovery()
         reload_child_profile = CHILD_PROFILE_BODY in self._skill_prompt_base().prompt_components

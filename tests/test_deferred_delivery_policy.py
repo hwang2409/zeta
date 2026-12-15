@@ -22,14 +22,14 @@ async def test_live_owner_does_not_authorize_unknown_historical_bound(tmp_path) 
         start = PolicyRevision("0" * 32, store.session_id, 1, 0, request.admit_send(), request.digest())
         store.append_client_delivery(
             "start", "send", "delivered",
-            {"accepted": True, "session_id": store.session_id, "delivery_tool_policy": start.overlay.summary(inherited=False)},
+            {"accepted": True, "session_id": store.session_id, "delivery_tool_policy": start.overlay.stored_outcome_summary()},
             message=message, policy_request_digest=start.policy_request_digest, delivery_tool_policy=start,
         )
         patch = PolicyRequest.from_wire({"tools": ["read"]})
         latest = replace(start, revision=2, previous_revision=1, overlay=start.overlay.narrow(patch), policy_request_digest=patch.digest())
         store.append_client_delivery(
             "narrow", "steer", "queued",
-            {"accepted": True, "delivery_tool_policy": latest.overlay.summary(inherited=False)},
+            {"accepted": True, "delivery_tool_policy": latest.overlay.stored_outcome_summary()},
             accepted_message=message, policy_request_digest=latest.policy_request_digest, delivery_tool_policy=latest,
         )
         policies = DeferredPolicies(store)
@@ -135,7 +135,7 @@ async def test_recovered_notification_policy_spans_tool_continuations(tmp_path) 
             bound = PolicyRevision(f"{idx:032x}", root, 1, 0, request.admit_send(), request.digest())
             store.append_client_delivery(
                 f"send-{idx}", "send", "delivered",
-                {"accepted": True, "session_id": root, "delivery_tool_policy": bound.overlay.summary(inherited=False)},
+                {"accepted": True, "session_id": root, "delivery_tool_policy": bound.overlay.stored_outcome_summary()},
                 message=message, policy_request_digest=bound.policy_request_digest, delivery_tool_policy=bound,
             )
             bounds.append(bound)
@@ -184,7 +184,7 @@ async def test_recovered_notification_policy_spans_tool_continuations(tmp_path) 
                                      overlay=bounds[1].overlay.narrow(patch), policy_request_digest=patch.digest())
                     store.append_client_delivery(
                         "narrow", "steer", "queued",
-                        {"accepted": True, "delivery_tool_policy": latest.overlay.summary(inherited=False)},
+                        {"accepted": True, "delivery_tool_policy": latest.overlay.stored_outcome_summary()},
                         accepted_message=message, policy_request_digest=latest.policy_request_digest, delivery_tool_policy=latest,
                     )
                     owner.publish(latest)
@@ -220,7 +220,7 @@ def _send(store, cause: str, wire: dict) -> PolicyRevision:
     bound = PolicyRevision(cause, store.session_id, 1, 0, request.admit_send(), request.digest())
     store.append_client_delivery(
         f"send-{cause}", "send", "delivered",
-        {"accepted": True, "session_id": store.session_id, "delivery_tool_policy": bound.overlay.summary(inherited=False)},
+        {"accepted": True, "session_id": store.session_id, "delivery_tool_policy": bound.overlay.stored_outcome_summary()},
         message=_WORK, policy_request_digest=bound.policy_request_digest, delivery_tool_policy=bound,
     )
     return bound
@@ -232,7 +232,7 @@ def _steer(store, bound: PolicyRevision, wire: dict) -> PolicyRevision:
                      overlay=bound.overlay.narrow(patch), policy_request_digest=patch.digest())
     store.append_client_delivery(
         f"steer-{bound.causal_policy_id}-{latest.revision}", "steer", "queued",
-        {"accepted": True, "delivery_tool_policy": latest.overlay.summary(inherited=False)},
+        {"accepted": True, "delivery_tool_policy": latest.overlay.stored_outcome_summary()},
         accepted_message=_WORK, policy_request_digest=latest.policy_request_digest, delivery_tool_policy=latest,
     )
     return latest

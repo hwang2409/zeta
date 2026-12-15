@@ -289,6 +289,20 @@
     },
     "DeliveryToolPolicySummary": {
       "additionalProperties": false,
+      "else": {
+        "not": {
+          "required": [
+            "tool_count"
+          ]
+        }
+      },
+      "if": {
+        "properties": {
+          "tools": {
+            "const": "restricted"
+          }
+        }
+      },
       "not": {
         "properties": {
           "approval_mode": {
@@ -300,9 +314,6 @@
         }
       },
       "properties": {
-        "active": {
-          "const": true
-        },
         "approval_mode": {
           "enum": [
             "base",
@@ -310,25 +321,33 @@
             "deny"
           ]
         },
-        "source": {
-          "enum": [
-            "local",
-            "root"
-          ]
+        "revision": {
+          "maximum": 9223372036854775807,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "tool_count": {
+          "maximum": 256,
+          "minimum": 0,
+          "type": "integer"
         },
         "tools": {
           "enum": [
             "base",
-            "narrowed"
+            "restricted"
           ]
         }
       },
       "required": [
-        "active",
         "approval_mode",
-        "source",
+        "revision",
         "tools"
       ],
+      "then": {
+        "required": [
+          "tool_count"
+        ]
+      },
       "type": "object"
     },
     "EventParams": {
@@ -492,12 +511,7 @@
           "additionalProperties": false,
           "properties": {
             "data": {
-              "$ref": "#/$defs/DeliveryToolPolicySummary",
-              "properties": {
-                "source": {
-                  "const": "local"
-                }
-              }
+              "$ref": "#/$defs/DeliveryToolPolicySummary"
             },
             "event": {
               "const": "delivery_tool_policy_changed"
@@ -2020,18 +2034,10 @@
     "delivery_tool_policy_invalid": {
       "code": -32602,
       "data": {
-        "properties": {
-          "code": {
-            "const": "delivery_tool_policy_invalid"
-          }
-        },
-        "required": [
-          "code"
-        ],
         "type": "object"
       },
-      "data_code": "delivery_tool_policy_invalid",
-      "meaning": "delivery tool policy is invalid or not a narrowing"
+      "data_code": null,
+      "meaning": "invalid delivery_tool_policy"
     },
     "frame_too_large": {
       "code": -32007,
@@ -10291,12 +10297,7 @@
             "type": "boolean"
           },
           "delivery_tool_policy": {
-            "$ref": "#/$defs/DeliveryToolPolicySummary",
-            "properties": {
-              "source": {
-                "const": "local"
-              }
-            }
+            "$ref": "#/$defs/DeliveryToolPolicySummary"
           },
           "duplicate": {
             "type": "boolean"
@@ -12482,12 +12483,7 @@
             "type": "boolean"
           },
           "delivery_tool_policy": {
-            "$ref": "#/$defs/DeliveryToolPolicySummary",
-            "properties": {
-              "source": {
-                "const": "local"
-              }
-            }
+            "$ref": "#/$defs/DeliveryToolPolicySummary"
           },
           "duplicate": {
             "type": "boolean"

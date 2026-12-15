@@ -981,11 +981,10 @@ def display_state(state: str) -> str:
     )
 
 
-def delivery_policy_label(value: object) -> str:
+def delivery_policy_label(value: object, *, prefix: str = "policy") -> str:
     summary = parse_policy_summary(value)
     if summary is None:
         return ""
-    prefix = "root policy" if summary["source"] == "root" else "policy"
     return f"{prefix}: tools {summary['tools']}, approval {summary['approval_mode']}"
 
 
@@ -1073,6 +1072,9 @@ def format_status(
             )
             if part
         )
+    policy_prefix = "root policy" if parent_state is not None else "policy"
+    policy_label = delivery_policy_label(delivery_tool_policy, prefix=policy_prefix)
+    compact_policy = policy_prefix if policy_label else ""
     model_segment: str | None = None
     # ask is the default mode; any other mode stays visible as a warning.
     approval_segment = approval_mode if approval_mode != "ask" else None
@@ -1113,8 +1115,8 @@ def format_status(
             segments.append(state_segment)
         if budget_label:
             segments.append(budget_label)
-        if label := delivery_policy_label(delivery_tool_policy):
-            segments.append(label)
+        if policy_label:
+            segments.append(policy_label)
         if background_count > 0:
             segments.append(f"bg {background_count}")
         if decisions_error is not None:
@@ -1177,15 +1179,15 @@ def format_status(
                 ("", ""),
             )
             for state, position in navigation_candidates:
-                fixed = cell_len(state) + cell_len(position)
-                gaps = 2 * (bool(state) + bool(position))
+                details = [part for part in (state, compact_policy, position) if part]
+                fixed = sum(map(cell_len, details))
+                gaps = 2 * len(details)
                 if fixed + gaps >= width:
                     continue
                 search = search_segment(width - fixed - gaps)
                 if not search:
                     continue
-                parts = [search, state, position]
-                candidate = "  ".join(part for part in parts if part)
+                candidate = "  ".join([search, *details])
                 if cell_len(candidate) <= width:
                     value = candidate
                     break
@@ -1241,6 +1243,15 @@ def format_status(
                     include_cwd=False,
                     include_vim=False,
                 )
+        if compact_policy and cell_len(value) > width:
+            # Drop context before shortening the active restriction indicator.
+            for state, label in (
+                (state_text, policy_label), ("", policy_label),
+                (state_segment, compact_policy), (state_text, compact_policy), ("", compact_policy),
+            ):
+                value = "  ".join(part for part in (state, label) if part)
+                if cell_len(value) <= width:
+                    break
         if cell_len(value) > width:
             fitted = Text(value, no_wrap=True, overflow="ellipsis")
             fitted.truncate(width, overflow="ellipsis")

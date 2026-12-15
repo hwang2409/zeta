@@ -71,9 +71,6 @@ _DELIVERY_POLICY = {
     }),
     "minProperties": 1,
 }
-_DELIVERY_POLICY_SUMMARY = {
-    **_ref("DeliveryToolPolicySummary"), "properties": {"source": {"const": "local"}},
-}
 
 
 _RESTART = _ref("RestartReport")
@@ -132,7 +129,7 @@ DEFS: dict[str, dict[str, object]] = {
         }, {"host_context": _ref("HostContextRow")}),
         _object({"id": STRING, "role": {"const": "system"},
                  "event": {"const": "delivery_tool_policy_changed"},
-                 "data": _DELIVERY_POLICY_SUMMARY}, closed=True),
+                 "data": _ref("DeliveryToolPolicySummary")}, closed=True),
         # a durable event row: approval, turn, delivery, served_turn_end, or a child lifecycle row
         _object({"id": STRING, "role": {"const": "system"}, "event": STRING}),
         # a child lifecycle row interleaved by the child-run feeds; it has no message id
@@ -430,13 +427,13 @@ _SESSION = {
         }), "oneOf": [{"required": ["text"]}, {"required": ["input_id"]}]},
         # a duplicate delivery returns the stored outcome, which may lack session_id
         _object({"accepted": BOOLEAN}, {"session_id": STRING, "duplicate": BOOLEAN, "status": STRING,
-                                        "delivery_tool_policy": _DELIVERY_POLICY_SUMMARY}),
+                                        "delivery_tool_policy": _ref("DeliveryToolPolicySummary")}),
     ),
     "steer": (
         _object({"text": STRING}, {"session_id": STRING, "delivery_id": STRING,
                                    "delivery_tool_policy": _DELIVERY_POLICY}),
         _object({"accepted": BOOLEAN}, {"duplicate": BOOLEAN, "status": STRING,
-                                        "delivery_tool_policy": _DELIVERY_POLICY_SUMMARY}),
+                                        "delivery_tool_policy": _ref("DeliveryToolPolicySummary")}),
     ),
     "send_images": (
         _object({**_SESSION_ID, "images": {"type": "array", "minItems": 1, "maxItems": 4, "items": _object(

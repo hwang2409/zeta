@@ -13,7 +13,7 @@ import json
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Literal, Self, TypedDict
+from typing import Literal, NotRequired, Self, TypedDict
 
 _MAX_SELECTOR = 128
 _MAX_TOOLS = 256
@@ -38,25 +38,31 @@ class PolicyError(ValueError):
 
 
 class PolicySummary(TypedDict):
-    active: Literal[True]
-    tools: Literal["base", "narrowed"]
+    tools: Literal["base", "restricted"]
+    tool_count: NotRequired[int]
     approval_mode: Literal["base", "ask", "deny"]
-    source: Literal["local", "root"]
+    revision: int
 
 
 def parse_policy_summary(value: object) -> PolicySummary | None:
-    """Accept only a closed, constant-sized public projection."""
-    if type(value) is not dict or len(value) != 4 or value.get("active") is not True:
+    """Accept only a closed, privacy-safe public projection."""
+    if type(value) is not dict:
         return None
-    tools, approval, source = (value.get(key) for key in ("tools", "approval_mode", "source"))
+    tools, approval, revision = (value.get(key) for key in ("tools", "approval_mode", "revision"))
     if not (
-        type(tools) is str and tools in ("base", "narrowed")
+        type(tools) is str and tools in ("base", "restricted")
         and type(approval) is str and approval in ("base", "ask", "deny")
-        and type(source) is str and source in ("local", "root")
+        and type(revision) is int and 1 <= revision <= _MAX_REVISION
         and (tools, approval) != ("base", "base")
     ):
         return None
-    return {"active": True, "tools": tools, "approval_mode": approval, "source": source}
+    summary: PolicySummary = {"tools": tools, "approval_mode": approval, "revision": revision}
+    if tools == "restricted":
+        count = value.get("tool_count")
+        if type(count) is not int or not 0 <= count <= _MAX_TOOLS:
+            return None
+        summary["tool_count"] = count
+    return summary if value.keys() == summary.keys() else None
 
 
 def _tools(value: object) -> _ExactTools:
@@ -154,12 +160,13 @@ class PolicyOverlay:
         ):
             raise PolicyError
 
-    def summary(self, *, inherited: bool) -> PolicySummary:
+    def stored_outcome_summary(self) -> dict[str, object]:
+        """The epoch-18 acceptance outcome encoding; never sent on the wire."""
         return {
             "active": True,
             "tools": "base" if self._tools is None else "narrowed",
             "approval_mode": "base" if self.approval_mode == "allow" else self.approval_mode,
-            "source": "root" if inherited else "local",
+            "source": "local",
         }
 
 
@@ -225,6 +232,19 @@ class PolicyRevision:
             "approval_mode": self.overlay.approval_mode,
             "policy_request_digest": self.policy_request_digest,
         }
+
+    def summary(self) -> PolicySummary:
+        """Project this revision without selectors, causal identity or private base state."""
+        tools = self.overlay._tools
+        approval = self.overlay.approval_mode
+        summary: PolicySummary = {
+            "tools": "base" if tools is None else "restricted",
+            "approval_mode": "base" if approval == "allow" else approval,
+            "revision": self.revision,
+        }
+        if tools is not None:
+            summary["tool_count"] = len(tools)
+        return summary
 
     def covers(self, lower_bound: PolicyRevision) -> bool:
         if self.causal_policy_id != lower_bound.causal_policy_id or self.root_session_id != lower_bound.root_session_id:

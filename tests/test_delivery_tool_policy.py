@@ -126,7 +126,7 @@ for name in ("known", "unknown", "hidden", "denied", "code_only", "server__tool(
     request = PolicyRequest.from_wire({"tools": [name]})
     initial = request.admit_send()
     narrowed = initial.narrow(PolicyRequest.from_wire({"approval_mode": "ask"}))
-    assert narrowed.summary(inherited=False) == {
+    assert narrowed.stored_outcome_summary() == {
         "active": True, "tools": "narrowed", "approval_mode": "ask", "source": "local",
     }
 '''
@@ -139,8 +139,8 @@ def _stored(**overrides):
             "approval_mode": "allow", "policy_request_digest": "a" * 64, **overrides}
 
 
-@pytest.mark.parametrize("tools,approval,tool_summary", [(["inbox", "inbox(list)"], "allow", "narrowed"),
-    ([], "deny", "narrowed"), (None, "ask", "base")])
+@pytest.mark.parametrize("tools,approval,tool_summary", [(["inbox", "inbox(list)"], "allow", "restricted"),
+    ([], "deny", "restricted"), (None, "ask", "base")])
 def test_stored_roundtrip_and_privacy_safe_summary(tools, approval, tool_summary):
     row = _stored(tools=tools, approval_mode=approval)
     snapshot = PolicyRevision.from_stored(row)
@@ -148,8 +148,9 @@ def test_stored_roundtrip_and_privacy_safe_summary(tools, approval, tool_summary
     assert snapshot.to_stored() == row
     assert snapshot.overlay.contains("inbox", "list") == (tools is None or "inbox(list)" in tools)
     assert snapshot.overlay.contains("inbox", "future") == (tools is None)
-    assert snapshot.overlay.summary(inherited=True) == {
-        "active": True, "tools": tool_summary, "approval_mode": "base" if approval == "allow" else approval, "source": "root",
+    assert snapshot.summary() == {
+        "tools": tool_summary, "approval_mode": "base" if approval == "allow" else approval,
+        "revision": 1, **({"tool_count": len(tools)} if tools is not None else {}),
     }
     if tools is not None:
         snapshot.to_stored()["tools"].append("mutated")

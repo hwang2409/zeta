@@ -34,8 +34,7 @@ def viewed_delivery_policy(loop: AgentLoop | None, child_run_id: str | None = No
         binding = loop.tool_registry.delivery_policy
     if binding is None:
         return None
-    inherited = child or binding is not loop._local_delivery_binding
-    return binding.current.overlay.summary(inherited=inherited)
+    return binding.current.summary()
 
 
 def capture_slash_status(

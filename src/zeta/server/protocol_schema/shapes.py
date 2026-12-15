@@ -52,9 +52,13 @@ _BUDGET_SOURCE = {"type": "string", "pattern": "^[A-Za-z0-9_:-]{1,128}$"}
 DEFS: dict[str, dict[str, object]] = {
     "DeliveryToolPolicySummary": {
         **_object({
-            "active": {"const": True}, "tools": _enum("base", "narrowed"),
-            "approval_mode": _enum("base", "ask", "deny"), "source": _enum("local", "root"),
-        }, closed=True),
+            "tools": _enum("base", "restricted"),
+            "approval_mode": _enum("base", "ask", "deny"),
+            "revision": {"type": "integer", "minimum": 1, "maximum": 2**63 - 1},
+        }, {"tool_count": {"type": "integer", "minimum": 0, "maximum": 256}}, closed=True),
+        "if": {"properties": {"tools": {"const": "restricted"}}},
+        "then": {"required": ["tool_count"]},
+        "else": {"not": {"required": ["tool_count"]}},
         "not": {"properties": {"tools": {"const": "base"}, "approval_mode": {"const": "base"}}},
     },
     "SessionTreeBudgetLimits": _object(dict.fromkeys(
