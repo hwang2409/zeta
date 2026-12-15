@@ -99,6 +99,7 @@ class Decision(StrEnum):
     RESET = 'reset'
     REPLAY = 'replay'
     STALL = 'stall'
+    SESSIONS_PROTECTED = 'sessions_protected'
     DENY_RULE = 'deny_rule'
     ASK_RULE = 'ask_rule'
     ALLOW_RULE = 'allow_rule'
@@ -478,7 +479,7 @@ _PROVIDER = {
     Decision.ACCOUNT_SWITCH, Decision.MODEL_SWITCH, Decision.RESET, Decision.REPLAY, Decision.STALL,
 }
 _APPROVAL = {
-    Decision.DENY_RULE, Decision.ASK_RULE, Decision.ALLOW_RULE, Decision.SESSION_GRANT,
+    Decision.SESSIONS_PROTECTED, Decision.DENY_RULE, Decision.ASK_RULE, Decision.ALLOW_RULE, Decision.SESSION_GRANT,
     Decision.DEFAULT_POLICY, Decision.HEADLESS_ASK_DENIED, Decision.USER_RESOLUTION, Decision.ABORT_RACE,
 }
 _ADMISSION = {

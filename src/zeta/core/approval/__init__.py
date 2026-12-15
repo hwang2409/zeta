@@ -500,7 +500,7 @@ class ApprovalPolicy(ApprovalAbortPolicy):
         """Match one registry-resolved capability against parsed rules."""
 
         if self._mutates_sessions(capability):
-            return self._observed_decision("policy_refused", ApprovalDecision.DENY)
+            return self._observed_decision("sessions_protected", ApprovalDecision.DENY, binding=str(capability.binding))
         if capability.tool == "bash" or isinstance(capability.subject_value, BashApprovalBatch):
             decision, _ = self._decide_bash(capability)
             return decision
@@ -534,7 +534,8 @@ class ApprovalPolicy(ApprovalAbortPolicy):
                 capability, None if delegated_cwd is None else delegated_cwd[1]()
             )
         ):
-            return Authorization(ApprovalDecision.DENY, reason=SESSIONS_PROTECTED)
+            return Authorization(self._observed_decision("sessions_protected", ApprovalDecision.DENY,
+                                                         binding=str(capability.binding)), reason=SESSIONS_PROTECTED)
         denied = await self._matches_deny_rule(capability, delegated_cwd)
         return Authorization(ApprovalDecision.DENY) if denied else None
     async def _matches_deny_rule(
@@ -569,7 +570,7 @@ class ApprovalPolicy(ApprovalAbortPolicy):
     ) -> Authorization:
         kind = str(capability.binding)
         if self._mutates_sessions(capability, target_cwd if delegated else None):
-            return Authorization(self._observed_decision("policy_refused", ApprovalDecision.DENY, binding=kind),
+            return Authorization(self._observed_decision("sessions_protected", ApprovalDecision.DENY, binding=kind),
                                  reason=SESSIONS_PROTECTED)
         if kind == "path":
             decision, target, scoped = self._decide_path(

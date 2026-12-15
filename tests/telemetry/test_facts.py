@@ -539,3 +539,35 @@ async def test_provider_hold_wake_mirror(source_projection, tmp_path, branch, wa
     assert [record['subtype'] for record in wake_row['records'] if record['record_kind'] == 'decision'] == [wake]
     for row in (wait_row, wake_row):
         assert any(record['scalar'] == {'kind': 'call', 'identity': 'held-call'} for record in row['records'])
+
+
+@pytest.mark.platform
+@pytest.mark.parametrize('cut', ['evaluate', 'explicit_deny', 'decide'])
+async def test_protected_session_denial_mirror(source_projection, tmp_path, cut):
+    from zeta.core.approval import ApprovalDecision, ApprovalPolicy
+    from zeta.core.approval._sessions_guard import SESSIONS_PROTECTED
+    from zeta.skills import SkillCatalog
+    from zeta.tools import ToolRegistry
+
+    recorder, rows = source_projection
+    sessions = tmp_path / 'sessions'
+    sessions.mkdir()
+    guard = ApprovalPolicy(default=ApprovalDecision.ALLOW, sessions_dir=sessions)
+    guard.capture_recorder = recorder
+    registry = ToolRegistry(tmp_path, skill_catalog=SkillCatalog.empty())
+    try:
+        capability = registry.resolve_call('write', {'path': str(sessions / 'meta.json'), 'content': '{}'})
+        if cut == 'decide':
+            assert guard.decide(capability) is ApprovalDecision.DENY
+        else:
+            authorization = (await guard.explicit_deny(capability) if cut == 'explicit_deny'
+                             else guard._evaluate_capability(capability, str(tmp_path), None, False))
+            assert authorization is not None
+            assert (authorization.decision, authorization.reason) == (ApprovalDecision.DENY, SESSIONS_PROTECTED)
+    finally:
+        await registry.close()
+    row, = rows()
+    scalar, = [record['scalar'] for record in row['records'] if record['record_kind'] == 'decision']
+    assert (scalar['trigger'], scalar['binding'], scalar['scope'], row['terminal_kind']) == (
+        'sessions_protected', 'path', 'unscoped', 'refused',
+    )
