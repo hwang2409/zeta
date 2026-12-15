@@ -281,6 +281,8 @@ class DecisionFact:
     assistant_reset: bool | None = None
     retry_stage: RetryStage | None = None
     notification_kind: NotificationKind | None = None
+    deleted_rows: int | None = None
+    reclaimed_pages: int | None = None
 
 
 class FallbackReason(StrEnum):
@@ -421,7 +423,7 @@ def validate(fact: Scalar) -> None:
             )):
                 raise ValueError('invalid owner transition')
             number(observed)
-        case DecisionFact(trigger, before, after, retry, delay, code, binding, scope, child_refusal, resume_branch, resume_notice, assistant_reset, retry_stage, notification_kind):
+        case DecisionFact(trigger, before, after, retry, delay, code, binding, scope, child_refusal, resume_branch, resume_notice, assistant_reset, retry_stage, notification_kind, deleted_rows, reclaimed_pages):
             if not isinstance(trigger, Decision):
                 raise TypeError('unknown decision')
             for value in (before, after):
@@ -455,6 +457,11 @@ def validate(fact: Scalar) -> None:
                 or not isinstance(notification_kind, NotificationKind)
             ):
                 raise ValueError('invalid notification kind')
+            for quantity in (deleted_rows, reclaimed_pages):
+                if quantity is not None:
+                    if trigger not in {Decision.CHECKPOINT, Decision.CHECKPOINT_BUSY}:
+                        raise ValueError('illegal reclaim quantity')
+                    number(quantity)
         case PhaseFact(name, start, end, chunks, reason):
             if name not in ('dispatch', 'wait', 'execute', 'chunk', 'map', 'reduce', 'fallback', 'cleanup'):
                 raise ValueError('unknown phase')

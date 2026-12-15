@@ -1104,7 +1104,7 @@ class Writer:
         if age_rows or orphans:
             self._forget_sweeps()
             self._last_prune_ns = self._clock_ns()
-            cp_ok = self._reclaim_pages(before_bytes=after_cp.used_bytes)
+            cp_ok = self._reclaim_pages(before_bytes=after_cp.used_bytes, deleted_rows=age_rows + orphans)
             self._update_sql_meta(now_ns, stalled=not cp_ok)
             self._capacity.sample("checkpoint" if cp_ok else "reclaim")
             return
@@ -1134,14 +1134,14 @@ class Writer:
                 _, self._reclaim_pending_blobs = content.purge_orphan_blobs(
                     self._connection, self._reclaim_pending_blobs,
                 )
-            cp_ok = self._reclaim_pages(before_bytes=after_cp.used_bytes)
+            cp_ok = self._reclaim_pages(before_bytes=after_cp.used_bytes, deleted_rows=deleted_content)
             self._update_sql_meta(now_ns, stalled=not cp_ok)
             self._capacity.sample("checkpoint" if cp_ok else "reclaim")
             return
 
-        if facts.prune(self._connection, None):
+        if deleted_operations := facts.prune(self._connection, None):
             self._last_prune_ns = now_ns
-            self._reclaim_pages(before_bytes=after_cp.used_bytes)
+            self._reclaim_pages(before_bytes=after_cp.used_bytes, deleted_rows=deleted_operations)
             return
 
         # 7. Delete oldest retained raw spans in bounded chunks (preserve 90-day scalar rollups).
@@ -1150,7 +1150,7 @@ class Writer:
         if deleted_spans:
             self._forget_sweeps()
             self._last_prune_ns = self._clock_ns()
-            cp_ok = self._reclaim_pages(before_bytes=after_cp.used_bytes)
+            cp_ok = self._reclaim_pages(before_bytes=after_cp.used_bytes, deleted_rows=deleted_spans)
             final_snap = self._capacity.sample("checkpoint" if cp_ok else "reclaim")
             freelist_post_span = int(self._connection.execute("PRAGMA freelist_count").fetchone()[0])
             if not cp_ok or final_snap.used_bytes is None:
@@ -1236,10 +1236,18 @@ class Writer:
             c.row_factory = None
         return len(rows) < PRUNE_CHUNK
 
-    def _reclaim_pages(self, *, before_bytes: int | None = None) -> bool:
+    def _reclaim_pages(self, *, before_bytes: int | None = None, deleted_rows: int | None = None) -> bool:
+        initial = self._capacity.snapshot()
         if before_bytes is None:
-            before_bytes = self._capacity.snapshot().used_bytes
-        checkpointed, busy = self._checkpoint_and_vacuum()
+            before_bytes = initial.used_bytes
+        observing = initial.capacity_state != CapacityState.AVAILABLE
+        pages_before = self._reclaim_page_count() if observing else None
+        try:
+            checkpointed, busy = self._checkpoint_and_vacuum()
+        except sqlite3.Error:
+            if observing:
+                self._observe_checkpoint(False, False, before_bytes, None, deleted_rows, None)
+            raise
         after_bytes = self._capacity.sample("reclaim").used_bytes
         reduced = (
             before_bytes is not None
@@ -1249,13 +1257,27 @@ class Writer:
         if reduced:
             self._last_reclaim_ns = self._clock_ns()
         snap = self._capacity.record_checkpoint(succeeded=checkpointed, busy=busy, bytes_reduced=reduced)
-        if snap.capacity_state != CapacityState.AVAILABLE:
-            try:
-                facts.checkpoint(self._connection, self._home, succeeded=checkpointed, busy=busy,
-                                 before=before_bytes, after=after_bytes)
-            except (OSError, RuntimeError, ValueError, sqlite3.Error):
-                self._counts.add(Kind.FACT, Outcome.FAILED, Reason.FACTS_INTERNAL_COMMIT_FAILED)
+        if observing or snap.capacity_state != CapacityState.AVAILABLE:
+            pages_after = self._reclaim_page_count() if pages_before is not None else None
+            pages = (pages_before - pages_after
+                     if pages_before is not None and pages_after is not None and pages_before >= pages_after
+                     else None)
+            self._observe_checkpoint(checkpointed, busy, before_bytes, after_bytes, deleted_rows, pages)
         return checkpointed
+
+    def _reclaim_page_count(self) -> int | None:
+        try:
+            return int(self._connection.execute("PRAGMA page_count").fetchone()[0])
+        except sqlite3.Error:
+            return None
+
+    def _observe_checkpoint(self, succeeded: bool, busy: bool, before: int | None, after: int | None,
+                            deleted_rows: int | None, reclaimed_pages: int | None) -> None:
+        try:
+            facts.checkpoint(self._connection, self._home, succeeded=succeeded, busy=busy,
+                             before=before, after=after, deleted_rows=deleted_rows, reclaimed_pages=reclaimed_pages)
+        except (OSError, RuntimeError, ValueError, sqlite3.Error):
+            self._counts.add(Kind.FACT, Outcome.FAILED, Reason.FACTS_INTERNAL_COMMIT_FAILED)
 
     def _checkpoint_and_vacuum(self) -> tuple[bool, bool]:
         """Bounded non-blocking incremental reclaim; return ``(succeeded, busy)`` immediately if a reader pins WAL."""
@@ -1344,7 +1366,7 @@ class Writer:
         if not self._incremental or (self._stalled_bytes is not None and measured <= self._stalled_bytes):
             return 0, True
         rows = self._delete_chunk("spans", "1", (), "start_ns,trace_id,span_id")
-        checkpointed = not rows or self._reclaim_pages(before_bytes=measured)
+        checkpointed = not rows or self._reclaim_pages(before_bytes=measured, deleted_rows=rows)
         after_snap = self._capacity.sample("checkpoint" if checkpointed else "reclaim")
         after = after_snap.used_bytes
         if after is None:
@@ -1365,7 +1387,7 @@ class Writer:
         age_family, age_rows = self._age_step(now_ns)
         swept_keys, orphans = self._sweep_orphans()
         size_rows, stalled = 0, False
-        checkpointed = self._reclaim_pages(before_bytes=before_snap.used_bytes)
+        checkpointed = self._reclaim_pages(before_bytes=before_snap.used_bytes, deleted_rows=age_rows + orphans)
         if checkpointed:
             mid_snap = self._capacity.sample("checkpoint")
             if mid_snap.used_bytes is not None:

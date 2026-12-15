@@ -1079,3 +1079,71 @@ def test_owner_deletion_queued_behind_admitted_commit_purges_before_resume(tmp_p
         writer.stop_capacity_timer()
         server.close()
         writer.close()
+
+
+@pytest.mark.platform
+@pytest.mark.parametrize('deny_checkpoint', [False, True])
+def test_reclaim_quantities_at_receiver(tmp_path, deny_checkpoint):
+    from zeta.telemetry.owner import HomeOwner
+
+    home = tmp_path / 'home'
+    path = database_path(home)
+    path.parent.mkdir(parents=True, mode=0o700)
+    initialized = store.Writer(path)
+    initialized.start()
+    initialized.close()
+    path.with_name('home-id').write_text(HOME_ID + '\n')
+    writer = store.Writer(path, max_bytes=128 << 10)
+    with closing(store._connect(path)) as db:
+        # No writer thread is active. Drive one real maintenance cut on this connection.
+        writer._connection = db
+        writer._incremental = db.execute('PRAGMA auto_vacuum').fetchone()[0] == 2
+        assert writer._incremental
+        with db:
+            db.executemany('''INSERT INTO spans (trace_id, span_id, operation, kind, start_ns, end_ns,
+                            duration_ns, status, service_version, scope_version)
+                            VALUES (zeroblob(16), ?, 'chat', 0, 0, 0, 0, 'ok', ?, 'test')''',
+                           [(i.to_bytes(8, 'big'), 'x' * 8192) for i in range(12)])
+        rows_before = db.execute('SELECT count(*) FROM spans').fetchone()[0]
+        before = measure_retained_files(path, None).used_bytes
+        assert writer.capacity.sample('reclaim').used_bytes == before
+        assert writer.capacity.begin_reclaim().capacity_state == CapacityState.RECLAIMING
+        page_counts = []
+        checkpoint = writer._checkpoint_and_vacuum
+
+        def observe_checkpoint():
+            page_counts.append(db.execute('PRAGMA page_count').fetchone()[0])
+            if deny_checkpoint:
+                def authorize(action, argument, *_):
+                    return sqlite3.SQLITE_DENY if action == sqlite3.SQLITE_PRAGMA and argument == 'wal_checkpoint' else sqlite3.SQLITE_OK
+
+                db.set_authorizer(authorize)
+            try:
+                return checkpoint()
+            finally:
+                db.set_authorizer(None)
+                page_counts.append(db.execute('PRAGMA page_count').fetchone()[0])
+                measured_after.append(measure_retained_files(path, None).used_bytes)
+
+        measured_after = []
+        writer._checkpoint_and_vacuum = observe_checkpoint
+        if deny_checkpoint:
+            with pytest.raises(sqlite3.DatabaseError, match='not authorized') as error:
+                writer._size_step(before, 128 << 10)
+            assert error.value.sqlite_errorcode == sqlite3.SQLITE_AUTH
+        else:
+            deleted, _ = writer._size_step(before, 128 << 10)
+            assert deleted == rows_before
+        remaining = db.execute('SELECT count(*) FROM spans').fetchone()[0]
+        assert remaining == 0
+        reclaim, = [row for row in reader.iter_operations(home, HomeOwner(HOME_ID)) if row['operation_kind'] == 'reclaim']
+        detail, = [r['scalar'] for r in reclaim['records'] if r['subtype'] == 'checkpoint']
+        assert detail['deleted_rows'] == rows_before - remaining
+        assert detail['before'] == before
+        if deny_checkpoint:
+            assert reclaim['terminal_kind'] == 'failed'
+            assert detail['after'] is None and detail['reclaimed_pages'] is None
+        else:
+            assert reclaim['terminal_kind'] == 'success'
+            assert detail['after'] == measured_after[0] < before
+            assert detail['reclaimed_pages'] == page_counts[0] - page_counts[1] > 0

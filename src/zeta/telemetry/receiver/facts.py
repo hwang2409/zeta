@@ -403,7 +403,9 @@ def capacity(db: sqlite3.Connection, home: Path, before, after) -> None:
 
 
 def checkpoint(db: sqlite3.Connection, home: Path, *, succeeded: bool, busy: bool,
-               before: int | None, after: int | None) -> None:
+               before: int | None, after: int | None, deleted_rows: int | None = None,
+               reclaimed_pages: int | None = None) -> None:
     internal(db, home, Kind.RECLAIM, (
-        DecisionFact(Decision.CHECKPOINT_BUSY if busy else Decision.CHECKPOINT, before, after),
+        DecisionFact(Decision.CHECKPOINT_BUSY if busy else Decision.CHECKPOINT, before, after,
+                     deleted_rows=deleted_rows, reclaimed_pages=reclaimed_pages),
     ), result=Result.SUCCESS if succeeded else Result.REFUSED if busy else Result.FAILED)
