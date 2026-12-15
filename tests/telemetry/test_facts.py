@@ -1111,9 +1111,14 @@ async def test_selected_approval_default_at_receiver(source_projection, tmp_path
 
 
 @pytest.mark.platform
-@pytest.mark.parametrize('refused', [False, True])
-async def test_compaction_parent_and_terminal_at_receiver(source_projection, refused):
+@pytest.mark.parametrize('terminal', ['success', 'refused', 'failed', 'cancelled'])
+async def test_compaction_parent_and_terminal_at_receiver(source_projection, terminal):
+    import asyncio
+
     from tests.support.fake_backend import FakeBackend, ScriptedTurn
+    from tests.support.owned import await_or_fail
+    from tests.telemetry.test_agent_spans import ScriptedBackend
+    from zeta.compaction import SummaryCompletionError
     from zeta.core.context import BudgetExceeded, ContextAssembler
     from zeta.core.store import ConversationStore
     from zeta.protocol.types import (
@@ -1121,6 +1126,7 @@ async def test_compaction_parent_and_terminal_at_receiver(source_projection, ref
         MessageOrigin,
         MessageRole,
         TextContent,
+        ToolCall,
         with_message_origin,
     )
     from zeta.storage_format import advance
@@ -1128,19 +1134,36 @@ async def test_compaction_parent_and_terminal_at_receiver(source_projection, ref
     recorder, rows = source_projection
     advance(recorder.home, expected_epoch=0)
     summary = 'summary outcome'
-    backend = FakeBackend([ScriptedTurn([TextContent(summary)])], request_serializer=lambda _messages, _tools: (rows(), b'{}')[1])
+    scripted_turn = (ScriptedTurn(tool_calls=[ToolCall('summary-tool', 'noop', {})])
+                     if terminal == 'failed' else ScriptedTurn([TextContent(summary)]))
+    backend = (ScriptedBackend('claude', 'claude-opus-5-5', ['stall']) if terminal == 'cancelled' else
+               FakeBackend([scripted_turn], request_serializer=lambda _messages, _tools: (rows(), b'{}')[1]))
     with ConversationStore(recorder.home / 'sessions' / recorder.owner.source_session_id) as store:
         for value in ['old content ' * 10, 'latest request']:
             store.append_message(with_message_origin(Message(MessageRole.USER, [TextContent(value)]), MessageOrigin.USER))
         assembler = ContextAssembler(
             store, token_budget=1024, retained_tail=1, backend=backend,
-            system_prompt=('word ' * 2000 if refused else 'system'),
+            system_prompt=('word ' * 2000 if terminal == 'refused' else 'system'),
         )
         assembler.capture_recorder = recorder
-        if refused:
+        if terminal == 'refused':
             with pytest.raises(BudgetExceeded, match='system prompt and retained tail'):
                 await assembler.assemble_context(force=True)
             assert not backend.calls
+            assert store.latest_compaction_marker() is None
+        elif terminal == 'failed':
+            with pytest.raises(SummaryCompletionError):
+                await assembler.assemble_context(force=True)
+            assert store.latest_compaction_marker() is None
+        elif terminal == 'cancelled':
+            task = asyncio.create_task(assembler.assemble_context(force=True))
+            try:
+                await await_or_fail(backend.stalled.wait(), what='summary dispatch')
+                rows()
+            finally:
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await await_or_fail(task, what='compaction cancellation')
             assert store.latest_compaction_marker() is None
         else:
             result = await assembler.assemble_context(force=True)
@@ -1150,16 +1173,17 @@ async def test_compaction_parent_and_terminal_at_receiver(source_projection, ref
             assert len(backend.calls) == 1
         observed = rows()
     parent, = [row for row in observed if row['operation_kind'] == 'compaction' and row['parent_id'] is None]
-    assert parent['terminal_kind'] == ('refused' if refused else 'success')
+    assert parent['terminal_kind'] == terminal
     children = [row for row in observed if row['operation_kind'] == 'summary']
-    if refused:
+    if terminal == 'refused':
         assert children == []
     else:
         child, = children
         assert child['parent_id'] == parent['operation_id']
-        assert child['terminal_kind'] == 'success'
-        assert child['records'][-1]['scalar']['count'] == len(summary)
-        assert parent['records'][-1]['scalar']['count'] == result.token_count
+        assert child['terminal_kind'] == terminal
+        if terminal == 'success':
+            assert child['records'][-1]['scalar']['count'] == len(summary)
+            assert parent['records'][-1]['scalar']['count'] == result.token_count
 
 
 @pytest.mark.platform
