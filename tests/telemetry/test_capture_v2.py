@@ -20,10 +20,11 @@ import threading
 import time
 import tracemalloc
 import zlib
-from collections.abc import Callable
-from contextlib import closing, contextmanager
+from collections.abc import Callable, Iterable
+from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
+from queue import Queue
 
 import httpx
 import pytest
@@ -36,7 +37,13 @@ from zeta.protocol.types import Message, MessageRole, TextContent
 from zeta.providers import anthropic, codex, ollama
 from zeta.session_incarnation import SessionOwner, create_incarnation, current_owner
 from zeta.subscription_proxy.responses import InvalidResponses, validated_sse
-from zeta.telemetry.capture_client import BytesBodyRef, CaptureFacts
+from zeta.telemetry.attempt_output import _WRITER, AttemptOutput
+from zeta.telemetry.capture_client import (
+    BytesBodyRef,
+    CaptureFacts,
+    FrameType,
+    encode_frame,
+)
 from zeta.telemetry.encrypted_stage import (
     CIPHERTEXT_RECORD_BYTES,
     MAX_CANONICAL_COUNTER,
@@ -52,7 +59,7 @@ from zeta.telemetry.metadata import (
     RecordKind,
     ScalarDecisionCode,
 )
-from zeta.telemetry.receiver import content, reader, store
+from zeta.telemetry.receiver import capture, content, reader, store
 from zeta.telemetry.receiver.capture import CaptureServer
 from zeta.telemetry.receiver.paths import MAX_BYTES, database_path
 from zeta.telemetry.recorder import ObservationRecorder
@@ -858,6 +865,7 @@ def _run_crash_subprocess_scenario(tmp_path: Path) -> None:
         child_code = f"""
 import threading
 from pathlib import Path
+from queue import Queue
 from zeta.telemetry.receiver.store import Writer
 from zeta.telemetry.receiver.capture import CaptureServer
 
@@ -2422,6 +2430,251 @@ def test_shutdown_aborts_in_flight_pass_and_flushes_accepted_controls(tmp_path, 
             ]
 
 
+@pytest.mark.parametrize("case", (
+    "success", "cancel-before-open", "cancel-open-commit", "cancel-open-ack",
+    "cancel-content-commit", "cancel-content-ack", "fail-before-open", "lose-open-ack",
+    "fail-after-open-ack", "lose-content-ack", "fail-after-content-ack", "lose-terminal-ack",
+    "fail-after-terminal-ack", "receiver-restart", "duplicate", "conflict", "process-loss",
+    "receipt-only", "missing-reference", "corrupt-blob", "missing-payload", "owner-replaced",
+))
+def test_completed_attempt_output(tmp_path: Path, case: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    secret = "sk-" + "A" * 32
+    first = {"disposition": "open", "value": {"group_id": "call-1", "attempt_ordinal": 0}, "record_ordinal": 0}
+    second = {"disposition": "accepted", "value": REDACTED_SECRET, "record_ordinal": 1}
+    third = {"disposition": "accepted", "value": "two", "record_ordinal": 2}
+    fourth = {"disposition": "accepted", "value": "three", "record_ordinal": 3}
+    cancel = case.startswith("cancel-")
+    terminal = "cancelled" if cancel else "success"
+    cut = {"cancel-before-open": "send", "cancel-open-commit": "o0", "cancel-content-commit": "o1",
+           "lose-open-ack": "o0", "lose-content-ack": "o1", "lose-terminal-ack": "o2", "process-loss": "o1"}.get(case)
+    drop_ordinal = {"fail-before-open": 0, "fail-after-open-ack": 1, "fail-after-content-ack": 2}.get(case)
+    reached, release = threading.Event(), threading.Event()
+    child_open = threading.Event()
+    exchanges, acks = Queue(), Queue()
+    send, exchange, commit = AttemptOutput._send, AttemptOutput._exchange, store.Writer.commit_output
+
+    def hold():
+        reached.set()
+        if not release.wait(hang_guard()):
+            raise TimeoutError("publication cut not released")
+
+    def fault(event, facts):
+        if event != "after_commit_before_ack":
+            return
+        if case == "process-loss" and facts["attempt_id"] == "series-o0":
+            child_open.set()
+        if facts["attempt_id"] == f"series-{cut}" and not reached.is_set():
+            hold()
+            if case.startswith("lose-"):
+                raise OSError("drop committed acknowledgement")
+
+    def send_at_cut(output, rows, terminal):
+        if cut == "send" and output._ordinal == 0:
+            hold()
+        result = send(output, rows, terminal)
+        acks.put(result)
+        return result
+
+    send_frame = capture.send_json_frame
+
+    def hold_first_complete(conn, kind, payload):
+        if kind is not FrameType.COMPLETE or reached.is_set():
+            return send_frame(conn, kind, payload)
+        reached.set()
+        send_frame(conn, kind, payload)
+        # Keep the first handler in the wire send until the exact replay returns.
+        if not release.wait(hang_guard()):
+            raise TimeoutError("replay did not return after COMPLETE")
+
+    def exchange_frames(output, frame):
+        result = exchange(output, frame)
+        if result is None and case == "duplicate":
+            exchanges.put(exchange(output, frame))
+        if result is None and case == "conflict" and output._ordinal == 1:
+            changed = encode_frame(FrameType.OUTPUT_BATCH, output._header(None, ordinal=1) + b'\n["different"]')
+            exchanges.put(exchange(output, changed))
+        return result
+
+    def disconnect_before_commit(writer, item):
+        if (isinstance(item, content.OutputBatch) and item.ordinal == drop_ordinal
+                or isinstance(item, content.OutputReceipt) and case == "fail-before-open"):
+            raise OSError("disconnect before publication")
+        result = commit(writer, item)
+        if isinstance(item, content.OutputReceipt):
+            exchanges.put("receipt")
+        return result
+
+    # test-contract: seam cut the actual sender and receiver exchanges, not the readiness reader.
+    monkeypatch.setattr(AttemptOutput, "_send", send_at_cut)
+    monkeypatch.setattr(AttemptOutput, "_exchange", exchange_frames)  # test-contract: seam replay the exact wire frame
+    monkeypatch.setattr(store.Writer, "commit_output", disconnect_before_commit)
+    if case == "duplicate":
+        monkeypatch.setattr(capture, "send_json_frame", hold_first_complete)  # test-contract: seam hold after wire ACK
+
+    with _capture_env(tmp_path, fault_hook=fault, max_bytes=1 if case == "receipt-only" else MAX_BYTES) as env, ExitStack() as stack:
+        stack.callback(release.set)
+
+        def read():
+            return reader.completed_attempt_output(env.home, env.owner, "series")
+
+        def open_only():
+            assert read() == ("unavailable", None)
+
+        def available(terminal, reason, *records):
+            result = read()
+            assert result == ("available", content.CompletedAttemptOutput(
+                terminal, tuple(content.validate_canonical_v2_bytes(canonicalize(row).data) for row in records), reason,
+            ))
+            assert secret not in repr(result)
+            _inspect_no_secret_leak(env.telemetry_dir, None, (secret.encode(),))
+
+        def restart(listen):
+            env.server.close()
+            env.writer.close()
+            writer = store.Writer(database_path(env.home))
+            writer.start()
+            stack.callback(writer.close)
+            if listen:
+                server = CaptureServer(env.telemetry_dir, writer, home=env.home, socket_path=env.socket_path)
+                server.start()
+                stack.callback(server.close)
+
+        def ack(reason=None):
+            assert acks.get(timeout=hang_guard()) == reason
+
+        open_only()
+        if case == "process-loss":
+            code = """
+import sys, threading
+from pathlib import Path
+from zeta.telemetry.capture_client import CaptureFacts
+from zeta.telemetry.recorder import ObservationRecorder
+recorder = ObservationRecorder.capture(Path(sys.argv[1]), 'session')
+facts = CaptureFacts('POST', 'messages', 'application/json', 'v2', 0, 'session', 0, 'call-1')
+output = recorder.begin_attempt_output('series', facts, socket_path=Path(sys.argv[2]))
+sys.stdin.buffer.read(1)
+output.observe('accepted', 'one sk-' + 'A' * 32)
+threading.Event().wait(30)
+"""
+            with subprocess.Popen([sys.executable, "-c", code, str(env.home), str(env.socket_path)], stdin=subprocess.PIPE) as child:
+                try:
+                    assert child_open.wait(hang_guard())
+                    open_only()
+                    child.stdin.write(b"+")
+                    child.stdin.flush()
+                    assert reached.wait(hang_guard())
+                    open_only()
+                finally:
+                    child.kill()
+                    child.wait(timeout=hang_guard())
+                    release.set()
+            restart(listen=False)
+            available("process_lost", "process_lost", first, second)
+            return
+
+        output = env.recorder.begin_attempt_output("series", _facts(0), socket_path=env.socket_path)
+        assert output is not None
+        stack.callback(output.finish, terminal)
+        if cut in {"send", "o0"}:
+            assert reached.wait(hang_guard())
+            open_only()
+            if cancel:
+                output.finish(terminal)
+            release.set()
+        if case == "receipt-only":
+            output.finish(terminal)
+            ack("capacity_refused")
+            assert exchanges.get(timeout=hang_guard()) == "receipt"
+            available(terminal, "capacity_refused")
+            return
+        if case == "fail-before-open":
+            ack("receiver_unavailable")
+            output.finish(terminal)
+            open_only()
+            return
+
+        ack()
+        if case == "duplicate":
+            assert exchanges.get(timeout=hang_guard()) is None
+            release.set()
+        open_only()
+        if case not in {"cancel-before-open", "cancel-open-commit", "cancel-open-ack"}:
+            output.observe("accepted", f"one {secret}")
+            if cut == "o1":
+                assert reached.wait(hang_guard())
+                open_only()
+                if cancel:
+                    output.finish(terminal)
+                release.set()
+            ack("receiver_unavailable" if case == "fail-after-open-ack" else None)
+            open_only()
+            if case in {"conflict", "duplicate"}:
+                assert exchanges.get(timeout=hang_guard()) == ("redacted_conflict" if case == "conflict" else None)
+            if case == "receiver-restart":
+                restart(listen=True)
+                open_only()
+
+        if not cancel and case != "fail-after-open-ack":
+            # Queue the final record and finish together before the worker can dequeue them.
+            paused, resume = threading.Event(), threading.Event()
+
+            def pause_worker():
+                paused.set()
+                return resume.wait(hang_guard())
+
+            pause = _WRITER.submit(pause_worker)
+            try:
+                assert paused.wait(hang_guard())
+                output.observe("accepted", "two")
+                output.observe("accepted", "three")
+                output.finish(terminal)
+            finally:
+                resume.set()
+            assert pause.result(timeout=hang_guard())
+        else:
+            output.finish(terminal)
+        output.finish("transport_error")  # duplicate finish cannot replace the first terminal
+        expected = (first,) if case in {"cancel-before-open", "cancel-open-commit", "cancel-open-ack"} else (first, second)
+        if case in {"fail-after-open-ack", "fail-after-content-ack"}:
+            if case == "fail-after-content-ack":
+                ack("receiver_unavailable")
+            assert exchanges.get(timeout=hang_guard()) == "receipt"
+            available(terminal, "receiver_unavailable", *(expected if case == "fail-after-content-ack" else (first,)))
+        else:
+            if not cancel:
+                expected += (third, fourth)
+            if case == "lose-terminal-ack":
+                assert reached.wait(hang_guard())
+                available(terminal, None, *expected)
+                release.set()
+            ack()
+            if case == "duplicate":
+                assert exchanges.get(timeout=hang_guard()) is None
+            if case == "fail-after-terminal-ack":
+                env.server.close()
+                env.writer.close()
+            available(terminal, None, *expected)
+
+        if case in {"missing-reference", "missing-payload", "corrupt-blob"}:
+            # Damage a later batch to prove the validated prefix is not returned.
+            key = "SELECT blob_hash FROM output_refs WHERE group_id='series' AND ordinal=1"
+            with closing(sqlite3.connect(database_path(env.home))) as db, db:
+                if case == "missing-reference":
+                    db.execute("DELETE FROM output_refs WHERE group_id='series' AND ordinal=1")
+                elif case == "missing-payload":
+                    db.execute(f"DELETE FROM content_v2_payloads WHERE hash=({key})")
+                else:
+                    db.execute(f"UPDATE content_v2_payloads SET content=zeroblob(length(content)) WHERE hash=({key})")
+            failure = read()  # one synchronous call; no poll, deadline, or producer recovery
+            reason = "advertised_content_corrupt_or_unreadable" if case == "corrupt-blob" else "advertised_content_missing"
+            assert failure == ("terminal_failure", content.CompletedAttemptOutputFailure(reason))
+            assert not hasattr(failure.content, "records")
+        if case == "owner-replaced":
+            replacement = _delete_owner(env.home, replace=True)
+            assert read() == ("deleted", None)
+            assert reader.completed_attempt_output(env.home, replacement, "series") == ("unavailable", None)
+
+
 @pytest.mark.parametrize("overflow", [False, True])
 def test_attempt_output_closes_scalar_before_redaction(tmp_path: Path, overflow: bool) -> None:
     opened = threading.Event()
@@ -2446,16 +2699,15 @@ def test_attempt_output_closes_scalar_before_redaction(tmp_path: Path, overflow:
             assert opened.wait(hang_guard())
             attempt.scalar_delta(("text",), "sk-")
             attempt.scalar_delta(("text",), "A" * (70_000 if overflow else 32))
-            assert reader.observation_content(env.home, env.owner, "attempt", "attempt_output", 1).status == "unavailable"
+            assert reader.completed_attempt_output(env.home, env.owner, "attempt").status == "unavailable"
         finally:
             attempt.finish("cancelled")
         attempt.finish("success")
         assert sealed.wait(hang_guard())
-        row = reader.observation_content(env.home, env.owner, "attempt", "attempt_output", 1)
+        row = reader.completed_attempt_output(env.home, env.owner, "attempt")
         assert row.status == "available"
-        tag, records = row.content
-        assert tag == "a"
-        [record] = records
+        assert row.content.terminal == "cancelled"
+        _, record = row.content.records
         scalar = {key: value for _, key, value in _v2_obj_map(record)}
         value = {key: value for _, key, value in _v2_obj_map(scalar["value"])}
         if overflow:
@@ -2551,10 +2803,10 @@ def test_attempt_output_refusal_keeps_scalar_receipt(tmp_path: Path, refusal: st
             assert fence is not None
             fence.finish("cancelled")
             assert sealed.wait(hang_guard())
-            assert reader.attempt_output_state(env.home, env.owner, "refused").content == {
-                "batches": 0, "terminal": "cancelled", "content_incomplete": True, "incomplete_reason": reason,
-            }
-            assert reader.attempt_output_state(env.home, replacement, "stale").status == "unavailable"
+            assert reader.completed_attempt_output(env.home, env.owner, "refused") == (
+                "available", content.CompletedAttemptOutput("cancelled", (), reason),
+            )
+            assert reader.completed_attempt_output(env.home, replacement, "stale").status == "unavailable"
             with closing(sqlite3.connect(database_path(env.home))) as db:
                 assert db.execute("SELECT group_id,terminal FROM output_attempts WHERE group_id IN ('refused','stale')").fetchall() == [
                     ("refused", "cancelled"),
@@ -2590,6 +2842,7 @@ def test_attempt_output_process_loss_keeps_only_durable_progress(
     child_code = """
 import sys, threading
 from pathlib import Path
+from queue import Queue
 from zeta.telemetry.capture_client import CaptureFacts
 from zeta.telemetry.recorder import ObservationRecorder
 recorder = ObservationRecorder.capture(Path(sys.argv[1]), 'session')
@@ -2633,23 +2886,24 @@ asyncio.run(main())
         monkeypatch.setattr(content.Sweep, "step", signal_sweep)
         env.writer.request_owner_purge()
         assert swept.wait(hang_guard())
-        activities = _activity_rows(env, 2) if acp else {}
-        if acp:
-            assert sorted((kind, terminal) for kind, terminal, _ in activities.values()) == [
-                ("acp_process", "process_lost"), ("acp_prompt", "process_lost"),
-            ]
         env.server.close()
         env.writer.close()
         restarted = store.Writer(database_path(env.home))
         restarted.start()
         try:
-            for group in groups:
-                state = reader.attempt_output_state(env.home, env.owner, group).content
-                assert state == {
-                    "batches": state["batches"] if acp else 1, "terminal": "process_lost", "content_incomplete": True,
-                    "incomplete_reason": "process_lost",
-                }
-                assert reader.observation_content(env.home, env.owner, group, "attempt_output", state["batches"]).status == "unavailable"
+            assert len(groups) == (2 if acp else 1)
+            outputs = _read_completed_outputs(env, groups)
+            activity_kinds = []
+            for output in outputs.values():
+                assert (output.terminal, output.incomplete_reason) == ("process_lost", "process_lost")
+                if acp:
+                    kind, _, _ = _activity_details(output)
+                    activity_kinds.append(kind)
+                else:
+                    [record] = output.records
+                    assert {k: v for _, k, v in _v2_obj_map(record)}["disposition"] == "open"
+            if acp:
+                assert sorted(activity_kinds) == ["acp_process", "acp_prompt"]
             with closing(sqlite3.connect(database_path(env.home))) as db:
                 assert set(db.execute("SELECT group_id,terminal,incomplete_reason FROM output_attempts")) == {
                     (group, "process_lost", "process_lost") for group in groups
@@ -2709,13 +2963,41 @@ async def test_attempt_output_large_tool_record_parser_parity(tmp_path: Path, me
         assert observed_peak - parser_peak <= 1024 * 1024
 
 
+@pytest.fixture
+def output_attempt_ids(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    attempts: list[str] = []
+    begin_attempt_output = ObservationRecorder.begin_attempt_output
+    begin_activity = ObservationRecorder.begin_activity
+
+    def observe_attempt(recorder, attempt, facts, **kwargs):
+        output = begin_attempt_output(recorder, attempt, facts, **kwargs)
+        attempts.append(output.attempt_id)
+        return output
+
+    def observe_activity(recorder, kind, identity):
+        output = begin_activity(recorder, kind, identity)
+        attempts.append(output.attempt_id)
+        return output
+
+    # test-contract: seam capture the exact ID of each recorder-owned output.
+    monkeypatch.setattr(ObservationRecorder, "begin_attempt_output", observe_attempt)
+    monkeypatch.setattr(ObservationRecorder, "begin_activity", observe_activity)
+    return attempts
+
+
+async def _fence_output_writer() -> None:
+    # After finish, the single FIFO worker has all publication work ahead of this fence.
+    fence = _WRITER.submit(lambda: None)
+    await asyncio.to_thread(fence.result, timeout=hang_guard())
+
+
 @pytest.mark.parametrize(("provider", "reason"), (
     ("anthropic", None), ("anthropic", "decode_ambiguity"), ("anthropic", "eof_ambiguity"),
     ("codex", None), ("ollama", None), ("ollama", "product_record_limit"),
     ("raw", None), ("raw", "undecodable"),
 ))
 async def test_malformed_provider_output_retains_only_redacted_record(
-    tmp_path: Path, provider: str, reason: str | None,
+    tmp_path: Path, provider: str, reason: str | None, output_attempt_ids: list[str],
 ) -> None:
     secret = "sk-" + "A" * 32
     payload = f"invalid with {secret}".encode()
@@ -2731,24 +3013,10 @@ async def test_malformed_provider_output_retains_only_redacted_record(
     raw_created = b'data: {"type":"response.created"}\n\n'
     if provider == "raw":
         wire = raw_created + wire
-    opened = threading.Event()
-    captured = threading.Event()
-    found = []
-
-    def fault(event: str, facts: dict[str, object]) -> None:
-        if event == "after_commit_before_ack" and facts["attempt_id"] == "malformed-o0":
-            opened.set()
-        if event == "after_commit_before_ack" and "-o" in facts["attempt_id"]:
-            attempt, _ = facts["attempt_id"].rsplit("-o", 1)
-            state = reader.attempt_output_state(env.home, env.owner, attempt)
-            if state.status == "available" and state.content["terminal"] is not None:
-                found.append(attempt)
-                captured.set()
-
     async def chunks():
         yield wire
 
-    with _capture_env(tmp_path, fault_hook=fault) as env:
+    with _capture_env(tmp_path) as env:
         if provider == "ollama":
             async with httpx.AsyncClient(transport=httpx.MockTransport(lambda _: httpx.Response(200, content=wire))) as client:
                 backend = ollama.OllamaBackend(client=client)
@@ -2764,7 +3032,6 @@ async def test_malformed_provider_output_retains_only_redacted_record(
         else:
             output = env.recorder.begin_attempt_output("malformed", _facts(0), socket_path=env.socket_path)
             assert output is not None
-            assert await asyncio.to_thread(opened.wait, hang_guard())
             try:
                 if provider == "raw":
                     stream, error = validated_sse(chunks(), output), InvalidResponses
@@ -2781,14 +3048,12 @@ async def test_malformed_provider_output_retains_only_redacted_record(
                         pytest.fail("malformed records must not publish product events")
             finally:
                 output.finish("frame_rejected")
-        assert await asyncio.to_thread(captured.wait, hang_guard())
-        records = []
-        [attempt] = found
-        state = reader.attempt_output_state(env.home, env.owner, attempt).content
-        assert state["terminal"] == ("transport_error" if provider == "ollama" else "frame_rejected")
-        for index in range(state["batches"]):
-            batch = reader.observation_content(env.home, env.owner, attempt, "attempt_output", index)
-            records.extend({k: v for _, k, v in _v2_obj_map(record)} for record in batch.content[1])
+        [attempt] = output_attempt_ids
+        await _fence_output_writer()
+        result = await asyncio.to_thread(reader.completed_attempt_output, env.home, env.owner, attempt)
+        assert result.status == "available", result
+        assert result.content.terminal == ("transport_error" if provider == "ollama" else "frame_rejected")
+        records = [{k: v for _, k, v in _v2_obj_map(record)} for record in result.content.records]
         [rejected] = [record for record in records if record.get("disposition") == "rejected"]
         if provider == "raw":
             [accepted] = [record for record in records if record.get("disposition") == "raw"]
@@ -2838,13 +3103,14 @@ def test_attempt_output_links_durable_assistant_identity_without_omitting_blob(t
             replace(source, value={"changed": True}),
         ):
             assert reader.attempt_output_link(env.home, env.owner, "accepted", lambda _, wrong=wrong: wrong) == ("hash_mismatch", None)
-        assert reader.observation_content(env.home, env.owner, "accepted", "attempt_output", 0).status == "available"
+        assert reader.completed_attempt_output(env.home, env.owner, "accepted").status == "available"
+
 
 
 @pytest.mark.parametrize("terminal", ("success", "transport_error", "cancelled", "generator_closed", "compaction", "reconciliation", "retry"))
 @pytest.mark.platform
 async def test_ollama_terminal_retains_accepted_output(
-    tmp_path: Path, terminal: str, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, terminal: str, output_attempt_ids: list[str],
 ) -> None:
     from zeta.compaction import CompactionPolicy, SummaryCompletionError
     from zeta.memory.provider import complete_reconciliation
@@ -2853,7 +3119,6 @@ async def test_ollama_terminal_retains_accepted_output(
 
     owner_failure = terminal in {"compaction", "reconciliation"}
     paused = asyncio.Event()
-    attempts: list[str] = []
     requests = 0
     expect_attempts = 2 if terminal == "retry" else 1
 
@@ -2869,14 +3134,6 @@ async def test_ollama_terminal_retains_accepted_output(
                 paused.set()
                 await asyncio.wait_for(asyncio.Event().wait(), hang_guard())
             yield b'{"message":{"content":""},"done":true}\n'
-
-    begin_attempt_output = ObservationRecorder.begin_attempt_output
-
-    def observe_attempt(recorder, attempt, facts, **kwargs):
-        attempts.append(attempt)
-        return begin_attempt_output(recorder, attempt, facts, **kwargs)
-
-    monkeypatch.setattr(ObservationRecorder, "begin_attempt_output", observe_attempt)
 
     async def pull(backend, env):
         with logical_call_scope(recorder=env.recorder, logical_owner_class="session", socket_path=env.socket_path):
@@ -2933,37 +3190,17 @@ async def test_ollama_terminal_retains_accepted_output(
                 assert response.text == "accepted prefix"
             else:
                 await pull(backend, env)
-        assert len(attempts) == len(set(attempts)) == expect_attempts
-        pending = set(attempts)
-        outputs = {}
-        poll_interval = 0.01  # Bound read traffic while terminal metadata and content settle.
-        try:
-            async with asyncio.timeout(hang_guard()):
-                while pending:
-                    for attempt in tuple(pending):
-                        result = await asyncio.to_thread(reader.attempt_output_state, env.home, owner, attempt)
-                        if result.status != "available" or result.content["terminal"] is None:
-                            continue
-                        batches = [
-                            await asyncio.to_thread(reader.observation_content, env.home, owner, attempt, "attempt_output", index)
-                            for index in range(result.content["batches"])
-                        ]
-                        if all(batch.status == "available" for batch in batches):
-                            outputs[attempt] = (result.content["terminal"], batches)
-                            pending.remove(attempt)
-                    if pending:
-                        await asyncio.sleep(poll_interval)
-        except TimeoutError:
-            pytest.fail(f"missing terminal or advertised output batches for {sorted(pending)}")
+        assert len(output_attempt_ids) == len(set(output_attempt_ids)) == expect_attempts
+        await _fence_output_writer()
 
         records_by_terminal = {}
-        for attempt, (outcome, batches) in outputs.items():
-            records = []
-            for batch in batches:
-                records.extend({k: v for _, k, v in _v2_obj_map(record)} for record in batch.content[1])
+        for attempt in output_attempt_ids:
+            result = await asyncio.to_thread(reader.completed_attempt_output, env.home, owner, attempt)
+            assert result.status == "available", result
+            records = [{k: v for _, k, v in _v2_obj_map(record)} for record in result.content.records]
             [scalar] = [record for record in records if record.get("disposition") == "scalar"]
             assert {k: v for _, k, v in _v2_obj_map(scalar["value"])}["text"] == "accepted prefix"
-            records_by_terminal[outcome] = (attempt, records)
+            records_by_terminal[result.content.terminal] = (attempt, records)
         if terminal == "retry":
             assert set(records_by_terminal) == {"success", "transport_error"}
             _, records = records_by_terminal["success"]
@@ -2975,49 +3212,26 @@ async def test_ollama_terminal_retains_accepted_output(
             assert set(records_by_terminal) == {"transport_error" if owner_failure else terminal}
 
 
-def _terminal_output_groups(env, expected, *, exclude_held=False, collect=None):
-    deadline = time.monotonic() + hang_guard()
-    while True:
-        with closing(sqlite3.connect(database_path(env.home))) as db:
-            groups = db.execute("SELECT group_id,next_ordinal,terminal FROM output_attempts").fetchall()
-        if exclude_held:
-            groups = [row for row in groups if not row[0].startswith("held-")]
-        if len(groups) >= expected and all(terminal for _, _, terminal in groups):
-            assert len(groups) == expected, groups
-            snapshot = groups if collect is None else collect(groups)
-            if snapshot is not None:
-                return snapshot
-        assert time.monotonic() < deadline, groups  # test-contract: latency bounded receiver commit wait
-        threading.Event().wait(0.02)  # test-contract: latency receiver commits asynchronously
+def _read_completed_outputs(env: _CaptureEnv, attempts: Iterable[str]) -> dict[str, content.CompletedAttemptOutput]:
+    outputs = {}
+    for attempt in attempts:
+        result = reader.completed_attempt_output(env.home, env.owner, attempt)
+        assert result.status == "available", (attempt, result)
+        outputs[attempt] = result.content
+    return outputs
 
 
-def _activity_rows(env, expected, *, record_counts=None):
-    def collect(groups):
-        # Discover opaque groups through the persisted series, then read through the guarded interface.
-        result = {}
-        for group, count, terminal in groups:
-            records = []
-            for ordinal in range(count):
-                tag, batch = reader.observation_content(env.home, env.owner, group, "attempt_output", ordinal).content
-                assert tag == "a"
-                records.extend({key: value for _, key, value in _v2_obj_map(item)} for item in batch)
-            if records:
-                assert sum(r["disposition"] == "open" for r in records) == 1
-                opening = {key: value for _, key, value in _v2_obj_map(records[0]["value"])}
-                result[group] = (opening["activity"], terminal, records)
-        # A terminal receipt can be visible before the final transformed batch.
-        if record_counts is not None:
-            actual = sorted((kind, len(records)) for kind, _, records in result.values())
-            if actual != sorted(record_counts.items()):
-                return None
-        return result
-
-    return _terminal_output_groups(env, expected, collect=collect)
+def _activity_details(output: content.CompletedAttemptOutput):
+    records = [{key: value for _, key, value in _v2_obj_map(item)} for item in output.records]
+    [opening] = [record for record in records if record["disposition"] == "open"]
+    assert records[0] == opening
+    opening_value = {key: value for _, key, value in _v2_obj_map(opening["value"])}
+    return opening_value["activity"], output.terminal, records
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("capture", [False, True], ids=["capture-off", "capture-on"])
-async def test_acp_and_tool_activity_is_ordered_redacted_and_purged_with_its_source(tmp_path, capture):
+async def test_acp_and_tool_activity_is_ordered_redacted_and_purged_with_its_source(tmp_path, capture, output_attempt_ids):
     from types import SimpleNamespace
 
     from zeta.acp.config import ACPAgentConfig
@@ -3063,8 +3277,10 @@ async def test_acp_and_tool_activity_is_ordered_redacted_and_purged_with_its_sou
             )
         finally:
             await session.close()
-        record_counts = {"acp_process": 3, "acp_prompt": 11, "native_tool": 3} if capture else {}
-        activities = await asyncio.to_thread(_activity_rows, env, len(record_counts), record_counts=record_counts)
+        assert len(output_attempt_ids) == len(set(output_attempt_ids)) == (3 if capture else 0)
+        await _fence_output_writer()
+        outputs = await asyncio.to_thread(_read_completed_outputs, env, output_attempt_ids)
+        activities = {group: _activity_details(output) for group, output in outputs.items()}
         assert sorted((k, t, len(rows)) for k, t, rows in activities.values()) == ([
             ("acp_process", "closing", 3), ("acp_prompt", "success", 11), ("native_tool", "success", 3),
         ] if capture else [])
@@ -3098,8 +3314,8 @@ async def test_acp_and_tool_activity_is_ordered_redacted_and_purged_with_its_sou
         _inspect_no_secret_leak(env.telemetry_dir, None, (secret.encode(), result_secret.encode(), b"fixture-nested-secret"))
 
         replacement = _delete_owner(env.home, replace=True)
-        assert reader.observation_content(env.home, env.owner, group, "attempt_output", 0).status == "deleted"
-        assert reader.observation_content(env.home, replacement, group, "attempt_output", 0).status == "unavailable"
+        assert reader.completed_attempt_output(env.home, env.owner, group).status == "deleted"
+        assert reader.completed_attempt_output(env.home, replacement, group).status == "unavailable"
         env.writer.request_owner_purge()
         deadline = time.monotonic() + hang_guard()
         while True:
@@ -3114,7 +3330,7 @@ async def test_acp_and_tool_activity_is_ordered_redacted_and_purged_with_its_sou
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mcp", [False, True], ids=["native", "mcp"])
-async def test_native_tool_activity_keeps_parallel_results_and_cancellation_separate(tmp_path, mcp):
+async def test_native_tool_activity_keeps_parallel_results_and_cancellation_separate(tmp_path, mcp, output_attempt_ids):
     from types import SimpleNamespace
 
     from tests.support.owned import await_or_fail
@@ -3155,8 +3371,11 @@ async def test_native_tool_activity_keeps_parallel_results_and_cancellation_sepa
             task.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await await_or_fail(task, what="cancelled handler exits")
-        activities = await asyncio.to_thread(_activity_rows, env, 3)
-        done = {terminal: records for kind, terminal, records in activities.values() if kind == "native_tool"}
+        assert len(output_attempt_ids) == len(set(output_attempt_ids)) == 3
+        await _fence_output_writer()
+        outputs = await asyncio.to_thread(_read_completed_outputs, env, output_attempt_ids)
+        activities = [_activity_details(output) for output in outputs.values()]
+        done = {terminal: records for kind, terminal, records in activities if kind == "native_tool"}
         assert set(done) == {"success", "failed", "cancelled"}
         assert len(activities) == 3
         assert [r["disposition"] for r in done["failed"]] == ["open", "arguments", "result"]
@@ -3177,7 +3396,7 @@ async def test_native_tool_activity_keeps_parallel_results_and_cancellation_sepa
     ("exit", "acp_protocol", "process_exit", None),
     ("controls-telemetry", None, "cancelled", "permission_request"),
 ])
-async def test_acp_activity_terminal_matrix(tmp_path, scenario, kind, terminal, observed):
+async def test_acp_activity_terminal_matrix(tmp_path, scenario, kind, terminal, observed, output_attempt_ids):
     from tests.support.owned import await_or_fail
     from zeta.acp.client import ACPError
     from zeta.acp.config import ACPAgentConfig
@@ -3222,17 +3441,22 @@ async def test_acp_activity_terminal_matrix(tmp_path, scenario, kind, terminal, 
                     await await_or_fail(prompt, what="failed ACP prompt")
                 assert failure.value.kind == kind
                 if terminal == "process_exit":
-                    await asyncio.to_thread(_activity_rows, env, 2)
+                    # Let the process-exit producer finish before close cancels its watcher.
+                    _, exit_watcher = session.tasks
+                    await await_or_fail(exit_watcher, what="ACP process exit watcher")
             else:
                 assert (await await_or_fail(prompt, what="completed ACP prompt")).endswith("fixture task")
         finally:
             await session.close()
-        activities = await asyncio.to_thread(_activity_rows, env, 2)
-        assert sorted((k, t) for k, t, _ in activities.values()) == [
+        assert len(output_attempt_ids) == len(set(output_attempt_ids)) == 2
+        await _fence_output_writer()
+        outputs = await asyncio.to_thread(_read_completed_outputs, env, output_attempt_ids)
+        activities = [_activity_details(output) for output in outputs.values()]
+        assert sorted((k, t) for k, t, _ in activities) == [
             ("acp_process", "process_exit" if terminal == "process_exit" else "closing"),
             ("acp_prompt", terminal),
         ]
-        [records] = [rows for k, _, rows in activities.values() if k == "acp_prompt"]
+        [records] = [rows for k, _, rows in activities if k == "acp_prompt"]
         thoughts = [{key: value for _, key, value in _v2_obj_map(r["value"])}
                     for r in records if r["disposition"] == "scalar"]
         thoughts = [r for r in thoughts if r["channel"] == ["a", ["agent_thought_chunk"]]]
@@ -3258,7 +3482,7 @@ async def test_acp_activity_terminal_matrix(tmp_path, scenario, kind, terminal, 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("refusal", "reason"), [("active", "output_active_limit"), ("cap", "capacity_refused")])
-async def test_acp_activity_refusal_keeps_terminal_receipts(tmp_path, refusal, reason):
+async def test_acp_activity_refusal_keeps_terminal_receipts(tmp_path, refusal, reason, output_attempt_ids):
     from zeta.acp.config import ACPAgentConfig
     from zeta.acp.session import ACPSession
 
@@ -3272,16 +3496,18 @@ async def test_acp_activity_refusal_keeps_terminal_receipts(tmp_path, refusal, r
         child.mkdir(parents=True)
         session = ACPSession(child, recorder=env.recorder)
         with _hold_output_slots(env, refusal):
+            first_activity = len(output_attempt_ids)
             try:
                 await session.start(ACPAgentConfig(sys.executable, (str(fixture), "ordinary")),
                                     str(child), "session:1", "agy", commit)
                 assert (await session.prompt("fixture task", lambda _: None, lambda _: None)).endswith("fixture task")
             finally:
                 await session.close()
-            rows = await asyncio.to_thread(_terminal_output_groups, env, 2, exclude_held=True)
-            assert sorted((batches, terminal) for _, batches, terminal in rows) == [(0, "closing"), (0, "success")]
-            for group, _, terminal in rows:
-                assert reader.attempt_output_state(env.home, env.owner, group).content == {
-                    "batches": 0, "terminal": terminal, "content_incomplete": True, "incomplete_reason": reason,
-                }
-                assert reader.observation_content(env.home, env.owner, group, "attempt_output", 0).status == "unavailable"
+            attempts = output_attempt_ids[first_activity:]
+            assert len(attempts) == len(set(attempts)) == 2
+            await _fence_output_writer()
+            outputs = await asyncio.to_thread(_read_completed_outputs, env, attempts)
+            assert sorted(output.terminal for output in outputs.values()) == ["closing", "success"]
+            for output in outputs.values():
+                assert output.records == ()
+                assert output.incomplete_reason == reason

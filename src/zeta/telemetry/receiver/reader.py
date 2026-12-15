@@ -675,6 +675,8 @@ def observation_content(home: Path, owner: CaptureOwner, group_id: str, kind: st
     """Read one owned observation off-loop, with no stale preview/hash fallback."""
     if owner_liveness(owner, home) != "live":
         return content.Result("deleted")
+    if kind == "attempt_output":
+        return content.Result("unavailable")
     return _snapshot(home, lambda connection: content.read(
         connection, home, owner, group_id, kind, ordinal, load,
     ))
@@ -683,6 +685,17 @@ def observation_content(home: Path, owner: CaptureOwner, group_id: str, kind: st
 def attempt_output_link(home: Path, owner: SessionOwner, attempt: str,
                         load: Callable[[content.TranscriptRef], content.SourceValue | None]) -> content.Result:
     return _snapshot(home, lambda db: content.read_output_link(db, home, owner, attempt, load))
+
+
+def completed_attempt_output(home: Path, owner: CaptureOwner, attempt: str) -> content.Result:
+    """Read all validated terminal output in one snapshot. Call off the event loop."""
+    if owner_liveness(owner, home) != "live":
+        return content.Result("deleted")
+    try:
+        result = _snapshot(home, lambda db: content._read_completed_output(db, owner, attempt))
+    except Unavailable:
+        result = content.Result("unavailable")
+    return result if owner_liveness(owner, home) == "live" else content.Result("deleted")
 
 
 def attempt_output_state(home: Path, owner: CaptureOwner, attempt: str) -> content.Result:
