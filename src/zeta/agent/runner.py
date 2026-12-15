@@ -103,7 +103,7 @@ from .receipt import (
     child_failure_result,
 )
 from .result_payload import _foreground_terminal_stats
-from .resume_descriptor import preset_snapshot
+from .resume_descriptor import child_resume_descriptor
 from .tool_results import validated_tool_result
 from .turn_limit import (
     ChildTurnControl,
@@ -873,24 +873,12 @@ async def _run_child(
     setup_task = asyncio.current_task()
     assert setup_task is not None
     store_bound = False
-    binding = loop.tool_registry.delivery_policy
     selected_accounts = child_account_pins.snapshot() if child_account_pins is not None else {}
-    resume = None
-    if external_child is not None:
-        resume = external_child.resume_descriptor(child_cwd, description, child_depth, requested_max_turns)
-    elif background and loop.store.child_recovery_enabled and (binding is None or loop.store.child_delivery_policy_enabled):
-        provider = getattr(child_backend, "provider", None)
-        resume = {
-            "preset": preset_snapshot(preset), "requested_model": admission.requested_model,
-            "model": effective_model, "provider": provider or "unconfigured",
-            "requested_max_turns": arguments.get("max_turns"),
-            "effective_max_turns": requested_max_turns, "depth": child_depth,
-            "cwd": child_cwd, "description": description, "background": background,
-            "follow_up": follow_up_loop, "explicit_finish": explicit_finish,
-            "account_pins": "selected",
-            "selected_accounts": {name: str(account) for name, account in selected_accounts.items()},
-            **({"delivery_tool_policy": binding.current.to_stored()} if binding is not None else {}),
-        }
+    resume = child_resume_descriptor(
+        loop, external_child, child_backend, preset, admission.requested_model, effective_model,
+        arguments.get("max_turns"), requested_max_turns, child_depth, child_cwd, description,
+        background=background, follow_up=follow_up_loop, explicit_finish=explicit_finish, selected_accounts=selected_accounts,
+    )
 
     async def register_run() -> ChildRunTransitionOwner:
         await loop.store._commit_storage_command(_RegisterAgentChildCommand(

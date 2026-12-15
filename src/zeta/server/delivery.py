@@ -8,6 +8,7 @@ import json
 import logging
 import secrets
 from collections.abc import Callable, Coroutine, Mapping
+from contextlib import nullcontext
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any
@@ -182,7 +183,7 @@ class DeliveryRequests:
         def start() -> None:
             binding = CausalToolPolicyOwner(published_policy) if published_policy is not None else None
             self._published_policy = (control._turn_generation + 1, binding) if binding is not None else None
-            with loop.tool_registry.delivery_turn(binding):
+            with (loop.tool_registry.delivery_turn(binding) if binding is not None else nullcontext()):
                 control.start_turn(
                     value.text, origin=value.origin, user_message=message,
                     persist_user_message=False, allow_assistant_reset="assistant_reset" in features,

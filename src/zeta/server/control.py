@@ -13,16 +13,10 @@ from typing import TYPE_CHECKING, Any
 from ..core.approval import (
     ApprovalPolicy,
     ApprovalRequest,
-    PermissionSnapshot,
     SessionGrantChange,
-    SessionGrantNotFound,
 )
 from ..core.commands.slash_registry import SlashLock
-from ..core.permission_grants import (
-    permission_snapshot,
-    revoke_session_grants,
-    session_grant_change,
-)
+from ..core.permission_grants import session_grant_change
 from ..core.store import ConversationStore
 from ..protocol.types import (
     ErrorInfo,
@@ -52,6 +46,7 @@ from .approval_lifecycle import (
     Terminate,
 )
 from .delivery import DeliveryRequests, PendingModelInputs, TurnOutcome
+from .handlers.resources.session_grants import event_data
 from .host_commands import SessionHostCommands
 from .protocol import (
     ApprovalDecision,
@@ -1422,87 +1417,3 @@ def _approval_key(event: StreamEvent) -> ApprovalKey:
     if isinstance(child_id, str) and raw_request_id:
         return child_id, raw_request_id
     return raw_request_id
-
-
-FEATURE = "session_grants"
-READ = "session_grants"
-REVOKE = "revoke_session_grants"
-
-
-def require_feature(features: frozenset[str]) -> None:
-    if FEATURE not in features:
-        raise ProtocolError(
-            ErrorDescriptor.METHOD_NOT_FOUND,
-            "session grants require the negotiated session_grants feature",
-        )
-
-
-def read(
-    policy: ApprovalPolicy | None, session_id: str | None, params: dict[str, Any]
-) -> dict[str, object]:
-    if params:
-        raise ProtocolError(
-            ErrorDescriptor.INVALID_SESSION_GRANTS_PARAMS,
-            "session_grants takes no params",
-        )
-    if policy is None or session_id is None:
-        raise ProtocolError(ErrorDescriptor.NO_ACTIVE_SESSION, "no active session")
-    return snapshot_result(permission_snapshot(policy), session_id)
-
-
-def revoke(
-    policy: ApprovalPolicy | None,
-    session_id: str | None,
-    params: dict[str, Any],
-) -> tuple[dict[str, object], SessionGrantChange]:
-    if policy is None or session_id is None:
-        raise ProtocolError(ErrorDescriptor.NO_ACTIVE_SESSION, "no active session")
-    valid_grant = (
-        set(params) == {"grant"}
-        and isinstance(params.get("grant"), str)
-        and bool(params["grant"])
-    )
-    valid_clear = set(params) == {"clear"} and params.get("clear") is True
-    if not (valid_grant or valid_clear):
-        raise ProtocolError(
-            ErrorDescriptor.INVALID_SESSION_GRANTS_REVOKE,
-            "invalid revoke_session_grants params",
-        )
-    try:
-        change = (
-            revoke_session_grants(policy, exact=params["grant"])
-            if valid_grant
-            else revoke_session_grants(policy, clear=True)
-        )
-    except SessionGrantNotFound as exc:
-        raise ProtocolError(
-            ErrorDescriptor.SESSION_GRANT_NOT_FOUND,
-            "session grant not found",
-            {"grant": exc.grant},
-        ) from exc
-    return {
-        "removed": list(change.changed),
-        "grants": snapshot_result(change.snapshot, session_id),
-    }, change
-
-
-def event_data(change: SessionGrantChange, session_id: str) -> dict[str, object]:
-    return {
-        "change": change.change,
-        "changed": list(change.changed),
-        "grants": snapshot_result(change.snapshot, session_id),
-    }
-
-
-def snapshot_result(snapshot: PermissionSnapshot, session_id: str) -> dict[str, object]:
-    return {
-        "session_id": session_id,
-        "default": snapshot.default.value,
-        "precedence": list(snapshot.precedence),
-        "rules": {
-            "deny": list(snapshot.deny),
-            "ask": list(snapshot.ask),
-            "allow": list(snapshot.allow),
-        },
-        "session_grants": list(snapshot.session_grants),
-    }

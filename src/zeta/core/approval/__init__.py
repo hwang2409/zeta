@@ -17,7 +17,6 @@ from ...protocol.types import (
     Message,
     MessageRole,
     ToolCall,
-    ToolResult,
     ToolUseContent,
 )
 from ...runtime._async_close import task_is_cancelling
@@ -44,6 +43,10 @@ from ._values import (
     PermissionSnapshot,
     SessionGrantChange,
     SessionGrantNotFound,
+    _decision,
+    _resolved_decision,
+    _stricter_than_ask,
+    canceled_result,
 )
 
 __all__ = [
@@ -1482,27 +1485,3 @@ class ApprovalPolicy(ApprovalAbortPolicy):
         if self._store is None:
             raise RuntimeError("approval policy requires a conversation store")
         return self._store
-
-
-def _stricter_than_ask(decision: ApprovalDecision) -> ApprovalDecision:
-    return ApprovalDecision.DENY if decision is ApprovalDecision.DENY else ApprovalDecision.ASK
-
-
-def _decision(value: ApprovalDecision | str) -> ApprovalDecision:
-    try:
-        return ApprovalDecision(value)
-    except ValueError as exc:
-        raise ValueError(f"invalid approval decision: {value}") from exc
-
-
-def _resolved_decision(value: str | None) -> ApprovalDecision | None:
-    if value == ApprovalDecision.ALLOW.value:
-        return ApprovalDecision.ALLOW
-    if value == ApprovalDecision.DENY.value:
-        return ApprovalDecision.DENY
-    return None
-
-
-def canceled_result(tool_call_id: str, text: str | None = None) -> ToolResult:
-    return ToolResult(tool_call_id, text or "tool execution canceled", True, is_canceled=True)
-
