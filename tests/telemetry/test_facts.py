@@ -1156,3 +1156,38 @@ async def test_compaction_parent_and_terminal_at_receiver(source_projection, ref
         assert child['terminal_kind'] == 'success'
         assert child['records'][-1]['scalar']['count'] == len(summary)
         assert parent['records'][-1]['scalar']['count'] == result.token_count
+
+
+@pytest.mark.platform
+async def test_context_notification_visibility_at_receiver(source_projection):
+    from tests.test_agent import _task_exit_input
+    from zeta.agent.pending_delivery import StepDeliveryFlow
+    from zeta.core.context import ContextAssembler
+    from zeta.core.store import ConversationStore
+    from zeta.storage_format import advance
+
+    recorder, rows = source_projection
+    advance(recorder.home, expected_epoch=0)
+    with ConversationStore(recorder.home / 'sessions' / recorder.owner.source_session_id) as store:
+        assembler = ContextAssembler(store, token_budget=8000)
+        assembler.capture_recorder = recorder
+        flow = StepDeliveryFlow(store, context_assembler=assembler)
+        entries = [(await flow.produce(_task_exit_input(name))).entries[0] for name in ('first-task', 'second-task')]
+        entry_ids = {entry.id for entry in entries}
+        prepared = await flow.prepare_request('after_tools', ())
+        assert prepared.overflow_message is None
+        before = await assembler.assemble()
+        pending_rows = rows()
+        published = await flow.acknowledge_active()
+        assert {entry.id for entry in published.notifications} == entry_ids
+        after = await assembler.assemble()
+        committed_rows = rows()
+
+    assert all('first-task' not in str(message.to_dict()) for message in before)
+    assert any(all(name in str(message.to_dict()) for name in ('first-task', 'second-task')) for message in after)
+    before_ids = {row['operation_id'] for row in pending_rows}
+    for state, trigger in [(pending_rows, 'notification_pending'),
+                           ([row for row in committed_rows if row['operation_id'] not in before_ids], 'notification_included')]:
+        counts = [fact['scalar']['after'] for row in state if row['operation_kind'] == 'context'
+                  for fact in row['records'] if fact['subtype'] == trigger]
+        assert counts == [len(entry_ids)]
