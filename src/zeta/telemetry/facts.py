@@ -285,11 +285,20 @@ class PhaseFact:
     end_ns: int
 
 
+class InstructionComponent(StrEnum):
+    DEFAULT_CONTEXT = 'default_context'
+    IDENTITY = 'identity'
+    SKILL_INDEX = 'skill_index'
+    PROJECT_MEMORY = 'project_memory'
+    CHILD_PROFILE_BODY = 'child_profile_body'
+
+
 @dataclass(frozen=True, slots=True)
 class VersionFact:
     dimension: Dimension
     value: str | int | None = None
     reason: Literal['unavailable', 'not_observable', 'legacy_unowned_prompt', 'skill_unavailable', 'skill_read_failed', 'profile_unavailable'] | None = None
+    instruction_component: InstructionComponent | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -441,7 +450,12 @@ def validate(fact: Scalar) -> None:
             number(end)
             if start > end:
                 raise ValueError('decreasing phase')
-        case VersionFact(dimension, value, reason):
+        case VersionFact(dimension, value, reason, component):
+            if component is not None and (dimension is not Dimension.INSTRUCTION
+                                          or not isinstance(component, InstructionComponent)):
+                raise ValueError('invalid instruction component')
+            if dimension is Dimension.INSTRUCTION and (component is None) != (reason == 'legacy_unowned_prompt'):
+                raise ValueError('instruction ownership is required')
             if not isinstance(dimension, Dimension):
                 raise TypeError('unknown dimension')
             if value is None:
@@ -624,6 +638,8 @@ def _decode_fact(tag: str, data: dict) -> Scalar:
                 data[key] = enum(data[key])
     if cls is VersionFact:
         data['dimension'] = Dimension(data['dimension'])
+        if data['instruction_component'] is not None:
+            data['instruction_component'] = InstructionComponent(data['instruction_component'])
     if cls in (Operation, OwnerTransitionSpec):
         for key in ('subject_owner', 'current_owner'):
             if data[key] is not None:

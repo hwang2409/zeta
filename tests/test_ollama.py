@@ -1904,6 +1904,16 @@ async def test_runtime_composition_versions_at_receiver(tmp_path: Path, resuming
         def refuse_backend(*args, **kwargs):
             raise BackendConstructionFailed
 
+        from zeta.runtime.prompt import owned_span
+
+        prompt = 'identity\nproject instructions' if resuming else 'legacy prompt'
+        spans = {'identity': owned_span(prompt, 0, 8), 'default_context': owned_span(prompt)} if resuming else {}
+        context = ProjectContext(
+            prompt, (), prompt_recipe='default' if resuming else None,
+            prompt_components={name: {'offset': span.offset, 'length': span.length, 'digest': span.digest}
+                               for name, span in spans.items()},
+        )
+
         def compose():
             advance(env.home, expected_epoch=0)
             manager = SessionManager(env.home)
@@ -1914,7 +1924,7 @@ async def test_runtime_composition_versions_at_receiver(tmp_path: Path, resuming
                 try:
                     return compose_runtime(
                         home=env.home, cwd=tmp_path, manager=manager, config=config, provider='ollama',
-                        model=DEFAULT_OLLAMA_MODEL, project_context=ProjectContext('system', ()),
+                        model=DEFAULT_OLLAMA_MODEL, project_context=context,
                         backend_builder=refuse_backend if backend_fails else build_interactive_backend, opened=opened,
                         skill_catalog=SkillCatalog.empty(), agent_catalog=AgentCatalog.empty(),
                         telemetry=Telemetry(capture_home=env.home), auto_project=False,
@@ -1950,7 +1960,7 @@ async def test_runtime_composition_versions_at_receiver(tmp_path: Path, resuming
                           and any(r['scalar'].get('dimension') == 'writer_epoch' for r in row['records'])]
             assert operation['terminal_kind'] == 'success'
             dimensions = {r['scalar']['dimension']: (r['scalar']['value'], r['scalar']['reason'])
-                          for r in operation['records'] if r['record_kind'] == 'version'}
+                          for r in operation['records'] if r['record_kind'] == 'version' and r['scalar']['dimension'] != 'instruction'}
 
             def digest(value: object) -> tuple[str, None]:
                 return canonicalize(value).hash.removeprefix('v2:'), None
@@ -1966,7 +1976,11 @@ async def test_runtime_composition_versions_at_receiver(tmp_path: Path, resuming
                 'tool_schema': digest(loop.tool_schemas),
                 'tool_registry': digest(tuple(schema.get('name') for schema in loop.tool_schemas)),
                 'skill_catalog': digest(SkillCatalog.empty().to_snapshot()),
-                'profile': (None, 'profile_unavailable'), 'instruction': (None, 'legacy_unowned_prompt'),
+                'profile': (None, 'profile_unavailable'),
             }
+            instructions = {(r['scalar'].get('instruction_component'), r['scalar']['value'], r['scalar']['reason'])
+                            for r in operation['records'] if r['scalar'].get('dimension') == 'instruction'}
+            assert instructions == ({('identity', *digest('identity')), ('default_context', *digest(prompt))}
+                                    if resuming else {(None, None, 'legacy_unowned_prompt')})
         finally:
             await close_session(composition.loop)

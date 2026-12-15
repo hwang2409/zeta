@@ -38,7 +38,7 @@ from ..skills import SkillCatalog
 from ..skills.agent_catalog import AgentCatalog
 from ..storage_format import open_writer, writer_epoch
 from ..telemetry import Telemetry
-from ..telemetry.fact_versions import artifact, versions
+from ..telemetry.fact_versions import artifact, instruction_versions, versions
 from ..telemetry.facts import Dimension, Kind, VersionFact
 from ..telemetry.recorder import ObservationRecorder
 from ..tools._shared import tool_process_record
@@ -294,10 +294,11 @@ def compose_runtime(
                 else cwd
             ),
         }
-        if project_context.prompt_recipe is None:
+        runtime_prompt = None if project_context.prompt_recipe is None else _runtime_prompt(project_context)
+        if runtime_prompt is None:
             loop_kwargs["system_prompt"] = project_context.system_prompt
         else:
-            loop_kwargs["runtime_prompt"] = _runtime_prompt(project_context)
+            loop_kwargs["runtime_prompt"] = runtime_prompt
         if max_turns is not None and max_turns > 0:
             loop_kwargs["max_turns"] = max_turns
         registry = ToolRegistry(
@@ -560,8 +561,7 @@ def compose_runtime(
                 artifact(Dimension.TOOL_SCHEMA, loop.tool_schemas),
                 artifact(Dimension.TOOL_REGISTRY, tuple(schema.get('name') for schema in loop.tool_schemas)),
                 artifact(Dimension.SKILL_CATALOG, skill_catalog.to_snapshot()),
-                artifact(Dimension.INSTRUCTION, dict(project_context.prompt_components)) if project_context.prompt_components else
-                VersionFact(Dimension.INSTRUCTION, reason='legacy_unowned_prompt'),
+                *instruction_versions(project_context.system_prompt, runtime_prompt.prompt_components if runtime_prompt else {}),
             ]
             # Composition owns the selected profile, not a fresh catalog lookup.
             profile = next((entry for entry in agent_catalog.to_snapshot()

@@ -9,6 +9,7 @@ from .facts import (
     Decision,
     DecisionFact,
     Dimension,
+    InstructionComponent,
     Kind,
     LinkFact,
     NotificationKind,
@@ -27,6 +28,21 @@ def artifact(dimension: Dimension, value: object) -> VersionFact:
         return VersionFact(dimension, digest)
     except Exception:  # noqa: BLE001 - redaction failure is not a failed load or commit
         return VersionFact(dimension, reason='unavailable')
+
+
+def instruction_versions(text: str, components: dict[str, dict[str, int | str]]) -> list[VersionFact]:
+    """Hash only the redacted text from each known span in the adopted prompt."""
+    values = []
+    for component in InstructionComponent:
+        if (span := components.get(component)) is None:
+            continue
+        offset, length = span.get('offset'), span.get('length')
+        if type(offset) is not int or type(length) is not int or not 0 <= offset <= offset + length <= len(text):
+            values.append(VersionFact(Dimension.INSTRUCTION, reason='unavailable', instruction_component=component))
+            continue
+        digest = artifact(Dimension.INSTRUCTION, text[offset:offset + length])
+        values.append(VersionFact(Dimension.INSTRUCTION, digest.value, digest.reason, component))
+    return values or [VersionFact(Dimension.INSTRUCTION, reason='legacy_unowned_prompt')]
 
 
 def versions(recorder: ObservationRecorder, kind: Kind, values: Sequence[VersionFact],
