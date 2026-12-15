@@ -374,3 +374,45 @@ async def test_retry_wait_source_mirror(source_projection, reason, stall, trigge
         trigger, closed, 1375, raw,
     )
     assert row['terminal_kind'] == 'success'
+
+
+@pytest.mark.parametrize(('branch', 'decision', 'terminal'), [
+    ('headless_ask_denied', 'deny', 'refused'),
+    ('user_resolution', 'deny', 'refused'),
+    ('user_resolution', 'allow', 'authorized'),
+    ('abort_race', None, 'cancelled'),
+])
+async def test_approval_settlement_source_mirror(source_projection, tmp_path, branch, decision, terminal):
+    from types import SimpleNamespace
+
+    from zeta.core.abort import AbortSignal
+    from zeta.core.approval import ApprovalPolicy
+    from zeta.core.store import ConversationStore
+    from zeta.protocol.types import ToolCall
+    from zeta.storage_format import advance
+    from zeta.tools._action_metadata import ApprovalBinding, ResolvedCapability
+
+    sink, rows = source_projection
+    abort = AbortSignal()
+    advance(tmp_path, expected_epoch=0)
+    store = ConversationStore(tmp_path / 'approval-store', cwd=tmp_path)
+    policy = ApprovalPolicy(store=store)
+    policy.capture_recorder = SimpleNamespace(begin_operation=sink)
+    policy.asks_deny = branch == 'headless_ask_denied'
+    call = ToolCall('request', 'demo', {})
+    capability = ResolvedCapability('demo', None, True, None, None, ApprovalBinding.NONE, None)
+
+    def settle():
+        if branch == 'abort_race':
+            abort.abort()
+        else:
+            assert policy.resolve(call.id, decision)
+
+    try:
+        result = await policy.authorize(call, abort, capability=capability, on_pending=settle)
+        assert result == decision
+    finally:
+        store.close()
+    row, = [row for row in rows() if any(record['scalar'].get('trigger') == branch for record in row['records'])]
+    assert row['terminal_kind'] == terminal
+    assert any(record['scalar'] == {'kind': 'tool', 'identity': call.id} for record in row['records'])
