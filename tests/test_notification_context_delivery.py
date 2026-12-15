@@ -188,12 +188,15 @@ async def test_serve_claim_precedes_refresh_and_is_negotiated(tmp_path, monkeypa
         controller, observer, old = clients
         await negotiate(controller, replay=False, protocol_version="1.2", extra=("notification_context_v1",))
         session = (await controller.request(2, "new_session", {}))["result"]["session"]["session_id"]
-        for client, features in ((observer, ("notification_context_v1",)), (old, ())):
+        for client, features in ((observer, ("notification_context_v1", "session_history_backward")), (old, ())):
             await negotiate(client, observer=True, protocol_version="1.2", extra=features)
             joined = await client.request(2, "session_history_and_subscribe", {"session_id": session})
             assert "result" in joined, joined
         runtime = server.controllers.attached().runtime
         store = runtime.opened.store
+        anchor = await store.append_message_async(with_message_origin(
+            Message(MessageRole.USER, [TextContent("history anchor")]), MessageOrigin.USER,
+        ))
         _task_catalog(store, [TASK])
         params = _params(session, context={"data": "private payload"})
         registered = await controller.request(3, "notification_context_register", params)
@@ -229,9 +232,16 @@ async def test_serve_claim_precedes_refresh_and_is_negotiated(tmp_path, monkeypa
                 assert "private payload" in prior["content"][0]["text"]
             else:
                 assert not projected
+        backwards = (await observer.request(6, "session_history", {"session_id": session, "before": None}))["result"]
+        rows = backwards["messages"]
+        (row,) = [row for row in rows if row.get("event") == "notification_context_claimed"]
+        assert rows[rows.index(row) - 1]["id"] + ":notification_context_claimed" == row["id"]
         release.set()
         await controller.event("turn_end")
         assert len(backend.calls) == 1
+        await store.append_message_fork_async(anchor.id)
+        backwards = (await observer.request(7, "session_history", {"session_id": session, "before": None}))["result"]
+        assert all(item.get("event") != "notification_context_claimed" for item in backwards["messages"])
     finally:
         release.set()
         for client in clients:
