@@ -6,7 +6,7 @@ import json
 import pytest
 
 from scripts.bench.telemetry_capture_gate import snapshot
-from tests.support.owned import await_or_fail
+from tests.support.owned import await_or_fail, hang_guard
 from tests.support.provider_gate import (
     MATRIX,
     ProviderWorkload,
@@ -15,6 +15,7 @@ from tests.support.provider_gate import (
 )
 from tests.telemetry.test_final_body_adapters import _capture_env
 from zeta.subscription_proxy.request import BODY, decode_json
+from zeta.telemetry.attempt_output import _WRITER
 from zeta.telemetry.capture_client import ATTEMPT_TERMINALS
 from zeta.telemetry.facts import ProviderTerminal
 from zeta.telemetry.receiver.reader import iter_operations
@@ -56,7 +57,12 @@ async def test_provider_source_mirror_at_reader(case, expected, tmp_path):
 
     with _capture_env(tmp_path, fault_hook=notify) as env:
         workload = ProviderWorkload(case, env.home, full=False, num_ctx=24_576)
-        async with observed_offers() as offers:
+        def drain_preceding_facts():
+            # Each offer still uses the real adapter/dispatcher. Drain only
+            # preceding budget/retry records before starting the next burst.
+            _WRITER.submit(lambda: None).result(hang_guard())
+
+        async with observed_offers(before_offer=drain_preceding_facts) as offers:
             async def wait_for_attempts(predicate):
                 assert offers
                 while True:
@@ -159,9 +165,13 @@ async def test_provider_gate_receiver_outage_then_recovery(tmp_path):
 
     # One request per state, no host timing gates or host workload.
     recorder, _ = synthetic_owner(tmp_path)
+    home_id = 'a' * 32
+    directory = tmp_path / 'telemetry'
+    directory.mkdir(mode=0o700)
+    (directory / 'home-id').write_text(home_id + '\n')
     workload = ProviderWorkload('ollama', tmp_path, full=False, num_ctx=24_576)
     with (tmp_path / 'receiver.log').open('w+') as log:
-        result = await provider_outage(tmp_path, recorder, workload, lambda: receiver(tmp_path, 'gate', log))
+        result = await provider_outage(tmp_path, recorder, workload, lambda: receiver(tmp_path, home_id, log))
     assert result['outage'] == 'receiver_unavailable'
     assert result['outage_bytes_read'] == 0
     assert [row['status'] for row in result['recovered']] == ['available']

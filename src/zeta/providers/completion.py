@@ -782,10 +782,11 @@ class CompletionRun(AsyncIterator[StreamEvent]):
             return event
 
     def _fact(self, trigger: Decision, *, result: Result = Result.SUCCESS,
-              before: int | None = None, after: int | None = None) -> None:
+              before: int | None = None, after: int | None = None,
+              on_unavailable: Callable[[], None] | None = None) -> None:
         if (call := self._logical_call) is not None:
             decision(call.recorder, Kind.MODEL, trigger, result=result, before=before, after=after,
-                     link=LinkFact('call', call.group_id), socket_path=call.socket_path)
+                     link=LinkFact('call', call.group_id), socket_path=call.socket_path, on_unavailable=on_unavailable)
 
     def _open_attempt(self) -> bool:
         now = self._clock.now()
@@ -796,8 +797,9 @@ class CompletionRun(AsyncIterator[StreamEvent]):
         ):
             self._fact(Decision.RETRY_EXHAUSTED, result=Result.REFUSED, before=self._control.budget.attempts)
             return False
-        self._fact(Decision.PROBE_OPENED if self._rate_limit_hold else Decision.ATTEMPT_OPENED,
-                   before=self._control.budget.attempts)
+        if (call := self._logical_call) is not None:
+            self._fact(Decision.PROBE_OPENED if self._rate_limit_hold else Decision.ATTEMPT_OPENED,
+                       before=self._control.budget.attempts, on_unavailable=call.open_budget_attempt())
         self._rate_limit_hold = False
         self._attempt_salvaged = False
         with use_logical_call(self._logical_call):

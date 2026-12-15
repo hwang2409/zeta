@@ -46,6 +46,7 @@ class LogicalCallContext:
         "_assistant_reset",
         "_lock",
         "_next_ordinal",
+        "_opening_outage",
         "_previous_attempt",
         "group_id",
         "logical_owner_class",
@@ -69,8 +70,20 @@ class LogicalCallContext:
         self._lock = threading.Lock()
         self._next_ordinal = 0
         self._previous_attempt: str | None = None
+        self._opening_outage: Callable[[], None] | None = None
         self._assistant_reset = False
         self.output: AttemptOutput | None = None
+
+    def open_budget_attempt(self) -> Callable[[], None]:
+        """Share outage accounting between budget admission and the first send."""
+        with self._lock:
+            self._opening_outage = outage_counter(self.recorder.home)
+            return self._opening_outage
+
+    def body_outage_counter(self) -> Callable[[], None]:
+        with self._lock:
+            counter, self._opening_outage = self._opening_outage, None
+        return counter if counter is not None else outage_counter(self.recorder.home)
 
     def note_assistant_reset(self) -> None:
         with self._lock:
@@ -194,7 +207,7 @@ def observe_final_body(
     if active is None:
         return None
     try:
-        on_unavailable = outage_counter(active.recorder.home)
+        on_unavailable = active.body_outage_counter()
         lease = BytesBodyRef(body)
         try:
             attempt_id, ordinal, previous, reset = active.next_attempt()

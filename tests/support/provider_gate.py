@@ -224,7 +224,7 @@ class Offer:
 
 
 @asynccontextmanager
-async def observed_offers():
+async def observed_offers(*, before_offer=None):
     """Record lease identity and handles, never copy or retain a second body."""
     from unittest.mock import patch
 
@@ -234,6 +234,8 @@ async def observed_offers():
     original = ObservationRecorder.begin_final_body
 
     def observe(self, owner, attempt, lease, facts, **kwargs):
+        if before_offer is not None:
+            before_offer()
         identity = id(lease._view.obj)
         handle = original(self, owner, attempt, lease, facts, **kwargs)
         offers.append(Offer(owner, attempt, facts, lease, handle, identity))

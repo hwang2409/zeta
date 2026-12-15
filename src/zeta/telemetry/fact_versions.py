@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 
 from .facts import (
@@ -54,9 +54,9 @@ def decision(recorder: ObservationRecorder | None, kind: Kind, trigger: Decision
              *, result: Result = Result.SUCCESS, before: int | None = None,
              after: int | None = None, link: LinkFact | None = None,
              notification_kind: NotificationKind | None = None,
-             socket_path: Path | None = None) -> None:
+             socket_path: Path | None = None, on_unavailable: Callable[[], None] | None = None) -> None:
     if recorder is not None:
-        op = recorder.begin_operation(Operation(kind), socket_path=socket_path)
+        op = recorder.begin_operation(Operation(kind), socket_path=socket_path, on_unavailable=on_unavailable)
         if link is not None:
             op.link(link)
         op.decision(DecisionFact(trigger, before, after, notification_kind=notification_kind))

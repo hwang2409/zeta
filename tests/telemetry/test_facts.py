@@ -899,3 +899,48 @@ def test_notification_kind_vocabulary_matches_durable_source():
     from zeta.telemetry.facts import NotificationKind
 
     assert {kind.value for kind in NotificationKind if kind is not NotificationKind.OTHER} == set(NOTIFICATION_KINDS)
+
+
+@pytest.mark.platform
+@pytest.mark.parametrize('reuse', [False, True])
+def test_owner_change_between_fact_liveness_reads_rolls_back(tmp_path, monkeypatch, reuse):
+    import os
+    import time
+    from contextlib import closing
+
+    from tests.telemetry.test_capture_v2 import _capture_env, _delete_owner
+    from zeta.telemetry.attempt_output import _birth, _exchange
+    from zeta.telemetry.capture_client import FrameType, encode_frame
+
+    with _capture_env(tmp_path) as env:
+        (env.telemetry_dir / 'home-id').write_text('a' * 32 + '\n')
+        pid = os.getpid()
+        opening = facts.Batch(
+            env.owner, 'd' * 32, facts.Anchor('e' * 32, pid, _birth(pid), time.time_ns(), time.monotonic_ns()),
+            0, facts.Record(0, 0, facts.Operation(facts.Kind.SESSION)),
+        )
+        original = projection._insert
+        replacements = []
+
+        def change_owner_after_staging(connection, batch, home):
+            result = original(connection, batch, home)
+            if batch.operation_id == opening.operation_id:
+                assert connection.execute('SELECT 1 FROM fact_operations WHERE operation_id=?',
+                                          (opening.operation_id,)).fetchone() is not None
+                replacements.append(_delete_owner(home, replace=reuse))
+            return result
+
+        # test-contract: seam change the actual source only after SQL is staged and before its liveness recheck.
+        monkeypatch.setattr(projection, '_insert', change_owner_after_staging)
+        frame = encode_frame(FrameType.FACT_BATCH, facts.encode(opening))
+        assert _exchange(env.home, env.socket_path, frame, tries=1) == ('source_replaced' if reuse else 'source_absent')
+        new_owner, = replacements
+        assert iter_operations(env.home, env.owner) == []
+        if reuse:
+            assert new_owner is not None and new_owner != env.owner
+            assert iter_operations(env.home, new_owner) == []
+        with closing(store._connect(env.telemetry_dir / 'telemetry.sqlite3')) as connection:
+            assert connection.execute('SELECT 1 FROM fact_operations WHERE operation_id=?',
+                                      (opening.operation_id,)).fetchone() is None
+            assert connection.execute('SELECT 1 FROM fact_generations WHERE generation=?',
+                                      (opening.anchor.generation,)).fetchone() is None
