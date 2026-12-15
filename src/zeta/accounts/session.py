@@ -717,6 +717,16 @@ class SessionAccountContext:
         self._switch_sequences = state.switch_sequences
         self._active_provider = state.active_provider
         retired = loop.apply_backend_state(state.backend_state)
+        recorder = getattr(loop, 'capture_recorder', None)
+        if recorder is not None:
+            from ..telemetry.fact_versions import decision
+            from ..telemetry.facts import Decision, Kind
+
+            old, new = state.previous_metadata, state.metadata
+            if old.selected_accounts != new.selected_accounts:
+                decision(recorder, Kind.SESSION, Decision.ACCOUNT_SWITCH)
+            if (old.provider, old.model) != (new.provider, new.model):
+                decision(recorder, Kind.SESSION, Decision.MODEL_SWITCH)
         self._account_state_unknown = False
         self._unknown_state = None
         return retired

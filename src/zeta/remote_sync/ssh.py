@@ -107,7 +107,6 @@ _REMOTE_LEASE_HOME = "\n".join(
 
 _REMOTE_WRITER_EPOCH = rf'''
 import contextlib, fcntl, json, os, pathlib, secrets, stat, sys, time
-from hashlib import sha256
 from pathlib import Path
 _PROJECT_LOCKS_FEATURE_EPOCH = {FEATURE_EPOCHS[StorageFeature.PROJECT_LOCKS]}
 _WRITER_EPOCH = WRITER_EPOCH = {writer_epoch()}
