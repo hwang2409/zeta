@@ -3418,6 +3418,26 @@
       "data_code": "telemetry_off",
       "meaning": "no telemetry database exists"
     },
+    "telemetry_operation_not_found": {
+      "code": -32602,
+      "data": {
+        "properties": {
+          "code": {
+            "const": "telemetry_operation_not_found"
+          },
+          "operation_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "operation_id"
+        ],
+        "type": "object"
+      },
+      "data_code": "telemetry_operation_not_found",
+      "meaning": "the requested operation does not exist for the live session owner"
+    },
     "telemetry_schema_mismatch": {
       "code": -32000,
       "data": {
@@ -13522,6 +13542,234 @@
         "required": [
           "next_cursor",
           "points"
+        ],
+        "type": "object"
+      },
+      "since": "1.0"
+    },
+    "telemetry_session_detail": {
+      "access": "read",
+      "control_lane": false,
+      "feature": "telemetry_read_v1",
+      "params": {
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "operation_id": {
+                "pattern": "^[0-9a-f]{32}$",
+                "type": "string"
+              },
+              "session_id": {
+                "pattern": "^[0-9a-f]{32}$",
+                "type": "string"
+              }
+            },
+            "required": [
+              "operation_id",
+              "session_id"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "not": {
+              "required": [
+                "turn_id",
+                "parent_operation_id"
+              ]
+            },
+            "properties": {
+              "cursor": {
+                "type": "string"
+              },
+              "limit": {
+                "maximum": 100,
+                "minimum": 1,
+                "type": "integer"
+              },
+              "parent_operation_id": {
+                "maxLength": 128,
+                "minLength": 1,
+                "pattern": "^[A-Za-z0-9_-]{1,128}$",
+                "type": "string"
+              },
+              "session_id": {
+                "pattern": "^[0-9a-f]{32}$",
+                "type": "string"
+              },
+              "turn_id": {
+                "maxLength": 128,
+                "minLength": 1,
+                "pattern": "^[A-Za-z0-9_-]{1,128}$",
+                "type": "string"
+              }
+            },
+            "required": [
+              "session_id"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "result": {
+        "properties": {
+          "as_of_sequence": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "items": {
+            "items": {
+              "properties": {
+                "fact_completeness": {
+                  "enum": [
+                    "open",
+                    "complete",
+                    "telemetry_loss",
+                    "process_loss"
+                  ]
+                },
+                "facts": {
+                  "items": {
+                    "properties": {
+                      "kind": {
+                        "type": "string"
+                      },
+                      "offset_ns": {
+                        "type": "integer"
+                      },
+                      "ordinal": {
+                        "type": "integer"
+                      },
+                      "subtype": {
+                        "type": "string"
+                      },
+                      "value": {
+                        "type": "object"
+                      }
+                    },
+                    "required": [
+                      "kind",
+                      "offset_ns",
+                      "ordinal",
+                      "subtype",
+                      "value"
+                    ],
+                    "type": "object"
+                  },
+                  "type": "array"
+                },
+                "operation_id": {
+                  "pattern": "^[0-9a-f]{32}$",
+                  "type": "string"
+                },
+                "operation_kind": {
+                  "type": "string"
+                },
+                "operation_sequence": {
+                  "type": "integer"
+                },
+                "order_state": {
+                  "type": "string"
+                },
+                "parent_operation_id": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "started_ns": {
+                  "type": "integer"
+                },
+                "terminal_kind": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "turn_id": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "turn_number": {
+                  "anyOf": [
+                    {
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                }
+              },
+              "required": [
+                "fact_completeness",
+                "facts",
+                "operation_id",
+                "operation_kind",
+                "operation_sequence",
+                "order_state",
+                "parent_operation_id",
+                "started_ns",
+                "terminal_kind",
+                "turn_id",
+                "turn_number"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "next_cursor": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "owner_state": {
+            "enum": [
+              "live",
+              "deleted"
+            ]
+          },
+          "schema": {
+            "const": "telemetry_session_detail.v1"
+          },
+          "session_id": {
+            "pattern": "^[0-9a-f]{32}$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "as_of_sequence",
+          "items",
+          "next_cursor",
+          "owner_state",
+          "schema",
+          "session_id"
         ],
         "type": "object"
       },

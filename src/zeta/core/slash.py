@@ -618,6 +618,12 @@ def build_slash_status(snapshot: SlashStatusSnapshot) -> SlashStatus:
 type _SlashOutcome = str | ModelInputEnvelope | SlashPromptError
 
 
+class _TelemetryWork(Protocol):
+    """Prepared telemetry work for the slash worker thread."""
+
+    def run(self) -> object: ...
+
+
 class SlashSession(Protocol):
     plan_mode: bool
     active: bool
@@ -635,6 +641,10 @@ class SlashSession(Protocol):
     def slash_status_input(self, args: str) -> tuple[bool, SlashStatusSnapshot]: ...
 
     def open_status_card(self, status: SlashStatus) -> None: ...
+
+    def prepare_slash_telemetry(self, args: str) -> _TelemetryWork: ...
+
+    def publish_slash_telemetry(self, output: object) -> str: ...
 
     async def slash_mcp(self, args: str) -> str | ModelInputEnvelope: ...
 
@@ -964,6 +974,18 @@ def _publish_status(session: SlashSession, output: tuple[bool, SlashStatus]) -> 
         session.open_status_card(status)
         return ""
     return _format_status(status)
+
+
+def _prepare_telemetry(session: SlashSession, args: str) -> _TelemetryWork:
+    return session.prepare_slash_telemetry(args)
+
+
+def _run_telemetry(inputs: _TelemetryWork) -> object:
+    return inputs.run()
+
+
+def _publish_telemetry(session: SlashSession, output: object) -> str:
+    return session.publish_slash_telemetry(output)
 
 
 def _run_init(
@@ -1303,6 +1325,15 @@ def _register_builtins(
                 _delegate("slash_steer"),
                 "steer the running turn with the oldest queued message",
                 reason=native,
+            )
+        )
+        registry.register(
+            SlashCommand.worker(
+                "telemetry",
+                _prepare_telemetry,
+                _run_telemetry,
+                _publish_telemetry,
+                "inspect retained scalar telemetry operations for this source root",
             )
         )
     registry.register(

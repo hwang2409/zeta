@@ -388,6 +388,7 @@ class TUIApp(
         self._mcp_manager_open = False
         self._init_background_tasks_panel()
         self._init_decisions_panel()
+        self._init_telemetry_panel()
         self._startup_presented = False
         self._mcp_wizard_active = False
         self._mcp_wizard_dialog_active = False
@@ -585,6 +586,8 @@ class TUIApp(
             decisions_answering=lambda: app._decisions_panel.mode == "answer",
             on_decisions_open=lambda: app.open_decisions_panel(),
             on_decisions_key=lambda key: app._decisions_key(key),
+            telemetry_active=lambda: app.telemetry_panel_active,
+            on_telemetry_key=lambda key: app._telemetry_key(key),
             on_page_up=lambda: app._page_history_up(),
             on_page_down=lambda: app._page_history_down(),
             on_history_bottom=lambda: app._history_bottom(),
@@ -713,6 +716,7 @@ class TUIApp(
         if path == owner.view_path:
             return
         owner.view_path = path
+        self._telemetry_view_generation += 1
         self._cancel_voice()  # a late transcript must not reach another session
         self._agent_navigation.transcript_control.prompt_history.reset_navigation()
         finder = self._active_finder

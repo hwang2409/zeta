@@ -95,6 +95,7 @@ class PromptRuntimeMixin:
         self._status_card_window = self._status_card.window()
         self._tasks_panel_window = self._tasks_panel_control.window()
         self._decisions_panel_window = self._decisions_panel_control.window()
+        self._telemetry_panel_window = self._telemetry_panel_control.window()
         app = weakref.proxy(self)
         root.children[:] = [
             full_screen_content(
@@ -111,6 +112,8 @@ class PromptRuntimeMixin:
                 tasks_active=lambda: app.tasks_panel_active,
                 decisions_window=self._decisions_panel_window,
                 decisions_active=lambda: app.decisions_panel_active,
+                telemetry_window=self._telemetry_panel_window,
+                telemetry_active=lambda: app.telemetry_panel_active,
                 finder_window=self._finder_control.window(),
                 finder_active=lambda: app._active_finder.finder_active,
                 queued_messages=lambda: app.queued_messages,

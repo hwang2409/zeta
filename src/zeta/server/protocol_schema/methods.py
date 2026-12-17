@@ -289,6 +289,17 @@ _TELEMETRY_STATUS = _object({
     "rollup_days": INTEGER, "max_bytes": INTEGER, "used_bytes": _nullable(INTEGER),
     "oldest_raw_ns": _nullable(INTEGER), "oldest_rollup_ns": _nullable(INTEGER), "over_cap": BOOLEAN,
 })
+_DETAIL_TOKEN = {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,128}$", "minLength": 1, "maxLength": 128}
+_DETAIL_FACT = _object({
+    "ordinal": INTEGER, "kind": STRING, "subtype": STRING, "offset_ns": INTEGER, "value": OBJECT,
+})
+_DETAIL_OPERATION = _object({
+    "operation_id": _HEX_ID, "operation_sequence": INTEGER, "operation_kind": STRING,
+    "parent_operation_id": _nullable(STRING), "turn_id": _nullable(STRING),
+    "turn_number": _nullable(INTEGER), "started_ns": INTEGER, "terminal_kind": _nullable(STRING),
+    "fact_completeness": _enum("open", "complete", "telemetry_loss", "process_loss"),
+    "order_state": STRING, "facts": _array(_DETAIL_FACT),
+})
 _FAMILY = (_params(optional={**_RANGE, "limit": _PAGE}), _page(as_of_ns=INTEGER))
 _TELEMETRY = {
     "telemetry_status": (_params(), _TELEMETRY_STATUS),
@@ -335,6 +346,26 @@ _TELEMETRY = {
         _object({
             "session_id": STRING, "trace_id": _nullable(STRING), "agent_session_id": _nullable(STRING),
             "items": _array(True), "next_cursor": _CURSOR,
+        }),
+    ),
+    "telemetry_session_detail": (
+        {"oneOf": [
+            _params({"session_id": _HEX_ID, "operation_id": _HEX_ID}),
+            {
+                **_params(
+                    {"session_id": _HEX_ID},
+                    {"turn_id": _DETAIL_TOKEN, "parent_operation_id": _DETAIL_TOKEN, "cursor": STRING, "limit": _LIMIT},
+                ),
+                "not": {"required": ["turn_id", "parent_operation_id"]},
+            },
+        ]},
+        _object({
+            "schema": {"const": "telemetry_session_detail.v1"},
+            "session_id": _HEX_ID,
+            "owner_state": _enum("live", "deleted"),
+            "as_of_sequence": _nullable(INTEGER),
+            "items": _array(_DETAIL_OPERATION),
+            "next_cursor": _CURSOR,
         }),
     ),
 }

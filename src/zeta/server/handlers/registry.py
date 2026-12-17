@@ -57,6 +57,7 @@ from .telemetry import (
     telemetry_models,
     telemetry_overview,
     telemetry_series,
+    telemetry_session_detail,
     telemetry_sessions,
     telemetry_status,
     telemetry_tools,
@@ -166,6 +167,7 @@ RESOLVE: dict[MethodDescriptor | tuple[str, str], Resolve] = {
     _M.TELEMETRY_ERRORS: _N,
     _M.TELEMETRY_SERIES: _N,
     _M.TELEMETRY_AGENT_TREE: _N,
+    _M.TELEMETRY_SESSION_DETAIL: _N,
     # account_list_idle_v1
     ("account_list_idle_v1", "account_list"): _O,
     ("account_list_idle_v1", "login_start"): _O,
@@ -745,6 +747,7 @@ HANDLERS: dict[MethodDescriptor, Handler] = {
     MethodDescriptor.TELEMETRY_ERRORS: telemetry_errors,
     MethodDescriptor.TELEMETRY_SERIES: telemetry_series,
     MethodDescriptor.TELEMETRY_AGENT_TREE: telemetry_agent_tree,
+    MethodDescriptor.TELEMETRY_SESSION_DETAIL: telemetry_session_detail,
 }
 if HANDLERS.keys() != set(MethodDescriptor):
     raise RuntimeError("serve method handlers are not exhaustive")
