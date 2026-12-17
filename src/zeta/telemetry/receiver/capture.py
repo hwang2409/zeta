@@ -217,7 +217,8 @@ class _ReplayPump:
             self._sock.shutdown(socket.SHUT_RDWR)
         except OSError:
             pass
-        self._thread.join(timeout=2.0)
+        if self._thread.ident is not None:
+            self._thread.join(timeout=2.0)
         self._sock.close()
 
     def _replay(self, begin: FrameType, chunk: FrameType, end: FrameType) -> None:
@@ -848,7 +849,7 @@ class CaptureServer:
                 try:
                     status = self._run_transform(job)
                 except Exception:  # noqa: BLE001 - isolate per-attempt failures from the FIFO owner.
-                    logging.getLogger(__name__).error("capture transform failed unexpectedly")
+                    logging.getLogger(__name__).exception("capture transform failed unexpectedly")
                 finally:
                     self._finish_job(job, status)
         finally:
@@ -1044,6 +1045,12 @@ class CaptureServer:
             self._accept_thread.join(timeout=5.0)
         if self._transform_thread is not None:
             self._transform_thread.join()
+        with self._ingress:
+            leftover = list(self._pending)
+            self._pending.clear()
+        for job in leftover:
+            # ``stopping`` is already durable for each; release its spool, key, and reservation.
+            self._finish_job(job, None)
         for handler in handlers:
             handler.join(timeout=5.0)
         if self._listener is not None:

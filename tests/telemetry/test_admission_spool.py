@@ -23,17 +23,17 @@ _BODY = b'{"safe":"' + b"A" * (2 * MAX_CHUNK_BYTES) + b'"}'
 
 
 class _HeldBody(BytesBodyRef):
-    """A body whose upload stops after its first chunk until ``release`` is set."""
+    """A body whose upload stops after its first chunk until ``resume`` is set."""
 
     def __init__(self, body: bytes) -> None:
         super().__init__(body)
         self.reached = threading.Event()
-        self.release = threading.Event()
+        self.resume = threading.Event()
 
     def read_at(self, offset: int, max_bytes: int) -> bytes:
-        if offset > 0 and not self.release.is_set():
+        if offset > 0 and not self.resume.is_set():
             self.reached.set()
-            assert self.release.wait(hang_guard())
+            assert self.resume.wait(hang_guard())
         return super().read_at(offset, max_bytes)
 
 
@@ -66,7 +66,7 @@ def test_duplicate_hello_is_refused_without_a_row_while_the_first_upload_is_held
             assert duplicate.handle.wait(hang_guard()).status == "queue_full"
             assert _terminals(env.home) == [], "a duplicate refusal is a reply only"
         finally:
-            body.release.set()
+            body.resume.set()
         assert first.wait(hang_guard()).status == "available"
         assert _terminals(env.home) == [("att", "available")]
         assert _admission_idle(env.server)
@@ -111,7 +111,7 @@ def test_worker_that_cannot_restart_fails_queued_and_uploading_captures_once(
         while env.server._worker_state != "failed" and time.monotonic() < deadline:
             time.sleep(0.01)
         assert env.server._worker_state == "failed"
-        body.release.set()
+        body.resume.set()
         # Each admitted capture ends once, with a receiver-written terminal.
         assert transforming.wait(hang_guard()).status == "connection_lost"
         assert queued.wait(hang_guard()).status == "connection_lost"

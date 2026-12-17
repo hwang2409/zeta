@@ -47,12 +47,14 @@ def settle(home: Path, owner: CaptureOwner, handle: CaptureHandle, timeout: floa
         status = durable_terminal(home, owner, outcome.attempt_id)
         if status == "available":
             with closing(sqlite3.connect(database_path(home))) as db:
-                blob, size = db.execute(
+                row = db.execute(
                     "SELECT blob_hash, canonical_bytes FROM content_attempts "
                     "WHERE source_session_id=? AND source_incarnation_id=? AND attempt_id=?",
                     (*owner_storage_key(owner), outcome.attempt_id),
                 ).fetchone()
-            return Settled(status, outcome.attempt_id, blob.removeprefix("v2:"), size)
+            if row is None:  # committed, then reclaimed by the soft cap
+                return Settled(status, outcome.attempt_id)
+            return Settled(status, outcome.attempt_id, row[0].removeprefix("v2:"), row[1])
         if status is not None:
             return Settled(status, outcome.attempt_id)
         time.sleep(0.01)

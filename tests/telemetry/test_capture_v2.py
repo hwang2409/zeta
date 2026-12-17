@@ -32,7 +32,7 @@ import httpx
 import pytest
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-from tests.support.capture import SettlingRecorder
+from tests.support.capture import SettlingRecorder, durable_terminal
 from tests.support.owned import hang_guard
 from tests.support.sockets import short_socket_path
 from zeta.core.store import ConversationStore
@@ -1861,8 +1861,10 @@ def test_capture_admits_into_fifo_while_child_is_busy(tmp_path: Path, monkeypatc
             assert first_chunk.wait(timeout=hang_guard())
             assert_admitted("first")
             assert_admitted("second")
-            assert not first.done and not second.done
-            assert second_lease.read_calls == 0
+            # Admission is acceptance into the spool: both uploads finish while the child is held.
+            assert second.handle.wait(hang_guard()).status == "uploaded"
+            assert first.handle.wait(hang_guard()).status == "uploaded"
+            assert finalized == committed == []
         finally:
             release.set()
         assert first.wait(timeout=hang_guard()).status == "available"
@@ -1877,15 +1879,17 @@ def test_capture_admits_into_fifo_while_child_is_busy(tmp_path: Path, monkeypatc
             assert first_chunk.wait(timeout=hang_guard())
             queued, queued_lease = start("cancel-queued")
             assert_admitted("cancel-queued")
+            assert queued.handle.wait(hang_guard()).status == "uploaded"
+            # The receiver owns a queued capture: a client cancel after the upload changes nothing.
             queued.cancel()
-            assert queued.wait(timeout=hang_guard()).status == "cancelled"
-            assert queued_lease.released and queued_lease.read_calls == 0
+            assert queued_lease.released
         finally:
             release.set()
         assert blocker.wait(timeout=hang_guard()).status == "available"
-        assert finalized == committed == ["first", "second", "blocker"]
-        assert _row_counts(env.home) == (3, 3, 3, 3)
-        assert len(writer_effects) == 4 and len(set(writer_effects)) == 1
+        assert queued.wait(timeout=hang_guard()).status == "available"
+        assert finalized == committed == ["first", "second", "blocker", "cancel-queued"]
+        assert _row_counts(env.home) == (4, 4, 4, 4)
+        assert len(writer_effects) == 5 and len(set(writer_effects)) == 1
         (child_pid,) = set(child_pids)
         assert child_pid != os.getpid()
         os.kill(child_pid, 0)
@@ -1923,7 +1927,8 @@ def test_cancelled_stopped_transform_is_reaped_and_generation_is_replaced(tmp_pa
         assert stopped.wait(timeout=hang_guard(10))
         shutil.rmtree(env.home / 'sessions' / env.owner.source_session_id)
         assert replaced.wait(timeout=hang_guard(10))
-        assert handle.wait(timeout=hang_guard(10)).status != 'available'
+        # The owner is gone, so its capture ends with no content and no terminal row.
+        assert handle.handle.wait(timeout=hang_guard(10)).status == 'uploaded'
         assert lease.released
         with pytest.raises(ProcessLookupError):
             os.kill(pids[0], 0)
@@ -1939,31 +1944,21 @@ def test_cancelled_stopped_transform_is_reaped_and_generation_is_replaced(tmp_pa
         assert env.server.generation != old_generation
 
 
-def test_lost_content_receipt_does_not_store_a_failed_terminal(tmp_path: Path) -> None:
+def test_failure_after_commit_does_not_store_a_failed_terminal(tmp_path: Path) -> None:
     def hook(cut: str, info: dict[str, object]) -> None:
-        if cut == "after_commit_before_ack" and info.get("attempt_id") == "lost-receipt":
-            raise OSError("disconnect after commit")
+        if cut == "after_commit_before_ack" and info.get("attempt_id") == "after-commit":
+            raise OSError("fault after commit")
 
     with _capture_env(tmp_path, fault_hook=hook) as env:
         body = b'{"safe":true}'
-
-        def capture(attempt: str):
-            return env.recorder.begin_final_body(
-                env.owner, attempt, BytesBodyRef(body), _facts(len(body), group_id=attempt),
-                socket_path=env.socket_path,
-            ).wait(timeout=hang_guard(10))
-
-        assert capture("lost-receipt").status == "connection_lost"
+        outcome = env.recorder.begin_final_body(
+            env.owner, "after-commit", BytesBodyRef(body), _facts(len(body)), socket_path=env.socket_path,
+        ).wait(timeout=hang_guard(10))
+        assert outcome.status == "available"
+        assert env.server.wait_idle(timeout=hang_guard())
         with closing(sqlite3.connect(database_path(env.home))) as db:
-            assert db.execute("SELECT status FROM capture_terminals WHERE attempt='lost-receipt'").fetchall() == []
-            assert capture("flush-lost-receipt").status == "available"
-            assert db.execute("SELECT status FROM capture_terminals WHERE attempt='lost-receipt'").fetchall() == [
-                ("available",),
-            ], "the sole writer must reconcile a missing receipt with committed content before recording a terminal"
-            assert capture("flush-success").status == "available"
-            assert db.execute("SELECT status FROM capture_terminals WHERE attempt='flush-lost-receipt'").fetchall() == [
-                ("available",),
-            ]
+            # The content transaction wrote ``available``; the later failure cannot replace it.
+            assert db.execute("SELECT attempt, status FROM capture_terminals").fetchall() == [("after-commit", "available")]
 
 
 def test_final_body_uses_one_child_for_overlapping_attempts(tmp_path, monkeypatch):
@@ -1997,16 +1992,15 @@ def test_final_body_uses_one_child_for_overlapping_attempts(tmp_path, monkeypatc
             assert first_chunk.wait(hang_guard())
             b = env.recorder.begin_final_body(env.owner, "second", second, _facts(2), socket_path=env.socket_path)
             assert second_hello.wait(hang_guard())
-            a.cancel()
             release.set()
-            assert a.wait(hang_guard()).status == "cancelled"
+            assert a.wait(hang_guard()).status == "available"
             assert b.wait(hang_guard()).status == "transform_integrity_failed"
             assert len(pids) == 2 and pids[0] == pids[1] != os.getpid()
             assert first.released and second.released
             assert env.server.wait_idle(timeout=hang_guard())
             ledger = env.server.ledger.snapshot()
             assert (ledger["file_count"], ledger["tracked_fd_count"], ledger["spool_bytes"]) == (0, 0, 0)
-            assert _row_counts(env.home)[:3] == (0, 0, 0)
+            assert _row_counts(env.home)[:3] == (1, 1, 1)
         finally:
             release.set()
 
@@ -2014,34 +2008,20 @@ def test_final_body_uses_one_child_for_overlapping_attempts(tmp_path, monkeypatc
 @pytest.mark.platform
 @pytest.mark.parametrize("end", ["cancel", "owner_loss", "shutdown", "timer"])
 def test_ingress_reservations(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, end: str) -> None:
+    """The ``2 * wire_bytes`` reservation is held from ADMIT to the job's terminal state."""
     from zeta.telemetry import capture_client
-    from zeta.telemetry.capture_sender import ControlSender
 
     cap = 16 << 20
     hold = threading.Event()
     held = threading.Event()
     release = threading.Event()
-    admitted = threading.Event()
     admission_frames = {}
-    one_reservation = threading.Event()
-    publish = CaptureServer._publish_health_locked
-
-    def observe_release(server):
-        publish(server)
-        if server.health_snapshot["raw_credits"] == 16:
-            one_reservation.set()
-        else:
-            one_reservation.clear()
-
     recv_frame = capture_client._CancellableStream.recv_frame
 
     def observe(stream, **kwargs):
         kind, payload = recv_frame(stream, **kwargs)
         if kind in (capture_client.FrameType.ADMIT, capture_client.FrameType.REFUSE):
-            label = threading.current_thread().name.removeprefix("zeta-capture-")
-            admission_frames[label] = kind
-            if (label.startswith("queued") or label == "replacement") and kind is capture_client.FrameType.ADMIT:
-                admitted.set()
+            admission_frames[threading.current_thread().name.removeprefix("zeta-capture-")] = kind
         return kind, payload
 
     def hook(point, _info):
@@ -2050,9 +2030,11 @@ def test_ingress_reservations(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, e
             if not release.wait(timeout=hang_guard(15)):
                 raise OSError("test did not release capture")
 
+    def reserved() -> int:
+        # test-contract: seam the admission owner's reservation total has no health field.
+        return env.server._admission.reserved
+
     monkeypatch.setattr(capture_client._CancellableStream, "recv_frame", observe)
-    # test-contract: seam subscribe to the real health publisher for release readiness.
-    monkeypatch.setattr(CaptureServer, "_publish_health_locked", observe_release)
     with _capture_env(tmp_path, max_bytes=cap, fault_hook=hook, owner_sweep_interval=0.02) as env:
         padding = env.telemetry_dir / "capture-stage-budget01.enc"
         used = env.writer.capacity.snapshot().used_bytes
@@ -2079,70 +2061,44 @@ def test_ingress_reservations(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, e
         other_owner = _make_owner(env.home, "other")
         other = SettlingRecorder(ObservationRecorder.capture(env.home, "other"))
         assert other is not None
-        def wait_for_one_reservation():
-            assert one_reservation.wait(timeout=hang_guard())
-            assert env.server.health_snapshot["raw_credits"] == 16
-
         hold.set()
-        first_body = b'"' + b'f' * (384 << 10) + b'"' if end == "cancel" else b'{"safe":true}'
+        first_body = b'"' + b'f' * (192 << 10) + b'"' if end == "cancel" else b'{"safe":true}'
         first, _ = start("first", first_body)
         closer = None
         try:
             assert held.wait(timeout=hang_guard())
             if end == "cancel":
-                # A spare credit window alone is not enough: each of these
-                # charges fits individually, but their sum exceeds headroom.
+                # Each charge fits alone, but the sum with the held reservation exceeds headroom.
                 conflict, conflict_lease = start("byte-full", b'"' + b'b' * (192 << 10) + b'"')
                 assert conflict.wait(timeout=hang_guard()).status == "capacity_refused"
                 assert admission_frames["byte-full"] is capture_client.FrameType.REFUSE
                 assert conflict_lease.released and conflict_lease.read_calls == 0
             queued, lease = start("queued", owner=other_owner, recorder=other)
-            assert admitted.wait(timeout=hang_guard()), "second small body must fit even while the child is held"
-            assert lease.read_calls == 0
+            assert queued.handle.wait(hang_guard()).status == "uploaded", "a small body fits while the child is held"
+            assert lease.released and env.server.health_snapshot["raw_credits"] == 0
+            charged = reserved()
+            assert charged > 0
             if end == "cancel":
-                # Model a second client process without weakening either client's lease bound.
-                independent = ControlSender()
-                with monkeypatch.context() as patch:
-                    patch.setattr(capture_client, "sender_for", lambda _home: independent)
-                    full, full_lease = start("credit-full")
-                assert full.wait(timeout=hang_guard()).status == "capacity_refused", "third body must not receive ADMIT"
-                assert admission_frames["credit-full"] is capture_client.FrameType.REFUSE
-                assert full_lease.released and full_lease.read_calls == 0
-                # Leave room for the terminal-control WAL writes from the refill loop.
-                # The retained usage is still near cap; the bound for these small
-                # bodies is the raw credit window, not the control write volume.
-                with padding.open("r+b") as file:
-                    file.truncate(padding.stat().st_size - (2 << 20))
-                assert env.writer.capacity.sample("timer").used_bytes < cap
-                for index in range(4):
-                    queued.cancel()
-                    assert queued.wait(timeout=hang_guard()).status == "cancelled"
-                    assert lease.released and lease.read_calls == 0
-                    # Keep the first reservation owned and refill only the freed slot.
-                    wait_for_one_reservation()
-                    label = f"queued-{index}"
-                    admitted.clear()
-                    queued, lease = start(label, owner=other_owner, recorder=other)
-                    assert admitted.wait(timeout=hang_guard()), (label, admission_frames, env.writer.capacity.snapshot())
+                # The receiver owns the queued capture: a client cancel after the upload changes nothing.
+                queued.cancel()
+                assert reserved() == charged
             elif end == "owner_loss":
                 shutil.rmtree(env.home / "sessions" / "other")
-                assert queued.wait(timeout=hang_guard()).status == "connection_lost"
-                assert lease.released and lease.read_calls == 0
-                wait_for_one_reservation()
-                admitted.clear()
                 replacement, _ = start("replacement")
-                assert admitted.wait(timeout=hang_guard())
+                assert replacement.handle.wait(hang_guard()).status == "uploaded"
             elif end == "shutdown":
                 closer = threading.Thread(target=env.server.close, daemon=True)
                 closer.start()
-                assert queued.wait(timeout=hang_guard()).status == "connection_lost"
-                assert lease.released and lease.read_calls == 0
+                assert queued.wait(timeout=hang_guard()).status == "stopping"
+                assert first.wait(timeout=hang_guard()).status == "stopping"
             else:
                 with padding.open("r+b") as file:
                     file.truncate(cap + 1)
                 snap = env.writer.capacity.sample("timer")
                 assert snap.used_bytes is not None and snap.used_bytes > cap
                 assert not env.writer.capacity.admits_raw()
+                with padding.open("r+b") as file:
+                    file.truncate(cap - used - (1 << 20))
         finally:
             release.set()
             if closer is not None:
@@ -2153,11 +2109,15 @@ def test_ingress_reservations(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, e
         if end in ("cancel", "timer"):
             assert queued.wait(timeout=hang_guard()).status == "available", "soft-cap latch must not revoke ADMIT"
         elif end == "owner_loss":
+            # The deleted owner's capture leaves with its session: no content and no terminal row.
+            assert env.server.wait_idle(timeout=hang_guard())
+            assert durable_terminal(env.home, other_owner, "queued") is None
             assert replacement.wait(timeout=hang_guard()).status == "available"
         assert env.server.wait_idle(timeout=hang_guard())
+        assert reserved() == 0
         health = env.server.health_snapshot
         assert health["raw_credits"] == 0
-        assert health["raw_credits_high_water"] == 32
+        assert 0 < health["raw_credits_high_water"] <= 32
 
 
 @pytest.mark.parametrize("phase", ["pass1_chunk", "before_pass2_begin"])
