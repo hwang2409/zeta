@@ -7,7 +7,7 @@ import os
 import stat
 import threading
 from collections.abc import Iterator
-from contextlib import AbstractContextManager, contextmanager
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from enum import IntEnum
 from pathlib import Path
 
@@ -118,6 +118,8 @@ def domain_authority(
     *,
     exclusive: bool,
     nonblocking: bool = False,
+    transferable: bool = False,
+    leaf: bool = False,
 ) -> Iterator[None]:
     """Hold one ranked domain authority and its process-shared lock file."""
     home.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -144,11 +146,15 @@ def domain_authority(
                 info = os.fstat(fd)
                 if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
                     raise OSError("domain lock must be a regular, unshared file")
-                with domain_lock(project_id, domain):
+                # A transferable reference lease cannot retain a thread-local rank
+                # frame. Still check order at acquisition, on the acquiring thread.
+                rank = shape_lock if leaf else lambda: domain_lock(project_id, domain)
+                with nullcontext() if transferable else rank():
                     operation = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
                     if nonblocking:
                         operation |= fcntl.LOCK_NB
-                    fcntl.flock(fd, operation)
+                    with rank() if transferable else nullcontext():
+                        fcntl.flock(fd, operation)
                     try:
                         yield
                     finally:

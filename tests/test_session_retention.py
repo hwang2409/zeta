@@ -82,7 +82,8 @@ def test_retention_durable_writers_have_one_owner():
         ("transaction.py", "_remove_empty_tree_directory"),
         ("transaction.py", "_remove_empty_transaction"),
         ("transaction.py", "_durable_child_directory"),
-        ("transaction.py", "_start_one"),
+        ("transaction.py", "_reserve_candidate"),
+        ("transaction.py", "_quarantine_reserved"),
     }
     readonly = {
         ("zeta/session_retention/activation.py", "_run_episode"),
@@ -188,7 +189,7 @@ def test_retention_durable_writers_have_one_owner():
                 violations.append(f"{seam[0]}:{function.lineno}: seam does not require token before its first write")
     assert not violations, "\\n".join(violations)
     transaction_source = (package / "transaction.py").read_text(encoding="utf-8")
-    for seam in ("_publish", "_publish_state", "_delete", "_move_to_trash", "_unlink_tree_entry", "_start_one"):
+    for seam in ("_publish", "_publish_state", "_delete", "_move_to_trash", "_unlink_tree_entry", "_reserve_candidate"):
         tree = ast.parse(transaction_source)
         function = next(node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef) and node.name == seam)
         assert any(isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "_mark_changed" for node in ast.walk(function)), seam
@@ -1462,7 +1463,9 @@ def test_every_charge_deferral_preserves_final_sweep(tmp_path, monkeypatch):
         assert preview == expected_preview, f"charge {charge} changed the completed preview"
 
 
-def test_armed_completed_preview_quarantines_eligible_root(tmp_path):
+@pytest.mark.platform
+@pytest.mark.parametrize("busy", [False, True])
+def test_armed_completed_preview_quarantines_eligible_root(tmp_path, busy):
     """An arm for the last complete preview makes the next pass quarantine it."""
     manager = _manager(tmp_path)
     with ExitStack() as stack:
@@ -1488,6 +1491,20 @@ def test_armed_completed_preview_quarantines_eligible_root(tmp_path):
         arm_path.chmod(0o600)
         planner.close()
         resumed = _planner(stack, tmp_path, lease, now_ns=_future_ns)
+        if busy:
+            import fcntl
+
+            from zeta.core._publication_stripes import stripe_index
+
+            # A stripe-only holder models the gap after the exclusive
+            # reservation proof; a composite holder would stop that phase.
+            stripe = tmp_path / ".session-publication" / f"stripe-{stripe_index(root):03d}.lock"
+            with stripe.open("rb") as held:
+                fcntl.flock(held.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                resumed.run_pass(days=30)
+            assert (tmp_path / "sessions" / root).is_dir()
+            assert not list((tmp_path / "session-trash" / "transactions").glob("*/tree"))
+            return
         resumed.run_pass(days=30)
 
     assert not (tmp_path / "sessions" / root).exists(), (

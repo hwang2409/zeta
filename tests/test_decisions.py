@@ -23,7 +23,7 @@ from prompt_toolkit.utils import get_cwidth
 from rich.console import Console
 
 from tests.support.fake_backend import FakeBackend
-from tests.support.owned import await_or_fail
+from tests.support.owned import await_or_fail, hang_guard
 from zeta.attention_decisions import DecisionItem, open_decisions
 from zeta.attention_forks import create_discussion_fork, release_discussion_fork
 from zeta.attention_records import AttentionStore
@@ -430,7 +430,7 @@ async def test_decisions_refresh_table_renders_current_counts(
             task = app._decisions_scan_task
             assert task is not None
             task.cancel()
-            await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), 10)
+            await await_or_fail(asyncio.gather(task, return_exceptions=True), what="reap fork publication")
             broken = current.store.session_dir / "attention" / f"{records[0].id}.json"
             broken.write_bytes(b'{"why":"cut off"')
             expected = (1, 1, "● 0 open, 1 staged")
@@ -466,7 +466,7 @@ async def test_decisions_refresh_table_renders_current_counts(
             assert task is not None
             app.request_decisions_refresh()
             task.cancel()
-            await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), 10)
+            await await_or_fail(asyncio.gather(task, return_exceptions=True), what="reap fork publication")
             expected = (2, 2, "● 0 open, 2 staged")
         else:
             loop_thread = threading.current_thread()
@@ -1181,3 +1181,54 @@ def test_decisions_detail_keeps_full_text_and_recommendation() -> None:
     assert "truncated" in text
     assert "Recommendation:" in text
     assert "Prefer the first option" in text
+
+
+@pytest.mark.platform
+@pytest.mark.asyncio
+async def test_discussion_fork_retries_the_same_fixed_id_off_loop(tmp_path, monkeypatch):
+    import threading
+    from types import SimpleNamespace
+
+    from zeta import attention_forks
+    from zeta.core import _session_publication as publication
+
+    manager = await asyncio.to_thread(SessionManager, tmp_path)
+
+    def prepare():
+        project = manager.project_registry.create_project("alpha", "git")
+        asker = _session(tmp_path, project.project_id)
+        try:
+            anchor = asker.store.append_message(Message(MessageRole.ASSISTANT, [TextContent("Choose")]))
+            record = _request(asker, project.project_id, "Choice", "Pick one", entry_id=anchor.id, entry_seq=anchor.seq)
+            return asker.store.session_id, record.id
+        finally:
+            asker.store.close()
+
+    source_id, attention_id = await asyncio.to_thread(prepare)
+    fixed = "23" * 16
+    monkeypatch.setattr(attention_forks, "uuid4", lambda: SimpleNamespace(hex=fixed))
+    blocked = threading.Event()
+    original = publication.try_owned_publication_attempt
+
+    def attempt(*args, **kwargs):
+        result = original(*args, **kwargs)
+        assert args[2] == fixed and kwargs["stripe_ids"] == (source_id,)
+        if result is None:
+            blocked.set()
+        return result
+
+    owner = await asyncio.to_thread(publication.owned_publication_attempt, tmp_path, manager._storage_lease, fixed)
+    monkeypatch.setattr(publication, "try_owned_publication_attempt", attempt)
+    task = asyncio.create_task(attention_forks.create_discussion_fork_async(tmp_path, source_id, attention_id))
+    try:
+        assert await asyncio.to_thread(blocked.wait, hang_guard(10))
+        assert not task.done()
+        assert not (manager.sessions_dir / fixed).exists()
+        owner.close()
+        assert await await_or_fail(task, what="publish fixed-id fork") == fixed
+        bound = await asyncio.to_thread(AttentionStore(manager.sessions_dir / source_id, writer_epoch=manager.observed_storage_epoch).get, attention_id)
+        assert bound.fork_session_id == fixed
+    finally:
+        owner.close()
+        task.cancel()
+        await await_or_fail(asyncio.gather(task, return_exceptions=True), what="reap fork publication")

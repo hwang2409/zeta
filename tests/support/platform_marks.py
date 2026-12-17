@@ -79,6 +79,8 @@ _MODULES = {
     "zeta.remote.host": SOCKETS,
     "zeta.locking": FILE_LOCKS,
     "zeta.core.session_tree_budget": FILE_LOCKS,
+    "zeta.core._publication_stripes": FILE_LOCKS,
+    "zeta.core._session_publication": FILE_LOCKS,
 
     "zeta.project_locking": FILE_LOCKS,
     "zeta.core.hooks": PROCESSES,
