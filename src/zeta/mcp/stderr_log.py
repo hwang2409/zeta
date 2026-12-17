@@ -14,6 +14,7 @@ from functools import partial
 from pathlib import Path
 
 from ..core.fsio import write_all
+from ..core.thread_call import run_owned_thread_call
 from ..locking import open_created
 from .blocking_io import mcp_blocking_io
 from .fs import ensure_directory_below_existing_root
@@ -66,7 +67,12 @@ class RotatingStderrLog:
 
     @classmethod
     async def prepare(cls, path: Path) -> RotatingStderrLog:
-        return await asyncio.to_thread(cls._prepare, path)
+        # a cancelled waiter (serve close during connect) must not drop the open log
+        return await run_owned_thread_call(
+            partial(cls._prepare, path),
+            lambda log: _close_fds(*log._take_fds()),
+            close_is_thread_safe=True,
+        )
 
     @classmethod
     def _prepare(cls, path: Path) -> RotatingStderrLog:
@@ -163,10 +169,14 @@ class RotatingStderrLog:
                 await self.close()
 
     async def close(self) -> None:
-        directory_fd, self._directory_fd = self._directory_fd, -1
-        lock_fd, self._lock_fd = self._lock_fd, -1
+        directory_fd, lock_fd = self._take_fds()
         if directory_fd >= 0 or lock_fd >= 0:
             await mcp_blocking_io(partial(_close_fds, directory_fd, lock_fd))
+
+    def _take_fds(self) -> tuple[int, int]:
+        directory_fd, self._directory_fd = self._directory_fd, -1
+        lock_fd, self._lock_fd = self._lock_fd, -1
+        return directory_fd, lock_fd
 
     def _append(self, data: bytes, dropped_bytes: int = 0) -> int | None:
         try:
