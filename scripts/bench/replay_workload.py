@@ -118,7 +118,7 @@ def _assembler(opened: Any, budget: int) -> Any:
 
 def _measure_fixture(home: Path, row: dict, pressure: tuple) -> None:
     _step(row, "fixture_measure")
-    from zeta.core.context import NoCompactionPressure
+    from zeta.core.context_parts.pressure import NoCompactionPressure
     from zeta.core.session import SessionManager
 
     opened = SessionManager(home).open(row["session_id"], _read_only=True)

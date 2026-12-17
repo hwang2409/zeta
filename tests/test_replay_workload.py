@@ -787,7 +787,8 @@ def test_bench_readme_commands_match_parser(modules):
 
 @pytest.mark.parametrize("fault", ["gap", "snapshot", "accounting", "measurement"])
 def test_preflight_measurement_failures_do_not_mutate(modules, tmp_path, monkeypatch, capsys, fault):
-    from zeta.core.context import CompactionPressure, ContextAssembler
+    from zeta.core.context import ContextAssembler
+    from zeta.core.context_parts.pressure import CompactionPressure
     from zeta.core.session import SessionManager
     from zeta.core.store import ConversationStore
 

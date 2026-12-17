@@ -5,11 +5,12 @@ import asyncio
 import logging
 from collections import Counter
 from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from typing import Any, NoReturn
 from .context_parts.budget import ContextRequestBudget
 from .context_parts.markers import ContextMarkerMixin
 from .context_parts.preparation import ContextPreparation
+from .context_parts.pressure import CompactionPressure, measure_compaction_pressure
 from .context_parts.types import (
     AssembledContext,
     _AssemblyPreparation,
@@ -87,24 +88,6 @@ BudgetExceeded = RequestBudgetExceeded
 
 class StaleBranchError(RuntimeError):
     """The active branch changed while a summary was in flight."""
-
-
-@dataclass(frozen=True, slots=True)
-class CompactionPressure:
-    fixed_floor_tokens: int
-    pressured_context_tokens: int
-
-
-class NoCompactionPressure(ValueError):
-    """A projected context has no compactible pressure."""
-
-
-def _text_from_message(message: Message) -> str:
-    parts: list[str] = []
-    for block in message.content:
-        if isinstance(block, TextContent):
-            parts.append(block.text)
-    return "".join(parts)
 
 
 class ContextAssembler(ContextMarkerMixin):
@@ -453,50 +436,9 @@ class ContextAssembler(ContextMarkerMixin):
         """Drop an unconsumed preparation, including its message graph."""
         self._preparation_owner.discard()
 
-
     async def measure_compaction_pressure(self, pressure_messages: Sequence[Message]) -> CompactionPressure:
         """Measure a hypothetical append without preparing or changing context."""
-        pressure = tuple({"message": message.to_dict()} for message in pressure_messages)
-        if not pressure:
-            raise ValueError("pressure messages are required")
-
-        def account(branch, source_seqs, pinned, prompt):
-            projected = list(branch)
-            for data in pressure:
-                previous = projected[-1] if projected else None
-                seq = previous.seq + 1 if previous else 1
-                projected.append(ConversationEntry(
-                    seq, f"projected-pressure-{seq}", previous.id if previous else None,
-                    previous.lane if previous else "main", "message", data,
-                ))
-            items = self._visible_items(projected, active_source_seqs=source_seqs, pinned_source_seqs=pinned)
-            system = self._system_prompt_message(system_prompt=prompt)
-            system_messages = [] if system is None else [system]
-            minimum = self._minimum_tail_boundary(items)
-            while minimum > 0 and not self._is_valid_tail_boundary(items, minimum):
-                minimum -= 1
-            floor = self._count(self._committed_messages(items, minimum, system_messages, self._latest_user_index(items)))
-            full = self._count([*system_messages, *(item.message for item in items)])
-            return CompactionPressure(floor, full)
-
-        while True:
-            head = self.store.active_branch_head_id()
-            generation, prompt = self._prompt_state()
-            refs = self.store.branch_refs()
-            branch = await asyncio.to_thread(lambda refs=refs: tuple(self.store.stream_rows(refs)))
-            if self.store.active_branch_head_id() != head:
-                continue
-            source_seqs = frozenset(self.store.context_source_seqs())
-            pinned = {
-                row.id: self.store.pinned_source_seq(row) for row in branch
-                if row.type == "compaction" and row.data.get("pinned_message") is not None
-            }
-            measured = await asyncio.to_thread(_cooperative_call, account, branch, source_seqs, pinned, prompt)
-            if self.store.active_branch_head_id() != head or self._prompt_state()[0] != generation:
-                continue
-            if not 0 <= measured.fixed_floor_tokens < measured.pressured_context_tokens:
-                raise NoCompactionPressure("projected context has no compactible pressure")
-            return measured
+        return await measure_compaction_pressure(self, pressure_messages)
 
     async def prepare_context(
         self,
@@ -1395,11 +1337,11 @@ class ContextAssembler(ContextMarkerMixin):
         self, system_append: str = "", system_prompt: Message | None = None
     ) -> Message | None:
         prompt = self.system_prompt if system_prompt is None else system_prompt
-        if not _text_from_message(prompt).strip():
+        base = "".join(block.text for block in prompt.content if isinstance(block, TextContent))
+        if not base.strip():
             return None
         if not system_append:
             return prompt
-        base = _text_from_message(prompt)
         return Message(MessageRole.SYSTEM, [TextContent(f"{base}\n\n{system_append}")])
 
     def _total_tokens(self, messages: Sequence[Message]) -> int:
