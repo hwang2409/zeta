@@ -651,7 +651,7 @@ async def _resume_resident(
                             ErrorDescriptor.CONNECTION_CAPACITY, "another client is already connected"
                         )
                 attached = await _attach_live_turn(
-                    self, bindings, commands, controller=target_use, limits=limits
+                    self, bindings, commands, controller=target_use, limits=limits, policy=policy
                 )
                 if acquisition.previous is not acquisition.target:
                     await target_use.control.publish_session_grant_reset()

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from datetime import UTC, datetime
 from itertools import product
 from pathlib import Path
@@ -250,6 +251,38 @@ async def test_window_request_and_negotiation_matrix(tmp_path, epoch, version, o
             else:
                 assert (WINDOW in reply["result"]) == window
                 assert (FIELD in reply["result"]) == (limits and not window)
+    finally:
+        writer.close()
+        await writer.wait_closed()
+        await server.close()
+
+
+@pytest.mark.parametrize("preconfigured", [False, True], ids=["first-config", "exact-reattach"])
+async def test_multi_resident_resume_preserves_window_policy(tmp_path, preconfigured):
+    advance(tmp_path, expected_epoch=0, target_epoch=26)
+    server = _server(tmp_path)
+    reader, writer = await _connect(server)
+    config = {FIELD: LIMITS, WINDOW: POLICY}
+    try:
+        features = ["multi_controller", "resume_attach", FEATURE, WINDOW_FEATURE]
+        assert set(await _hello(reader, writer, features)) == set(features)
+        assert server.controllers.controller_mode == "multi"
+        created = (await _request(reader, writer, 2, "new_session", config if preconfigured else {}))[-1]["result"]
+        sid = created["session"]["session_id"]
+        resident = server.controllers.resident(sid)
+        assert resident is not None
+        assert (WINDOW in created) == preconfigured
+
+        reply = (await _request(reader, writer, 3, "resume", {"session_id": sid, **config}))[-1]
+        assert WINDOW in reply.get("result", {}), reply
+        result = reply["result"]
+        assert FIELD not in result
+        snapshot = BudgetWindowSnapshot.from_wire(result[WINDOW])
+        assert snapshot.root_session_id == sid
+        assert snapshot.kind == "utc_day"
+        assert server.controllers.resident(sid) is resident
+        sidecar = tmp_path / "sessions" / sid / "session_tree_budget.json"
+        assert json.loads(sidecar.read_text())["config"]["policy"] == POLICY
     finally:
         writer.close()
         await writer.wait_closed()
