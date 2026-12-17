@@ -738,9 +738,7 @@ async def _run_child(
         loop.agent_depth, loop.max_agent_depth, background
     )
     if nesting_error is not None:
-        return failure(
-            nesting_error, code="operation_busy", refusal="nesting_limit",
-        )
+        return failure(nesting_error, code="operation_busy", refusal="nesting_limit")
     child_backend = external_child = child_account_pins = None
     account_context = getattr(loop, "account_context", None)
     if preset.harness is not None:

@@ -21,9 +21,7 @@ from ..protocol.types import (
     TextContent,
 )
 from ..runtime.project_registry_state import ProjectRegistryState
-from ..skills import (
-    SkillCatalog,
-)
+from ..skills import SkillCatalog
 from .checkpoints import active_branch
 from .commands.custom_commands import (
     CustomCommand,
@@ -40,10 +38,7 @@ from .commands.slash_registry import (
     always,
     never,
 )
-from .project_context import (
-    discover_project_root,
-    project_instructions_command,
-)
+from .project_context import discover_project_root, project_instructions_command
 from .session_tree_budget import BudgetSnapshot
 from .store import ConversationEntry
 from .store._rows import TranscriptRows, compaction_tokens_saved

@@ -313,12 +313,8 @@ class ContextAssembler(ContextMarkerMixin):
         return self._request_admission
 
     async def dispatch_admitted_request(
-        self,
-        backend: CompletionBackend,
-        request: AdmittedSessionRequest,
-        *,
-        control: Any,
-        purpose: BudgetPurpose = "foreground",
+        self, backend: CompletionBackend, request: AdmittedSessionRequest, *,
+        control: Any, purpose: BudgetPurpose = "foreground",
     ) -> Any:
         """Dispatch a request previously admitted for the current session."""
 
@@ -701,15 +697,10 @@ class ContextAssembler(ContextMarkerMixin):
         # summary requests do not carry the system prompt, so admission cannot
         # catch a fixed prompt that no summary fits beside: stop before paying
         fitted("")
-        # Bound fallback characters with the same message accounting as the
-        # final check. A zero bound is valid when no fallback prefix can fit;
-        # the final check can then raise BudgetExceeded.
+        # Bound fallback characters with the same accounting as the final fit check.
         # summary requests carry no tool schemas: size chunks without the reserve
         summary_budget = self._preparation_owner.budget(0)
-        max_source_tokens = min(
-            SUMMARY_SOURCE_TOKEN_LIMIT,
-            max(1, summary_budget // 2, summary_budget - 8_000),
-        )
+        max_source_tokens = min(SUMMARY_SOURCE_TOKEN_LIMIT, max(1, summary_budget // 2, summary_budget - 8_000))
         low, high = 0, max_source_tokens * 4
         while low < high:
             midpoint = (low + high + 1) // 2
