@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import signal
@@ -14,7 +15,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from tests.support.owned import hang_guard
+from tests.support.owned import await_or_fail, hang_guard
 
 BENCH = Path(__file__).resolve().parents[1] / "scripts/bench"
 HEAD = "a" * 40
@@ -541,23 +542,87 @@ def test_ordinary_home_refuses_before_production(modules, tmp_path, monkeypatch)
     assert not list(home.iterdir())
 
 
-def test_prompt_paint_waits_for_interaction_ready_before_first_turn(modules, monkeypatch, tmp_path):
+class ComposerPty:
+    """Drive the readiness seam with explicit render and PTY delivery steps."""
+
+    master = 123
+    exit_code = None
+
+    def __init__(self, root, *, pid=42, fault=None):
+        from replay_composer import PROMPT, ComposerReadiness
+
+        self.box = SimpleNamespace(composer=ComposerReadiness(root))
+        self.process = SimpleNamespace(pid=pid)
+        self.prompt = PROMPT
+        self.output = bytearray(PROMPT)
+        self.pending = bytearray()
+        self.steps = []
+        self.fault = fault
+        self.raw_writes = 0
+        buffer = object()
+        toolkit = SimpleNamespace(
+            current_buffer=buffer,
+            renderer=SimpleNamespace(render=self.render, reset=self.reset),
+            output=SimpleNamespace(write_raw=self.write_raw, flush=self.flush),
+            invalidate=self.invalidate,
+        )
+        self.app = SimpleNamespace(_active_session=SimpleNamespace(app=toolkit, default_buffer=buffer))
+
+    def check(self, step):
+        if self.fault == step:
+            raise OSError(step)
+
+    def invalidate(self):
+        self.check("invalidate")
+        self.steps.append(self.paint)
+
+    def paint(self):
+        app = self.app._active_session.app
+        app.renderer.render(app, None)
+
+    def reset(self, *, leave_alternate_screen):
+        assert not leave_alternate_screen
+        self.check("reset")
+
+    def render(self, _app, _layout, *, is_done=False):
+        self.pending.extend(self.prompt)
+        self.flush()
+        self.check("paint")
+
+    def write_raw(self, value):
+        self.check("end" if self.raw_writes else "begin")
+        self.raw_writes += 1
+        self.pending.extend(value.encode())
+
+    @property
+    def painted(self):
+        return len(self.output) > len(self.prompt)
+
+    def flush(self):
+        if self.painted:
+            self.check("flush")
+        self.output.extend(self.pending)
+        self.pending.clear()
+
+    def wrap_prepare(self, prepare):
+        from replay_composer import ComposerReadiness
+
+        parent = self.box.composer
+        child = ComposerReadiness(parent.root, parent.token)
+        return child.wrap_prepare(prepare, pid=self.process.pid)
+
+
+def test_composer_readiness_then_drives_one_pass_of_all_turns(modules, monkeypatch, tmp_path):
     work = modules.workload
     sent, turns, probes = [], [], []
     stub = SimpleNamespace(requests=[], completions=[])
     monkeypatch.setattr(work, "load1", lambda: 1)
-    report = tmp_path / "interaction-ready-42"
     pair_id = "2" * 32
     prompts = work.replay_prompts(pair_id)
-
-    def send_clock():
-        assert report.exists(), "provider timing started before interaction readiness"
-        return 100
-
-    monkeypatch.setattr(work, "time", SimpleNamespace(perf_counter_ns=send_clock, monotonic=lambda: 0))
+    monkeypatch.setattr(work, "time", SimpleNamespace(perf_counter_ns=lambda: 100, monotonic=lambda: 0))
 
     def write(_fd, data):
-        assert report.exists(), "typed before interaction readiness despite startup still active"
+        assert tui.painted, "typed before post-startup composer readiness"
         if data == b"\r":
             turns.append(sent[-1])
             stub.requests.append(200)
@@ -568,13 +633,7 @@ def test_prompt_paint_waits_for_interaction_ready_before_first_turn(modules, mon
 
     monkeypatch.setattr(work, "os", SimpleNamespace(write=write))
 
-    class Driver:
-        exit_code = None
-        master = 123
-        output = work.PROMPT
-        box = SimpleNamespace(site=tmp_path)
-        process = SimpleNamespace(pid=42)
-
+    class Driver(ComposerPty):
         def quiet(self, *_args, **_kwargs):
             return 1
 
@@ -587,14 +646,18 @@ def test_prompt_paint_waits_for_interaction_ready_before_first_turn(modules, mon
             sent.append(b"clear")
 
         def read(self, _timeout):
-            if not report.exists():
-                assert not sent and not stub.requests
-                report.touch()
+            if self.steps:
+                self.steps.pop(0)()
             else:
                 self.exit_code = 0
             return 0
 
-    samples = work.drive_tui(Driver(), stub, prompts)
+    async def prepare(_app, *, resume_ui):
+        return not resume_ui
+
+    tui = Driver(tmp_path)
+    asyncio.run(tui.wrap_prepare(prepare)(tui.app, resume_ui=False))
+    samples = work.drive_tui(tui, stub, prompts)
     labels = ["bench ready", *(f"bench turn {n:02d}" for n in range(10)), "bench stream"]
     assert turns == [f"{label} [replay:{pair_id}]".encode() for label in labels]
     assert set(prompts).isdisjoint(work.replay_prompts("5" * 32))
@@ -605,6 +668,116 @@ def test_prompt_paint_waits_for_interaction_ready_before_first_turn(modules, mon
         (role, f"slice8 eviction {role} {i:02d}: " + "word " * 400)
         for i in range(20) for role in ("user", "assistant")
     ]
+
+
+@pytest.mark.parametrize("case", [
+    "success", "prepare-false", "prepare-error", "prepare-cancel", "resume-ui",
+    "marker", "invalidate", "reset", "begin", "paint", "end", "flush", "paint-exit",
+    "wrong-pid", "restart-stale", "pre-wait-frame", "missing-marker", "duplicate",
+])
+async def test_composer_readiness_handshake_matrix(modules, tmp_path, monkeypatch, case):
+    work = modules.workload
+    tui = ComposerPty(tmp_path, fault=case)
+    started = asyncio.Event()
+
+    async def prepare(_app, *, resume_ui):
+        if case == "prepare-cancel":
+            started.set()
+            await asyncio.wait_for(asyncio.Event().wait(), hang_guard())
+        if case == "prepare-error":
+            raise OSError(case)
+        return case != "prepare-false"
+
+    root = tmp_path
+    if case == "marker":
+        root.rmdir()  # exclusive marker publication cannot run
+    wrapped = tui.wrap_prepare(prepare)
+    if case == "prepare-cancel":
+        task = asyncio.create_task(wrapped(tui.app, resume_ui=False))
+        try:
+            await await_or_fail(started.wait(), what="prepare entered")
+            assert not list(root.iterdir()), "published readiness while prepare was still awaiting"
+        finally:
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await await_or_fail(task, what="prepare cancelled")
+    elif case in {"prepare-error", "marker", "invalidate"}:
+        with pytest.raises(OSError):
+            await wrapped(tui.app, resume_ui=False)
+    else:
+        assert await wrapped(tui.app, resume_ui=case == "resume-ui") is (case != "prepare-false")
+
+    if case in {"prepare-false", "prepare-error", "prepare-cancel", "resume-ui"}:
+        assert not list(root.iterdir())
+    if case == "duplicate":
+        assert await wrapped(tui.app, resume_ui=True)
+        assert await wrapped(tui.app, resume_ui=False)
+    if case in {"success", "duplicate", "wrong-pid", "restart-stale", "pre-wait-frame", "missing-marker"}:
+        markers = list(root.iterdir())
+        assert len(markers) == 1 and markers[0].stat().st_size == 0
+        assert stat.S_IMODE(markers[0].stat().st_mode) == 0o600
+        assert len(tui.steps) == 1
+        if case == "missing-marker":
+            markers[0].unlink()
+    if case == "pre-wait-frame":
+        tui.steps.pop()()  # even a complete frame before the offset is historical
+    if case in {"wrong-pid", "restart-stale"}:
+        stale = tui
+        tui = ComposerPty(root, pid=43 if case == "wrong-pid" else 42)
+        if case == "wrong-pid":
+            tui.box = stale.box
+
+        def deliver_stale():
+            stale.steps.pop()()
+            tui.output.extend(stale.output)
+
+        tui.steps.append(deliver_stale)
+
+    if case == "success":
+        # Old unread PTY bytes can arrive after the marker file.
+        tui.steps.insert(0, lambda: tui.output.extend(tui.prompt))
+
+    writes, reads, failures = [], [], []
+    stub = SimpleNamespace(requests=[], completions=[])
+    prompts = work.replay_prompts("2" * 32)
+
+    class FirstTurnDone(Exception):
+        pass
+
+    def write(_fd, data):
+        writes.append(data)
+        if data == b"\r":
+            raise FirstTurnDone
+
+    def read(timeout):
+        reads.append(timeout)
+        if tui.steps and case != "paint-exit":
+            try:
+                tui.steps.pop(0)()
+            except OSError as exc:
+                failures.append(str(exc))
+        return -1 if case == "paint-exit" else 0
+
+    tui.read = read
+    tui.quiet = lambda *_args, **_kwargs: 1
+    monkeypatch.setattr(work, "os", SimpleNamespace(write=write))
+    monkeypatch.setattr(work, "time", SimpleNamespace(monotonic=lambda: 60 * len(reads), perf_counter_ns=lambda: 100))
+    if case in {"success", "duplicate"}:
+        with pytest.raises(FirstTurnDone):
+            work.drive_tui(tui, stub, prompts)
+        assert len(reads) == (2 if case == "success" else 1)
+        if case == "duplicate":
+            tui.output.extend(tui.output)  # duplicate delivery cannot admit a second input
+            with pytest.raises(ValueError, match="already consumed"):
+                work.drive_tui(tui, stub, prompts)
+        assert writes == [prompts[0].encode(), b"\r"]
+    else:
+        error = ValueError if case == "paint-exit" else TimeoutError
+        with pytest.raises(error):
+            work.drive_tui(tui, stub, prompts)
+        assert len(reads) == (1 if case == "paint-exit" else 2)
+        assert not writes, "a failed, cancelled, or stale handshake must not admit input"
+    assert failures == ([case] if case in {"reset", "begin", "paint", "end", "flush"} else [])
 
 
 def test_missing_interaction_ready_fails_once_without_typing(modules, tmp_path, monkeypatch, capsys):
@@ -623,8 +796,8 @@ def test_missing_interaction_ready_fails_once_without_typing(modules, tmp_path, 
     def production(_att, row, _tui_type, _preflight):
         attempts.append(1)
         row.update(failure_step="tui_drive", failure_code="tui_failed")
-        tui = SimpleNamespace(output=work.PROMPT, master=123, read=read, quiet=lambda *_a, **_kw: 1,
-                              box=SimpleNamespace(site=tmp_path), process=SimpleNamespace(pid=42))
+        tui = ComposerPty(tmp_path)
+        tui.read = read
         work.drive_tui(tui, SimpleNamespace(requests=[]), work.replay_prompts(args.pair_id))
 
     monkeypatch.setattr(work, "validate_replay_home", lambda **_kwargs: att)
@@ -678,16 +851,28 @@ def test_scripted_stub_requires_one_exact_replay_turn_among_user_rows(modules, c
 
 
 @pytest.mark.platform
-def test_resumed_pty_waits_for_startup_replay_before_first_request(modules, tmp_path, monkeypatch):
-    from bench import Tui
+def test_resumed_pty_waits_for_post_startup_composer_paint(modules, tmp_path, monkeypatch):
+    from functools import partial
+
+    from bench import PROMPT, Tui
 
     from zeta.core.session import SessionManager
+    from zeta.protocol.types import (
+        Message,
+        MessageOrigin,
+        MessageRole,
+        TextContent,
+        user_message_for_turn,
+    )
 
     work, primitives = modules.workload, modules.primitives
     home = tmp_path / "copy"
     opened = SessionManager(home).create(provider="ollama", model="bench-stub", cwd=home, auto_project=False)
     sid = opened.metadata.session_id
-    opened.store.close()
+    with opened.store as store:
+        for index in range(160):
+            store.append_message(user_message_for_turn(f"synthetic replay question {index}", origin=MessageOrigin.USER))
+            store.append_message(Message(MessageRole.ASSISTANT, [TextContent(f"synthetic replay answer {index}")]))
     work._settings(home, "off", {})
 
     class FirstTurnDone(Exception):
@@ -695,56 +880,70 @@ def test_resumed_pty_waits_for_startup_replay_before_first_request(modules, tmp_
 
     prompts = work.replay_prompts("2" * 32)
     stub = primitives.StubOllama(scripted_responses=[primitives.ScriptedResponse(1, prompt=prompts[0])])
+    gate_read, gate_write = os.pipe()
     try:
         runtime = work.LocalRuntime(home, BENCH.parents[1], stub)
-        # Hold the real rebuild only in this synthetic child, then let it run normally.
-        runtime.tui_launcher = """
-import asyncio
+        runtime.spawn = partial(runtime.spawn, pass_fds=(gate_read,))
+        # Block the real invalidate after the interaction flag flips. The pipe
+        # also prevents prompt-toolkit from painting or accepting input here.
+        runtime.tui_launcher = f"""
 import os
-from pathlib import Path
 from zeta.tui.app import TUIApp
-root = Path(os.environ["ZETA_BENCH_REPORT_DIR"])
-rebuild = TUIApp._rebuild_transcript_async
-async def held_rebuild(app):
-    (root / "held").touch()
-    async with asyncio.timeout(60):
-        while not (root / "release").exists():
-            await asyncio.sleep(0.01)
-    return await rebuild(app)
-TUIApp._rebuild_transcript_async = held_rebuild
+finish = TUIApp._finish_startup_replay
+invalidate = TUIApp._invalidate_prompt
+def finish_and_arm(app, *, completed):
+    finish(app, completed=completed)
+    app._test_hold_paint = completed
+def hold_paint(app):
+    if getattr(app, '_test_hold_paint', False):
+        app._test_hold_paint = False
+        os.write(1, b'\\x1b[0mTEST-PAINT-HELD')
+        os.read({gate_read}, 1)
+        os.close({gate_read})
+    return invalidate(app)
+TUIApp._finish_startup_replay = finish_and_arm
+TUIApp._invalidate_prompt = hold_paint
 """ + runtime.tui_launcher
         tui = Tui(runtime, home, sid, home)
         try:
-            held, release = runtime.site / "held", runtime.site / "release"
-            report = runtime.site / f"interaction-ready-{tui.process.pid}"
-            assert tui.wait_for(lambda: work.PROMPT in tui.output and held.exists(), hang_guard(15)) is not None
-            assert not stub.requests and not report.exists()
+            assert tui.wait_for(lambda: PROMPT in tui.output and b"TEST-PAINT-HELD" in tui.output,
+                                hang_guard(15)) is not None
+            assert not stub.requests
+            offset = len(tui.output)
             read = tui.read
             writes = []
+            released = False
 
             def read_and_release(timeout):
-                if not release.exists():
-                    release.touch()
+                nonlocal released
+                if not released:
+                    os.write(gate_write, b"1")
+                    released = True
                 return read(timeout)
 
             def write(fd, data):
-                assert report.is_file(), "real PTY received input before startup interaction readiness"
                 if data == prompts[1].encode():
                     raise FirstTurnDone
                 writes.append(data)
-                return os.write(fd, data)
+                size = os.write(fd, data)
+                assert not (not released and not stub.requests), "typed against the old prompt while fresh paint was blocked; no request was accepted"
+                assert tui.output.find(PROMPT, offset) >= 0, "typed before a fresh composer paint"
+                return size
 
-            monkeypatch.setattr(tui, "read", read_and_release)
+            tui.read = read_and_release
             monkeypatch.setattr(work, "os", SimpleNamespace(write=write))
             with pytest.raises(FirstTurnDone):
                 work.drive_tui(tui, stub, prompts)
             assert writes == [prompts[0].encode(), b"\r"]
-            assert report.read_bytes() == b""
             assert (len(stub.requests), len(stub.completions), stub.unexpected_requests) == (1, 1, 0)
         finally:
-            release.touch()
+            os.close(gate_write)
+            gate_write = None
             tui.close()
     finally:
+        if gate_write is not None:
+            os.close(gate_write)
+        os.close(gate_read)
         stub.close()
 
 
