@@ -518,5 +518,14 @@ HELLO_RESULT = _object(
         "default_approval_mode": STRING,
         "persistent_approval_grants_allowed": BOOLEAN,
     },
-    {"notices": STRINGS},
+    {
+        "notices": STRINGS,
+        # the home is below this server's storage epoch, so these features stay off
+        "storage_upgrade": _object({
+            "home_epoch": INTEGER,
+            "target_epoch": INTEGER,
+            "unavailable_features": STRINGS,
+            "command": STRING,
+        }),
+    },
 )
