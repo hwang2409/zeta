@@ -153,7 +153,7 @@ class Peaks:
             return {"queue_depth": self.depth, "retained": dict(self.retained), "unsafe": self.unsafe}
 
 
-def _bench_app(factory: Any, *args: Any, **kwargs: Any) -> Any:
+def _bench_app(factory: Any, *args: Any, stop: threading.Event, **kwargs: Any) -> Any:
     from starlette.responses import JSONResponse
     from starlette.routing import Route
 
@@ -192,16 +192,34 @@ def _bench_app(factory: Any, *args: Any, **kwargs: Any) -> Any:
                              "reservations_peak": res_peak, "reservation_over": capture.reservation_over,
                              "idle": not controls and not active and not writer._step_lock.locked() and all(v == 0 for v in current.values())})
 
+    def replay_stop(_request):
+        stop.set()
+        return JSONResponse({}, status_code=202)
+
     app.router.routes.append(Route("/bench-replay-state", replay_state))
+    app.router.routes.append(Route("/bench-replay-stop", replay_stop, methods=["POST"]))
     return app
 
 
 def launch_receiver(fd: int) -> None:
-    """Serve the inherited listener with the real receiver lock, lifespan and protocol."""
+    """Serve the inherited listener with the real receiver lock, lifespan and protocol.
+
+    The bench stops the receiver through its benchmark-only stop route. Uvicorn
+    then shuts down like on SIGTERM but returns, so the interpreter exits normally
+    and the import report covers the whole receiver lifetime. A receiver stopped
+    by a signal publishes no report and the replay fails closed.
+    """
     from zeta.telemetry.receiver import app, process
 
+    stop = threading.Event()
+
+    class BenchStoppedServer(app.IdleExitServer):
+        async def on_tick(self, counter: int) -> bool:
+            return await super().on_tick(counter) or stop.is_set()
+
     factory = app.create_app
-    app.create_app = lambda *args, **kwargs: _bench_app(factory, *args, **kwargs)
+    app.create_app = lambda *args, **kwargs: _bench_app(factory, *args, stop=stop, **kwargs)
+    app.IdleExitServer = BenchStoppedServer
     with socket.socket(fileno=fd) as listener:
         code = process.run_receiver(Path(os.environ["ZETA_HOME"]), listener=listener)
     sys.exit(code)
@@ -281,19 +299,22 @@ class Receiver:
                 from zeta.telemetry.receiver.process import _read_home_id
 
                 require(health["home_id"] == _read_home_id(self.home / "telemetry/home-id"), "foreign receiver")
-                conn = http.client.HTTPConnection(*self.address, timeout=2)
-                try:
-                    conn.request("GET", "/bench-replay-state")
-                    response = conn.getresponse()
-                    require(response.status == 200, "missing bench state")
-                    bench = json.loads(response.read(32768))
-                finally:
-                    conn.close()
+                bench = json.loads(self._bench_request("GET", "/bench-replay-state", 200))
                 if bench["idle"]:
                     require(health["capture"]["state"] == "ready", "capture is not ready")
                     return health, bench
             time.sleep(0.05)
         raise TimeoutError
+
+    def _bench_request(self, method: str, path: str, status: int) -> bytes:
+        conn = http.client.HTTPConnection(*self.address, timeout=2)
+        try:
+            conn.request(method, path)
+            response = conn.getresponse()
+            require(response.status == status, f"bench {path} failed")
+            return response.read(32768)
+        finally:
+            conn.close()
 
     def finish(self) -> tuple[dict, dict]:
         health, bench = self._wait()
@@ -313,9 +334,12 @@ class Receiver:
         loss.update(json.loads((self.runtime.site / "exporter.json").read_text()))
         loss["dropped"] += health["dropped"]["foreign_home"]
         loss["unknown"] += capture["crash_count"] + capture["worker_restart_count"]
+        require(self.process is not None, "receiver was not started")
+        self._bench_request("POST", "/bench-replay-stop", 202)
+        # The same bound stop_process_group gives a SIGTERM; __exit__ still reaps a hung receiver.
+        self.process.wait(timeout=10)
         self.__exit__()
-        require(self.process is not None and self.process.returncode in (0, -15), "receiver shutdown failed")
-        # Uvicorn re-raises SIGTERM after its graceful lifespan shutdown.
+        require(self.process.returncode == 0, "receiver shutdown failed")
         loss.update(_terminal_loss(self.home / "telemetry/telemetry.sqlite3", self.sid))
         start, end = ({k: values[k] for k in COMPONENTS} for values in (start_storage, storage))
         return (
