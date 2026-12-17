@@ -22,7 +22,7 @@ SPOOL_KINDS = frozenset({
     "stack",
     "keys",
     "parser",
-
+    "raw",
 })
 CAPTURE_SOCKET_NAME = "capture-v2.sock"
 
@@ -191,6 +191,7 @@ class SpoolFile:
     writer_pinned: bool = False
     writer_fd: int = -1
     dup_fds: set[int] = field(default_factory=set)
+    inode: tuple[int, int] = (0, 0)
 
 
 class SpoolLedger:
@@ -206,8 +207,11 @@ class SpoolLedger:
     def directory(self) -> Path:
         return self._directory
 
-    def open_and_cleanup(self) -> int:
-        """Verify directory, refuse unsafe spool entries, and unlink leftovers without decrypting."""
+    def open_and_cleanup(self) -> dict[str, int]:
+        """Verify directory, refuse unsafe spool entries, and unlink leftovers without decrypting.
+
+        Returns the number of removed files by spool kind.
+        """
         with self._lock:
             opened_here = self._dir_fd is None
             if opened_here:
@@ -215,7 +219,7 @@ class SpoolLedger:
             dir_fd = self._dir_fd
             assert dir_fd is not None
             try:
-                removed = 0
+                removed: dict[str, int] = {}
                 for name in os.listdir(self._directory):
                     if name == CAPTURE_SOCKET_NAME:
                         info = os.lstat(name, dir_fd=dir_fd)
@@ -228,7 +232,8 @@ class SpoolLedger:
                         continue
                     _verify_spool_entry(dir_fd, name)
                     os.unlink(name, dir_fd=dir_fd)
-                    removed += 1
+                    kind = name[len(SPOOL_PREFIX):].split("-", 1)[0]
+                    removed[kind] = removed.get(kind, 0) + 1
                 return removed
             except BaseException:
                 if opened_here and self._dir_fd is not None:
@@ -332,7 +337,7 @@ class SpoolLedger:
         with self._lock:
             dir_fd = self._ensure_dir_fd_locked()
             file_id = secrets.token_hex(12)
-            ext = "enc" if kind in ("stage", "tx", "keys", "parser") else "bin"
+            ext = "enc" if kind in ("stage", "tx", "keys", "parser", "raw") else "bin"
             name = f"{SPOOL_PREFIX}{kind}-{file_id}.{ext}"
             flags = os.O_CREAT | os.O_EXCL | os.O_RDWR | _open_flags_nofollow()
             fd = os.open(name, flags, 0o600, dir_fd=dir_fd)
@@ -359,6 +364,7 @@ class SpoolLedger:
                 owner_tag=owner_tag,
                 attempt_id=attempt_id,
                 fd=fd,
+                inode=(info.st_dev, info.st_ino),
             )
             self._files[file_id] = entry
             return entry
@@ -371,6 +377,22 @@ class SpoolLedger:
             try:
                 source, target = os.fstat(spool_file.fd), os.fstat(fd)
                 if (source.st_dev, source.st_ino) != (target.st_dev, target.st_ino):
+                    raise UnsafeSpoolError("capture spool inode changed")
+            except BaseException:
+                os.close(fd)
+                raise
+            return fd
+
+    def reopen(self, spool_file: SpoolFile) -> int:
+        """Open a closed tracked file read-only by name; the inode must be the one created."""
+        with self._lock:
+            if self._files.get(spool_file.file_id) is not spool_file or spool_file.unlinked:
+                raise FileNotFoundError(spool_file.name)
+            dir_fd = self._ensure_dir_fd_locked()
+            fd = os.open(spool_file.name, os.O_RDONLY | _open_flags_nofollow(), dir_fd=dir_fd)
+            try:
+                info = _verify_spool_fd(fd)
+                if (info.st_dev, info.st_ino) != spool_file.inode:
                     raise UnsafeSpoolError("capture spool inode changed")
             except BaseException:
                 os.close(fd)

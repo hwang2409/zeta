@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -188,10 +189,15 @@ class Telemetry:
         return None if self._receiver is None else self._receiver.snapshot()
 
     def shutdown(self) -> None:
-        from .attempt_output import drain_capture
+        from .attempt_output import CAPTURE_DRAIN_SECONDS, drain_capture
+        from .capture_client import flush_controls, wait_uploads
 
-        # Mandatory capture is sent before the exporter and receiver supervision stop.
-        drain_capture()
+        # Mandatory capture is sent before the exporter and receiver supervision stop:
+        # outputs and facts, then request uploads, then the terminals still in the bank.
+        deadline = time.monotonic() + CAPTURE_DRAIN_SECONDS
+        drain_capture(CAPTURE_DRAIN_SECONDS)
+        wait_uploads(max(0.0, deadline - time.monotonic()))
+        flush_controls(max(0.0, deadline - time.monotonic()))
         if self._receiver is not None:
             self._receiver.stop()  # the receiver itself keeps running for the home's other processes
         if self._implementation is not None:

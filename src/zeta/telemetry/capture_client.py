@@ -1,4 +1,4 @@
-"""Two-pass immutable-body capture client and closed local-stream framing."""
+"""Immutable-body capture client: one upload into the receiver spool, and closed local-stream framing."""
 
 from __future__ import annotations
 
@@ -18,7 +18,7 @@ from typing import Protocol
 
 from .capture_control import CONTROL_FRAME_BYTES, TERMINALS, ControlRefused, Terminal
 from .capture_path import capture_address
-from .capture_sender import sender_for
+from .capture_sender import all_senders, sender_for
 from .owner import CaptureOwner, owner_liveness, owner_storage_key, owner_to_wire
 from .receiver.content import KINDS
 from .spool import CAPTURE_SOCKET_NAME
@@ -71,11 +71,14 @@ class FrameType(IntEnum):
     CLIENT_CLOSE = 22
     CLIENT_CLOSE_ACK = 23
     PROGRESS = 24
-    START = 25
     OUTPUT_BATCH = 26
     OUTPUT_LINK = 27
     OUTPUT_RECEIPT = 28
     FACT_BATCH = 29
+    UPLOAD_BEGIN = 30
+    UPLOAD_CHUNK = 31
+    UPLOAD_END = 32
+    UPLOADED = 33
 
 
 class ProtocolFrameError(RuntimeError):
@@ -243,12 +246,13 @@ class CaptureFacts:
 
 @dataclass(frozen=True, slots=True)
 class CaptureOutcome:
+    """``uploaded``: the receiver owns the capture and writes its terminal.
+    ``uploaded_unknown``: the whole body was sent but no reply was read; the
+    receiver decides. Neither is a terminal; any other status is one.
+    """
+
     status: str
     attempt_id: str
-    redacted_hash: str | None = None
-    canonical_bytes: int | None = None
-    receiver_generation: str | None = None
-    representation_version: int = 2
 
 
 def _frame_limit(frame_type: FrameType) -> int:
@@ -355,7 +359,8 @@ class _CancellableStream:
         selector = selectors.DefaultSelector()
         try:
             selector.register(self._sock, event, data="sock")
-            selector.register(self._wake_r, selectors.EVENT_READ, data="wake")
+            if self._wake_r >= 0:
+                selector.register(self._wake_r, selectors.EVENT_READ, data="wake")
             ready = selector.select(timeout=timeout)
         finally:
             selector.close()
@@ -389,8 +394,8 @@ class _CancellableStream:
             sent += n
             deadline = time.monotonic() + limit
 
-    def send_frame(self, frame_type: FrameType, payload: bytes) -> None:
-        self.send_raw(encode_frame(frame_type, payload))
+    def send_frame(self, frame_type: FrameType, payload: bytes, *, timeout: float | None = None) -> None:
+        self.send_raw(encode_frame(frame_type, payload), timeout=timeout)
 
     def send_json(self, frame_type: FrameType, obj: dict[str, object]) -> None:
         self.send_raw(encode_json_frame(frame_type, obj))
@@ -430,22 +435,6 @@ class _CancellableStream:
         if length > _frame_limit(frame_type):
             raise ProtocolFrameError("incoming frame exceeds bound")
         return frame_type, self._recv_exact(length, deadline)
-
-    def recv_start(self) -> tuple[FrameType, dict[str, object]]:
-        # The queue is not a stalled transfer. Wait for readiness, EOF, or
-        # cancellation before starting the normal per-frame I/O deadline.
-        self._wait(selectors.EVENT_READ, None)
-        kind, data = self.recv_frame()
-        return kind, decode_json_payload(data)
-
-    def recv_result(self, phase: str) -> tuple[FrameType, dict[str, object]]:
-        while True:
-            kind, data = self.recv_frame(timeout=min(self._timeout, 30))
-            body = decode_json_payload(data)
-            if kind != FrameType.PROGRESS:
-                return kind, body
-            if body != {"phase": phase}:
-                raise ProtocolFrameError("invalid progress phase")
 
 
 class CaptureHandle:
@@ -541,50 +530,87 @@ def _chunk_plan(total_bytes: int, chunk_size: int, chunk_sizes: tuple[int, ...] 
     return sizes
 
 
-def _stream_pass(
+def _stream_upload(
     stream: _CancellableStream,
     body_ref: FinalBodyLease,
     effective_chunk: int,
     chunk_sizes: tuple[int, ...] | None,
-    *,
-    begin_type: FrameType,
-    chunk_type: FrameType,
-    end_type: FrameType,
-    strict_len: bool,
 ) -> int:
-    stream.send_json(begin_type, {"generation": body_ref.generation})
+    stream.send_json(FrameType.UPLOAD_BEGIN, {})
     total = body_ref.total_bytes
     plan = _chunk_plan(total, effective_chunk, chunk_sizes)
     offset = 0
     for seq, size in enumerate(plan):
         chunk = body_ref.read_at(offset, size)
-        if strict_len and len(chunk) != size:
-            raise RuntimeError("body lease changed during pass")
-        stream.send_frame(chunk_type, pack_chunk_payload(seq, offset, chunk))
+        if len(chunk) != size:
+            raise RuntimeError("body lease changed during upload")
+        stream.send_frame(FrameType.UPLOAD_CHUNK, pack_chunk_payload(seq, offset, chunk), timeout=UPLOAD_PROGRESS_SECONDS)
         offset += len(chunk)
     if not plan:
         body_ref.read_at(0, 1)
-    stream.send_json(end_type, {"total_wire_bytes": offset})
+    stream.send_json(FrameType.UPLOAD_END, {"total_wire_bytes": offset})
     return offset
 
 
-def _complete_outcome(attempt_id: str, msg: dict[str, object], receiver_gen: str | None) -> CaptureOutcome:
-    return CaptureOutcome(
-        status="available",
-        attempt_id=attempt_id,
-        redacted_hash=str(msg["redacted_hash"]),
-        canonical_bytes=int(msg["canonical_bytes"]),
-        receiver_generation=str(msg.get("receiver_generation", receiver_gen or "")),
-        representation_version=int(msg.get("representation_version", 2)),
-    )
+def _error_outcome(attempt_id: str, msg: dict[str, object]) -> CaptureOutcome:
+    return CaptureOutcome(status=str(msg.get("reason", "connection_lost")), attempt_id=attempt_id)
 
 
-def _error_outcome(attempt_id: str, msg: dict[str, object], receiver_gen: str | None) -> CaptureOutcome:
-    return CaptureOutcome(
-        status=str(msg.get("reason", "connection_lost")),
-        attempt_id=attempt_id,
-        receiver_generation=str(msg["receiver_generation"]) if "receiver_generation" in msg else receiver_gen,
-    )
+# The admission wait: the client's per-client body slot, then the receiver's
+# reply to HELLO (which may itself wait up to the same bound for upload credits).
+ADMISSION_WAIT_SECONDS = 1.0
+# r7 partial-write deadline for each upload frame and for the reply after it.
+UPLOAD_PROGRESS_SECONDS = 2.0
+
+_uploads = threading.Condition()
+_uploads_active = 0
+
+
+def _slot_refusal() -> str:
+    """A per-client body slot not free within the admission wait is a full queue, never the cap."""
+    return "queue_full"
+
+
+def _control_exchange(stream: _CancellableStream):
+    def exchange(name: str, payload: dict, reply: str) -> dict:
+        stream.send_raw(encode_json_frame(FrameType[name], payload), timeout=1)
+        kind, data = stream.recv_frame(timeout=1)
+        msg = decode_json_payload(data)
+        if kind in (FrameType.ERROR, FrameType.REFUSE):
+            raise ControlRefused(str(msg.get("reason", "control_invalid")))
+        if kind != FrameType[reply]:
+            raise ControlRefused("control_ack_mismatch")
+        return msg
+
+    return exchange
+
+
+def flush_controls(timeout: float) -> None:
+    """Send every sender's unsent terminals before the process exits.
+
+    Terminals otherwise ride only the next capture's control recovery, so the
+    last ones of a session would never leave the process. Best effort: a refusal,
+    a missing receiver, or the deadline ends it.
+    """
+    deadline = time.monotonic() + timeout
+    for sender in all_senders():
+        target = sender.target
+        while target is not None and sender.has_pending() and time.monotonic() < deadline:
+            try:
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock, capture_address(target) as address:
+                    sock.settimeout(1)
+                    sock.connect(address)
+                    stream = _CancellableStream(sock, -1, threading.Event(), 1)
+                    if sender.recover(_control_exchange(stream), target):
+                        break
+            except (ControlRefused, OSError, EOFError, ProtocolFrameError, ValueError):
+                break
+
+
+def wait_uploads(timeout: float) -> bool:
+    """Wait until no capture in this process is still uploading; False on timeout."""
+    with _uploads:
+        return _uploads.wait_for(lambda: _uploads_active == 0, timeout)
 
 
 def start_capture(
@@ -628,10 +654,11 @@ def start_capture(
     target = socket_path or (home / "telemetry" / CAPTURE_SOCKET_NAME)
 
     def feed_worker() -> None:
+        global _uploads_active
         sock: socket.socket | None = None
         wake_r = -1
-        receiver_gen: str | None = None
         slot = False
+        sent_end = False
         try:
             if handle._cancelled.is_set():
                 raise _ClientCancelled()
@@ -639,9 +666,10 @@ def start_capture(
             if state != "live":
                 handle._finish(CaptureOutcome(status=state, attempt_id=attempt_id))
                 return
-            slot = sender.raw_slots.acquire(blocking=False)
+            # Slots bound concurrent uploads only; an upload lasts milliseconds.
+            slot = sender.raw_slots.acquire(timeout=ADMISSION_WAIT_SECONDS)
             if not slot:
-                handle._finish(CaptureOutcome(status="capacity_refused", attempt_id=attempt_id))
+                handle._finish(CaptureOutcome(status=_slot_refusal(), attempt_id=attempt_id))
                 return
             wake_r, wake_w = os.pipe()
             handle._attach_wake(wake_w)
@@ -657,18 +685,7 @@ def start_capture(
                     handle._finish(CaptureOutcome(status="receiver_unavailable", attempt_id=attempt_id))
                     return
                 stream = _CancellableStream(sock, wake_r, handle._cancelled, io_timeout)
-
-                def exchange(name: str, payload: dict, reply: str, stream=stream) -> dict:
-                    stream.send_raw(encode_json_frame(FrameType[name], payload), timeout=1)
-                    kind, data = stream.recv_frame(timeout=1)
-                    msg = decode_json_payload(data)
-                    if kind in (FrameType.ERROR, FrameType.REFUSE):
-                        raise ControlRefused(str(msg.get("reason", "control_invalid")))
-                    if kind != FrameType[reply]:
-                        raise ControlRefused("control_ack_mismatch")
-                    return msg
-
-                if sender.recover(exchange):
+                if sender.recover(_control_exchange(stream), target):
                     break
                 sock.close()
                 sock = None
@@ -681,93 +698,67 @@ def start_capture(
                 },
             )
             try:
-                ftype, payload = stream.recv_frame(timeout=1)
+                # The receiver may wait up to the admission bound for upload credits.
+                ftype, payload = stream.recv_frame(timeout=2 * ADMISSION_WAIT_SECONDS)
             except TimeoutError:
                 handle._finish(CaptureOutcome(status="admission_timeout", attempt_id=attempt_id))
                 return
             msg = decode_json_payload(payload)
-            if ftype == FrameType.COMPLETE:
-                handle._finish(_complete_outcome(attempt_id, msg, receiver_gen))
+            if ftype == FrameType.UPLOADED:
+                handle._finish(CaptureOutcome(status="uploaded", attempt_id=attempt_id))
                 return
             if ftype in (FrameType.REFUSE, FrameType.ERROR):
-                handle._finish(_error_outcome(attempt_id, msg, receiver_gen))
+                handle._finish(_error_outcome(attempt_id, msg))
                 return
             if ftype != FrameType.ADMIT:
                 handle._finish(CaptureOutcome(status="connection_lost", attempt_id=attempt_id))
                 return
-
-            receiver_gen = str(msg["receiver_generation"])
-            ftype, msg = stream.recv_start()
-            if ftype in (FrameType.ERROR, FrameType.REFUSE):
-                handle._finish(_error_outcome(attempt_id, msg, receiver_gen))
-                return
-            if ftype != FrameType.START:
-                raise ProtocolFrameError("capture start expected after admission")
             effective_chunk = max(1, min(chunk_size, int(msg.get("chunk_size", MAX_CHUNK_BYTES)), MAX_CHUNK_BYTES))
-
-            offset = _stream_pass(
-                stream,
-                body_ref,
-                effective_chunk,
-                chunk_sizes,
-                begin_type=FrameType.PASS1_BEGIN,
-                chunk_type=FrameType.PASS1_CHUNK,
-                end_type=FrameType.PASS1_END,
-                strict_len=True,
-            )
-
-            ftype, msg = stream.recv_result("pass1")
-            if ftype in (FrameType.ERROR, FrameType.REFUSE):
-                handle._finish(_error_outcome(attempt_id, msg, receiver_gen))
-                return
-            if ftype != FrameType.PASS1_READY or int(msg.get("total_wire_bytes", -1)) != offset:
-                handle._finish(CaptureOutcome(status="body_changed", attempt_id=attempt_id, receiver_generation=receiver_gen))
-                return
-
-            _stream_pass(
-                stream,
-                body_ref,
-                effective_chunk,
-                chunk_sizes,
-                begin_type=FrameType.PASS2_BEGIN,
-                chunk_type=FrameType.PASS2_CHUNK,
-                end_type=FrameType.PASS2_END,
-                strict_len=False,
-            )
-
-            ftype, msg = stream.recv_result("pass2")
-            if ftype == FrameType.COMPLETE:
-                handle._finish(_complete_outcome(attempt_id, msg, receiver_gen))
-                return
-            if ftype in (FrameType.ERROR, FrameType.REFUSE):
-                handle._finish(_error_outcome(attempt_id, msg, receiver_gen))
-                return
-            handle._finish(CaptureOutcome(status="connection_lost", attempt_id=attempt_id, receiver_generation=receiver_gen))
+            with _uploads:
+                _uploads_active += 1
+            try:
+                _stream_upload(stream, body_ref, effective_chunk, chunk_sizes)
+                # From here the receiver owns every outcome: only an explicit refusal is ours to record.
+                sent_end = True
+                ftype, payload = stream.recv_frame(timeout=UPLOAD_PROGRESS_SECONDS)
+            finally:
+                with _uploads:
+                    _uploads_active -= 1
+                    _uploads.notify_all()
+            if ftype == FrameType.UPLOADED:
+                handle._finish(CaptureOutcome(status="uploaded", attempt_id=attempt_id))
+            elif ftype == FrameType.REFUSE:
+                handle._finish(_error_outcome(attempt_id, decode_json_payload(payload)))
+            else:
+                handle._finish(CaptureOutcome(status="uploaded_unknown", attempt_id=attempt_id))
         except _ClientCancelled:
-            if sock is not None:
-                try:
-                    sock.sendall(encode_json_frame(FrameType.CANCEL, {"attempt_id": attempt_id}))
-                except OSError:
-                    pass
-            handle._finish(CaptureOutcome(status="cancelled", attempt_id=attempt_id, receiver_generation=receiver_gen))
+            if sent_end:
+                handle._finish(CaptureOutcome(status="uploaded_unknown", attempt_id=attempt_id))
+            else:
+                if sock is not None:
+                    try:
+                        sock.sendall(encode_json_frame(FrameType.CANCEL, {"attempt_id": attempt_id}))
+                    except OSError:
+                        pass
+                handle._finish(CaptureOutcome(status="cancelled", attempt_id=attempt_id))
         except ControlRefused as refused:
             handle._finish(CaptureOutcome(status=str(refused), attempt_id=attempt_id))
-        except (EOFError, OSError, RuntimeError, KeyError, TypeError, ValueError):
+        except (EOFError, OSError, RuntimeError, KeyError, TypeError, ValueError, ProtocolFrameError):
+            if sent_end:
+                handle._finish(CaptureOutcome(status="uploaded_unknown", attempt_id=attempt_id))
+                return
             reason = "cancelled" if handle._cancelled.is_set() else "connection_lost"
             if reason != "cancelled" and sock is not None:
-                # If the server sent a terminal ERROR/REFUSE before closing while we were writing, read it.
+                # If the server sent a terminal REFUSE before closing while we were writing, read it.
                 try:
                     sock.setblocking(True)
                     sock.settimeout(0.5)
                     ftype, payload = recv_frame(sock)
                     if ftype in (FrameType.ERROR, FrameType.REFUSE):
-                        msg = decode_json_payload(payload)
-                        reason = str(msg.get("reason", reason))
-                        if "receiver_generation" in msg:
-                            receiver_gen = str(msg["receiver_generation"])
+                        reason = str(decode_json_payload(payload).get("reason", reason))
                 except (EOFError, OSError, ProtocolFrameError):
                     pass
-            handle._finish(CaptureOutcome(status=reason, attempt_id=attempt_id, receiver_generation=receiver_gen))
+            handle._finish(CaptureOutcome(status=reason, attempt_id=attempt_id))
         finally:
             if slot:
                 sender.raw_slots.release()

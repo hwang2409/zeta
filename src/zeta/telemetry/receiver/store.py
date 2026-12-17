@@ -436,6 +436,13 @@ class _LookupAttempt:
 
 
 @dataclass(frozen=True, slots=True)
+class _ReceiverTerminals:
+    """Capture terminals the receiver decided itself, written in one transaction."""
+
+    entries: tuple[tuple[str, str, str, str], ...]
+
+
+@dataclass(frozen=True, slots=True)
 class _SandboxReady:
     """Internal-only observation after the capture worker's ready receipt."""
 
@@ -447,7 +454,7 @@ class _MaintenanceStep:
 
 _WAKE = object()
 type _FinalizedTask = tuple[content.FinalizedObservation, SpoolFile, FaultCallback | None, Callable[[], None] | None]
-type _Payload = list[dict[str, Any]] | content.Observation | _FinalizedTask | control.Request | _LookupAttempt | content.Output | FactBatch | _SandboxReady | _MaintenanceStep
+type _Payload = list[dict[str, Any]] | content.Observation | _FinalizedTask | control.Request | _LookupAttempt | _ReceiverTerminals | content.Output | FactBatch | _SandboxReady | _MaintenanceStep
 type _Work = tuple[_Payload, Callable[[object], None], int]
 
 
@@ -471,6 +478,8 @@ class _IngestQueue(queue.Queue[_Work | None]):
         request = item[0]
         if isinstance(request, control.Request):
             cost = max(1, len(request.batch.entries)) if request.batch else 1
+        elif isinstance(request, _ReceiverTerminals):
+            cost = max(1, len(request.entries))
         elif isinstance(request, (_LookupAttempt, content.Output, FactBatch, _SandboxReady, _MaintenanceStep)):
             cost = 1
         else:
@@ -758,6 +767,19 @@ class Writer:
     def commit_facts(self, batch: FactBatch) -> str | None:
         return self._request_control(batch, timeout=4)
 
+    def commit_capture_terminals(self, entries: list[tuple[CaptureOwner, str, str]], *, timeout: float = 1.0) -> None:
+        """Queue receiver-decided capture terminals on the control lane; one transaction for the list.
+
+        A timeout only stops the wait: the queued list still commits unless the writer stops.
+        """
+        if not entries:
+            return
+        rows = tuple((*owner_storage_key(owner), attempt, status) for owner, attempt, status in entries)
+        try:
+            self._request_control(_ReceiverTerminals(rows), timeout=timeout)
+        except (control.ControlRefused, TimeoutError):
+            pass
+
     def capture_control(self, request: control.Request) -> dict:
         """Execute a safe control operation through the same SQLite writer mailbox."""
         return self._request_control(request, timeout=1)
@@ -768,7 +790,7 @@ class Writer:
         except (control.ControlRefused, OSError, RuntimeError, ValueError, sqlite3.Error):
             self._counts.add(Kind.FACT, Outcome.FAILED, Reason.FACTS_INTERNAL_COMMIT_FAILED)
 
-    def _request_control(self, request: control.Request | content.Output | FactBatch | _LookupAttempt | _SandboxReady | _MaintenanceStep, *, timeout: float) -> Any:
+    def _request_control(self, request: control.Request | content.Output | FactBatch | _LookupAttempt | _ReceiverTerminals | _SandboxReady | _MaintenanceStep, *, timeout: float) -> Any:
         if self._stopping.is_set() or not self._thread.is_alive():
             raise control.ControlRefused("stopping")
         done = threading.Event()
@@ -936,6 +958,8 @@ class Writer:
                     outcome: object = content.lookup_committed_attempt(
                         self._connection, self._home, rows.owner, rows.attempt_id, rows.facts_json,
                     )
+                elif isinstance(rows, _ReceiverTerminals):
+                    outcome = control.apply_receiver_terminals(self._connection, self._home, rows.entries, self._clock_ns())
                 elif isinstance(rows, control.Request):
                     outcome = self._control(rows)
                 elif isinstance(rows, _MaintenanceStep):
