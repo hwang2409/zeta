@@ -174,7 +174,7 @@ def _run_console_surface(
             "--model",
             "offline",
             "-p",
-            "hello",
+            "/status",
         ],
         "tui": [str(console), "--provider", "claude", "--model", "offline"],
         "serve": [
@@ -542,6 +542,8 @@ def test_too_new_refusal_is_visible_in_tui_and_server(
 ) -> None:
     (tmp_path / "storage-format.json").write_text('{"writer_epoch":999}\n')
     monkeypatch.setenv("ZETA_HOME", str(tmp_path))
+    monkeypatch.setattr("zeta.tui.stderr_capture.sys_isatty", lambda: True)
+    monkeypatch.setattr("zeta.tui.stderr_capture.start_capture", lambda _home: None)
     assert main(["--provider", "codex", "--model", "offline"]) == 2
     assert "newer than writer capability" in capsys.readouterr().err
     assert main(["serve", "--provider", "codex", "--model", "offline"]) == 2

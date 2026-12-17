@@ -27,6 +27,7 @@ from zeta.protocol.types import MessageOrigin, with_message_origin
 from zeta.session_display import _ANSI_SEQUENCE, preview_text
 from zeta.skills import SkillCatalog
 from zeta.tui.app import create_app, format_picker_row
+from zeta.tui.first_run import guide
 
 
 def _args(*values: str) -> argparse.Namespace:
@@ -409,9 +410,10 @@ def test_resume_picker_shows_names(
         "zeta.tui.bootstrap.get_terminal_size",
         lambda fallback: SimpleNamespace(columns=200, lines=24),
     )
-    monkeypatch.setattr("builtins.input", lambda prompt: "1")
+    monkeypatch.setattr("builtins.input", lambda prompt: "0")
 
-    create_app(build_parser().parse_args(["--resume", "--provider", "codex"]))
+    with pytest.raises(SessionError, match="invalid resume session selection"):
+        create_app(build_parser().parse_args(["--resume", "--provider", "codex"]), guide=guide)
     output = capsys.readouterr().out
 
     assert "[planning]" in output
