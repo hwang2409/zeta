@@ -5769,6 +5769,7 @@ async def test_serve_and_tui_composition_have_matching_runtime_defaults(
         stall_seconds: float | None = None,
         stall_retries: int | None = None,
         token_budget: int | None = None,
+        account: AccountId | None = None,
         account_runtime: object | None = None,
     ) -> tuple[FakeInteractiveBackend, str]:
         tui_calls.append(
@@ -5786,6 +5787,7 @@ async def test_serve_and_tui_composition_have_matching_runtime_defaults(
         stall_retries: int | None = None,
         require_credentials: bool = False,
         token_budget: int | None = None,
+        account: AccountId | None = None,
         account_runtime: object | None = None,
     ) -> tuple[ServerFakeBackend, str]:
         assert not require_credentials
@@ -5798,6 +5800,8 @@ async def test_serve_and_tui_composition_have_matching_runtime_defaults(
     monkeypatch.setattr(tui_app, "build_backend", tui_backend)
     monkeypatch.setattr(server_runtime, "default_backend", serve_backend)
     monkeypatch.delenv("ZETA_TEST_SCRIPTED_PROVIDER")
+    await asyncio.to_thread(named_account_credentials(home, "codex").save, OAuthTokens("test-access", "test-refresh", 4_000_000_000))
+    await asyncio.to_thread(AccountStore(home).set_default, AccountId("codex", "default"))
     tui = await asyncio.to_thread(
         tui_app.create_app, build_parser().parse_args(["--provider", "codex"])
     )
@@ -7474,6 +7478,12 @@ async def test_cross_provider_missing_credentials_returns_rpc_error(
         else ("codex", "gpt-5.4", "claude-sonnet-4-6")
     )
     server = ZetaServer(home=tmp_path, port=0, provider=source, model=source_model)
+    source_account = "anthropic" if source == "claude" else "codex"
+    await asyncio.to_thread(
+        named_account_credentials(tmp_path, source_account).save,
+        OAuthTokens("test-access", "test-refresh", 4_000_000_000),
+    )
+    await asyncio.to_thread(AccountStore(tmp_path).set_default, AccountId(source_account, "default"))
     reader, writer = await _connect(server)
     try:
         await _request(reader, writer, 1, "hello", {"protocol_version": "1.1"})
@@ -9128,6 +9138,7 @@ def _seed_slash_fixtures(tmp_path: Path) -> Path:
         encoding="utf-8",
     )
     home = tmp_path / "home"
+    home.mkdir(mode=0o700, exist_ok=True)
     skill_dir = home / "skills" / "greet"
     skill_dir.mkdir(parents=True)
     (skill_dir / "SKILL.md").write_text(

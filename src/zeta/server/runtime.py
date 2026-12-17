@@ -238,6 +238,8 @@ class ServerRuntime:
         self.home = Path(home).expanduser()
         self.account_homes = AccountHomes()
         self.cwd = Path(cwd or Path.cwd()).expanduser().resolve()
+        if provider == "fake":
+            raise SettingsError(REMOVED_PROVIDER_ERROR)
         self._server_provider = provider
         self._server_model = model
         self._server_tools = tools

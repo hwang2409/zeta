@@ -1308,6 +1308,7 @@ async def test_expired_claude_login_refreshes_into_zeta_store(
         )
 
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(claude_path.parent))
+    (tmp_path / "zeta").mkdir(mode=0o700)
     store = anthropic_credentials(
         tmp_path / "zeta" / "anthropic.json",
         token_url="https://test.invalid/oauth/token",
