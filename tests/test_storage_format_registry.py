@@ -29,6 +29,7 @@ from zeta.context_eviction.receipt_constructors import (
 from zeta.core.checkpoints import ConversationEntry
 from zeta.core.hooks import _parse_hooks
 from zeta.core.session_operation import _canonical, _decode_operation
+from zeta.core.session_tree_budget import _WindowLedger
 from zeta.core.store import ConversationStore
 from zeta.core.store._approval_display import (
     validated_approval_display,
@@ -1568,6 +1569,20 @@ def test_strict_production_validators_are_bound_to_registry(
             frozenset(
                 {"id", "created_at", "target_project", "publication", "envelope"}
             ),
+        ),
+        ShapeCase(
+            "zeta.session_tree_budget_windows_v1",
+            lambda row: _WindowLedger.parse(row, "root"),
+            {
+                "version": 2, "root_session_id": "root", "current_window_id": "2026-12-17",
+                "config": {"limits": {"requests": 1, "tokens": 1, "provider_turns": 1},
+                           "policy": {"kind": "utc_day", "warning_percents": [70, 90]}},
+                "windows": {"2026-12-17": {"used": {"requests": 0, "tokens": 0, "provider_turns": 0},
+                                           "updated_at": "2026-12-17T00:00:00.000000Z"}},
+                "in_flight_attempts": [], "outbox": [],
+            },
+            frozenset({"version", "root_session_id", "config", "current_window_id", "windows",
+                       "in_flight_attempts", "outbox"}),
         ),
         ShapeCase(
             "zeta.new_session_operation_v1",

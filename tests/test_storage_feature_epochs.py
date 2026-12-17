@@ -201,3 +201,42 @@ def test_operation_storage_follows_a_collapsed_port_epoch(tmp_path, monkeypatch)
         assert json.loads(marker.read_bytes())["version"] == 1
     finally:
         created.close()
+
+
+@pytest.mark.platform
+def test_window_ledger_requires_epoch_25_for_create_and_reopen(tmp_path):
+    from zeta.core.session_tree_budget import (
+        BudgetError,
+        BudgetLimits,
+        BudgetWindowPolicy,
+        SessionTreeBudget,
+    )
+
+    feature = storage_format.StorageFeature.SESSION_TREE_BUDGET_WINDOWS
+    assert storage_format.FEATURE_EPOCHS[feature] == 25
+    ledger_name = "session_tree_budget.json"
+
+    def home_at(home, epoch):
+        advance(home, expected_epoch=0, target_epoch=epoch)
+        root = home / "sessions" / "root"
+        root.mkdir(parents=True)
+        return SessionTreeBudget(home, "root", "a" * 32), root / ledger_name
+
+    old, old_sidecar = home_at(tmp_path / "old", 24)
+    new, new_sidecar = home_at(tmp_path / "new", 25)
+    limits, policy = BudgetLimits(5, 100, 5), BudgetWindowPolicy((70, 90))
+    with pytest.raises(BudgetError, match="windows require an advanced storage epoch"):
+        old._initialize(limits, window_policy=policy)
+    assert not old_sidecar.exists()
+    initial = new._initialize(limits, window_policy=policy)
+    assert json.loads(new_sidecar.read_bytes())["version"] == 2
+    assert asyncio.run(new.snapshot()) == initial
+    old_sidecar.write_bytes(new_sidecar.read_bytes())
+    with pytest.raises(BudgetError, match="windows require an advanced storage epoch"):
+        asyncio.run(old.snapshot())
+    assert old_sidecar.read_bytes() == new_sidecar.read_bytes()
+    with (
+        pytest.raises(StorageFormatError, match="newer than writer capability"),
+        open_writer(tmp_path / "new", capability=24),
+    ):
+        pytest.fail("a predecessor writer opened an epoch-25 home")
