@@ -29,7 +29,8 @@ def _rows(path):
 async def test_external_restart_with_pending_approval(tmp_path, monkeypatch):
     home = tmp_path / "home"
     profiles = home / "agents"
-    profiles.mkdir(parents=True)
+    home.mkdir(mode=0o700)
+    profiles.mkdir()
     (profiles / "external-fixture.md").write_text(
         "---\nname: external-fixture\ndescription: offline fixture\nharness: agy\n"
         "accepts_follow_ups: true\n---\nOffline fixture.\n"

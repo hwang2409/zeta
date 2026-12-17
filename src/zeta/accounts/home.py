@@ -363,8 +363,7 @@ class AccountHomes:
         with self._lock:
             if self._refreshes.stopping:
                 raise AccountError("account home is closing")
-        path = Path(home).expanduser().absolute()
-        candidate = AccountStore(path.parent.resolve() / path.name, refreshes=self._refreshes)
+        candidate = AccountStore(home, refreshes=self._refreshes)
         with candidate._home() as fd:
             identity = home_identity(fd)
             with self._lock:

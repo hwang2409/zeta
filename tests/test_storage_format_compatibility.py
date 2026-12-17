@@ -261,6 +261,7 @@ def _kill(process: subprocess.Popen[str]) -> None:
 
 
 def _below_epoch_home(source: Path, home: Path) -> dict[str, object]:
+    home.mkdir(mode=0o700)
     ids = _finish_old(_start_old(source, home, "--operation", "setup"), source)
     assert ids["outcome"] == "done", ids
     old_epoch = _COMPAT._writer_epoch(source)

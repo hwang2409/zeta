@@ -33,9 +33,9 @@ from .codex import DEFAULT_CODEX_MODEL, CodexBackend
 from .completion import MAX_STALL_RETRIES, TRANSPORT_IDLE_SECONDS
 from .ollama import (
     DEFAULT_OLLAMA_MODEL,
-    OLLAMA_API_URL,
     OllamaBackend,
     model_context_window,
+    ollama_endpoint,
 )
 
 DEFAULT_CLAUDE_MODEL = "claude-sonnet-4-6"
@@ -181,8 +181,7 @@ def build_backend(
         base_url = (
             ollama_base_url
             or os.environ.get("ZETA_OLLAMA_BASE_URL")
-            or configured_url
-            or OLLAMA_API_URL
+            or ollama_endpoint(configured_url)
         )
         window = context_window("ollama", selected_model)
         if window is None:

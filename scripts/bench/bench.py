@@ -787,7 +787,8 @@ def sandbox_sessions(box: Sandbox, names: list[str]) -> tuple[Path, dict[str, An
         for sid in retained:
             pin_stub_provider(home / "sessions" / sid)
     else:
-        (home / "sessions").mkdir(parents=True)
+        home.mkdir(mode=0o700)
+        (home / "sessions").mkdir()
         advance(home, expected_epoch=0)
     (home / "settings.toml").write_text(
         'theme = "gruvbox-dark"\ntoken_budget = 400000\n\n[agents]\nexplicit_finish = true\n'

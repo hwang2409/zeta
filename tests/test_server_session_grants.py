@@ -1059,7 +1059,7 @@ async def test_session_grant_exactness_noops_feature_gate_and_fifo_sentinels(
     tmp_path: Path,
 ) -> None:
     home = tmp_path / "home"
-    home.mkdir()
+    home.mkdir(mode=0o700)
     (home / "settings.toml").write_text(
         '[approval]\nallow = ["bash"]\n', encoding="utf-8"
     )
@@ -1547,7 +1547,7 @@ async def test_duplicate_grant_emits_no_event_before_positive_fifo_sentinel(
     tmp_path: Path,
 ) -> None:
     home = tmp_path / "home"
-    home.mkdir()
+    home.mkdir(mode=0o700)
     calls = [
         ToolCall("call-1", "bash", {"command": "printf one"}),
         ToolCall("call-2", "bash", {"command": "printf two"}),

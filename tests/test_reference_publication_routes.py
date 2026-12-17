@@ -43,7 +43,7 @@ class Operation:
 
 
 def _set_epoch(home: Path, epoch: int) -> None:
-    home.mkdir(parents=True, exist_ok=True)
+    home.mkdir(mode=0o700, parents=True, exist_ok=True)
     (home / "storage-format.json").write_text(
         f'{{"writer_epoch":{epoch}}}\n', encoding="utf-8"
     )

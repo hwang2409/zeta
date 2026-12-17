@@ -76,7 +76,6 @@ from zeta.storage_format import (
     ACCEPTED_KEY_SETS,
     StorageFormatError,
     WriterLease,
-    _read_manifest,
     compare_registry_dumps,
     open_writer,
     reject_unknown_keys,
@@ -86,6 +85,7 @@ from zeta.storage_format import (
     validate_retention_preview,
     validate_retention_reservation,
     validate_retention_state,
+    verify,
 )
 from zeta.tools._shared.background_output_archive import _BackgroundOutputArchive
 
@@ -382,11 +382,11 @@ def test_strict_production_validators_are_bound_to_registry(
         return validate_fact_floor({"version": 1, "oldest": [aggregate], "newest": []})
 
     manifest_home = tmp_path / "manifest"
-    manifest_home.mkdir()
+    manifest_home.mkdir(mode=0o700)
 
     def manifest(payload: dict[str, object]) -> object:
         (manifest_home / "storage-format.json").write_text(json.dumps(payload))
-        return _read_manifest(manifest_home)
+        return verify(manifest_home)
 
     def session_reference(payload: dict[str, object]) -> object:
         return ProjectRegistry._decode_session_link(payload)

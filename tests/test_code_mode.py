@@ -174,7 +174,7 @@ async def test_uncaught_tool_rejection_reaches_model_without_wasm_backtrace(tmp_
 
 async def test_trap_does_not_copy_private_tool_output_or_spill_path(tmp_path):
     private_dir = tmp_path / "private-cwd-canary"
-    private_dir.mkdir()
+    private_dir.mkdir(mode=0o700)
     (private_dir / "payload").write_text("private-body-canary\n" * 5000)
     policy = ApprovalPolicy()
 

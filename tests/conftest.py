@@ -354,7 +354,7 @@ def bootstrap_tui_storage_format(monkeypatch: pytest.MonkeyPatch):
     registry_init = ToolRegistry.__init__
 
     def open_test_writer(home: Path):
-        home.mkdir(parents=True, exist_ok=True)
+        home.mkdir(mode=0o700, parents=True, exist_ok=True)
         if not (home / "storage-format.json").exists():
             advance(home, expected_epoch=0)
         result = []
@@ -548,7 +548,7 @@ async def close_direct_test_runtime_owners(monkeypatch: pytest.MonkeyPatch):
 
     @wraps(account_store_init)
     def tracked_account_store_init(store, *args, **kwargs):
-        home = Path(args[0] if args else kwargs["home"])
+        home = Path(args[0] if args else kwargs["home"]).expanduser().absolute()
         ensure_format(home)
         account_store_init(store, *args, **kwargs)
 
@@ -850,10 +850,11 @@ def block_real_http_connections(monkeypatch: pytest.MonkeyPatch) -> None:
 def _inject_scripted_completion_backend(monkeypatch: pytest.MonkeyPatch) -> None:
     """Keep provider-backed tests offline through the production backend seam."""
     try:
-        from tests.support.tui_backend import FakeInteractiveBackend
+        from tests.support.tui_backend import FakeInteractiveBackend, scripted_readiness
     except ModuleNotFoundError:
         return
     from zeta.tui import app as tui_app
+    from zeta.tui import bootstrap
 
     def build_backend(provider: str, model: str | None, **_kwargs: object):
         selected = (
@@ -867,6 +868,7 @@ def _inject_scripted_completion_backend(monkeypatch: pytest.MonkeyPatch) -> None
         return FakeInteractiveBackend(delay=0, model=selected), selected
 
     monkeypatch.setattr(tui_app, "build_backend", build_backend)
+    monkeypatch.setattr(bootstrap, "check", scripted_readiness)
 
 
 _STORE_HOME_MARKERS = (

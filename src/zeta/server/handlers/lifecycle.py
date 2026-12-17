@@ -19,6 +19,8 @@ from ...core.session_tree_budget import (
     BudgetError,
     BudgetLimits,
 )
+from ...first_run import NeedsSetup
+from ...first_run.presentation import data as setup_data
 from ...mcp.config import (
     MCPServerConfig,
     home_config_path,
@@ -245,20 +247,29 @@ async def _new_session(
                 initial_model = validation.required_string(params, "model")
             model_selection.validate(initial_model, initial_mode)
         candidate = host_commands(self, params)
+        provider = validation.optional_string(params, "provider")
+        preflight = await asyncio.to_thread(
+            controller.runtime.prepare_session, cwd, provider, initial_model
+        )
+        if isinstance(preflight, NeedsSetup):
+            recovery = setup_data(preflight, serve=True)
+            if preflight.reason == "home_unsafe":
+                raise ProtocolError(ErrorDescriptor.HOME_UNSAFE, ErrorDescriptor.HOME_UNSAFE.meaning, recovery)
+            if preflight.reason == "settings_malformed":
+                raise ProtocolError(ErrorDescriptor.SETTINGS_MALFORMED, ErrorDescriptor.SETTINGS_MALFORMED.meaning, recovery)
+            if preflight.reason == "settings_unsafe":
+                raise ProtocolError(ErrorDescriptor.SETTINGS_UNSAFE, ErrorDescriptor.SETTINGS_UNSAFE.meaning, recovery)
+            raise ProtocolError(ErrorDescriptor.SETUP_REQUIRED, ErrorDescriptor.SETUP_REQUIRED.meaning, recovery)
         async with _session_swap(self, "session_park" in self.features, controller) as (incoming, leaving):
             try:
                 home_settings = await self.server.refresh_home_settings()
-                if home_settings["settings_malformed"]:
-                    raise HomeSettingsError("settings_malformed")
             except HomeSettingsError as exc:
                 raise home_settings_error(exc) from None
             if incoming is None:
                 await controller.control._terminate_pending_approvals()
             await (incoming.control if incoming is not None else controller.control).runtime.create_session(
-                provider=validation.optional_string(params, "provider"),
-                model=initial_model,
-                cwd=cwd,
-                home_yolo=home_settings["home_yolo"],
+                launch=preflight,
+                home_yolo=home_settings.get("home_yolo"),
                 **({"budget_limits": limits} if limits is not None else {}),
             )
             if incoming is not None:

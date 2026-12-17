@@ -1,4 +1,4 @@
-"""Prove a listener's pathname is private before creating lock or socket entries."""
+"""Unix private-directory and listener pathname proofs."""
 
 from __future__ import annotations
 
@@ -7,8 +7,17 @@ import errno
 import os
 import stat
 import sys
+from dataclasses import dataclass
 from functools import cache
 from pathlib import Path
+from typing import Literal, Self
+
+
+def private_temp_parent() -> str | None:
+    """Choose the system scratch parent for internally created private homes."""
+    # Darwin spells its default temp directory through /var, a symlink.
+    # Use the canonical system scratch parent without resolving user paths.
+    return "/private/tmp" if sys.platform == "darwin" else None
 
 
 @cache
@@ -16,13 +25,15 @@ def _darwin_acl() -> ctypes.CDLL:
     libc = ctypes.CDLL(None, use_errno=True)
     libc.acl_get_link_np.argtypes = (ctypes.c_char_p, ctypes.c_int)
     libc.acl_get_link_np.restype = ctypes.c_void_p
+    libc.acl_get_fd_np.argtypes = (ctypes.c_int, ctypes.c_int)
+    libc.acl_get_fd_np.restype = ctypes.c_void_p
     libc.acl_get_entry.argtypes = (ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(ctypes.c_void_p))
     libc.acl_get_tag_type.argtypes = (ctypes.c_void_p, ctypes.POINTER(ctypes.c_int))
     libc.acl_free.argtypes = (ctypes.c_void_p,)
     return libc
 
 
-def _acl_has_no_grants(directory: Path) -> bool:
+def _acl_has_no_grants(directory: Path | int) -> bool:
     if sys.platform.startswith("linux"):
         # POSIX ACL grants to anyone but the owner are bounded by the group mode bits.
         return True
@@ -30,7 +41,10 @@ def _acl_has_no_grants(directory: Path) -> bool:
         # shortcut: other platforms always refuse (fail closed), add their ACL check when one needs serve.
         return False
     libc = _darwin_acl()
-    acl = libc.acl_get_link_np(os.fsencode(directory), 0x100)  # ACL_TYPE_EXTENDED
+    acl = (
+        libc.acl_get_fd_np(directory, 0x100) if isinstance(directory, int)
+        else libc.acl_get_link_np(os.fsencode(directory), 0x100)
+    )  # ACL_TYPE_EXTENDED
     if acl is None:
         # Darwin returns ENOENT for an existing path without an extended ACL.
         return ctypes.get_errno() == errno.ENOENT
@@ -48,7 +62,7 @@ def _acl_has_no_grants(directory: Path) -> bool:
         libc.acl_free(acl)
 
 
-def make_private_directory(directory: Path) -> None:
+def _make_socket_directory(directory: Path) -> None:
     """Create a missing directory and its missing parents at exact 0700; never change existing ones."""
     missing = []
     while not os.path.lexists(directory):
@@ -68,7 +82,7 @@ def make_private_directory(directory: Path) -> None:
             os.close(fd)
 
 
-def _refusal(directory: Path, info: os.stat_result, socket_parent: bool) -> str | None:
+def _refusal(directory: Path | int, info: os.stat_result, socket_parent: bool) -> str | None:
     mode = info.st_mode
     if not stat.S_ISDIR(mode):
         return "is not a directory"
@@ -93,7 +107,7 @@ def prepare_socket_directory(parent: Path) -> None:
         raise ValueError(f"socket directory {parent} must not contain '..'; {advice}")
     private = False
     try:
-        make_private_directory(parent)
+        _make_socket_directory(parent)
     except OSError as exc:
         raise ValueError(f"cannot create socket directory {parent}: {exc.strerror}; {advice}") from exc
     # Check from the root down: a writable ancestor could replace even a 0700 directory.
@@ -112,3 +126,123 @@ def prepare_socket_directory(parent: Path) -> None:
             f"cannot prove socket directory {parent} is private: no owner-only (0700) directory "
             f"owned by you at or above it; {advice}"
         )
+
+
+UnsafeKind = Literal[
+    "symlink", "not_directory", "wrong_owner", "unsafe_mode", "darwin_acl",
+    "missing_parent", "parent_unsafe",
+]
+_DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+
+
+class UnsafeDirectory(ValueError):
+    def __init__(self, kind: UnsafeKind, component_index: int, component: Path) -> None:
+        self.kind = kind
+        self.component_index = component_index
+        self.component = component
+        super().__init__(f"cannot use private directory ({kind}); inspect and repair or relocate it manually")
+
+
+@dataclass(frozen=True, slots=True)
+class PrivateDir:
+    """Owns the verified fd until the caller exits its context."""
+
+    fd: int
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        os.close(self.fd)
+
+
+@dataclass(frozen=True, slots=True)
+class Absent:
+    """Only the final component is missing; the parent passed inspection."""
+
+
+def _open_component(parent_fd: int, name: str, *, create: bool) -> tuple[int, bool]:
+    created = False
+    try:
+        return os.open(name, _DIR_FLAGS, dir_fd=parent_fd), created
+    except FileNotFoundError:
+        if not create:
+            raise
+    try:
+        os.mkdir(name, mode=0o700, dir_fd=parent_fd)
+        created = True
+    except FileExistsError:
+        pass
+    return os.open(name, _DIR_FLAGS, dir_fd=parent_fd), created
+
+
+def _leaf_refusal(fd: int, info: os.stat_result) -> UnsafeKind | None:
+    if info.st_uid != os.geteuid():
+        return "wrong_owner"
+    if info.st_mode & 0o077:
+        return "unsafe_mode"
+    if not _acl_has_no_grants(fd):
+        return "darwin_acl"
+    return None
+
+
+def private_dir(path: Path, *, create: bool) -> PrivateDir | Absent:
+    """Verify the lexical path without following links; create at most the leaf."""
+    if path.anchor != "/" or ".." in path.parts:
+        raise UnsafeDirectory("parent_unsafe", 0, path)
+    parent_fd = os.open("/", _DIR_FLAGS)
+    current = Path("/")
+    try:
+        if len(path.parts) == 1:
+            # The filesystem root is not a product-owned home, even for root.
+            raise UnsafeDirectory("parent_unsafe", 0, current)
+        if _refusal(parent_fd, os.fstat(parent_fd), False) is not None:
+            raise UnsafeDirectory("parent_unsafe", 0, current)
+        for index, name in enumerate(path.parts[1:], start=1):
+            current /= name
+            leaf = index == len(path.parts) - 1
+            try:
+                fd, created = _open_component(parent_fd, name, create=create and leaf)
+            except FileNotFoundError:
+                if leaf and not create:
+                    return Absent()
+                raise UnsafeDirectory("missing_parent" if not leaf else "parent_unsafe", index, current) from None
+            except OSError as exc:
+                kind: UnsafeKind = "parent_unsafe"
+                if leaf and exc.errno in (errno.ELOOP, errno.ENOTDIR, errno.EACCES, errno.EPERM):
+                    try:
+                        mode = os.stat(name, dir_fd=parent_fd, follow_symlinks=False).st_mode
+                    except OSError:
+                        pass
+                    else:
+                        if stat.S_ISLNK(mode):
+                            kind = "symlink"
+                        elif not stat.S_ISDIR(mode):
+                            kind = "not_directory"
+                        else:
+                            kind = "unsafe_mode"
+                elif exc.errno not in (errno.ELOOP, errno.ENOTDIR, errno.EACCES, errno.EPERM):
+                    raise
+                raise UnsafeDirectory(kind, index, current) from None
+            try:
+                info = os.fstat(fd)
+                if leaf:
+                    if (kind := _leaf_refusal(fd, info)) is not None:
+                        raise UnsafeDirectory(kind, index, current)
+                    if created:
+                        os.fchmod(fd, 0o700)
+                        os.fsync(fd)
+                        os.fsync(parent_fd)
+                    result = PrivateDir(fd)
+                    fd = -1  # transfer ownership
+                    return result
+                if _refusal(fd, info, False) is not None:
+                    raise UnsafeDirectory("parent_unsafe", index, current)
+                os.close(parent_fd)
+                parent_fd, fd = fd, -1
+            finally:
+                if fd != -1:
+                    os.close(fd)
+    finally:
+        os.close(parent_fd)
+    raise AssertionError("directory walk did not reach its leaf")

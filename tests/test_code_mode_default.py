@@ -33,7 +33,7 @@ def _tool_names(registry) -> tuple[set[str], set[str]]:
 async def _serve(tmp_path, settings: str):
     from zeta.server import ZetaServer
 
-    tmp_path.mkdir(exist_ok=True)
+    tmp_path.mkdir(mode=0o700, exist_ok=True)
     (tmp_path / "settings.toml").write_text("[memory]\nenabled = false\n" + settings)
     server = ZetaServer(home=tmp_path, port=0, provider="codex",
                         backend_factory=lambda provider, model, home: (FakeBackend([]), model or "offline"))
@@ -66,7 +66,7 @@ async def test_serve_without_wasmtime_starts_without_code_and_says_how_to_fix_it
 
 def test_tui_without_wasmtime_starts_without_code_and_says_how_to_fix_it(tmp_path, monkeypatch, runtime_missing):
     home = tmp_path / "home"
-    home.mkdir()
+    home.mkdir(mode=0o700)
     (home / "settings.toml").write_text("[memory]\nenabled = false\n")
     monkeypatch.setenv("ZETA_HOME", str(home))
     monkeypatch.chdir(tmp_path)

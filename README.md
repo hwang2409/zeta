@@ -34,3 +34,7 @@ shared directories, the lock, and all zeta accounts, credentials, and sessions.
 Then log in with `zeta login anthropic --account default` or
 `zeta login codex --account default`.
 <!-- END GENERATED INSTALL -->
+
+You can also run `zeta` in a terminal to log in to Claude or Codex, choose a
+saved account, or connect to Ollama. For scripted or headless setup, see
+[accounts](docs/accounts.md#first-run).

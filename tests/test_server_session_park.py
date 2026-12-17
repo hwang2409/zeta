@@ -179,7 +179,7 @@ async def test_new_session_parks_busy_turn_and_each_session_keeps_its_reply(
 
 
 @pytest.mark.asyncio
-async def test_parked_approval_is_read_from_join_after_resume(tmp_path: Path) -> None:
+async def test_parked_approval_is_read_from_join_after_resume(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     target = tmp_path / "out.txt"
     call = ToolUseContent(ToolCall("w-1", "write", {"path": str(target), "content": "x"}))
     backend = GatedBackend([
@@ -226,6 +226,19 @@ async def test_parked_approval_is_read_from_join_after_resume(tmp_path: Path) ->
         durable = await server.controllers.attached().control.pending_approvals()
         request_id = joined["status"]["pending_approvals"][0]["request_id"]
         assert request_id == durable[0]["request_id"]
+
+        # A failed preflight must not swap or park the live attachment, or
+        # terminate its outstanding approval.
+        unsafe = tmp_path / "unsafe-account-home"
+        unsafe.mkdir()
+        unsafe.chmod(0o755)
+        with monkeypatch.context() as setup:
+            setup.setenv("ZETA_ACCOUNT_HOME", str(unsafe))
+            refused = await client.error("new_session", {"provider": "codex"})
+        assert refused["data"]["code"] == "home_unsafe"
+        assert (await client.call("status"))["session"]["session_id"] == a
+        assert (await server.controllers.attached().control.pending_approvals())[0]["request_id"] == request_id
+        assert server.parking.get(a) is None
 
         await client.call("approve", {"request_id": request_id})
         frames = await frames_until_event(client.reader, "agent_end")

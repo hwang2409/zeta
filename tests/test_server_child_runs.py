@@ -703,7 +703,8 @@ async def test_child_run_spawn_reports_busy_credentials(tmp_path: Path, monkeypa
     child = FakeBackend([ScriptedTurn([TextContent("done")])])
     monkeypatch.setattr("zeta.agent.child_context.build_backend", lambda provider, model, **kw: (child, model))
     home = tmp_path / "home"
-    (home / "agents").mkdir(parents=True)
+    home.mkdir(mode=0o700, exist_ok=True)
+    (home / "agents").mkdir()
     (home / "agents" / "alternate.md").write_text(
         "---\nname: alternate\ndescription: inspect\nmodel: gpt-5.6-luna\n---\nInspect.\n"
     )

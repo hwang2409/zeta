@@ -227,6 +227,8 @@ class ErrorDescriptor(Enum):
     SETTINGS_BUSY = (-32009, "settings_busy", "another zeta process is writing settings.toml")
     STALE_RESOURCE_REVISION = (-32009, None, "resource revision is stale")
     RESOURCE_BUSY = (-32004, "operation_busy", "another process is writing this resource")
+    SETUP_REQUIRED = (-32005, "setup_required", "session setup is required before a session can be created")
+    HOME_UNSAFE = (-32000, "home_unsafe", "the zeta or account home is unsafe")
     SETTINGS_MALFORMED = (-32000, "settings_malformed", "settings.toml does not parse or validate")
     SETTINGS_UNSAFE = (-32000, "settings_unsafe", "settings.toml is a link or not a regular, unshared file")
     TELEMETRY_UNAVAILABLE = (-32602, "telemetry_unavailable", "telemetry cannot start in this zeta install or environment")

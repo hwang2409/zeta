@@ -61,3 +61,12 @@ class FakeInteractiveBackend(CompletionBackend):
 
 def _chunks(value: str, size: int) -> list[str]:
     return [value[index : index + size] for index in range(0, len(value), size)]
+
+
+def scripted_readiness(launch):
+    """The scripted backend does not use accounts; keep all other launch checks."""
+    from dataclasses import replace
+
+    from zeta.first_run import check
+
+    return check(replace(launch, require_account=False))

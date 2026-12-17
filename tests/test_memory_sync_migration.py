@@ -562,7 +562,7 @@ def test_entry_sync_uses_python_only_ssh_transport(
     monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ['PATH']}")
     first = tmp_path / "first"
     second = tmp_path / "second"
-    second.mkdir()
+    second.mkdir(mode=0o700)
     initialize_storage_home(second)
     registry, project_id = _fixture(first, tmp_path / "workspace")
     _add(registry, project_id, "through ssh", 1)
@@ -733,7 +733,7 @@ def test_migration_references_survive_bounded_local_and_remote_history(
     monkeypatch.setattr(project_publish, "_MAX_HISTORY", history_limit)
     first = tmp_path / "home"
     second = tmp_path / "second"
-    second.mkdir()
+    second.mkdir(mode=0o700)
     initialize_storage_home(second)
     registry, project_id, contents = _legacy_fixture(tmp_path)
     registry.migrate_memory(project_id, migrated_at="2026-10-09T00:00:00Z")

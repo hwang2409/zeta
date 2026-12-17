@@ -43,7 +43,7 @@ def test_close_indexes_queued_transcript_refresh(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     home = tmp_path / "home"
-    home.mkdir()
+    home.mkdir(mode=0o700)
     (home / "settings.toml").write_text("[memory]\nauto = false\n", encoding="utf-8")
     monkeypatch.setenv("ZETA_HOME", str(home))
     repo = tmp_path / "repo"

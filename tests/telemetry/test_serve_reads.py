@@ -52,7 +52,8 @@ def _event(row: dict, index: int, **values) -> dict:
 async def _write(home: Path, *batches: list[dict]) -> None:
     """Commit each batch through the receiver's real writer."""
     directory = home / "telemetry"
-    directory.mkdir(parents=True, exist_ok=True)
+    home.mkdir(mode=0o700, exist_ok=True)
+    directory.mkdir(exist_ok=True)
     open_database(directory / "telemetry.sqlite3")
     writer = Writer(directory / "telemetry.sqlite3")
     writer.start()
@@ -92,7 +93,8 @@ async def test_telemetry_reads_require_the_negotiated_feature(tmp_path: Path) ->
 @pytest.mark.asyncio
 async def test_missing_database_is_unavailable_and_is_never_created(tmp_path: Path) -> None:
     database = tmp_path / "home" / "telemetry" / "telemetry.sqlite3"
-    database.parent.mkdir(parents=True)  # a receiver ran here once; only the database is missing
+    database.parent.parent.mkdir(mode=0o700)
+    database.parent.mkdir()  # a receiver ran here once; only the database is missing
     contract = await ServeContract.start(tmp_path, "websocket")
     try:
         client, _ = await _client(contract)
