@@ -100,3 +100,43 @@ often most of a long session's size (6.9 of 7.0 GB for one retained session).
 add `--with-children` only when the command reads child stores. it refuses live
 sessions, needs 20 GiB free before each copy, and checks that every copied file
 has one link.
+
+### wrapper-issued replay-home attestation
+
+after `copy_replay_home()` succeeds and before spawning the child command,
+`replay_session.py` creates `$ZETA_HOME/.replay-home-v1.json` with mode `0600`,
+fsyncs the file and copied-home directory, and writes:
+
+```json
+{"version":1,"run_id":"<32 lowercase hex>","allowed_session_ids":["<sorted unique ids>"]}
+```
+
+it sets `ZETA_REPLAY_RUN_ID=<run_id>` in the child environment only; the source
+environment never receives it, and the attestation stores no source path,
+credentials, or session content.
+
+`bench.py --replay-home` runs only inside a wrapper-attested replay home and
+never imports or calls `copy_replay_home()` or `sandbox_sessions()`:
+
+```sh
+uv run python scripts/bench/replay_session.py --session <id> -- \
+  uv run python scripts/bench/bench.py --replay-home --session-id <id> --head <40-char-sha>
+```
+
+before any `SessionManager`, session file, settings, telemetry, receiver, or
+TUI open, `replay_attestation.validate_replay_home()` refuses the run unless:
+
+1. `ZETA_HOME` is absolute and resolves to a directory;
+2. `.replay-home-v1.json` is a regular, owner-only (`0600`), one-link,
+   non-symlink file directly under that home;
+3. `version == 1`, `run_id` is 32 lowercase hex matching `ZETA_REPLAY_RUN_ID`,
+   and `allowed_session_ids` contains unique valid session IDs;
+4. `--session-id` is in `allowed_session_ids`;
+5. `$ZETA_HOME/sessions` and `$ZETA_HOME/sessions/<id>` are real directories
+   (not symlinks) contained directly below the attested home and `sessions/`;
+6. imported `zeta.__file__`, requested `--head`, `git HEAD`, and clean-tree
+   status match the measured worktree (`--tree`).
+
+running `--replay-home` directly against an ordinary home containing a valid
+closed session is therefore refused before any production open or write, leaving
+the source home unchanged.
