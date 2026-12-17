@@ -32,7 +32,7 @@ import httpx
 import pytest
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-from tests.support.capture import SettlingRecorder, durable_terminal
+from tests.support.capture import SettlingRecorder, durable_terminal, settle
 from tests.support.owned import hang_guard
 from tests.support.sockets import short_socket_path
 from zeta.core.store import ConversationStore
@@ -3607,7 +3607,7 @@ async def test_twelve_sequential_provider_attempts_preserve_complete_outputs_and
                     text = "".join([event.delta async for event in backend._complete_once((), ()) if event.delta])
                 assert text == "".join(parts)
                 # As in the replay, the model reply takes longer than the request capture.
-                assert (await asyncio.to_thread(captures[-1].wait, hang_guard())).status == "available"
+                assert (await asyncio.to_thread(settle, env.home, env.owner, captures[-1])).status == "available"
         assert len(output_attempt_ids) == len(set(output_attempt_ids)) == len(captures) == 12
         assert await asyncio.to_thread(drain_capture, hang_guard())
 
