@@ -956,17 +956,20 @@ with backoff. Do not generate a new key to resolve an uncertain outcome.
 This is a serve-only extension; TUI session state and rendering do not
 expose operation details.
 
-**Feature readiness.** In the first WebSocket/Ollama run, an exact retry
-returned the same session after disconnect, but the next provider request
-omitted the resupplied host command. The retry binding was correct;
-`ContextAssembler` discarded the request-local system append when the base
-system prompt was empty. [PR #2394](https://github.com/hwang2409/zeta/pull/2394)
-fixes this and covers the next provider request through a real serve socket
-with a test backend. Before marking the feature ready, rerun the full journey
-on the combined head with real serve processes, WebSocket, and the Ollama
-and MCP protocol paths. Record evidence for exact retry and next-turn
-provider input, replaced and omitted bindings, restart, deletion and same-key
-recreation, and TUI replay. The socket regression does not replace this run.
+**Feature qualification.** After [PR #2394](https://github.com/hwang2409/zeta/pull/2394)
+fixed the missing host command in next-turn provider input, the full journey
+passed (`driver_exit=0`) on feature head
+`09a131966534d8e9baaa02c774faf7cdbfedd403`. The retained report is
+`zeta-514-first-run.md`, with raw output in `zeta-514-rerun-final.log`.
+Real serve processes over WebSocket verified exact retry after disconnect,
+next-turn Ollama input and MCP headers for resupplied and replaced bindings,
+no command or header replay on omission, restart, persisted-input conflict,
+and deletion and same-key recreation. Privacy checks covered WebSocket
+frames, stored files, and a real TUI replay from a copied home.
+
+The run used loopback Ollama and MCP fixtures on macOS, not external
+providers. It did not simulate packet loss or power loss, establish
+mixed-version safety, or test a later MCP tool call after omission.
 
 **Storage and rollout.** A complete operation record travels with a session
 snapshot. Use a compatible destination home; installation rejects pending,
