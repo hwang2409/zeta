@@ -931,7 +931,6 @@ def test_session_manager_construction_does_not_open_registry(
 ) -> None:
     home = initialize_storage_home(tmp_path / "home")
     registry_root = home / "projects"
-    home.mkdir(mode=0o700)
     registry_root.mkdir()
     opened: list[object] = []
     original_open = os.open
