@@ -111,14 +111,14 @@ def _exchange(home: Path, socket_path: Path | None, frame: bytes, *, tries: int)
         return "receiver_unavailable"
     return None if kind is FrameType.COMPLETE else json.loads(result)["reason"]
 
-def _dispatch_fact(run: Callable[..., None], *args: object) -> bool:
+def _dispatch_fact(drain: Callable[[], None]) -> bool:
     """Run one operation's queued facts on the writer under one fact-lane lease."""
     if not _FACTS.admit():
         return False
 
     def write() -> None:
         try:
-            run(*args)
+            drain()
         finally:
             _FACTS.release()
 
