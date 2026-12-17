@@ -164,3 +164,140 @@ def test_epoch5_home_writes_survive_a_new_writer_epoch(tmp_path, monkeypatch, ca
     finally:
         asyncio.run(registry_tools.close())
         attention.store.close()
+
+
+@pytest.mark.platform
+@pytest.mark.asyncio
+async def test_main_epoch_16_advances_all_final_shapes_to_17(tmp_path):
+    from dataclasses import asdict
+
+    from tests.test_notification_context_registry import (
+        TASK,
+        _register,
+        _rows,
+        _task_catalog,
+    )
+    from tests.test_session_tree_budget_windows import _MIDNIGHT, Clock
+    from zeta.core.session import SessionManager
+    from zeta.core.session_operation import OPERATION_FILE, InitialSessionSettings
+    from zeta.core.session_operation.transaction import PreparedInitialSession
+    from zeta.core.session_tree_budget import (
+        BudgetLimits,
+        BudgetWindowPolicy,
+        SessionTreeBudget,
+    )
+    from zeta.core.store import ConversationStore
+
+    predecessor, port = 16, 17
+    assert storage_format.writer_epoch() == port
+    feature = storage_format.StorageFeature
+    shipped = {
+        feature.SESSION_TREE_BUDGET,
+        feature.DELIVERY_TOOL_POLICY,
+        feature.DELIVERY_TOOL_POLICY_ACCEPTANCE,
+        feature.DELIVERY_TOOL_POLICY_DEFERRED,
+        feature.DELIVERY_TOOL_POLICY_CHILD,
+        feature.NOTIFICATION_CONTEXT,
+        feature.STAGED_NOTIFICATION_CONTEXT,
+    }
+    assert {key for key, epoch in storage_format.FEATURE_EPOCHS.items() if epoch == predecessor} == shipped
+    assert {key for key, epoch in storage_format.FEATURE_EPOCHS.items() if epoch == port} == {
+        feature.NOTIFICATION_CONTEXT_TERMINAL_ASSOCIATION,
+        feature.IDEMPOTENT_NEW_SESSION,
+        feature.SESSION_TREE_BUDGET_WINDOWS,
+    }
+    assert max(storage_format.FEATURE_EPOCHS.values()) == port
+    limits, policy = BudgetLimits(5, 100, 5), BudgetWindowPolicy((70, 90))
+    wire = {"session_tree_budget": asdict(limits), "session_tree_budget_window": policy.to_wire()}
+
+    def prepare(window=None):
+        return PreparedInitialSession(InitialSessionSettings("codex", "offline", str(tmp_path), "ask", limits, window))
+
+    advance(tmp_path, expected_epoch=0, target_epoch=predecessor)
+    import subprocess
+    import sys
+
+    from tests.support.owned import hang_guard
+
+    session_dir = tmp_path / "sessions" / "root"
+    # A subprocess pinned to the predecessor epoch owns the lease until it exits.
+    write_epoch_16 = r'''
+import asyncio, json, sys
+from pathlib import Path
+import pytest
+from tests.test_notification_context_registry import TASK, _register, _rows, _task_catalog
+from zeta.core.session_tree_budget import BudgetError, BudgetLimits, BudgetWindowPolicy, SessionTreeBudget
+from zeta.core.store import ConversationStore
+from zeta.storage_format import StorageFormatError, advance
+
+async def run(home):
+    legacy_dir = home / "sessions" / "legacy-budget"
+    legacy_dir.mkdir(parents=True)
+    legacy = SessionTreeBudget(home, legacy_dir.name, "a" * 32)
+    await legacy.create(BudgetLimits(5, 100, 5))
+    store = await asyncio.to_thread(ConversationStore, home / "sessions", session_id="root")
+    try:
+        owner = SessionTreeBudget(home, store.session_id, store.execution_lease.epoch)
+        with pytest.raises(BudgetError, match="windows require an advanced storage epoch"):
+            await owner.create(BudgetLimits(5, 100, 5), window_policy=BudgetWindowPolicy((70, 90)))
+        assert not (store.session_dir / "session_tree_budget.json").exists()
+        await asyncio.to_thread(_task_catalog, store, [TASK])
+        receipt = await _register(store)
+        assert _rows(store)[0]["data"]["version"] == 1
+        with pytest.raises(StorageFormatError, match="active writers"):
+            await asyncio.to_thread(advance, home, expected_epoch=16, target_epoch=17)
+        print(json.dumps(receipt))
+    finally:
+        await asyncio.to_thread(store.close)
+
+asyncio.run(run(Path(sys.argv[1])))
+'''
+    completed = await asyncio.to_thread(
+        subprocess.run, [sys.executable, "-c", write_epoch_16, str(tmp_path)],
+        check=False, capture_output=True, text=True, timeout=hang_guard(),
+    )
+    assert completed.returncode == 0, completed.stderr
+
+    old_receipt = json.loads(completed.stdout)
+    legacy_path = session_dir.parent / "legacy-budget" / "session_tree_budget.json"
+    legacy_bytes = legacy_path.read_bytes()
+    clock = Clock()
+
+    await asyncio.to_thread(advance, tmp_path, expected_epoch=predecessor, target_epoch=port)
+    assert storage_format.verify(tmp_path).writer_epoch == port
+    with pytest.raises(StorageFormatError, match="newer than writer capability 16"):
+        await asyncio.to_thread(open_writer, tmp_path, capability=predecessor)
+    legacy = SessionTreeBudget(tmp_path, legacy_path.parent.name, "a" * 32)
+    assert BudgetLimits.from_counters((await legacy.snapshot()).limits) == limits
+    assert legacy_path.read_bytes() == legacy_bytes
+    reopened = await asyncio.to_thread(ConversationStore, session_dir.parent, session_id=session_dir.name)
+    try:
+        assert await _register(reopened, terminal_association=True) == {
+            **old_receipt, "duplicate": True, "status": "registered",
+        }
+        other = "task-000000000002"
+        await asyncio.to_thread(_task_catalog, reopened, [TASK, other])
+        await _register(reopened, task=other, terminal_association=True)
+        assert _rows(reopened)[1]["data"]["version"] == 2
+        budget = SessionTreeBudget(tmp_path, reopened.session_id, reopened.execution_lease.epoch, clock=clock)
+        await budget.create(limits, window_policy=policy)
+        assert json.loads((session_dir / "session_tree_budget.json").read_bytes())["version"] == 2
+        clock.now = _MIDNIGHT
+        (event,) = await budget._pending_window_events()
+        assert not (await reopened.append_budget_window_event_async(event)).duplicate
+    finally:
+        reopened.close()
+
+    manager = await asyncio.to_thread(SessionManager, tmp_path)
+    try:
+        for version, params, window in ((1, {}, None), (2, wire, policy)):
+            created = await manager.create_or_recover_operation(
+                f"epoch-proof-{version}", params, prepare=lambda window=window: prepare(window),
+            )
+            try:
+                artifact = created.opened.store.session_dir / OPERATION_FILE
+                assert json.loads(artifact.read_bytes())["version"] == version
+            finally:
+                created.close()
+    finally:
+        manager._storage_lease.close()

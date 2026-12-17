@@ -298,8 +298,11 @@ async def deny(client, request_id, params, controller):
 async def abort(client, request_id, params, controller):
     if controller.runtime.opened is None:
         raise ProtocolError(ErrorDescriptor.INTERNAL_ERROR, "server has no active session")
+    scope, expected_delivery_id = abort_scope.parse_abort_request(
+        params, client.features
+    )
     return await controller.control.abort(
-        abort_scope.parse_abort_scope(params, client.features), use=controller
+        scope, expected_delivery_id=expected_delivery_id, use=controller
     )
 
 
@@ -803,10 +806,12 @@ async def dispatch(
             ErrorDescriptor.METHOD_NOT_FOUND, f"method not found: {method}"
         )
     if (
-        "session_tree_budget" in params and method != notification_context.REGISTER
+        ({"session_tree_budget", "session_tree_budget_window"} & params.keys())
+        and method != notification_context.REGISTER
         and descriptor not in {MethodDescriptor.NEW_SESSION, MethodDescriptor.RESUME}
     ):
-        raise ProtocolError(ErrorDescriptor.INVALID_PARAMS, "session_tree_budget is only valid on new_session and resume")
+        field = "session_tree_budget" if "session_tree_budget" in params else "session_tree_budget_window"
+        raise ProtocolError(ErrorDescriptor.INVALID_PARAMS, f"{field} is only valid on new_session and resume")
     policy = RESOLVE[_policy_key(descriptor)]
     handler = descriptor.handler if isinstance(descriptor, ResourceDescriptor) else HANDLERS[descriptor]
     if policy is not Resolve.OWNED_FIRST:

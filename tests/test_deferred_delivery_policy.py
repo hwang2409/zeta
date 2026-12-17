@@ -59,6 +59,26 @@ def test_notification_policy_is_private_and_validated(tmp_path, kind) -> None:
             store._append_row("notification", {**payload, "delivery_policy_bounds": []})
 
 
+@pytest.mark.platform
+def test_epoch_15_keeps_legacy_notifications_without_policy_bounds(tmp_path) -> None:
+    from zeta.storage_format import StorageFormatError, advance
+
+    sessions = tmp_path / "sessions"
+    advance(tmp_path, expected_epoch=0, target_epoch=15)
+    with ConversationStore(sessions) as old:
+        root = old.session_id
+        legacy, _ = old.append_agent_notification_if_absent(notification_payloads()["agent_completion"])
+        with pytest.raises(StorageFormatError, match="advanced storage epoch"):
+            old.append_agent_notification_if_absent({
+                **legacy.data, "child_instance_id": "root:2",
+                "delivery_policy_bounds": [PolicyRevision(
+                    "0" * 32, root, 1, 0, PolicyRequest.from_wire({"tools": []}).admit_send(), "0" * 64,
+                ).to_stored()],
+            })
+    with ConversationStore(sessions, session_id=root) as reopened:
+        assert [entry.data for entry in reopened.agent_notifications()] == [legacy.data]
+
+
 @pytest.mark.asyncio
 @pytest.mark.platform
 async def test_background_exit_keeps_the_starting_cause(tmp_path) -> None:

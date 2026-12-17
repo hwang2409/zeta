@@ -244,7 +244,7 @@ async def test_closed_app_rejects_snapshot_access(
     await app.close()
     with pytest.raises(WorkspaceSnapshotError, match="closed"):
         app._snapshots()
-    SessionManager(home).delete(app.loop.store.session_id)
+    await SessionManager(home).delete_async(app.loop.store.session_id)
     assert not app.loop.store.session_dir.exists()
 
 
@@ -287,7 +287,7 @@ async def test_server_cleanup_continues_after_close_error(
         with expected:
             await server.close()
         assert not loop.store._release_lease.alive
-        SessionManager(home).delete(loop.store.session_id)
+        await SessionManager(home).delete_async(loop.store.session_id)
         assert not loop.store.session_dir.exists()
     finally:
         original_close()
@@ -395,7 +395,7 @@ async def test_tui_cleanup_continues_after_close_error(
         await app.close()
     with pytest.raises(WorkspaceSnapshotError, match="closed"):
         app._snapshots()
-    SessionManager(home).delete(app.loop.store.session_id)
+    await SessionManager(home).delete_async(app.loop.store.session_id)
 
 
 @pytest.mark.usefixtures("no_gc")
@@ -431,7 +431,7 @@ async def test_shutdown_releases_child_stores(
     session_id = runtime.session_id
     await runtime.close()
     assert all(not child._release_lease.alive for child in children)
-    SessionManager(home).delete(session_id)
+    await SessionManager(home).delete_async(session_id)
 
 
 @pytest.mark.usefixtures("no_gc")
@@ -538,7 +538,7 @@ async def test_closed_tui_drops_callbacks_without_gc(
     await app.close()
     del app
     assert reference() is None
-    SessionManager(tmp_path / "home").delete(loop.store.session_id)
+    await SessionManager(tmp_path / "home").delete_async(loop.store.session_id)
 
 
 @pytest.mark.usefixtures("no_gc")
@@ -575,7 +575,7 @@ async def test_closed_tui_freed_while_update_notice_publishes(
     assert reference() is None
     del pinned
     assert reference() is None
-    SessionManager(tmp_path / "home").delete(loop.store.session_id)
+    await SessionManager(tmp_path / "home").delete_async(loop.store.session_id)
 
 
 @pytest.mark.usefixtures("no_gc")
@@ -613,7 +613,7 @@ async def test_closed_tui_freed_while_update_notice_observer_waits(
     finally:
         release.set()
         await asyncio.wait_for(publishing, 10)
-    SessionManager(tmp_path / "home").delete(loop.store.session_id)
+    await SessionManager(tmp_path / "home").delete_async(loop.store.session_id)
 
 
 @pytest.mark.usefixtures("no_gc")
@@ -661,4 +661,4 @@ async def test_closed_tui_drops_pending_paste_callbacks_without_gc(
         release.set()
         await asyncio.wait_for(asyncio.gather(*pending, return_exceptions=True), 10)
         await asyncio.wait_for(closing, 10)
-    SessionManager(tmp_path / "home").delete(loop.store.session_id)
+    await SessionManager(tmp_path / "home").delete_async(loop.store.session_id)

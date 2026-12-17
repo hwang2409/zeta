@@ -29,6 +29,10 @@ WRITE_COMMAND = "uv run python -m zeta.server.protocol_schema --write"
 
 # one line per feature for the feature table; requirements and implications come from FeatureDescriptor
 FEATURE_EFFECTS: dict[FeatureDescriptor, str] = {
+    FeatureDescriptor.IDEMPOTENT_NEW_SESSION_V1: (
+        'protocol 1.1 or later: recover the exact session created by `new_session(operation_id)` on an enabled home'
+    ),
+    FeatureDescriptor.SESSION_TREE_BUDGET_WINDOWS_V1: "Configure UTC-day windows and observe committed budget changes (protocol 1.2).",
     FeatureDescriptor.SESSION_TREE_BUDGET_V1: "Configure and observe an immutable root session-tree usage budget.",
     FeatureDescriptor.MCP_ACTION_REVISION_V1: (
         '`mcp_server_test`, `mcp_auth_start`, and `mcp_auth_logout` accept the revision from '
@@ -67,6 +71,9 @@ FEATURE_EFFECTS: dict[FeatureDescriptor, str] = {
     ),
     FeatureDescriptor.PROJECTS_MEMORY_V2: '`project_show` and `project_memory_log` return the entry-memory views',
     FeatureDescriptor.ABORT_SCOPE: '`abort` accepts `scope: "session" \\| "foreground"`; adds `clear_steering`',
+    FeatureDescriptor.NOTIFICATION_CONTEXT_TERMINAL_ASSOCIATION_V1: (
+        "protocol 1.2; adds terminal association receipts and `notification_context_associated`"
+    ),
     FeatureDescriptor.NOTIFICATION_CONTEXT_V1: 'adds `notification_context_register` and `notification_context_claimed`',
     FeatureDescriptor.SEND_HOST_CONTEXT: (
         '`send` accepts `host_context`, bounded host data stored with that user message and framed for the '
@@ -79,6 +86,10 @@ FEATURE_EFFECTS: dict[FeatureDescriptor, str] = {
     FeatureDescriptor.DELIVERY_ID: (
         '`send` and `steer` accept durable idempotency IDs; with `send_images_delivery_id`, `send_images` '
         'does too; adds `delivery_status`; with `session_history_fidelity`, also the `delivery_status` event'
+    ),
+    FeatureDescriptor.ABORT_EXPECTED_DELIVERY: (
+        '`abort` accepts `expected_delivery_id` and stops only a turn that delivery started; otherwise it '
+        'returns `skipped: "no_turn" \\| "other_turn"` (see [conditional abort](#conditional-abort))'
     ),
     FeatureDescriptor.SERVE_OBSERVERS: (
         '`hello` accepts `role: "observer"` for a read-only connection (see "read-only observers"); observers '
@@ -257,10 +268,11 @@ def errors_table() -> str:
 
 
 def events_table() -> str:
-    return _table(("event", "features", "access", "destination", "legacy observers", "gated fields"), [
+    return _table(("event", "features", "access", "destination", "legacy observers", "gated fields", "excluded features"), [
         (_code(item.value), _names(item.features), _code(item.access.value), item.destination,
          "yes" if item.legacy_observers else "no",
-         "; ".join(f"{_code(name)} needs {_names(needs)}" for name, needs in item.field_features.items()) or "none")
+         "; ".join(f"{_code(name)} needs {_names(needs)}" for name, needs in item.field_features.items()) or "none",
+         _names(item.excluded_features))
         for item in EventDescriptor
     ])
 
@@ -296,6 +308,8 @@ def render(document: str) -> str:
 def _error_data(item: ErrorDescriptor) -> dict[str, object]:
     """JSON Schema of ``error.data``; a declared data code is always ``data.code``."""
     schema: dict[str, object] = {"type": "object"}
+    if item.name.startswith("NEW_SESSION_OPERATION_") or item is ErrorDescriptor.SESSION_TREE_BUDGET_WINDOW_CONFLICT:
+        schema["additionalProperties"] = False
     fields = ERROR_DATA_FIELDS.get(item.name, ({}, {}))
     required = {**fields[0], **({"code": {"const": item.data_code}} if item.data_code else {})}
     if required:
@@ -330,6 +344,7 @@ def bundle() -> str:
             item.value: {
                 "features": sorted(item.features), "access": item.access.value, "destination": item.destination,
                 "legacy_observers": item.legacy_observers,
+                **({"excluded_features": sorted(item.excluded_features)} if item.excluded_features else {}),
                 "field_features": {name: sorted(needs) for name, needs in item.field_features.items()},
                 "params": EVENT_PARAMS[item.value],
             }

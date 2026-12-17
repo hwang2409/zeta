@@ -22,6 +22,10 @@ from ....core.session_files import (
     session_root,
 )
 from ....core.store import ConversationStore, ObserverSnapshotChanged
+from ....core.store._history_index import (
+    InvalidHistoryPageRequest,
+    StaleHistoryBoundary,
+)
 from ....read_page import InvalidParams, Key, TooLarge, page_result, resume
 from ....storage_format import StorageFormatError, open_reader
 from ...resource_protocol import Access, ResourceMethod, require_params
@@ -40,6 +44,7 @@ def _page(store, request_id, features, source, start, backward, limit, max_bytes
     from ...protocol import (
         ErrorDescriptor,
         FrameCodec,
+        ProtocolError,
         invalid_resource_params,
         resource_error,
     )
@@ -47,43 +52,71 @@ def _page(store, request_id, features, source, start, backward, limit, max_bytes
         _history_endpoint,
         _history_group,
         history_projection,
+        history_projection_from_groups,
     )
 
+    extension = "notification_context_terminal_association_v1" in features
     row_features = {
         "include_delivery_id": {"delivery_id", "user_message_event", "user_message_delivery_id"} <= features,
         "fidelity": "session_history_fidelity" in features,
         "content_read": "content_read" in features,
-        "notification_context": "notification_context_v1" in features,
+        "notification_context": not extension and "notification_context_v1" in features,
         "delivery_policy": "delivery_tool_policy_v1" in features,
         "approval_origin": "tool_approval_origin" in features,
     }
-    projection = history_projection(store, served_turn_end="served_turn_end" in features, **row_features)
-    current = len(projection.entry_groups) - 1
+    served_turn_end = "served_turn_end" in features
+    base = 0
+    if extension:
+        request = {"backward": True, "before": None} if backward else {"offset": 0}
+        if start.position is not None:
+            group, _token = start.position
+            request["end"] = start.pinned[0]
+            if backward:
+                request["before"] = group
+            else:
+                request["offset"] = group + 1
+        try:
+            indexed = store.history_index_page(request)
+        except StaleHistoryBoundary:
+            raise resource_error(ErrorDescriptor.HISTORY_SNAPSHOT_STALE) from None
+        except InvalidHistoryPageRequest:
+            raise invalid_resource_params() from None
+        if indexed is None:
+            raise ProtocolError(ErrorDescriptor.STATE_READ_UNAVAILABLE, "state unavailable", {"retryable": True})
+        projection = history_projection_from_groups(
+            indexed.groups, indexed.approval_calls, served_turn_end=served_turn_end,
+            nested_anchors=indexed.nested_anchors, association_owners=indexed.association_owners or {},
+        )
+        base, current, endpoint = indexed.start, indexed.total, indexed.endpoint
+        repair_generation = indexed.repair_generation
+        # The open group contains no association owner. Pinned cursors exclude it.
+        last = current - 1
+    else:
+        projection = history_projection(store, served_turn_end=served_turn_end, **row_features)
+        current = len(projection.entry_groups) - 1
+        last = current if projection.entry_groups[current] else current - 1
+        repair_generation = store.repair_generation
+        endpoint = _history_endpoint(projection, start.pinned[0] if start.position is not None else current)
     if start.position is None:
         start = replace(start, pinned=(current,))
     end = start.pinned[0]
-
-    def snapshot():
-        # Appends keep the groups below ``end``; a rewrite or replaced file does not.
-        identity = (source, end, _history_endpoint(projection, end), store.repair_generation)
-        return hashlib.sha256(repr(identity).encode()).hexdigest()
-
-    last = current if projection.entry_groups[current] else current - 1
+    token = hashlib.sha256(repr((source, end, endpoint, repair_generation)).encode()).hexdigest()
     if start.position is None:
         first = last + 1 if backward else 0
     else:
-        group, token = start.position
-        if end > current or token != snapshot():
+        group, supplied = start.position
+        if end > current or supplied != token:
             raise resource_error(ErrorDescriptor.HISTORY_SNAPSHOT_STALE)
         if not group <= end or (backward and group == 0):
             raise invalid_resource_params()
         first = group if backward else group + 1
     indexes = range(first - 1, -1, -1) if backward else range(first, last + 1)
-    token = snapshot()
-    validator = {"end": end, "entry_id": _history_endpoint(projection, end), "repair_generation": store.repair_generation}
+    validator = {"end": end, "entry_id": endpoint, "repair_generation": repair_generation}
+    if extension:
+        limit = min(limit, len(indexed.groups))
     groups = [
         shape_approval_history_rows(
-            list(_history_group(projection, index, end=current, backward=backward, validator=validator, **row_features)[0]),
+            list(_history_group(projection, index - base, end=current, backward=backward, validator=validator, **row_features)[0]),
             include_restart_reason="approval_restart_reason" in features,
         )
         for index in indexes[:limit]

@@ -88,17 +88,17 @@ def test_idle_serve_releases_gc_dropped_session_to_another_process(
     lease_path = home / "sessions" / session_id / "runtime.lease"
     manager = SessionManager(home, owner_surface="serve")
 
+    def drop_opened_store() -> None:
+        store = dropped_for_gc(manager.open(session_id).store, "the collector must finalize it")
+        store._cycle = store  # only the collector can free it now
+
     async def exercise() -> None:
         probe = _DrainProbe(asyncio.get_running_loop())
         monkeypatch.setattr(server_module, "drain_releases", probe, raising=False)
         server = ZetaServer(home=home, port=0, provider="codex")
         await server.start()
         try:
-            store = dropped_for_gc(
-                manager.open(session_id).store, "the collector must finalize it"
-            )
-            store._cycle = store  # only the collector can free it now
-            del store
+            await asyncio.to_thread(drop_opened_store)
             # a failed release ahead of the store's must not stop the drain
             release_later(_failing_release)
             gc.collect()
@@ -123,11 +123,7 @@ def test_idle_serve_releases_gc_dropped_session_to_another_process(
             assert result[0] == "opened", result
 
             # a drain that raises is logged and the next tick retries
-            again = dropped_for_gc(
-                manager.open(session_id).store, "the collector must finalize it"
-            )
-            again._cycle = again
-            del again
+            await asyncio.to_thread(drop_opened_store)
             probe.fail_next = True
             gc.collect()
             await probe.drains(2)

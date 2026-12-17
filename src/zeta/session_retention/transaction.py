@@ -28,6 +28,7 @@ from ..core.session_files import (
     child_directory,
     read_reference_generation,
 )
+from ..core.session_publication import try_owned_publication_attempt
 from ..project_errors import ProjectRegistryError
 from ..project_inbox import InboxError, ProjectInbox
 from ..project_registry import ProjectRegistry
@@ -81,7 +82,7 @@ class Candidate:
 
 class CandidateVerifier(Protocol):
     def __call__(
-        self, session_id: str, days: int
+        self, session_id: str, days: int, *, reserved: bool = False
     ) -> AbstractContextManager[Candidate]: ...
 
 
@@ -224,12 +225,12 @@ class _QuarantineTransaction:
                 recovered = self._recover_one(token, budget)
                 if recovered is not None:
                     return replace(recovered, changed=recovered.changed or self.changed)
-                budget.charge()
-                return replace(self._start_one(token, days, preview, verify), changed=self.changed)
+            budget.charge()
+            return replace(self._start_one(token, days, preview, verify), changed=self.changed)
         except TransactionYield:
             return TransactionOutcome(False, yielded=True, changed=self.changed)
         except (
-            OSError, ProjectRegistryError, StorageFormatError, TransactionError
+            OSError, ProjectRegistryError, SessionError, StorageFormatError, TransactionError
         ) as exc:
             return TransactionOutcome(False, _bounded(str(exc)), changed=self.changed)
 
@@ -379,63 +380,75 @@ class _QuarantineTransaction:
         if not preview.get("root_ids"):
             return TransactionOutcome(False)
         session_id = preview["root_ids"][0]
-        with ExitStack() as held:
-            try:
-                candidate = held.enter_context(verify(session_id, days))
-            except CandidateRejected as exc:
-                return TransactionOutcome(False, _bounded(str(exc)), session_id)
-            txid = uuid.uuid4().hex
-            reservation = {
-                "schema_version": 1,
-                "session_id": session_id,
-                "transaction_id": txid,
-                "source_path": f"sessions/{session_id}",
-                "trash_path": f"session-trash/transactions/{txid}/tree",
-                "device": candidate.device,
-                "inode": candidate.inode,
-            }
-            validate_retention_reservation(reservation)
-            with self._trash_directories(token, create=True) as (trash_fd, reservations_fd, txns_fd):
-                token.require_active()
-                self._mark_changed()
-                os.mkdir(txid, mode=0o700, dir_fd=txns_fd)
-                os.fsync(txns_fd)
-                txn_fd = os.open(
-                    txid, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
-                    dir_fd=txns_fd,
-                )
-                try:
-                    self._publish(token,
-                        reservations_fd, f"{session_id}.json", reservation,
-                        validate_retention_reservation,
-                    )
-                    home_fd = _open_home(self.home)
-                    try:
-                        sessions_fd = os.open(
-                            "sessions", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
-                            dir_fd=home_fd,
-                        )
-                        try:
-                            self._move_to_trash(token, session_id, txn_fd, sessions_fd)
-                            os.fsync(sessions_fd)
-                            os.fsync(txn_fd)
-                        finally:
-                            os.close(sessions_fd)
-                    finally:
-                        os.close(home_fd)
-                    manifest = {
-                        **_manifest_from_reservation(reservation),
-                        "descendants": list(candidate.descendants),
-                        "bytes": candidate.bytes,
-                        "generation": candidate.generation,
-                    }
-                    self._publish(token,
-                        txn_fd, _MANIFEST_NAME, manifest, validate_retention_manifest
-                    )
-                finally:
-                    os.close(txn_fd)
-                os.fsync(trash_fd)
+        try:
+            with (
+                SessionReferenceGate(self.home, self.lease).exclusive(),
+                verify(session_id, days) as candidate,
+            ):
+                reservation = self._reserve_candidate(token, candidate)
+            attempt = try_owned_publication_attempt(
+                self.home, self.lease, session_id, reserved_session=True,
+            )
+            if attempt is None:
+                # No lower-ranked locks are held. Recovery can discard this
+                # reservation with no tree on the next pass.
+                raise TransactionYield
+            with attempt, verify(session_id, days, reserved=True) as current:
+                if (current.device, current.inode) != (candidate.device, candidate.inode):
+                    raise CandidateRejected("session changed after retention reservation")
+                self._quarantine_reserved(token, current, reservation)
+        except CandidateRejected as exc:
+            return TransactionOutcome(False, _bounded(str(exc)), session_id)
         return TransactionOutcome(True, session_id=session_id)
+
+    def _reserve_candidate(self, token: CoordinatorToken, candidate: Candidate) -> dict:
+        session_id = candidate.session_id
+        txid = uuid.uuid4().hex
+        reservation = {
+            "schema_version": 1,
+            "session_id": session_id,
+            "transaction_id": txid,
+            "source_path": f"sessions/{session_id}",
+            "trash_path": f"session-trash/transactions/{txid}/tree",
+            "device": candidate.device,
+            "inode": candidate.inode,
+        }
+        validate_retention_reservation(reservation)
+        with self._trash_directories(token, create=True) as (_, reservations_fd, txns_fd):
+            token.require_active()
+            self._mark_changed()
+            os.mkdir(txid, mode=0o700, dir_fd=txns_fd)
+            os.fsync(txns_fd)
+            self._publish(
+                token, reservations_fd, f"{session_id}.json", reservation,
+                validate_retention_reservation,
+            )
+        return reservation
+
+    def _quarantine_reserved(self, token: CoordinatorToken, candidate: Candidate, reservation: dict):
+        token.require_active()
+        session_id = candidate.session_id
+        with self._trash_directories(token, create=False) as (trash_fd, reservations_fd, txns_fd):
+            name = f"{session_id}.json"
+            if _read_validated_json(reservations_fd, name, validate_retention_reservation) != reservation:
+                raise CandidateRejected("retention reservation changed before quarantine")
+            with child_directory(txns_fd, reservation["transaction_id"]) as txn_fd:
+                home_fd = _open_home(self.home)
+                try:
+                    with child_directory(home_fd, "sessions") as sessions_fd:
+                        self._move_to_trash(token, session_id, txn_fd, sessions_fd)
+                        os.fsync(sessions_fd)
+                        os.fsync(txn_fd)
+                finally:
+                    os.close(home_fd)
+                manifest = {
+                    **_manifest_from_reservation(reservation),
+                    "descendants": list(candidate.descendants),
+                    "bytes": candidate.bytes,
+                    "generation": candidate.generation,
+                }
+                self._publish(token, txn_fd, _MANIFEST_NAME, manifest, validate_retention_manifest)
+            os.fsync(trash_fd)
 
     def _advance_manifest(
         self, token, reservations_fd, txns_fd, txn_fd, reservation_name,

@@ -9,7 +9,7 @@ import threading
 import uuid
 import weakref
 from collections.abc import Callable, Iterable, Mapping
-from contextlib import AbstractContextManager, ExitStack
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Any
 
@@ -53,6 +53,7 @@ from ..session_files import (
     session_directory,
     session_root,
 )
+from ..session_tree_budget import WINDOW_EVENT_ROW
 from ..todo import TodoItem, parse_todo_items
 from ..transcript_recovery import (
     RepairResult,
@@ -146,7 +147,7 @@ class ConversationStore(
         _resident: weakref.ref[ConversationStore] | None = None,
         _repair_explicit: bool = False,
         _repair_target: RepairTarget | None = None,
-        _initialization_authority: AbstractContextManager[object] | None = None,
+        _expected_directory: os.stat_result | None = None,
         _initialization_execution_ranked: bool = True,
         _on_initialized: Callable[[ConversationStore], None] | None = None,
         _history_index: HistoryIndex | None = None,
@@ -260,6 +261,14 @@ class ConversationStore(
                 _, self.directory_fd = lease.enter_context(
                     session_directory(self.root_dir, self.session_id, lifetime=True)
                 )
+                directory = os.fstat(self.directory_fd)
+                self.directory_identity = (directory.st_dev, directory.st_ino)
+                if _expected_directory is not None and not os.path.samestat(
+                    _expected_directory, directory,
+                ):
+                    from ..session_operation import SessionGenerationChangedError
+
+                    raise SessionGenerationChangedError("session directory changed before open")
                 self._resident_rows.bind_source(
                     self.directory_fd,
                     None,
@@ -301,7 +310,6 @@ class ConversationStore(
                     with self._append_lock(
                         deadline=_lock_deadline,
                         rank_execution=_initialization_execution_ranked,
-                        nested_authority=_initialization_authority,
                         after_shape=(
                             None
                             if _on_initialized is None
@@ -607,7 +615,17 @@ class ConversationStore(
 
     def _validate_entry_payload(self, entry: ConversationEntry) -> object | None:
         try:
+            if entry.type == WINDOW_EVENT_ROW:
+                self._require_budget_window_epoch()
             payload = validate_conversation_entry(self, entry)
+            if entry.type == "notification_context_registered":
+                from .notification_context import NotificationContextRegistry
+
+                if entry.data["version"] == 2 and not feature_enabled(
+                    self._storage_lease.observed_epoch, StorageFeature.NOTIFICATION_CONTEXT_TERMINAL_ASSOCIATION,
+                ):
+                    raise ValueError("notification context v2 requires an advanced storage epoch")
+                NotificationContextRegistry(self).validate_registration_entry(entry)
             if isinstance(payload, Message):
                 from .notification_context import (
                     STAGED_CONTEXT,
@@ -624,7 +642,15 @@ class ConversationStore(
                 f"invalid payload for conversation entry {entry.id}"
             ) from exc
 
+    def _require_budget_window_epoch(self) -> None:
+        if not feature_enabled(
+            self._storage_lease.observed_epoch, StorageFeature.SESSION_TREE_BUDGET_WINDOWS,
+        ):
+            raise StorageFormatError("window budget events require an advanced storage epoch")
+
     def _validate_row_write(self, entry_type: str, data: Mapping[str, Any]) -> None:
+        if entry_type == WINDOW_EVENT_ROW:
+            self._require_budget_window_epoch()
         if entry_type == "notification_context_registered" and not feature_enabled(
             self._storage_lease.observed_epoch, StorageFeature.NOTIFICATION_CONTEXT
         ):

@@ -231,6 +231,7 @@ _LIVE_KINDS = (
 
 ROUTES: dict[tuple[EventDescriptor, str], Source] = {
     **{(event, ""): LIVE for event in (*_LIVE_KINDS, *_LIVE_NOTIFICATION_EVENTS)},
+    (EventDescriptor.SESSION_TREE_BUDGET_WINDOW_CHANGED, ""): CARRIED,
     (EventDescriptor.TURN_START, ""): LIVE,
     (EventDescriptor.TURN_START, "durable"): CARRIED,
     (EventDescriptor.USER_MESSAGE, "committed"): CARRIED,
@@ -274,6 +275,7 @@ ROUTES: dict[tuple[EventDescriptor, str], Source] = {
     **{(event, "display"): LIVE for event in _NOTIFICATION_EVENTS},
     (EventDescriptor.DELIVERY_STATUS, ""): CARRIED,
     (EventDescriptor.NOTIFICATION_CONTEXT_CLAIMED, ""): CARRIED,
+    (EventDescriptor.NOTIFICATION_CONTEXT_ASSOCIATED, ""): CARRIED,
     (EventDescriptor.DELIVERY_TOOL_POLICY_CHANGED, ""): CARRIED,
 }
 

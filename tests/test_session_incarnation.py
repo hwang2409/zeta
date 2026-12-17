@@ -29,7 +29,7 @@ def test_native_create_and_resume_share_one_root_owner(tmp_path):
 @pytest.mark.platform
 @pytest.mark.parametrize("point", ["before_create", "after_sidecar_sync", "before_manifest", "after_manifest"])
 def test_incarnation_advance_crash_and_retry(tmp_path, monkeypatch, point):
-    storage.advance(tmp_path, expected_epoch=0, target_epoch=16)
+    storage.advance(tmp_path, expected_epoch=0, target_epoch=17)
     roots = [tmp_path / "sessions" / name for name in ("a", "b")]
     for root in roots:
         root.mkdir(parents=True)
@@ -66,14 +66,14 @@ def test_incarnation_advance_crash_and_retry(tmp_path, monkeypatch, point):
             # test-contract: durability simulate a crash at the manifest commit point
             patch.setattr(storage, "_publish_manifest", crash_manifest)
         with pytest.raises(RuntimeError, match="simulated crash"):
-            storage.advance(tmp_path, expected_epoch=16)
+            storage.advance(tmp_path, expected_epoch=17)
     previous = [identity.current_owner(tmp_path, root.name) for root in roots]
     with storage.open_reader(tmp_path) as epoch:
         # test-contract: durability manifest visibility at the simulated crash point
-        assert epoch == (17 if point == "after_manifest" else 16)
-    storage.advance(tmp_path, expected_epoch=16)
+        assert epoch == (18 if point == "after_manifest" else 17)
+    storage.advance(tmp_path, expected_epoch=17)
     with storage.open_reader(tmp_path) as epoch:
-        assert epoch == 17
+        assert epoch == 18
     for before, root in zip(previous, roots, strict=True):
         owner = identity.current_owner(tmp_path, root.name)
         assert owner is not None
@@ -85,14 +85,14 @@ def test_incarnation_advance_crash_and_retry(tmp_path, monkeypatch, point):
 
 @pytest.mark.platform
 def test_active_writer_refuses_advance_without_mutating_roots(tmp_path):
-    storage.advance(tmp_path, expected_epoch=0, target_epoch=16)
+    storage.advance(tmp_path, expected_epoch=0, target_epoch=17)
     root = tmp_path / "sessions" / "native"
     root.mkdir(parents=True)
     manifest = tmp_path / "storage-format.json"
     original = manifest.read_bytes()
     with storage.open_writer(tmp_path):
         with pytest.raises(storage.StorageFormatError, match="active writers"):
-            storage.advance(tmp_path, expected_epoch=16)
+            storage.advance(tmp_path, expected_epoch=17)
         assert not list(root.iterdir())
         assert manifest.read_bytes() == original
 
@@ -100,7 +100,7 @@ def test_active_writer_refuses_advance_without_mutating_roots(tmp_path):
 @pytest.mark.platform
 @pytest.mark.parametrize("shape", ["malformed", "public", "symlink", "fifo"])
 def test_unsafe_sidecar_fails_closed_without_advancing(tmp_path, shape):
-    storage.advance(tmp_path, expected_epoch=0, target_epoch=16)
+    storage.advance(tmp_path, expected_epoch=0, target_epoch=17)
     root = tmp_path / "sessions" / "session"
     root.mkdir(parents=True)
     sidecar = root / identity.SIDECAR
@@ -113,6 +113,6 @@ def test_unsafe_sidecar_fails_closed_without_advancing(tmp_path, shape):
         sidecar.chmod(0o600 if shape == "malformed" else 0o644)
     assert identity.current_owner(tmp_path, "session") is None
     with pytest.raises(storage.StorageFormatError, match="cannot migrate"):
-        storage.advance(tmp_path, expected_epoch=16)
+        storage.advance(tmp_path, expected_epoch=17)
     with storage.open_reader(tmp_path) as epoch:
-        assert epoch == 16
+        assert epoch == 17

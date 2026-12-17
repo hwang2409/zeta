@@ -3617,6 +3617,43 @@ async def test_a_checkpoint_result_shows_once_after_a_reload(root_home: RootHome
 
 
 @pytest.mark.asyncio
+@pytest.mark.platform
+async def test_serve_operation_is_private_through_tui_checkpoint_replay(tmp_path: Path) -> None:
+    from tests.test_server_new_session_operation import FEATURE, _serve
+    from zeta.core.session_operation import OPERATION_FILE
+
+    home = tmp_path / "home"
+    home.mkdir()
+    operation = "private-operation-key-for-checkpoint"
+    transient = "private-host-command-value"
+    async with _serve(home, features=(FEATURE, "session_host_commands")) as (_, call, _):
+        result = (await call("new_session", {
+            "operation_id": operation,
+            "host_commands": [{"name": "probe", "executable": "/usr/bin/true", "summary": "probe",
+                               "environment": {"TRANSIENT_VALUE": transient}}],
+        }))["result"]
+    sid = result["session"]["session_id"]
+    root = RootHome(home, home / "sessions", sid)
+    session = root.root / sid
+    record = json.loads((session / OPERATION_FILE).read_bytes())
+    private = (operation, transient, record["operation_digest"], record["request_identity_digest"], OPERATION_FILE)
+    checkpoint = "checkpoint 'public-checkpoint'"
+    async with running_tui(root, painted=False) as driver:
+        await driver.until(lambda: not driver.app._startup_replay_active, what="startup replay")
+        await driver.send("/checkpoint public-checkpoint" + ENTER)
+        await driver.until(lambda: checkpoint in driver.screen(), what="checkpoint drawn")
+        assert not any(value in "\n".join(driver.all_rows()) for value in private)
+
+    async with running_tui(root, painted=False) as driver:
+        await driver.until(lambda: checkpoint in driver.screen(), what="persisted checkpoint replay")
+        assert sum(checkpoint in row for row in driver.rows()) == 1
+        assert not any(value in "\n".join(driver.all_rows()) for value in private)
+    journal = (session / "conversation.jsonl").read_text()
+    assert "public-checkpoint" in journal
+    assert not any(value in journal for value in private)
+
+
+@pytest.mark.asyncio
 async def test_revealing_a_notice_reveals_the_stored_row_it_follows() -> None:
     source = _RowPages()
     pager = PagedTranscriptHistory(source)
