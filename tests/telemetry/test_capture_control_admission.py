@@ -17,7 +17,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from tests.support.capture import SettlingRecorder
+from tests.support.capture import SettlingRecorder, settle
 from tests.support.owned import hang_guard
 from tests.support.processes import wait_readable
 from tests.support.sockets import short_socket_path
@@ -170,10 +170,11 @@ raise SystemExit(process.run_receiver(home))
                                          seq, "writer-proof")
                     capture = start_capture(home=home, owner=owner, attempt_id=f"audit-{seq}",
                                             body_ref=BytesBodyRef(raw), facts=facts, socket_path=path)
-                    assert capture.wait(timeout=hang_guard()).status == "available"
+                    assert settle(home, owner, capture).status == "available"
                 effects = [line.split() for line in (home / "test-writer-effects").read_text().splitlines()]
+                # The receiver writes ``available`` with the content, so no client terminal batch commits.
                 assert [effect[0] for effect in effects] == [
-                    "capture_incarnations", "content_attempts", "capture_commits", "content_attempts",
+                    "capture_incarnations", "content_attempts", "content_attempts",
                 ]
                 assert {pid for _, pid, _, _ in effects} == {str(receiver.pid)}
                 assert len({(thread, conn) for _, _, thread, conn in effects}) == 1, (
@@ -521,8 +522,10 @@ def test_upload_rejects_incomplete_or_invalid_body(tmp_path, cut):
             send_json_frame(client, FrameType.UPLOAD_BEGIN, {})
             if cut == "partial_chunk":
                 client.sendall(encode_frame(FrameType.UPLOAD_CHUNK, chunk)[:-1])
-                # A stalled upload times out before the cut: no reply, a receiver-written row.
-                assert client.recv(1) == b"", "a partial chunk must time out without a commit"
+                # A stalled upload times out before the cut: a refusal, a receiver-written row, no commit.
+                kind, payload = recv_frame(client)
+                assert kind is FrameType.REFUSE and decode_json_payload(payload)["reason"] == "connection_lost"
+                assert client.recv(1) == b""
             else:
                 if cut == "over_length":
                     client.sendall(encode_frame(FrameType.UPLOAD_CHUNK, pack_chunk_payload(0, 0, b"{} ")))
@@ -614,7 +617,7 @@ def test_sender_keeps_two_banks_across_pre_rotation_restart(tmp_path, expire_bef
                     leases.append(reply["incarnation"])
                 return reply
 
-            return sender.recover(exchange)
+            return sender.recover(exchange, path)
 
     record("old-sealed")
     with receiver() as writer:
@@ -728,10 +731,11 @@ def test_recorder_does_not_read_before_admission(tmp_path, receiver_present):
             stack.callback(probe.cancel)
             assert probe.wait(hang_guard()).status == "available"
             assert server.wait_idle(timeout=hang_guard())
+            # The late grant finds the client gone and writes ``connection_lost``; the client's
+            # ``admission_timeout`` may land first. One non-``available`` row survives either way.
             with closing(sqlite3.connect(database_path(tmp_path))) as db:
-                assert db.execute(
-                    "SELECT status FROM capture_terminals WHERE attempt='without-admit'"
-                ).fetchall() == [(expected,)]
+                rows = db.execute("SELECT status FROM capture_terminals WHERE attempt='without-admit'").fetchall()
+            assert rows in ([(expected,)], [("connection_lost",)]), rows
 
 
 @pytest.mark.platform
@@ -791,7 +795,7 @@ def test_control_restart_retirement_reuses_capacity(tmp_path):
                 yield peer, server.generation
             assert server.wait_idle(timeout=hang_guard())
             assert not server._attempts and not server._pending
-            assert server.health_snapshot["raw_credits_high_water"] == server._reserved_bytes_high_water == 0
+            assert server.health_snapshot["raw_credits_high_water"] == server._admission.reserved_high_water == 0
         finally:
             server.close()
             writer.close()
