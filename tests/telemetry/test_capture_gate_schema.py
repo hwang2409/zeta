@@ -39,7 +39,7 @@ def test_capture_gate_report_and_fixture_contract():
                       "seed": 50102, "resamples": 10_000}
     report = record("block", latency_ns=distribution([3, 1, 2]))
     assert json.loads(json.dumps(report)) == {
-        "schema": "zeta501-2d-r1", "kind": "block",
+        "schema": "zeta501-2d-r2", "kind": "block",
         "latency_ns": {"p50": 2, "p95": 3, "p99": 3, "count": 3, "max": 3},
     }
 

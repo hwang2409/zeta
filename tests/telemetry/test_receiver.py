@@ -18,6 +18,7 @@ from pathlib import Path
 
 import pytest
 
+from tests.support.capture import SettlingRecorder
 from tests.support.processes import wait_readable
 
 pytest.importorskip("opentelemetry.proto")
@@ -1385,15 +1386,17 @@ async def test_capture_health_table_through_receiver_serve_and_tui(tmp_path, mon
         assert live_capture["outcomes_not_durable_while_receiver_down"] is True
         assert live_capture["raw_credits"] == 0
         assert live_capture["raw_credits_high_water"] == 0
+        # A started receiver knows its restart loss: 0, not unknown.
+        assert live_capture["receiver_down_unrecorded_attempts"] == 0
         owned_numbers = {
             "active_streams", "crash_count", "shutdown_count", "worker_restart_count",
-            "raw_credits", "raw_credits_high_water",
+            "raw_credits", "raw_credits_high_water", "receiver_down_unrecorded_attempts",
         }
         for key in CAPTURE_NUMBERS:
             if key not in owned_numbers:
                 assert live_capture[key] is None, key
         assert live_capture["selected_mode"] == CaptureMode.RECEIVER_CHILD.value
-        assert live_capture["qualification_evidence_version"] == "zeta501-2d-r1"
+        assert live_capture["qualification_evidence_version"] == "zeta501-2d-r2"
 
         async with _serve(tmp_path) as serve:
             live_reply = await serve.request("cap-live", "telemetry_status")
@@ -1410,7 +1413,7 @@ async def test_capture_health_table_through_receiver_serve_and_tui(tmp_path, mon
         assert "otel capture health:" in live_rendered
         assert "mode: receiver_child" in live_rendered
         assert "selected mode: receiver_child" in live_rendered
-        assert "qualification evidence version: zeta501-2d-r1" in live_rendered
+        assert "qualification evidence version: zeta501-2d-r2" in live_rendered
         assert "state: ready" in live_rendered
         assert f"receiver generation: {capture.generation[:8]}" in live_rendered
         assert capture.generation not in live_rendered
@@ -1441,7 +1444,7 @@ def test_capture_child_idle_and_active_deaths_count_crash_and_restart_once(tmp_p
     create_incarnation(session_root)
     owner = current_owner(home, "session")
     assert owner is not None
-    recorder = ObservationRecorder.capture(home, "session")
+    recorder = SettlingRecorder(ObservationRecorder.capture(home, "session"))
     assert recorder is not None
     sock_path = short_socket_path(home, "cap-health")
 

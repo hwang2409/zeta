@@ -56,7 +56,9 @@ class ControlSender:
         self._failed: str | None = None
         self._bank_lock = threading.Lock()
         self._network_lock = threading.Lock()
+        # Two concurrent body uploads per client; a slot is held only while uploading.
         self.raw_slots = threading.BoundedSemaphore(2)
+        self.target: Path | None = None
 
     def record(self, terminal: Terminal) -> None:
         with self._bank_lock:
@@ -138,8 +140,13 @@ class ControlSender:
                 reason = str(exc)
         self._promote(None if reason == "current" else reason)
 
-    def recover(self, exchange) -> bool:
+    def has_pending(self) -> bool:
+        with self._bank_lock:
+            return bool(self._sealed or self._live.entries or self._live.counters)
+
+    def recover(self, exchange, target: Path) -> bool:
         """Return false if the next phase needs a new connection, never permission to stream raw."""
+        self.target = target
         if not self._network_lock.acquire(timeout=1):
             raise ControlRefused("queue_full")
         try:
@@ -195,6 +202,11 @@ class ControlSender:
 
 _senders: dict[Path, ControlSender] = {}
 _senders_lock = threading.Lock()
+
+
+def all_senders() -> list[ControlSender]:
+    with _senders_lock:
+        return list(_senders.values())
 
 
 def sender_for(home: Path) -> ControlSender:

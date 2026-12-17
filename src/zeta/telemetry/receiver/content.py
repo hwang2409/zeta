@@ -912,6 +912,11 @@ def insert_finalized(
                 now_ns,
             ),
         )
+        # The content and its terminal commit together; nothing later can contradict it.
+        connection.execute(
+            "INSERT OR IGNORE INTO capture_terminals VALUES(?,?,?,'available',?)",
+            (owner_id, owner_inc, item.attempt_id, now_ns),
+        )
         if fault_hook is not None:
             fault_hook("before_commit_sql", {"attempt_id": item.attempt_id})
         if check_active is not None:
@@ -1236,7 +1241,7 @@ def lookup_committed_attempt(
     attempt_id: str,
     facts_json: str,
 ) -> tuple[str, str | None, int | None]:
-    """Read-only lookup for exact lost-ack replay of an already-committed v2 attempt."""
+    """Read-only lookup of an attempt's outcome: its committed content, or else its durable terminal."""
     state = owner_liveness(owner, home)
     if state != "live":
         return state, None, None
@@ -1247,7 +1252,11 @@ def lookup_committed_attempt(
         (owner_id, owner_inc, attempt_id),
     ).fetchone()
     if row is None:
-        return "absent", None, None
+        terminal = connection.execute(
+            "SELECT status FROM capture_terminals WHERE session=? AND owner=? AND attempt=?",
+            (owner_id, owner_inc, attempt_id),
+        ).fetchone()
+        return (terminal[0] if terminal is not None and terminal[0] != "available" else "absent"), None, None
     state = owner_liveness(owner, home)
     if state != "live":
         return state, None, None
