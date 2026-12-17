@@ -875,7 +875,7 @@ SUPERSEDED = "Canceling since a higher priority waiting request for ci-macos-pr-
 @pytest.mark.parametrize(("route", "case", "attempt", "shard", "note"), [
     *[(route, *row) for route in ("pr", "main") for row in [
         ("not acquired", 1, "cancelled", NO_RUNNER),
-        ("already rerun", 2, "cancelled", NO_RUNNER),
+        ("not acquired again", 2, "cancelled", NO_RUNNER),
         ("test failure", 1, "failure", NO_RUNNER),
         ("normal cancel", 1, "cancelled", SUPERSEDED),
     ]],
@@ -883,7 +883,7 @@ SUPERSEDED = "Canceling since a higher priority waiting request for ci-macos-pr-
     ("main", "ruff red", 1, "cancelled", NO_RUNNER),
     ("main", "run in progress", 1, "cancelled", NO_RUNNER),
 ])
-def test_macos_shard_not_acquired_by_a_runner_is_rerun_once(
+def test_macos_shard_not_acquired_by_a_runner_is_rerun(
     gate: Harness, route: str, case: str, attempt: int, shard: str, note: str
 ) -> None:
     h12 = gate.repo.pull(12, {"b.txt": "b"})
@@ -918,7 +918,7 @@ def test_macos_shard_not_acquired_by_a_runner_is_rerun_once(
     def reruns() -> list[list[str]]:
         return [call["argv"] for call in gate.calls() if call["key"].startswith("rerun")]
 
-    reran = f"macOS shard not acquired by a runner on {(h12 if route == 'pr' else main)[:12]}; reran failed jobs of run 504"
+    reran = f"macOS shard not acquired by a runner: reran jobs 902 of run 504 attempt {attempt}"
     if route == "pr":
         code, output = gate.run("run", "12", "--lane", "a")
         assert code == 3 and "macOS not green" in output, output
@@ -939,16 +939,19 @@ def test_macos_shard_not_acquired_by_a_runner_is_rerun_once(
         assert code == 0 and f"main {main[:12]} (#12) green" in output, output
     else:
         code, output = gate.run("run", "12", "--lane", "a")
-        if case in ("not acquired", "run in progress"):
+        if case in ("not acquired", "not acquired again", "run in progress"):
             assert code == 0 and f"main {main[:12]} (#12) green" in output, output
         elif case == "ruff red":
             assert code == 6 and f"main {main[:12]} (#12) red: ruff, {MAC}" in output, output
         else:
             assert code == 6 and f"main {main[:12]} (#12) red: {MAC}" in output, output
             assert gate.receipt(main)["failing"] == [MAC]
-    if case in ("not acquired", "duplicate verify", "run in progress"):
+    rerunning = case in ("not acquired", "not acquired again", "duplicate verify", "run in progress")
+    if rerunning:
         assert reruns() == [["run", "rerun", "504", "--failed"]], reruns()
         assert reran in output or case == "duplicate verify", output
+        receipt = gate.receipt(f"12-{h12}" if route == "pr" else main)
+        assert [(r["run"], r["attempt"], r["jobs"]) for r in receipt["macos_reruns"]] == [(504, attempt, [902])]
     else:
         assert reruns() == [], reruns()
 
@@ -1711,8 +1714,8 @@ def shard(conclusion: str, no_runner: bool = False) -> dict:
 
 
 OK, FAIL, NOT_TAKEN, CANCEL = shard("success"), shard("failure"), shard("cancelled", True), shard("cancelled")
-FRESH = {"status": "completed", "run_attempt": 1, "conclusion": "failure"}  # attempt 1: its one rerun is left
-USED = {"status": "completed", "run_attempt": 2, "conclusion": "failure"}  # its one rerun is used
+FRESH = {"status": "completed", "run_attempt": 1, "conclusion": "failure"}
+USED = {"status": "completed", "run_attempt": 2, "conclusion": "failure"}  # a rerun
 REPLACED = {"status": "completed", "run_attempt": 2, "conclusion": "cancelled"}  # a later push replaced the rerun
 
 
@@ -1729,11 +1732,12 @@ REPLACED = {"status": "completed", "run_attempt": 2, "conclusion": "cancelled"} 
      True, "green"),
     ("4a not acquired at the tip", FRESH, [OK, NOT_TAKEN], True, False, "rerun"),
     ("4a rerun marked, its attempt not listed yet", FRESH, [OK, NOT_TAKEN], True, True, "wait"),
+    ("4a not acquired again on a rerun", USED, [OK, NOT_TAKEN], True, False, "rerun"),
     ("4b not acquired below the tip", FRESH, [OK, NOT_TAKEN], False, False, "no result"),
     ("4c replaced rerun", REPLACED, [OK, NOT_TAKEN], False, True, "no result"),
     ("4c replaced rerun lists no jobs", REPLACED, [], True, True, "no result"),
-    ("4d not acquired again on the rerun", USED, [OK, NOT_TAKEN], True, True, "red no tests"),
     ("4d another cancel", FRESH, [OK, CANCEL], True, False, "red no tests"),
+    ("4d another cancel beside a shard no runner took", FRESH, [NOT_TAKEN, CANCEL], True, False, "red no tests"),
 ])
 def test_macos_decision_applies_its_rules_in_order(
     case: str, run: dict | None, shards: list | None, at_tip: bool, reran: bool, expected: str
@@ -1792,15 +1796,19 @@ def main_macos(gate: Harness, macs: list, run777: dict, shard1: str = "success")
      "failure", True, 6, {"macos_red": 3, "suspects": [24, 23, 22]}),
     ("covered by a failed shard in a replaced rerun is red", ["success", None, None, "not acquired", None], 1,
      REPLACED, "failure", False, 6, {"macos_covered_by": 3, "macos_red": 3, "suspects": [24, 23, 22]}),
-    # a later rerun that found no runner again ran no test: its own receipt is red, the code it covers is not
-    ("not acquired again on the rerun is red on its own receipt", ["success", None, None, "not acquired", None], 3,
-     USED, "success", True, 6, {"macos_red": 3, "suspects": [24, 23, 22]}),
+    # a rerun below the tip that found no runner again ran no test: no result, a later commit's run covers it
+    ("not acquired again below the tip waits for a later run", ["success", None, None, "not acquired", None], 3,
+     USED, "success", True, 5, {}),
     ("covered skips a later red with no tests", ["success", None, None, "not acquired", "success"], 1, USED,
      "success", False, 0, {"macos_covered_by": 4}),
     ("covered by only a red with no tests waits", ["success", None, None, "not acquired", None], 1, USED,
      "success", False, 5, {}),
-    ("not acquired at the tip is rerun once", ["success", None, None, None, "not acquired"], 4, FRESH, "success",
-     False, 5, {"macos_rerun": 4}),
+    ("not acquired at the tip is rerun", ["success", None, None, None, "not acquired"], 4, FRESH, "success",
+     False, 5, {"macos_reruns": [(777, 1, [972])]}),
+    ("not acquired again at the tip is rerun again", ["success", None, None, None, "not acquired"], 4, USED,
+     "success", False, 5, {"macos_reruns": [(777, 2, [972])]}),
+    ("a marked rerun of this attempt waits", ["success", None, None, None, "not acquired"], 4, USED, "success",
+     True, 5, {"macos_reruns": [(777, 2, [972])]}),
 ])
 def test_main_macos_verify_settles_from_the_commit_that_ran_it(
     gate: Harness, case: str, macs: list, target: int, run777: dict, shard1: str, marked: bool, code: int,
@@ -1809,18 +1817,22 @@ def test_main_macos_verify_settles_from_the_commit_that_ran_it(
     commits = main_macos(gate, macs, run777, shard1)
     sha = commits[target]
     put_receipt(gate, sha, "verifying", 21 + target)
-    if marked:  # its verifier reran it: the receipt names the red check it waits past
+    if marked:  # its verifier reran this attempt: the receipt lists it
         path = gate.state / "receipts" / f"{sha}.json"
-        path.write_text(json.dumps({**json.loads(path.read_text()), "macos_rerun": 4}))
+        done = {"run": 777, "attempt": run777["run_attempt"], "jobs": [972], "at": 0}
+        path.write_text(json.dumps({**json.loads(path.read_text()), "macos_reruns": [done]}))
     got, output = gate.run("verify", sha, "--deadline-min", WAITS if code == 5 else SETTLES)
     receipt = gate.receipt(sha)
     assert got == code, output
     assert receipt["state"] == {0: "green", 5: "verifying", 6: "red"}[code], receipt
     for key, value in expect.items():
+        if key == "macos_reruns":
+            assert [(r["run"], r["attempt"], r["jobs"]) for r in receipt[key]] == value, receipt
+            continue
         assert receipt[key] == (commits[value] if key in ("macos_covered_by", "macos_red") else value), (key, receipt)
     assert ("macos_covered_by" in receipt) == ("macos_covered_by" in expect), receipt
     reruns = [call["argv"] for call in gate.calls() if call["key"].startswith("rerun")]
-    assert reruns == ([["run", "rerun", "777", "--failed"]] if "macos_rerun" in expect and not marked else []), reruns
+    assert reruns == ([["run", "rerun", "777", "--failed"]] if "macos_reruns" in expect and not marked else []), reruns
     if "suspects" in expect:
         assert f"macOS red range: {RANGE}" in output, output
 
@@ -1856,6 +1868,64 @@ def test_red_main_macos_names_the_members_of_a_gate_train_in_its_range(gate: Har
     code, output = gate.run("verify", red, "--deadline-min", SETTLES)
     assert code == 6, output
     assert gate.receipt(red)["suspects"] == [26, 900, *members, 25, 24, 23, 22], gate.receipt(red)
+
+
+# job 154668314481 (run 50156675325 attempt 1, main 3f4098bc0) and its annotations as GitHub returned them
+# (gh api, 2026-12-17): no hosted runner took it, so it ran no step
+REAL_NOT_ACQUIRED_JOB = {
+    "id": 154668314481, "run_id": 50156675325, "run_attempt": 1, "name": "pytest (macos-latest, shard 1/2)",
+    "status": "completed", "conclusion": "cancelled", "created_at": "2026-12-17T21:01:24Z",
+    "started_at": "2026-12-17T21:01:24Z", "completed_at": "2026-12-17T21:19:49Z", "runner_name": "",
+    "runner_id": 0, "labels": ["macos-latest"], "steps": [],
+}
+REAL_NOT_ACQUIRED_NOTES = [
+    {"path": ".github", "start_line": 1, "end_line": 1, "annotation_level": "failure", "title": "",
+     "message": "The job was not acquired by Runner of type hosted even after multiple attempts", "raw_details": ""},
+    {"path": ".github", "start_line": 1, "end_line": 1, "annotation_level": "notice", "title": "",
+     "message": "Due to capacity constraints, jobs targeting macOS arm64 runners may experience longer queue times.",
+     "raw_details": ""},
+]
+NEAR_MISS = [{**REAL_NOT_ACQUIRED_NOTES[0], "message": "The job was not acquired by Runner of type hosted"}]
+CONCURRENCY = [{**REAL_NOT_ACQUIRED_NOTES[0], "message": "Canceling since a higher priority waiting request for "
+                                                          "ci-macos-main-refs/heads/main exists"}]
+AGAIN, LATE = (REAL_NOT_ACQUIRED_NOTES, "success", WAITS), "0.3"  # LATE: below one 20 s poll, no time for a rerun
+
+
+@pytest.mark.parametrize("case, attempts, reruns, stopped", [
+    # each attempt of run 777 on the main tip: shard 1's annotations, shard 2's conclusion, verify --deadline-min
+    ("not acquired at attempts 1, 2, 3", [AGAIN, AGAIN, AGAIN], [1, 2, 3], False),
+    ("deadline reached", [AGAIN, (REAL_NOT_ACQUIRED_NOTES, "success", LATE)], [1], True),
+    ("a test failure beside a shard no runner took", [AGAIN, (REAL_NOT_ACQUIRED_NOTES, "failure", SETTLES)], [1],
+     False),
+    ("a concurrency cancel", [AGAIN, (CONCURRENCY, "success", SETTLES)], [1], False),
+    ("a near-miss annotation", [(NEAR_MISS, "success", SETTLES)], [], False),
+])
+def test_main_tip_reruns_a_shard_no_runner_took_on_every_attempt_until_the_deadline(
+    gate: Harness, case: str, attempts: list, reruns: list[int], stopped: bool
+) -> None:
+    commits = main_macos(gate, ["success", None, None, None, "not acquired"], FRESH)
+    tip = commits[4]
+    put_receipt(gate, tip, "verifying", 25)
+    for attempt, (notes, sibling, deadline) in enumerate(attempts, 1):
+        job = {**REAL_NOT_ACQUIRED_JOB, "id": 1000 + attempt, "run_id": 777, "run_attempt": attempt}
+        ran = {"id": 2000 + attempt, "name": "pytest (macos-latest, shard 2/2)", "conclusion": sibling,
+               "runner_name": "GitHub Actions 1", "steps": [{"name": "Set up job", "conclusion": sibling}]}
+        gate.set("GET actions/runs/777", {"body": {"status": "completed", "run_attempt": attempt,
+                                                   "conclusion": "failure"}})
+        gate.set("GET actions/runs/777/jobs", {"body": {"jobs": [job, ran]}})
+        gate.set(f"GET check-runs/{job['id']}/annotations", {"body": notes})
+        before = len([call for call in gate.calls() if call["key"].startswith("rerun")])
+        got, output = gate.run("verify", tip, "--deadline-min", deadline)
+        made = [call["argv"] for call in gate.calls() if call["key"].startswith("rerun")][before:]
+        rerun = attempt in reruns
+        # a rerun waits for its result; a red that ran tests, or a cancel GitHub did not mark not-acquired, is red
+        assert got == (5 if rerun or deadline == LATE else 6), (attempt, output)
+        assert made == ([["run", "rerun", "777", "--failed"]] if rerun else []), (attempt, made)
+    receipt = gate.receipt(tip)
+    listed = [(entry["run"], entry["attempt"], entry["jobs"]) for entry in receipt.get("macos_reruns", [])]
+    assert listed == [(777, attempt, [1000 + attempt]) for attempt in reruns], receipt
+    assert all(isinstance(entry["at"], float) for entry in receipt.get("macos_reruns", [])), receipt
+    assert ("deadline reached: no rerun of run 777 attempt 2" == receipt.get("macos_rerun_stopped")) == stopped, receipt
 
 
 def test_covered_commit_waits_for_the_covering_rerun(gate: Harness) -> None:

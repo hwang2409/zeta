@@ -95,10 +95,17 @@ next run or verify settles its receipt from the PR state.
 A cancelled required run is rerun at most twice before the merge, but a
 whole-run cancel leaves the aggregate checks skipped, which is a failure:
 exit 1 (fail-closed). On main a cancelled check is red; nothing is cancelled
-there. One exception on both routes: a failed macOS run whose shard GitHub
-cancelled as "not acquired by Runner" gets its failed jobs rerun once (attempt
-1 only). Before the queue the PR run then requeues (exit 3); main verification
-records the rerun in the receipt and waits for its result.
+there. One exception on both routes: a failed macOS run whose only unfinished
+shards GitHub never ran (cancelled, no runner, no step, and GitHub's exact
+annotation "The job was not acquired by Runner of type hosted even after
+multiple attempts") gets those jobs rerun, once per run attempt, on every
+attempt that again ends this way, until the gate deadline: a rerun the gate
+could not poll for before its deadline is not made, and the receipt names why
+(`macos_rerun_stopped`). A shard with a failed test, a timeout, or any other
+cancel keeps the run red with no rerun. Each rerun is listed in the receipt
+(`macos_reruns`: run, attempt, jobs, at). Before the queue the PR run then
+requeues (exit 3) with the list in its `<pr>-<head>` receipt, which the merge
+receipt keeps; main verification waits for the rerun's result.
 
 Transition interface for the old shell callers (merge-lock.sh take/renew/
 release/leave/status, same wording and exit codes): `take` is non-blocking
@@ -145,7 +152,8 @@ MACOS_LABEL = "macos"
 MACOS_CHECK = "pytest (macos-latest)"
 MACOS_SHARD_PREFIX = "pytest (macos-latest, shard "
 SHARD_RED = ("failure", "timed_out")  # shard conclusions that are a test result: a failed test or a hang
-NOT_ACQUIRED = "not acquired by Runner"  # GitHub's annotation when no hosted runner took the job
+# GitHub's exact annotation on a job no hosted runner took; a loose match would rerun other cancels
+NOT_ACQUIRED = "The job was not acquired by Runner of type hosted even after multiple attempts"
 # Main-push-only aggregate (ci-py312.yml) of the Python 3.12 shards (ZETA-70).
 # Not required, but a red one is the merging lane's.
 MAIN_PY312_CHECK = "pytest (ubuntu-latest)"
@@ -554,26 +562,31 @@ def macos_precondition(gate: Gate, pr: dict) -> str | None:
             say(f"macOS green on {cover[:12]}" + (f" covers {head[:12]}" if cover != head else ""))
             return cover
         check = gate.check_runs(head).get(MACOS_CHECK)
-        if head == pr["head"]["sha"] and macos_verdict(gate, head, check) == "rerun":
-            rerun_not_acquired(gate, head, check)
+        key = f"{gate.pr}-{head}"
+        receipt = gate.state.receipt(key) or {"pr": gate.pr, "head": head, "lane": gate.args.lane}
+        if head == pr["head"]["sha"] and macos_verdict(gate, head, check, receipt) == "rerun":
+            receipt |= {"state": "abandoned", "reason": "macOS not green: a shard no runner took"}
+            rerun_not_acquired(gate, key, receipt, check)
     raise GateExit(REQUEUE, "macOS not green on a head with all PR changes")
 
 
 def macos_decision(run: dict | None, shards: list[dict] | None, at_tip: bool, reran: bool) -> str:
     """Decide a red macOS check from facts already loaded: its run (status, run_attempt, conclusion), the shard
     jobs of the run's latest attempt (conclusion, not_acquired), whether its commit is the first-parent main tip
-    (a PR head counts as the tip), and whether its verifier's receipt marks the rerun as done. Rule order is fixed:
+    (a PR head counts as the tip), and whether its receipt lists a rerun of this attempt. Rule order is fixed:
     0. run unreadable: "red" (never hide a test failure)
     1. run not completed: "wait" (the aggregate check finishes about 1 s before the run, or a rerun runs)
     2. a shard failed or timed out (a hang), or the jobs are unreadable: "red", always; never rerun, never
        "no result"
     3. every shard succeeded: "green" (a rerun's run is green before GitHub lists its new check)
     4. no shard failed, one did not finish:
-       a. attempt 1, a shard no runner took, at the tip: "rerun" once; "wait" once the receipt marks it
-       b. attempt 1, a shard no runner took, below the tip: "no result" (one macOS group: a later run replaces
-          its rerun, and the later commit's run covers it)
+       a. every unfinished shard is one no runner took (any attempt), at the tip: "rerun"; "wait" once the
+          receipt lists a rerun of this attempt. A rerun that again finds no runner is a new attempt, rerun
+          again; the gate deadline bounds the loop (rerun_not_acquired)
+       b. the same below the tip: "no result" (one macOS group: a later run replaces its rerun, and the later
+          commit's run covers it)
        c. attempt >= 2, run cancelled: "no result" (a later push replaced the rerun)
-       d. else "red no tests": red, but no test ran (rerun used up, or another cancel); it holds no test file
+       d. else "red no tests": red, but no test ran (another cancel); it holds no test file
     Only "red" and "green" are a macOS result that tests ran for."""
     if run is None:
         return "red"
@@ -583,8 +596,7 @@ def macos_decision(run: dict | None, shards: list[dict] | None, at_tip: bool, re
         return "red"
     if shards and all(job["conclusion"] == "success" for job in shards):
         return "green"
-    # attempt 1 only: one automatic rerun per run, so a requeue loop never reruns forever
-    if run.get("run_attempt") == 1 and any(job["conclusion"] == "cancelled" and job["not_acquired"] for job in shards):
+    if shards and all(job["conclusion"] == "success" or job["not_acquired"] for job in shards):
         return ("wait" if reran else "rerun") if at_tip else "no result"
     if run.get("run_attempt") != 1 and run.get("conclusion") == "cancelled":
         return "no result"
@@ -596,38 +608,55 @@ def run_id(check: dict | None) -> str | None:
     return match.group(1) if match else None
 
 
-def macos_verdict(gate: Gate, sha: str, check: dict | None, reran: bool = False) -> str:
+def macos_verdict(gate: Gate, sha: str, check: dict | None, receipt: dict | None = None) -> str:
     """macos_decision for the macOS check of sha: green, wait while pending or missing, "red no tests" when
-    cancelled, else loads the facts of its run. The caller fetched origin/main (the tip fact reads it)."""
+    cancelled, else loads the facts of its run; receipt's `macos_reruns` tell whether this attempt was rerun.
+    The caller fetched origin/main (the tip fact reads it)."""
     state = outcome(check)
     if state != "failure":
         return {"success": "green", "pending": "wait", "missing": "wait"}.get(state, "red no tests")
     run_number = run_id(check)
     run_status, run = gate.api(f"actions/runs/{run_number}") if run_number else (0, None)
     jobs = shard_jobs(gate, check)
-    shards = [
-        {"conclusion": job.get("conclusion"),
-         "not_acquired": job.get("conclusion") == "cancelled" and not_acquired(gate, job.get("id"))}
-        for job in jobs
-    ] if jobs is not None else None
+    shards = [{"conclusion": job.get("conclusion"), "not_acquired": not_acquired(gate, job)}
+              for job in jobs] if jobs is not None else None
     run = run if run_status == 200 and isinstance(run, dict) else None
+    attempt = (int(run_number) if run_number else None, run.get("run_attempt") if run else None)
+    reran = any((done.get("run"), done.get("attempt")) == attempt for done in (receipt or {}).get("macos_reruns", []))
     return macos_decision(run, shards, not later_main(gate, sha), reran)
 
 
-def rerun_not_acquired(gate: Gate, head: str, check: dict) -> bool:
-    """Rerun the failed jobs of check's run (macos_verdict said "rerun"); True when gh accepted it."""
+def rerun_not_acquired(gate: Gate, key: str, receipt: dict, check: dict) -> str:
+    """Rerun the failed jobs of check's run (macos_verdict said "rerun": only shards no runner took are unfinished)
+    and list the rerun in receipt, written under key. "rerun" when gh accepted it, "failed" when gh refused it,
+    "stopped" when the gate cannot poll before its deadline: the deadline bounds the reruns, and receipt names why."""
     run_number = run_id(check)
+    status, run = gate.api(f"actions/runs/{run_number}")
+    attempt = run.get("run_attempt") if status == 200 and isinstance(run, dict) else None
+    where = f"run {run_number} attempt {attempt}"
+    if gate.remaining() <= gate.args.github_poll_seconds:
+        receipt["macos_rerun_stopped"] = f"deadline reached: no rerun of {where}"
+        gate.state.write_receipt(key, receipt)
+        say(f"macOS shard not acquired by a runner: {receipt['macos_rerun_stopped']}")
+        return "stopped"
+    jobs = [job.get("id") for job in shard_jobs(gate, check) or [] if not_acquired(gate, job)]
     if gate.command(["gh", "run", "rerun", str(run_number), "--failed"]).returncode:
-        say(f"macOS shard not acquired by a runner on {head[:12]}; gh run rerun {run_number} failed")
+        say(f"macOS shard not acquired by a runner: gh run rerun failed for {where}")
+        return "failed"
+    entry = {"run": int(run_number), "attempt": attempt, "jobs": jobs, "at": time.time()}
+    receipt["macos_reruns"] = [*receipt.get("macos_reruns", []), entry]
+    gate.state.write_receipt(key, receipt)
+    say(f"macOS shard not acquired by a runner: reran jobs {', '.join(map(str, jobs))} of {where}")
+    return "rerun"
+
+
+def not_acquired(gate: Gate, job: dict) -> bool:
+    """GitHub never ran job: cancelled with no runner and no step, and it carries GitHub's exact not-acquired note."""
+    if job.get("conclusion") != "cancelled" or job.get("runner_name") or job.get("steps"):
         return False
-    say(f"macOS shard not acquired by a runner on {head[:12]}; reran failed jobs of run {run_number} (attempt 2)")
-    return True
-
-
-def not_acquired(gate: Gate, job_id: object) -> bool:
-    status, notes = gate.api(f"check-runs/{job_id}/annotations")
+    status, notes = gate.api(f"check-runs/{job.get('id')}/annotations")
     return status == 200 and isinstance(notes, list) and any(
-        isinstance(note, dict) and NOT_ACQUIRED in str(note.get("message", "")) for note in notes
+        isinstance(note, dict) and note.get("message") == NOT_ACQUIRED for note in notes
     )
 
 
@@ -650,14 +679,14 @@ def first_result(gate: Gate, sha: str, runs: dict[str, dict], verdict) -> tuple[
     return sha, {}, "wait"
 
 
-def macos_result(gate: Gate, sha: str, runs: dict[str, dict], reran: bool) -> tuple[str, dict | None, str]:
+def macos_result(gate: Gate, sha: str, runs: dict[str, dict], receipt: dict) -> tuple[str, dict | None, str]:
     """The commit whose macOS check settles sha, its check, and its macos_verdict: sha while it has a macOS run
     (a shard or the aggregate), else the nearest later main commit with one; cancelled or "no result" never covers."""
     def verdict(commit: str, commit_runs: dict[str, dict]) -> str | None:
         check = commit_runs.get(MACOS_CHECK)
         if not has_macos(commit_runs) or (commit != sha and outcome(check) == "cancelled"):
             return None
-        result = macos_verdict(gate, commit, check, reran and commit == sha)
+        result = macos_verdict(gate, commit, check, receipt if commit == sha else None)
         # a later commit's red with no test run is its own receipt's red, not a result for the code it covers
         return None if result == "no result" or (commit != sha and result == "red no tests") else result
 
@@ -1246,7 +1275,9 @@ def verify_and_merge(gate: Gate, head: str, number: int | None = None, extra: di
     if behind != 0:
         raise GateExit(REFUSED, f"{head[:12]} is behind main by {behind}; re-run to update")
     key = f"{number}-{head}"
-    receipt = {"state": "merging", "pr": number, "head": head, "lane": gate.args.lane, **gate.times, **(extra or {})}
+    reruns = (gate.state.receipt(key) or {}).get("macos_reruns")  # the PR head's macOS reruns before the queue
+    receipt = {"state": "merging", "pr": number, "head": head, "lane": gate.args.lane, **gate.times, **(extra or {}),
+               **({"macos_reruns": reruns} if reruns else {})}
     gate.state.write_receipt(key, receipt)
     say(f"merging #{number} at head {head[:12]}")
     gate.merge_started = True
@@ -1724,16 +1755,12 @@ def reconcile(gate: Gate, number: int, pr: dict) -> tuple[str, int] | None:
 
 def macos_wait(gate: Gate, sha: str, receipt: dict, mac_sha: str, mac: dict | None, verdict: str, alone: bool) -> str:
     """The poll state of mac_sha's macOS check from its verdict. When macOS is the only red check, the verifier of
-    mac_sha reruns a shard no runner took once, and a commit it covers waits for that rerun."""
+    mac_sha reruns the shards no runner took, once per attempt until its deadline, and a commit it covers waits."""
     if verdict == "rerun" and alone:
         if mac_sha != sha:
             return "pending"
-        if not rerun_not_acquired(gate, sha, mac):
-            return "failure"
-        # the caller holds the verifier lock of sha, so this write is the only rerun of this merge
-        receipt["macos_rerun"] = mac.get("id")
-        gate.state.write_receipt(sha, receipt)
-        return "rerun"
+        # the caller holds the verifier lock of sha, so this is the only rerun of this attempt for this merge
+        return {"rerun": "rerun", "stopped": "pending"}.get(rerun_not_acquired(gate, sha, receipt, mac), "failure")
     return {"green": "success", "wait": "pending"}.get(verdict, "failure")
 
 
@@ -1742,7 +1769,7 @@ def poll_once(gate: Gate, sha: str, receipt: dict, names: list[str]) -> str | No
     gate.fetch()
     runs = gate.check_runs(sha)
     covered = checks_cover(gate, sha, runs, [name for name in names if name != MACOS_CHECK])
-    mac_sha, runs[MACOS_CHECK], verdict = macos_result(gate, sha, runs, "macos_rerun" in receipt)
+    mac_sha, runs[MACOS_CHECK], verdict = macos_result(gate, sha, runs, receipt)
     states = {name: outcome(runs.get(name)) for name in names}
     alone = not any(state in ("failure", "cancelled") for name, state in states.items() if name != MACOS_CHECK)
     states[MACOS_CHECK] = macos_wait(gate, sha, receipt, mac_sha, runs[MACOS_CHECK], verdict, alone)
