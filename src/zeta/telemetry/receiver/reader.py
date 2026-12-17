@@ -13,15 +13,26 @@ import re
 import sqlite3
 import time
 from collections.abc import Callable, Mapping
+from dataclasses import replace
+from hashlib import sha256
 from pathlib import Path
 from typing import Any
 
-from ...read_page import InvalidParams, Key, resume
+from ...read_page import InvalidParams, Key, TooLarge, resume
+from ...session_incarnation import current_owner
 from ..effects import is_effect_group, validate_effect_series
 from ..health import STORAGE_NUMBERS, CapacityState, CapacityWarning, CapState
 from ..owner import CaptureOwner, SessionOwner, owner_liveness
 from ..runtime import _SESSION_ID
 from ..spool import UnsafeSpoolError
+from ..viewer import (
+    _ORDER,
+    _SCHEMA,
+    OperationDetail,
+    OperationNotFound,
+    SessionDetailPage,
+    _parse,
+)
 from . import content, facts
 from .capacity import low_water_bytes, measure_retained_files, normal_overshoot_bytes
 from .page import keyset_page
@@ -670,6 +681,98 @@ def _status(home: Path, endpoint: str | None, live: Mapping[str, Any], connectio
     }
 
 
+_DETAIL_SELECT = """SELECT operation_id, operation_sequence, operation_kind,
+    parent_id AS parent_operation_id, turn_id, turn_number, started_wall AS started_ns,
+    terminal_kind, completeness AS fact_completeness, order_state FROM fact_operations"""
+_DETAIL_SCOPE = """JOIN fact_generations USING (generation)
+    WHERE owner_scope='session' AND owner_id=? AND incarnation=?"""
+_DETAIL_SQL = f"{_DETAIL_SELECT} {_DETAIL_SCOPE} AND operation_id=?"
+_DETAIL_PAGE_SCOPE = f"{_DETAIL_SCOPE} AND operation_sequence<=?"
+# Pin the v10 indexes so a filtered page cannot walk the full owner range.
+_DETAIL_OWNER_PAGE = f"{_DETAIL_SELECT} INDEXED BY fact_owner_page {_DETAIL_PAGE_SCOPE}"
+_DETAIL_TURN_PAGE = f"{_DETAIL_SELECT} INDEXED BY fact_turn_page {_DETAIL_PAGE_SCOPE} AND turn_id=?"
+_DETAIL_PARENT_PAGE = f"{_DETAIL_SELECT} INDEXED BY fact_parent_page {_DETAIL_PAGE_SCOPE} AND parent_id=?"
+
+
+class TelemetryDetailReader:
+    """One synchronous, metadata-only read for the current root session owner."""
+
+    def __init__(self, home: Path) -> None:
+        self._home = home
+
+    def session_detail(self, params: Mapping[str, object], fits: Fits) -> SessionDetailPage:
+        query = _parse(params)
+        owner: SessionOwner | None = None
+        sequence: int | None = None
+
+        def shape(items: list[OperationDetail], next_cursor: str | None) -> SessionDetailPage:
+            return {
+                "schema": _SCHEMA, "session_id": query.session_id, "owner_state": "live",
+                "as_of_sequence": sequence, "items": items, "next_cursor": next_cursor,
+            }
+
+        def read(db: sqlite3.Connection) -> SessionDetailPage | None:
+            nonlocal owner, sequence
+            owner = current_owner(self._home, query.session_id)
+            if owner is None:
+                return None
+            committed = db.execute("SELECT committed_sequence FROM viewer_meta").fetchone()[0]
+            key = (owner.source_session_id, owner.source_incarnation_id)
+            start = query.cursor
+            fingerprint = int.from_bytes(sha256(owner.source_incarnation_id.encode("ascii")).digest(), "big")
+            if start.position is None:
+                start = replace(start, pinned=(committed, fingerprint))
+            sequence, pinned_owner = start.pinned
+            if pinned_owner != fingerprint or sequence > committed:
+                raise InvalidParams("invalid cursor")
+            if query.operation_id is not None:
+                rows = db.execute(_DETAIL_SQL, (*key, query.operation_id)).fetchall()
+                if not rows:
+                    raise OperationNotFound(query.operation_id)
+                result = shape(_detail_operations(db, rows), None)
+                if not fits(result):
+                    raise TooLarge("one operation does not fit the frame")
+                return result
+            sql, args = _DETAIL_OWNER_PAGE, [*key, sequence]
+            if query.turn_id is not None:
+                sql = _DETAIL_TURN_PAGE
+                args.append(query.turn_id)
+            elif query.parent_operation_id is not None:
+                sql = _DETAIL_PARENT_PAGE
+                args.append(query.parent_operation_id)
+            return keyset_page(
+                db, sql, args, _ORDER, start, limit=query.limit, fits=fits, shape=shape,
+                project=lambda rows: _detail_operations(db, rows),
+            )
+
+        try:
+            result = _snapshot(self._home, read)
+        except (InvalidParams, OperationNotFound, TooLarge):
+            if owner is None or owner.liveness(self._home) == "live":
+                raise
+        else:
+            if result is not None and owner is not None and owner.liveness(self._home) == "live":
+                return result
+        return {
+            "schema": _SCHEMA, "session_id": query.session_id, "owner_state": "deleted",
+            "as_of_sequence": None, "items": [], "next_cursor": None,
+        }
+
+
+def _detail_operations(db: sqlite3.Connection, rows: list[sqlite3.Row]) -> list[OperationDetail]:
+    operations = {row["operation_id"]: {**dict(row), "facts": []} for row in rows}
+    for record in facts._records(db, tuple(operations)):
+        value = record["scalar"]
+        if record["record_kind"] == "open":
+            # Expose only the operation metadata, not physical owner fields.
+            value = {k: value[k] for k in ("kind", "parent_id", "turn_id", "turn_number", "attempt_ordinal") if k in value}
+        operations[record["operation_id"]]["facts"].append({
+            "ordinal": record["ordinal"], "kind": record["record_kind"], "subtype": record["subtype"],
+            "offset_ns": record["offset_ns"], "value": value,
+        })
+    return list(operations.values())
+
+
 def iter_operations(home: Path, owner: facts.FactOwner, *, after: tuple[int, str] = (0, ""),
                     limit: int = 100, turn_id: str | None = None,
                     parent_operation_id: str | None = None) -> list[dict]:
@@ -757,8 +860,9 @@ def _snapshot[T](home: Path, read: Callable[[sqlite3.Connection], T], *, busy_ti
             meta = version == SCHEMA_VERSION and connection.execute(
                 "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'viewer_meta'"
             ).fetchone()
-            stored = connection.execute("SELECT schema_version FROM viewer_meta").fetchone() if meta else None
-            if stored is None or stored[0] != SCALAR_PROJECTION_VERSION:
+            stored = connection.execute("SELECT * FROM viewer_meta").fetchone() if meta else None
+            if (stored is None or "schema_version" not in tuple(stored.keys())
+                    or stored["schema_version"] != SCALAR_PROJECTION_VERSION):
                 raise SchemaMismatch(f"telemetry schema {version} is not {SCHEMA_VERSION}")
             return read(connection)
         finally:
