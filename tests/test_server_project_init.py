@@ -292,7 +292,8 @@ async def test_project_init_refuses_zeta_home_spelled_in_another_case(
 ) -> None:
     if not _case_insensitive(tmp_path):
         pytest.skip("filesystem is case-sensitive")
-    (tmp_path / "ZetaHome" / "sub").mkdir(parents=True)
+    (tmp_path / "ZetaHome").mkdir(mode=0o700)
+    (tmp_path / "ZetaHome" / "sub").mkdir()
     (tmp_path / "launch").mkdir()
     # test-contract: seam the account home comes from the password database, not the environment
     monkeypatch.setattr(project_init, "login_home", lambda: tmp_path / "me", raising=False)

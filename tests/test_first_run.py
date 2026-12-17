@@ -284,7 +284,18 @@ def test_account_selection_cas_retry_keeps_the_winner(launch: LaunchInput, monke
     b = _publish(launch.account_home, second_provider, "b")
     store = AccountStore(launch.account_home)
     both_read = threading.Barrier(2)
+    winner_default = threading.Event()
     winner_committed = threading.Event()
+    set_default = store.set_default
+
+    def ordered_default(account):
+        if account == b:
+            assert winner_default.wait(timeout=hang_guard())
+        set_default(account)
+        if account == a:
+            winner_default.set()
+
+    monkeypatch.setattr(store, "set_default", ordered_default)
     update = home_settings.update
     first_revision = home_settings.get(launch.home)["revision"]
     seen: set[int] = set()
