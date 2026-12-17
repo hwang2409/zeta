@@ -71,6 +71,7 @@ CONTROLLER_FEATURES = (
     "child_run_events",
     "child_recovery",
 )
+WINDOW_FEATURES = ("session_tree_budget_v1", "session_tree_budget_windows_v1")
 Route = tuple[EventDescriptor, str]
 
 
@@ -136,15 +137,16 @@ class Serve:
 
 async def _serve(
     tmp_path: Path, transport: Transport, backend: Any, *, controller_extra: tuple[str, ...] = (),
+    observer_extra: tuple[str, ...] = (), create_params: dict[str, Any] | None = None,
 ) -> Serve:
     server = replay_server(tmp_path, transport, lambda provider, model, home: (backend, model or "offline"))
     await server.start()
     controller = await connect_replay(server, transport)
     observer = await connect_replay(server, transport)
     await negotiate(controller, extra=CONTROLLER_FEATURES + controller_extra, protocol_version="1.2")
-    created = await controller.request(2, "new_session", {"provider": "codex"})
+    created = await controller.request(2, "new_session", {"provider": "codex", **(create_params or {})})
     await negotiate(
-        observer, observer=True, extra=("child_runs", "child_recovery", "content_read", "delivery_id", "delivery_tool_policy_v1", "notification_context_v1"), protocol_version="1.2",
+        observer, observer=True, extra=("child_runs", "child_recovery", "content_read", "delivery_id", "delivery_tool_policy_v1", "notification_context_v1", *observer_extra), protocol_version="1.2",
     )
     serve = Serve(server, transport, controller, observer, created["result"]["session"]["session_id"])
     assert server.connections is not None
@@ -221,6 +223,7 @@ def _history_rows_for(
         ]
     if event in {
         EventDescriptor.DELIVERY_TOOL_POLICY_CHANGED,
+        EventDescriptor.SESSION_TREE_BUDGET_WINDOW_CHANGED,
         EventDescriptor.NOTIFICATION_CONTEXT_CLAIMED,
         EventDescriptor.NOTIFICATION_CONTEXT_ASSOCIATED,
     }:
@@ -326,6 +329,16 @@ async def _delivery(serve: Serve) -> None:
 async def _send_plain(serve: Serve) -> None:
     await serve.controller.request(serve.request_id(), "send", {"text": "plain-marker"})
     await _wait_event(serve.observer, "user_message", text="plain-marker")
+    await _wait_event(serve.observer, "agent_end")
+
+
+async def _window_budget_warning(serve: Serve, _backend: Any) -> None:
+    sent = await serve.controller.request(serve.request_id(), "send", {"text": "budget-marker"})
+    assert "error" not in sent, sent
+    live = await _wait_event(serve.observer, "session_tree_budget_window_changed")
+    assert live["data"]["transition"] == "warning"
+    assert live["data"]["metric"] == "tokens"
+    assert live["data"]["threshold_percent"] == 70
     await _wait_event(serve.observer, "agent_end")
 
 
@@ -605,6 +618,11 @@ SCENARIOS = {
     "background_child_idle": Scenario(
         "background_child_idle", _background_backend, lambda s, b: _background(s, b, wait_for_parent_idle=True)
     ),
+    "window_budget_warning": Scenario(
+        "window_budget_warning",
+        lambda tmp: FakeBackend([ScriptedTurn([TextContent("ok")], usage={"input_tokens": 7, "output_tokens": 1})]),
+        _window_budget_warning,
+    ),
     "context_claim": Scenario("context_claim", lambda tmp: _text_backend("ok"), _context_claim),
     "context_association": Scenario("context_association", lambda tmp: _text_backend("ok"), _context_claim),
     "notification_wake": Scenario("notification_wake", lambda tmp: _text_backend("ok"), _notification_wake),
@@ -635,6 +653,7 @@ PREMISE_SCENARIOS: dict[Route, tuple[str, ...]] = {
     (EventDescriptor.APPROVAL_END, "delegated"): ("background_child_idle",),
     (EventDescriptor.DELIVERY_STATUS, ""): ("dropped_steer",),
     (EventDescriptor.DELIVERY_TOOL_POLICY_CHANGED, ""): ("delivery_idle",),
+    (EventDescriptor.SESSION_TREE_BUDGET_WINDOW_CHANGED, ""): ("window_budget_warning",),
     (EventDescriptor.NOTIFICATION_CONTEXT_CLAIMED, ""): ("context_claim",),
     (EventDescriptor.NOTIFICATION_CONTEXT_ASSOCIATED, ""): ("context_association",),
     (EventDescriptor.CHILD_STARTED, ""): ("background_child",),
@@ -666,13 +685,24 @@ async def _run_scenario(tmp_path: Path, transport: Transport, name: str) -> tupl
     scenario = SCENARIOS[name]
     backend = scenario.backend(tmp_path)
     controller_extra = ("content_read",) if name == "send_images_content_read" else ()
-    join_extra = ()
+    join_extra = observer_extra = ()
+    create_params = None
     if name == "context_claim":
         await asyncio.to_thread(advance, tmp_path, expected_epoch=0, target_epoch=22)
     elif name == "context_association":
         await asyncio.to_thread(advance, tmp_path, expected_epoch=0, target_epoch=23)
         controller_extra = join_extra = ("notification_context_terminal_association_v1",)
-    serve = await _serve(tmp_path, transport, backend, controller_extra=controller_extra)
+    elif name == "window_budget_warning":
+        await asyncio.to_thread(advance, tmp_path, expected_epoch=0, target_epoch=26)
+        controller_extra = observer_extra = join_extra = WINDOW_FEATURES
+        create_params = {
+            "session_tree_budget": {"request_limit": 10, "token_limit": 10, "provider_turn_limit": 10},
+            "session_tree_budget_window": {"kind": "utc_day", "warning_percents": [70, 90]},
+        }
+    serve = await _serve(
+        tmp_path, transport, backend, controller_extra=controller_extra,
+        observer_extra=observer_extra, create_params=create_params,
+    )
     try:
         await serve.join(serve.observer)
         await scenario.run(serve, backend)

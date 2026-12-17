@@ -643,7 +643,9 @@ class ConversationStore(
             ) from exc
 
     def _require_budget_window_epoch(self) -> None:
-        if not feature_enabled(self._storage_lease.observed_epoch, StorageFeature.SESSION_TREE_BUDGET_WINDOWS):
+        if not feature_enabled(
+            self._storage_lease.observed_epoch, StorageFeature.SESSION_TREE_BUDGET_WINDOW_PUBLICATION,
+        ):
             raise StorageFormatError("window budget events require an advanced storage epoch")
 
     def _validate_row_write(self, entry_type: str, data: Mapping[str, Any]) -> None:

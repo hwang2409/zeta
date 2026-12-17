@@ -223,7 +223,7 @@ async def test_retry_attaches_to_live_turn_and_replays_history(tmp_path, parked)
 
 @pytest.mark.parametrize("window", [False, True], ids=["cumulative", "utc-day"])
 async def test_lost_reply_recovers_after_restart(tmp_path, monkeypatch, window):
-    advance(tmp_path, expected_epoch=0, target_epoch=25)
+    advance(tmp_path, expected_epoch=0, target_epoch=26)
     params = {"operation_id": OPERATION, **(_CONFIG if window else {_BUDGET: _CONFIG[_BUDGET]})}
     with monkeypatch.context() as patch:
         write = _Client._write

@@ -105,7 +105,7 @@ async def test_budget_config_projection_and_immutable_restart(tmp_path):
 
 @pytest.mark.parametrize("window", [False, True], ids=["cumulative", "utc-day"])
 async def test_child_crossing_serve_to_tui(tmp_path, monkeypatch, window):
-    advance(tmp_path, expected_epoch=0, target_epoch=25)
+    advance(tmp_path, expected_epoch=0, target_epoch=26)
     now = datetime(2026, 12, 17, 23, 59, tzinfo=UTC)
     monkeypatch.setattr(budget_module._SystemUtcClock, "utc_now", lambda _: now)
     config = {FIELD: LIMITS, **({WINDOW: POLICY} if window else {})}
@@ -227,9 +227,9 @@ async def test_cold_enable_and_corrupt_restart_fail_closed(tmp_path):
 
 
 @pytest.mark.parametrize("epoch,version,offered", [
-    (25, "1.2", []), (25, "1.2", [FEATURE]), (25, "1.2", [WINDOW_FEATURE]),
-    (25, "1.2", [FEATURE, WINDOW_FEATURE]), (25, "1.1", [FEATURE, WINDOW_FEATURE]),
-    (24, "1.2", [FEATURE, WINDOW_FEATURE]),
+    (26, "1.2", []), (26, "1.2", [FEATURE]), (26, "1.2", [WINDOW_FEATURE]),
+    (26, "1.2", [FEATURE, WINDOW_FEATURE]), (26, "1.1", [FEATURE, WINDOW_FEATURE]),
+    (24, "1.2", [FEATURE, WINDOW_FEATURE]), (25, "1.2", [FEATURE, WINDOW_FEATURE]),
 ])
 async def test_window_request_and_negotiation_matrix(tmp_path, epoch, version, offered):
     advance(tmp_path, expected_epoch=0, target_epoch=epoch)
@@ -238,7 +238,7 @@ async def test_window_request_and_negotiation_matrix(tmp_path, epoch, version, o
     try:
         hello = (await _request(reader, writer, 1, "hello", {"protocol_version": version, "features": offered}))[-1]
         supports_budget = FEATURE in offered
-        supports_window = supports_budget and WINDOW_FEATURE in offered and epoch == 25 and version == "1.2"
+        supports_window = supports_budget and WINDOW_FEATURE in offered and epoch == 26 and version == "1.2"
         assert hello["result"]["capabilities"]["features"] == [
             *([FEATURE] if supports_budget else []), *([WINDOW_FEATURE] if supports_window else []),
         ]
@@ -257,7 +257,7 @@ async def test_window_request_and_negotiation_matrix(tmp_path, epoch, version, o
 
 
 async def test_attaching_to_a_window_never_converts_or_weakens_it(tmp_path):
-    advance(tmp_path, expected_epoch=0, target_epoch=25)
+    advance(tmp_path, expected_epoch=0, target_epoch=26)
     targets = {}
     for features in ([FEATURE, WINDOW_FEATURE], [FEATURE], []):
         server = _server(tmp_path)

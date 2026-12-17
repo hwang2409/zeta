@@ -4920,7 +4920,7 @@ is not part of this protocol slice.
 
 ### UTC-day session-tree budgets (`session_tree_budget_windows_v1`)
 
-Protocol 1.2 at development writer epoch 25 negotiates this feature only with
+Protocol 1.2 at development writer epoch 26 negotiates this feature only with
 `session_tree_budget_v1`. Offer both names and check the echoed features. A
 request with only `session_tree_budget` still configures a cumulative budget;
 negotiation alone never chooses a policy. To configure a renewing budget, pass
@@ -4987,9 +4987,10 @@ leaves the event pending for a later budget operation or recovery. No provider
 content, credentials, or tool payloads are stored in the sidecar or event row.
 Both follow normal session deletion and retention.
 
-At development epoch 25, the window sidecar is the strict version 2
-`zeta.session_tree_budget_windows_v1` shape, and durable rows use
-`zeta.session_tree_budget_window_event_v1`. With `idempotent_new_session_v1`, a
+The strict version 2 window sidecar (`zeta.session_tree_budget_windows_v1`)
+retains its slice 1 storage gate at development epoch 25. Slice 2 requires
+epoch 26 for durable rows (`zeta.session_tree_budget_window_event_v1`) and
+version 2 operation artifacts. With `idempotent_new_session_v1`, a
 window request uses request identity v2 and `zeta.new_session_operation_v2` with
 `zeta.new_session_operation_initial_settings_v2`. Pending recovery initializes
 stored limits and policy together before completing the operation. Exact

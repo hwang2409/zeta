@@ -13,7 +13,13 @@ from pathlib import Path
 from ...protocol import MAX_FRAME_BYTES
 from ...storage_format import ACCEPTED_KEY_SETS
 from ..session_files import SessionError, SessionInUseError, session_root
-from ..session_tree_budget import BudgetError, BudgetLimits, BudgetWindowPolicy
+from ..session_tree_budget import (
+    BudgetError,
+    BudgetLimits,
+    BudgetWindowPolicy,
+    _validate_window_policy,
+    _window_policy_parts,
+)
 
 OPERATION_FILE = "new-session-operation.json"
 NEW_SESSION_OPERATION_CANONICAL_OVERHEAD = 16_384
@@ -152,9 +158,10 @@ def _decode_operation(data):
                                or not all(type(v) is int and 1 <= v < 2**63 for v in budget.values())):
         raise ValueError("invalid operation budget")
     if version == 2:
+        if budget is None:  # non-null limits already passed the closed budget check above
+            raise ValueError("invalid operation window configuration")
         try:
-            BudgetLimits.from_mapping(budget)
-            BudgetWindowPolicy.from_mapping(settings[_WINDOW])
+            _validate_window_policy(*_window_policy_parts(settings[_WINDOW]))
         except BudgetError:
             raise ValueError("invalid operation window configuration") from None
     if _canonical(row) != data:

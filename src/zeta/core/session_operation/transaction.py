@@ -84,7 +84,9 @@ class OpenedOperationSession:
 def check_epoch(manager: SessionManager, version: int = 1) -> None:
     if not feature_enabled(manager.observed_storage_epoch, StorageFeature.IDEMPOTENT_NEW_SESSION):
         raise SessionError("idempotent session creation requires an advanced storage epoch")
-    if version == 2 and not feature_enabled(manager.observed_storage_epoch, StorageFeature.SESSION_TREE_BUDGET_WINDOWS):
+    if version == 2 and not feature_enabled(
+        manager.observed_storage_epoch, StorageFeature.SESSION_TREE_BUDGET_WINDOW_PUBLICATION,
+    ):
         raise SessionError("windowed session creation requires an advanced storage epoch")
 
 

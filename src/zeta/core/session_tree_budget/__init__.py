@@ -13,7 +13,6 @@ from collections.abc import Awaitable, Callable, Mapping
 from contextlib import contextmanager, suppress
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, date, datetime, timedelta
-from itertools import pairwise
 from pathlib import Path
 from typing import Any, Literal, Protocol, get_args
 
@@ -110,25 +109,33 @@ class _SystemUtcClock:
         return datetime.now(UTC)
 
 
+def _validate_window_policy(kind: object, values: object) -> None:
+    if (type(kind) is not str or kind != "utc_day"
+            or type(values) is not tuple or not 1 <= len(values) <= 8
+            or not all(_count(v, 1, 99) for v in values)
+            or any(values[i - 1] >= values[i] for i in range(1, len(values)))):
+        raise _invalid()
+
+
+def _window_policy_parts(value: object) -> tuple[str, tuple[int, ...]]:
+    row = _object(value, "kind", "warning_percents")
+    if type(row["warning_percents"]) is not list:
+        raise _invalid()
+    return row["kind"], tuple(row["warning_percents"])
+
+
 @dataclass(frozen=True, slots=True)
 class BudgetWindowPolicy:
     warning_percents: tuple[int, ...]
     kind: Literal["utc_day"] = "utc_day"
 
     def __post_init__(self) -> None:
-        values = self.warning_percents
-        if (type(self.kind) is not str or self.kind != "utc_day"
-                or type(values) is not tuple or not 1 <= len(values) <= 8
-                or not all(_count(v, 1, 99) for v in values)
-                or any(a >= b for a, b in pairwise(values))):
-            raise _invalid()
+        _validate_window_policy(self.kind, self.warning_percents)
 
     @classmethod
     def from_mapping(cls, value: object) -> BudgetWindowPolicy:
-        row = _object(value, "kind", "warning_percents")
-        if type(row["warning_percents"]) is not list:
-            raise _invalid()
-        return cls(tuple(row["warning_percents"]), row["kind"])
+        kind, percents = _window_policy_parts(value)
+        return cls(percents, kind)
 
     def to_wire(self) -> dict[str, Any]:
         return {"kind": self.kind, "warning_percents": list(self.warning_percents)}

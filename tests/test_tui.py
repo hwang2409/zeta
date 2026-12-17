@@ -2404,6 +2404,10 @@ def test_rate_limit_hold_renders_as_waiting_text() -> None:
 
 
 def test_scrollback_stream_events_render() -> None:
+    from zeta.core.session_tree_budget import _window_event_id
+
+    window = "2026-12-14"
+    warning = {"metric": "tokens", "threshold_percent": 70, "source_session_id": "root", "source_kind": "foreground"}
     call = ToolCall("contract-1", "future_tool", {"query": "sample"})
     fixtures = {
         StreamEventType.MESSAGE_END: StreamEvent(
@@ -2423,6 +2427,23 @@ def test_scrollback_stream_events_render() -> None:
                 "source_session_id": "root", "source_kind": "foreground",
                 "session_tree_budget": {
                     "root_session_id": "root", "state": "warning", "warning_percent": 80,
+                    "limits": {"requests": 10, "tokens": 10, "provider_turns": 10},
+                    "used": {"requests": 1, "tokens": 8, "provider_turns": 1},
+                    "remaining": {"requests": 9, "tokens": 2, "provider_turns": 9},
+                    "in_flight": 0, "exhausted": [], "updated_at": "2026-12-14T00:00:00.000000Z",
+                },
+            },
+        ),
+        StreamEventType.SESSION_TREE_BUDGET_WINDOW_CHANGED: StreamEvent(
+            StreamEventType.SESSION_TREE_BUDGET_WINDOW_CHANGED,
+            data={
+                "transition": "warning", "window_id": window, **warning,
+                "event_id": _window_event_id("root", window, "warning", warning),
+                "session_tree_budget_window": {
+                    "root_session_id": "root", "state": "warning", "kind": "utc_day",
+                    "window_id": window, "starts_at": "2026-12-14T00:00:00Z",
+                    "ends_at": "2026-12-15T00:00:00Z",
+                    "warning_percents": [70, 90], "next_warning_percent": 90,
                     "limits": {"requests": 10, "tokens": 10, "provider_turns": 10},
                     "used": {"requests": 1, "tokens": 8, "provider_turns": 1},
                     "remaining": {"requests": 9, "tokens": 2, "provider_turns": 9},
@@ -2483,7 +2504,10 @@ def test_scrollback_stream_events_render() -> None:
     for kind in STREAM_EVENTS_RENDERED:
         rendered = render_event(fixtures[kind])
         assert rendered is not None, kind
-        assert "unavailable" not in terminal_plain(rendered).lower(), kind
+        text = terminal_plain(rendered)
+        assert "unavailable" not in text.lower(), kind
+        if kind is StreamEventType.SESSION_TREE_BUDGET_WINDOW_CHANGED:
+            assert f"root budget {window} warning: tokens reached 70% (8/10)" in text
 
 
 def test_render_event_compacts_tool_call_and_result() -> None:

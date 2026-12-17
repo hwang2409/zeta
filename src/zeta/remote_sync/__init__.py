@@ -637,6 +637,8 @@ def _validate_operation_snapshot(snapshot: Path, session_id: str, epoch: int) ->
         os.close(fd)
     if artifact is not None and (
         not feature_enabled(epoch, StorageFeature.IDEMPOTENT_NEW_SESSION)
+        or (artifact.identity.version == 2
+            and not feature_enabled(epoch, StorageFeature.SESSION_TREE_BUDGET_WINDOW_PUBLICATION))
         or artifact.identity.session_id != session_id or artifact.state != "complete"
     ):
         raise RemoteSyncError("incompatible or pending session operation record")

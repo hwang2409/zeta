@@ -204,7 +204,7 @@ def test_operation_storage_follows_a_collapsed_port_epoch(tmp_path, monkeypatch)
 
 
 @pytest.mark.platform
-def test_window_ledger_requires_epoch_25_for_create_and_reopen(tmp_path):
+def test_window_ledger_and_publication_require_separate_epochs(tmp_path):
     from zeta.core.session import SessionManager
     from zeta.core.session_files import SessionError
     from zeta.core.session_operation import InitialSessionSettings
@@ -245,6 +245,15 @@ def test_window_ledger_requires_epoch_25_for_create_and_reopen(tmp_path):
     ):
         pytest.fail("a predecessor writer opened an epoch-25 home")
 
+    feature = storage_format.StorageFeature.SESSION_TREE_BUDGET_WINDOW_PUBLICATION
+    assert storage_format.FEATURE_EPOCHS[feature] == 26
+    public_home = tmp_path / "public"
+    advance(public_home, expected_epoch=0, target_epoch=26)
+    with (
+        pytest.raises(StorageFormatError, match="newer than writer capability"),
+        open_writer(public_home, capability=25),
+    ):
+        pytest.fail("a slice 1 writer opened an epoch-26 home")
     wire = {"session_tree_budget": {"request_limit": 5, "token_limit": 100, "provider_turn_limit": 5},
             "session_tree_budget_window": policy.to_wire()}
 
@@ -252,8 +261,8 @@ def test_window_ledger_requires_epoch_25_for_create_and_reopen(tmp_path):
         return PreparedInitialSession(InitialSessionSettings("codex", "offline", str(tmp_path), "ask", limits, policy))
 
     with pytest.raises(SessionError, match="windowed session creation requires an advanced storage epoch"):
-        asyncio.run(SessionManager(tmp_path / "old").create_or_recover_operation("window", wire, prepare=prepare))
-    manager = SessionManager(tmp_path / "new")
+        asyncio.run(SessionManager(tmp_path / "new").create_or_recover_operation("window", wire, prepare=prepare))
+    manager = SessionManager(public_home)
     operation = asyncio.run(manager.create_or_recover_operation("window", wire, prepare=prepare))
     try:
         assert operation.opened.store.session_dir.joinpath("new-session-operation.json").is_file()
