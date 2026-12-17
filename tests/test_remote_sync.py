@@ -3651,7 +3651,9 @@ def test_operation_remote_replacement_never_reuses_old_generation(tmp_path, monk
         transport = LocalTransport(remote)
 
     def prepare():
-        return InitialSessionSettings("claude", "haiku", str(tmp_path), "ask")
+        from zeta.core.session_operation.transaction import PreparedInitialSession
+
+        return PreparedInitialSession(InitialSessionSettings("claude", "haiku", str(tmp_path), "ask"))
 
     def fail():
         pytest.fail("retry consulted preparation")

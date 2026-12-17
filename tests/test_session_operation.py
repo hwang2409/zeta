@@ -52,7 +52,7 @@ async def test_exact_retry_ignores_attachment_fields_defaults_and_missing_cwd(tm
     transient = {"mcp_bindings": "private header", "host_commands": "private command"}
     operation_id = "opaque private spelling"
     created = await manager.create_or_recover_operation(
-        operation_id, raw | transient, prepare=lambda: settings(cwd),
+        operation_id, raw | transient, prepare=lambda: transaction.PreparedInitialSession(settings(cwd)),
     )
     try:
         assert not created.duplicate
@@ -91,13 +91,13 @@ async def test_reclassifies_after_preparation_and_discards_loser(tmp_path, winne
         assert release.wait(hang_guard())
         if winner == "error-loser":
             raise ValueError("cwd disappeared")
-        return settings(tmp_path, approval_mode="deny")
+        return transaction.PreparedInitialSession(settings(tmp_path, approval_mode="deny"))
 
     loser = asyncio.create_task(manager.create_or_recover_operation("race", {}, prepare=loser_prepare))
     try:
         assert await asyncio.to_thread(ready.wait, hang_guard())
         winner_params = {"model": "haiku"} if winner == "conflict" else {}
-        first = await manager.create_or_recover_operation("race", winner_params, prepare=lambda: settings(tmp_path))
+        first = await manager.create_or_recover_operation("race", winner_params, prepare=lambda: transaction.PreparedInitialSession(settings(tmp_path)))
         await asyncio.to_thread(first.close)
         release.set()
         if winner == "conflict":
@@ -134,7 +134,7 @@ def test_cap_pending_reader_and_complete_writer(tmp_path):
         candidate = replace(pending.settings, model=pending.settings.model + "m" * (size - cap))
         if size == cap - 1:
             candidate = replace(candidate, model=candidate.model[:-1])
-            created = asyncio.run(manager.create_or_recover_operation("boundary", {}, prepare=lambda candidate=candidate: candidate))
+            created = asyncio.run(manager.create_or_recover_operation("boundary", {}, prepare=lambda candidate=candidate: transaction.PreparedInitialSession(candidate)))
             try:
                 assert (path / operation.OPERATION_FILE).stat().st_size == cap
             finally:
@@ -142,7 +142,7 @@ def test_cap_pending_reader_and_complete_writer(tmp_path):
             manager.delete(ident.session_id)
         else:
             with pytest.raises(operation.SessionOperationSettingsTooLargeError):
-                asyncio.run(manager.create_or_recover_operation("boundary", {}, prepare=lambda candidate=candidate: candidate))
+                asyncio.run(manager.create_or_recover_operation("boundary", {}, prepare=lambda candidate=candidate: transaction.PreparedInitialSession(candidate)))
             assert not path.exists()
     opened = manager.create(provider=initial.provider, model=pending.settings.model, cwd=tmp_path,
                             _session_id=ident.session_id)
@@ -186,7 +186,7 @@ print(legacy.metadata.session_id)
     manager = SessionManager(tmp_path)
     with manager.open(legacy_id).store:
         pass
-    result = asyncio.run(manager.create_or_recover_operation("epoch", {}, prepare=lambda: settings(tmp_path)))
+    result = asyncio.run(manager.create_or_recover_operation("epoch", {}, prepare=lambda: transaction.PreparedInitialSession(settings(tmp_path))))
     result.close()
 
 
@@ -266,7 +266,7 @@ async def test_cancellation_at_publish_and_finalize_steps(tmp_path, monkeypatch,
 
         monkeypatch.setattr(transaction, "atomic_publish_file", complete)
     task = asyncio.create_task(manager.create_or_recover_operation(
-        "cancel", {}, prepare=lambda: settings(tmp_path, session_tree_budget=limits),
+        "cancel", {}, prepare=lambda: transaction.PreparedInitialSession(settings(tmp_path, session_tree_budget=limits)),
     ))
     try:
         assert await asyncio.to_thread(reached.wait, hang_guard())
@@ -319,9 +319,9 @@ else:
             publish(fd, name, data)
         stop()
     transaction.atomic_publish_file = finish
-asyncio.run(manager.create_or_recover_operation("restart", {}, prepare=lambda: InitialSessionSettings(
+asyncio.run(manager.create_or_recover_operation("restart", {}, prepare=lambda: transaction.PreparedInitialSession(InitialSessionSettings(
     "claude", "haiku", cwd, "ask", BudgetLimits(3, 500, 5),
-)))
+))))
 '''
     proc = subprocess.run([sys.executable, "-c", code, str(home), str(tmp_path), step],
                           check=False, capture_output=True, text=True, timeout=hang_guard(20))
@@ -330,7 +330,7 @@ asyncio.run(manager.create_or_recover_operation("restart", {}, prepare=lambda: I
     ident = operation.OperationIdentity.from_wire("restart", {}).session_id
     if step == "move-meta":
         created = asyncio.run(manager.create_or_recover_operation(
-            "restart", {}, prepare=lambda: settings(tmp_path, session_tree_budget=BudgetLimits(3, 500, 5)),
+            "restart", {}, prepare=lambda: transaction.PreparedInitialSession(settings(tmp_path, session_tree_budget=BudgetLimits(3, 500, 5))),
         ))
         try:
             assert not created.duplicate
@@ -363,7 +363,7 @@ asyncio.run(manager.create_or_recover_operation("restart", {}, prepare=lambda: I
 @pytest.mark.parametrize("change", ["unknown", "missing", "bad-state", "bool-budget", "public-mode", "symlink"])
 def test_bad_occupied_artifact_fails_closed(tmp_path, change):
     manager = SessionManager(tmp_path / "home")
-    result = asyncio.run(manager.create_or_recover_operation("corrupt", {}, prepare=lambda: settings(tmp_path)))
+    result = asyncio.run(manager.create_or_recover_operation("corrupt", {}, prepare=lambda: transaction.PreparedInitialSession(settings(tmp_path))))
     try:
         path = manager.sessions_dir / result.generation.session_id / operation.OPERATION_FILE
     finally:
@@ -396,7 +396,7 @@ def test_delete_recreate_and_artifact_only_replacement(tmp_path, monkeypatch):
     from zeta.core import session
 
     manager = SessionManager(tmp_path / "home")
-    first = asyncio.run(manager.create_or_recover_operation("delete-aba", {}, prepare=lambda: settings(tmp_path)))
+    first = asyncio.run(manager.create_or_recover_operation("delete-aba", {}, prepare=lambda: transaction.PreparedInitialSession(settings(tmp_path))))
     ident = first.generation.session_id
     try:
         with pytest.raises(operation.SessionInUseError):
@@ -419,7 +419,7 @@ def test_delete_recreate_and_artifact_only_replacement(tmp_path, monkeypatch):
             manager.delete(ident[:8])
     manager.delete(ident[:8])
     recreated = asyncio.run(manager.create_or_recover_operation(
-        "delete-aba", {}, prepare=lambda: settings(tmp_path, approval_mode="allow"),
+        "delete-aba", {}, prepare=lambda: transaction.PreparedInitialSession(settings(tmp_path, approval_mode="allow")),
         resident=first.opened,
     ))
     try:

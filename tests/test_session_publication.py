@@ -371,3 +371,63 @@ def test_publisher_inventory_requires_policy_for_new_session_writes_and_copies()
     for script, effect in ((ssh._SESSION_INSTALL_SCRIPT, "staging.rename(destination)"),
                            (ssh._SESSION_FETCH_SCRIPT, "archive.add(path")):
         assert script.index("with _publication(home, ident,") < script.index(effect)
+
+
+@pytest.mark.asyncio
+async def test_attempt_submission_is_bounded_and_cancelled_queue_does_not_acquire(tmp_path, monkeypatch):
+    manager = await asyncio.to_thread(sessions.SessionManager, tmp_path)
+    lease = manager._storage_lease
+    stage = asyncio.Event()
+    release = threading.Event()
+    queued = 0
+    acquired = []
+    original = publication.run_owned_thread_call
+    attempt = publication.try_owned_publication_attempt
+
+    async def observe(*args, **kwargs):
+        nonlocal queued
+        queued += 1
+        if queued == 16:
+            stage.set()
+        return await original(*args, **kwargs)
+
+    def acquire(*args, **kwargs):
+        acquired.append(args[2])
+        return attempt(*args, **kwargs)
+
+    monkeypatch.setattr(publication, "run_owned_thread_call", observe)
+    monkeypatch.setattr(publication, "try_owned_publication_attempt", acquire)
+    # Fill the executor with one test-owned blocking job. Publication offloads
+    # queue behind it, so cancellation must skip the real reference/stripe work.
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        loop = asyncio.get_running_loop()
+
+        def occupy():
+            assert release.wait(hang_guard(10))
+
+        held = loop.run_in_executor(pool, occupy)
+        # Route the production owned call through a single-worker executor
+        # without changing how its Future is delivered to the real event loop.
+        def from_pool(executor, fn, *args):
+            return run_in_executor(pool if executor is None else executor, fn, *args)
+
+        run_in_executor = loop.run_in_executor
+        with monkeypatch.context() as patch:
+            patch.setattr(loop, "run_in_executor", from_pool)
+            tasks = [asyncio.create_task(publication.acquire_owned_publication_attempt(
+                tmp_path, lease, _id(n), deadline=hang_guard(10),
+            )) for n in range(40)]
+            try:
+                await asyncio.wait_for(stage.wait(), hang_guard(10))
+                assert queued == 16
+                assert not acquired
+            finally:
+                for task in tasks:
+                    task.cancel()
+                try:
+                    await asyncio.wait_for(asyncio.gather(*tasks, return_exceptions=True), hang_guard(10))
+                finally:
+                    release.set()
+                    await asyncio.wait_for(held, hang_guard(10))
+                await asyncio.wait_for(loop.run_in_executor(pool, lambda: None), hang_guard(10))
+                assert not acquired

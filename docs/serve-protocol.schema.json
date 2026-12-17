@@ -2512,6 +2512,78 @@
       "data_code": null,
       "meaning": "method or negotiated feature is not supported"
     },
+    "new_session_operation_collision": {
+      "code": -32005,
+      "data": {
+        "additionalProperties": false,
+        "properties": {
+          "code": {
+            "const": "new_session_operation_collision"
+          }
+        },
+        "required": [
+          "code"
+        ],
+        "type": "object"
+      },
+      "data_code": "new_session_operation_collision",
+      "meaning": "session ID belongs to another generation"
+    },
+    "new_session_operation_conflict": {
+      "code": -32005,
+      "data": {
+        "additionalProperties": false,
+        "properties": {
+          "code": {
+            "const": "new_session_operation_conflict"
+          }
+        },
+        "required": [
+          "code"
+        ],
+        "type": "object"
+      },
+      "data_code": "new_session_operation_conflict",
+      "meaning": "session operation request differs"
+    },
+    "new_session_operation_in_progress": {
+      "code": -32004,
+      "data": {
+        "additionalProperties": false,
+        "properties": {
+          "code": {
+            "const": "new_session_operation_in_progress"
+          },
+          "retryable": {
+            "const": true
+          }
+        },
+        "required": [
+          "code",
+          "retryable"
+        ],
+        "type": "object"
+      },
+      "data_code": "new_session_operation_in_progress",
+      "meaning": "session operation in progress; retry"
+    },
+    "new_session_operation_settings_too_large": {
+      "code": -32602,
+      "data": {
+        "additionalProperties": false,
+        "properties": {
+          "code": {
+            "const": "new_session_operation_settings_too_large"
+          }
+        },
+        "required": [
+          "code"
+        ],
+        "type": "object"
+      },
+      "data_code": "new_session_operation_settings_too_large",
+      "meaning": "initial session settings exceed the artifact limit"
+    },
     "no_active_session": {
       "code": -32003,
       "data": {
@@ -6630,6 +6702,10 @@
       "implies": [],
       "requires": []
     },
+    "idempotent_new_session_v1": {
+      "implies": [],
+      "requires": []
+    },
     "in_flight_replay": {
       "implies": [],
       "requires": [
@@ -9713,6 +9789,12 @@
               }
             ]
           },
+          "operation_id": {
+            "description": "At most 128 strict UTF-8 bytes.",
+            "maxLength": 128,
+            "minLength": 1,
+            "type": "string"
+          },
           "provider": {
             "anyOf": [
               {
@@ -9731,21 +9813,52 @@
         "type": "object"
       },
       "result": {
-        "properties": {
-          "attached": {
-            "const": "live_turn"
+        "oneOf": [
+          {
+            "not": {
+              "required": [
+                "duplicate"
+              ]
+            },
+            "properties": {
+              "attached": {
+                "const": "live_turn"
+              },
+              "session": {
+                "$ref": "#/$defs/SessionMetadata"
+              },
+              "session_tree_budget": {
+                "$ref": "#/$defs/SessionTreeBudget"
+              }
+            },
+            "required": [
+              "session"
+            ],
+            "type": "object"
           },
-          "session": {
-            "$ref": "#/$defs/SessionMetadata"
-          },
-          "session_tree_budget": {
-            "$ref": "#/$defs/SessionTreeBudget"
+          {
+            "additionalProperties": false,
+            "properties": {
+              "attached": {
+                "const": "live_turn"
+              },
+              "duplicate": {
+                "type": "boolean"
+              },
+              "session": {
+                "$ref": "#/$defs/SessionMetadata"
+              },
+              "session_tree_budget": {
+                "$ref": "#/$defs/SessionTreeBudget"
+              }
+            },
+            "required": [
+              "session",
+              "duplicate"
+            ],
+            "type": "object"
           }
-        },
-        "required": [
-          "session"
-        ],
-        "type": "object"
+        ]
       },
       "since": "1.0"
     },

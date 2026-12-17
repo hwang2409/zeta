@@ -49,11 +49,11 @@ from .session_publication import (
     try_owned_publication_attempt,
 )
 from .session_operation import (
-    OPERATION_FILE, InitialSessionSettings, OperationIdentity, SessionGeneration,
+    OPERATION_FILE, OperationIdentity, SessionGeneration,
     SessionGenerationChangedError, SessionOperationCollisionError, prove_directory, read_operation,
 )
 from .session_operation.transaction import (
-    OpenedOperationSession, check_epoch, create_or_recover, finalize, pin_directory, prove,
+    OpenedOperationSession, PreparedInitialSession, check_epoch, create_or_recover, finalize, pin_directory, prove,
 )
 from .session_files import (
     SessionError,
@@ -253,7 +253,7 @@ class SessionManager(PromptCompositionMixin, SessionPreferenceMixin):
 
     async def create_or_recover_operation(
         self, operation_id: str, params: Mapping[str, object], *,
-        prepare: Callable[[], InitialSessionSettings], resident: OpenedSession | None = None,
+        prepare: Callable[[], PreparedInitialSession], resident: OpenedSession | None = None,
     ) -> OpenedOperationSession:
         """Return a pinned complete generation. Prepare runs off-loop only after absence.
 

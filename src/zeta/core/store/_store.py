@@ -260,8 +260,10 @@ class ConversationStore(
                 _, self.directory_fd = lease.enter_context(
                     session_directory(self.root_dir, self.session_id, lifetime=True)
                 )
+                directory = os.fstat(self.directory_fd)
+                self.directory_identity = (directory.st_dev, directory.st_ino)
                 if _expected_directory is not None and not os.path.samestat(
-                    _expected_directory, os.fstat(self.directory_fd),
+                    _expected_directory, directory,
                 ):
                     from ..session_operation import SessionGenerationChangedError
 

@@ -89,6 +89,8 @@ class SessionPublicationInProgressError(SessionInUseError):
     """Another whole-session transaction owns this publication stripe."""
 
 
+# One permit pool across event loops (including embedded serve). Admission is
+# async: the loop only attempts a nonblocking acquire, then yields for a retry.
 _ATTEMPTS = threading.BoundedSemaphore(16)
 _RETRY_SECONDS = 0.01
 
@@ -185,7 +187,14 @@ async def _handoff_attempt(
 ) -> OwnedPublicationAttempt | None:
     if not _ATTEMPTS.acquire(blocking=False):
         return None
-    call = _one_async_attempt(function)
+    abandoned = threading.Event()
+
+    def try_if_interested() -> OwnedPublicationAttempt | None:
+        if abandoned.is_set():
+            return None  # the executor had not started the acquisition
+        return function()
+
+    call = _one_async_attempt(try_if_interested)
     try:
         worker = asyncio.create_task(call)
     except BaseException:
@@ -197,11 +206,13 @@ async def _handoff_attempt(
         async with timeout:
             return await asyncio.shield(worker)
     except asyncio.CancelledError:
+        abandoned.set()
         worker.add_done_callback(_discard_attempt)
         raise
     except TimeoutError:
         if not timeout.expired():
             raise
+        abandoned.set()
         worker.add_done_callback(_discard_attempt)
         return None
 
@@ -228,8 +239,11 @@ async def run_owned_publication_transaction[T](
     owner = await acquire_owned_publication_attempt(home, lease, session_id, **kwargs)
 
     results: list[T] = []
+    started = False
 
     def transaction() -> T:
+        nonlocal started
+        started = True
         with owner:
             result = body(owner)
             results.append(result)
@@ -245,4 +259,5 @@ async def run_owned_publication_transaction[T](
             await run_must_complete_thread_call(lambda: close_on_cancel(results[0]))
         raise
     finally:
-        owner.close()
+        if not started:
+            owner.close()

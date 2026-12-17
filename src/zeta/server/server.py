@@ -1418,6 +1418,10 @@ class _Client:
             StorageFeature.NOTIFICATION_CONTEXT_TERMINAL_ASSOCIATION,
         ):
             offered.discard("notification_context_terminal_association_v1")
+        if not feature_enabled(
+            self.server.manager.observed_storage_epoch, StorageFeature.IDEMPOTENT_NEW_SESSION,
+        ):
+            offered.discard("idempotent_new_session_v1")
         accepted = negotiated_features(offered)
         role = params.get("role", "controller")
         if role == "controller" and self.max_role == "observer":

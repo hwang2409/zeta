@@ -1524,6 +1524,30 @@ STRUCTURED_ERROR_FIXTURES = (
         b'{"jsonrpc":"2.0","id":7,"error":{"code":-32007,"message":"result exceeds frame limit","data":{"code":"result_too_large"}}}\n',
     ),
     (
+        ErrorDescriptor.NEW_SESSION_OPERATION_CONFLICT,
+        "session operation request differs",
+        None,
+        b'{"jsonrpc":"2.0","id":7,"error":{"code":-32005,"message":"session operation request differs","data":{"code":"new_session_operation_conflict"}}}\n',
+    ),
+    (
+        ErrorDescriptor.NEW_SESSION_OPERATION_COLLISION,
+        "session ID belongs to another generation",
+        None,
+        b'{"jsonrpc":"2.0","id":7,"error":{"code":-32005,"message":"session ID belongs to another generation","data":{"code":"new_session_operation_collision"}}}\n',
+    ),
+    (
+        ErrorDescriptor.NEW_SESSION_OPERATION_IN_PROGRESS,
+        "session operation in progress; retry",
+        {'retryable': True},
+        b'{"jsonrpc":"2.0","id":7,"error":{"code":-32004,"message":"session operation in progress; retry","data":{"code":"new_session_operation_in_progress","retryable":true}}}\n',
+    ),
+    (
+        ErrorDescriptor.NEW_SESSION_OPERATION_SETTINGS_TOO_LARGE,
+        "initial session settings exceed the artifact limit",
+        None,
+        b'{"jsonrpc":"2.0","id":7,"error":{"code":-32602,"message":"initial session settings exceed the artifact limit","data":{"code":"new_session_operation_settings_too_large"}}}\n',
+    ),
+    (
         ErrorDescriptor.RESOURCE_BUSY,
         "another process is writing this resource",
         None,
