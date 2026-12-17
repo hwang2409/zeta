@@ -286,13 +286,19 @@ def test_directory_deleted_before_lease_acquisition_stays_deleted(tmp_path, monk
 
 
 def test_resume_racing_delete_never_recreates_directory(tmp_path, monkeypatch):
+    from zeta.core.session_publication import SessionPublicationInProgressError
+
     manager, sid = closed_session(tmp_path)
 
     def delete_before_store_open(*args, **kwargs):
-        manager.delete(sid)
+        with pytest.raises(SessionPublicationInProgressError):
+            manager.delete(sid)
         return ConversationStore(*args, **kwargs)
 
     monkeypatch.setattr(session_module, "ConversationStore", delete_before_store_open)
+    with manager.open(sid).store, pytest.raises(SessionInUseError):
+        manager.delete(sid)
+    manager.delete(sid)
     with pytest.raises(SessionError):
         manager.open(sid)
     assert not (manager.sessions_dir / sid).exists()

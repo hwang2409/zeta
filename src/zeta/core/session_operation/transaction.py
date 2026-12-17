@@ -71,7 +71,7 @@ def pin_directory(manager, session_id):
 
 
 def prove(manager, session_id, fd, expected):
-    prove_directory(manager.sessions_dir / session_id, fd)
+    prove_directory(manager.sessions_dir, session_id, fd)
     current, artifact = read_operation(session_id, fd)
     if current != expected:
         raise SessionGenerationChangedError("session operation generation changed; retry")

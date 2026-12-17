@@ -22,7 +22,7 @@ from typing import IO, Mapping
 
 from ..locking import execution_lock
 from ..skills import SkillCatalog
-from ..storage_format import StorageFeature, advance, feature_enabled, mapping_mutations, open_writer, release_later
+from ..storage_format import advance, mapping_mutations, open_writer, release_later
 from ..skills.agent_catalog import AgentCatalog
 from .checkpoints import ConversationIntegrityError, load_session_json
 from .project_context import associate_project_discovery, discover_project
@@ -539,9 +539,6 @@ class SessionManager(PromptCompositionMixin, SessionPreferenceMixin):
                 )
             return OpenedSession(metadata, store)
 
-        if not feature_enabled(self.observed_storage_epoch, StorageFeature.IDEMPOTENT_NEW_SESSION):
-            with reference_publication(self.home, self._storage_lease, referenced_ids=(session_id,)) as authority:
-                return self._open_with_authority(session_id, authority)
         with owned_publication_attempt(self.home, self._storage_lease, session_id) as attempt:
             return self._open_with_authority(session_id, attempt.reference(self.home, session_id))
 
@@ -1196,7 +1193,7 @@ class SessionManager(PromptCompositionMixin, SessionPreferenceMixin):
                         raise SessionInUseError(
                             "session is currently open or in use"
                         ) from exc
-                    prove_directory(self.sessions_dir / full_id, session_fd)
+                    prove_directory(self.sessions_dir, full_id, session_fd)
                     # fd-based rmtree unlinks nested symlinks without following them.
                     shutil.rmtree(full_id, dir_fd=root_fd)
                     os.fsync(root_fd)

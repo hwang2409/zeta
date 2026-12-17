@@ -12,7 +12,7 @@ from pathlib import Path
 
 from ...protocol import MAX_FRAME_BYTES
 from ...storage_format import ACCEPTED_KEY_SETS
-from ..session_files import SessionError, SessionInUseError
+from ..session_files import SessionError, SessionInUseError, session_root
 from ..session_tree_budget import BudgetLimits
 
 OPERATION_FILE = "new-session-operation.json"
@@ -184,10 +184,12 @@ def read_operation(session_id: str, fd: int) -> tuple[SessionGeneration, Operati
     )
 
 
-def prove_directory(path: Path, fd: int) -> None:
+def prove_directory(root: Path, session_id: str, fd: int) -> None:
     try:
-        if os.path.samestat(path.lstat(), os.fstat(fd)):
-            return
+        with session_root(root) as root_fd:
+            entry = os.stat(session_id, dir_fd=root_fd, follow_symlinks=False)
+            if os.path.samestat(entry, os.fstat(fd)):
+                return
     except FileNotFoundError:
         pass
     raise SessionGenerationChangedError("session generation changed; retry")

@@ -275,7 +275,7 @@ def _create_fork_session(
     cut: int,
     fork_id: str,
     attempt: OwnedPublicationAttempt,
-) -> str:
+) -> os.stat_result:
     note = _attention_fork_note(record)
 
     def populate(fork: OpenedSession) -> None:
@@ -344,11 +344,13 @@ def _create_fork_session(
             )
     except BaseException:
         if fork is not None:
+            claimed = os.fstat(fork.store.directory_fd)
             fork.store.close()
-            manager._discard_claimed_session(fork_id, attempt)
+            manager._discard_claimed_session(fork_id, attempt, claimed)
         raise
+    claimed = os.fstat(fork.store.directory_fd)
     fork.store.close()
-    return fork_id
+    return claimed
 
 
 def _prepare_discussion_fork(
@@ -402,7 +404,7 @@ def _prepare_discussion_fork(
                     raise ValueError("source changed during fork allocation")
             finally:
                 reopened.store.close()
-            _create_fork_session(
+            claimed = _create_fork_session(
                 manager=manager, source_metadata=source_metadata, record=record,
                 branch=branch, cut=cut, fork_id=fork_id, attempt=attempt,
             )
@@ -414,7 +416,7 @@ def _prepare_discussion_fork(
                 except (OSError, TypeError, ValueError):
                     bound = False
                 if not bound:
-                    manager._discard_claimed_session(fork_id, attempt)
+                    manager._discard_claimed_session(fork_id, attempt, claimed)
                     raise
             return fork_id
 

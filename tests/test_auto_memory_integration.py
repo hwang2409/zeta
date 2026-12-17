@@ -516,7 +516,7 @@ async def test_attention_fork_composition_cannot_write_project_memory(
         why="Choose a direction.",
     )
     fork_id = await asyncio.to_thread(lambda: create_discussion_fork(home, original.store.session_id, record.id))
-    fork = manager.open(fork_id)
+    fork = (await asyncio.to_thread(manager.open, fork_id))
 
     def backend_builder(provider: str, model: str | None, **kwargs: object):
         del provider, kwargs
@@ -636,7 +636,7 @@ async def test_attention_fork_runtime_does_not_enter_project_transcript_index(
     finally:
         await normal.loop.close()
 
-    fork = manager.open(fork_id)
+    fork = (await asyncio.to_thread(manager.open, fork_id))
     discussion = await asyncio.to_thread(
         composition_for, fork, "forkonlyindexcanary"
     )
