@@ -3542,6 +3542,7 @@ def _wait_terminals(env: _CaptureEnv, count: int) -> None:
         with closing(sqlite3.connect(database_path(env.home))) as db:
             if db.execute("SELECT COUNT(*) FROM capture_terminals").fetchone()[0] >= count:
                 return
+        # test-contract: latency a durable row written by the receiver has no client readiness event, so poll
         time.sleep(0.02)
 
 

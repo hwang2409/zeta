@@ -57,6 +57,7 @@ def settle(home: Path, owner: CaptureOwner, handle: CaptureHandle, timeout: floa
             return Settled(status, outcome.attempt_id, row[0].removeprefix("v2:"), row[1])
         if status is not None:
             return Settled(status, outcome.attempt_id)
+        # test-contract: latency a durable row written by the receiver has no client readiness event, so poll
         time.sleep(0.01)
     raise AssertionError(f"capture {outcome.attempt_id} has no durable terminal")
 

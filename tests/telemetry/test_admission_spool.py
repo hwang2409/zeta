@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import sqlite3
 import threading
-import time
 from contextlib import closing
 from pathlib import Path
 
@@ -43,13 +42,10 @@ def _terminals(home: Path) -> list[tuple[str, str]]:
 
 
 def _admission_idle(server: capture.CaptureServer) -> bool:
-    deadline = time.monotonic() + hang_guard()
     admission = server._admission
-    while time.monotonic() < deadline:
-        if (admission.credits, admission.admitted, admission.reserved) == (0, 0, 0):
-            return True
-        time.sleep(0.01)
-    return False
+    with server._ingress:
+        return server._ingress.wait_for(
+            lambda: (admission.credits, admission.admitted, admission.reserved) == (0, 0, 0), hang_guard())
 
 
 @pytest.mark.platform
@@ -107,10 +103,8 @@ def test_worker_that_cannot_restart_fails_queued_and_uploading_captures_once(
         monkeypatch.setattr(capture, "CaptureWorker", Unstartable)
         env.server._worker.process.kill()
         killed.set()
-        deadline = time.monotonic() + hang_guard()
-        while env.server._worker_state != "failed" and time.monotonic() < deadline:
-            time.sleep(0.01)
-        assert env.server._worker_state == "failed"
+        with env.server._ingress:
+            assert env.server._ingress.wait_for(lambda: env.server._worker_state == "failed", hang_guard())
         body.resume.set()
         # Each admitted capture ends once, with a receiver-written terminal.
         assert transforming.wait(hang_guard()).status == "connection_lost"

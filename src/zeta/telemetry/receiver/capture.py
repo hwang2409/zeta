@@ -842,6 +842,7 @@ class CaptureServer:
                         self._admission.worker_failed = True
                         failed = list(self._pending)
                         self._pending.clear()
+                        self._ingress.notify_all()
                     elif self._worker_state != "ready" or not self._pending:
                         self._ingress.wait(timeout=0.05 if self._worker_state != "ready" else 0.25)
                         continue
