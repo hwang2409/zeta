@@ -315,6 +315,7 @@ def test_publisher_inventory_requires_policy_for_new_session_writes_and_copies()
         ("core/session.py", "_delete_generation", "rmtree"): "owned delete and cleanup",
         ("core/store/_store.py", "__init__", "child_directory"): "private staging or nested agent store",
         ("core/checkpoints/workspace.py", "__init__", "child_directory"): "existing directory",
+        ("core/session_operation/transaction.py", "transaction", "create"): "owned deterministic claim",
         ("attention_forks.py", "_create_fork_session", "create"): "borrow fork and source owner",
         ("attention_replies.py", "_try_send_journal", "replace"): "attention record only",
 

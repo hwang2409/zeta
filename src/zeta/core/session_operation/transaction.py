@@ -1,0 +1,229 @@
+"""The operation transaction behind SessionManager's create and open seams."""
+
+from __future__ import annotations
+
+import asyncio
+import fcntl
+import os
+from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass, replace
+from typing import TYPE_CHECKING
+
+from ...storage_format import StorageFeature, feature_enabled
+from ..session_execution import RUNTIME_LEASE_NAME, execution_owner_state
+from ..session_files import (
+    SessionError,
+    atomic_publish_file,
+    child_directory,
+    open_session_file,
+    session_root,
+)
+from ..session_metadata import OpenedSession
+from ..session_publication import run_owned_publication_transaction
+from ..session_tree_budget import SessionTreeBudget
+from . import (
+    OPERATION_FILE,
+    OperationArtifact,
+    SessionGeneration,
+    SessionGenerationChangedError,
+    SessionOperationCollisionError,
+    SessionOperationConflictError,
+    _decode_operation,
+    prove_directory,
+    read_operation,
+)
+
+if TYPE_CHECKING:
+    from ..session import SessionManager
+
+GENERATION_RECLASSIFY_LIMIT = 3
+
+
+@dataclass(frozen=True, slots=True)
+class OpenedOperationSession:
+    opened: OpenedSession
+    generation: SessionGeneration
+    duplicate: bool
+    _owned: bool
+
+    def close(self) -> None:
+        if self._owned:
+            self.opened.store.close()
+
+
+def check_epoch(manager: SessionManager) -> None:
+    if not feature_enabled(manager.observed_storage_epoch, StorageFeature.IDEMPOTENT_NEW_SESSION):
+        raise SessionError("idempotent session creation requires an advanced storage epoch")
+
+
+@contextmanager
+def pin_directory(manager, session_id):
+    """Pin without taking lifetime rank; absence means ENOENT, not an unsafe entry."""
+    with ExitStack() as stack:
+        try:
+            root = stack.enter_context(session_root(manager.sessions_dir))
+            fd = stack.enter_context(child_directory(root, session_id))
+        except FileNotFoundError:
+            fd = None
+        except OSError as exc:
+            raise SessionError("session directory is unsafe or unavailable") from exc
+        yield fd
+
+
+def prove(manager, session_id, fd, expected):
+    prove_directory(manager.sessions_dir / session_id, fd)
+    current, artifact = read_operation(session_id, fd)
+    if current != expected:
+        raise SessionGenerationChangedError("session operation generation changed; retry")
+    return artifact
+
+
+def finalize(manager, opened, expected):
+    """One durable pending -> complete transition; complete never reapplies settings."""
+    session_id = expected.session_id
+    store = opened.store
+    fd = store.directory_fd
+    artifact = prove(manager, session_id, fd, expected)
+    assert artifact is not None
+    check_epoch(manager)
+    if artifact.identity.session_id != session_id:
+        raise SessionOperationCollisionError("session operation does not own this ID")
+    with session_root(manager.sessions_dir) as root_fd:
+        os.fsync(root_fd)
+    if artifact.state == "complete":
+        # A previous publisher may have died after replace and before fsync.
+        os.fsync(fd)
+        prove(manager, session_id, fd, expected)
+        return opened, expected
+
+    settings = artifact.settings
+    complete = replace(artifact, state="complete")
+    complete_bytes = complete.encode()
+    with store.execution_lease.serialize_mutation():
+        with manager._metadata_lock(session_id) as meta_fd:
+            assert meta_fd is not None
+            if not os.path.samestat(os.fstat(fd), os.fstat(meta_fd)):
+                raise SessionGenerationChangedError("session metadata generation changed; retry")
+            metadata = manager._read(session_id, directory_fd=meta_fd)
+            if (metadata.provider, metadata.model, metadata.cwd) != (
+                settings.provider, settings.model, settings.cwd,
+            ) or metadata.approval_mode not in (None, settings.approval_mode):
+                raise SessionOperationCollisionError("pending initial session settings differ")
+            if metadata.approval_mode is None:
+                metadata.approval_mode = settings.approval_mode
+                manager._write_unlocked(metadata, directory_fd=meta_fd)
+        metadata._execution_lease = store.execution_lease
+        SessionTreeBudget(manager.home, session_id, store.execution_lease.epoch)._initialize(
+            settings.session_tree_budget, pinned=(manager.observed_storage_epoch, fd),
+        )
+        prove(manager, session_id, fd, expected)
+        atomic_publish_file(fd, OPERATION_FILE, complete_bytes)
+        generation, saved = read_operation(session_id, fd)
+        if saved != complete:
+            raise SessionGenerationChangedError("session operation generation changed; retry")
+        prove(manager, session_id, fd, generation)
+    return OpenedSession(metadata, store), generation
+
+
+async def create_or_recover(manager, identity, prepare, resident):
+    check_epoch(manager)
+    session_id = identity.session_id
+    prepared = None
+
+    def transaction(attempt):
+        authority = attempt.reference(manager.home, session_id)
+        with pin_directory(manager, session_id) as fd:
+            if fd is not None:
+                generation, artifact = read_operation(session_id, fd)
+                if artifact is not None and artifact.identity.operation_digest != identity.operation_digest:
+                    raise SessionOperationCollisionError("session ID belongs to another operation")
+                try:
+                    metadata = manager._read(session_id, directory_fd=fd)
+                except SessionError:
+                    if not _incomplete(manager, session_id, fd, attempt, artifact,
+                                       discard=prepared is not None):
+                        raise
+                else:
+                    if metadata.session_id != session_id or artifact is None:
+                        raise SessionOperationCollisionError("session ID belongs to another generation")
+                    if artifact.identity != identity:
+                        raise SessionOperationConflictError("session operation request differs")
+                    borrowed = resident is not None and resident.store.directory_fd >= 0 and os.path.samestat(
+                        os.fstat(resident.store.directory_fd), os.fstat(fd),
+                    )
+                    if borrowed:
+                        opened, generation = finalize(manager, resident, generation)
+                    else:
+                        opened, generation = manager._open_published(session_id, fd, authority, generation)
+                    return OpenedOperationSession(opened, generation, True, not borrowed)
+        if prepared is None:
+            return None
+        artifact, pending = prepared
+        settings = artifact.settings
+        opened = manager.create(
+            provider=settings.provider, model=settings.model, cwd=settings.cwd,
+            _session_id=session_id, _publication_attempt=attempt, _pending_operation=pending,
+        )
+        try:
+            generation, saved = read_operation(session_id, opened.store.directory_fd)
+            if saved != artifact:
+                raise SessionGenerationChangedError("session operation generation changed; retry")
+            opened, generation = finalize(manager, opened, generation)
+            return OpenedOperationSession(opened, generation, False, True)
+        except BaseException:
+            opened.store.close()
+            raise
+
+    async def classify():
+        for index in range(GENERATION_RECLASSIFY_LIMIT):
+            try:
+                return await run_owned_publication_transaction(
+                    manager.home, manager._storage_lease, session_id, body=transaction,
+                    close_on_cancel=lambda result: result.close() if result is not None else None,
+                )
+            except SessionGenerationChangedError:
+                if index == GENERATION_RECLASSIFY_LIMIT - 1:
+                    raise
+
+    result = await classify()
+    if result is not None:
+        return result
+    error = None
+    try:
+        settings = await asyncio.to_thread(prepare)
+        artifact = OperationArtifact(identity, settings, "pending")
+        pending = artifact.encode()
+        # The complete literal occupies one extra byte; reserve it before mutation.
+        replace(artifact, state="complete").encode()
+        _decode_operation(pending)
+        prepared = artifact, pending
+    except Exception as exc:  # noqa: BLE001 - only re-raise if the durable path is still absent
+        error = exc
+    result = await classify()
+    if result is not None:
+        return result
+    assert error is not None
+    raise error
+
+
+def _incomplete(manager, session_id, fd, attempt, artifact, *, discard):
+    """Remove only a dead claim whose metadata was never published."""
+    names = set(os.listdir(fd))
+    if "meta.json" in names or (artifact is not None and artifact.state != "pending"):
+        return False
+    if names and "runtime.lease" not in names:
+        return False
+    if execution_owner_state(fd) is not None:
+        return False
+    if not discard:
+        return True
+    lease_fd = open_session_file(fd, RUNTIME_LEASE_NAME, os.O_RDWR | os.O_CREAT)
+    try:
+        try:
+            fcntl.flock(lease_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return False
+        manager._delete_generation(session_id, attempt, expected=os.fstat(fd))
+        return True
+    finally:
+        os.close(lease_fd)

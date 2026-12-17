@@ -2429,3 +2429,32 @@ def test_empty_reserved_child_slot_does_not_keep_an_old_root(tmp_path, crash):
         planner = _planner(stack, tmp_path, lease, now_ns=time.time_ns)
         _, reasons = _run_sweep(planner)
     assert reasons[root] == (True, None)
+
+
+@pytest.mark.platform
+def test_operation_artifact_follows_session_into_retention(tmp_path):
+    import asyncio
+
+    from zeta.core.session_files import SessionReferenceUnavailable
+    from zeta.core.session_operation import InitialSessionSettings
+
+    home = tmp_path / "home"
+    manager = SessionManager(home)
+
+    def prepare():
+        return InitialSessionSettings("claude", "sonnet", str(tmp_path), "ask")
+
+    operation = asyncio.run(manager.create_or_recover_operation("retention", {}, prepare=prepare))
+    ident = operation.generation.session_id
+    try:
+        artifact = manager.sessions_dir / ident / "new-session-operation.json"
+        saved = artifact.read_bytes()
+    finally:
+        operation.close()
+    with ExitStack() as stack, open_writer(home) as lease:
+        _arm_and_quarantine(home, stack, ident, lease)
+        assert not artifact.exists()
+        quarantined = list((home / "session-trash").rglob("new-session-operation.json"))
+        assert len(quarantined) == 1 and quarantined[0].read_bytes() == saved
+        with pytest.raises(SessionReferenceUnavailable):
+            asyncio.run(manager.create_or_recover_operation("retention", {}, prepare=prepare))

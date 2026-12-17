@@ -28,6 +28,7 @@ from zeta.context_eviction.receipt_constructors import (
 )
 from zeta.core.checkpoints import ConversationEntry
 from zeta.core.hooks import _parse_hooks
+from zeta.core.session_operation import _canonical, _decode_operation
 from zeta.core.store import ConversationStore
 from zeta.core.store._approval_display import (
     validated_approval_display,
@@ -1567,6 +1568,16 @@ def test_strict_production_validators_are_bound_to_registry(
             frozenset(
                 {"id", "created_at", "target_project", "publication", "envelope"}
             ),
+        ),
+        ShapeCase(
+            "zeta.new_session_operation_v1",
+            lambda row: _decode_operation(_canonical(row)),
+            {"version": 1, "operation_digest": "a" * 64, "request_identity_digest": "b" * 64,
+             "initial_settings": {"provider": "claude", "model": "model", "cwd": "/path",
+                                  "approval_mode": "ask", "session_tree_budget": None},
+             "initial_settings_state": "pending"},
+            frozenset({"version", "operation_digest", "request_identity_digest",
+                       "initial_settings", "initial_settings_state"}),
         ),
         ShapeCase(
             "sent_message_ledger.v2_root",
