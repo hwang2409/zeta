@@ -296,8 +296,11 @@ async def deny(client, request_id, params, controller):
 async def abort(client, request_id, params, controller):
     if controller.runtime.opened is None:
         raise ProtocolError(ErrorDescriptor.INTERNAL_ERROR, "server has no active session")
+    scope, expected_delivery_id = abort_scope.parse_abort_request(
+        params, client.features
+    )
     return await controller.control.abort(
-        abort_scope.parse_abort_scope(params, client.features), use=controller
+        scope, expected_delivery_id=expected_delivery_id, use=controller
     )
 
 

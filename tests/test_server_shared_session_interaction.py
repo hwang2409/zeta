@@ -524,6 +524,54 @@ async def test_shared_delivery_and_abort_run_on_one_turn(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_matching_conditional_abort_shares_a_settling_abort(tmp_path, monkeypatch):
+    backend = GatedBackend([([HOLD], [])])
+    extra = ("approval_reconnect", "delivery_id", "abort_expected_delivery")
+    async with shared(tmp_path, backend=backend, owner_extra=extra) as (server, owner, owner_peer, client, _, sid, _):
+        assert "result" in await client.request(2, JOIN, {"session_id": sid})
+        control = server.controllers.session_of(owner_peer).control
+        sent = await owner.request(3, "send", {"session_id": sid, "text": "a", "delivery_id": "A"})
+        assert sent["result"]["accepted"]
+        await await_or_fail(backend.held[0].wait(), what="turn A reaches the provider")
+
+        notify, original_abort = control._notify, control.abort
+        settling, release, conditional = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        aborted_events = []
+
+        async def hold_turn_aborted(event, *args, **kwargs):
+            if event == "turn_aborted":
+                aborted_events.append(event)
+                settling.set()
+                await await_or_fail(release.wait(), what="release the settling abort")
+            return await notify(event, *args, **kwargs)
+
+        async def observe_abort(scope, **kwargs):
+            if kwargs.get("expected_delivery_id") is not None:
+                conditional.set()
+            return await original_abort(scope, **kwargs)
+
+        # test-contract: seam hold the first abort after its turn task is done, before it resolves.
+        monkeypatch.setattr(control, "_notify", hold_turn_aborted)
+        monkeypatch.setattr(control, "abort", observe_abort)
+        try:
+            await client.send(4, "abort", {"scope": "foreground"})
+            await await_or_fail(settling.wait(), what="unconditional abort settles its turn")
+            assert control._turn_task is None or control._turn_task.done()
+            await owner.send(4, "abort", {"scope": "foreground", "expected_delivery_id": "A"})
+            await await_or_fail(conditional.wait(), what="conditional abort reaches the shared claim")
+            release.set()
+            for rpc in (client, owner):
+                assert (await rpc.response(4))["result"] == {"aborted": True}
+            await owner.event("turn_aborted")
+            assert aborted_events == ["turn_aborted"]
+            assert len([frame for frame in owner.wire_received if frame.get("params", {}).get("event") == "turn_aborted"]) == 1
+        finally:
+            release.set()
+            for gate in backend.gates:
+                gate.set()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("winner", ["approve", "deny", "abort"])
 async def test_shared_approval_has_one_winner_and_transfers_the_request_hold(tmp_path, monkeypatch, winner):
     backend = GatedBackend([([HOLD], [])])

@@ -1958,6 +1958,8 @@ or digit, and otherwise contains
 only letters, digits, `.`, `_`, `:`, or `-`. A client should derive a stable ID
 from the inbound item that caused the request and reuse it after an uncertain
 transport outcome.
+With `abort_expected_delivery`, `abort` can name the ID to stop only the turn
+that delivery started (see [conditional abort](#conditional-abort)).
 
 The append-only session log retains every accepted ID. In memory, the server
 retains full details for the 1,000 most recent accepted IDs and a compact
@@ -2432,6 +2434,68 @@ event is emitted.
 
 ```json
 {"jsonrpc":"2.0","id":8,"result":{"aborted":true}}
+```
+
+#### Conditional abort
+
+Available only with the negotiated `abort_expected_delivery` feature, which
+requires `delivery_id`. Params: optional `expected_delivery_id`, a string with
+the [client delivery ID](#client-delivery-ids-delivery_id-feature) grammar. It names the client delivery whose turn the host means to stop. Sending
+the field without the negotiated feature, or with a value that is not a valid
+delivery id, returns `-32602`. It composes with either `scope`. An abort
+without the field keeps the behavior above.
+
+A turn belongs to the delivery ids whose input started it:
+
+| turn source | owners |
+| --- | --- |
+| `send` or `send_images` with `delivery_id` | that id |
+| `send` or `send_images` without `delivery_id` | none |
+| steering continuation after a completed turn | every queued steer id at its start |
+| notification wake | none |
+| approval resume of a pending tool | none |
+
+The continuation owner set can include server-generated ids of steers sent
+without a `delivery_id`; a host never names those, so they never match. A steer
+accepted into a running turn does not change that turn's owners. Ownership by
+steer ids applies only to a continuation that starts after a completed turn:
+after a foreground abort, kept steering joins the next started turn and does
+not own it. To drop queued steering, use `clear_steering`. A host that stops a
+turn after an approval resume uses an abort without the condition.
+
+The ownership check and the cancel are one step with respect to turn start and
+turn end: no other turn can start or replace the current one between them. A
+matching conditional abort and a concurrent abort of the same turn share one
+result and one `turn_aborted` event. Ownership lives in memory only; after a
+server restart no turn runs.
+
+When the condition matches, the result is the same as an unconditioned abort.
+When it does not match, nothing is canceled, no `turn_aborted` event is
+emitted, and the result is `{"aborted": false, "skipped": <reason>}`. The
+closed reason set:
+
+- `no_turn`: no foreground turn runs (idle, or the turn already ended).
+- `other_turn`: a turn runs, but the named delivery did not start it (for
+  example a notification wake, an approval resume, a later `send`, or a turn the
+  named steer did not start).
+
+A skipped abort needs no retry: the named input is not in the current turn.
+Use `delivery_status` for the delivery's own state. A `send` starts its turn
+before it returns, so wait for its acknowledgement before a conditional abort
+meant for that turn; an earlier abort returns `no_turn` or `other_turn`.
+Participants of a shared session send `abort` to one session controller, so
+they see the same owners; each connection negotiates the feature itself.
+
+```json
+{"jsonrpc":"2.0","id":9,"method":"abort","params":{"scope":"foreground","expected_delivery_id":"chat-42"}}
+```
+
+```json
+{"jsonrpc":"2.0","id":9,"result":{"aborted":false,"skipped":"other_turn"}}
+```
+
+```json
+{"jsonrpc":"2.0","id":10,"result":{"aborted":false,"skipped":"no_turn"}}
 ```
 
 ### `clear_steering`
@@ -4652,6 +4716,7 @@ negotiate a feature sees the behavior from before the feature existed.
 | `send_host_context` | none | none | `send` accepts `host_context`, bounded host data stored with that user message and framed for the model as data; `steer` and `send_images` reject it |
 | `delivery_tool_policy_v1` | none | none | enforces [delivery-scoped tool narrowing](#delivery-scoped-tool-policy) and enables its bounded result, status, event, and history projections |
 | `delivery_id` | none | none | `send` and `steer` accept durable idempotency IDs; with `send_images_delivery_id`, `send_images` does too; adds `delivery_status`; with `session_history_fidelity`, also the `delivery_status` event |
+| `abort_expected_delivery` | `delivery_id` | none | `abort` accepts `expected_delivery_id` and stops only a turn that delivery started; otherwise it returns `skipped: "no_turn" \| "other_turn"` (see [conditional abort](#conditional-abort)) |
 | `serve_observers` | none | none | `hello` accepts `role: "observer"` for a read-only connection (see "read-only observers"); observers use the same `list_sessions` catalog projection as controllers |
 | `approval_history` | none | none | advertises that `session_history` includes durable `approval_request` and `approval_end` rows; no rows then means the session had no approvals, and a failed decision or history write marks approval persistence unhealthy. it changes no output |
 | `approval_reconnect` | none | none | keeps pending approvals for the configured grace after controller loss, replays them after a reclaiming controller's `hello`, and adds the bounded live status fields described above |
