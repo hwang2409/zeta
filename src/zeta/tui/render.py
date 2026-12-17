@@ -15,6 +15,8 @@ from rich.panel import Panel
 from rich.syntax import Syntax
 from rich.text import Text
 
+from ..core.delivery_tool_policy import parse_policy_summary
+from ..core.session_tree_budget import BudgetError, parse_crossing
 from ..memory.safety import redact_secrets
 from ..protocol.types import (
     ErrorInfo,
@@ -512,11 +514,16 @@ def _compact_notification_text(value: str, limit: int) -> str:
 # Every stream event is owned by scrollback, another TUI component, or is hidden
 # by design. Keep this exhaustive when adding a StreamEventType member.
 BACKGROUND_EVENTS_RENDERED_IMMEDIATELY = frozenset({
+    StreamEventType.NOTIFICATION_CONTEXT_CLAIMED,
+    StreamEventType.SESSION_TREE_BUDGET_CHANGED,
     StreamEventType.ERROR,
     StreamEventType.CONFIG_CHANGED,
     StreamEventType.CHILD_MESSAGE_DELIVERED,
 })
 STREAM_EVENTS_RENDERED = frozenset({
+    StreamEventType.NOTIFICATION_CONTEXT_CLAIMED,
+    StreamEventType.DELIVERY_TOOL_POLICY_CHANGED,
+    StreamEventType.SESSION_TREE_BUDGET_CHANGED,
     StreamEventType.SESSION_SETTINGS_CHANGED,
     StreamEventType.MESSAGE_END,
     StreamEventType.RETRY,
@@ -586,6 +593,9 @@ EVENT_ROWS: dict[StreamEventType, EventRow | Callable[[StreamEvent, bool], Event
     StreamEventType.MESSAGE_END: _message_end_row,
     StreamEventType.TURN_END: _turn_end_row,
     StreamEventType.ERROR: _error_row,
+    StreamEventType.NOTIFICATION_CONTEXT_CLAIMED: EventRow.ECHO,
+    StreamEventType.DELIVERY_TOOL_POLICY_CHANGED: EventRow.NOTICE,
+    StreamEventType.SESSION_TREE_BUDGET_CHANGED: EventRow.NOTICE,
     StreamEventType.RETRY: _retry_row,
     StreamEventType.AGENT_NOTIFICATION: _notification_row,
     # the deferred `[zeta] skill refresh` harness row
@@ -832,6 +842,26 @@ def render_event(
     Text deltas return None. The app owns their newline buffer and status bar.
     """
 
+    if event.type is StreamEventType.NOTIFICATION_CONTEXT_CLAIMED:
+        first, *rest = event.data["items"]
+        work = first["work"]
+        kind = "child" if work["kind"] == "child_run" else "task"
+        suffix = f" · {len(rest)} more" if rest else ""
+        return Text(
+            f"notification context claimed · {kind} {work['id'][:48]} · {first['correlation_key'][:48]}{suffix}",
+            style=theme.DIM,
+        )
+    if event.type is StreamEventType.DELIVERY_TOOL_POLICY_CHANGED:
+        label = delivery_policy_label(event.data)
+        return Text(label, style=theme.WARNING) if label else None
+    if event.type is StreamEventType.SESSION_TREE_BUDGET_CHANGED:
+        try:
+            crossing, snapshot = parse_crossing(event.data)
+        except BudgetError:
+            return None
+        if crossing.transition == "warning":
+            return Text(f"root budget warning: {crossing.metric} reached {snapshot.warning_percent}%", style=theme.WARNING)
+        return Text(f"root budget exhausted: {crossing.metric} ({crossing.source.session_id})", style=theme.ERROR)
     if event.type is StreamEventType.MESSAGE_END and event.data.get("truncated"):
         dropped = event.data.get("dropped_tool_calls")
         if type(dropped) is int and dropped:
@@ -963,6 +993,13 @@ def display_state(state: str) -> str:
     )
 
 
+def delivery_policy_label(value: object, *, prefix: str = "policy") -> str:
+    summary = parse_policy_summary(value)
+    if summary is None:
+        return ""
+    return f"{prefix}: tools {summary['tools']}, approval {summary['approval_mode']}"
+
+
 def format_status(
     provider: str,
     model: str,
@@ -994,6 +1031,8 @@ def format_status(
     approval_mode: str | None = None,
     cwd: str | Path | None = None,
     parent_state: str | None = None,
+    budget_label: str = "",
+    delivery_tool_policy: object = None,
 ) -> Text:
     """Format the compact status bar shown below the composer.
 
@@ -1045,6 +1084,9 @@ def format_status(
             )
             if part
         )
+    policy_prefix = "root policy" if parent_state is not None else "policy"
+    policy_label = delivery_policy_label(delivery_tool_policy, prefix=policy_prefix)
+    compact_policy = policy_prefix if policy_label else ""
     model_segment: str | None = None
     # ask is the default mode; any other mode stays visible as a warning.
     approval_segment = approval_mode if approval_mode != "ask" else None
@@ -1083,6 +1125,10 @@ def format_status(
             segments.append(cwd_segment)
         if state_segment:
             segments.append(state_segment)
+        if budget_label:
+            segments.append(budget_label)
+        if policy_label:
+            segments.append(policy_label)
         if background_count > 0:
             segments.append(f"bg {background_count}")
         if decisions_error is not None:
@@ -1145,15 +1191,15 @@ def format_status(
                 ("", ""),
             )
             for state, position in navigation_candidates:
-                fixed = cell_len(state) + cell_len(position)
-                gaps = 2 * (bool(state) + bool(position))
+                details = [part for part in (state, compact_policy, position) if part]
+                fixed = sum(map(cell_len, details))
+                gaps = 2 * len(details)
                 if fixed + gaps >= width:
                     continue
                 search = search_segment(width - fixed - gaps)
                 if not search:
                     continue
-                parts = [search, state, position]
-                candidate = "  ".join(part for part in parts if part)
+                candidate = "  ".join([search, *details])
                 if cell_len(candidate) <= width:
                     value = candidate
                     break
@@ -1209,6 +1255,15 @@ def format_status(
                     include_cwd=False,
                     include_vim=False,
                 )
+        if compact_policy and cell_len(value) > width:
+            # Drop context before shortening the active restriction indicator.
+            for state, label in (
+                (state_text, policy_label), ("", policy_label),
+                (state_segment, compact_policy), (state_text, compact_policy), ("", compact_policy),
+            ):
+                value = "  ".join(part for part in (state, label) if part)
+                if cell_len(value) <= width:
+                    break
         if cell_len(value) > width:
             fitted = Text(value, no_wrap=True, overflow="ellipsis")
             fitted.truncate(width, overflow="ellipsis")

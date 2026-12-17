@@ -369,9 +369,12 @@ async def test_session_admission_all_providers_byte_and_object_identity(
                 capture_recorder=env.session_recorder,
             )
             admitted = await admission.admit([user_msg], [])
-            run = admission.dispatch(
+            run = await admission.dispatch(
                 backend,
-                admitted,
+                admitted.messages,
+                admitted.tool_schemas,
+                purpose="foreground",
+                estimated_tokens=admitted.estimated_tokens,
                 control=CompletionControl(None, ResetPolicy.ALLOW_ASSISTANT_RESET, CompletionRetryBudget(), None),
             )
             events = [ev async for ev in run]
@@ -420,9 +423,12 @@ async def test_session_admission_all_providers_byte_and_object_identity(
                 capture_recorder=env.session_recorder,
             )
             admitted = await admission.admit([user_msg], [])
-            run = admission.dispatch(
+            run = await admission.dispatch(
                 codex_backend,
-                admitted,
+                admitted.messages,
+                admitted.tool_schemas,
+                purpose="foreground",
+                estimated_tokens=admitted.estimated_tokens,
                 control=CompletionControl(None, ResetPolicy.ALLOW_ASSISTANT_RESET, CompletionRetryBudget(), None),
             )
             _ = [ev async for ev in run]
@@ -458,9 +464,12 @@ async def test_session_admission_all_providers_byte_and_object_identity(
                 capture_recorder=env.session_recorder,
             )
             admitted = await admission.admit([user_msg], [])
-            run = admission.dispatch(
+            run = await admission.dispatch(
                 ollama_backend,
-                admitted,
+                admitted.messages,
+                admitted.tool_schemas,
+                purpose="foreground",
+                estimated_tokens=admitted.estimated_tokens,
                 control=CompletionControl(None, ResetPolicy.ALLOW_ASSISTANT_RESET, CompletionRetryBudget(), None),
             )
             _ = [ev async for ev in run]
@@ -546,10 +555,15 @@ async def test_memory_reconciliation_project_owner_without_session(
             transport=httpx.MockTransport(lambda req: (sent.append(req), ollama_ndjson_response("memory update"))[1])
         ) as client:
             backend = OllamaBackend(model="qwen3:8b", base_url="http://127.0.0.1:11434", client=client, token_budget=4096)
+            admission = SessionRequestAdmission(
+                estimate=lambda *_: 0, budget=lambda: 4096, begin_attempt=lambda *_: None,
+                backend=backend, inference_span=lambda _: SpanHandle(),
+            )
             resp = await complete_reconciliation(
                 backend,
                 "reconcile facts",
                 CompletionRetryBudget(),
+                admission=admission,
                 project_id="my-secret-project-path",
                 capture_home=env.home,
                 capture_socket_path=env.socket_path,

@@ -5,6 +5,8 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
+from ..core.delivery_tool_policy import public_notification_fields
+
 PROJECT_INBOX_NOTIFICATION_KIND = "project_inbox"
 
 NEUTRAL_INBOX_TEXT = (
@@ -16,7 +18,7 @@ NEUTRAL_INBOX_TEXT = (
 
 def project_inbox_notification(data: Mapping[str, Any]) -> dict[str, Any]:
     """Project one inbox notification the same way at every epoch."""
-    result = dict(data)
+    result = public_notification_fields(data)
     if result.get("kind") != PROJECT_INBOX_NOTIFICATION_KIND:
         return result
     # Turn attribution uses this snapshot, not the notification wire or model payload.

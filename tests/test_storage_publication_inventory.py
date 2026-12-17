@@ -6,6 +6,7 @@ from pathlib import Path
 # Direct durability callbacks are permitted only behind a gated writer, for
 # immutable payloads, or for an intrinsic append format.
 _DURABILITY_CALLBACKS = {
+    ("core/session_tree_budget/__init__.py", "_publish", "atomic_publish_file"),
     ("core/transcript_recovery/__init__.py", "_abandon_recovery", "write_json_file"),
     ("core/transcript_recovery/__init__.py", "reconcile_pending", "write_json_file"),
     ("core/transcript_recovery/__init__.py", "repair_transcript", "write_json_file"),
@@ -104,6 +105,8 @@ _RAW_DELETION = {
     ("session_incarnation/__init__.py", "_create", "unlink"),
     # a removed worktree's receipt, in the repository's git dir
     ("worktrees/__init__.py", "remove", "unlink"),
+    # Private temporary executable alias; not stored session or project data.
+    ("cli/process_name.py", "_name_darwin_process", "unlink"),
     ("accounts/logout.py", "_remove_directory_files", "unlink"),
     ("accounts/publication.py", "atomic_publish", "unlink"),
     # Stale unpublished credential temps only; the canonical file is untouched.

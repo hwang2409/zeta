@@ -13,9 +13,17 @@ from ..acp._child import _ExternalChild
 from ..core.abort import AbortSignal
 from ..core.checkpoints import _now
 from ..core.child_lifecycle import resolve_recorded_child_model
+from ..core.delivery_tool_policy import (
+    EXTERNAL_HARNESS_CODE,
+    EXTERNAL_HARNESS_MESSAGE,
+    PolicyRevision,
+    combine_policy_owners,
+)
+from ..core.session_tree_budget import ExternalHarnessBudgetRefusal
 from ..core.store._async_writes import (
     _CheckpointExternalChildCommand,
     _ChildActivityCommand,
+    _ChildSuspensionCommand,
     _CloseChildApprovalHistoryCommand,
     _RepairChildInterruptionCommand,
     _SelectChildAccountsCommand,
@@ -35,12 +43,15 @@ from .child_run_owner import ChildControlError
 from .presets import AgentPreset
 from .provider_failover import reconcile_after_restart
 from .recovery_lease import acquire_recovery_subtree
-from .resume_descriptor import restore_preset
+from .resume_descriptor import child_policy_bounds, restore_preset
 from .runner import ChildRecoveryPolicyError, _build_child_loop, _run_installed_child
 from .tool_results import validated_tool_result
 from .turn_limit import turn_control_for
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
+
+    from ..core.delivery_tool_policy import CausalToolPolicyOwner
     from ..core.store import ConversationStore
     from ..runtime.loop import AgentLoop
 
@@ -69,7 +80,9 @@ async def _close_child_approval_history(
         await root._commit_storage_command(_CloseChildApprovalHistoryCommand(payload=payload))
 
 
-async def resume_agent_children(loop: AgentLoop) -> None:
+async def resume_agent_children(
+    loop: AgentLoop, bindings: Mapping[PolicyRevision, CausalToolPolicyOwner],
+) -> None:
     for marker in loop.store.agent_children().values():
         if not marker.get("background") or "resume" not in marker:
             continue
@@ -84,7 +97,7 @@ async def resume_agent_children(loop: AgentLoop) -> None:
             if acquired and path in stores:
                 current = loop.store.agent_children().get(marker["child_instance_id"])
                 if current is not None and current["child_session_path"] == str(path) and "resume" in current:
-                    await _resume_child(loop, current, stores[path], stores, retained)
+                    await _resume_child(loop, current, stores[path], stores, retained, bindings)
         finally:
             await await_joined_offload(leases.close)
 
@@ -92,6 +105,7 @@ async def resume_agent_children(loop: AgentLoop) -> None:
 async def _resume_child(
     parent: AgentLoop, marker: dict[str, Any], store: ConversationStore,
     stores: dict[Path, ConversationStore], retained: set[ConversationStore],
+    bindings: Mapping[PolicyRevision, CausalToolPolicyOwner],
 ) -> None:
     tree = parent._background_owner
     run_id = marker["child_instance_id"]
@@ -103,6 +117,13 @@ async def _resume_child(
     if "harness" in saved:
         await _resume_external_child(parent, marker, store, retained)
         return
+    required = child_policy_bounds(saved)
+    if any(bound not in bindings for bound in required):
+        await store._commit_storage_command(_ChildSuspensionCommand(
+            blocked="latest delivery tool policy is unavailable",
+        ))
+        return
+    binding = combine_policy_owners(tuple(bindings[bound] for bound in required))
     preset = restore_preset(saved["preset"])
     tool_call = ToolCall.from_dict(marker["tool_call"])
     pins = saved["selected_accounts"]
@@ -125,7 +146,7 @@ async def _resume_child(
     owner = tree.begin_run(
         run_id, store, tool_call.id, task, initialize, parent_store=parent.store,
         parent_instance_id=parent.agent_instance_id, description=description,
-        explicit_finish=saved["explicit_finish"], background=True,
+        explicit_finish=saved["explicit_finish"], background=True, delivery_policy=binding,
     )
     activation = asyncio.Event()
     installed = False
@@ -168,13 +189,14 @@ async def _resume_child(
                 return
         store.bind_owner_thread()
         try:
-            child, policy = await _build_child_loop(
-                parent, child_backend=backend, child_store=store, child_instance_id=run_id,
-                child_depth=saved["depth"], preset=preset, model=saved["model"],
-                cwd_override=saved["cwd"], follow_up_loop=saved["follow_up"],
-                description=description, child_account_context=context, run_owner=owner,
-                child_turn_control=control, recovered_explicit_finish=saved["explicit_finish"],
-            )
+            with parent.tool_registry.delivery_turn(binding):
+                child, policy = await _build_child_loop(
+                    parent, child_backend=backend, child_store=store, child_instance_id=run_id,
+                    child_depth=saved["depth"], preset=preset, model=saved["model"],
+                    cwd_override=saved["cwd"], follow_up_loop=saved["follow_up"],
+                    description=description, child_account_context=context, run_owner=owner,
+                    child_turn_control=control, recovered_explicit_finish=saved["explicit_finish"],
+                )
         except ChildRecoveryPolicyError as exc:
             await owner.block_recovery(str(exc))
             return
@@ -216,7 +238,7 @@ async def _resume_child(
             await owner.publish_suspension_notice(episode, suspension)
         for descendant in store.agent_children().values():
             if nested := stores.get(Path(descendant["child_session_path"])):
-                await _resume_child(child, descendant, nested, stores, retained)
+                await _resume_child(child, descendant, nested, stores, retained, bindings)
         await owner.reconcile_questions()
         await owner.activate_recovered(episode)
         # The resumed loop can assemble as soon as its activation gate opens.
@@ -255,9 +277,9 @@ async def _resume_external_child(
     def build_result(text: str, error: bool, status: str) -> dict[str, object]:
         return {"content": [{"type": "text", "text": text}], "isError": error}
 
-    async def fail(reason: str) -> None:
+    async def fail(reason: str, *, code: str = "state_unavailable") -> None:
         async def settle() -> dict[str, object]:
-            return build_result(f"state_unavailable: {reason}", True, "error")
+            return build_result(f"{code}: {reason}", True, "error")
 
         async def close_child(_: str) -> tuple[str, ...]:
             return ()
@@ -283,10 +305,23 @@ async def _resume_external_child(
     )
     from .pending_delivery import StepDeliveryFlow
 
-    flow = StepDeliveryFlow(store, causal_episodes=tree.causal_episodes)
+    flow = StepDeliveryFlow(store, causal_episodes=tree.causal_episodes, deferred_policies=tree.deferred_policies)
     activation = asyncio.Event()
     installed = False
     try:
+        if child_policy_bounds(saved):
+            await flow.initialize()
+            tree.conversation_channel.register_delivery_flow(run_id, flow)
+            await fail(EXTERNAL_HARNESS_MESSAGE, code=EXTERNAL_HARNESS_CODE)
+            return
+        try:
+            await parent.check_external_child_budget()
+        except ExternalHarnessBudgetRefusal as exc:
+            # The durable failure drains child delivery but never attaches a harness.
+            await flow.initialize()
+            tree.conversation_channel.register_delivery_flow(run_id, flow)
+            await fail(str(exc), code=exc.code)
+            return
         try:
             if lifecycle is None or lifecycle.get("handle") != run_id:
                 raise ValueError("missing child lifecycle identity")

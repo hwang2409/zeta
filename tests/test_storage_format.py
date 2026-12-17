@@ -532,7 +532,15 @@ def test_registry_matches_queued_steer_validator_shape() -> None:
         "delivery_id": "d" * 8,
         "method": "steer",
         "status": "queued",
-        "outcome": {"accepted": True},
+        "outcome": {"accepted": True, "delivery_tool_policy": {
+            "active": True, "tools": "narrowed", "approval_mode": "base", "source": "local",
+        }},
+        "policy_request_digest": "b" * 64,
+        "delivery_tool_policy": {
+            "version": 1, "root_session_id": "session", "causal_policy_id": "a" * 32,
+            "revision": 2, "previous_revision": 1, "tools": [], "approval_mode": "allow",
+            "policy_request_digest": "b" * 64,
+        },
         "accepted_message": accepted,
     }
     validate_client_delivery_data(payload, "session")

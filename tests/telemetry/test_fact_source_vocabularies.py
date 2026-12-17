@@ -59,8 +59,24 @@ def test_provider_terminal_adapters_match_closed_inventory():
 def test_native_headless_denial_and_approval_outcomes():
     assert set(_OUTCOMES) == set(ApprovalDecision)
     settle = _tree(ApprovalPolicy._settle_ask)
-    denials = [node for node in ast.walk(settle) if isinstance(node, ast.Return) and node.value is not None
-               and any(isinstance(attr, ast.Attribute) and attr.attr == 'DENY' for attr in ast.walk(node.value))]
     gate, = [node for node in ast.walk(settle) if isinstance(node, ast.If) and ast.unparse(node.test) == 'self.asks_deny']
-    assert denials == gate.body
-    assert _strings(denials[0]) == {'headless_ask_denied'}
+    headless_return, = gate.body
+    assert isinstance(headless_return, ast.Return)
+    observed = headless_return.value
+    assert isinstance(observed, ast.Call) and ast.unparse(observed.func) == 'self._observed_decision'
+    headless = facts.Decision.HEADLESS_ASK_DENIED.value
+    trigger, decision, *_ = observed.args
+    assert isinstance(trigger, ast.Constant) and trigger.value == headless == 'headless_ask_denied'
+    assert ast.unparse(decision) == 'ApprovalDecision.DENY'
+
+    # Delivery policy can deny independently of the headless setting.
+    for node in ast.walk(settle):
+        if not isinstance(node, ast.Return) or node is headless_return or node.value is None:
+            continue
+        if not any(isinstance(attr, ast.Attribute) and ast.unparse(attr) == 'ApprovalDecision.DENY'
+                   for attr in ast.walk(node.value)):
+            continue
+        for call in ast.walk(node.value):
+            if isinstance(call, ast.Call) and ast.unparse(call.func) == 'self._observed_decision':
+                triggers = call.args[:1] + [kw.value for kw in call.keywords if kw.arg == 'trigger']
+                assert all(not isinstance(arg, ast.Constant) or arg.value != headless for arg in triggers)

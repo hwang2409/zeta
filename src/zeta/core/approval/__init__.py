@@ -9,8 +9,7 @@ from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import dataclass, replace
-from enum import StrEnum
-from typing import Literal, Protocol
+from typing import Protocol
 
 from ...path_identity import same_physical_path
 from ...protocol.types import (
@@ -18,7 +17,6 @@ from ...protocol.types import (
     Message,
     MessageRole,
     ToolCall,
-    ToolResult,
     ToolUseContent,
 )
 from ...runtime._async_close import task_is_cancelling
@@ -39,6 +37,17 @@ from ._sessions_guard import (
     SESSIONS_PROTECTED,
     capability_mutates_sessions,
     guarded_root,
+)
+from ._values import (
+    ApprovalDecision,
+    ApprovalOrigin,
+    PermissionSnapshot,
+    SessionGrantChange,
+    SessionGrantNotFound,
+    _decision,
+    _resolved_decision,
+    _stricter_than_ask,
+    canceled_result,
 )
 
 __all__ = [
@@ -70,40 +79,8 @@ def child_instance_in_subtree(candidate: str, root: str) -> bool:
     return candidate == root or candidate.startswith(f"{root}:")
 
 
-ApprovalOrigin = Literal["automatic", "user"]
-
-
-class ApprovalDecision(StrEnum):
-    ALLOW = "allow"
-    DENY = "deny"
-    ASK = "ask"
-
-
-@dataclass(frozen=True, slots=True)
-class PermissionSnapshot:
-    default: ApprovalDecision
-    precedence: tuple[str, ...]
-    deny: tuple[str, ...]
-    ask: tuple[str, ...]
-    allow: tuple[str, ...]
-    session_grants: tuple[str, ...]
-
-
-@dataclass(frozen=True, slots=True)
-class SessionGrantChange:
-    change: Literal["grant", "revoke", "clear", "reset"]
-    changed: tuple[str, ...]
-    snapshot: PermissionSnapshot
-
-class SessionGrantNotFound(ValueError):
-    """The exact displayed session grant is no longer active."""
-
-    def __init__(self, grant: str) -> None:
-        super().__init__(grant)
-        self.grant = grant
-
-
 ApprovalKey = str | tuple[str, str]
+ApprovalCheck = Callable[[], bool]
 _BINDING_UNAVAILABLE = "approval binding unavailable; submit a new tool request"
 
 
@@ -566,6 +543,7 @@ class ApprovalPolicy(ApprovalAbortPolicy):
         rule_cwd: str | None,
         target_cwd: str | None,
         delegated: bool,
+        *, force_ask: bool = False,
     ) -> Authorization:
         kind = str(capability.binding)
         if self._mutates_sessions(capability, target_cwd if delegated else None):
@@ -603,7 +581,10 @@ class ApprovalPolicy(ApprovalAbortPolicy):
             target = os.path.realpath(target_cwd) if target_cwd is not None else None
             bind = _bind_approved_cwd
         else:
-            return Authorization(self.decide(capability))
+            decision = self.decide(capability)
+            return Authorization(ApprovalDecision.ASK if force_ask and decision is ApprovalDecision.ALLOW else decision)
+        if force_ask and decision is ApprovalDecision.ALLOW:
+            decision = ApprovalDecision.ASK
         if decision is ApprovalDecision.ASK or scoped:
             binding = bind(target) if target is not None else None
             if binding is None:
@@ -621,6 +602,7 @@ class ApprovalPolicy(ApprovalAbortPolicy):
         request_key: ApprovalKey,
         rule_cwd: str | None,
         target_cwd: Callable[[], str | None],
+        force_ask: bool = False,
     ) -> Authorization:
         """Evaluate and capture in one worker; publish only on the event loop."""
         prior = self._pending.get(request_key)
@@ -633,7 +615,7 @@ class ApprovalPolicy(ApprovalAbortPolicy):
         self._pending[request_key] = (call, ready)
         try:
             authorization = await self._evaluate_now(
-                capability, request_key=request_key, rule_cwd=rule_cwd, target_cwd=target_cwd,
+                capability, request_key=request_key, rule_cwd=rule_cwd, target_cwd=target_cwd, force_ask=force_ask,
             )
             if ready.cancelled() or call != tool_call:
                 raise ValueError(f"approval request changed or was canceled: {tool_call.id}")
@@ -647,10 +629,11 @@ class ApprovalPolicy(ApprovalAbortPolicy):
     async def _evaluate_now(
         self, capability: ApprovalCapability, *, request_key: ApprovalKey,
         rule_cwd: str | None, target_cwd: Callable[[], str | None],
+        force_ask: bool = False,
     ) -> Authorization:
         def evaluate() -> Authorization:
             return self._evaluate_capability(
-                capability, rule_cwd, target_cwd(), isinstance(request_key, tuple)
+                capability, rule_cwd, target_cwd(), isinstance(request_key, tuple), force_ask=force_ask
             )
 
         return (
@@ -1187,13 +1170,14 @@ class ApprovalPolicy(ApprovalAbortPolicy):
         persist_request: bool = True, execution_token: str | None = None,
         capability: ApprovalCapability, on_pending: Callable[[], None] | None = None,
         on_resolved: Callable[[], None] | None = None,
+        force_ask: bool = False, check: ApprovalCheck | None = None,
     ) -> ApprovalDecision | None:
         cwd = capability.path_cwd
         return await self.authorize_request(
             self._require_store(), tool_call, capability, abort_signal,
             key=tool_call.id, rule_cwd=cwd, target_cwd=lambda: cwd,
             persist_request=persist_request, execution_token=execution_token,
-            on_pending=on_pending, on_resolved=on_resolved,
+            on_pending=on_pending, on_resolved=on_resolved, force_ask=force_ask, check=check,
             abort_or_winner=lambda: self._resolve_abort_or_winner(tool_call.id),
         )
 
@@ -1205,6 +1189,7 @@ class ApprovalPolicy(ApprovalAbortPolicy):
         on_resolved: Callable[[], None] | None,
         abort_or_winner: Callable[[], Awaitable[ApprovalDecision | None]],
         label: str | None = None, abort_child: Callable[[], None] | None = None,
+        force_ask: bool = False, check: ApprovalCheck | None = None,
     ) -> ApprovalDecision | None:
         def current_decision(value: str) -> ApprovalDecision | None:
             if value == "abort" and abort_child is not None and not abort_signal.is_set():
@@ -1216,6 +1201,8 @@ class ApprovalPolicy(ApprovalAbortPolicy):
         if state is None and persist_request:
             state = await store.approval_state(request_id)
             state = store.approval_state_now(request_id) or state
+        if (check is not None and not check()) or (force_ask and state is not None):
+            return ApprovalDecision.DENY
         # Already-settled unbound calls use the store's execution owner, not the
         # pending authorization owner. Live and recovery can both reach here.
         if state is not None and state[1] is not None and not self._binding_required(key, capability):
@@ -1228,8 +1215,13 @@ class ApprovalPolicy(ApprovalAbortPolicy):
             if state is None:
                 authorization = await self.authorize_capability(
                     tool_call, capability, request_key=key, rule_cwd=rule_cwd, target_cwd=target_cwd,
+                    force_ask=force_ask,
                 )
                 state = store.approval_state_now(request_id)
+                if (check is not None and not check()) or (
+                    force_ask and (state is not None or authorization.decision is ApprovalDecision.ALLOW)
+                ):
+                    return ApprovalDecision.DENY
                 if state is None and authorization is not self._retained(key):
                     return None
                 if state is None and authorization.decision is not ApprovalDecision.ASK:
@@ -1264,7 +1256,7 @@ class ApprovalPolicy(ApprovalAbortPolicy):
                 decision = await self._settle_ask(
                     store, request, abort_signal, key=key, new_request=state is None,
                     persist_request=persist_request, on_pending=on_pending,
-                    abort_or_winner=abort_or_winner, current_decision=current_decision,
+                    abort_or_winner=abort_or_winner, current_decision=current_decision, check=check,
                 )
                 return (self.finish_approval(key, capability, execution_token)
                         if decision is ApprovalDecision.ALLOW else decision)
@@ -1342,9 +1334,15 @@ class ApprovalPolicy(ApprovalAbortPolicy):
         on_pending: Callable[[], None] | None,
         abort_or_winner: Callable[[], Awaitable[ApprovalDecision | None]],
         current_decision: Callable[[str], ApprovalDecision | None],
+        check: ApprovalCheck | None = None,
     ) -> ApprovalDecision | None:
         if self.asks_deny:
             return self._observed_decision("headless_ask_denied", ApprovalDecision.DENY, request.request_id)
+        if check is not None and not check():
+            return ApprovalDecision.DENY
+        if check is not None and persist_request and not store.child_delivery_policy_enabled:
+            # An older home cannot record that this request is not replayable.
+            return ApprovalDecision.DENY
         request_id = request.request_id
         delegated = isinstance(key, tuple)
 
@@ -1363,7 +1361,10 @@ class ApprovalPolicy(ApprovalAbortPolicy):
                     await store.append_message_with_approval_requests_async(
                         Message(
                             MessageRole.ASSISTANT, [ToolUseContent(request.tool_call)],
-                            metadata={"response_state": ASSISTANT_RESPONSE_SYNTHETIC},
+                            metadata={
+                                "response_state": ASSISTANT_RESPONSE_SYNTHETIC,
+                                **({"delivery_tool_policy_bound": True} if check is not None else {}),
+                            },
                         ),
                         [request.audit_record()],
                     )
@@ -1374,6 +1375,10 @@ class ApprovalPolicy(ApprovalAbortPolicy):
                         raise asyncio.CancelledError
                 else:
                     self._ephemeral[request_id] = (request, None)
+            if check is not None and not check():
+                if persist_request and new_request and not store.closed:
+                    await store.resolve_approval_async(request_id, "abort", reason="turn_canceled")
+                return ApprovalDecision.DENY
             if isinstance(key, tuple):
                 self.register_delegated(request, store, child_instance_id=key[0])
             if on_pending is not None:
@@ -1442,27 +1447,3 @@ class ApprovalPolicy(ApprovalAbortPolicy):
         if self._store is None:
             raise RuntimeError("approval policy requires a conversation store")
         return self._store
-
-
-def _stricter_than_ask(decision: ApprovalDecision) -> ApprovalDecision:
-    return ApprovalDecision.DENY if decision is ApprovalDecision.DENY else ApprovalDecision.ASK
-
-
-def _decision(value: ApprovalDecision | str) -> ApprovalDecision:
-    try:
-        return ApprovalDecision(value)
-    except ValueError as exc:
-        raise ValueError(f"invalid approval decision: {value}") from exc
-
-
-def _resolved_decision(value: str | None) -> ApprovalDecision | None:
-    if value == ApprovalDecision.ALLOW.value:
-        return ApprovalDecision.ALLOW
-    if value == ApprovalDecision.DENY.value:
-        return ApprovalDecision.DENY
-    return None
-
-
-def canceled_result(tool_call_id: str, text: str | None = None) -> ToolResult:
-    return ToolResult(tool_call_id, text or "tool execution canceled", True, is_canceled=True)
-

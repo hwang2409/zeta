@@ -9,6 +9,8 @@ from dataclasses import dataclass
 from typing import Any, Literal
 
 from ..context_eviction.notification_lanes import PendingQuestionSnapshot
+from ..core.delivery_tool_policy import DeliveryPolicyBinding
+from ..core.delivery_tool_policy._deferred import DeferredPolicies
 from ..core.session_files import SessionFileIntegrityError
 from ..core.store import ConversationStore
 from ..protocol.types import ErrorInfo, StreamEvent, StreamEventType
@@ -78,6 +80,7 @@ class BackgroundAgentOwner:
         ):
             raise ValueError("finish_gate_task_timeout must be positive")
         self.notification_store = notification_store
+        self.deferred_policies = DeferredPolicies(notification_store)
         self.provider_recovery = ProviderRecoveryCoordinator()
         self._child_recovery_enabled = notification_store.child_recovery_enabled
         self.finish_gate_max_turns = finish_gate_max_turns
@@ -107,6 +110,7 @@ class BackgroundAgentOwner:
         self._parent_stores: dict[str, ConversationStore] = {}
         self._child_stores: dict[str, ConversationStore] = {}
         self.project_context_loops: dict[str, Any] = {}
+        self._loops_by_run: dict[str, Any] = {}
         self._descriptions: dict[str, str] = {}
         # idle children that published their stall, with their own wake check
         self._stalled: dict[str, Callable[[], bool]] = {}
@@ -400,9 +404,11 @@ class BackgroundAgentOwner:
         description: str | None,
         explicit_finish: bool,
         background: bool,
+        delivery_policy: DeliveryPolicyBinding | None = None,
     ) -> ChildRunTransitionOwner:
         owner = ChildRunTransitionOwner(
             store, tool_call_id, explicit_finish=explicit_finish, background=background,
+            delivery_policy=delivery_policy,
         )
         owner.attach_setup(self, setup_task, prepare_cancel)
         owner.run_id = instance_id
@@ -459,6 +465,11 @@ class BackgroundAgentOwner:
     def attach_loop(self, loop: Any) -> None:
         """Record a built child loop for project-context reads; ``unregister`` drops it."""
         self.project_context_loops[loop.store.session_id] = loop
+        if loop.agent_instance_id is not None:
+            self._loops_by_run[loop.agent_instance_id] = loop
+
+    def loop_for_run(self, run_id: str) -> Any | None:
+        return self._loops_by_run.get(run_id)
 
     def unregister(self, instance_id: str) -> None:
         """Release every registration of one child; synchronous and idempotent."""
@@ -468,6 +479,7 @@ class BackgroundAgentOwner:
         self._cancellers.pop(instance_id, None)
         self._watchers.pop(instance_id, None)
         self._parent_stores.pop(instance_id, None)
+        self._loops_by_run.pop(instance_id, None)
         if (store := self._child_stores.pop(instance_id, None)) is not None:
             self.project_context_loops.pop(store.session_id, None)
             self._ready_views.discard(store)

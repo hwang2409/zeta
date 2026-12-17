@@ -26,6 +26,7 @@ from ..core.store._async_writes import (
     _RegisterAgentChildCommand,
 )
 from ..media.image_policy import image_policy_for_provider
+from ..models.catalog import provider_for_model
 from ..path_identity import same_physical_path
 from ..project_registry import ProjectRegistryError
 from ..protocol.terminal_error import (
@@ -77,6 +78,7 @@ from .child_context import (
     _child_model_and_budget,
     _compose_child_project_context,
     _prepare_child_project_context,
+    external_spawn_refusal,
     refuse_held_child_backend,
     resolve_child_backend,
     snapshot_child_accounts,
@@ -103,7 +105,7 @@ from .receipt import (
     child_failure_result,
 )
 from .result_payload import _foreground_terminal_stats
-from .resume_descriptor import preset_snapshot
+from .resume_descriptor import child_resume_descriptor
 from .tool_results import validated_tool_result
 from .turn_limit import (
     ChildTurnControl,
@@ -542,6 +544,7 @@ async def _build_child_loop(
             agent_instance_id=child_instance_id,
             root_project_id=loop.root_project_id,
             root_session_dir=loop.root_session_dir,
+            session_tree_budget=await loop.prepare_session_tree_budget(),
             project_registry=loop.project_registry,
             child_lineage_publisher=loop._child_lineage_publisher,
             background_owner=loop._background_owner,
@@ -698,6 +701,8 @@ async def _run_child(
     preset = admission.preset
     effective_model = admission.effective_model
     assert preset is not None and effective_model is not None
+    if preset.harness and (refusal := await external_spawn_refusal(loop, controller=external)) is not None:
+        return refusal
     if (
         loop.plan_mode
         and preset.source == "packaged"
@@ -733,12 +738,8 @@ async def _run_child(
         loop.agent_depth, loop.max_agent_depth, background
     )
     if nesting_error is not None:
-        return failure(
-            nesting_error, code="operation_busy", refusal="nesting_limit",
-        )
-    child_backend = None
-    external_child = None
-    child_account_pins = None
+        return failure(nesting_error, code="operation_busy", refusal="nesting_limit")
+    child_backend = external_child = child_account_pins = None
     account_context = getattr(loop, "account_context", None)
     if preset.harness is not None:
         try:
@@ -747,7 +748,14 @@ async def _run_child(
             assert exc.detail is not None
             return failure(exc.detail, code=exc.code, public_detail=True, refusal="external_harness_selection")
     else:
-        reuses_backend = effective_model == getattr(loop.backend, "model", None) and not is_owned_completion_backend(loop.backend)
+        same_model = effective_model == getattr(loop.backend, "model", None)
+        if same_model and admission.requested_model is not None:
+            # Backend resolution only skips catalog lookup when using the parent's model.
+            try:
+                provider_for_model(effective_model)
+            except ValueError as exc:
+                return failure(f"agent error: {exc}", code="state_unavailable")
+        reuses_backend = same_model and not is_owned_completion_backend(loop.backend)
         backend_error = None
         if account_context is not None:
             # Pin before the build, so the backend runs on the account the pins name.
@@ -880,23 +888,14 @@ async def _run_child(
     setup_task = asyncio.current_task()
     assert setup_task is not None
     store_bound = False
-
     selected_accounts = child_account_pins.snapshot() if child_account_pins is not None else {}
-    resume = None
-    if external_child is not None:
-        resume = external_child.resume_descriptor(child_cwd, description, child_depth, requested_max_turns)
-    elif background and loop.store.child_recovery_enabled:
-        provider = getattr(child_backend, "provider", None)
-        resume = {
-            "preset": preset_snapshot(preset), "requested_model": admission.requested_model,
-            "model": effective_model, "provider": provider or "unconfigured",
-            "requested_max_turns": arguments.get("max_turns"),
-            "effective_max_turns": requested_max_turns, "depth": child_depth,
-            "cwd": child_cwd, "description": description, "background": background,
-            "follow_up": follow_up_loop, "explicit_finish": explicit_finish,
-            "account_pins": "selected",
-            "selected_accounts": {name: str(account) for name, account in selected_accounts.items()},
-        }
+    resume = child_resume_descriptor(
+        loop, external_child, child_backend, preset, admission.requested_model, effective_model,
+        arguments.get("max_turns"), requested_max_turns, child_depth, child_cwd, description,
+        background=background, follow_up=follow_up_loop, explicit_finish=explicit_finish, selected_accounts=selected_accounts,
+    )
+
+    delivery_policy = loop.tool_registry.delivery_policy
 
     async def register_run() -> ChildRunTransitionOwner:
         await loop.store._commit_storage_command(_RegisterAgentChildCommand(
@@ -909,7 +908,7 @@ async def _run_child(
             child_instance_id, child_store, tool_call.id, setup_task, prepare_setup_cancel,
             parent_store=loop.store, parent_instance_id=loop.agent_instance_id,
             description=description if background else None, explicit_finish=explicit_finish,
-            background=background,
+            background=background, delivery_policy=delivery_policy,
         )
 
     # Join a submitted marker commit and register its owner even if interrupted.
@@ -1287,7 +1286,8 @@ async def _run_installed_child(
             terminal_error=read_terminal_error(structured.get("terminal_error")) if isinstance(structured, dict) else None,
         )
         _child_spawn.child_terminal(getattr(loop, "capture_recorder", None), child_instance_id, terminal_state, child_turns())
-    turn_context = (
+
+    turn_scope = (
         external_child.open_turns(loop.store, child_store, run_owner, child_policy, publish_lifecycle)
         if external_child is not None else nullcontext((None, {}))
     )
@@ -1311,7 +1311,7 @@ async def _run_installed_child(
             observe_stall=partial(_child_spawn.child_observed, loop.capture_recorder, child_instance_id, Decision.STALL),
         ).run()) if background and loop.stall_notice_minutes > 0 else None
         try:
-            async with turn_context as (external_turn, idle_wait):
+            async with turn_scope as (external_turn, idle_wait):
                 if restoring and activation is not None:
                     await activation.wait()
                 consume = (

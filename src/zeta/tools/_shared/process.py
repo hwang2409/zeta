@@ -18,17 +18,21 @@ from typing import IO, TYPE_CHECKING, Any, Literal
 if TYPE_CHECKING:
     from ...core.store import ConversationStore
 
-from ...core.checkpoints import load_session_json
+from ...core.delivery_tool_policy import (
+    DELIVERY_POLICY_BOUNDS,
+    PolicyRevision,
+    read_policy_bounds,
+)
+from ...core.process.background_catalog import read_background_task_records
 from ...core.process.shell import ToolProcess, create_tool_subprocess_shell
 from ...core.process_env import subprocess_env as tool_subprocess_env
 from ...core.session_files import (
     open_session_file,
-    read_session_file,
     session_root,
     write_session_file,
 )
 from ...core.thread_call import run_owned_thread_call
-from ...storage_format import WriterLease
+from ...storage_format import StorageFeature, WriterLease, feature_enabled
 from .background_log_writer import _OrderedLogWriter
 from .background_output_archive import _BackgroundOutputArchive
 from .background_spawn import (
@@ -303,11 +307,16 @@ class BackgroundTaskRegistry:
         notify_on_exit: bool = True,
         owner: str = "run_background",
         environment: Mapping[str, str] | None = None,
+        policy_bounds: tuple[PolicyRevision, ...] = (),
     ) -> tuple[str, int]:
         """Start a task, taking ownership of supplied cwd and log handles."""
         pending = asyncio.get_running_loop().create_future()
         try:
             self._require_open()
+            if policy_bounds and (self._storage_lease is None or not feature_enabled(
+                self._storage_lease.observed_epoch, StorageFeature.DELIVERY_TOOL_POLICY_DEFERRED
+            )):
+                raise ValueError("deferred delivery tool policy requires an advanced storage epoch")
             self._pending_starts.add(pending)
             return await self._start(
                 command,
@@ -317,6 +326,7 @@ class BackgroundTaskRegistry:
                 notify_on_exit=notify_on_exit,
                 owner=owner,
                 environment=environment,
+                policy_bounds=policy_bounds,
             )
         except BackgroundSpawnCleanupError as exc:
             self._start_cleanup_error = exc
@@ -337,6 +347,7 @@ class BackgroundTaskRegistry:
         notify_on_exit: bool,
         owner: str,
         environment: Mapping[str, str] | None,
+        policy_bounds: tuple[PolicyRevision, ...],
     ) -> tuple[str, int]:
         task_id = f"task-{uuid.uuid4().hex[:12]}"
         effective_log_path = (
@@ -392,6 +403,7 @@ class BackgroundTaskRegistry:
                             output_tail=f"could not execute command: {exc}",
                             log_path=str(effective_log_path),
                             owner=owner,
+                            policy_bounds=policy_bounds,
                         )
                     )
                 raise ValueError(f"could not execute command: {exc}") from exc
@@ -410,6 +422,7 @@ class BackgroundTaskRegistry:
             remove_log_on_archive=log_path is None,
             notify_on_exit=notify_on_exit,
             owner=owner,
+            policy_bounds=policy_bounds,
         )
         try:
             await self._register_start(record, log_handle)
@@ -927,6 +940,7 @@ class BackgroundTaskRegistry:
                 owner=record.owner,
                 phase=record.terminal_phase or "natural_exit",
                 tui_presented=record.tui_presented,
+                policy_bounds=record.policy_bounds,
             )
         )
 
@@ -989,11 +1003,11 @@ class BackgroundTaskRegistry:
         if self._directory_fd is None:
             return
         try:
-            rows = read_background_task_records(self._directory_fd)
+            rows = [(row, read_policy_bounds(row)) for row in read_background_task_records(self._directory_fd)]
         except (OSError, ValueError):
             self._persistence_corrupt = True
             return
-        for row in rows:
+        for row, bounds in rows:
             task_id = row["task_id"]
             command = row["command"]
             pid = row["pid"]
@@ -1030,6 +1044,7 @@ class BackgroundTaskRegistry:
                 receipt_pending=legacy_pending and notify_on_exit and not delivered,
                 notify_on_exit=notify_on_exit,
                 tui_presented=tui_presented,
+                policy_bounds=bounds,
                 owner=owner_name if type(owner_name) is str else "run_background",
                 terminal_phase=(
                     phase
@@ -1057,6 +1072,7 @@ class BackgroundTaskRegistry:
                     owner=record.owner,
                     phase=record.terminal_phase or "natural_exit",
                     tui_presented=record.tui_presented,
+                    policy_bounds=record.policy_bounds,
                 )
 
     async def _commit_transition(
@@ -1103,6 +1119,8 @@ class BackgroundTaskRegistry:
             }
             if record.task_id == include_notify_task_id:
                 row["notify_on_exit"] = record.notify_on_exit
+            if record.policy_bounds:
+                row[DELIVERY_POLICY_BOUNDS] = [bound.to_stored() for bound in record.policy_bounds]
             rows.append(row)
         return tuple(rows)
 
@@ -1122,23 +1140,6 @@ class BackgroundTaskRegistry:
             delete_ids=(),
             publish=write_session_file,
         )
-
-
-def read_background_task_records(directory_fd: int) -> list[dict[str, object]]:
-    """Read the task catalog without recovering tasks or opening output logs."""
-    try:
-        rows = load_session_json(read_session_file(directory_fd, "background_tasks.json"))
-    except FileNotFoundError:
-        return []
-    if type(rows) is not list:
-        raise ValueError("invalid background task catalog")
-    return [
-        row for row in rows
-        if type(row) is dict
-        and type(row.get("task_id")) is str
-        and type(row.get("command")) is str
-        and type(row.get("pid")) is int
-    ]
 
 
 def background_tasks_for_session(

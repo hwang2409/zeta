@@ -1,13 +1,65 @@
 """Exhaustive runtime-to-wire event ownership for zeta serve."""
 
-from collections.abc import Mapping
+from __future__ import annotations
+
+from collections.abc import Awaitable, Callable, Mapping
 from enum import Enum, auto
 
 from ..core.checkpoints import ConversationEntry
 from ..core.child_lifecycle import resolve_recorded_child_model
+from ..core.delivery_tool_policy import (
+    PolicyError,
+    PolicyRevision,
+)
+from ..core.session_tree_budget import BudgetError, BudgetSnapshot, parse_crossing
 from ..protocol.types import Message, StreamEvent, StreamEventType
 from .handlers.resources.account_list import FEATURE as ACCOUNT_FEATURE
 from .protocol import TOOL_OUTPUT_MAX_BYTES, EventDescriptor, bounded
+
+
+def delivery_policy_history_row(entry: ConversationEntry) -> dict[str, object] | None:
+    """An acceptance row is the only history owner of a policy change."""
+    data = entry.data
+    outcome = data.get("outcome")
+    if "delivery_tool_policy" not in data or not isinstance(outcome, dict):
+        return None
+    try:
+        revision = PolicyRevision.from_stored(data["delivery_tool_policy"])
+    except PolicyError:
+        return None
+    # An ordinary steer may persist an inherited snapshot without publishing a change.
+    if data.get("policy_request_digest") != revision.policy_request_digest:
+        return None
+    if outcome.get("delivery_tool_policy") != revision.overlay.stored_outcome_summary():
+        return None
+    return {"id": entry.id, "role": "system", "event": EventDescriptor.DELIVERY_TOOL_POLICY_CHANGED, "data": revision.summary()}
+
+
+async def publish_budget_event(
+    event: StreamEvent, session_id: str | None, root: str | None, notify: Callable[..., Awaitable[bool]],
+) -> bool:
+    """Handle budget frames here, including invalid frames that must not fall through."""
+    if event.type is StreamEventType.SESSION_TREE_BUDGET_CHANGED:
+        try:
+            _, snapshot = parse_crossing(event.data)
+        except BudgetError:
+            return True
+        if root == session_id == snapshot.root_session_id:
+            await notify(EventDescriptor.SESSION_TREE_BUDGET_CHANGED, session_id, data=dict(event.data))
+        return True
+    if event.type is not StreamEventType.ERROR or event.error is None or event.error.code != "session_tree_budget_exhausted":
+        return False
+    try:
+        snapshot = BudgetSnapshot.from_wire(event.data.get("session_tree_budget"))
+    except BudgetError:
+        return True
+    if snapshot.root_session_id == root:
+        await notify(
+            EventDescriptor.ERROR, session_id,
+            error={"code": event.error.code, "message": "session tree usage budget exhausted"},
+            feature_fields={"session_tree_budget_v1": {"data": {"session_tree_budget": snapshot.to_wire()}}},
+        )
+    return True
 
 
 def delivery_status_row(
@@ -343,6 +395,9 @@ STREAM_EVENT_WIRE_EVENTS = {
     StreamEventType.ACCOUNT_STATE_UNKNOWN: EventDescriptor.ACCOUNT_STATE_UNKNOWN,
     StreamEventType.TURN_END: EventDescriptor.TURN_END,
     StreamEventType.AGENT_END: EventDescriptor.AGENT_END,
+    StreamEventType.NOTIFICATION_CONTEXT_CLAIMED: EventDescriptor.NOTIFICATION_CONTEXT_CLAIMED,
+    StreamEventType.DELIVERY_TOOL_POLICY_CHANGED: EventDescriptor.DELIVERY_TOOL_POLICY_CHANGED,
+    StreamEventType.SESSION_TREE_BUDGET_CHANGED: EventDescriptor.SESSION_TREE_BUDGET_CHANGED,
     StreamEventType.ERROR: EventDescriptor.ERROR,
 }
 

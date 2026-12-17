@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any, Literal
 from ...protocol.types import Message, MessageOrigin, MessageRole, TextContent
 from ..checkpoints import ConversationEntry
 from ..child_questions import answer_question_id
+from ..delivery_tool_policy import DELIVERY_POLICY_BOUNDS
 from ._pending_prompts import PENDING_PROMPT_ID_METADATA
 from ._validation import (
     AGENT_COMPLETION_NOTIFICATION_KIND,
@@ -177,6 +178,7 @@ class StagedDelivery:
     more_prompts: bool
     more_notifications: bool
     publications: DeliveryPublications
+    notification_source: tuple[str, int] | None = None
 
 
 def _run_after_commit(item: NotificationInput, *, default: bool) -> bool:
@@ -389,7 +391,7 @@ def _child_question_mutation_rows(
                         "child_instance_id": child_id,
                         "question_id": entry.data["question_id"],
                         "description": "child question withdrawn",
-                        **{key: entry.data[key] for key in ("agent_description", "harness") if key in entry.data},
+                        **{key: entry.data[key] for key in ("agent_description", "harness", DELIVERY_POLICY_BOUNDS) if key in entry.data},
                         "status": "withdrawn",
                         "text": (
                             "question withdrawn: child "
@@ -432,56 +434,16 @@ def _select_prompt_delivery(
     )
 
 
-def _attach_notification_context(
-    notification_message: Message | None,
-    notification_persisted: bool,
-    notification_context: Message | None,
-) -> tuple[Message | None, bool]:
-    if (
-        notification_context is None
-        or notification_message is None
-        or notification_message.metadata.get("turn_context") is True
-    ):
-        return notification_message, notification_persisted
-    metadata = {
-        **notification_message.metadata,
-        **notification_context.metadata,
-    }
-    persisted = notification_persisted
-    if persisted:
-        persisted = False
-    return (
-        Message(
-            MessageRole.SYSTEM,
-            [
-                TextContent(
-                    "\n".join(
-                        block.text
-                        for block in (
-                            *notification_context.content,
-                            *notification_message.content,
-                        )
-                        if isinstance(block, TextContent)
-                    )
-                )
-            ],
-            metadata=metadata,
-        ),
-        persisted,
-    )
-
-
 def _persist_staged_messages(
     store: ConversationStore,
     selections: Sequence[tuple[Message | None, bool]],
-) -> None:
+) -> list[ConversationEntry]:
     rows = [
         ("message", {"message": message.to_dict()})
         for message, persisted in selections
         if message is not None and not persisted
     ]
-    if rows:
-        store._append_many_unlocked(rows)
+    return store._append_many_unlocked(rows) if rows else []
 
 
 def _stage_delivery_request(
@@ -489,7 +451,6 @@ def _stage_delivery_request(
     notification_budget: int | None,
     token_counter: Callable[[Sequence[Message]], int] | None,
     notification_selector: NotificationSelector,
-    notification_context: Message | None = None,
     ignore_prompts: bool = False,
     prefer_question_answer: bool = False,
     include_update_digest: bool = False,
@@ -515,18 +476,22 @@ def _stage_delivery_request(
                 store, priority, notification_budget, token_counter, include_update_digest,
             )
         )
-        notification_message, notification_persisted = _attach_notification_context(
-            notification_message,
-            notification_persisted,
-            notification_context,
-        )
-        _persist_staged_messages(
+        committed = _persist_staged_messages(
             store,
             (
                 (notification_message, notification_persisted),
                 (prompt_message, prompt_persisted),
             ),
         )
+        source = None
+        if notification_message is not None:
+            if not notification_persisted:
+                source = (committed[0].id, committed[0].seq)
+            else:
+                source = next((
+                    batch.source for batch in store._delivery_fold.staged_notification_batches.newest_first
+                    if batch.message is notification_message
+                ), None)
         represented_ids = tuple(entry.id for entry in notification_entries)
         published = tuple(
             store._snapshot_entry(entry) for entry in notification_entries
@@ -543,6 +508,7 @@ def _stage_delivery_request(
                 published,
                 store._snapshot_entry(prompt_entry) if prompt_entry is not None else None,
             ),
+            source,
         )
 
 
@@ -738,7 +704,6 @@ class StepDeliveryStoreMixin:
         notification_budget: int | None,
         token_counter: Callable[[Sequence[Message]], int] | None,
         notification_selector: NotificationSelector,
-        notification_context: Message | None = None,
         ignore_prompts: bool = False,
         prefer_question_answer: bool = False,
         include_update_digest: bool = False,
@@ -748,7 +713,6 @@ class StepDeliveryStoreMixin:
             notification_budget,
             token_counter,
             notification_selector,
-            notification_context,
             ignore_prompts,
             prefer_question_answer,
             include_update_digest,

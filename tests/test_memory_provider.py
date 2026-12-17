@@ -4,6 +4,7 @@ from collections.abc import AsyncIterator, Sequence
 
 import pytest
 
+from zeta.core.context_parts.admission import SessionRequestAdmission
 from zeta.memory.provider import complete_reconciliation, use_response_byte_limit
 from zeta.protocol.types import (
     CompletionBackend,
@@ -16,6 +17,14 @@ from zeta.protocol.types import (
     ToolSchema,
 )
 from zeta.providers.completion import CompletionRetryBudget, owned_completion
+
+
+@pytest.fixture
+def admission():
+    return SessionRequestAdmission(
+        estimate=lambda *_: 0, budget=lambda: 1, begin_attempt=lambda *_: None,
+        backend=None, inference_span=lambda *_: None,
+    )
 
 
 class _BudgetExhaustingBackend(CompletionBackend):
@@ -85,12 +94,12 @@ class _OversizedStreamingBackend(CompletionBackend):
 
 
 @pytest.mark.asyncio
-async def test_bounded_reconciliation_stops_reading_oversized_stream() -> None:
+async def test_bounded_reconciliation_stops_reading_oversized_stream(admission) -> None:
     backend = _OversizedStreamingBackend()
 
     with use_response_byte_limit(8):
         response = await complete_reconciliation(
-            backend, "safe prompt", CompletionRetryBudget()
+            backend, "safe prompt", CompletionRetryBudget(), admission=admission
         )
 
     assert response.text == "12345678"
@@ -99,26 +108,26 @@ async def test_bounded_reconciliation_stops_reading_oversized_stream() -> None:
 
 
 @pytest.mark.asyncio
-async def test_original_and_repair_share_one_provider_attempt_budget() -> None:
+async def test_original_and_repair_share_one_provider_attempt_budget(admission) -> None:
     backend = _BudgetExhaustingBackend()
     budget = CompletionRetryBudget()
 
-    response = await complete_reconciliation(backend, "original", budget)
+    response = await complete_reconciliation(backend, "original", budget, admission=admission)
     assert response.text == "not json"
     with pytest.raises(RuntimeError, match="budget exhausted"):
-        await complete_reconciliation(backend, "repair", budget)
+        await complete_reconciliation(backend, "repair", budget, admission=admission)
 
     assert backend.calls == 5
     assert budget.attempts == 5
 
 
 @pytest.mark.asyncio
-async def test_reconciliation_retries_after_partial_stream_before_commit() -> None:
+async def test_reconciliation_retries_after_partial_stream_before_commit(admission) -> None:
     backend = _PostStreamRetryBackend()
 
     with use_response_byte_limit(len(b'{"changes":[]}')):
         response = await complete_reconciliation(
-            backend, "safe prompt", CompletionRetryBudget()
+            backend, "safe prompt", CompletionRetryBudget(), admission=admission
         )
 
     assert backend.calls == 2

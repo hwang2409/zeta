@@ -21,9 +21,7 @@ from ..protocol.types import (
     TextContent,
 )
 from ..runtime.project_registry_state import ProjectRegistryState
-from ..skills import (
-    SkillCatalog,
-)
+from ..skills import SkillCatalog
 from .checkpoints import active_branch
 from .commands.custom_commands import (
     CustomCommand,
@@ -40,10 +38,8 @@ from .commands.slash_registry import (
     always,
     never,
 )
-from .project_context import (
-    discover_project_root,
-    project_instructions_command,
-)
+from .project_context import discover_project_root, project_instructions_command
+from .session_tree_budget import BudgetSnapshot
 from .store import ConversationEntry
 from .store._rows import TranscriptRows, compaction_tokens_saved
 
@@ -580,6 +576,7 @@ class SlashStatus:
     otel_live: Mapping[str, Any] | None = None
     codex_proxy_configured: bool | None = None
     parent_status: bool = False
+    session_tree_budget: BudgetSnapshot | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -1010,6 +1007,15 @@ def _format_status(status: SlashStatus) -> str:
             f"canceled={canceled}"
         )
     lines.extend(_format_otel_health(status.otel_live, parent=status.parent_status))
+    if (budget := status.session_tree_budget) is not None:
+        label = "root budget" if status.parent_status else "budget"
+        lines.extend((
+            f"{label}: {budget.state}",
+            f"  requests: {budget.used.requests}/{budget.limits.requests}",
+            f"  tokens: {budget.used.tokens}/{budget.limits.tokens}",
+            f"  provider turns: {budget.used.provider_turns}/{budget.limits.provider_turns}",
+            f"  in flight: {budget.in_flight}",
+        ))
     return "\n".join(lines)
 
 

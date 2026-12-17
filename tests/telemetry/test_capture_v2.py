@@ -3173,6 +3173,7 @@ async def test_ollama_terminal_retains_accepted_output(
     tmp_path: Path, terminal: str, output_attempt_ids: list[str],
 ) -> None:
     from zeta.compaction import CompactionPolicy, SummaryCompletionError
+    from zeta.core.context_parts.admission import SessionRequestAdmission
     from zeta.memory.provider import complete_reconciliation
     from zeta.providers.completion import CompletionRetryBudget
     from zeta.telemetry.owner import ProjectOwner
@@ -3227,6 +3228,10 @@ async def test_ollama_terminal_retains_accepted_output(
         owner = ProjectOwner.for_project("fixture") if terminal in {"reconciliation", "retry"} else env.owner
         async with httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as client:
             backend = ollama.OllamaBackend(client=client)
+            admission = SessionRequestAdmission(
+                estimate=lambda *_: 0, budget=lambda: 4096, begin_attempt=lambda *_: None,
+                backend=backend, inference_span=lambda _: None,
+            )
             if owner_failure:
                 if terminal == "compaction":
                     with (
@@ -3239,12 +3244,14 @@ async def test_ollama_terminal_retains_accepted_output(
                 else:
                     with pytest.raises(RuntimeError, match="not a string"):
                         await complete_reconciliation(
-                            backend, "fixture", CompletionRetryBudget(), project_id="fixture",
+                            backend, "fixture", CompletionRetryBudget(), admission=admission,
+                            project_id="fixture",
                             capture_home=env.home, capture_socket_path=env.socket_path,
                         )
             elif terminal == "retry":
                 response = await complete_reconciliation(
-                    backend, "fixture", CompletionRetryBudget(), project_id="fixture",
+                    backend, "fixture", CompletionRetryBudget(), admission=admission,
+                    project_id="fixture",
                     capture_home=env.home, capture_socket_path=env.socket_path,
                 )
                 assert response.text == "accepted prefix"

@@ -7,6 +7,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
 
+from ..core.context_parts.admission import SessionRequestAdmission
 from ..protocol.types import (
     CompletionBackend,
     Message,
@@ -64,6 +65,7 @@ async def complete_reconciliation(
     prompt: str,
     budget: CompletionRetryBudget,
     *,
+    admission: SessionRequestAdmission,
     project_id: str | None = None,
     capture_home: Path | None = None,
     capture_socket_path: Path | None = None,
@@ -87,9 +89,11 @@ async def complete_reconciliation(
         logical_owner_class="memory",
         socket_path=capture_socket_path,
     ):
-        completion = backend.complete(
+        completion = await admission.dispatch(
+            backend,
             request,
             _NO_TOOLS,
+            purpose="memory",
             control=CompletionControl(
                 abort=None,
                 reset=ResetPolicy.ALLOW_ASSISTANT_RESET,

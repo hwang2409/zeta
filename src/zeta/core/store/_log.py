@@ -994,7 +994,10 @@ class ConversationLogMixin:
         self._load_full()
         return True
 
-    def _load_full(self: ConversationStore) -> None:
+    def _load_full(
+        self: ConversationStore,
+        *, on_validated_delivery: Callable[[ConversationEntry], None] | None = None,
+    ) -> None:
         self._full_reload_count += 1
         if not self._read_only and self._repair_enabled:
             reconcile_pending(
@@ -1010,7 +1013,7 @@ class ConversationLogMixin:
         try:
             stat = os.fstat(fd) if observation is None else observation.stat
             # An observation must stream every row: status reads its entries and store_validated.
-            if observation is None and self._history_index is not None:
+            if observation is None and self._history_index is not None and on_validated_delivery is None:
                 snapshot = self._history_index.warm_snapshot(stat)
                 if snapshot is not None:
                     raw_rows, raw_payloads, facts = snapshot
@@ -1069,7 +1072,9 @@ class ConversationLogMixin:
                     if physical_row.torn:
                         torn_row = physical_row
                         break
-                    validator.accept(physical_row)
+                    entry = validator.accept(physical_row)
+                    if on_validated_delivery is not None and entry is not None and entry.type == "client_delivery":
+                        on_validated_delivery(entry)
                 validator.finish()
             except TranscriptLoadError as error:
                 if self._repair_explicit_load_error(error):

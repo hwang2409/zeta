@@ -83,14 +83,17 @@ class ApprovalGate:
         execution_token: str | None = None,
         capability: ApprovalCapability,
         span: SpanHandle | None = None,
+        floor: str = "allow", check: Callable[[], bool] | None = None,
     ) -> ApprovalGateResult:
         outcome = await self.authorize(
             tool_call, signal, advance_generation, lifecycle,
             skip_approval=skip_approval, persist_request=persist_request,
-            execution_token=execution_token, capability=capability, span=span,
+            execution_token=execution_token, capability=capability, span=span, floor=floor, check=check,
         )
         if outcome.result is not None:
             return outcome
+        if check is not None and not check():
+            return replace(outcome, result=_denied(tool_call.id, "delivery tool policy changed"))
         result = await self.run_hook(tool_call, arguments, outcome.signal)
         return replace(outcome, result=result) if result is not None else outcome
 
@@ -106,6 +109,7 @@ class ApprovalGate:
         execution_token: str | None = None,
         capability: ApprovalCapability,
         span: SpanHandle | None = None,
+        floor: str = "allow", check: Callable[[], bool] | None = None,
     ) -> ApprovalGateResult:
         execution_signal = signal
         span = span or _NO_SPAN
@@ -115,6 +119,9 @@ class ApprovalGate:
             return ApprovalGateResult(
                 result, execution_signal if signal is None else signal, approval_origin
             )
+        if floor == "deny" or (floor == "ask" and self.policy is None) or (check is not None and not check()):
+            return done(_denied(tool_call.id, "delivery tool policy"))
+        skip_approval = skip_approval and floor != "ask"
         if self.policy is not None and skip_approval:
             denied = await self.policy.explicit_deny(capability)
             if denied is not None:
@@ -131,6 +138,7 @@ class ApprovalGate:
                     tool_call, signal, persist_request=persist_request,
                     execution_token=execution_token, capability=capability,
                     on_pending=publication.pending, on_resolved=mark_resolved,
+                    **({"force_ask": floor == "ask", "check": check} if check is not None else {}),
                 )
                 if publication.asked_at is not None:
                     mark_resolved()

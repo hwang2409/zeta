@@ -355,6 +355,7 @@ def compose_runtime(
             skill_catalog=skill_catalog,
             root_project_id=metadata.project_id,
             parent_session_id=metadata.parent_session_id,
+            budget_home=manager.home,
             project_registry=project_registry,
             max_agent_depth=config.agents_max_depth,
             telemetry=telemetry,
@@ -452,10 +453,12 @@ def compose_runtime(
                                 token_budget=effective_budget,
                             )
                             loop.register_backend_owner(memory_backend)
+                await loop.prepare_session_tree_budget()
                 return await complete_reconciliation(
                     memory_backend,
                     prompt,
                     budget,
+                    admission=loop.context_assembler.request_admission,
                     project_id=metadata.project_id,
                     capture_home=capture_home,
                 )

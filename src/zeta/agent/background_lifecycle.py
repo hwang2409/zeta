@@ -14,6 +14,7 @@ from ..core.agent_progress import live_agent_lifecycle, publish_child_ended
 from ..core.checkpoints.mutation import AppendConversationRows, ConversationRow
 from ..core.child_runs import marker_supports_recovery
 from ..core.context_parts.code_audit import nested_call_data
+from ..core.delivery_tool_policy import DELIVERY_POLICY_BOUNDS, PolicyRevision
 from ..core.store import ConversationEntry, ConversationStore
 from ..protocol.terminal_error import read_terminal_error
 from ..protocol.types import (
@@ -47,6 +48,7 @@ from .receipt import (
     receipt_tool_result,
 )
 from .recovery_lease import AgentLoopForRecovery, acquire_recovery_subtree
+from .resume_descriptor import child_policy_bounds
 from .turn_limit import (
     background_turn_limit_state,
     project_payload,
@@ -240,6 +242,7 @@ def _decide_recovered_child(
     stores: dict[Path, ConversationStore],
     home_epoch: int,
     surviving: set[str],
+    policy_bounds: set[PolicyRevision],
 ) -> None:
     """Decide one child of ``parent`` after a restart, post-order.
 
@@ -263,10 +266,13 @@ def _decide_recovered_child(
     if child_store is not None:
         for nested_key, nested in child_store.agent_children().items():
             _decide_recovered_child(
-                loop, child_store, nested_key, nested, stores, home_epoch, surviving
+                loop, child_store, nested_key, nested, stores, home_epoch, surviving, policy_bounds
             )
     if _recoverable_marker(marker, child_store, parent):
         surviving.add(child_instance_id)
+        saved = marker.get("resume", {})
+        if "harness" not in saved:
+            policy_bounds.update(child_policy_bounds(saved))
         return
     if child_store is not None:
         adopt_agent_children(child_store, parent)
@@ -344,6 +350,8 @@ def _settle_recovered_child(
         if run_owner is not None:
             run_owner.run_id = child_instance_id
             data = run_owner.lifecycle_notice(data)
+        if (bounds := child_policy_bounds(marker.get("resume", {}))) and parent.deferred_delivery_policy_enabled:
+            data[DELIVERY_POLICY_BOUNDS] = [bound.to_stored() for bound in bounds]
         _recover_completion_notification(
             parent,
             notification_store,
@@ -397,25 +405,26 @@ def _publish_recovered_end(
         publish_child_ended(handle, receipt.seq, child_store.agent_lifecycle())
 
 
-def recover_agent_children(loop: AgentLoopForRecovery, home_epoch: int) -> None:
-    """Resolve child markers left by a process exit before resuming."""
+def recover_agent_children(loop: AgentLoopForRecovery, home_epoch: int) -> set[PolicyRevision]:
+    """Resolve child markers left by a process exit; return retained causal bounds."""
 
-    _recover_agent_children(loop, home_epoch)
+    return _recover_agent_children(loop, home_epoch)
 
 def _recover_agent_children(
     loop: AgentLoopForRecovery,
     home_epoch: int,
     *,
     should_stop: Callable[[], bool] | None = None,
-) -> None:
+) -> set[PolicyRevision]:
+    policy_bounds: set[PolicyRevision] = set()
     child_markers = loop.store.agent_children()
     if not child_markers:
         recover_orphaned_questions(loop.store)
-        return
+        return policy_bounds
     surviving: set[str] = set()
     for marker_key, marker in child_markers.items():
         if should_stop is not None and should_stop():
-            return
+            return policy_bounds
         child_path = Path(marker["child_session_path"])
         recovery_stores: dict[Path, ConversationStore] = {}
         with ExitStack() as recovery_leases:
@@ -428,9 +437,10 @@ def _recover_agent_children(
                 ))
                 continue
             _decide_recovered_child(
-                loop, loop.store, marker_key, marker, recovery_stores, home_epoch, surviving
+                loop, loop.store, marker_key, marker, recovery_stores, home_epoch, surviving, policy_bounds
             )
     recover_orphaned_questions(loop.store, excluded_child_subtrees=surviving)
+    return policy_bounds
 
 BuildResult = Callable[..., dict[str, object]]
 
