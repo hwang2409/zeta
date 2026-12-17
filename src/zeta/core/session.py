@@ -42,7 +42,7 @@ from .session_execution import (
     session_owner_status,
 )
 from .store.prompt_composition import PromptCompositionMixin
-from ._session_publication import (
+from .session_publication import (
     OwnedPublicationAttempt,
     SessionPublicationInProgressError,
     owned_publication_attempt,
@@ -55,6 +55,7 @@ from .session_files import (
     SessionNotFoundError,
     SessionReferenceAuthority,
     reference_publication,
+    require_off_loop_lock,
     open_session_file,
     mutate_session_metadata,
     read_session_file,
@@ -347,41 +348,52 @@ class SessionManager(PromptCompositionMixin, SessionPreferenceMixin):
                     publication = attempt
                 else:
                     publication = nullcontext(_publication_attempt)
-                with publication as attempt, execution_lock(), session_root(self.sessions_dir) as root_fd:
-                    authority = attempt.reference(self.home, session_id)
-                    authority.validate(referenced_ids)
-                    authority.mark_installed((session_id,))
-                    # Never replace another creator's entry, even a non-cooperating one.
-                    try:
-                        os.mkdir(session_id, mode=0o700, dir_fd=root_fd)
-                    except FileExistsError:
-                        if _session_id is not None:
-                            raise SessionError("session id already exists") from None
-                        collisions += 1
-                        continue
-                    try:
-                        with child_directory(root_fd, session_id) as destination_fd:
-                            execution_lease = SessionExecutionLease.acquire(
-                                destination_fd,
-                                session_id=session_id,
-                                owner=OwnerHint(self._owner_surface),
-                                home=self.home,
-                            )
-                        try:
-                            return self._publish_created_session(
-                                root_fd=root_fd, staged=staged, metadata=metadata,
-                                session_id=session_id,
-                                parent_session_id=parent_session_id,
-                                project_id=project_id, project_role=project_role,
-                                execution_lease=execution_lease, authority=authority,
-                                before_reference_publication=_before_reference_publication,
-                            )
-                        finally:
-                            execution_lease.close()
-                    except BaseException:
-                        self._discard_claimed_session(session_id, attempt)
-                        raise
+                with publication as attempt:
+                    opened = self._publish_staged_candidate(
+                        staged, metadata, attempt, _before_reference_publication,
+                    )
+                if opened is not None:
+                    return opened
+                if _session_id is not None:
+                    raise SessionError("session id already exists")
+                collisions += 1
         raise SessionError("could not allocate a unique session id")
+
+    def _publish_staged_candidate(
+        self, staged: SessionManager, metadata: SessionMetadata,
+        attempt: OwnedPublicationAttempt,
+        before_reference_publication: Callable[[OpenedSession], None] | None,
+    ) -> OpenedSession | None:
+        session_id = metadata.session_id
+        parent_id = metadata.parent_session_id
+        with execution_lock(), session_root(self.sessions_dir) as root_fd:
+            authority = attempt.reference(self.home, session_id)
+            authority.validate((parent_id,) if parent_id else ())
+            authority.mark_installed((session_id,))
+            # Never replace another creator's entry, even a non-cooperating one.
+            try:
+                os.mkdir(session_id, mode=0o700, dir_fd=root_fd)
+            except FileExistsError:
+                return None
+            try:
+                with child_directory(root_fd, session_id) as destination_fd:
+                    execution_lease = SessionExecutionLease.acquire(
+                        destination_fd, session_id=session_id,
+                        owner=OwnerHint(self._owner_surface), home=self.home,
+                    )
+                try:
+                    return self._publish_created_session(
+                        root_fd=root_fd, staged=staged, metadata=metadata,
+                        session_id=session_id, parent_session_id=parent_id,
+                        project_id=metadata.project_id, project_role=metadata.project_role,
+                        execution_lease=execution_lease, authority=authority,
+                        before_reference_publication=before_reference_publication,
+                    )
+                finally:
+                    execution_lease.close()
+            except BaseException:
+                self._discard_claimed_session(session_id, attempt)
+                raise
 
     def _publish_created_session(
         self,
@@ -1083,17 +1095,26 @@ class SessionManager(PromptCompositionMixin, SessionPreferenceMixin):
         a done delete.
         """
 
+        require_off_loop_lock("session publication")
         full_id = session_id
         try:
-            with reference_publication(self.home, self._storage_lease):
-                full_id = self.resolve_id(session_id)
-                identity = (self.sessions_dir / full_id).lstat()
-            with owned_publication_attempt(self.home, self._storage_lease, full_id) as attempt:
-                return self._delete_generation(full_id, attempt, expected=identity)
+            with ExitStack() as pin:
+                with reference_publication(self.home, self._storage_lease):
+                    full_id = self.resolve_id(session_id)
+                    with session_root(self.sessions_dir) as root_fd:
+                        fd = pin.enter_context(child_directory(root_fd, full_id))
+                    identity = os.fstat(fd)
+                # Keep the inode pin (not a directory flock) across admission.
+                with owned_publication_attempt(self.home, self._storage_lease, full_id) as attempt:
+                    return self._delete_generation(full_id, attempt, expected=identity)
         except SessionInUseError:
             raise
         except (OSError, SessionError) as exc:
             raise SessionError(f"session {full_id} could not be deleted: {exc}") from exc
+
+    async def delete_async(self, session_id: str) -> str | None:
+        """Run one complete deletion attempt off the event loop."""
+        return await run_must_complete_thread_call(lambda: self.delete(session_id))
 
     def _delete_generation(
         self, full_id: str, attempt: OwnedPublicationAttempt, *,
@@ -1104,17 +1125,17 @@ class SessionManager(PromptCompositionMixin, SessionPreferenceMixin):
         attempt.reference(self.home, full_id)
         project_id: str | None = None
         try:
-            try:
-                project_id = self._read(full_id).project_id
-            except SessionError:
-                # Keep deletion available for corrupt sessions; cleanup is best effort.
-                pass
             with session_directory(self.sessions_dir, full_id, exclusive=True) as (
                 root_fd,
                 session_fd,
             ):
                 if expected is not None and not os.path.samestat(expected, os.fstat(session_fd)):
                     raise SessionInUseError("session generation changed; retry")
+                try:
+                    project_id = self._read(full_id, directory_fd=session_fd).project_id
+                except SessionError:
+                    # Keep deletion available for corrupt sessions.
+                    pass
                 lock_fd = open_session_file(session_fd, ".lock", os.O_RDWR | os.O_CREAT)
                 try:
                     try:

@@ -17,7 +17,7 @@ from typing import BinaryIO
 from urllib.parse import unquote, urlparse
 
 from .. import memory_migration_plan, project_schema, storage_format
-from ..core import _publication_stripes as stripes
+from ..core import session_publication
 from ..core.process_env import subprocess_env
 from ..core.session_files import (
     GENERATION_DOMAIN,
@@ -375,11 +375,11 @@ def _reference_gate(home, ids, *, nonblocking=False):
 
 
 _REMOTE_PUBLICATION = (
-    f"\nSESSION_PUBLICATION_ROOT = {stripes.SESSION_PUBLICATION_ROOT!r}\n"
-    f"SESSION_PUBLICATION_STRIPES = {stripes.SESSION_PUBLICATION_STRIPES}\n"
+    f"\nSESSION_PUBLICATION_ROOT = {session_publication.SESSION_PUBLICATION_ROOT!r}\n"
+    f"SESSION_PUBLICATION_STRIPES = {session_publication.SESSION_PUBLICATION_STRIPES}\n"
     "import hashlib, re\nfrom contextlib import ExitStack\n"
     + "\n".join(inspect.getsource(fn) for fn in (
-        stripes.stripe_index, stripes._check_entry, stripes.lock_stripes,
+        session_publication.stripe_index, session_publication._check_entry, session_publication.lock_stripes,
     ))
     + r'''
 @contextlib.contextmanager
@@ -822,6 +822,23 @@ class SshTransport:
             _PROJECT_FETCH_SCRIPT, "project", ident, destination
         )
 
+    def _fetch_error(
+        self, result: subprocess.CompletedProcess[bytes], kind: str, ident: str,
+    ) -> RemoteSyncError:
+        stderr = result.stderr.decode(errors="replace").strip()
+        status = result.returncode
+        if (kind, status) == ("session", 55):
+            return RemoteSessionPendingError()
+        messages = {
+            (kind, 44): f"remote {kind} {ident} was not found",
+            (kind, 52): f"project registry busy on {self.name}; retry",
+            ("session", 54): stderr or "session reference unavailable",
+            ("session", 56): "remote session is changing; retry",
+        }
+        return RemoteSyncError(messages.get(
+            (kind, status), f"SSH snapshot failed on {self.host} (exit {status}): {stderr}",
+        ))
+
     def _fetch_archive(
         self, script: str, kind: str, ident: str, destination: Path
     ) -> None:
@@ -832,21 +849,8 @@ class SshTransport:
                 [self._home(), ident],
                 archive,
             )
-            if result.returncode == 44:
-                raise RemoteSyncError(f"remote {kind} {ident} was not found")
-            if result.returncode == 54 and kind == "session":
-                raise RemoteSyncError(result.stderr.decode(errors="replace").strip() or "session reference unavailable")
-            if result.returncode == 55 and kind == "session":
-                raise RemoteSessionPendingError()
-            if result.returncode == 56 and kind == "session":
-                raise RemoteSyncError("remote session is changing; retry")
-            if result.returncode == 52:
-                raise RemoteSyncError(f"project registry busy on {self.name}; retry")
             if result.returncode:
-                raise RemoteSyncError(
-                    f"SSH snapshot failed on {self.host} (exit {result.returncode}): "
-                    f"{result.stderr.decode(errors='replace').strip()}"
-                )
+                raise self._fetch_error(result, kind, ident)
             _unpack(
                 archive,
                 destination,
@@ -1094,7 +1098,7 @@ def _validate_member(member: tarfile.TarInfo) -> None:
     if (
         not parts
         or parts[0] != "payload"
-        or any(part in {"", ".", "..", stripes.SESSION_PUBLICATION_ROOT} for part in parts)
+        or any(part in {"", ".", "..", session_publication.SESSION_PUBLICATION_ROOT} for part in parts)
         or member.issym()
         or member.islnk()
     ):

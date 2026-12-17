@@ -12,9 +12,8 @@ from types import SimpleNamespace
 import pytest
 
 from tests.support.owned import hang_guard
-from zeta.core import _publication_stripes as stripes
-from zeta.core import _session_publication as publication
 from zeta.core import session as sessions
+from zeta.core import session_publication as publication
 from zeta.core.session_files import SessionError, SessionReferenceGate
 from zeta.remote_sync import ssh
 from zeta.storage_format import GATED_HOME_PATHS, open_writer, verify
@@ -28,18 +27,18 @@ def _id(n):
 
 def _peer(ident, *, same):
     return next(_id(n) for n in range(1, 2000) if _id(n) != ident and (
-        stripes.stripe_index(_id(n)) == stripes.stripe_index(ident)
+        publication.stripe_index(_id(n)) == publication.stripe_index(ident)
     ) == same)
 
 
 def _stripe(home, ident):
-    return home / stripes.SESSION_PUBLICATION_ROOT / f"stripe-{stripes.stripe_index(ident):03d}.lock"
+    return home / publication.SESSION_PUBLICATION_ROOT / f"stripe-{publication.stripe_index(ident):03d}.lock"
 
 
 def test_bounded_stripes_are_private_and_not_gated(tmp_path):
-    assert stripes.SESSION_PUBLICATION_ROOT not in GATED_HOME_PATHS
+    assert publication.SESSION_PUBLICATION_ROOT not in GATED_HOME_PATHS
     # Bootstrap from a home that already has a coordination directory.
-    root = tmp_path / stripes.SESSION_PUBLICATION_ROOT
+    root = tmp_path / publication.SESSION_PUBLICATION_ROOT
     root.mkdir(mode=0o700)
     with open_writer(tmp_path) as lease:
         for n in range(2500):
@@ -76,9 +75,9 @@ def test_unsafe_stripes_are_never_repaired(tmp_path, monkeypatch, shape):
                 if shape == "hardlink":
                     os.link(path, tmp_path / "second")  # synthetic, empty stripe inode
                 elif shape == "owner":
-                    monkeypatch.setattr(stripes.os, "geteuid", lambda: path.lstat().st_uid + 1)
+                    monkeypatch.setattr(publication.os, "geteuid", lambda: path.lstat().st_uid + 1)
                 elif shape == "replaced":
-                    original = stripes.open_created
+                    original = publication.open_created
 
                     def replace_after_open(name, flags, mode, *, dir_fd):
                         fd = original(name, flags, mode, dir_fd=dir_fd)
@@ -86,7 +85,7 @@ def test_unsafe_stripes_are_never_repaired(tmp_path, monkeypatch, shape):
                         path.touch(mode=0o600)
                         return fd
 
-                    monkeypatch.setattr(stripes, "open_created", replace_after_open)
+                    monkeypatch.setattr(publication, "open_created", replace_after_open)
         entry = path if not shape.startswith("root-") else path.parent
         before = entry.lstat()
         with pytest.raises(SessionError, match="publication authority is unsafe"):
@@ -103,12 +102,12 @@ def test_generated_mapping_and_cross_process_nonblocking_exclusion(tmp_path):
     same = _peer(ident, same=True)
     different = _peer(ident, same=False)
     generated = ssh._SESSION_REFERENCE_GATE + ssh._REMOTE_PUBLICATION
-    fixtures = [ident, "f" * 32, "0123456789abcdef" * 2, *map(_id, range(1000))]
+    fixtures = [ident, "f" * 32, "0123456789abcdef" * 2, "corrupt", "old session", "音", *map(_id, range(1000))]
     mapping = subprocess.run(
         [sys.executable, "-c", generated + "\nfor ident in sys.argv[1:]: print(stripe_index(ident))", *fixtures],
         capture_output=True, timeout=hang_guard(10), check=True,
     )
-    assert list(map(int, mapping.stdout.splitlines())) == [stripes.stripe_index(item) for item in fixtures]
+    assert list(map(int, mapping.stdout.splitlines())) == [publication.stripe_index(item) for item in fixtures]
     script = generated + '''
 with _publication(pathlib.Path(sys.argv[1]), sys.argv[2]):
     pass
@@ -142,25 +141,25 @@ def test_reference_first_sorted_deduplicated_and_closed_on_contention(tmp_path, 
     first = _id(0)
     same = _peer(first, same=True)
     second = _peer(first, same=False)
-    ids = sorted([first, second], key=stripes.stripe_index)
+    ids = sorted([first, second], key=publication.stripe_index)
     high = ids[1]
     with open_writer(tmp_path) as lease:
         with publication.owned_publication_attempt(tmp_path, lease, high):
             calls = []
-            original = stripes.fcntl.flock
+            original = publication.fcntl.flock
 
             def flock(fd, op):
-                if op != stripes.fcntl.LOCK_UN:
+                if op != publication.fcntl.LOCK_UN:
                     calls.append((os.fstat(fd).st_ino, op))
                 return original(fd, op)
 
-            monkeypatch.setattr(stripes.fcntl, "flock", flock)
+            monkeypatch.setattr(publication.fcntl, "flock", flock)
             assert publication.try_owned_publication_attempt(
                 tmp_path, lease, high, stripe_ids=(*ids, same),
             ) is None
-            assert calls[0][1] == stripes.fcntl.LOCK_SH | stripes.fcntl.LOCK_NB
+            assert calls[0][1] == publication.fcntl.LOCK_SH | publication.fcntl.LOCK_NB
             assert calls[1:] == [(
-                _stripe(tmp_path, ident).stat().st_ino, stripes.fcntl.LOCK_EX | stripes.fcntl.LOCK_NB,
+                _stripe(tmp_path, ident).stat().st_ino, publication.fcntl.LOCK_EX | publication.fcntl.LOCK_NB,
             ) for ident in ids]
             with publication.owned_publication_attempt(tmp_path, lease, ids[0]):
                 pass
@@ -277,16 +276,16 @@ def test_stripe_setup_syncs_root_file_and_parent_before_return(tmp_path, monkeyp
             original(fd)
             history.append(os.fstat(fd).st_ino)
 
-        monkeypatch.setattr(stripes.os, "fsync", fsync)
+        monkeypatch.setattr(publication.os, "fsync", fsync)
         with publication.owned_publication_attempt(tmp_path, lease, _id(0)):
             stripe = _stripe(tmp_path, _id(0))
             assert history == [tmp_path.stat().st_ino, stripe.stat().st_ino, stripe.parent.stat().st_ino]
 
 
-def test_delete_refuses_a_generation_replaced_before_admission(tmp_path, monkeypatch):
+@pytest.mark.parametrize("ident", ["1" * 32, "corrupt"])
+def test_delete_refuses_a_generation_replaced_before_admission(tmp_path, monkeypatch, ident):
     manager = sessions.SessionManager(tmp_path)
-    opened = manager.create(provider="claude", model="sonnet", cwd=tmp_path)
-    ident = opened.metadata.session_id
+    opened = manager.create(provider="claude", model="sonnet", cwd=tmp_path, _session_id=ident)
     opened.store.close()
     path = manager.sessions_dir / ident
     original = sessions.owned_publication_attempt
@@ -310,7 +309,7 @@ def test_publisher_inventory_requires_policy_for_new_session_writes_and_copies()
     # Direct filesystem sites and call seams are both inventoried, so moving a
     # copier into another function or adding a fixed-ID caller needs a decision.
     policies = {
-        ("core/session.py", "create", "mkdir"): "owned before claim",
+        ("core/session.py", "_publish_staged_candidate", "mkdir"): "owned before claim",
         ("core/session.py", "_publish_created_session", "replace"): "moves files into owned claim",
         ("core/session.py", "create", "ConversationStore"): "private staging",
         ("core/session.py", "_delete_generation", "rmtree"): "owned delete and cleanup",

@@ -3502,7 +3502,7 @@ def test_corrupt_machine_id_repaired_once_under_concurrency(tmp_path: Path) -> N
 @pytest.mark.platform
 @pytest.mark.parametrize("kind", ["local", "ssh"])
 def test_source_transfer_refuses_busy_stripe_and_excludes_coordination(tmp_path, monkeypatch, kind):
-    from zeta.core._session_publication import owned_publication_attempt
+    from zeta.core.session_publication import owned_publication_attempt
 
     source = tmp_path / "source"
     ident = _ssh_session(source)
@@ -3552,7 +3552,7 @@ def test_ssh_pending_operation_is_typed_and_does_not_mutate_source(tmp_path, mon
 @pytest.mark.parametrize("kind", ["local", "ssh"])
 def test_source_holds_stripe_through_copy_or_stream(tmp_path, monkeypatch, kind):
     from tests.support.owned import hang_guard
-    from zeta.core._session_publication import SessionPublicationInProgressError
+    from zeta.core.session_publication import SessionPublicationInProgressError
 
     source = tmp_path / "source"
     ident = _ssh_session(source)

@@ -8972,7 +8972,7 @@ async def test_runtime_failure_releases_all_session_leases(
         sessions = runtime.manager.list_sessions()
         assert len(sessions) == (2 if failure in {"replace-close", "activate"} else 1)
         for metadata in sessions:
-            runtime.manager.delete(metadata.session_id)
+            await runtime.manager.delete_async(metadata.session_id)
         assert runtime.manager.list_sessions() == []
     finally:
         await runtime.close()

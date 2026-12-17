@@ -21,7 +21,6 @@ from typing import Protocol
 
 from ..attention_forks import remove_attention_source_links
 from ..attention_records import remove_fork_session_links
-from ..core._session_publication import try_owned_publication_attempt
 from ..core.session_files import (
     SessionError,
     SessionReferenceGate,
@@ -29,6 +28,7 @@ from ..core.session_files import (
     child_directory,
     read_reference_generation,
 )
+from ..core.session_publication import try_owned_publication_attempt
 from ..project_errors import ProjectRegistryError
 from ..project_inbox import InboxError, ProjectInbox
 from ..project_registry import ProjectRegistry

@@ -1190,7 +1190,7 @@ async def test_discussion_fork_retries_the_same_fixed_id_off_loop(tmp_path, monk
     from types import SimpleNamespace
 
     from zeta import attention_forks
-    from zeta.core import _session_publication as publication
+    from zeta.core import session_publication as publication
 
     manager = await asyncio.to_thread(SessionManager, tmp_path)
 

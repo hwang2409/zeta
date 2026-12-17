@@ -20,11 +20,6 @@ from .attention_records import (
     read_bounded_session_json,
 )
 from .config.tool_policy import ToolPolicy
-from .core._session_publication import (
-    OwnedPublicationAttempt,
-    owned_publication_attempt,
-    run_owned_publication_transaction,
-)
 from .core.checkpoints import ConversationEntry
 from .core.session import OpenedSession, SessionManager
 from .core.session_files import (
@@ -33,6 +28,10 @@ from .core.session_files import (
     open_session_file,
     session_directory,
     write_session_file,
+)
+from .core.session_publication import (
+    OwnedPublicationAttempt,
+    run_owned_publication_transaction,
 )
 from .core.store.prompt_composition import clone_prompt_composition
 from .protocol.types import Message, MessageRole, TextContent, ToolUseContent
@@ -426,15 +425,8 @@ def create_discussion_fork(
     home: Path, source_session_id: str, attention_id: str,
     registry_state: ProjectRegistryState | None = None,
 ) -> str:
-    """Synchronous one-shot adapter for fixed-ID discussion publication."""
-    prepared = _prepare_discussion_fork(home, source_session_id, attention_id, registry_state)
-    if isinstance(prepared, str):
-        return prepared
-    manager, fork_id, publish = prepared
-    with owned_publication_attempt(
-        manager.home, manager._storage_lease, fork_id, stripe_ids=(source_session_id,),
-    ) as attempt:
-        return publish(attempt)
+    """Run the fixed-ID transaction from a synchronous caller."""
+    return asyncio.run(create_discussion_fork_async(home, source_session_id, attention_id, registry_state))
 
 
 async def create_discussion_fork_async(

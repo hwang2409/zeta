@@ -23,11 +23,6 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Protocol
 
-from ..core._publication_stripes import SESSION_PUBLICATION_ROOT
-from ..core._session_publication import (
-    SessionPublicationInProgressError,
-    owned_publication_attempt,
-)
 from ..core.process_env import subprocess_env
 from ..core.session import SessionManager
 from ..core.session_execution import RUNTIME_LEASE_NAME
@@ -38,6 +33,11 @@ from ..core.session_files import (
     session_directory,
 )
 from ..core.session_metadata import SessionMetadata
+from ..core.session_publication import (
+    SESSION_PUBLICATION_ROOT,
+    SessionPublicationInProgressError,
+    owned_publication_attempt,
+)
 from ..core.store import ConversationStore
 from ..core.transcript_recovery import RepairTarget, validate_recovery_records
 from ..locking import shape_lock

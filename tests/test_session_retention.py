@@ -1494,7 +1494,7 @@ def test_armed_completed_preview_quarantines_eligible_root(tmp_path, busy):
         if busy:
             import fcntl
 
-            from zeta.core._publication_stripes import stripe_index
+            from zeta.core.session_publication import stripe_index
 
             # A stripe-only holder models the gap after the exclusive
             # reservation proof; a composite holder would stop that phase.
