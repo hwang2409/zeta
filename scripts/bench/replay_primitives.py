@@ -127,9 +127,9 @@ class ScriptedResponse:
     """One deterministic NDJSON reply frame schedule for StubOllama."""
 
     content_frames: int
+    prompt: str
     frame_interval_seconds: float = 0.0
     content_text: str = ". "
-    prompt: str | None = None
 
 
 class StubOllama:
@@ -173,9 +173,10 @@ class StubOllama:
                     return False
                 try:
                     messages = json.loads(body)["messages"]
-                    last = next(msg for msg in reversed(messages) if msg["role"] == "user")
-                    return last["content"] == prompt
-                except (KeyError, TypeError, ValueError, StopIteration):
+                    # The exact tagged turn must occur once. The adapter can place
+                    # other user-role rows after it, so position is not identity.
+                    return sum(msg["role"] == "user" and msg["content"] == prompt for msg in messages) == 1
+                except (KeyError, TypeError, ValueError):
                     return False
 
             def do_POST(self) -> None:
@@ -205,7 +206,7 @@ class StubOllama:
                             exhausted = False
                     else:
                         exhausted = False
-                if spec is not None and spec.prompt is not None and not self._matches(body, spec.prompt):
+                if spec is not None and not self._matches(body, spec.prompt):
                     with stub._lock:
                         stub.unexpected_requests += 1
                     exhausted = True

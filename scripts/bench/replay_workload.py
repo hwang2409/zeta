@@ -47,9 +47,13 @@ from replay_receipts import (
 )
 
 PROMPT = " › ".encode()
-READY = "bench ready"
-TURNS = tuple(f"bench turn {index:02d}" for index in range(10))
-STREAM = "bench stream"
+TURN_LABELS = ("bench ready", *(f"bench turn {index:02d}" for index in range(10)), "bench stream")
+
+
+def replay_prompts(pair_id: str) -> tuple[str, ...]:
+    # Fresh pair identity distinguishes new turns from retained history, while
+    # off/on within the pair type identical text. run() validates the pair id.
+    return tuple(f"{label} [replay:{pair_id}]" for label in TURN_LABELS)
 
 
 def _scale(store: Any, metadata: Any) -> dict:
@@ -277,23 +281,23 @@ def _wait_tui(tui: Any, predicate: Any, timeout: float = 60) -> None:
         require(tui.read(min(0.025, remaining)) >= 0, "early TUI exit")
 
 
-def drive_tui(tui: Any, stub: Any) -> dict:
+def drive_tui(tui: Any, stub: Any, prompts: tuple[str, ...]) -> dict:
     from replay_receiver import interaction_ready_report
 
     samples: dict[str, list] = {key: [] for key in SAMPLE_COUNTS}
     ready_report = interaction_ready_report(tui.box.site, tui.process.pid)
     # A resumed TUI can paint while startup still queues submissions.
     _wait_tui(tui, lambda: PROMPT in tui.output and ready_report.is_file(), timeout=120)
-    for index, text in enumerate((READY, *TURNS, STREAM)):
+    for index, text in enumerate(prompts):
         os.write(tui.master, text.encode())
         require(tui.quiet(0.1, timeout=10) is not None, "composer not ready")
         sent = time.perf_counter_ns()
         os.write(tui.master, b"\r")
         _wait_tui(tui, lambda index=index: len(stub.requests) > index)
         load = load1()
-        if 1 <= index <= len(TURNS):
+        if 0 < index < len(prompts) - 1:
             samples["provider_send"].append([(stub.requests[index] - sent) / 1e6, load])
-        if text == STREAM:
+        if index == len(prompts) - 1:
             require(len(stub.completions) == index, "stream ended before probes")
             keys = tui.keys(30, gap=0.1, raw=True)["raw"]
             for key in ("first_byte", "render"):
@@ -352,9 +356,10 @@ def _run_production(attestation: Any, row: dict, tui_type: Any, preflight_path: 
 
     # Install the guard in the parent as well. It is active only in this command.
     with contextlib.ExitStack() as stack:
+        prompts = replay_prompts(row["pair_id"])
         script = [
-            ScriptedResponse(n, 0.025 if n > 1 else 0, prompt=prompt)
-            for n, prompt in zip(FRAMES, (READY, *TURNS, STREAM), strict=True)
+            ScriptedResponse(n, prompt=prompt, frame_interval_seconds=0.025 if n > 1 else 0)
+            for n, prompt in zip(FRAMES, prompts, strict=True)
         ]
         stub = StubOllama(scripted_responses=script)
         stack.callback(stub.close)
@@ -367,7 +372,7 @@ def _run_production(attestation: Any, row: dict, tui_type: Any, preflight_path: 
         _step(row, "tui_drive")
         tui = tui_type(runtime, home, sid, home)
         try:
-            row["samples"] = drive_tui(tui, stub)
+            row["samples"] = drive_tui(tui, stub, prompts)
         except BaseException:
             tui.close()
             raise
