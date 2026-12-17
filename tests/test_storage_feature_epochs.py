@@ -189,7 +189,8 @@ async def test_main_epoch_16_advances_all_final_shapes_to_17(tmp_path):
     from zeta.core.store import ConversationStore
 
     predecessor, port = 16, 17
-    assert storage_format.writer_epoch() == port
+    # The telemetry feature epoch (port + 1) owns SESSION_INCARNATION only.
+    assert storage_format.writer_epoch() == port + 1
     feature = storage_format.StorageFeature
     shipped = {
         feature.SESSION_TREE_BUDGET,
@@ -206,7 +207,9 @@ async def test_main_epoch_16_advances_all_final_shapes_to_17(tmp_path):
         feature.IDEMPOTENT_NEW_SESSION,
         feature.SESSION_TREE_BUDGET_WINDOWS,
     }
-    assert max(storage_format.FEATURE_EPOCHS.values()) == port
+    assert {key for key, epoch in storage_format.FEATURE_EPOCHS.items() if epoch > port} == {
+        feature.SESSION_INCARNATION,
+    }
     limits, policy = BudgetLimits(5, 100, 5), BudgetWindowPolicy((70, 90))
     wire = {"session_tree_budget": asdict(limits), "session_tree_budget_window": policy.to_wire()}
 
