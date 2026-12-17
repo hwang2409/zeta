@@ -198,6 +198,17 @@ ACCEPTED_KEY_SETS: Final[dict[str, frozenset[str]]] = {
         "version", "operation_digest", "request_identity_digest", "initial_settings",
         "initial_settings_state",
     }),
+    "zeta.session_tree_budget_window_event_v1": frozenset({
+        "transition", "event_id", "window_id", "session_tree_budget_window", "metric", "threshold_percent",
+        "source_session_id", "source_kind", "previous_window_id", "skipped_windows",
+    }),
+    "zeta.new_session_operation_v2": frozenset({
+        "version", "operation_digest", "request_identity_digest", "initial_settings",
+        "initial_settings_state",
+    }),
+    "zeta.new_session_operation_initial_settings_v2": frozenset({
+        "provider", "model", "cwd", "approval_mode", "session_tree_budget", "session_tree_budget_window",
+    }),
     "zeta.notification_context_v1": frozenset({"version", "matches"}),
     "notification_context_match": frozenset({
         "registration_row_id", "work", "correlation_key", "notification_ids",

@@ -32,6 +32,7 @@ FEATURE_EFFECTS: dict[FeatureDescriptor, str] = {
     FeatureDescriptor.IDEMPOTENT_NEW_SESSION_V1: (
         'protocol 1.1 or later: recover the exact session created by `new_session(operation_id)` on an enabled home'
     ),
+    FeatureDescriptor.SESSION_TREE_BUDGET_WINDOWS_V1: "Configure UTC-day windows and observe committed budget changes (protocol 1.2).",
     FeatureDescriptor.SESSION_TREE_BUDGET_V1: "Configure and observe an immutable root session-tree usage budget.",
     FeatureDescriptor.MCP_ACTION_REVISION_V1: (
         '`mcp_server_test`, `mcp_auth_start`, and `mcp_auth_logout` accept the revision from '
@@ -303,7 +304,7 @@ def render(document: str) -> str:
 def _error_data(item: ErrorDescriptor) -> dict[str, object]:
     """JSON Schema of ``error.data``; a declared data code is always ``data.code``."""
     schema: dict[str, object] = {"type": "object"}
-    if item.name.startswith("NEW_SESSION_OPERATION_"):
+    if item.name.startswith("NEW_SESSION_OPERATION_") or item is ErrorDescriptor.SESSION_TREE_BUDGET_WINDOW_CONFLICT:
         schema["additionalProperties"] = False
     fields = ERROR_DATA_FIELDS.get(item.name, ({}, {}))
     required = {**fields[0], **({"code": {"const": item.data_code}} if item.data_code else {})}

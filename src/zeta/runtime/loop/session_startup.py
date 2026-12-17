@@ -3,18 +3,26 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 from collections.abc import Callable
 
 from ...agent import recovery_lease
+from ...core.checkpoints.mutation import ConversationDedupeConflict
 from ...core.session_tree_budget import (
     BudgetEnableBusy,
+    BudgetError,
     BudgetLimits,
+    BudgetSnapshot,
     BudgetUpdate,
+    BudgetWindowPolicy,
+    BudgetWindowSnapshot,
     ExternalHarnessBudgetRefusal,
     SessionTreeBudget,
 )
 from ...protocol.types import StreamEvent, StreamEventType
+
+logger = logging.getLogger(__name__)
 
 
 class SessionStartupMixin:
@@ -22,7 +30,8 @@ class SessionStartupMixin:
         return await self.configure_session_tree_budget()
 
     async def configure_session_tree_budget(
-        self, limits: BudgetLimits | None = None, *, busy: Callable[[], bool] | None = None,
+        self, limits: BudgetLimits | None = None, *, window_policy: BudgetWindowPolicy | None = None,
+        busy: Callable[[], bool] | None = None,
     ) -> SessionTreeBudget | None:
         admission = self.context_assembler.request_admission
         if self._budget_startup is None:
@@ -47,25 +56,58 @@ class SessionStartupMixin:
                     # The startup lock also gates memory dispatch. Install the durable
                     # owner even if publication completes as the RPC is canceled.
                     try:
-                        await candidate.create(limits)
+                        await candidate.create(limits, window_policy=window_policy)
                     finally:
                         if (snapshot := await candidate.snapshot()) is not None:
-                            self.session_tree_budget_snapshot = snapshot
-                            candidate.on_update = self._publish_budget_update
-                            admission.tree_budget = candidate
+                            self._bind_budget(candidate, snapshot)
                 if (snapshot := await candidate.recover(execution)) is not None:
-                    self.session_tree_budget_snapshot = snapshot
-                    candidate.on_update = self._publish_budget_update
-                    admission.tree_budget = candidate
+                    self._bind_budget(candidate, snapshot)
                 self._budget_home = None
             elif limits is not None:
-                await owner.create(limits)
-            return admission.tree_budget
+                await owner.create(limits, window_policy=window_policy)
+            owner = admission.tree_budget
+        if limits is not None and owner is not None and owner.on_window_events is not None:
+            await owner.snapshot()
+        return owner
+
+    def _bind_budget(self, owner: SessionTreeBudget, snapshot: BudgetSnapshot | BudgetWindowSnapshot) -> None:
+        self.session_tree_budget_snapshot = snapshot
+        owner.on_update = self._publish_budget_update
+        if self._activated and isinstance(snapshot, BudgetWindowSnapshot):
+            owner.on_window_events = self._drain_budget_window_events
+        self.context_assembler.request_admission.tree_budget = owner
+
+    async def _drain_budget_window_events(self, pending: tuple[dict, ...]) -> None:
+        owner = self.context_assembler.request_admission.tree_budget
+        assert owner is not None
+        for event in pending:
+            try:
+                delta = await self.store.append_budget_window_event_async(event)
+            except ConversationDedupeConflict:
+                raise
+            except Exception:
+                logger.warning("could not append session tree budget window event", exc_info=True)
+                return
+            if delta.duplicate is False:
+                (entry,) = delta.committed_entries
+                try:
+                    self._publish_background_event(StreamEvent(
+                        StreamEventType.SESSION_TREE_BUDGET_WINDOW_CHANGED, data=entry.data, row_seq=entry.seq,
+                    ))
+                except Exception:
+                    logger.warning("could not publish session tree budget window event", exc_info=True)
+            try:
+                await owner._ack_window_event(event["event_id"])
+            except BudgetError:
+                logger.warning("could not acknowledge session tree budget window event", exc_info=True)
+                return
 
     def _publish_budget_update(self, update: BudgetUpdate) -> None:
         if update.snapshot is None:
             return
         self.session_tree_budget_snapshot = update.snapshot
+        if isinstance(update.snapshot, BudgetWindowSnapshot):
+            return
         for crossing in update.crossings:
             self._publish_background_event(StreamEvent(
                 StreamEventType.SESSION_TREE_BUDGET_CHANGED,
@@ -84,11 +126,14 @@ class SessionStartupMixin:
         """Run frontend startup hooks after the frontend installs its sinks."""
         if self._activated:
             return
-        await self.prepare_session_tree_budget()
+        budget = await self.prepare_session_tree_budget()
         if self._activated:
             return
         self.store.bind_owner_thread()
         self._activated = True
+        if budget is not None and isinstance(self.session_tree_budget_snapshot, BudgetWindowSnapshot):
+            budget.on_window_events = self._drain_budget_window_events
+            await budget.snapshot()
         from ...attention_replies import AttentionReplies
 
         def recover_attention():

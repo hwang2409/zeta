@@ -105,6 +105,7 @@ _HISTORY_ROW_FEATURES = (
     "child_runs",
     "approval_origin",
     "delivery_policy",
+    "window_budget",
     "notification_context",
 )
 
@@ -118,6 +119,7 @@ def _history_feature_key(
     child_runs: bool,
     approval_origin: bool = False,
     delivery_policy: bool = False,
+    window_budget: bool = False,
     notification_context: bool = False,
 ) -> tuple[bool, ...]:
     values = locals()
@@ -150,6 +152,7 @@ def _cache(
     child_runs: bool = False,
     approval_origin: bool = False,
     delivery_policy: bool = False,
+    window_budget: bool = False,
     notification_context: bool = False,
 ) -> _CachedProjection | None:
     cache = getattr(store, "_serve_history_projections", {})
@@ -162,6 +165,7 @@ def _cache(
             child_runs=child_runs,
             approval_origin=approval_origin,
             delivery_policy=delivery_policy,
+            window_budget=window_budget,
             notification_context=notification_context,
         )
     )
@@ -178,6 +182,7 @@ def _publish_cache(
     child_runs: bool = False,
     approval_origin: bool = False,
     delivery_policy: bool = False,
+    window_budget: bool = False,
     notification_context: bool = False,
 ) -> None:
     cache = getattr(store, "_serve_history_projections", None)
@@ -193,6 +198,7 @@ def _publish_cache(
             child_runs=child_runs,
             approval_origin=approval_origin,
             delivery_policy=delivery_policy,
+            window_budget=window_budget,
             notification_context=notification_context,
         )
     ] = cached
@@ -353,6 +359,7 @@ def history_projection(
     child_runs: bool = False,
     approval_origin: bool = False,
     delivery_policy: bool = False,
+    window_budget: bool = False,
     notification_context: bool = False,
 ) -> HistoryProjection:
     """Return one immutable wire projection for the store's generation."""
@@ -365,6 +372,7 @@ def history_projection(
         child_runs=child_runs,
         approval_origin=approval_origin,
         delivery_policy=delivery_policy,
+        window_budget=window_budget,
         notification_context=notification_context,
     )
     generation = _generation(store)
@@ -440,6 +448,7 @@ def history_projection(
             "client_delivery",
             "approval_resolution",
             "approval_history",
+            "session_tree_budget_window_event",
             *NOTIFICATION_MARKERS,
         } or (entry.type == "turn_end" and served_turn_end):
             entries[-1].append(entry)
@@ -480,6 +489,7 @@ def history_projection(
             child_runs=child_runs,
             approval_origin=approval_origin,
             delivery_policy=delivery_policy,
+            window_budget=window_budget,
             notification_context=notification_context,
         )
         if cached is None or cached.generation != generation or cached.closed != closed:
@@ -492,6 +502,7 @@ def history_projection(
                 child_runs=child_runs,
                 approval_origin=approval_origin,
                 delivery_policy=delivery_policy,
+                window_budget=window_budget,
                 notification_context=notification_context,
                 cached=_CachedProjection(generation, built, closed),
             )
@@ -591,6 +602,7 @@ def _history_entry_rows(
     content_read: bool = False,
     approval_origin: bool = False,
     delivery_policy: bool = False,
+    window_budget: bool = False,
     notification_context: bool = False,
 ) -> list[dict[str, object]]:
     """Project one durable entry to one atomic group of history rows."""
@@ -612,6 +624,8 @@ def _history_entry_rows(
         accepted = data.get("_accepted_message")
         message = Message.from_dict(accepted) if isinstance(accepted, dict) else None
         return [event_contract.delivery_status_row(entry, message)]
+    if entry_type == "session_tree_budget_window_event":
+        return [event_contract.budget_window_history_row(entry)] if window_budget else []
     if entry_type == "turn_end":
         return [event_contract.served_turn_end_row(entry)]
     if entry_type == "approval_history":
@@ -809,6 +823,7 @@ def _history_group(
     approval_origin: bool,
     backward: bool,
     delivery_policy: bool = False,
+    window_budget: bool = False,
     notification_context: bool = False,
     validator: dict[str, object] | None,
     codec: FrameCodec | None = None,
@@ -828,6 +843,7 @@ def _history_group(
             content_read=content_read,
             approval_origin=approval_origin,
             delivery_policy=delivery_policy,
+            window_budget=window_budget,
             notification_context=notification_context,
         ), *([association_history_row(entry.id, projection.association_owners[entry.id])]
               if entry.id in projection.association_owners else []))
@@ -879,6 +895,7 @@ def _history_group_fits(
     content_read: bool = False,
     approval_origin: bool = False,
     delivery_policy: bool = False,
+    window_budget: bool = False,
     notification_context: bool = False,
     empty_page_size: int | None = None,
 ) -> tuple[bool, tuple[dict[str, object], ...], int]:
@@ -907,6 +924,7 @@ def _history_group_fits(
             content_read=content_read,
             approval_origin=approval_origin,
             delivery_policy=delivery_policy,
+            window_budget=window_budget,
             notification_context=notification_context,
         )
     ]

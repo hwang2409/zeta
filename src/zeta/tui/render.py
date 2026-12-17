@@ -16,7 +16,7 @@ from rich.syntax import Syntax
 from rich.text import Text
 
 from ..core.delivery_tool_policy import parse_policy_summary
-from ..core.session_tree_budget import BudgetError, parse_crossing
+from ..core.session_tree_budget import BudgetError, parse_crossing, parse_window_event
 from ..memory.safety import redact_secrets
 from ..protocol.types import (
     ErrorInfo,
@@ -516,6 +516,7 @@ def _compact_notification_text(value: str, limit: int) -> str:
 BACKGROUND_EVENTS_RENDERED_IMMEDIATELY = frozenset({
     StreamEventType.NOTIFICATION_CONTEXT_ASSOCIATED,
     StreamEventType.SESSION_TREE_BUDGET_CHANGED,
+    StreamEventType.SESSION_TREE_BUDGET_WINDOW_CHANGED,
     StreamEventType.ERROR,
     StreamEventType.CONFIG_CHANGED,
     StreamEventType.CHILD_MESSAGE_DELIVERED,
@@ -524,6 +525,7 @@ STREAM_EVENTS_RENDERED = frozenset({
     StreamEventType.NOTIFICATION_CONTEXT_ASSOCIATED,
     StreamEventType.DELIVERY_TOOL_POLICY_CHANGED,
     StreamEventType.SESSION_TREE_BUDGET_CHANGED,
+    StreamEventType.SESSION_TREE_BUDGET_WINDOW_CHANGED,
     StreamEventType.SESSION_SETTINGS_CHANGED,
     StreamEventType.MESSAGE_END,
     StreamEventType.RETRY,
@@ -596,6 +598,7 @@ EVENT_ROWS: dict[StreamEventType, EventRow | Callable[[StreamEvent, bool], Event
     StreamEventType.NOTIFICATION_CONTEXT_ASSOCIATED: EventRow.ECHO,
     StreamEventType.DELIVERY_TOOL_POLICY_CHANGED: EventRow.NOTICE,
     StreamEventType.SESSION_TREE_BUDGET_CHANGED: EventRow.NOTICE,
+    StreamEventType.SESSION_TREE_BUDGET_WINDOW_CHANGED: EventRow.NOTICE,
     StreamEventType.RETRY: _retry_row,
     StreamEventType.AGENT_NOTIFICATION: _notification_row,
     # the deferred `[zeta] skill refresh` harness row
@@ -858,6 +861,21 @@ def render_event(
     if event.type is StreamEventType.DELIVERY_TOOL_POLICY_CHANGED:
         label = delivery_policy_label(event.data)
         return Text(label, style=theme.WARNING) if label else None
+    if event.type is StreamEventType.SESSION_TREE_BUDGET_WINDOW_CHANGED:
+        try:
+            snapshot = parse_window_event(event.data)
+        except BudgetError:
+            return None
+        label = f"root budget {snapshot.window_id}"
+        transition = event.data["transition"]
+        if transition == "renewal":
+            return Text(f"{label} renewed")
+        metric = event.data["metric"]
+        used, limit = getattr(snapshot.used, metric), getattr(snapshot.limits, metric)
+        if transition == "warning":
+            threshold = event.data["threshold_percent"]
+            return Text(f"{label} warning: {metric} reached {threshold}% ({used:,}/{limit:,})", style=theme.WARNING)
+        return Text(f"{label} exhausted: {metric} ({used:,}/{limit:,})", style=theme.ERROR)
     if event.type is StreamEventType.SESSION_TREE_BUDGET_CHANGED:
         try:
             crossing, snapshot = parse_crossing(event.data)

@@ -13,12 +13,16 @@ from pathlib import Path
 from ...protocol import MAX_FRAME_BYTES
 from ...storage_format import ACCEPTED_KEY_SETS
 from ..session_files import SessionError, SessionInUseError, session_root
-from ..session_tree_budget import BudgetLimits
+from ..session_tree_budget import BudgetError, BudgetLimits, BudgetWindowPolicy
 
 OPERATION_FILE = "new-session-operation.json"
 NEW_SESSION_OPERATION_CANONICAL_OVERHEAD = 16_384
 MAX_NEW_SESSION_OPERATION_ARTIFACT_BYTES = MAX_FRAME_BYTES + NEW_SESSION_OPERATION_CANONICAL_OVERHEAD
 _SETTINGS_KEYS = frozenset({"provider", "model", "cwd", "approval_mode", "session_tree_budget"})
+_WINDOW = "session_tree_budget_window"
+_ARTIFACT_KEYS = {1: ACCEPTED_KEY_SETS["zeta.new_session_operation_v1"],
+                  2: ACCEPTED_KEY_SETS["zeta.new_session_operation_v2"]}
+_SETTINGS_V2 = ACCEPTED_KEY_SETS["zeta.new_session_operation_initial_settings_v2"]
 _BUDGET_KEYS = frozenset({"request_limit", "token_limit", "provider_turn_limit"})
 
 
@@ -47,6 +51,7 @@ def _canonical(value):
 class OperationIdentity:
     operation_digest: str
     request_identity_digest: str
+    version: int = 1
 
     @property
     def session_id(self) -> str:
@@ -60,7 +65,15 @@ class OperationIdentity:
             raise ValueError("operation ID must be strict UTF-8") from None
         if not 1 <= len(raw) <= 128:
             raise ValueError("operation ID must be 1–128 UTF-8 bytes")
-        identity = {"version": 1}
+        version = 2 if _WINDOW in params else 1
+        identity = {"version": version}
+        if version == 2:
+            try:
+                policy = BudgetWindowPolicy.from_mapping(params[_WINDOW])
+                BudgetLimits.from_mapping(params.get("session_tree_budget"))
+            except BudgetError:
+                raise ValueError("invalid session tree budget window configuration") from None
+            identity[_WINDOW] = {"present": True, "value": policy.to_wire()}
         for key in _SETTINGS_KEYS:
             if key not in params:
                 identity[key] = {"present": False}
@@ -79,7 +92,8 @@ class OperationIdentity:
             raise ValueError("session request must be strict UTF-8") from None
         return cls(
             hashlib.sha256(b"zeta.new_session.operation_id.v1\0" + raw).hexdigest(),
-            hashlib.sha256(b"zeta.new_session.request-identity.v1\0" + wire).hexdigest(),
+            hashlib.sha256(f"zeta.new_session.request-identity.v{version}\0".encode() + wire).hexdigest(),
+            version,
         )
 
 
@@ -90,6 +104,7 @@ class InitialSessionSettings:
     cwd: str
     approval_mode: str
     session_tree_budget: BudgetLimits | None = None
+    session_tree_budget_window: BudgetWindowPolicy | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -99,10 +114,16 @@ class OperationArtifact:
     state: str
 
     def encode(self) -> bytes:
-        data = _canonical({
-            "version": 1, **asdict(self.identity),
-            "initial_settings": asdict(self.settings), "initial_settings_state": self.state,
-        })
+        settings = asdict(self.settings)
+        policy = self.settings.session_tree_budget_window
+        if self.identity.version == 1 and policy is None:
+            del settings[_WINDOW]
+        elif self.identity.version == 2 and policy is not None and self.settings.session_tree_budget is not None:
+            settings[_WINDOW] = policy.to_wire()
+        else:
+            raise ValueError("invalid operation settings version")
+        data = _canonical({**asdict(self.identity), "initial_settings": settings,
+                           "initial_settings_state": self.state})
         if len(data) > MAX_NEW_SESSION_OPERATION_ARTIFACT_BYTES:
             raise SessionOperationSettingsTooLargeError("initial session settings exceed the artifact limit")
         return data
@@ -111,8 +132,9 @@ class OperationArtifact:
 def _decode_operation(data):
     """Closed, canonical schema shared with the standalone SSH scripts."""
     row = json.loads(data)
-    if (type(row) is not dict or row.keys() != _ARTIFACT_KEYS
-            or type(row["version"]) is not int or row["version"] != 1
+    version = row.get("version") if type(row) is dict else None
+    if (type(version) is not int or version not in (1, 2)
+            or row.keys() != _ARTIFACT_KEYS[version]
             or row["initial_settings_state"] not in ("pending", "complete")):
         raise ValueError("invalid operation record")
     for key in ("operation_digest", "request_identity_digest"):
@@ -120,7 +142,7 @@ def _decode_operation(data):
         if type(digest) is not str or len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
             raise ValueError("invalid operation digest")
     settings = row["initial_settings"]
-    if (type(settings) is not dict or settings.keys() != _SETTINGS_KEYS
+    if (type(settings) is not dict or settings.keys() != (_SETTINGS_V2 if version == 2 else _SETTINGS_KEYS)
             or not all(type(settings[k]) is str and settings[k] for k in ("provider", "model", "cwd"))
             or not os.path.isabs(settings["cwd"])
             or settings["approval_mode"] not in ("ask", "allow", "deny")):
@@ -129,12 +151,15 @@ def _decode_operation(data):
     if budget is not None and (type(budget) is not dict or budget.keys() != _BUDGET_KEYS
                                or not all(type(v) is int and 1 <= v < 2**63 for v in budget.values())):
         raise ValueError("invalid operation budget")
+    if version == 2:
+        try:
+            BudgetLimits.from_mapping(budget)
+            BudgetWindowPolicy.from_mapping(settings[_WINDOW])
+        except BudgetError:
+            raise ValueError("invalid operation window configuration") from None
     if _canonical(row) != data:
         raise ValueError("noncanonical operation record")
     return row
-
-
-_ARTIFACT_KEYS = ACCEPTED_KEY_SETS["zeta.new_session_operation_v1"]
 
 
 def _read_operation(directory_fd):
@@ -175,11 +200,13 @@ def read_operation(session_id: str, fd: int) -> tuple[SessionGeneration, Operati
     settings = row["initial_settings"]
     if settings["session_tree_budget"] is not None:
         settings["session_tree_budget"] = BudgetLimits.from_mapping(settings["session_tree_budget"])
+    if row["version"] == 2:
+        settings[_WINDOW] = BudgetWindowPolicy.from_mapping(settings[_WINDOW])
     state = row["initial_settings_state"]
     return (
         SessionGeneration(session_id, token.directory,
                           (info.st_dev, info.st_ino, hashlib.sha256(data).hexdigest(), state)),
-        OperationArtifact(OperationIdentity(row["operation_digest"], row["request_identity_digest"]),
+        OperationArtifact(OperationIdentity(row["operation_digest"], row["request_identity_digest"], row["version"]),
                           InitialSessionSettings(**settings), state),
     )
 

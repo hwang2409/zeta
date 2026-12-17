@@ -205,6 +205,10 @@ def test_operation_storage_follows_a_collapsed_port_epoch(tmp_path, monkeypatch)
 
 @pytest.mark.platform
 def test_window_ledger_requires_epoch_25_for_create_and_reopen(tmp_path):
+    from zeta.core.session import SessionManager
+    from zeta.core.session_files import SessionError
+    from zeta.core.session_operation import InitialSessionSettings
+    from zeta.core.session_operation.transaction import PreparedInitialSession
     from zeta.core.session_tree_budget import (
         BudgetError,
         BudgetLimits,
@@ -240,3 +244,18 @@ def test_window_ledger_requires_epoch_25_for_create_and_reopen(tmp_path):
         open_writer(tmp_path / "new", capability=24),
     ):
         pytest.fail("a predecessor writer opened an epoch-25 home")
+
+    wire = {"session_tree_budget": {"request_limit": 5, "token_limit": 100, "provider_turn_limit": 5},
+            "session_tree_budget_window": policy.to_wire()}
+
+    def prepare():
+        return PreparedInitialSession(InitialSessionSettings("codex", "offline", str(tmp_path), "ask", limits, policy))
+
+    with pytest.raises(SessionError, match="windowed session creation requires an advanced storage epoch"):
+        asyncio.run(SessionManager(tmp_path / "old").create_or_recover_operation("window", wire, prepare=prepare))
+    manager = SessionManager(tmp_path / "new")
+    operation = asyncio.run(manager.create_or_recover_operation("window", wire, prepare=prepare))
+    try:
+        assert operation.opened.store.session_dir.joinpath("new-session-operation.json").is_file()
+    finally:
+        operation.close()

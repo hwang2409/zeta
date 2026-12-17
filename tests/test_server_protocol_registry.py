@@ -1275,6 +1275,13 @@ STRUCTURED_ERROR_FIXTURES = (
         b'{"jsonrpc":"2.0","id":7,"error":{"code":-32005,"message":"session tree budget limits are immutable","data":{"code":"session_tree_budget_conflict","request_limit":10,"token_limit":20,"provider_turn_limit":30}}}\n',
     ),
     (
+        ErrorDescriptor.SESSION_TREE_BUDGET_WINDOW_CONFLICT,
+        "session tree budget configuration is immutable",
+        {"session_tree_budget": {"request_limit": 10, "token_limit": 20, "provider_turn_limit": 30},
+         "session_tree_budget_window": {"kind": "utc_day", "warning_percents": [70, 90]}},
+        b'{"jsonrpc":"2.0","id":7,"error":{"code":-32005,"message":"session tree budget configuration is immutable","data":{"code":"session_tree_budget_window_conflict","session_tree_budget":{"request_limit":10,"token_limit":20,"provider_turn_limit":30},"session_tree_budget_window":{"kind":"utc_day","warning_percents":[70,90]}}}}\n',
+    ),
+    (
         ErrorDescriptor.SESSION_TREE_BUDGET_ENABLE_BUSY,
         "session tree is not idle",
         None,

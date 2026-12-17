@@ -63,7 +63,7 @@ def starts_next_group(entry_type: str, data: Mapping[str, object]) -> bool:
 def belongs_in_history(entry_type: str, data: Mapping[str, object]) -> bool:
     return starts_next_group(entry_type, data) or entry_type in {
         "client_delivery", "approval_resolution", "approval_history", "turn_end",
-        *NOTIFICATION_MARKERS,
+        "session_tree_budget_window_event", *NOTIFICATION_MARKERS,
     }
 
 

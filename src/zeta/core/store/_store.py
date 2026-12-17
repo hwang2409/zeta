@@ -53,6 +53,7 @@ from ..session_files import (
     session_directory,
     session_root,
 )
+from ..session_tree_budget import WINDOW_EVENT_ROW
 from ..todo import TodoItem, parse_todo_items
 from ..transcript_recovery import (
     RepairResult,
@@ -614,6 +615,8 @@ class ConversationStore(
 
     def _validate_entry_payload(self, entry: ConversationEntry) -> object | None:
         try:
+            if entry.type == WINDOW_EVENT_ROW:
+                self._require_budget_window_epoch()
             payload = validate_conversation_entry(self, entry)
             if entry.type == "notification_context_registered":
                 from .notification_context import NotificationContextRegistry
@@ -639,7 +642,13 @@ class ConversationStore(
                 f"invalid payload for conversation entry {entry.id}"
             ) from exc
 
+    def _require_budget_window_epoch(self) -> None:
+        if not feature_enabled(self._storage_lease.observed_epoch, StorageFeature.SESSION_TREE_BUDGET_WINDOWS):
+            raise StorageFormatError("window budget events require an advanced storage epoch")
+
     def _validate_row_write(self, entry_type: str, data: Mapping[str, Any]) -> None:
+        if entry_type == WINDOW_EVENT_ROW:
+            self._require_budget_window_epoch()
         if entry_type == "notification_context_registered" and not feature_enabled(
             self._storage_lease.observed_epoch, StorageFeature.NOTIFICATION_CONTEXT
         ):

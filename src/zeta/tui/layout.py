@@ -31,6 +31,7 @@ from rich.cells import cell_len
 
 import zeta
 
+from ..core.session_tree_budget import BudgetWindowSnapshot
 from ..runtime.update_notice import process_update_monitor
 from ..core.session import _preview_text
 from ..core.slash import context_window
@@ -543,6 +544,8 @@ def viewed_session_status(app: Any) -> dict[str, Any]:
     budget_label = ""
     if budget is not None:
         prefix = "root budget" if child is not None else "budget"
+        if isinstance(budget, BudgetWindowSnapshot):
+            prefix += " today"
         budget_label = f"{prefix} exhausted" if budget.state == "exhausted" else f"{prefix} {budget.percent}%"
     if child is None:
         usage = dict(app._usage)
