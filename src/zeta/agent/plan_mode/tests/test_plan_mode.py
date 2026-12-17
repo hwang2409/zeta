@@ -9,9 +9,11 @@ from pathlib import Path
 import pytest
 from rich.console import Console
 
+from tests.support.account_homes import build_account_home
 from tests.support.branch_reads import branch_messages
 from tests.support.fake_backend import FakeBackend, ScriptedTurn
 from tests.support.tui_render import render_full_screen
+from zeta.accounts import AccountId
 from zeta.agent.plan_mode import PLAN_MODE_PREAMBLE, PLAN_MODE_TOOLS, plan_mode_messages
 from zeta.cli.main import build_parser
 from zeta.config.tool_policy import ToolPolicy
@@ -35,6 +37,16 @@ def retain_test_storage_home(tmp_path: Path):
     lease = open_writer(tmp_path.parent)
     yield
     lease.close()
+
+
+@pytest.fixture
+def plan_launch_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    home = tmp_path / "zeta-home"
+    account = (AccountId("codex", "default"),)
+    build_account_home(home, account, available=account, defaults=account)
+    monkeypatch.setenv("ZETA_HOME", str(home))
+    monkeypatch.delenv("ZETA_ACCOUNT_HOME", raising=False)
+    return home
 
 
 @pytest.fixture(autouse=True)
@@ -656,9 +668,8 @@ def test_status_bar_omits_the_plan_segment_when_off() -> None:
 
 
 def test_yolo_has_no_plan_mode_approval_flow(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    plan_launch_home: Path,
 ) -> None:
-    monkeypatch.setenv("ZETA_HOME", str(tmp_path / "zeta-home"))
     app = create_app(
         build_parser().parse_args(["--provider", "codex", "--yolo"])
     )
@@ -668,9 +679,8 @@ def test_yolo_has_no_plan_mode_approval_flow(
 
 
 async def test_status_command_reports_plan_mode(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    plan_launch_home: Path,
 ) -> None:
-    monkeypatch.setenv("ZETA_HOME", str(tmp_path / "zeta-home"))
     app = await asyncio.to_thread(
         create_app, build_parser().parse_args(["--provider", "codex"])
     )
@@ -681,10 +691,9 @@ async def test_status_command_reports_plan_mode(
 
 
 def test_plan_mode_persists_and_restores_session_metadata(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    plan_launch_home: Path,
 ) -> None:
-    home = tmp_path / "zeta-home"
-    monkeypatch.setenv("ZETA_HOME", str(home))
+    home = plan_launch_home
     app = create_app(build_parser().parse_args(["--provider", "codex"]))
     app.loop.set_plan_mode(True)
     session_id = app.loop.store.session_id
