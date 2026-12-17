@@ -110,6 +110,7 @@ _EXPECTED_OWNERSHIP = {
         state_storage state_retention telemetry_status telemetry_sessions
         telemetry_trace telemetry_overview telemetry_models telemetry_tools
         telemetry_errors telemetry_series telemetry_agent_tree
+        telemetry_session_detail
         agent_run_catalog_v1:agent_run_catalog home_settings_v1:home_settings_get
         mcp_management_v1:mcp_auth_status process_status_v1:process_status
     """,
@@ -1154,7 +1155,7 @@ def test_one_table_is_the_only_serve_method_dispatch_authority() -> None:
         STATE_CATALOG STATE_PROJECTS STATE_MEMORY STATE_MEMORY_DETAIL STATE_INBOX STATE_INBOX_DETAIL
         STATE_ATTENTION STATE_SETTINGS STATE_ACCOUNTS STATE_STORAGE STATE_RETENTION TELEMETRY_STATUS
         TELEMETRY_SESSIONS TELEMETRY_TRACE TELEMETRY_OVERVIEW TELEMETRY_MODELS TELEMETRY_TOOLS
-        TELEMETRY_ERRORS TELEMETRY_SERIES TELEMETRY_AGENT_TREE
+        TELEMETRY_ERRORS TELEMETRY_SERIES TELEMETRY_AGENT_TREE TELEMETRY_SESSION_DETAIL
     """
     legacy = frozenset(names.split())
     message = "add new methods through src/zeta/server/resource_protocol.py and handlers/resources/, not the legacy registry"
@@ -1444,6 +1445,12 @@ STRUCTURED_ERROR_FIXTURES = (
         "resource not found",
         {"id": "00112233445566778899aabbccddeeff"},
         b'{"jsonrpc":"2.0","id":7,"error":{"code":-32602,"message":"resource not found","data":{"code":"trace_not_found","id":"00112233445566778899aabbccddeeff"}}}\n',
+    ),
+    (
+        ErrorDescriptor.TELEMETRY_OPERATION_NOT_FOUND,
+        "resource not found",
+        {"operation_id": "11111111111111111111111111111111"},
+        b'{"jsonrpc":"2.0","id":7,"error":{"code":-32602,"message":"resource not found","data":{"code":"telemetry_operation_not_found","operation_id":"11111111111111111111111111111111"}}}\n',
     ),
     (
         ErrorDescriptor.TELEMETRY_OFF,

@@ -444,6 +444,12 @@ class WheelRouter(Container):
         return [self.content]
 
 
+def status_card_frame_limit(terminal_width: int) -> int:
+    """Maximum status-style card width, including its frame but not its gutter."""
+
+    return max(1, min(STATUS_CARD_MAX_WIDTH, terminal_width - STATUS_CARD_MARGIN * 2))
+
+
 def status_card_float(
     status_window: AnyContainer, status_active: Callable[[], bool]
 ) -> Float:
@@ -468,14 +474,7 @@ def status_card_float(
             natural_width = status_window.content.preferred_width(terminal_width) or 1
         else:
             natural_width = status_window.preferred_width(terminal_width).preferred
-        return max(
-            1,
-            min(
-                STATUS_CARD_MAX_WIDTH,
-                natural_width,
-                max(1, terminal_width - STATUS_CARD_MARGIN * 2),
-            ),
-        )
+        return max(1, min(natural_width, status_card_frame_limit(terminal_width)))
 
     def card_height() -> int:
         size = get_app().output.get_size()
@@ -661,6 +660,8 @@ def full_screen_content(
     tasks_active: Callable[[], bool] | None = None,
     decisions_window: AnyContainer | None = None,
     decisions_active: Callable[[], bool] | None = None,
+    telemetry_window: AnyContainer | None = None,
+    telemetry_active: Callable[[], bool] | None = None,
     finder_window: AnyContainer | None = None,
     finder_active: Callable[[], bool] | None = None,
     queued_messages: Callable[[], Sequence[str]] = tuple,
@@ -792,7 +793,7 @@ def full_screen_content(
         ],
         dimmed=lambda: any(
             active is not None and active()
-            for active in (status_active, tasks_active, decisions_active, finder_active)
+            for active in (status_active, tasks_active, decisions_active, telemetry_active, finder_active)
         ),
     )
     content_rows = [transcript_content, bottom]
@@ -810,6 +811,8 @@ def full_screen_content(
         floats.append(status_card_float(tasks_window, tasks_active))
     if decisions_window is not None and decisions_active is not None:
         floats.append(status_card_float(decisions_window, decisions_active))
+    if telemetry_window is not None and telemetry_active is not None:
+        floats.append(status_card_float(telemetry_window, telemetry_active))
     if finder_window is not None and finder_active is not None:
         if overlay_field_windows:
             finder_window = HSplit([to_container(finder_window), *overlay_field_windows])

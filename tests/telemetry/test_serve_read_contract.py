@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import importlib.metadata
 import json
+import shutil
 import sqlite3
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
@@ -27,6 +28,10 @@ from tests.telemetry.test_rollups_retention import _old_database
 from zeta.server import ZetaServer
 from zeta.server import protocol as protocol_module
 from zeta.server.protocol import MethodDescriptor
+from zeta.session_incarnation import create_incarnation, current_owner
+from zeta.storage_format import open_writer
+from zeta.telemetry import facts
+from zeta.telemetry.receiver import facts as fact_projection
 from zeta.telemetry.receiver import store
 from zeta.telemetry.receiver.projector import SPAN_COLUMNS
 from zeta.telemetry.receiver.store import Writer, open_database
@@ -42,10 +47,11 @@ TRACE_A, TRACE_B, TRACE_C = "0a" * 16, "0b" * 16, "0c" * 16
 SECRET = "SECRET-CONTENT-MARKER"
 INVALID = {"code": -32602, "message": "invalid params", "data": {"code": "invalid_params"}}
 
-# telemetry_read_v1, verbatim from design-api.md's method table
+# telemetry_read_v1, verbatim from design-api.md's method table plus metadata-only session detail
 TELEMETRY_READ_V1 = (
     "telemetry_status", "telemetry_sessions", "telemetry_trace", "telemetry_overview", "telemetry_models",
     "telemetry_tools", "telemetry_errors", "telemetry_series", "telemetry_agent_tree",
+    "telemetry_session_detail",
 )
 
 # exact v1 shapes from design-api.md (errors gain G8's agent_name and mcp_* fields)
@@ -75,6 +81,13 @@ ERROR = {"trace_id": 0, "span_id": 0, "session_id": 0, "time_ns": 0, "operation"
          "model": 0, "tool_name": 0, "agent_name": 0, "mcp_server": 0, "mcp_method": 0, "mcp_tool": 0}
 AGENT = {"session_id": 0, "parent_session_id": 0, "agent_name": 0, "depth": 0, "background": 0, "first_ns": 0, "last_ns": 0,
          "status": 0}
+DETAIL_FACT = {"ordinal": 0, "kind": 0, "subtype": 0, "offset_ns": 0,
+               "value": {"kind": 0, "parent_id": 0, "turn_id": 0, "turn_number": 0, "attempt_ordinal": 0}}
+DETAIL_OP = {"operation_id": 0, "operation_sequence": 0, "operation_kind": 0, "parent_operation_id": 0, "turn_id": 0,
+             "turn_number": 0, "started_ns": 0, "terminal_kind": 0, "fact_completeness": 0, "order_state": 0,
+             "facts": [DETAIL_FACT]}
+DETAIL_PAGE = {"schema": 0, "session_id": 0, "owner_state": 0, "as_of_sequence": 0, "items": [DETAIL_OP], "next_cursor": 0}
+DETAIL_OPS = ("1" * 32, "2" * 32, "3" * 32, "4" * 32)
 
 
 def _page(item: object) -> dict[str, Any]:
@@ -125,6 +138,11 @@ METHODS = {
                                                       "agent_session_id": ROOT + ":1"}, "items", (), 200, _tree(""),
                              ({"agent_session_id": B_ROOT + ":1"}, {"agent_session_id": "nothex"}, {"agent_session_id": None}),
                              {"agent_session_id": ROOT + ":2"}),
+    "session_detail": Method("telemetry_session_detail", {"session_id": ROOT}, "items",
+                             (("operation_sequence", False), ("operation_id", False)), 100, DETAIL_PAGE,
+                             ({"session_id": "A" * 32}, {"operation_id": "bad"}, {"operation_id": DETAIL_OPS[0], "limit": 1},
+                              {"turn_id": "t1", "parent_operation_id": "p1"}, {"turn_id": "bad:id"}, {"cursor": None}),
+                             {"turn_id": "turn-1"}),
 }
 for _method in METHODS.values():
     object.__setattr__(_method, "invalid", (*_method.invalid, {"limit": 0}, {"limit": _method.maximum + 1}, {"limit": True},
@@ -297,10 +315,45 @@ def _per_method(kind: str, check: Callable[..., Awaitable[None]]) -> None:
         ROWS[f"{kind}-{key}"] = (True, lambda root, monkeypatch, method=method: check(root, method, monkeypatch))
 
 
+def _publish_owner(home: Path, session: str = ROOT):
+    with open_writer(home):
+        root = home / "sessions" / session
+        root.mkdir(parents=True, exist_ok=True)
+        create_incarnation(root)
+    return current_owner(home, session)
+
+
+def _seed_detail_facts(home: Path, owner, operation: str, *payloads: facts.Scalar) -> None:
+    telemetry_dir = home / "telemetry"
+    home_id = telemetry_dir / "home-id"
+    if not home_id.exists():
+        home_id.write_text("f" * 32 + "\n", encoding="utf-8")
+    path = telemetry_dir / "telemetry.sqlite3"
+    with closing(store._connect(path)) as db:
+        for index, payload in enumerate(payloads):
+            batch = facts.Batch(
+                owner, operation, facts.Anchor("c" * 32, 1, (), 100, 50), 0,
+                facts.Record(index, index, payload),
+            )
+            assert fact_projection.commit(db, home, facts.decode(facts.encode(batch)), 0, admits_raw=lambda: True) is None
+
+
 @pytest.fixture(scope="module")
 def contract_home(tmp_path_factory: pytest.TempPathFactory) -> Path:
     home = tmp_path_factory.mktemp("contract") / "home"
     asyncio.run(_write(home, _contract_rows()))  # the real clock prunes the OLD spans: they live in rollups only
+    owner = _publish_owner(home, ROOT)
+    for idx, op_id in enumerate(DETAIL_OPS, 1):
+        _seed_detail_facts(
+            home, owner, op_id,
+            facts.Operation(facts.Kind.MODEL, parent_id="parent-1" if idx <= 2 else "parent-2",
+                            turn_id="turn-1" if idx <= 2 else "turn-2", turn_number=idx),
+            facts.DecisionFact(facts.Decision.RETRY),
+            facts.PhaseFact("dispatch", 0, 2),
+            facts.VersionFact(facts.Dimension.MEDIA_TYPE, "application/json"),
+            facts.LinkFact("call", f"call-{idx}"),
+            facts.OperationOutcome(facts.Kind.MODEL, facts.Result.SUCCESS),
+        )
     return home
 
 
@@ -726,6 +779,98 @@ async def _redaction(root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     assert all('"result"' in reply for reply in replies)
     assert '"bash"' in replies[list(METHODS).index("tools")], "the projected rows did not reach the reads"
     assert not [reply for reply in replies if SECRET in reply], "content reached a telemetry read"
+
+
+@row("session-detail-modes-and-errors")
+async def _session_detail_modes_and_errors(root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    home = root / "detail"
+    await _write(home, [])
+    owner = await asyncio.to_thread(_publish_owner, home, ROOT)
+    _seed_detail_facts(
+        home, owner, DETAIL_OPS[0],
+        facts.Operation(facts.Kind.MODEL, parent_id="parent-a", turn_id="turn-a", turn_number=1),
+        facts.DecisionFact(facts.Decision.RETRY),
+        facts.PhaseFact("dispatch", 0, 2),
+        facts.VersionFact(facts.Dimension.MEDIA_TYPE, "application/json"),
+        facts.LinkFact("call", "call-1"),
+        facts.OperationOutcome(facts.Kind.MODEL, facts.Result.SUCCESS),
+    )
+    _seed_detail_facts(
+        home, owner, DETAIL_OPS[1],
+        facts.Operation(facts.Kind.TOOL, parent_id="parent-b", turn_id="turn-b", turn_number=2),
+    )
+
+    server = ZetaServer(home=home, socket_path=short_socket_path(home), ws_port=0, provider="codex")
+    await await_or_fail(server.start(), what="serve start")
+    controller = observer = None
+    try:
+        assert server._websocket is not None
+        url = f"ws://127.0.0.1:{server._websocket.port}/"
+        c_ws = await await_or_fail(connect(
+            url, subprotocols=["zeta.v1", f"zeta.bearer.{server._websocket.controller_token}"], max_size=None,
+        ), what="controller ws")
+        controller = ServeClient(websocket=c_ws)
+        c_hello = (await controller.request("ch", "hello", {"protocol_version": "1.2", "features": ["telemetry_read_v1"]}))["result"]
+        o_ws = await await_or_fail(connect(
+            url, subprotocols=["zeta.v1", f"zeta.bearer.{server._websocket.observer_token}"], max_size=None,
+        ), what="observer ws")
+        observer = ServeClient(websocket=o_ws)
+        o_hello = (await observer.request("oh", "hello", {
+            "protocol_version": "1.2", "role": "observer", "features": ["serve_observers", "telemetry_read_v1"],
+        }))["result"]
+
+        assert "telemetry_session_detail" in c_hello["capabilities"]["requests"]
+        assert "telemetry_session_detail" in o_hello["capabilities"]["requests"]
+
+        direct = (await controller.request("d1", "telemetry_session_detail", {"session_id": ROOT, "operation_id": DETAIL_OPS[0]}))["result"]
+        obs_direct = (await observer.request("od1", "telemetry_session_detail", {"session_id": ROOT, "operation_id": DETAIL_OPS[0]}))["result"]
+        assert direct == obs_direct
+        assert [item["operation_id"] for item in direct["items"]] == [DETAIL_OPS[0]]
+
+        by_turn = (await controller.request("t1", "telemetry_session_detail", {"session_id": ROOT, "turn_id": "turn-a"}))["result"]
+        by_parent = (await controller.request("p1", "telemetry_session_detail", {"session_id": ROOT, "parent_operation_id": "parent-b"}))["result"]
+        assert [item["operation_id"] for item in by_turn["items"]] == [DETAIL_OPS[0]]
+        assert [item["operation_id"] for item in by_parent["items"]] == [DETAIL_OPS[1]]
+
+        page1 = (await controller.request("pg1", "telemetry_session_detail", {"session_id": ROOT, "limit": 1}))["result"]
+        page2 = (await controller.request("pg2", "telemetry_session_detail", {"session_id": ROOT, "limit": 1, "cursor": page1["next_cursor"]}))["result"]
+        assert [item["operation_id"] for item in page1["items"] + page2["items"]] == [DETAIL_OPS[0], DETAIL_OPS[1]]
+        assert page2["next_cursor"] is None
+
+        missing_op = "9" * 32
+        not_found = await controller.request("nf", "telemetry_session_detail", {"session_id": ROOT, "operation_id": missing_op})
+        assert not_found["error"] == {
+            "code": -32602, "message": "resource not found",
+            "data": {"code": "telemetry_operation_not_found", "operation_id": missing_op},
+        }
+
+        raw_wire = json.dumps(direct)
+        for forbidden in ("td1", "telemetry_content", "content_id", "scalar_json", "current_owner", "subject_owner"):
+            assert forbidden not in raw_wire
+
+        monkeypatch.setattr(protocol_module, "MAX_FRAME_BYTES", 256)
+        too_large = await controller.request("tl", "telemetry_session_detail", {"session_id": ROOT, "operation_id": DETAIL_OPS[0]})
+        monkeypatch.undo()
+        assert too_large["error"] == {
+            "code": -32007, "message": "result exceeds frame limit", "data": {"code": "result_too_large"},
+        }
+
+        shutil.rmtree(home / "sessions" / ROOT)
+        deleted = (await controller.request("del", "telemetry_session_detail", {"session_id": ROOT, "cursor": page1["next_cursor"]}))["result"]
+        assert deleted == {
+            "schema": "telemetry_session_detail.v1", "session_id": ROOT, "owner_state": "deleted",
+            "as_of_sequence": None, "items": [], "next_cursor": None,
+        }
+
+        await asyncio.to_thread(_publish_owner, home, ROOT)
+        rebound = await controller.request("reb", "telemetry_session_detail", {"session_id": ROOT, "cursor": page1["next_cursor"]})
+        assert rebound["error"] == INVALID
+    finally:
+        if observer is not None:
+            await observer.close()
+        if controller is not None:
+            await controller.close()
+        await await_or_fail(server.close(), what="serve close")
 
 
 @pytest.mark.asyncio

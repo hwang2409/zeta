@@ -565,6 +565,7 @@ ordinary request on the same connection runs (see "ordering and lifecycle rules"
 | `telemetry_errors` | `1.0` | `telemetry_read_v1` | `read` | no |
 | `telemetry_series` | `1.0` | `telemetry_read_v1` | `read` | no |
 | `telemetry_agent_tree` | `1.0` | `telemetry_read_v1` | `read` | no |
+| `telemetry_session_detail` | `1.0` | `telemetry_read_v1` | `read` | no |
 | `home_settings_get` | `1.0` | `home_settings_v1` | `read` | no |
 | `home_settings_update` | `1.0` | `home_settings_v1` | `controller_write` | no |
 | `agent_run_catalog` | `1.0` | `agent_run_catalog_v1` | `read` | no |
@@ -1482,6 +1483,8 @@ Errors:
 
 - invalid params or cursor: `{"code":-32602,"message":"invalid params","data":{"code":"invalid_params"}}`
 - unknown trace: `{"code":-32602,"message":"resource not found","data":{"code":"trace_not_found","id":"<trace_id>"}}`
+- unknown operation for a live session owner (`telemetry_session_detail`):
+  `{"code":-32602,"message":"resource not found","data":{"code":"telemetry_operation_not_found","operation_id":"<32 hex>"}}`
 - no database file, data methods only:
   `{"code":-32005,"message":"state unavailable","data":{"code":"telemetry_off","retryable":true}}`
 - a database file whose `user_version` or `viewer_meta.schema_version` is not
@@ -1646,6 +1649,21 @@ An agent's `parent_session_id` is its conversation id without the last
 span's name; `depth` is that span's depth, else the number of `:` segments;
 `status` is `error` when any of its spans failed, else `ok` when any span is
 `ok`, else `unset`.
+
+#### `telemetry_session_detail`
+
+Read-only scalar operation detail for one current root session owner. Params select either one direct operation or a keyset page of operations (unknown fields are rejected; `cursor` must be a non-null string when present; `limit` is an integer 1 to 100, default 25):
+
+- direct: `{"session_id":"<32 hex>","operation_id":"<32 hex>"}`
+- page: `{"session_id":"<32 hex>","turn_id":"<token>","cursor":"<cursor>","limit":25}` or `{"session_id":"<32 hex>","parent_operation_id":"<token>","cursor":"<cursor>","limit":25}` (at most one filter; direct and page fields cannot be combined)
+
+`turn_id` and `parent_operation_id` match `[A-Za-z0-9_-]{1,128}`. Result:
+
+```json
+{"schema":"telemetry_session_detail.v1","session_id":"0123456789abcdef0123456789abcdef","owner_state":"live","as_of_sequence":1,"items":[{"operation_id":"11111111111111111111111111111111","operation_sequence":1,"operation_kind":"logical_call","parent_operation_id":null,"turn_id":"turn-1","turn_number":1,"started_ns":100,"terminal_kind":"success","fact_completeness":"complete","order_state":"ordered","facts":[{"ordinal":0,"kind":"open","subtype":"logical_call","offset_ns":0,"value":{"kind":"logical_call","parent_id":null,"turn_id":"turn-1","turn_number":1,"attempt_ordinal":null}}]}],"next_cursor":null}
+```
+
+`owner_state` is `"live"` or `"deleted"`. An absent or replaced session owner returns a successful page with `owner_state: "deleted"`, `as_of_sequence: null`, `items: []`, and `next_cursor: null`. A missing direct `operation_id` under a live owner returns `telemetry_operation_not_found`. `fact_completeness` is `"open"`, `"complete"`, `"telemetry_loss"`, or `"process_loss"`. Cursors bind to `session_id`, filter, snapshot ceiling (`as_of_sequence`), and owner identity; reusing a cursor across filters or after owner replacement returns `invalid_params`. Only scalar metadata facts are returned.
 
 ### state catalog (`state_read_v1` feature)
 
@@ -3762,6 +3780,7 @@ Error descriptors are:
 | `corrupt_state` | `-32000` | `corrupt_state` | stored state is invalid or unsupported |
 | `stale_state_snapshot` | `-32009` | `stale_state_snapshot` | the stored state changed during the read |
 | `trace_not_found` | `-32602` | `trace_not_found` | the requested trace does not exist |
+| `telemetry_operation_not_found` | `-32602` | `telemetry_operation_not_found` | the requested operation does not exist for the live session owner |
 | `telemetry_off` | `-32005` | `telemetry_off` | no telemetry database exists |
 | `telemetry_schema_mismatch` | `-32000` | `telemetry_schema_mismatch` | the telemetry database schema is not the one this zeta reads |
 | `result_too_large` | `-32007` | `result_too_large` | not even one item fits one frame |
@@ -4635,7 +4654,7 @@ negotiate a feature sees the behavior from before the feature existed.
 | `in_flight_replay` | `session_replay_seq` | none | a `session_history_and_subscribe` join during a reply starts its stream with the reply text, thinking, and running-tool output streamed so far, as ordinary `assistant_delta` and `tool_output` events (see "joining during a reply") |
 | `session_park` | `resume_attach` | none | `new_session` and `resume` of another session park a busy attached session instead of returning `-32004`, `resume` attaches a parked session again, a parked session closes once idle, at most 3 per connection are parked or closing (`-32004` with `data.reason: "parked_limit"`), `status` adds `parked_sessions`, and the controller gets `parked_session_changed` events (see "parking a busy session") |
 | `tool_approval_origin` | none | none | adds `approval_origin: "automatic" | "user"` to live `tool_start` calls and replayed history `tool_use` calls |
-| `telemetry_read_v1` | none | none | enables the read-only `telemetry_status`, `telemetry_sessions`, `telemetry_trace`, `telemetry_overview`, `telemetry_models`, `telemetry_tools`, `telemetry_errors`, `telemetry_series`, and `telemetry_agent_tree` methods |
+| `telemetry_read_v1` | none | none | enables the read-only `telemetry_status`, `telemetry_sessions`, `telemetry_trace`, `telemetry_overview`, `telemetry_models`, `telemetry_tools`, `telemetry_errors`, `telemetry_series`, `telemetry_agent_tree`, and `telemetry_session_detail` methods |
 | `state_read_v1` | none | none | enables `state_catalog`, `state_projects`, `state_memory`, `state_memory_detail`, `state_inbox`, `state_inbox_detail`, `state_attention`, `state_sessions`, `state_session`, `state_agents`, `state_background_tasks`, `state_settings`, `state_accounts`, `state_storage`, and `state_retention` |
 | `home_settings_v1` | none | none | enables the [home settings](#home-settings-home_settings_v1-feature) resource family |
 | `agent_run_catalog_v1` | none | none | enables the [agent run catalog](#agent-run-catalog-agent_run_catalog_v1-feature) resource family |
