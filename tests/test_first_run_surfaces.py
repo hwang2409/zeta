@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import fcntl
 import json
 import os
@@ -238,8 +239,10 @@ async def test_real_serve_setup_refusal_leaves_attachment_and_retry_creates_one_
 
 @pytest.mark.platform
 @pytest.mark.asyncio
-@pytest.mark.parametrize("kind", ["unsafe_mode", "symlink", "not_directory", "missing_parent", "parent_unsafe", "account_registry_conflict", "account_registry_corrupt"])
+@pytest.mark.parametrize("kind", ["unsafe_mode", "symlink", "not_directory", "missing_parent", "parent_unsafe", "darwin_acl", "account_registry_conflict", "account_registry_corrupt"])
 async def test_integrity_refusals_render_across_surfaces(tmp_path, monkeypatch, kind):
+    if kind == "darwin_acl" and sys.platform != "darwin":
+        pytest.skip("Darwin extended ACLs")
     parent = tmp_path / "parent"
     parent.mkdir(mode=0o700)
     auth = parent / "auth"
@@ -258,6 +261,9 @@ async def test_integrity_refusals_render_across_surfaces(tmp_path, monkeypatch, 
             parent.rename(tmp_path / "moved")
         elif kind == "parent_unsafe":
             parent.chmod(0o777)
+        elif kind == "darwin_acl":
+            auth.mkdir(mode=0o700)
+            await asyncio.to_thread(subprocess.run, ["chmod", "+a", "everyone allow list", str(auth)], check=True)
         else:
             (auth / "accounts" / "codex" / "work").mkdir(parents=True)
             auth.chmod(0o700)
@@ -282,7 +288,8 @@ async def test_integrity_refusals_render_across_surfaces(tmp_path, monkeypatch, 
         else:
             assert error["code"] == -32000 and payload["kind"] == kind
             assert payload["evidence"]["home_role"] == "account"
-            assert payload["recovery_commands"][0].startswith("ls -ldn -- ")
+            flag = "-lde" if kind == "darwin_acl" else "-ldn"
+            assert payload["recovery_commands"][0].startswith(f"ls {flag} -- ")
         assert not list((tmp_path / "home" / "sessions").glob("*/meta.json"))
     finally:
         await contract.close()
