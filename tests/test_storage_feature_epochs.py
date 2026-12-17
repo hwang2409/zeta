@@ -164,3 +164,40 @@ def test_epoch5_home_writes_survive_a_new_writer_epoch(tmp_path, monkeypatch, ca
     finally:
         asyncio.run(registry_tools.close())
         attention.store.close()
+
+
+@pytest.mark.platform
+def test_operation_storage_follows_a_collapsed_port_epoch(tmp_path, monkeypatch):
+    from zeta.core.session import SessionManager
+    from zeta.core.session_operation import OPERATION_FILE, InitialSessionSettings
+    from zeta.core.session_operation.transaction import PreparedInitialSession
+
+    # Model a port from 22 to 23, not a migration of an epoch-24 development
+    # home. The actual predecessor and epoch must be selected at port time.
+    predecessor, collapsed = 22, 23
+    operation = storage_format.StorageFeature.IDEMPOTENT_NEW_SESSION
+    monkeypatch.setattr(storage_format, "WRITER_EPOCH", collapsed)
+    monkeypatch.setitem(storage_format.FEATURE_EPOCHS, operation, collapsed)
+
+    def prepare():
+        return PreparedInitialSession(InitialSessionSettings("codex", "offline", str(tmp_path), "ask"))
+
+    advance(tmp_path, expected_epoch=0, target_epoch=predecessor)
+    with open_writer(tmp_path) as lease:
+        assert lease.observed_epoch == predecessor
+        assert not storage_format.feature_enabled(lease.observed_epoch, operation)
+
+    advance(tmp_path, expected_epoch=predecessor)
+    assert storage_format.verify(tmp_path, capability=collapsed).writer_epoch == collapsed
+    with (
+        pytest.raises(StorageFormatError, match="newer than writer capability"),
+        open_writer(tmp_path, capability=predecessor),
+    ):
+        pytest.fail("the predecessor opened the advanced home")
+    manager = SessionManager(tmp_path)
+    created = asyncio.run(manager.create_or_recover_operation("port-proof", {}, prepare=prepare))
+    try:
+        marker = manager.sessions_dir / created.generation.session_id / OPERATION_FILE
+        assert json.loads(marker.read_bytes())["version"] == 1
+    finally:
+        created.close()

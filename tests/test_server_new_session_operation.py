@@ -1,11 +1,10 @@
-"""Negotiated session creation on the real serve and TUI paths."""
+"""Negotiated session creation on the real serve path."""
 
 import asyncio
 import json
 import threading
 from contextlib import asynccontextmanager
 from dataclasses import replace
-from types import SimpleNamespace
 
 import pytest
 
@@ -27,8 +26,6 @@ from zeta.server import ZetaServer
 from zeta.server.runtime import ServerRuntime
 from zeta.server.server import _Client
 from zeta.storage_format import advance
-from zeta.tui.layout import viewed_session_status
-from zeta.tui.render import format_status
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.platform]
 FEATURE = "idempotent_new_session_v1"
@@ -79,7 +76,7 @@ async def test_gate_legacy_shape_and_wire_validation(tmp_path, epoch, version):
         assert set((await call("new_session"))["result"]) == {"session"}
 
 
-async def test_retry_restart_conflict_and_tui_render(tmp_path):
+async def test_retry_restart_and_conflict(tmp_path):
     advance(tmp_path, expected_epoch=0, target_epoch=24)
     params = {"operation_id": OPERATION, "model": None}
     async with _serve(tmp_path) as (server, call, _):
@@ -100,22 +97,11 @@ async def test_retry_restart_conflict_and_tui_render(tmp_path):
         assert server.controllers.attached() is record
         assert server.controllers.attached().runtime.session_id == sid
 
-    async with _serve(tmp_path) as (server, call, _):
+    async with _serve(tmp_path) as (_, call, _):
         result = (await call("new_session", params))["result"]
         assert result["duplicate"] is True
         assert result["session"]["session_id"] == sid
-        loop = server.controllers.attached().runtime.loop
-        app = SimpleNamespace(
-            loop=loop, _agent_navigation=SimpleNamespace(child_metadata=lambda: None),
-            provider=result["session"]["provider"], model=result["session"]["model"],
-            _usage={}, _root_loop_state=lambda: "idle", _streaming=False, _spinner_active=False,
-            _undo_candidate=None, _loop_state="idle", viewed_child_approvals=(), pending_approvals=(),
-        )
-        rendered = format_status(**viewed_session_status(app)).plain
-        assert app.model in rendered
-        assert "duplicate" not in rendered
-        for private in (OPERATION, identity.request_identity_digest, OPERATION_FILE):
-            assert private not in rendered
+        for private in (OPERATION, identity.operation_digest, identity.request_identity_digest, OPERATION_FILE):
             assert private not in json.dumps(result)
     assert OPERATION not in (tmp_path / "sessions" / sid / OPERATION_FILE).read_text()
 

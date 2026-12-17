@@ -3560,6 +3560,13 @@ def test_ssh_pending_operation_is_typed_and_does_not_mutate_source(tmp_path, mon
     assert not destination.exists()
     assert before == {path.name: path.read_bytes() for path in payload.iterdir() if path.is_file()}
 
+    recovered = manager.open(ident)
+    recovered.store.close()
+    SshTransport("fake", str(source)).fetch_session(ident, destination)
+    exported = (destination / artifact.name).read_bytes()
+    assert json.loads(exported)["initial_settings_state"] == "complete"
+    assert exported == artifact.read_bytes()
+
 
 @pytest.mark.platform
 @pytest.mark.parametrize("kind", ["local", "ssh"])
@@ -3570,6 +3577,13 @@ def test_source_holds_stripe_through_copy_or_stream(tmp_path, monkeypatch, kind)
     source = tmp_path / "source"
     ident = _ssh_session(source)
     manager = SessionManager(source)
+    replacement = tmp_path / "replacement"
+    other = SessionManager(replacement).create(
+        provider="codex", model="replacement", cwd=tmp_path, _session_id=ident,
+    )
+    other.store.close()
+    original = manager.sessions_dir / ident
+    before = (original / "meta.json").read_bytes()
     destination = tmp_path / "staged"
     reached = threading.Event()
     release = threading.Event()
@@ -3578,8 +3592,9 @@ def test_source_holds_stripe_through_copy_or_stream(tmp_path, monkeypatch, kind)
         copy = remote_sync_module._copy_tree
 
         def pause_copy(*args):
-            reached.set()
-            assert release.wait(hang_guard(10))
+            if args[0] == original:
+                reached.set()
+                assert release.wait(hang_guard(10))
             return copy(*args)
 
         # test-contract: seam stop local export while its generation is pinned.
@@ -3589,13 +3604,13 @@ def test_source_holds_stripe_through_copy_or_stream(tmp_path, monkeypatch, kind)
         transport = SshTransport("fake", str(source))
         # test-contract: seam stop the generated process inside the tar stream.
         anchor = "                archive.add(path, arcname="
-        script = ssh_module._SESSION_FETCH_SCRIPT
-        assert anchor in script
+        original_script = ssh_module._SESSION_FETCH_SCRIPT
+        assert anchor in original_script
         fifo = tmp_path / "continue-fetch"
         os.mkfifo(fifo, mode=0o600)
         ready = tmp_path / "fetch-entered"
         os.mkfifo(ready, mode=0o600)
-        script = script.replace(anchor, f'''                if path == root:
+        script = original_script.replace(anchor, f'''                if path == root:
                     with open({str(ready)!r}, "wb") as stream: stream.write(b"1")
                     with open({str(fifo)!r}, "rb") as stream: stream.read(1)
 {anchor}''', 1)
@@ -3614,7 +3629,9 @@ def test_source_holds_stripe_through_copy_or_stream(tmp_path, monkeypatch, kind)
                 assert reached.wait(hang_guard(10))
             with pytest.raises(SessionPublicationInProgressError):
                 manager.delete(ident)
-            assert (manager.sessions_dir / ident).is_dir()
+            with pytest.raises(RemoteSyncError, match="changing; retry"):
+                push_session(replacement, transport, session_id=ident, force=True)
+            assert (original / "meta.json").read_bytes() == before
         finally:
             release.set()
             if kind == "ssh":
@@ -3626,7 +3643,11 @@ def test_source_holds_stripe_through_copy_or_stream(tmp_path, monkeypatch, kind)
                     os.close(resume_fd)
                     os.close(ready_fd)
         assert copy_result.result(timeout=hang_guard(10)) == destination
-    before = (manager.sessions_dir / ident / "meta.json").read_bytes()
+    if kind == "ssh":
+        # test-contract: seam remove the export barrier before the replacement retry.
+        monkeypatch.setattr(ssh_module, "_SESSION_FETCH_SCRIPT", original_script)
+    push_session(replacement, transport, session_id=ident, force=True)
+    assert json.loads((original / "meta.json").read_bytes())["model"] == "replacement"
     manager.delete(ident)
     assert (destination / "meta.json").read_bytes() == before
 
@@ -3690,3 +3711,51 @@ def test_operation_remote_replacement_never_reuses_old_generation(tmp_path, monk
     push_session(source, transport, session_id=ident, force=True)
     with pytest.raises(SessionOperationCollisionError):
         asyncio.run(target.create_or_recover_operation("remote-aba", {}, prepare=fail))
+
+
+@pytest.mark.platform
+@pytest.mark.parametrize("kind", ["local", "ssh"])
+@pytest.mark.parametrize("problem", ["pending", "malformed", "old-home"])
+def test_install_rejects_unusable_operation_before_replacing_session(tmp_path, monkeypatch, kind, problem):
+    from zeta.core.session_operation import (
+        OPERATION_FILE,
+        InitialSessionSettings,
+        OperationArtifact,
+        OperationIdentity,
+    )
+
+    target = tmp_path / "target"
+    _set_remote_epoch(target, 23 if problem == "old-home" else writer_epoch())
+    identity = OperationIdentity.from_wire("install-validate", {})
+    sid = identity.session_id
+    manager = SessionManager(target)
+    existing = manager.create(provider="codex", model="original", cwd=tmp_path, _session_id=sid)
+    existing.store.close()
+    destination = manager.sessions_dir / sid
+    before = (destination.stat().st_ino, remote_sync_module._directory_digest(destination))
+
+    snapshot = tmp_path / sid
+    LocalTransport(target).fetch_session(sid, snapshot)
+    artifact = OperationArtifact(
+        identity, InitialSessionSettings("codex", "original", str(tmp_path), "ask"),
+        "pending" if problem == "pending" else "complete",
+    )
+    marker = snapshot / OPERATION_FILE
+    marker.write_bytes(b"not json" if problem == "malformed" else artifact.encode())
+    marker.chmod(0o600)
+    remote_sync_module._write_json(
+        snapshot / "transfer.json", remote_sync_module._make_manifest(snapshot, str(tmp_path)),
+    )
+
+    if kind == "ssh":
+        _install_ssh_shim(tmp_path, monkeypatch)
+        transport = SshTransport("fake", str(target))
+        # Submit the prepared archive directly: source export would repair or
+        # refuse these inputs before the generated destination validator ran.
+        with pytest.raises(RemoteSyncError, match="session operation"):
+            transport._install_session(sid, snapshot, before[1])
+    else:
+        with pytest.raises(RemoteSyncError, match="session operation"):
+            LocalTransport(target).publish_session(snapshot, force=True)
+    assert (destination.stat().st_ino, remote_sync_module._directory_digest(destination)) == before
+    assert list(manager.sessions_dir.iterdir()) == [destination]

@@ -922,9 +922,13 @@ are distinct on fields that accept `null`. A retry does not resolve initial
 defaults again or reset later session settings. The first create publishes a
 session-owned `new-session-operation.json` containing digests, not the raw
 key, and finalizes the initial approval and budget settings before a reply.
-A retry verifies and pins that exact generation; deleting the session deletes
-its operation binding. The canonical record is limited to 1,064,960 bytes
-in both pending and complete form, inclusive.
+A compatible open or exact retry can finish interrupted initialization. A
+retry verifies and pins that exact generation. There is no separate lookup
+or expiry timer: the binding lasts as long as the session. Deletion removes
+it (including when retention removes the session). A later request with the
+same key can create a fresh session at the same deterministic ID; that is
+not recovery of the deleted session. The canonical record is limited to
+1,064,960 bytes in both pending and complete form, inclusive.
 
 `mcp_bindings` and `host_commands` are neither persisted nor hashed. Send
 current values on each retry: supplied fields replace rather than merge,
@@ -932,7 +936,11 @@ subject to the same busy and ownership checks as `resume`. An omitted field
 follows ordinary `resume` omission semantics; it never replays values from
 the original create. For example, omitting MCP bindings does not clear an
 existing required-binding guard or re-supply headers to a disconnected
-attachment. An attachment failure does not delete the durable session.
+attachment. Omitting host commands adds no commands to the returning
+attachment. For a live attached or parked turn, a retry uses the same
+admission and attachment checks as `resume`; it cannot take ownership from
+another controller. If the turn ends before attachment, `attached` is
+omitted. An attachment failure does not delete the durable session.
 
 | JSON-RPC code | `data.code` | Condition |
 | --- | --- | --- |
@@ -942,8 +950,59 @@ attachment. An attachment failure does not delete the durable session.
 | `-32004` | `new_session_operation_in_progress` | Publication remains contended after 30 seconds, or generation proof cannot settle. Includes `data.retryable: true`. |
 | `-32602` | `new_session_operation_settings_too_large` | Initial settings cannot fit the canonical record. |
 
-Corrupt storage and refused attachments remain errors. This is a serve-only
-extension; TUI session state and rendering do not expose operation details.
+Corrupt storage and refused attachments keep their existing errors. For
+`new_session_operation_in_progress`, retry the same key and persisted values
+with backoff. Do not generate a new key to resolve an uncertain outcome.
+This is a serve-only extension; TUI session state and rendering do not
+expose operation details.
+
+**Feature qualification.** After [PR #2394](https://github.com/hwang2409/zeta/pull/2394)
+fixed the missing host command in next-turn provider input, the full journey
+passed (`driver_exit=0`) on feature head
+`09a131966534d8e9baaa02c774faf7cdbfedd403`. The retained report is
+`zeta-514-first-run.md`, with raw output in `zeta-514-rerun-final.log`.
+Real serve processes over WebSocket verified exact retry after disconnect,
+next-turn Ollama input and MCP headers for resupplied and replaced bindings,
+no command or header replay on omission, restart, persisted-input conflict,
+and deletion and same-key recreation. Privacy checks covered WebSocket
+frames, stored files, and a real TUI replay from a copied home.
+
+The run used loopback Ollama and MCP fixtures on macOS, not external
+providers. It did not simulate packet loss or power loss, establish
+mixed-version safety, or test a later MCP tool call after omission.
+
+**Storage and rollout.** A complete operation record travels with a session
+snapshot. Use a compatible destination home; installation rejects pending,
+invalid, or unsupported operation records before replacing the destination.
+SSH fetch does not finalize a pending source: open the session or retry the
+operation on the compatible source, then retry the transfer. Deleting one
+copy does not delete another copy on a different home. The private
+`.session-publication/` coordination files do not travel with sessions.
+
+Restarting on compatible code alone does not activate the feature on a
+previously initialized home. For development homes at epoch 23 on
+`feature/serve-multichannel`:
+
+1. Stop serve and all other writers of the home, including TUIs, headless
+   sessions and children, retention workers, and remote installers.
+2. With the compatible binary and `ZETA_HOME` set to that home, run
+   `zeta storage-format advance --expected-epoch 23 --target-epoch 24`.
+   If a writer is active or the observed epoch is different, stop and
+   verify the home and its writers. Do not edit the manifest by hand.
+3. Restart writers on compatible code only. Older writers refuse an
+   advanced home. Mixed old and new writers must not be used for this
+   rollout: older binaries may not take the same publication locks.
+4. Reconnect clients and negotiate a new `hello`. Only send `operation_id`
+   when the server echoes `idempotent_new_session_v1` for that connection.
+
+Epochs 22 and 23 remain legacy-only for this feature. The numbers above are
+feature-branch development epochs, not a main rollout command. At the port,
+collapse the development epochs included in that port into one epoch,
+then-current main's writer epoch plus one. Update the feature thresholds,
+update the activation command and fixtures to the actual port epochs, and
+run the predecessor compatibility and new-writer reopen checks against that
+main revision. Do not ship literal development epoch 24 as the activation
+requirement or edit a development home's manifest to downgrade it.
 
 With the `session_host_commands` feature, `new_session` and `resume` accept an
 optional `host_commands` array that binds host commands to this attachment.
