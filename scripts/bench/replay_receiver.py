@@ -34,14 +34,31 @@ def install_child_report() -> None:
     atexit.register(report)
 
 
+def interaction_ready_report(root: Path, pid: int) -> Path:
+    return root / f"interaction-ready-{pid}"
+
+
 def launch_tui() -> None:
-    """Use the CLI's real exporter and cache; forbid unowned receiver launches."""
+    """Run the real TUI with benchmark-only readiness and exporter reports."""
     import fcntl
     import termios
 
     from zeta.cli.main import main
     from zeta.telemetry import Telemetry
     from zeta.telemetry.receiver import autostart
+    from zeta.tui.app import TUIApp
+
+    finish_startup = TUIApp._finish_startup_replay
+    ready_report = interaction_ready_report(Path(os.environ["ZETA_BENCH_REPORT_DIR"]), os.getpid())
+
+    def report_startup(app, *, completed):
+        was_ready = app.interaction_ready()
+        finish_startup(app, completed=completed)
+        if completed and not was_ready and app.interaction_ready():
+            # One empty marker; no prompt, transcript, or exception data.
+            ready_report.touch(mode=0o600, exist_ok=False)
+
+    TUIApp._finish_startup_replay = report_startup
 
     def no_launch(_home):
         raise OSError("the replay owns its receiver")

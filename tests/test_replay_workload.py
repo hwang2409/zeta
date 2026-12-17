@@ -8,6 +8,7 @@ import signal
 import stat
 import subprocess
 import sys
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -540,14 +541,21 @@ def test_ordinary_home_refuses_before_production(modules, tmp_path, monkeypatch)
     assert not list(home.iterdir())
 
 
-def test_fixed_order_turns_and_probes_without_wall_clock(modules, monkeypatch):
+def test_prompt_paint_waits_for_interaction_ready_before_first_turn(modules, monkeypatch, tmp_path):
     work = modules.workload
     sent, turns, probes = [], [], []
     stub = SimpleNamespace(requests=[], completions=[])
     monkeypatch.setattr(work, "load1", lambda: 1)
-    monkeypatch.setattr(work, "time", SimpleNamespace(perf_counter_ns=lambda: 100, monotonic=lambda: 0))
+    report = tmp_path / "interaction-ready-42"
+
+    def send_clock():
+        assert report.exists(), "provider timing started before interaction readiness"
+        return 100
+
+    monkeypatch.setattr(work, "time", SimpleNamespace(perf_counter_ns=send_clock, monotonic=lambda: 0))
 
     def write(_fd, data):
+        assert report.exists(), "typed before interaction readiness despite startup still active"
         if data == b"\r":
             turns.append(sent[-1])
             stub.requests.append(200)
@@ -562,6 +570,8 @@ def test_fixed_order_turns_and_probes_without_wall_clock(modules, monkeypatch):
         exit_code = None
         master = 123
         output = work.PROMPT
+        box = SimpleNamespace(site=tmp_path)
+        process = SimpleNamespace(pid=42)
 
         def quiet(self, *_args, **_kwargs):
             return 1
@@ -575,7 +585,12 @@ def test_fixed_order_turns_and_probes_without_wall_clock(modules, monkeypatch):
             sent.append(b"clear")
 
         def read(self, _timeout):
-            self.exit_code = 0
+            if not report.exists():
+                assert not sent and not stub.requests
+                report.touch()
+            else:
+                self.exit_code = 0
+            return 0
 
     samples = work.drive_tui(Driver(), stub)
     assert turns == [b"bench ready", *(f"bench turn {n:02d}".encode() for n in range(10)), b"bench stream"]
@@ -586,6 +601,117 @@ def test_fixed_order_turns_and_probes_without_wall_clock(modules, monkeypatch):
         (role, f"slice8 eviction {role} {i:02d}: " + "word " * 400)
         for i in range(20) for role in ("user", "assistant")
     ]
+
+
+def test_missing_interaction_ready_fails_once_without_typing(modules, tmp_path, monkeypatch, capsys):
+    work = modules.workload
+    args = SimpleNamespace(receipt=[tmp_path / "out.json"], preflight=[tmp_path / "preflight.json"],
+                           output=tmp_path / "summary.json", run_id="1" * 32, pair_id="2" * 32, sample_id="3" * 32,
+                           order=1, session_id="0" * 32, telemetry="off", head=HEAD, tree=tmp_path)
+    att = SimpleNamespace(version=1, run_id="4" * 32, allowed_session_ids=[args.session_id], head=HEAD,
+                          worktree=tmp_path, home=tmp_path, session_id=args.session_id)
+    writes, reads, attempts = [], [], []
+
+    def read(timeout):
+        reads.append(timeout)
+        return 0
+
+    def production(_att, row, _tui_type, _preflight):
+        attempts.append(1)
+        row.update(failure_step="tui_drive", failure_code="tui_failed")
+        tui = SimpleNamespace(output=work.PROMPT, master=123, read=read, quiet=lambda *_a, **_kw: 1,
+                              box=SimpleNamespace(site=tmp_path), process=SimpleNamespace(pid=42))
+        work.drive_tui(tui, SimpleNamespace(requests=[]))
+
+    monkeypatch.setattr(work, "validate_replay_home", lambda **_kwargs: att)
+    # test-contract: seam exercise the real driver and terminal publisher without a child process
+    monkeypatch.setattr(work, "_run_production", production)
+    monkeypatch.setattr(work, "os", SimpleNamespace(environ=os.environ, path=os.path, write=lambda _fd, data: writes.append(data)))
+    monkeypatch.setattr(work, "time", SimpleNamespace(
+        perf_counter_ns=lambda: 100, monotonic=lambda: 60 * len(reads),
+        monotonic_ns=time.monotonic_ns, time_ns=time.time_ns,
+    ))
+    assert work.run(args, [], None) == 1
+    assert not writes, "missing readiness must not type or submit even once"
+    assert attempts == [1]
+    assert len(reads) == 2  # one 120-second readiness deadline, no retry
+    receipt = json.loads(args.receipt[0].read_text())
+    assert (receipt["verdict"], receipt["failure_step"], receipt["failure_code"]) == ("failed", "tui_drive", "timeout")
+    assert receipt.keys() == set(modules.receipts.FIELDS)
+    assert capsys.readouterr().err == "replay workload failed: tui_drive / timeout\n"
+    assert list(tmp_path.iterdir()) == args.receipt
+
+
+@pytest.mark.platform
+def test_resumed_pty_waits_for_startup_replay_before_first_request(modules, tmp_path, monkeypatch):
+    from bench import Tui
+
+    from zeta.core.session import SessionManager
+
+    work, primitives = modules.workload, modules.primitives
+    home = tmp_path / "copy"
+    opened = SessionManager(home).create(provider="ollama", model="bench-stub", cwd=home, auto_project=False)
+    sid = opened.metadata.session_id
+    opened.store.close()
+    work._settings(home, "off", {})
+
+    class FirstTurnDone(Exception):
+        pass
+
+    # This test isolates readiness and a real provider dispatch. Exact scripted
+    # request matching stays covered separately and is unchanged in qualification.
+    stub = primitives.StubOllama()
+    try:
+        runtime = work.LocalRuntime(home, BENCH.parents[1], stub)
+        # Hold the real rebuild only in this synthetic child, then let it run normally.
+        runtime.tui_launcher = """
+import asyncio
+import os
+from pathlib import Path
+from zeta.tui.app import TUIApp
+root = Path(os.environ["ZETA_BENCH_REPORT_DIR"])
+rebuild = TUIApp._rebuild_transcript_async
+async def held_rebuild(app):
+    (root / "held").touch()
+    async with asyncio.timeout(60):
+        while not (root / "release").exists():
+            await asyncio.sleep(0.01)
+    return await rebuild(app)
+TUIApp._rebuild_transcript_async = held_rebuild
+""" + runtime.tui_launcher
+        tui = Tui(runtime, home, sid, home)
+        try:
+            held, release = runtime.site / "held", runtime.site / "release"
+            report = runtime.site / f"interaction-ready-{tui.process.pid}"
+            assert tui.wait_for(lambda: work.PROMPT in tui.output and held.exists(), hang_guard(15)) is not None
+            assert not stub.requests and not report.exists()
+            read = tui.read
+            writes = []
+
+            def read_and_release(timeout):
+                if not release.exists():
+                    release.touch()
+                return read(timeout)
+
+            def write(fd, data):
+                assert report.is_file(), "real PTY received input before startup interaction readiness"
+                if data == b"bench turn 00":
+                    raise FirstTurnDone
+                writes.append(data)
+                return os.write(fd, data)
+
+            monkeypatch.setattr(tui, "read", read_and_release)
+            monkeypatch.setattr(work, "os", SimpleNamespace(write=write))
+            with pytest.raises(FirstTurnDone):
+                work.drive_tui(tui, stub)
+            assert writes == [b"bench ready", b"\r"]
+            assert report.read_bytes() == b""
+            assert len(stub.requests) == len(stub.completions) == 1
+        finally:
+            release.touch()
+            tui.close()
+    finally:
+        stub.close()
 
 
 @pytest.mark.parametrize("prompt_words", [1, 7000])

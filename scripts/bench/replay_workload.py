@@ -278,8 +278,12 @@ def _wait_tui(tui: Any, predicate: Any, timeout: float = 60) -> None:
 
 
 def drive_tui(tui: Any, stub: Any) -> dict:
+    from replay_receiver import interaction_ready_report
+
     samples: dict[str, list] = {key: [] for key in SAMPLE_COUNTS}
-    _wait_tui(tui, lambda: PROMPT in tui.output, timeout=120)
+    ready_report = interaction_ready_report(tui.box.site, tui.process.pid)
+    # A resumed TUI can paint while startup still queues submissions.
+    _wait_tui(tui, lambda: PROMPT in tui.output and ready_report.is_file(), timeout=120)
     for index, text in enumerate((READY, *TURNS, STREAM)):
         os.write(tui.master, text.encode())
         require(tui.quiet(0.1, timeout=10) is not None, "composer not ready")
