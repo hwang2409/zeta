@@ -1,5 +1,7 @@
 """Historical telemetry schema and scalar projection migrations."""
 
+from .content import _KINDS_SQL
+
 # the schema-1 tables; a new database also runs all migrations
 SCHEMA = """
 CREATE TABLE viewer_meta (
@@ -167,4 +169,47 @@ _V5_SCHEMA = (
     """CREATE TABLE hourly_errors(hour_ns INTEGER NOT NULL, operation TEXT NOT NULL,
         class_key TEXT NOT NULL, calls INTEGER NOT NULL CHECK(calls>0),
         PRIMARY KEY(hour_ns,operation,class_key)) STRICT""",
+)
+
+_V11_RETAINED_COLUMNS = ",\n    ".join(
+    f"{comp}_{stat} INTEGER CHECK ({comp}_{stat} IS NULL OR {comp}_{stat} >= 0)"
+    for comp in ("db_bytes", "wal_bytes", "shm_bytes", "journal_bytes", "spool_bytes", "used_bytes")
+    for stat in ("start", "end", "peak")
+)
+
+V11_SCHEMA = (
+    """CREATE TABLE volume_coverage (
+    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+    segment_started_ns INTEGER NOT NULL CHECK (segment_started_ns >= 0),
+    last_sample_ns INTEGER NOT NULL CHECK (last_sample_ns >= segment_started_ns),
+    first_fully_covered_hour_ns INTEGER CHECK (
+        first_fully_covered_hour_ns IS NULL
+        OR (first_fully_covered_hour_ns >= 0 AND first_fully_covered_hour_ns % 3600000000000 = 0)
+    )
+) STRICT""",
+    f"""CREATE TABLE hourly_content_volume (
+    hour_ns INTEGER NOT NULL CHECK (hour_ns >= 0 AND hour_ns % 3600000000000 = 0),
+    kind TEXT NOT NULL CHECK (kind IN ({_KINDS_SQL})),
+    accepted_observations INTEGER NOT NULL DEFAULT 0 CHECK (accepted_observations >= 0),
+    canonical_bytes_known INTEGER NOT NULL DEFAULT 0 CHECK (canonical_bytes_known >= 0),
+    canonical_observations_known INTEGER NOT NULL DEFAULT 0 CHECK (canonical_observations_known >= 0),
+    canonical_observations_unknown INTEGER NOT NULL DEFAULT 0 CHECK (canonical_observations_unknown >= 0),
+    logical_compressed_bytes_known INTEGER NOT NULL DEFAULT 0 CHECK (logical_compressed_bytes_known >= 0),
+    compressed_observations_known INTEGER NOT NULL DEFAULT 0 CHECK (compressed_observations_known >= 0),
+    compressed_observations_unknown INTEGER NOT NULL DEFAULT 0 CHECK (compressed_observations_unknown >= 0),
+    new_unique_blob_bytes INTEGER NOT NULL DEFAULT 0 CHECK (new_unique_blob_bytes >= 0),
+    known_wire_bytes INTEGER NOT NULL DEFAULT 0 CHECK (known_wire_bytes >= 0),
+    wire_observations_known INTEGER NOT NULL DEFAULT 0 CHECK (wire_observations_known >= 0),
+    wire_observations_unknown INTEGER NOT NULL DEFAULT 0 CHECK (wire_observations_unknown >= 0),
+    PRIMARY KEY (hour_ns, kind)
+) STRICT""",
+    f"""CREATE TABLE hourly_retained_size (
+    hour_ns INTEGER PRIMARY KEY CHECK (hour_ns >= 0 AND hour_ns % 3600000000000 = 0),
+    covered_ns INTEGER NOT NULL DEFAULT 0 CHECK (covered_ns BETWEEN 0 AND 3600000000000),
+    covered_end_ns INTEGER CHECK (
+        covered_end_ns IS NULL
+        OR (covered_end_ns >= hour_ns AND covered_end_ns <= hour_ns + 3600000000000)
+    ),
+    {_V11_RETAINED_COLUMNS}
+) STRICT""",
 )

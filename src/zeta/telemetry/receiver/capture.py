@@ -92,6 +92,7 @@ class _AttemptRecord:
     status: str = "in_flight"
     redacted_hash: str | None = None
     canonical_bytes: int | None = None
+    validated_wire_bytes: int | None = None
 
 
 @dataclass(slots=True, eq=False)
@@ -771,12 +772,14 @@ class CaptureServer:
             # Release the redundant uncompressed spool before sole-writer SQLite copy; only compressed_file is pinned.
             self._ledger.purge_file(finalized.redacted_file)
             check_commit()
+            record.validated_wire_bytes = facts.wire_bytes
             obs = content.FinalizedObservation(
                 owner=owner, attempt_id=attempt_id, group_id=facts.group_id, kind=facts.kind,
                 ordinal=facts.attempt_ordinal, redacted_hash=finalized.redacted_hash,
                 canonical_bytes=finalized.canonical_bytes, compressed_bytes=finalized.compressed_bytes,
                 compressed_fd=finalized.compressed_file.fd, safe_facts_json=record.facts_json,
                 representation_version=REPRESENTATION_VERSION,
+                validated_wire_bytes=record.validated_wire_bytes,
             )
             self._writer.submit_finalized_sync(
                 obs, spool=finalized.compressed_file, fault_hook=self._fault_hook, check_active=check_commit,

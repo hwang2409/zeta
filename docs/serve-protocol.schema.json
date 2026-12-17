@@ -2330,6 +2330,16 @@
                     }
                   ]
                 },
+                "volume_7d": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/telemetry_volume_7d"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
                 "wal_bytes": {
                   "anyOf": [
                     {
@@ -2376,6 +2386,7 @@
                 "shm_bytes",
                 "spool_bytes",
                 "used_bytes",
+                "volume_7d",
                 "wal_bytes",
                 "warning_since_ns"
               ],
@@ -2392,6 +2403,1976 @@
         "exporter",
         "receiver",
         "storage"
+      ],
+      "type": "object"
+    },
+    "telemetry_volume_7d": {
+      "properties": {
+        "covered_days": {
+          "maximum": 7,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "covered_hours": {
+          "maximum": 168,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "current_partial": {
+          "properties": {
+            "content": {
+              "properties": {
+                "accepted_observations": {
+                  "maximum": 9223372036854775807,
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "canonical_bytes_known": {
+                  "maximum": 9223372036854775807,
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "canonical_observations_known": {
+                  "maximum": 9223372036854775807,
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "canonical_observations_unknown": {
+                  "maximum": 9223372036854775807,
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "compressed_observations_known": {
+                  "maximum": 9223372036854775807,
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "compressed_observations_unknown": {
+                  "maximum": 9223372036854775807,
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "known_wire_bytes": {
+                  "maximum": 9223372036854775807,
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "logical_compressed_bytes_known": {
+                  "maximum": 9223372036854775807,
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "new_unique_blob_bytes": {
+                  "maximum": 9223372036854775807,
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "wire_observations_known": {
+                  "maximum": 9223372036854775807,
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "wire_observations_unknown": {
+                  "maximum": 9223372036854775807,
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "accepted_observations",
+                "canonical_bytes_known",
+                "canonical_observations_known",
+                "canonical_observations_unknown",
+                "compressed_observations_known",
+                "compressed_observations_unknown",
+                "known_wire_bytes",
+                "logical_compressed_bytes_known",
+                "new_unique_blob_bytes",
+                "wire_observations_known",
+                "wire_observations_unknown"
+              ],
+              "type": "object"
+            },
+            "covered_hours": {
+              "maximum": 24,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "covered_ns": {
+              "maximum": 86400000000000,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "covered_through_ns": {
+              "maximum": 9223372036854775807,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "day_start_ns": {
+              "maximum": 9223372036854775807,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "retained": {
+              "properties": {
+                "db_bytes": {
+                  "properties": {
+                    "end": {
+                      "anyOf": [
+                        {
+                          "maximum": 9223372036854775807,
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "net_change": {
+                      "anyOf": [
+                        {
+                          "maximum": 9223372036854775807,
+                          "minimum": -9223372036854775807,
+                          "type": "integer"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "peak": {
+                      "anyOf": [
+                        {
+                          "maximum": 9223372036854775807,
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "peak_excursion": {
+                      "anyOf": [
+                        {
+                          "maximum": 9223372036854775807,
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "start": {
+                      "anyOf": [
+                        {
+                          "maximum": 9223372036854775807,
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    }
+                  },
+                  "required": [
+                    "end",
+                    "net_change",
+                    "peak",
+                    "peak_excursion",
+                    "start"
+                  ],
+                  "type": "object"
+                },
+                "journal_bytes": {
+                  "properties": {
+                    "end": {
+                      "anyOf": [
+                        {
+                          "maximum": 9223372036854775807,
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "net_change": {
+                      "anyOf": [
+                        {
+                          "maximum": 9223372036854775807,
+                          "minimum": -9223372036854775807,
+                          "type": "integer"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "peak": {
+                      "anyOf": [
+                        {
+                          "maximum": 9223372036854775807,
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "peak_excursion": {
+                      "anyOf": [
+                        {
+                          "maximum": 9223372036854775807,
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "start": {
+                      "anyOf": [
+                        {
+                          "maximum": 9223372036854775807,
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    }
+                  },
+                  "required": [
+                    "end",
+                    "net_change",
+                    "peak",
+                    "peak_excursion",
+                    "start"
+                  ],
+                  "type": "object"
+                },
+                "shm_bytes": {
+                  "properties": {
+                    "end": {
+                      "anyOf": [
+                        {
+                          "maximum": 9223372036854775807,
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "net_change": {
+                      "anyOf": [
+                        {
+                          "maximum": 9223372036854775807,
+                          "minimum": -9223372036854775807,
+                          "type": "integer"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "peak": {
+                      "anyOf": [
+                        {
+                          "maximum": 9223372036854775807,
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "peak_excursion": {
+                      "anyOf": [
+                        {
+                          "maximum": 9223372036854775807,
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "start": {
+                      "anyOf": [
+                        {
+                          "maximum": 9223372036854775807,
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    }
+                  },
+                  "required": [
+                    "end",
+                    "net_change",
+                    "peak",
+                    "peak_excursion",
+                    "start"
+                  ],
+                  "type": "object"
+                },
+                "spool_bytes": {
+                  "properties": {
+                    "end": {
+                      "anyOf": [
+                        {
+                          "maximum": 9223372036854775807,
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "net_change": {
+                      "anyOf": [
+                        {
+                          "maximum": 9223372036854775807,
+                          "minimum": -9223372036854775807,
+                          "type": "integer"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "peak": {
+                      "anyOf": [
+                        {
+                          "maximum": 9223372036854775807,
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "peak_excursion": {
+                      "anyOf": [
+                        {
+                          "maximum": 9223372036854775807,
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "start": {
+                      "anyOf": [
+                        {
+                          "maximum": 9223372036854775807,
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    }
+                  },
+                  "required": [
+                    "end",
+                    "net_change",
+                    "peak",
+                    "peak_excursion",
+                    "start"
+                  ],
+                  "type": "object"
+                },
+                "used_bytes": {
+                  "properties": {
+                    "end": {
+                      "anyOf": [
+                        {
+                          "maximum": 9223372036854775807,
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "net_change": {
+                      "anyOf": [
+                        {
+                          "maximum": 9223372036854775807,
+                          "minimum": -9223372036854775807,
+                          "type": "integer"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "peak": {
+                      "anyOf": [
+                        {
+                          "maximum": 9223372036854775807,
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "peak_excursion": {
+                      "anyOf": [
+                        {
+                          "maximum": 9223372036854775807,
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "start": {
+                      "anyOf": [
+                        {
+                          "maximum": 9223372036854775807,
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    }
+                  },
+                  "required": [
+                    "end",
+                    "net_change",
+                    "peak",
+                    "peak_excursion",
+                    "start"
+                  ],
+                  "type": "object"
+                },
+                "wal_bytes": {
+                  "properties": {
+                    "end": {
+                      "anyOf": [
+                        {
+                          "maximum": 9223372036854775807,
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "net_change": {
+                      "anyOf": [
+                        {
+                          "maximum": 9223372036854775807,
+                          "minimum": -9223372036854775807,
+                          "type": "integer"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "peak": {
+                      "anyOf": [
+                        {
+                          "maximum": 9223372036854775807,
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "peak_excursion": {
+                      "anyOf": [
+                        {
+                          "maximum": 9223372036854775807,
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "start": {
+                      "anyOf": [
+                        {
+                          "maximum": 9223372036854775807,
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    }
+                  },
+                  "required": [
+                    "end",
+                    "net_change",
+                    "peak",
+                    "peak_excursion",
+                    "start"
+                  ],
+                  "type": "object"
+                }
+              },
+              "required": [
+                "db_bytes",
+                "journal_bytes",
+                "shm_bytes",
+                "spool_bytes",
+                "used_bytes",
+                "wal_bytes"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "content",
+            "covered_hours",
+            "covered_ns",
+            "covered_through_ns",
+            "day_start_ns",
+            "retained"
+          ],
+          "type": "object"
+        },
+        "days": {
+          "items": {
+            "properties": {
+              "content": {
+                "anyOf": [
+                  {
+                    "properties": {
+                      "accepted_observations": {
+                        "maximum": 9223372036854775807,
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "canonical_bytes_known": {
+                        "maximum": 9223372036854775807,
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "canonical_observations_known": {
+                        "maximum": 9223372036854775807,
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "canonical_observations_unknown": {
+                        "maximum": 9223372036854775807,
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "compressed_observations_known": {
+                        "maximum": 9223372036854775807,
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "compressed_observations_unknown": {
+                        "maximum": 9223372036854775807,
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "known_wire_bytes": {
+                        "maximum": 9223372036854775807,
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "logical_compressed_bytes_known": {
+                        "maximum": 9223372036854775807,
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "new_unique_blob_bytes": {
+                        "maximum": 9223372036854775807,
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "wire_observations_known": {
+                        "maximum": 9223372036854775807,
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "wire_observations_unknown": {
+                        "maximum": 9223372036854775807,
+                        "minimum": 0,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "accepted_observations",
+                      "canonical_bytes_known",
+                      "canonical_observations_known",
+                      "canonical_observations_unknown",
+                      "compressed_observations_known",
+                      "compressed_observations_unknown",
+                      "known_wire_bytes",
+                      "logical_compressed_bytes_known",
+                      "new_unique_blob_bytes",
+                      "wire_observations_known",
+                      "wire_observations_unknown"
+                    ],
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "covered": {
+                "type": "boolean"
+              },
+              "covered_hours": {
+                "maximum": 24,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "day_start_ns": {
+                "maximum": 9223372036854775807,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "retained": {
+                "anyOf": [
+                  {
+                    "properties": {
+                      "db_bytes": {
+                        "properties": {
+                          "end": {
+                            "anyOf": [
+                              {
+                                "maximum": 9223372036854775807,
+                                "minimum": 0,
+                                "type": "integer"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          },
+                          "net_change": {
+                            "anyOf": [
+                              {
+                                "maximum": 9223372036854775807,
+                                "minimum": -9223372036854775807,
+                                "type": "integer"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          },
+                          "peak": {
+                            "anyOf": [
+                              {
+                                "maximum": 9223372036854775807,
+                                "minimum": 0,
+                                "type": "integer"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          },
+                          "peak_excursion": {
+                            "anyOf": [
+                              {
+                                "maximum": 9223372036854775807,
+                                "minimum": 0,
+                                "type": "integer"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          },
+                          "start": {
+                            "anyOf": [
+                              {
+                                "maximum": 9223372036854775807,
+                                "minimum": 0,
+                                "type": "integer"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          }
+                        },
+                        "required": [
+                          "end",
+                          "net_change",
+                          "peak",
+                          "peak_excursion",
+                          "start"
+                        ],
+                        "type": "object"
+                      },
+                      "journal_bytes": {
+                        "properties": {
+                          "end": {
+                            "anyOf": [
+                              {
+                                "maximum": 9223372036854775807,
+                                "minimum": 0,
+                                "type": "integer"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          },
+                          "net_change": {
+                            "anyOf": [
+                              {
+                                "maximum": 9223372036854775807,
+                                "minimum": -9223372036854775807,
+                                "type": "integer"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          },
+                          "peak": {
+                            "anyOf": [
+                              {
+                                "maximum": 9223372036854775807,
+                                "minimum": 0,
+                                "type": "integer"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          },
+                          "peak_excursion": {
+                            "anyOf": [
+                              {
+                                "maximum": 9223372036854775807,
+                                "minimum": 0,
+                                "type": "integer"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          },
+                          "start": {
+                            "anyOf": [
+                              {
+                                "maximum": 9223372036854775807,
+                                "minimum": 0,
+                                "type": "integer"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          }
+                        },
+                        "required": [
+                          "end",
+                          "net_change",
+                          "peak",
+                          "peak_excursion",
+                          "start"
+                        ],
+                        "type": "object"
+                      },
+                      "shm_bytes": {
+                        "properties": {
+                          "end": {
+                            "anyOf": [
+                              {
+                                "maximum": 9223372036854775807,
+                                "minimum": 0,
+                                "type": "integer"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          },
+                          "net_change": {
+                            "anyOf": [
+                              {
+                                "maximum": 9223372036854775807,
+                                "minimum": -9223372036854775807,
+                                "type": "integer"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          },
+                          "peak": {
+                            "anyOf": [
+                              {
+                                "maximum": 9223372036854775807,
+                                "minimum": 0,
+                                "type": "integer"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          },
+                          "peak_excursion": {
+                            "anyOf": [
+                              {
+                                "maximum": 9223372036854775807,
+                                "minimum": 0,
+                                "type": "integer"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          },
+                          "start": {
+                            "anyOf": [
+                              {
+                                "maximum": 9223372036854775807,
+                                "minimum": 0,
+                                "type": "integer"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          }
+                        },
+                        "required": [
+                          "end",
+                          "net_change",
+                          "peak",
+                          "peak_excursion",
+                          "start"
+                        ],
+                        "type": "object"
+                      },
+                      "spool_bytes": {
+                        "properties": {
+                          "end": {
+                            "anyOf": [
+                              {
+                                "maximum": 9223372036854775807,
+                                "minimum": 0,
+                                "type": "integer"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          },
+                          "net_change": {
+                            "anyOf": [
+                              {
+                                "maximum": 9223372036854775807,
+                                "minimum": -9223372036854775807,
+                                "type": "integer"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          },
+                          "peak": {
+                            "anyOf": [
+                              {
+                                "maximum": 9223372036854775807,
+                                "minimum": 0,
+                                "type": "integer"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          },
+                          "peak_excursion": {
+                            "anyOf": [
+                              {
+                                "maximum": 9223372036854775807,
+                                "minimum": 0,
+                                "type": "integer"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          },
+                          "start": {
+                            "anyOf": [
+                              {
+                                "maximum": 9223372036854775807,
+                                "minimum": 0,
+                                "type": "integer"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          }
+                        },
+                        "required": [
+                          "end",
+                          "net_change",
+                          "peak",
+                          "peak_excursion",
+                          "start"
+                        ],
+                        "type": "object"
+                      },
+                      "used_bytes": {
+                        "properties": {
+                          "end": {
+                            "anyOf": [
+                              {
+                                "maximum": 9223372036854775807,
+                                "minimum": 0,
+                                "type": "integer"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          },
+                          "net_change": {
+                            "anyOf": [
+                              {
+                                "maximum": 9223372036854775807,
+                                "minimum": -9223372036854775807,
+                                "type": "integer"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          },
+                          "peak": {
+                            "anyOf": [
+                              {
+                                "maximum": 9223372036854775807,
+                                "minimum": 0,
+                                "type": "integer"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          },
+                          "peak_excursion": {
+                            "anyOf": [
+                              {
+                                "maximum": 9223372036854775807,
+                                "minimum": 0,
+                                "type": "integer"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          },
+                          "start": {
+                            "anyOf": [
+                              {
+                                "maximum": 9223372036854775807,
+                                "minimum": 0,
+                                "type": "integer"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          }
+                        },
+                        "required": [
+                          "end",
+                          "net_change",
+                          "peak",
+                          "peak_excursion",
+                          "start"
+                        ],
+                        "type": "object"
+                      },
+                      "wal_bytes": {
+                        "properties": {
+                          "end": {
+                            "anyOf": [
+                              {
+                                "maximum": 9223372036854775807,
+                                "minimum": 0,
+                                "type": "integer"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          },
+                          "net_change": {
+                            "anyOf": [
+                              {
+                                "maximum": 9223372036854775807,
+                                "minimum": -9223372036854775807,
+                                "type": "integer"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          },
+                          "peak": {
+                            "anyOf": [
+                              {
+                                "maximum": 9223372036854775807,
+                                "minimum": 0,
+                                "type": "integer"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          },
+                          "peak_excursion": {
+                            "anyOf": [
+                              {
+                                "maximum": 9223372036854775807,
+                                "minimum": 0,
+                                "type": "integer"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          },
+                          "start": {
+                            "anyOf": [
+                              {
+                                "maximum": 9223372036854775807,
+                                "minimum": 0,
+                                "type": "integer"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          }
+                        },
+                        "required": [
+                          "end",
+                          "net_change",
+                          "peak",
+                          "peak_excursion",
+                          "start"
+                        ],
+                        "type": "object"
+                      }
+                    },
+                    "required": [
+                      "db_bytes",
+                      "journal_bytes",
+                      "shm_bytes",
+                      "spool_bytes",
+                      "used_bytes",
+                      "wal_bytes"
+                    ],
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "uncovered_hours": {
+                "maximum": 24,
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "content",
+              "covered",
+              "covered_hours",
+              "day_start_ns",
+              "retained",
+              "uncovered_hours"
+            ],
+            "type": "object"
+          },
+          "maxItems": 7,
+          "type": "array"
+        },
+        "first_fully_covered_hour_ns": {
+          "anyOf": [
+            {
+              "maximum": 9223372036854775807,
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "last_sample_ns": {
+          "maximum": 9223372036854775807,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "retained": {
+          "properties": {
+            "db_bytes": {
+              "properties": {
+                "end": {
+                  "anyOf": [
+                    {
+                      "maximum": 9223372036854775807,
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "net_change": {
+                  "anyOf": [
+                    {
+                      "maximum": 9223372036854775807,
+                      "minimum": -9223372036854775807,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "peak": {
+                  "anyOf": [
+                    {
+                      "maximum": 9223372036854775807,
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "peak_excursion": {
+                  "anyOf": [
+                    {
+                      "maximum": 9223372036854775807,
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "start": {
+                  "anyOf": [
+                    {
+                      "maximum": 9223372036854775807,
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                }
+              },
+              "required": [
+                "end",
+                "net_change",
+                "peak",
+                "peak_excursion",
+                "start"
+              ],
+              "type": "object"
+            },
+            "journal_bytes": {
+              "properties": {
+                "end": {
+                  "anyOf": [
+                    {
+                      "maximum": 9223372036854775807,
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "net_change": {
+                  "anyOf": [
+                    {
+                      "maximum": 9223372036854775807,
+                      "minimum": -9223372036854775807,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "peak": {
+                  "anyOf": [
+                    {
+                      "maximum": 9223372036854775807,
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "peak_excursion": {
+                  "anyOf": [
+                    {
+                      "maximum": 9223372036854775807,
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "start": {
+                  "anyOf": [
+                    {
+                      "maximum": 9223372036854775807,
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                }
+              },
+              "required": [
+                "end",
+                "net_change",
+                "peak",
+                "peak_excursion",
+                "start"
+              ],
+              "type": "object"
+            },
+            "shm_bytes": {
+              "properties": {
+                "end": {
+                  "anyOf": [
+                    {
+                      "maximum": 9223372036854775807,
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "net_change": {
+                  "anyOf": [
+                    {
+                      "maximum": 9223372036854775807,
+                      "minimum": -9223372036854775807,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "peak": {
+                  "anyOf": [
+                    {
+                      "maximum": 9223372036854775807,
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "peak_excursion": {
+                  "anyOf": [
+                    {
+                      "maximum": 9223372036854775807,
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "start": {
+                  "anyOf": [
+                    {
+                      "maximum": 9223372036854775807,
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                }
+              },
+              "required": [
+                "end",
+                "net_change",
+                "peak",
+                "peak_excursion",
+                "start"
+              ],
+              "type": "object"
+            },
+            "spool_bytes": {
+              "properties": {
+                "end": {
+                  "anyOf": [
+                    {
+                      "maximum": 9223372036854775807,
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "net_change": {
+                  "anyOf": [
+                    {
+                      "maximum": 9223372036854775807,
+                      "minimum": -9223372036854775807,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "peak": {
+                  "anyOf": [
+                    {
+                      "maximum": 9223372036854775807,
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "peak_excursion": {
+                  "anyOf": [
+                    {
+                      "maximum": 9223372036854775807,
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "start": {
+                  "anyOf": [
+                    {
+                      "maximum": 9223372036854775807,
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                }
+              },
+              "required": [
+                "end",
+                "net_change",
+                "peak",
+                "peak_excursion",
+                "start"
+              ],
+              "type": "object"
+            },
+            "used_bytes": {
+              "properties": {
+                "end": {
+                  "anyOf": [
+                    {
+                      "maximum": 9223372036854775807,
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "net_change": {
+                  "anyOf": [
+                    {
+                      "maximum": 9223372036854775807,
+                      "minimum": -9223372036854775807,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "peak": {
+                  "anyOf": [
+                    {
+                      "maximum": 9223372036854775807,
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "peak_excursion": {
+                  "anyOf": [
+                    {
+                      "maximum": 9223372036854775807,
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "start": {
+                  "anyOf": [
+                    {
+                      "maximum": 9223372036854775807,
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                }
+              },
+              "required": [
+                "end",
+                "net_change",
+                "peak",
+                "peak_excursion",
+                "start"
+              ],
+              "type": "object"
+            },
+            "wal_bytes": {
+              "properties": {
+                "end": {
+                  "anyOf": [
+                    {
+                      "maximum": 9223372036854775807,
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "net_change": {
+                  "anyOf": [
+                    {
+                      "maximum": 9223372036854775807,
+                      "minimum": -9223372036854775807,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "peak": {
+                  "anyOf": [
+                    {
+                      "maximum": 9223372036854775807,
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "peak_excursion": {
+                  "anyOf": [
+                    {
+                      "maximum": 9223372036854775807,
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "start": {
+                  "anyOf": [
+                    {
+                      "maximum": 9223372036854775807,
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                }
+              },
+              "required": [
+                "end",
+                "net_change",
+                "peak",
+                "peak_excursion",
+                "start"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "db_bytes",
+            "journal_bytes",
+            "shm_bytes",
+            "spool_bytes",
+            "used_bytes",
+            "wal_bytes"
+          ],
+          "type": "object"
+        },
+        "segment_started_ns": {
+          "maximum": 9223372036854775807,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "state": {
+          "enum": [
+            "collecting",
+            "complete"
+          ]
+        },
+        "summary": {
+          "properties": {
+            "accepted_observations": {
+              "properties": {
+                "available": {
+                  "type": "boolean"
+                },
+                "low": {
+                  "anyOf": [
+                    {
+                      "maximum": 9223372036854775807,
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "p50": {
+                  "anyOf": [
+                    {
+                      "maximum": 9223372036854775807,
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "p95": {
+                  "anyOf": [
+                    {
+                      "maximum": 9223372036854775807,
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "total": {
+                  "maximum": 9223372036854775807,
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "available",
+                "low",
+                "p50",
+                "p95",
+                "total"
+              ],
+              "type": "object"
+            },
+            "canonical_bytes": {
+              "properties": {
+                "available": {
+                  "type": "boolean"
+                },
+                "known_bytes": {
+                  "maximum": 9223372036854775807,
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "known_observations": {
+                  "maximum": 9223372036854775807,
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "low": {
+                  "anyOf": [
+                    {
+                      "maximum": 9223372036854775807,
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "p50": {
+                  "anyOf": [
+                    {
+                      "maximum": 9223372036854775807,
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "p95": {
+                  "anyOf": [
+                    {
+                      "maximum": 9223372036854775807,
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "unknown_observations": {
+                  "maximum": 9223372036854775807,
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "available",
+                "known_bytes",
+                "known_observations",
+                "low",
+                "p50",
+                "p95",
+                "unknown_observations"
+              ],
+              "type": "object"
+            },
+            "logical_compressed_bytes": {
+              "properties": {
+                "available": {
+                  "type": "boolean"
+                },
+                "known_bytes": {
+                  "maximum": 9223372036854775807,
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "known_observations": {
+                  "maximum": 9223372036854775807,
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "low": {
+                  "anyOf": [
+                    {
+                      "maximum": 9223372036854775807,
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "p50": {
+                  "anyOf": [
+                    {
+                      "maximum": 9223372036854775807,
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "p95": {
+                  "anyOf": [
+                    {
+                      "maximum": 9223372036854775807,
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "unknown_observations": {
+                  "maximum": 9223372036854775807,
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "available",
+                "known_bytes",
+                "known_observations",
+                "low",
+                "p50",
+                "p95",
+                "unknown_observations"
+              ],
+              "type": "object"
+            },
+            "new_unique_blob_bytes": {
+              "properties": {
+                "available": {
+                  "type": "boolean"
+                },
+                "low": {
+                  "anyOf": [
+                    {
+                      "maximum": 9223372036854775807,
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "p50": {
+                  "anyOf": [
+                    {
+                      "maximum": 9223372036854775807,
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "p95": {
+                  "anyOf": [
+                    {
+                      "maximum": 9223372036854775807,
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "total": {
+                  "maximum": 9223372036854775807,
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "available",
+                "low",
+                "p50",
+                "p95",
+                "total"
+              ],
+              "type": "object"
+            },
+            "wire_bytes": {
+              "properties": {
+                "available": {
+                  "type": "boolean"
+                },
+                "known_bytes": {
+                  "maximum": 9223372036854775807,
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "known_observations": {
+                  "maximum": 9223372036854775807,
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "low": {
+                  "anyOf": [
+                    {
+                      "maximum": 9223372036854775807,
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "p50": {
+                  "anyOf": [
+                    {
+                      "maximum": 9223372036854775807,
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "p95": {
+                  "anyOf": [
+                    {
+                      "maximum": 9223372036854775807,
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "unknown_observations": {
+                  "maximum": 9223372036854775807,
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "available",
+                "known_bytes",
+                "known_observations",
+                "low",
+                "p50",
+                "p95",
+                "unknown_observations"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "accepted_observations",
+            "canonical_bytes",
+            "logical_compressed_bytes",
+            "new_unique_blob_bytes",
+            "wire_bytes"
+          ],
+          "type": "object"
+        },
+        "uncovered_days": {
+          "maximum": 7,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "uncovered_hours": {
+          "maximum": 168,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "window_end_ns": {
+          "maximum": 9223372036854775807,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "window_start_ns": {
+          "maximum": 9223372036854775807,
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "covered_days",
+        "covered_hours",
+        "current_partial",
+        "days",
+        "first_fully_covered_hour_ns",
+        "last_sample_ns",
+        "retained",
+        "segment_started_ns",
+        "state",
+        "summary",
+        "uncovered_days",
+        "uncovered_hours",
+        "window_end_ns",
+        "window_start_ns"
       ],
       "type": "object"
     }
@@ -13398,6 +15379,16 @@
                     "type": "null"
                   }
                 ]
+              },
+              "volume_7d": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/telemetry_volume_7d"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               }
             },
             "required": [
@@ -13413,7 +15404,8 @@
               "raw_days",
               "receiver",
               "rollup_days",
-              "used_bytes"
+              "used_bytes",
+              "volume_7d"
             ],
             "type": "object"
           },
@@ -13996,6 +15988,16 @@
                 "type": "null"
               }
             ]
+          },
+          "volume_7d": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/telemetry_volume_7d"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "required": [
@@ -14011,7 +16013,8 @@
           "raw_days",
           "receiver",
           "rollup_days",
-          "used_bytes"
+          "used_bytes",
+          "volume_7d"
         ],
         "type": "object"
       },

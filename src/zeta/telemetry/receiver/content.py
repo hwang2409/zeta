@@ -273,11 +273,24 @@ class FinalizedObservation:
     compressed_fd: int
     safe_facts_json: str
     representation_version: int = REPRESENTATION_VERSION
+    validated_wire_bytes: int | None = None
 
     @property
     def key(self) -> tuple[str, str, str, str, int]:
         owner_id, owner_inc = owner_storage_key(self.owner)
         return (owner_id, owner_inc, self.group_id, self.kind, self.ordinal)
+
+
+@dataclass(frozen=True, slots=True)
+class InsertAccounting:
+    """Bounded writer-private scalar accounting returned by content insertion helpers."""
+
+    accepted: bool
+    kind: str
+    canonical_bytes: int | None = None
+    logical_compressed_bytes: int | None = None
+    new_unique_blob_bytes: int = 0
+    wire_bytes: int | None = None
 
 
 class ContentRefused(ValueError):
@@ -363,17 +376,17 @@ def _publish_v2_blob(
     canonical_bytes: int,
     compressed_bytes: int,
     chunks: Iterator[bytes],
-) -> str:
+) -> tuple[str, bool]:
     """Verify and copy the same compressed chunks in the writer's transaction."""
     # v1 and v2 can have identical canonical bytes (e.g. a JSON string).
     # Keep storage identities versioned without changing the public digest.
     blob_key = _V2_BLOB_PREFIX + digest
-    inserted = connection.execute(
+    inserted = bool(connection.execute(
         "INSERT OR IGNORE INTO content_blobs "
         "(hash, codec, uncompressed_bytes, compressed_bytes, content, representation_version) "
         "VALUES(?,'zlib',?,?,X'',?)",
         (blob_key, canonical_bytes, compressed_bytes, REPRESENTATION_VERSION),
-    ).rowcount
+    ).rowcount)
     if not inserted:
         (previous_size,) = connection.execute(
             "SELECT compressed_bytes FROM content_blobs WHERE hash=?", (blob_key,),
@@ -411,7 +424,7 @@ def _publish_v2_blob(
             "DELETE FROM content_v2_payloads WHERE hash=? AND ordinal>?",
             (blob_key, (compressed_bytes - 1) // _DECOMPRESS_CHUNK),
         )
-    return blob_key
+    return blob_key, inserted
 
 
 def _spool_chunks(fd: int, check_active: Callable[[], None] | None) -> Iterator[bytes]:
@@ -455,7 +468,14 @@ def _read_v2_blob(
     return _decompress_and_verify(chunks(), digest, canonical_bytes, collect_plain=True)
 
 
-def insert(connection: sqlite3.Connection, home: Path, item: Observation, now_ns: int) -> None:
+def insert(
+    connection: sqlite3.Connection,
+    home: Path,
+    item: Observation,
+    now_ns: int,
+    *,
+    on_accepted: Callable[[sqlite3.Connection, InsertAccounting], None] | None = None,
+) -> InsertAccounting:
     """Writer-thread only. Writes canonical v2 only; malformed/unsupported input fails closed."""
     owner = item.owner
     if (item.kind not in KINDS or not item.group_id or len(item.group_id) > 128
@@ -475,16 +495,35 @@ def insert(connection: sqlite3.Connection, home: Path, item: Observation, now_ns
         connection.execute("INSERT INTO content_observations VALUES(?,?,?,?,?,?)", (*item.key, now_ns))
         if item.source is None:
             chunks = (payload[i:i + _DECOMPRESS_CHUNK] for i in range(0, len(payload), _DECOMPRESS_CHUNK))
-            blob_key = _publish_v2_blob(connection, canonical.hash, len(canonical.data), len(payload), chunks)
+            blob_key, newly_stored = _publish_v2_blob(connection, canonical.hash, len(canonical.data), len(payload), chunks)
             connection.execute("INSERT INTO content_refs VALUES(?,?,?,?,?,?,NULL)", (*item.key, blob_key))
+            accounting = InsertAccounting(
+                accepted=True,
+                kind=item.kind,
+                canonical_bytes=len(canonical.data),
+                logical_compressed_bytes=len(payload),
+                new_unique_blob_bytes=len(payload) if newly_stored else 0,
+                wire_bytes=None,
+            )
         else:
             ref = item.source
             location = [ref.root_session_id, ref.entry_seq, ref.entry_id, ref.expected_redacted_hash,
                         ref.child_run_id, ref.block_identity, ref.tool_call_id, ref.representation_version]
             connection.execute("INSERT INTO content_refs VALUES(?,?,?,?,?,NULL,?)", (*item.key, json.dumps(location)))
+            accounting = InsertAccounting(
+                accepted=True,
+                kind=item.kind,
+                canonical_bytes=None,
+                logical_compressed_bytes=None,
+                new_unique_blob_bytes=0,
+                wire_bytes=None,
+            )
         state = owner_liveness(owner, home)
         if state != "live":
             raise ContentRefused(state)
+        if on_accepted is not None:
+            on_accepted(connection, accounting)
+    return accounting
 
 
 @dataclass(frozen=True, slots=True)
@@ -499,7 +538,14 @@ class OutputBatch:
     compressed: bytes
 
 
-def insert_output(connection: sqlite3.Connection, home: Path, item: OutputBatch, now_ns: int) -> None:
+def insert_output(
+    connection: sqlite3.Connection,
+    home: Path,
+    item: OutputBatch,
+    now_ns: int,
+    *,
+    on_accepted: Callable[[sqlite3.Connection, InsertAccounting], None] | None = None,
+) -> InsertAccounting:
     """Extend the durable series only if this is the next batch or an exact replay."""
     state = owner_liveness(item.owner, home)
     if state != "live":
@@ -520,11 +566,11 @@ def insert_output(connection: sqlite3.Connection, home: Path, item: OutputBatch,
             old_terminal = series[1] if item.ordinal == series[0] - 1 and series[2] is None else None
             if existing != (digest,) or item.terminal != old_terminal:
                 raise RedactedConflictError()
-            return
+            return InsertAccounting(accepted=False, kind="attempt_output")
         if series is None and item.ordinal != 0 or series is not None and series[:2] != (item.ordinal, None):
             raise RedactedConflictError()
         chunks = (item.compressed[i:i + _DECOMPRESS_CHUNK] for i in range(0, len(item.compressed), _DECOMPRESS_CHUNK))
-        blob_key = _publish_v2_blob(connection, item.canonical.hash, len(item.canonical.data), len(item.compressed), chunks)
+        blob_key, newly_stored = _publish_v2_blob(connection, item.canonical.hash, len(item.canonical.data), len(item.compressed), chunks)
         connection.execute("INSERT INTO content_observations VALUES(?,?,?,?,?,?)", (*observation, now_ns))
         connection.execute("INSERT INTO output_refs VALUES(?,?,?,?,?,?)", (*observation, blob_key))
         if series is None:
@@ -540,6 +586,17 @@ def insert_output(connection: sqlite3.Connection, home: Path, item: OutputBatch,
         state = owner_liveness(item.owner, home)
         if state != "live":
             raise ContentRefused(state)
+        accounting = InsertAccounting(
+            accepted=True,
+            kind="attempt_output",
+            canonical_bytes=len(item.canonical.data),
+            logical_compressed_bytes=len(item.compressed),
+            new_unique_blob_bytes=len(item.compressed) if newly_stored else 0,
+            wire_bytes=None,
+        )
+        if on_accepted is not None:
+            on_accepted(connection, accounting)
+    return accounting
 
 
 @dataclass(frozen=True, slots=True)
@@ -552,7 +609,14 @@ class OutputReceipt:
     reason: str
 
 
-def _insert_output_receipt(connection: sqlite3.Connection, home: Path, item: OutputReceipt, now_ns: int) -> None:
+def _insert_output_receipt(
+    connection: sqlite3.Connection,
+    home: Path,
+    item: OutputReceipt,
+    now_ns: int,
+    *,
+    on_accepted: Callable[[sqlite3.Connection, InsertAccounting], None] | None = None,
+) -> InsertAccounting:
     """Seal without a blob, including when no earlier content batch was admitted."""
     key = (*owner_storage_key(item.owner), item.attempt)
     receipt = (item.terminal, item.reason, item.pid, json.dumps(item.birth))
@@ -565,7 +629,7 @@ def _insert_output_receipt(connection: sqlite3.Connection, home: Path, item: Out
             f"SELECT terminal,incomplete_reason,pid,birth FROM output_attempts WHERE ({_OWNER},group_id)=(?,?,?)", key,
         ).fetchone()
         if existing == receipt:
-            return
+            return InsertAccounting(accepted=False, kind="attempt_output")
         if existing is None:
             # Share the content owner/lifecycle index, but create no payload reference.
             connection.execute("INSERT INTO content_observations VALUES(?,?,?,?,0,?)", (*key, "attempt_output", now_ns))
@@ -573,16 +637,21 @@ def _insert_output_receipt(connection: sqlite3.Connection, home: Path, item: Out
                 f"INSERT INTO output_attempts ({_OWNER},group_id,next_ordinal,terminal,incomplete_reason,pid,birth) "
                 "VALUES(?,?,?,0,?,?,?,?)", (*key, *receipt),
             )
+            accounting = InsertAccounting(accepted=True, kind="attempt_output")
         elif existing == (None, None, *receipt[2:]):
             connection.execute(
                 f"UPDATE output_attempts SET terminal=?,incomplete_reason=? WHERE ({_OWNER},group_id)=(?,?,?)",
                 (*receipt[:2], *key),
             )
+            accounting = InsertAccounting(accepted=False, kind="attempt_output")
         else:
             raise RedactedConflictError()
         state = owner_liveness(item.owner, home)
         if state != "live":
             raise ContentRefused(state)
+        if accounting.accepted and on_accepted is not None:
+            on_accepted(connection, accounting)
+    return accounting
 
 
 @dataclass(frozen=True, slots=True)
@@ -628,17 +697,25 @@ def read_output_link(connection: sqlite3.Connection, home: Path, owner: SessionO
 Output = OutputBatch | OutputReceipt | OutputLink
 
 
-def commit(connection: sqlite3.Connection, home: Path, item: Observation | Output, now_ns: int, *, admits_raw: bool) -> None:
+def commit(
+    connection: sqlite3.Connection,
+    home: Path,
+    item: Observation | Output,
+    now_ns: int,
+    *,
+    admits_raw: bool,
+    on_accepted: Callable[[sqlite3.Connection, InsertAccounting], None] | None = None,
+) -> InsertAccounting:
     if isinstance(item, OutputReceipt):
-        _insert_output_receipt(connection, home, item, now_ns)
-    elif not admits_raw:
+        return _insert_output_receipt(connection, home, item, now_ns, on_accepted=on_accepted)
+    if not admits_raw:
         raise ContentRefused("capacity_refused")
-    elif isinstance(item, Observation):
-        insert(connection, home, item, now_ns)
-    elif isinstance(item, OutputBatch):
-        insert_output(connection, home, item, now_ns)
-    else:
-        insert_output_link(connection, home, item)
+    if isinstance(item, Observation):
+        return insert(connection, home, item, now_ns, on_accepted=on_accepted)
+    if isinstance(item, OutputBatch):
+        return insert_output(connection, home, item, now_ns, on_accepted=on_accepted)
+    insert_output_link(connection, home, item)
+    return InsertAccounting(accepted=False, kind="attempt_output")
 
 
 def _decode_output_batch(connection: sqlite3.Connection, batch: sqlite3.Row | None, ordinal: int) -> list[object]:
@@ -737,8 +814,11 @@ def insert_finalized(
     *,
     fault_hook: FaultCallback | None = None,
     check_active: Callable[[], None] | None = None,
-) -> None:
+    on_accepted: Callable[[sqlite3.Connection, InsertAccounting], None] | None = None,
+) -> InsertAccounting:
     """Writer-thread only. Commits a finalized canonical v2 capture idempotently."""
+    from ..capture_client import CaptureFacts
+
     owner = item.owner
     owner_id, owner_inc = owner_storage_key(owner)
     if (
@@ -754,6 +834,17 @@ def insert_finalized(
         or item.compressed_bytes < 0
     ):
         raise TransformIntegrityError()
+    try:
+        parsed_facts = CaptureFacts.from_safe_dict(json.loads(item.safe_facts_json))
+    except (ValueError, TypeError, KeyError):
+        raise TransformIntegrityError() from None
+    wire_bytes: int | None
+    if item.validated_wire_bytes is not None:
+        if type(item.validated_wire_bytes) is not int or item.validated_wire_bytes != parsed_facts.wire_bytes:
+            raise TransformIntegrityError()
+        wire_bytes = parsed_facts.wire_bytes
+    else:
+        wire_bytes = None
     state = owner_liveness(owner, home)
     if state != "live":
         raise ContentRefused(state)
@@ -768,7 +859,7 @@ def insert_finalized(
         ).fetchone()
         if terminal is not None and terminal[0] != "available":
             raise ContentRefused(terminal[0])
-        blob_key = _publish_v2_blob(
+        blob_key, newly_stored = _publish_v2_blob(
             connection, item.redacted_hash, item.canonical_bytes, item.compressed_bytes,
             _spool_chunks(item.compressed_fd, check_active),
         )
@@ -792,7 +883,7 @@ def insert_finalized(
             state = owner_liveness(owner, home)
             if state != "live":
                 raise ContentRefused(state)
-            return
+            return InsertAccounting(accepted=False, kind=item.kind)
 
         # Also detect conflicting content at the same observation key across attempts.
         existing_ref = connection.execute(
@@ -802,10 +893,10 @@ def insert_finalized(
         if existing_ref is not None and existing_ref[0] != blob_key:
             raise RedactedConflictError()
 
-        connection.execute(
+        obs_inserted = bool(connection.execute(
             "INSERT OR IGNORE INTO content_observations VALUES(?,?,?,?,?,?)",
             (*item.key, now_ns),
-        )
+        ).rowcount)
         connection.execute(
             "INSERT OR IGNORE INTO content_refs VALUES(?,?,?,?,?,?,NULL)",
             (*item.key, blob_key),
@@ -833,6 +924,21 @@ def insert_finalized(
         state = owner_liveness(owner, home)
         if state != "live":
             raise ContentRefused(state)
+        accounting = (
+            InsertAccounting(
+                accepted=True,
+                kind=item.kind,
+                canonical_bytes=item.canonical_bytes,
+                logical_compressed_bytes=item.compressed_bytes,
+                new_unique_blob_bytes=item.compressed_bytes if newly_stored else 0,
+                wire_bytes=wire_bytes,
+            )
+            if obs_inserted
+            else InsertAccounting(accepted=False, kind=item.kind)
+        )
+        if accounting.accepted and on_accepted is not None:
+            on_accepted(connection, accounting)
+    return accounting
 
 
 def read(connection: sqlite3.Connection, home: Path, owner: CaptureOwner, group_id: str,

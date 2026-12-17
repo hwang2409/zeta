@@ -221,7 +221,7 @@ def test_detail_error_precedence(tmp_path):
     with closing(sqlite3.connect(path)) as db:
         with pytest.raises(reader.SchemaMismatch):
             read(PARAMS, fits)
-        db.execute('PRAGMA user_version=10')
+        db.execute(f'PRAGMA user_version={store.SCHEMA_VERSION}')
         with pytest.raises(reader.SchemaMismatch):
             read(PARAMS, fits)
         db.execute('CREATE TABLE viewer_meta(schema_version INTEGER)')

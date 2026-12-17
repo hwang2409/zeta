@@ -93,6 +93,11 @@ class CaptureState(StrEnum):
     FAILED = "failed"
 
 
+class VolumeState(StrEnum):
+    COLLECTING = "collecting"
+    COMPLETE = "complete"
+
+
 class Counts:
     """Sparse process-local totals; the lock protects only in-memory counter operations."""
 
@@ -117,6 +122,7 @@ _SHORT_GENERATION = re.compile(r"[0-9a-f]{8}")
 _VERSION = re.compile(r"[A-Za-z0-9.+!_-]{1,128}")
 _CAPTURE_MODES = frozenset(CaptureMode)
 _CAPTURE_STATES = frozenset(CaptureState)
+_VOLUME_STATES = frozenset(VolumeState)
 
 
 @lru_cache(maxsize=1)
@@ -165,6 +171,17 @@ STORAGE_NUMBERS = (
     "episode_started_ns", "warning_since_ns", "last_measurement_ns", "last_checkpoint_ns",
     "orphan_count",
 )
+VOLUME_RETAINED_COMPONENTS = (
+    "db_bytes", "wal_bytes", "shm_bytes", "journal_bytes", "spool_bytes", "used_bytes",
+)
+VOLUME_CONTENT_FIELDS = (
+    "accepted_observations",
+    "canonical_bytes_known", "canonical_observations_known", "canonical_observations_unknown",
+    "logical_compressed_bytes_known", "compressed_observations_known", "compressed_observations_unknown",
+    "new_unique_blob_bytes",
+    "known_wire_bytes", "wire_observations_known", "wire_observations_unknown",
+)
+_VOLUME_DAY_NS = 86_400 * 10**9
 CAPTURE_NUMBERS = (
     "active_streams",
     "raw_credits", "raw_credits_high_water",
@@ -191,8 +208,228 @@ def _number(value: object) -> int | None:
     return value if type(value) is int and 0 <= value < (1 << 63) else None
 
 
+def _signed_number(value: object) -> int | None:
+    return value if type(value) is int and -(1 << 63) < value < (1 << 63) else None
+
+
+def _bounded_int(value: object, minimum: int, maximum: int) -> int | None:
+    return value if type(value) is int and minimum <= value <= maximum else None
+
+
 def _bool(value: object) -> bool | None:
     return value if type(value) is bool else None
+
+
+def _volume_content_health(raw: object) -> dict[str, int] | None:
+    if not isinstance(raw, Mapping):
+        return None
+    out: dict[str, int] = {}
+    for key in VOLUME_CONTENT_FIELDS:
+        val = _number(raw.get(key))
+        if val is None:
+            return None
+        out[key] = val
+    return out
+
+
+def _volume_retained_component_health(raw: object) -> dict[str, int | None]:
+    if not isinstance(raw, Mapping):
+        return {"start": None, "end": None, "peak": None, "net_change": None, "peak_excursion": None}
+    return {
+        "start": _number(raw.get("start")),
+        "end": _number(raw.get("end")),
+        "peak": _number(raw.get("peak")),
+        "net_change": _signed_number(raw.get("net_change")),
+        "peak_excursion": _number(raw.get("peak_excursion")),
+    }
+
+
+def _volume_retained_health(raw: object) -> dict[str, dict[str, int | None]] | None:
+    if not isinstance(raw, Mapping):
+        return None
+    return {comp: _volume_retained_component_health(raw.get(comp)) for comp in VOLUME_RETAINED_COMPONENTS}
+
+
+def _volume_day_health(raw: object) -> dict[str, Any] | None:
+    if not isinstance(raw, Mapping):
+        return None
+    day_start = _number(raw.get("day_start_ns"))
+    covered = _bool(raw.get("covered"))
+    covered_hours = _bounded_int(raw.get("covered_hours"), 0, 24)
+    uncovered_hours = _bounded_int(raw.get("uncovered_hours"), 0, 24)
+    if (
+        day_start is None
+        or covered is None
+        or covered_hours is None
+        or uncovered_hours is None
+        or covered_hours + uncovered_hours != 24
+        or covered != (covered_hours == 24)
+    ):
+        return None
+    if covered:
+        content = _volume_content_health(raw.get("content"))
+        retained = _volume_retained_health(raw.get("retained"))
+        if content is None or retained is None:
+            return None
+    else:
+        content = None
+        retained = None
+    return {
+        "day_start_ns": day_start,
+        "covered": covered,
+        "covered_hours": covered_hours,
+        "uncovered_hours": uncovered_hours,
+        "content": content,
+        "retained": retained,
+    }
+
+
+def _volume_count_summary_health(raw: object) -> dict[str, Any] | None:
+    if not isinstance(raw, Mapping):
+        return None
+    available = _bool(raw.get("available"))
+    total = _number(raw.get("total"))
+    if available is None or total is None:
+        return None
+    if available:
+        low, p50, p95 = _number(raw.get("low")), _number(raw.get("p50")), _number(raw.get("p95"))
+        if low is None or p50 is None or p95 is None:
+            return None
+    else:
+        low = p50 = p95 = None
+    return {"available": available, "total": total, "low": low, "p50": p50, "p95": p95}
+
+
+def _volume_byte_summary_health(raw: object) -> dict[str, Any] | None:
+    if not isinstance(raw, Mapping):
+        return None
+    available = _bool(raw.get("available"))
+    known_bytes = _number(raw.get("known_bytes"))
+    known_obs = _number(raw.get("known_observations"))
+    unknown_obs = _number(raw.get("unknown_observations"))
+    if available is None or known_bytes is None or known_obs is None or unknown_obs is None:
+        return None
+    if available and unknown_obs > 0:
+        return None
+    if available:
+        low, p50, p95 = _number(raw.get("low")), _number(raw.get("p50")), _number(raw.get("p95"))
+        if low is None or p50 is None or p95 is None:
+            return None
+    else:
+        low = p50 = p95 = None
+    return {
+        "available": available,
+        "known_bytes": known_bytes,
+        "known_observations": known_obs,
+        "unknown_observations": unknown_obs,
+        "low": low,
+        "p50": p50,
+        "p95": p95,
+    }
+
+
+def _volume_current_partial_health(raw: object) -> dict[str, Any] | None:
+    if not isinstance(raw, Mapping):
+        return None
+    day_start = _number(raw.get("day_start_ns"))
+    covered_through = _number(raw.get("covered_through_ns"))
+    covered_ns = _bounded_int(raw.get("covered_ns"), 0, _VOLUME_DAY_NS)
+    covered_hours = _bounded_int(raw.get("covered_hours"), 0, 24)
+    content = _volume_content_health(raw.get("content"))
+    retained = _volume_retained_health(raw.get("retained"))
+    if (
+        day_start is None
+        or covered_through is None
+        or covered_ns is None
+        or covered_hours is None
+        or content is None
+        or retained is None
+    ):
+        return None
+    return {
+        "day_start_ns": day_start,
+        "covered_through_ns": covered_through,
+        "covered_ns": covered_ns,
+        "covered_hours": covered_hours,
+        "content": content,
+        "retained": retained,
+    }
+
+
+def _volume_7d_health(volume: object) -> dict[str, Any] | None:
+    if not isinstance(volume, Mapping):
+        return None
+    state = volume.get("state")
+    if not isinstance(state, str) or state not in _VOLUME_STATES:
+        return None
+    window_start = _number(volume.get("window_start_ns"))
+    window_end = _number(volume.get("window_end_ns"))
+    segment_started = _number(volume.get("segment_started_ns"))
+    last_sample = _number(volume.get("last_sample_ns"))
+    first_full = _number(volume.get("first_fully_covered_hour_ns"))
+    covered_days = _bounded_int(volume.get("covered_days"), 0, 7)
+    uncovered_days = _bounded_int(volume.get("uncovered_days"), 0, 7)
+    covered_hours = _bounded_int(volume.get("covered_hours"), 0, 168)
+    uncovered_hours = _bounded_int(volume.get("uncovered_hours"), 0, 168)
+    if (
+        window_start is None
+        or window_end is None
+        or segment_started is None
+        or last_sample is None
+        or covered_days is None
+        or uncovered_days is None
+        or covered_hours is None
+        or uncovered_hours is None
+        or covered_days + uncovered_days != 7
+        or covered_hours + uncovered_hours != 168
+        or (state == VolumeState.COMPLETE.value) != (covered_days == 7)
+    ):
+        return None
+    raw_days = volume.get("days")
+    if not isinstance(raw_days, (list, tuple)) or len(raw_days) > 7:
+        return None
+    days: list[dict[str, Any]] = []
+    for raw_day in raw_days:
+        day = _volume_day_health(raw_day)
+        if day is None:
+            return None
+        days.append(day)
+    raw_summary = volume.get("summary")
+    if not isinstance(raw_summary, Mapping):
+        return None
+    acc = _volume_count_summary_health(raw_summary.get("accepted_observations"))
+    uniq = _volume_count_summary_health(raw_summary.get("new_unique_blob_bytes"))
+    canon = _volume_byte_summary_health(raw_summary.get("canonical_bytes"))
+    comp = _volume_byte_summary_health(raw_summary.get("logical_compressed_bytes"))
+    wire = _volume_byte_summary_health(raw_summary.get("wire_bytes"))
+    if acc is None or uniq is None or canon is None or comp is None or wire is None:
+        return None
+    retained = _volume_retained_health(volume.get("retained"))
+    current_partial = _volume_current_partial_health(volume.get("current_partial"))
+    if retained is None or current_partial is None:
+        return None
+    return {
+        "state": state,
+        "window_start_ns": window_start,
+        "window_end_ns": window_end,
+        "segment_started_ns": segment_started,
+        "last_sample_ns": last_sample,
+        "first_fully_covered_hour_ns": first_full,
+        "covered_days": covered_days,
+        "uncovered_days": uncovered_days,
+        "covered_hours": covered_hours,
+        "uncovered_hours": uncovered_hours,
+        "days": days,
+        "summary": {
+            "accepted_observations": acc,
+            "new_unique_blob_bytes": uniq,
+            "canonical_bytes": canon,
+            "logical_compressed_bytes": comp,
+            "wire_bytes": wire,
+        },
+        "retained": retained,
+        "current_partial": current_partial,
+    }
 
 
 def _capture_health(capture: object) -> dict[str, Any] | None:
@@ -215,7 +452,7 @@ def _capture_health(capture: object) -> dict[str, Any] | None:
 
 
 def _storage_health(storage: object) -> dict[str, Any] | None:
-    if not isinstance(storage, dict):
+    if not isinstance(storage, Mapping):
         return None
     cap = storage.get("cap_state")
     capacity_state = storage.get("capacity_state")
@@ -225,6 +462,7 @@ def _storage_health(storage: object) -> dict[str, Any] | None:
         "cap_state": cap if isinstance(cap, str) and cap in set(CapState) else None,
         "capacity_state": capacity_state if isinstance(capacity_state, str) and capacity_state in set(CapacityState) else None,
         "capacity_warning": capacity_warning if isinstance(capacity_warning, str) and capacity_warning in set(CapacityWarning) else None,
+        "volume_7d": _volume_7d_health(storage.get("volume_7d")),
     }
 
 
