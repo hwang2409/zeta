@@ -1159,23 +1159,23 @@ def test_telemetry_on_replay_owns_a_private_receiver_endpoint_when_builtin_port_
 
         # test-contract: seam hold the default listener in both parent and children without using a fixed port
         monkeypatch.setattr(work.LocalRuntime, "__init__", use_test_default)
-        def stop_after_receiver_shutdown(*_args):
-            raise RuntimeError("intentional cut after receiver health readback and shutdown")
-
-        # test-contract: seam stop after exercising endpoint ownership; terminal qualification is separate
-        monkeypatch.setattr(work, "watchdog", stop_after_receiver_shutdown)
         try:
             code = work.run(args, [], Tui)
             row = json.loads(receipt.read_text())
             failure = (row["failure_step"], row["failure_code"])
             assert row["failure_step"] != "receiver_start", f"replay did not own a private receiver endpoint: {failure}"
-            assert code == 1 and failure == ("watchdog_read", "watchdog_failed")
+            # The receiver stops gracefully and attests its imports, so the run reaches final attestation.
+            assert row["processes"] == {"tui": 0, "receiver": 0, "idle": True, "clean": True}, f"cleanup failed: {failure}"
+            assert row["head"]["end_clean"] is True
+            assert code == (row["verdict"] != "passed")
+            receiver_imports = json.loads((home / ".bench-runtime" / f"imports-{spawned[0].pid}.json").read_text())
+            assert str(BENCH.parents[1] / "src/zeta/telemetry/receiver/app.py") in receiver_imports
+            assert set(receiver_imports) <= set(row["head"]["imports"])
             assert row["transport"]["requests"] == row["transport"]["terminals"] == 12
             assert any(value is not None for value in exported), "the replay did not export to its receiver"
             assert row["retained"]["schema_version"] == 11
-            assert row["processes"] == {"tui": 0, "receiver": spawned[0].returncode, "idle": True, "clean": False}
             assert len(listeners) == 1 and probes == set(listeners) and default not in probes
-            assert len(spawned) == 2 and spawned[0].poll() in (0, -signal.SIGTERM) and spawned[1].poll() == 0
+            assert len(spawned) == 2 and spawned[0].poll() == 0 and spawned[1].poll() == 0
             for child in spawned:
                 with pytest.raises(ProcessLookupError):
                     os.killpg(child.pid, 0)

@@ -216,7 +216,7 @@ def validate_evidence(row: dict, head: str) -> None:
     processes = record(row["processes"], ("tui", "receiver", "idle", "clean"))
     require(type(processes["tui"]) is int and processes["tui"] == 0 and processes["idle"] is True and processes["clean"] is True, "nonterminal process")
     receiver = processes["receiver"]
-    require((type(receiver) is int and receiver in (0, -15)) if row["state"] == "on"
+    require((type(receiver) is int and receiver == 0) if row["state"] == "on"
             else receiver is None, "receiver exit mismatch")
     validate_health(row)
 
