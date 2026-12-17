@@ -643,6 +643,7 @@ def test_composer_readiness_then_drives_one_pass_of_all_turns(modules, monkeypat
             return {"raw": [{"first_byte_ms": 1, "render_ms": 2, "load": 1} for _ in range(count)]}
 
         def clear_composer(self):
+            assert self.painted, "cleared before post-startup composer readiness"
             sent.append(b"clear")
 
         def read(self, _timeout):
@@ -662,7 +663,7 @@ def test_composer_readiness_then_drives_one_pass_of_all_turns(modules, monkeypat
     assert turns == [f"{label} [replay:{pair_id}]".encode() for label in labels]
     assert set(prompts).isdisjoint(work.replay_prompts("5" * 32))
     assert probes == [(30, 0.1, True, 11)]
-    assert sent[-2:] == [b"clear", b"\x04"]
+    assert sent == [b"clear", *turns, b"\x04"]
     assert {k: len(v) for k, v in samples.items()} == modules.receipts.SAMPLE_COUNTS
     assert list(work.eviction_messages()) == [
         (role, f"slice8 eviction {role} {i:02d}: " + "word " * 400)
@@ -759,6 +760,7 @@ async def test_composer_readiness_handshake_matrix(modules, tmp_path, monkeypatc
         return -1 if case == "paint-exit" else 0
 
     tui.read = read
+    tui.clear_composer = lambda: writes.append(b"clear")
     tui.quiet = lambda *_args, **_kwargs: 1
     monkeypatch.setattr(work, "os", SimpleNamespace(write=write))
     monkeypatch.setattr(work, "time", SimpleNamespace(monotonic=lambda: 60 * len(reads), perf_counter_ns=lambda: 100))
@@ -770,7 +772,7 @@ async def test_composer_readiness_handshake_matrix(modules, tmp_path, monkeypatc
             tui.output.extend(tui.output)  # duplicate delivery cannot admit a second input
             with pytest.raises(ValueError, match="already consumed"):
                 work.drive_tui(tui, stub, prompts)
-        assert writes == [prompts[0].encode(), b"\r"]
+        assert writes == [b"clear", prompts[0].encode(), b"\r"]
     else:
         error = ValueError if case == "paint-exit" else TimeoutError
         with pytest.raises(error):
@@ -945,6 +947,78 @@ TUIApp._invalidate_prompt = hold_paint
             os.close(gate_write)
         os.close(gate_read)
         stub.close()
+
+
+@pytest.mark.platform
+@pytest.mark.parametrize("draft", ["draft", ""], ids=["saved-draft", "empty-draft"])
+def test_resumed_pty_clears_composer_before_first_scripted_turn(modules, tmp_path, monkeypatch, draft):
+    from bench import Tui
+    from sandbox import copy_replay_home
+
+    from zeta.core.session import SessionManager
+    from zeta.protocol.types import (
+        Message,
+        MessageOrigin,
+        MessageRole,
+        TextContent,
+        user_message_for_turn,
+    )
+    from zeta.runtime.loop.persistence import DraftPersistence
+
+    work, primitives = modules.workload, modules.primitives
+    source, home = tmp_path / "source", tmp_path / "copy"
+    opened = SessionManager(source).create(provider="ollama", model="bench-stub", cwd=source, auto_project=False)
+    sid = opened.metadata.session_id
+    with opened.store as store:
+        for index in range(160):
+            store.append_message(user_message_for_turn(f"synthetic replay question {index}", origin=MessageOrigin.USER))
+            store.append_message(Message(MessageRole.ASSISTANT, [TextContent(f"synthetic replay answer {index}")]))
+        draft_path = store.session_dir / "draft"
+        if draft:
+            persistence = DraftPersistence(draft_path)
+            persistence.schedule(draft)
+            asyncio.run(persistence.shutdown_pending())
+    assert DraftPersistence(draft_path).load() == draft
+    copy_replay_home(source, home, [sid])
+    work._settings(home, "off", {})
+
+    class FirstTurnDone(Exception):
+        pass
+
+    prompts = work.replay_prompts("2" * 32)
+    stub = primitives.StubOllama(scripted_responses=[primitives.ScriptedResponse(1, prompt=prompts[0])])
+    actions = []
+
+    class TracedTui(Tui):
+        def clear_composer(self):
+            actions.append("clear")
+            super().clear_composer()
+
+    def write(fd, data):
+        if data == prompts[1].encode():
+            raise FirstTurnDone
+        actions.append(data)
+        size = os.write(fd, data)
+        if data == b"\r":
+            # Observe either terminal stub outcome without waiting 60s for an impossible completion.
+            work._wait_tui(tui, stub.finished.is_set, timeout=hang_guard(15))
+            transport = (len(stub.requests), len(stub.completions), stub.unexpected_requests)
+            assert transport == (1, 1, 0), "the exact first scripted prompt must complete once"
+        return size
+
+    try:
+        runtime = work.LocalRuntime(home, BENCH.parents[1], stub)
+        tui = TracedTui(runtime, home, sid, home)
+        try:
+            monkeypatch.setattr(work, "os", SimpleNamespace(write=write))
+            with pytest.raises(FirstTurnDone):
+                work.drive_tui(tui, stub, prompts)
+            assert actions == ["clear", prompts[0].encode(), b"\r"]
+        finally:
+            tui.close()
+    finally:
+        stub.close()
+    assert DraftPersistence(draft_path).load() == draft
 
 
 @pytest.mark.parametrize("prompt_words", [1, 7000])

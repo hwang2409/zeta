@@ -662,7 +662,7 @@ class Tui:
         }
 
     def clear_composer(self) -> None:
-        os.write(self.master, b"\x15")  # ctrl-u
+        os.write(self.master, b"\x03")  # Ctrl-C resets the composer.
         self.quiet(0.2, timeout=5)
 
     def signal(self, sig: int) -> None:
