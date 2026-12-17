@@ -1175,10 +1175,8 @@ class AsyncDurableWritesMixin:
         )
         from ..session_tree_budget import WINDOW_EVENT_KEY, WINDOW_EVENT_ROW
 
-        command = AppendConversationRows(
-            (ConversationRow(WINDOW_EVENT_ROW, data),),
-            ConversationDedupeKey(namespace=WINDOW_EVENT_KEY, id=data["event_id"]),
-        )
+        key = ConversationDedupeKey(namespace=WINDOW_EVENT_KEY, id=data["event_id"])
+        command = AppendConversationRows((ConversationRow(WINDOW_EVENT_ROW, data),), key)
         async with self._async_write_lock:
             return await self._commit_async_unlocked(command, self.conversation_generation)
 
@@ -1254,22 +1252,16 @@ class AsyncDurableWritesMixin:
     def _address_commit_queued(self: ConversationStore) -> None:
         """Test seam after an address commit joins the resident lock queue."""
 
-    async def _commit_address_async(
-        self: ConversationStore, command: ConversationMutation[Any]
-    ) -> CommittedDelta[Any]:
+    async def _commit_address_async(self: ConversationStore, command: ConversationMutation[Any]) -> CommittedDelta[Any]:
         self._address_commit_waiters += 1
         self._address_commit_queued()
         try:
             async with self._async_write_lock:
-                return await self._commit_async_unlocked(
-                    command, self.conversation_generation
-                )
+                return await self._commit_async_unlocked(command, self.conversation_generation)
         finally:
             self._address_commit_waiters -= 1
 
-    async def _commit_storage_command(
-        self: ConversationStore, command: _StoreMutationCommand
-    ) -> Any:
+    async def _commit_storage_command(self: ConversationStore, command: _StoreMutationCommand) -> Any:
         # Telemetry reaches the tool registry; keep it out of store initialization.
         from ._mutation_effect import observe_storage_command
 
@@ -1297,21 +1289,15 @@ class AsyncDurableWritesMixin:
                     command,
                     baseline_count=len(self._resident_rows.rows),
                     baseline_digest=self._entry_prefix_digest,
-                    baseline_patch=_snapshot_patch_fields(
-                        self, command.patch_fields
-                    ),
+                    baseline_patch=_snapshot_patch_fields(self, command.patch_fields),
                 )
             delta = await self._commit_async_unlocked(
-                replace(command, accept_external_generation=True),
-                self.conversation_generation,
-                effect,
+                replace(command, accept_external_generation=True), self.conversation_generation, effect
             )
         return delta.result
 
     async def _refresh_off_loop(self: ConversationStore) -> None:
-        await self._commit_storage_command(
-            _RefreshCommand(accept_external_generation=True)
-        )
+        await self._commit_storage_command(_RefreshCommand(accept_external_generation=True))
 
     async def warm_step_delivery_writer(self: ConversationStore) -> None:
         await self._commit_storage_command(_WarmStepDeliveryCommand())

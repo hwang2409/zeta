@@ -507,9 +507,7 @@ with ConversationStore(sys.argv[1], session_id=sys.argv[2]) as store:
     with pytest.raises(BudgetError, match="requires an advanced storage epoch"):
         await owner.create(BudgetLimits(2, 1, 3))
     assert not (root / "session_tree_budget.json").exists()
-    await asyncio.to_thread(
-        advance, tmp_path, expected_epoch=predecessor_epoch, target_epoch=multichannel_epoch,
-    )
+    await asyncio.to_thread(advance, tmp_path, expected_epoch=predecessor_epoch, target_epoch=multichannel_epoch)
     await asyncio.to_thread(assert_features, multichannel_epoch, True)
     await asyncio.to_thread(assert_existing_session_is_readable)
     assert await owner.snapshot() is None  # No historical counters are inferred.
