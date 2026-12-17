@@ -72,6 +72,10 @@ class SettingsError(ValueError):
     """A security-sensitive settings value is invalid."""
 
 
+class ProviderMissing(SettingsError):
+    """Neither a provider nor a model was supplied."""
+
+
 _PROVIDER_CHOICES = PROVIDERS
 _TOP_KEYS = frozenset(
     {
@@ -265,6 +269,7 @@ def load_settings(
     *,
     home: str | Path | None = None,
     project_dir: str | Path | None = None,
+    home_bytes: bytes | None = None,
 ) -> LoadedSettings:
     """Read, deep-merge, and validate the layered settings files.
 
@@ -275,7 +280,11 @@ def load_settings(
     notices: list[str] = []
     global_path = _settings_path(home)
     project_path = _settings_path(project_dir)
-    global_data = _parse(global_path, notices)
+    global_data = (
+        _parse_bytes(home_bytes, global_path, notices)
+        if home_bytes is not None and global_path is not None
+        else _parse(global_path, notices)
+    )
     project_data = (
         {}
         if project_path is None
@@ -417,7 +426,7 @@ def resolve(
         raise SettingsError(REMOVED_PROVIDER_ERROR)
     if provider is None:
         if model is None:
-            raise SettingsError(
+            raise ProviderMissing(
                 "no provider or model is configured; choose claude, codex or ollama "
                 "with --provider or settings.toml"
             )

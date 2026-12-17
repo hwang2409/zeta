@@ -302,9 +302,9 @@ def test_bootstrap_names_its_pid_in_the_lock_only_while_publishing(
     publish = storage_format._publish_manifest
     seen: list[str] = []
 
-    def observed(home: Path, epoch: int) -> None:
-        seen.append((home / ".storage-format.lock").read_text())
-        publish(home, epoch)
+    def observed(home_fd: int, epoch: int) -> None:
+        seen.append((tmp_path / ".storage-format.lock").read_text())
+        publish(home_fd, epoch)
 
     # test-contract: seam observe the lock payload a concurrent first start would read
     monkeypatch.setattr(storage_format, "_publish_manifest", observed)
@@ -351,7 +351,7 @@ def test_data_bearing_home_still_refuses_after_waiting(tmp_path: Path) -> None:
 
 
 def test_writer_creates_and_bootstraps_a_missing_home(tmp_path: Path) -> None:
-    home = tmp_path / "not" / "yet"
+    home = tmp_path / "not-yet"
 
     with open_writer(home):
         pass

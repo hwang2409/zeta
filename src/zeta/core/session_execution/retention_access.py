@@ -11,7 +11,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 from ...locking import RETENTION_HOME_ID, domain_lock_name
-from ...storage_format import StorageFeature, _read_manifest, feature_enabled
+from ...storage_format import StorageFeature, feature_enabled, verify
 
 
 class RetentionYieldError(RuntimeError):
@@ -54,7 +54,7 @@ def _enabled(home: Path, observed_epoch: int | None) -> bool:
     if observed_epoch is not None:
         return feature_enabled(observed_epoch, StorageFeature.SESSION_RETENTION_ACTIVATION)
     try:
-        epoch = _read_manifest(Path(home), absent_epoch=0)
+        epoch = verify(home).writer_epoch
     except (FileNotFoundError, OSError, ValueError):
         return False
     return feature_enabled(epoch, StorageFeature.SESSION_RETENTION_ACTIVATION)

@@ -23,7 +23,7 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Any, Final, Self
 
-from ._unix_permissions import make_private_directory
+from ._unix_permissions import Absent, private_dir
 from .locking import format_lock, open_created, shape_lock
 
 WRITER_EPOCH: Final = 17
@@ -436,6 +436,10 @@ class StorageFormatError(ValueError):
     """Raised when a home cannot be accessed by this stored-format version."""
 
 
+class ReplacedHome(StorageFormatError):
+    """A bound writer home no longer has the expected directory identity."""
+
+
 class MissingManifest(StorageFormatError):
     """The home has no storage manifest to validate."""
 
@@ -791,18 +795,20 @@ class RegistryLock:
 @dataclass(slots=True)
 class _RegistryEntry:
     fd: int
+    home_fd: int
+    identity: tuple[int, int]
     references: int
     epoch: int
     shape_locks: dict[tuple[int, int, str], tuple[threading.Lock, int]]
 
 
-_REGISTRY: dict[Path, _RegistryEntry] = {}
+_REGISTRY: dict[tuple[int, int], _RegistryEntry] = {}
 _REGISTRY_LOCK = RegistryLock()
 
 
 @contextmanager
 def _shape_lock(
-    entry: _RegistryEntry, home: Path, directory_fd: int, name: str
+    entry: _RegistryEntry, directory_fd: int, name: str
 ) -> Iterator[None]:
     info = os.fstat(directory_fd)
     shape = (info.st_dev, info.st_ino, name)
@@ -812,14 +818,18 @@ def _shape_lock(
         entry.shape_locks[shape] = (thread_lock, users + 1)
     try:
         with thread_lock:
-            lock_root = home / ".storage-format-shape-locks"
-            lock_root.mkdir(mode=0o700, exist_ok=True)
+            lock_root = ".storage-format-shape-locks"
+            try:
+                os.mkdir(lock_root, mode=0o700, dir_fd=entry.home_fd)
+            except FileExistsError:
+                pass
             root_fd = os.open(
                 lock_root,
                 os.O_RDONLY
                 | os.O_DIRECTORY
                 | os.O_NOFOLLOW
                 | getattr(os, "O_CLOEXEC", 0),
+                dir_fd=entry.home_fd,
             )
             try:
                 fd = open_created(
@@ -849,18 +859,13 @@ def _shape_lock(
                 entry.shape_locks[shape] = (thread_lock, users - 1)
 
 
-def _canonical_home(home: str | Path) -> Path:
-    return Path(home).expanduser().resolve()
-
-
-def _open_lock(home: Path) -> int:
-    make_private_directory(home)
-    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_CLOEXEC", 0)
-    fd = os.open(home / _LOCK, flags, 0o600)
-    os.set_inheritable(fd, False)
-    if os.get_inheritable(fd):
+def _open_lock(home_fd: int) -> int:
+    flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
+    fd = open_created(_LOCK, flags, 0o600, dir_fd=home_fd)
+    info = os.fstat(fd)
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
         os.close(fd)
-        raise StorageFormatError("stored-format lock descriptor is inheritable")
+        raise StorageFormatError("stored-format lock is not a private regular file")
     return fd
 
 
@@ -877,9 +882,13 @@ def _missing_manifest_error(home: Path) -> MissingManifest:
     return MissingManifest(_missing_manifest_text(home))
 
 
-def _read_manifest(home: Path, *, absent_epoch: int | None = None) -> int:
+def _read_manifest(home: Path, home_fd: int, *, absent_epoch: int | None = None) -> int:
     try:
-        raw = (home / _MANIFEST).read_bytes()
+        fd = os.open(_MANIFEST, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=home_fd)
+        with os.fdopen(fd, "rb") as stream:
+            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                raise StorageFormatError("stored-format manifest is not a regular file")
+            raw = stream.read()
     except FileNotFoundError:
         if absent_epoch is not None:
             return absent_epoch
@@ -901,34 +910,30 @@ def _read_manifest(home: Path, *, absent_epoch: int | None = None) -> int:
     return epoch
 
 
-def _home_has_gated_state(home: Path) -> bool:
-    home_fd = os.open(home, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    try:
-        for pattern, _owner in GATED_HOME_PATHS:
-            # not str.remove*suffix (Python 3.9): this source ships to 3.8 hosts
-            name = pattern[:-2] if pattern.endswith("/*") else pattern  # noqa: FURB188
-            try:
-                info = os.stat(name, dir_fd=home_fd, follow_symlinks=False)
-            except FileNotFoundError:
-                continue
-            if not pattern.endswith("/*") or not stat.S_ISDIR(info.st_mode):
+def _home_has_gated_state(home_fd: int) -> bool:
+    for pattern, _owner in GATED_HOME_PATHS:
+        # not str.remove*suffix (Python 3.9): this source ships to 3.8 hosts
+        name = pattern[:-2] if pattern.endswith("/*") else pattern  # noqa: FURB188
+        try:
+            info = os.stat(name, dir_fd=home_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            continue
+        if not pattern.endswith("/*") or not stat.S_ISDIR(info.st_mode):
+            return True
+        try:
+            child_fd = os.open(
+                name,
+                os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                dir_fd=home_fd,
+            )
+        except OSError:
+            return True
+        try:
+            if os.listdir(child_fd):
                 return True
-            try:
-                child_fd = os.open(
-                    name,
-                    os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
-                    dir_fd=home_fd,
-                )
-            except OSError:
-                return True
-            try:
-                if os.listdir(child_fd):
-                    return True
-            finally:
-                os.close(child_fd)
-        return False
-    finally:
-        os.close(home_fd)
+        finally:
+            os.close(child_fd)
+    return False
 
 
 # the TUI points this at the terminal it kept while fd 2 goes to its capture log
@@ -969,7 +974,7 @@ def _wait_for_bootstrap(fd: int, home: Path, deadline: float) -> bool:
         time.sleep(0.01)
 
 
-def _lease_home(fd: int, home: Path) -> str:
+def _lease_home(fd: int, home: Path, home_fd: int) -> str:
     """Take a shared lease on the lock ``fd``, first publishing an empty home's manifest.
 
     The one first-open owner: every writer open, local or remote, calls this.
@@ -978,7 +983,11 @@ def _lease_home(fd: int, home: Path) -> str:
     Shipped to remote hosts: Python 3.8 stdlib only. remote_sync ships this
     source (and its helpers) to hosts without zeta.
     """
-    if (home / _MANIFEST).exists():
+    try:
+        os.stat(_MANIFEST, dir_fd=home_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        pass
+    else:
         fcntl.flock(fd, fcntl.LOCK_SH)
         return ""
     try:
@@ -989,13 +998,15 @@ def _lease_home(fd: int, home: Path) -> str:
         if _wait_for_bootstrap(fd, home, time.monotonic() + _BOOTSTRAP_WAIT_SECONDS):
             return ""
         return "busy"
-    if not (home / _MANIFEST).exists():
-        if _home_has_gated_state(home):
+    try:
+        os.stat(_MANIFEST, dir_fd=home_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        if _home_has_gated_state(home_fd):
             return "gated"
         # the pid lets a waiting first start name this process; the lock is not stored state
         os.pwrite(fd, f"{os.getpid()}\n".encode(), 0)
         try:
-            _publish_manifest(home, WRITER_EPOCH)
+            _publish_manifest(home_fd, WRITER_EPOCH)
         finally:
             os.ftruncate(fd, 0)
     fcntl.flock(fd, fcntl.LOCK_SH)
@@ -1005,78 +1016,80 @@ def _lease_home(fd: int, home: Path) -> str:
 @contextmanager
 def open_reader(home: str | Path) -> Iterator[int]:
     """Validate an existing home without a lease, bootstrapping, or writes."""
-    epoch = _read_manifest(_canonical_home(home))
-    if epoch > WRITER_EPOCH:
-        raise StorageFormatError(
-            f"stored format {epoch} is newer than reader capability {WRITER_EPOCH}"
-        )
-    yield epoch
+    yield verify(home).writer_epoch
 
 
-def open_writer(home: str | Path, *, capability: int | None = None) -> WriterLease:
+def open_writer(
+    home: str | Path, *, capability: int | None = None,
+    expected_identity: tuple[int, int] | None = None,
+) -> WriterLease:
     """Retain a process-shared home lease after checking writer compatibility."""
     drain_releases()
-    if capability is None:
-        capability = WRITER_EPOCH
-    with format_lock():
-        return _open_writer(home, capability=capability)
+    path = Path(home).expanduser()
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        on_loop = False
+    else:
+        on_loop = True
+    with format_lock(), _REGISTRY_LOCK:
+        # An account home already bound to an inode must not recreate a missing path.
+        directory = private_dir(path, create=expected_identity is None and not on_loop)
+        if isinstance(directory, Absent):
+            if on_loop and expected_identity is None:
+                raise StorageFormatError("stored-format lock acquisition must run off the event loop")
+            raise ReplacedHome("stored-format home directory was replaced")
+        with directory:
+            info = os.fstat(directory.fd)
+            identity = info.st_dev, info.st_ino
+            if expected_identity is not None and identity != expected_identity:
+                raise ReplacedHome("stored-format home directory was replaced")
+            return _open_writer(path, directory.fd, identity, WRITER_EPOCH if capability is None else capability)
 
 
-def _open_writer(home: str | Path, *, capability: int) -> WriterLease:
-    canonical = _canonical_home(home)
-    with _REGISTRY_LOCK:
-        registered = _REGISTRY.get(canonical)
-        if registered is not None:
-            if registered.epoch > capability:
-                raise StorageFormatError(
-                    f"stored format {registered.epoch} is newer than writer capability {capability}"
-                )
-            registered.references += 1
-            return WriterLease(canonical, registered)
-        try:
-            asyncio.get_running_loop()
-        except RuntimeError:
-            pass
-        else:
+def _open_writer(home: Path, home_fd: int, identity: tuple[int, int], capability: int) -> WriterLease:
+    registered = _REGISTRY.get(identity)
+    if registered is not None:
+        if registered.epoch > capability:
             raise StorageFormatError(
-                "stored-format lock acquisition must run off the event loop"
+                f"stored format {registered.epoch} is newer than writer capability {capability}"
             )
-        fd = _open_lock(canonical)
-        try:
-            if _lease_home(fd, canonical):
-                raise _missing_manifest_error(canonical)
-            epoch = _read_manifest(canonical)
-            if epoch > capability:
-                raise StorageFormatError(
-                    f"stored format {epoch} is newer than writer capability {capability}"
-                )
-            registered = _RegistryEntry(
-                fd=fd, references=1, epoch=epoch, shape_locks={}
-            )
-            _REGISTRY[canonical] = registered
-            return WriterLease(canonical, registered)
-        except BaseException:
-            os.close(fd)
-            raise
+        registered.references += 1
+        return WriterLease(home, registered)
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        pass
+    else:
+        raise StorageFormatError("stored-format lock acquisition must run off the event loop")
+    fd = _open_lock(home_fd)
+    try:
+        if _lease_home(fd, home, home_fd):
+            raise _missing_manifest_error(home)
+        epoch = _read_manifest(home, home_fd)
+        if epoch > capability:
+            raise StorageFormatError(f"stored format {epoch} is newer than writer capability {capability}")
+        registered = _RegistryEntry(fd, os.dup(home_fd), identity, 1, epoch, {})
+        _REGISTRY[identity] = registered
+        return WriterLease(home, registered)
+    except BaseException:
+        os.close(fd)
+        raise
 
 
-def _publish_manifest(home: Path, epoch: int) -> None:
-    temporary = home / f".{_MANIFEST}.{secrets.token_hex(16)}.tmp"
-    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+def _publish_manifest(home_fd: int, epoch: int) -> None:
+    temporary = f".{_MANIFEST}.{secrets.token_hex(16)}.tmp"
+    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=home_fd)
     try:
         with os.fdopen(fd, "wb") as stream:
             stream.write(f'{{"writer_epoch":{epoch}}}\n'.encode())
             stream.flush()
             os.fsync(stream.fileno())
-        os.replace(temporary, home / _MANIFEST)
-        directory_fd = os.open(home, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            os.fsync(directory_fd)
-        finally:
-            os.close(directory_fd)
+        os.replace(temporary, _MANIFEST, src_dir_fd=home_fd, dst_dir_fd=home_fd)
+        os.fsync(home_fd)
     finally:
         try:
-            temporary.unlink()
+            os.unlink(temporary, dir_fd=home_fd)
         except FileNotFoundError:
             pass
 
@@ -1090,27 +1103,34 @@ def advance(
         target_epoch = WRITER_EPOCH
     if target_epoch > WRITER_EPOCH or target_epoch <= expected_epoch:
         raise StorageFormatError("stored-format target must be newer and supported")
-    canonical = _canonical_home(home)
+    path = Path(home).expanduser()
     drain_releases()  # a lease this process dropped must not count as an active writer
-    fd = _open_lock(canonical)
-    try:
+    directory = private_dir(path, create=True)
+    assert not isinstance(directory, Absent)
+    with directory:
+        fd = _open_lock(directory.fd)
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError as exc:
-            raise StorageFormatError("stored-format home has active writers") from exc
-        observed = _read_manifest(canonical, absent_epoch=0)
-        if observed != expected_epoch:
-            raise StorageFormatError(
-                f"stored-format epoch changed: expected {expected_epoch}, found {observed}"
-            )
-        _publish_manifest(canonical, target_epoch)
-    finally:
-        os.close(fd)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                raise StorageFormatError("stored-format home has active writers") from exc
+            observed = _read_manifest(path, directory.fd, absent_epoch=0)
+            if observed != expected_epoch:
+                raise StorageFormatError(
+                    f"stored-format epoch changed: expected {expected_epoch}, found {observed}"
+                )
+            _publish_manifest(directory.fd, target_epoch)
+        finally:
+            os.close(fd)
 
 
 def verify(home: str | Path, *, capability: int = WRITER_EPOCH) -> VerificationReport:
-    canonical = _canonical_home(home)
-    epoch = _read_manifest(canonical)
+    path = Path(home).expanduser()
+    directory = private_dir(path, create=False)
+    if isinstance(directory, Absent):
+        raise _missing_manifest_error(path)
+    with directory:
+        epoch = _read_manifest(path, directory.fd)
     if epoch > capability:
         raise StorageFormatError(
             f"stored format {epoch} is newer than writer capability {capability}"
@@ -1275,6 +1295,13 @@ class WriterLease:
         self._closed = False
 
     @property
+    def directory_fd(self) -> int:
+        """Borrow the verified directory descriptor until this lease closes."""
+        if self._closed:
+            raise StorageFormatError("stored-format lease is closed")
+        return self._entry.home_fd
+
+    @property
     def observed_epoch(self) -> int:
         """Return the home epoch observed when this lease was acquired."""
         if self._closed:
@@ -1299,7 +1326,7 @@ class WriterLease:
     ) -> dict[str, Any]:
         if self._closed:
             raise StorageFormatError("stored-format lease is closed")
-        with shape_lock(), _shape_lock(self._entry, self.home, directory_fd, name):
+        with shape_lock(), _shape_lock(self._entry, directory_fd, name):
             try:
                 fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=directory_fd)
             except FileNotFoundError:
@@ -1336,7 +1363,7 @@ class WriterLease:
 
         if self._closed:
             raise StorageFormatError("stored-format lease is closed")
-        with shape_lock(), _shape_lock(self._entry, self.home, directory_fd, name):
+        with shape_lock(), _shape_lock(self._entry, directory_fd, name):
             try:
                 fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=directory_fd)
             except FileNotFoundError:
@@ -1382,7 +1409,7 @@ class WriterLease:
 
         if self._closed:
             raise StorageFormatError("stored-format lease is closed")
-        with shape_lock(), _shape_lock(self._entry, self.home, directory_fd, name):
+        with shape_lock(), _shape_lock(self._entry, directory_fd, name):
             try:
                 os.unlink(name, dir_fd=directory_fd)
             except FileNotFoundError:
@@ -1410,7 +1437,8 @@ class WriterLease:
             self._entry.references -= 1
             if self._entry.references:
                 return
-            _REGISTRY.pop(self.home, None)
+            _REGISTRY.pop(self._entry.identity, None)
+            os.close(self._entry.home_fd)
             fd, self._entry.fd = self._entry.fd, -1
         fcntl.flock(fd, fcntl.LOCK_UN)
         os.close(fd)

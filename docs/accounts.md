@@ -4,6 +4,28 @@
 
 phase 1 account storage, selection, mutable display labels, and offline identity display are implemented. phase 2 verified explicit usage refresh and phase 3 verified exhaustion recovery are implemented.
 
+## first run
+
+Run `zeta` in a terminal. When setup is needed, choose an available account,
+choose an unavailable account to re-login explicitly, or choose **add another**
+and enter a new label. With no provider configured you can also choose Ollama;
+setup checks for its default model, `qwen3:4b`. `esc` backs out; `ctrl-c`
+cancels. If the browser does not open, use the URL shown in setup.
+
+Headless and serve never open the setup screen or a browser. For example, make
+an available account the default with `zeta accounts default codex:work`, then
+retry with `zeta --provider codex` (or `new_session` with `provider: "codex"`).
+To restore an unavailable account, first run `zeta login codex --account work --replace`.
+For a new account, use `zeta login codex --account default`; use `anthropic` to
+log in for Claude. `zeta accounts default` fills the global provider only if it
+is absent. A literal account named `default` does not count as the provider
+default unless it was selected or set when the account was registered.
+
+A setup refusal exits 2 in headless mode. Invalid or unsafe storage exits 1 and
+requires manual inspection. `zeta --print <prompt> --format json` emits one
+error line with the same bounded error data as serve (see
+[serve protocol](serve-protocol.md#new_session)).
+
 ## separate account home
 
 set `ZETA_ACCOUNT_HOME` to an absolute directory to keep provider accounts,

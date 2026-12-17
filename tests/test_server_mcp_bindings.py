@@ -1398,7 +1398,7 @@ async def test_mcp_refresh_expired_deadline_does_not_wait(
 @pytest.mark.asyncio
 async def test_bindings_for_a_server_the_failed_mount_lacks_clear_and_rebind(tmp_path: Path) -> None:
     home = tmp_path / "home"
-    home.mkdir()
+    home.mkdir(mode=0o700)
     (home / "mcp.json").write_text("{not json", encoding="utf-8")
     config = MCPServerConfig("page", "streamable-http", url="http://127.0.0.1:9/mcp")
     notices: list[str] = []

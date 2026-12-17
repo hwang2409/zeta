@@ -297,8 +297,9 @@ async def test_concurrent_resume_child_uses_one_fresh_profile_generation(
     tmp_path: Path,
 ) -> None:
     home = tmp_path / "home"
+    home.mkdir(mode=0o700)
     profile = home / "agents" / "specialist.md"
-    profile.parent.mkdir(parents=True)
+    profile.parent.mkdir()
     profile.write_text(
         "---\nname: specialist\ndescription: version one specialist\n"
         "tools: [read]\n---\nv1 body\n",

@@ -811,6 +811,7 @@ def test_scoped_rules_reach_the_live_policy_through_create_app(
     from zeta.tui.app import create_app
 
     home = tmp_path / "home"
+    home.mkdir(mode=0o700)
     _write(
         home,
         """

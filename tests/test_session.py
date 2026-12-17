@@ -60,6 +60,7 @@ from zeta.skills.agent_catalog import AgentCatalog
 from zeta.tools.agent import ChildApprovalPolicy
 from zeta.tui.app import TUIApp, create_app
 from zeta.tui.cards.base import Fold
+from zeta.tui.first_run import guide
 from zeta.tui.layout import CONTENT_MARGIN, content_width
 from zeta.tui.render import render_event
 
@@ -815,7 +816,7 @@ def test_project_instructions_unregistered_git_repo_suggests_project_init(
     root = tmp_path / "project"
     root.mkdir()
     subprocess.run(["git", "init", "-q"], cwd=root, check=True)
-    home.mkdir()
+    home.mkdir(mode=0o700)
     (home / "settings.toml").write_text("auto_project = false\n")
     monkeypatch.setenv("ZETA_HOME", str(home))
     monkeypatch.chdir(root)
@@ -1100,7 +1101,8 @@ def test_legacy_resume_does_not_marker_scan_skill_index(
 ) -> None:
     home = tmp_path / "zeta-home"
     skill_path = home / "skills" / "legacy.md"
-    skill_path.parent.mkdir(parents=True)
+    home.mkdir(mode=0o700)
+    skill_path.parent.mkdir()
     skill_path.write_text(
         "---\nname: legacy\ndescription: legacy skill\n---\n\nlegacy body\n",
         encoding="utf-8",
@@ -1356,7 +1358,8 @@ async def test_resume_rebuilds_current_skill_catalog_for_prompt_and_tool(
 ) -> None:
     home = tmp_path / "zeta-home"
     skills_dir = home / "skills"
-    skills_dir.mkdir(parents=True)
+    home.mkdir(mode=0o700)
+    skills_dir.mkdir()
     (skills_dir / "first.md").write_text(
         "---\nname: first\ndescription: first skill\n---\n\nfirst body\n",
         encoding="utf-8",
@@ -2469,7 +2472,7 @@ def test_resume_picker_render_shows_preview(
         monkeypatch.setattr("builtins.input", lambda prompt: "1")
         original.loop.store.close()
         resumed = create_app(
-            build_parser().parse_args(["--resume", "--provider", "codex"])
+            build_parser().parse_args(["--resume", "--provider", "codex"]), guide=guide
         )
 
         assert "visible picker preview" in capsys.readouterr().out
@@ -2494,7 +2497,7 @@ def test_resume_picker_rejects_zero_and_negative_choices(
     for choice in ("0", "-1"):
         monkeypatch.setattr("builtins.input", lambda prompt, choice=choice: choice)
         with pytest.raises(SessionError, match="invalid resume session selection"):
-            create_app(build_parser().parse_args(["--resume", "--provider", "codex"]))
+            create_app(build_parser().parse_args(["--resume", "--provider", "codex"]), guide=guide)
 
 
 def test_resume_picker_matches_direct_resume(
@@ -2533,7 +2536,7 @@ def test_resume_picker_matches_direct_resume(
         monkeypatch.setattr("builtins.input", lambda prompt: "2")
 
         picked = create_app(
-            build_parser().parse_args(["--resume", "--provider", "codex"])
+            build_parser().parse_args(["--resume", "--provider", "codex"]), guide=guide
         )
         picked_session_id = picked.loop.store.session_id
         picked.loop.store.close()
@@ -2585,7 +2588,7 @@ def test_resume_picker_stays_within_shared_content_width(
         lambda prompt: prompts.append(prompt) or "1",
     )
 
-    create_app(build_parser().parse_args(["--resume", "--provider", "codex"]))
+    create_app(build_parser().parse_args(["--resume", "--provider", "codex"]), guide=guide)
 
     output = capsys.readouterr().out.splitlines()
     assert output
@@ -2616,6 +2619,8 @@ def test_main_resume_renders_bounded_corrupt_transcript_diagnosis(
     with path.open("ab") as stream:
         stream.write(b'{"private":"must-not-leak"\n')
 
+    monkeypatch.setattr("zeta.tui.stderr_capture.sys_isatty", lambda: True)
+    monkeypatch.setattr("zeta.tui.stderr_capture.start_capture", lambda home: None)
     assert main(["--resume", session_id]) == 1
 
     rendered = capsys.readouterr()

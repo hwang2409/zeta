@@ -520,7 +520,7 @@ async def test_serve_resume_rebuilds_identity_and_memory_components(
     home = tmp_path / "home"
     workspace = tmp_path / "serve-workspace"
     workspace.mkdir()
-    (home / "AGENTS.md").parent.mkdir(parents=True)
+    home.mkdir(mode=0o700)
     (home / "AGENTS.md").write_text("identity before", encoding="utf-8")
     registry = await asyncio.to_thread(ProjectRegistry, home / "projects")
     project = await asyncio.to_thread(

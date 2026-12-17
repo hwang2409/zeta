@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import uuid
 from collections.abc import AsyncIterator, Mapping, Sequence
 from pathlib import Path
@@ -48,6 +49,12 @@ from .transport import (
 )
 
 OLLAMA_API_URL = "http://127.0.0.1:11434"
+
+
+def ollama_endpoint(configured: str | None) -> str:
+    url = configured or os.environ.get("OLLAMA_HOST") or OLLAMA_API_URL
+    return url if "://" in url else f"http://{url}"
+
 DEFAULT_OLLAMA_MODEL = "qwen3:4b"
 OLLAMA_SHOW_TIMEOUT_SECONDS = 2.0
 OLLAMA_MAX_STREAM_LINE_BYTES = 1024 * 1024
