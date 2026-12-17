@@ -3680,6 +3680,66 @@ async def test_twelve_sequential_provider_attempts_preserve_complete_outputs_and
             assert {k: v for _, k, v in _v2_obj_map(scalar["value"])}["text"] == "".join(parts)
 
 
+async def test_back_to_back_replay_turns_capture_every_request_and_output_without_loss(
+    tmp_path: Path, output_attempt_ids: list[str], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The replay at its stub's latency: twelve turns back to back, each with a
+    # large request, and no turn waits for its request capture.
+    frames = [[f"turn {turn}"] for turn in range(11)] + [[f"part {index} " for index in range(39)]]
+    history = [Message(MessageRole.USER, [TextContent("history " * 80_000)])]
+    captures = []
+    refusals: list[tuple[str, int]] = []
+    begin_final_body = ObservationRecorder.begin_final_body
+    queue_capture = CaptureServer._queue_capture
+
+    def observe_capture(recorder, *args, **kwargs):
+        handle = begin_final_body(recorder, *args, **kwargs)
+        captures.append(handle)
+        return handle
+
+    def observe_admission(server, job):
+        credits = server._raw_credits
+        queue_capture(server, job)
+        if job.record.status == "capacity_refused":
+            refusals.append(("receiver", credits))
+
+    # test-contract: seam collect each request capture handle to wait for its terminal.
+    monkeypatch.setattr(ObservationRecorder, "begin_final_body", observe_capture)
+    # test-contract: seam name the receiver admission check that refused a request capture.
+    monkeypatch.setattr(CaptureServer, "_queue_capture", observe_admission)
+
+    class ProviderStream(httpx.AsyncByteStream):
+        def __init__(self, parts: list[str]) -> None:
+            self._parts = parts
+
+        async def __aiter__(self):
+            for part in self._parts:
+                yield json.dumps({"message": {"content": part}}).encode() + b"\n"
+            yield b'{"message":{"content":""},"done":true}\n'
+
+    def upstream(_request):
+        return httpx.Response(200, stream=ProviderStream(frames[len(captures) - 1]))
+
+    with _capture_env(tmp_path) as env:
+        (env.telemetry_dir / "home-id").write_text("a" * 32 + "\n")
+        async with httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as client:
+            backend = ollama.OllamaBackend(client=client)
+            for parts in frames:
+                with logical_call_scope(recorder=env.recorder, logical_owner_class="session",
+                                        socket_path=env.socket_path):
+                    text = "".join([event.delta async for event in backend._complete_once(history, ()) if event.delta])
+                assert text == "".join(parts)
+        outcomes = [await asyncio.to_thread(handle.wait, hang_guard()) for handle in captures]
+        assert await asyncio.to_thread(drain_capture, hang_guard())
+        loss = await asyncio.to_thread(_capture_loss, env)
+        loss["request_capture"] = dict(collections.Counter(outcome.status for outcome in outcomes))
+        loss["request_refused_by"] = dict(collections.Counter(refusals))
+        loss["raw_credits_high_water"] = env.server.health_snapshot.get("raw_credits_high_water")
+        assert len(output_attempt_ids) == len(captures) == 12, repr(loss)
+        assert (loss["request_capture"], loss["output_terminal_reason"], loss["capture_control_counts"]) == (
+            {"available": 12}, [("success", None, 12)], {}), repr(loss)
+
+
 def test_output_leases_do_not_consume_fact_dispatch_capacity(tmp_path: Path) -> None:
     from zeta.telemetry.final_body import observe_final_body
 
