@@ -882,7 +882,6 @@ class StreamEventType(StrEnum):
     TURN_END = "turn_end"
     AGENT_END = "agent_end"
     NOTIFICATION_CONTEXT_ASSOCIATED = "notification_context_associated"
-    NOTIFICATION_CONTEXT_CLAIMED = "notification_context_claimed"
     DELIVERY_TOOL_POLICY_CHANGED = "delivery_tool_policy_changed"
     SESSION_TREE_BUDGET_CHANGED = "session_tree_budget_changed"
     ERROR = "error"

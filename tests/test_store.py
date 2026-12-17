@@ -959,11 +959,14 @@ def test_history_index_close_waits_for_an_inflight_page(
 
         class BlockedConnection:
             def execute(self, sql: str, *args: object) -> Result:
-                if "FROM entries" in sql:
+                if sql in {"BEGIN", "SELECT owner_row_id, facts FROM association_owners LIMIT 0"}:
                     return Result([])
+                if sql == "SELECT value FROM meta WHERE key='facts'":
+                    return Result([(json.dumps({**facts, "schema_version": index.SCHEMA_VERSION}),)])
+                assert "FROM entries" in sql and "history_group>=?" in sql
                 entered.set()
                 assert release.wait(timeout=10)
-                return Result([(json.dumps(facts),)])
+                return Result([])
 
             def close(self) -> None:
                 return None

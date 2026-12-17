@@ -2430,9 +2430,12 @@ def test_scrollback_stream_events_render() -> None:
                 },
             },
         ),
-        StreamEventType.NOTIFICATION_CONTEXT_CLAIMED: StreamEvent(
-            StreamEventType.NOTIFICATION_CONTEXT_CLAIMED,
-            data={"items": [{"correlation_key": "request", "work": {"kind": "child_run", "id": "root:1"}}]},
+        StreamEventType.NOTIFICATION_CONTEXT_ASSOCIATED: StreamEvent(
+            StreamEventType.NOTIFICATION_CONTEXT_ASSOCIATED,
+            data={"items": [{
+                "correlation_key": "request", "work": {"kind": "child_run", "id": "root:1"},
+                "source": {"notification_id": "completion"},
+            }]},
         ),
         StreamEventType.DELIVERY_TOOL_POLICY_CHANGED: StreamEvent(
             StreamEventType.DELIVERY_TOOL_POLICY_CHANGED,

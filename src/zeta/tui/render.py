@@ -514,7 +514,6 @@ def _compact_notification_text(value: str, limit: int) -> str:
 # Every stream event is owned by scrollback, another TUI component, or is hidden
 # by design. Keep this exhaustive when adding a StreamEventType member.
 BACKGROUND_EVENTS_RENDERED_IMMEDIATELY = frozenset({
-    StreamEventType.NOTIFICATION_CONTEXT_CLAIMED,
     StreamEventType.NOTIFICATION_CONTEXT_ASSOCIATED,
     StreamEventType.SESSION_TREE_BUDGET_CHANGED,
     StreamEventType.ERROR,
@@ -522,7 +521,6 @@ BACKGROUND_EVENTS_RENDERED_IMMEDIATELY = frozenset({
     StreamEventType.CHILD_MESSAGE_DELIVERED,
 })
 STREAM_EVENTS_RENDERED = frozenset({
-    StreamEventType.NOTIFICATION_CONTEXT_CLAIMED,
     StreamEventType.NOTIFICATION_CONTEXT_ASSOCIATED,
     StreamEventType.DELIVERY_TOOL_POLICY_CHANGED,
     StreamEventType.SESSION_TREE_BUDGET_CHANGED,
@@ -595,7 +593,6 @@ EVENT_ROWS: dict[StreamEventType, EventRow | Callable[[StreamEvent, bool], Event
     StreamEventType.MESSAGE_END: _message_end_row,
     StreamEventType.TURN_END: _turn_end_row,
     StreamEventType.ERROR: _error_row,
-    StreamEventType.NOTIFICATION_CONTEXT_CLAIMED: EventRow.ECHO,
     StreamEventType.NOTIFICATION_CONTEXT_ASSOCIATED: EventRow.ECHO,
     StreamEventType.DELIVERY_TOOL_POLICY_CHANGED: EventRow.NOTICE,
     StreamEventType.SESSION_TREE_BUDGET_CHANGED: EventRow.NOTICE,
@@ -836,6 +833,17 @@ def fold_tool_result(
     return Fold(("tool", event.tool_result.tool_call_id), tool_summary(event, scan), card, default_open=False)
 
 
+def render_notification_context(data: dict, *, action: str) -> Text:
+    first, *rest = data["items"]
+    work = first["work"]
+    kind = "child" if work["kind"] == "child_run" else "task"
+    suffix = f" · {len(rest)} more" if rest else ""
+    return Text(
+        f"notification context {action} · {kind} {work['id'][:48]} · {first['correlation_key'][:48]}{suffix}",
+        style=theme.DIM,
+    )
+
+
 def render_event(
     event: StreamEvent,
     identity_index: AgentIdentityIndex | None = None,
@@ -845,16 +853,8 @@ def render_event(
     Text deltas return None. The app owns their newline buffer and status bar.
     """
 
-    if event.type in {StreamEventType.NOTIFICATION_CONTEXT_CLAIMED, StreamEventType.NOTIFICATION_CONTEXT_ASSOCIATED}:
-        action = "associated" if event.type is StreamEventType.NOTIFICATION_CONTEXT_ASSOCIATED else "claimed"
-        first, *rest = event.data["items"]
-        work = first["work"]
-        kind = "child" if work["kind"] == "child_run" else "task"
-        suffix = f" · {len(rest)} more" if rest else ""
-        return Text(
-            f"notification context {action} · {kind} {work['id'][:48]} · {first['correlation_key'][:48]}{suffix}",
-            style=theme.DIM,
-        )
+    if event.type is StreamEventType.NOTIFICATION_CONTEXT_ASSOCIATED:
+        return render_notification_context(event.data, action="associated")
     if event.type is StreamEventType.DELIVERY_TOOL_POLICY_CHANGED:
         label = delivery_policy_label(event.data)
         return Text(label, style=theme.WARNING) if label else None

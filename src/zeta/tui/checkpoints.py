@@ -58,6 +58,7 @@ from .render import (
     render_error_card,
     render_event,
     render_markdown,
+    render_notification_context,
     render_thought,
 )
 
@@ -1016,7 +1017,7 @@ class HistoryEntryRenderer:
             key = f"{entry.id}:{CLAIMED_EVENT}"
             if key not in self._rendered_messages:
                 self._rendered_messages.add(key)
-                self._print_unit(render_event(StreamEvent(StreamEventType.NOTIFICATION_CONTEXT_CLAIMED, data=claim)), blank_before=True)
+                self._print_unit(render_notification_context(claim, action="claimed"), blank_before=True)
             return
         if is_passive_harness_message(message):
             notice_text = _visible_harness_notice_text(message)
