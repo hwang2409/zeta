@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from replay_attestation import validate_replay_home
+from replay_composer import ComposerReadiness
 from replay_primitives import (
     GUARD_SOURCE,
     ScriptedResponse,
@@ -46,7 +47,6 @@ from replay_receipts import (
     validate_preflight,
 )
 
-PROMPT = " › ".encode()
 TURN_LABELS = ("bench ready", *(f"bench turn {index:02d}" for index in range(10)), "bench stream")
 
 
@@ -241,6 +241,7 @@ class LocalRuntime:
     def __init__(self, home: Path, worktree: Path, stub: StubOllama) -> None:
         self.site = home / ".bench-runtime"
         self.site.mkdir(mode=0o700)
+        self.composer = ComposerReadiness(self.site)
         self.tree_src = worktree / "src"
         self.stub = stub
         self.guard_log = self.site / "denied"
@@ -260,7 +261,7 @@ class LocalRuntime:
             CODEX_HOME=str(home / "no-codex"), CLAUDE_CONFIG_DIR=str(home / "no-claude"),
             PYTHONPATH=os.pathsep.join(map(str, (self.site, self.tree_src, Path(__file__).parent.resolve()))),
             ZETA_OLLAMA_BASE_URL=self.stub.url, ZETA_BENCH_GUARD_LOG=str(self.guard_log),
-            ZETA_BENCH_REPORT_DIR=str(self.site), NO_PROXY="*",
+            ZETA_BENCH_REPORT_DIR=str(self.site), ZETA_BENCH_COMPOSER_TOKEN=self.composer.token, NO_PROXY="*",
             TMPDIR=str(self.site), PYTHONNOUSERSITE="1",
         )
         return env
@@ -282,12 +283,8 @@ def _wait_tui(tui: Any, predicate: Any, timeout: float = 60) -> None:
 
 
 def drive_tui(tui: Any, stub: Any, prompts: tuple[str, ...]) -> dict:
-    from replay_receiver import interaction_ready_report
-
     samples: dict[str, list] = {key: [] for key in SAMPLE_COUNTS}
-    ready_report = interaction_ready_report(tui.box.site, tui.process.pid)
-    # A resumed TUI can paint while startup still queues submissions.
-    _wait_tui(tui, lambda: PROMPT in tui.output and ready_report.is_file(), timeout=120)
+    tui.box.composer.wait(tui, _wait_tui)
     for index, text in enumerate(prompts):
         os.write(tui.master, text.encode())
         require(tui.quiet(0.1, timeout=10) is not None, "composer not ready")
