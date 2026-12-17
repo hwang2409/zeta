@@ -27,7 +27,7 @@ from ._unix_permissions import make_private_directory
 from .locking import format_lock, open_created, shape_lock
 from .session_incarnation import migrate_incarnations
 
-WRITER_EPOCH: Final = 16
+WRITER_EPOCH: Final = 17
 P06_FEATURE_EPOCH: Final = 6
 CHILD_QUESTION_STATES: Final = frozenset({"pending", "answered", "withdrawn"})
 
@@ -60,7 +60,7 @@ class StorageFeature(StrEnum):
 
 
 FEATURE_EPOCHS: Final[dict[StorageFeature, int]] = {
-    StorageFeature.SESSION_INCARNATION: 16,
+    StorageFeature.SESSION_INCARNATION: 17,
     StorageFeature.HISTORY_FIDELITY: 2,
     StorageFeature.TRANSCRIPT_REPAIR: 4,
     StorageFeature.PROJECT_WRITES: 4,
