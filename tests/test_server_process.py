@@ -377,7 +377,7 @@ async def test_completed_inbox_wake_does_not_repeat_after_sigterm(
 async def _advance_operation_home(home: Path):
     return await asyncio.to_thread(
         subprocess.run,
-        [_entrypoint(), "storage-format", "advance", "--expected-epoch", "23", "--target-epoch", "24"],
+        [_entrypoint(), "storage-format", "advance", "--expected-epoch", "16", "--target-epoch", "17"],
         env={**os.environ, "ZETA_HOME": str(home)},
         capture_output=True, text=True, timeout=hang_guard(30), check=False,
     )
@@ -387,7 +387,7 @@ async def _advance_operation_home(home: Path):
 @pytest.mark.platform
 async def test_operation_activation_requires_offline_advance(tmp_path: Path) -> None:
     home = tmp_path / "home"
-    advance(home, expected_epoch=0, target_epoch=23)
+    advance(home, expected_epoch=0, target_epoch=16)
     socket_path = _socket_path(tmp_path)
     feature = "idempotent_new_session_v1"
     operation = {"operation_id": "activate-after-restart"}
@@ -403,17 +403,17 @@ async def test_operation_activation_requires_offline_advance(tmp_path: Path) -> 
         before = metadata.read_bytes()
         blocked = await _advance_operation_home(home)
         assert blocked.returncode != 0 and "active writers" in blocked.stderr
-    assert verify(home).writer_epoch == 23  # A compatible launch did not advance it.
+    assert verify(home).writer_epoch == 16  # A compatible launch did not advance it.
 
     advanced = await _advance_operation_home(home)
     assert advanced.returncode == 0, advanced.stderr
-    assert verify(home).writer_epoch == 24
+    assert verify(home).writer_epoch == 17
 
     def open_as_predecessor():
-        with open_writer(home, capability=23):
+        with open_writer(home, capability=16):
             pytest.fail("predecessor writer opened the advanced home")
 
-    with pytest.raises(StorageFormatError, match="newer than writer capability 23"):
+    with pytest.raises(StorageFormatError, match="newer than writer capability 16"):
         await asyncio.to_thread(open_as_predecessor)
     assert metadata.read_bytes() == before
 

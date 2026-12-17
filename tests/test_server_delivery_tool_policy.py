@@ -29,7 +29,7 @@ from zeta.protocol.types import (
 )
 from zeta.providers.completion import owned_completion
 from zeta.server import ZetaServer
-from zeta.storage_format import StorageFormatError, advance, open_writer
+from zeta.storage_format import StorageFormatError, advance
 from zeta.tools.registry import ToolRegistry
 
 pytest_plugins = ("tests.support.socket_fixtures",)
@@ -389,8 +389,8 @@ async def test_exact_replay_after_recent_detail_eviction(tmp_path, monkeypatch):
 
 @pytest.mark.platform
 @pytest.mark.asyncio
-async def test_epoch_17_home_stays_legacy_until_advanced(tmp_path):
-    advance(tmp_path, expected_epoch=0, target_epoch=17)
+async def test_epoch_15_home_stays_legacy_until_advanced(tmp_path):
+    advance(tmp_path, expected_epoch=0, target_epoch=15)
     async with serve(tmp_path, policy_available=False) as (rpc, control, backend):
         rejected, _ = await rpc("send", text="no write", delivery_tool_policy={"tools": []})
         assert rejected["error"] == {"code": -32602, "message": "invalid params"}
@@ -406,14 +406,6 @@ async def test_epoch_17_home_stays_legacy_until_advanced(tmp_path):
         assert legacy["result"] == {"accepted": True, "session_id": store.session_id}
         assert store.client_delivery("legacy").policy_request_digest is None
         await asyncio.wait_for(backend.started.wait(), hang_guard(10))
-
-
-@pytest.mark.platform
-def test_epoch_17_writer_refuses_epoch_18_home(tmp_path):
-    advance(tmp_path, expected_epoch=0, target_epoch=17)
-    advance(tmp_path, expected_epoch=17, target_epoch=18)
-    with pytest.raises(StorageFormatError, match="stored format 18 is newer than writer capability 17"):
-        open_writer(tmp_path, capability=17).close()
 
 
 @pytest.mark.asyncio
@@ -439,14 +431,6 @@ async def test_provider_schema_is_exact_and_independent_send_restores_base(tmp_p
         assert "result" in response
         await asyncio.wait_for(asyncio.shield(control._turn_task), hang_guard(10))
         assert "bash" in observed[-1]
-
-
-@pytest.mark.platform
-def test_epoch_18_writer_refuses_child_policy_home(tmp_path):
-    advance(tmp_path, expected_epoch=0, target_epoch=18)
-    advance(tmp_path, expected_epoch=18, target_epoch=19)
-    with pytest.raises(StorageFormatError, match="stored format 19 is newer than writer capability 18"):
-        open_writer(tmp_path, capability=18)
 
 
 @asynccontextmanager

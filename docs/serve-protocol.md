@@ -904,7 +904,7 @@ can still send `model` alone.
 
 Request `idempotent_new_session_v1` in `hello.features` on protocol 1.1 or
 1.2. The server echoes it only when the home enables the operation format
-(development writer epoch 24). A call without `operation_id` has the legacy
+(writer epoch 17 or later). A call without `operation_id` has the legacy
 behavior and result, even when the feature is negotiated.
 
 With the feature, `new_session.params.operation_id` accepts an opaque,
@@ -980,13 +980,12 @@ copy does not delete another copy on a different home. The private
 `.session-publication/` coordination files do not travel with sessions.
 
 Restarting on compatible code alone does not activate the feature on a
-previously initialized home. For development homes at epoch 23 on
-`feature/serve-multichannel`:
+previously initialized home. For an existing main home at epoch 16:
 
 1. Stop serve and all other writers of the home, including TUIs, headless
    sessions and children, retention workers, and remote installers.
 2. With the compatible binary and `ZETA_HOME` set to that home, run
-   `zeta storage-format advance --expected-epoch 23 --target-epoch 24`.
+   `zeta storage-format advance --expected-epoch 16 --target-epoch 17`.
    If a writer is active or the observed epoch is different, stop and
    verify the home and its writers. Do not edit the manifest by hand.
 3. Restart writers on compatible code only. Older writers refuse an
@@ -995,14 +994,9 @@ previously initialized home. For development homes at epoch 23 on
 4. Reconnect clients and negotiate a new `hello`. Only send `operation_id`
    when the server echoes `idempotent_new_session_v1` for that connection.
 
-Epochs 22 and 23 remain legacy-only for this feature. The numbers above are
-feature-branch development epochs, not a main rollout command. At the port,
-collapse the development epochs included in that port into one epoch,
-then-current main's writer epoch plus one. Update the feature thresholds,
-update the activation command and fixtures to the actual port epochs, and
-run the predecessor compatibility and new-writer reopen checks against that
-main revision. Do not ship literal development epoch 24 as the activation
-requirement or edit a development home's manifest to downgrade it.
+This advance also enables terminal notification association and UTC-day
+session-tree budget windows. Development homes above epoch 17 are not a main
+upgrade path. Do not edit a home manifest to downgrade it.
 
 With the `session_host_commands` feature, `new_session` and `resume` accept an
 optional `host_commands` array that binds host commands to this attachment.
@@ -2019,10 +2013,8 @@ invalid order, and widening revisions fail closed.
 The root log is the sole authority. Loss of a complete tail row also loses
 that row's steer and actions; a surviving valid prefix is indistinguishable
 from a log that ended there and is treated as the apparent head. A reference
-to an absent row still fails closed. Development storage epoch 20 includes
-the private causal-bound keys used by child resume and deferred work. There
-is no independent policy-head artifact. This slice does not change stored
-keys or collapse the feature-branch epochs for the final port to main.
+to an absent row still fails closed. Storage epoch 16 includes the delivery policy acceptance and private causal-bound
+keys used by child resume and deferred work. There is no independent policy-head artifact.
 
 ### delivery session guard (`delivery_session_guard` feature)
 
@@ -2174,7 +2166,7 @@ Servers without this feature ignore unknown `send` params, so a client must send
 ### `notification_context_register` (`notification_context_v1` feature)
 
 Requires protocol 1.2, a controller with the attached root session, and storage
-writer epoch 21. The method can run while work is active. It stores untrusted
+writer epoch 16 or later. The method can run while work is active. It stores untrusted
 host data; it does not start a turn or change policy or routing.
 
 ```json
@@ -2209,7 +2201,7 @@ retirement. A different active registration for the same work conflicts; an
 expired registration cannot be replaced. Active limits are 256 per session and
 64 per correlation key. Deleting the session deletes its registrations.
 
-At writer epoch 22, a model-visible child completion or background task exit
+At writer epoch 16 or later, a model-visible child completion or background task exit
 can carry the registered context. The selector charges the entire escaped
 notification message before staging. A message that does not fit does not
 consume the registration. Once staged, the registration is consumed even if
@@ -4914,13 +4906,12 @@ provider, account, prompt, or retry data.
 A restart retains limits and charges, retiring stale in-flight markers without
 inventing usage. Reconnecting without the feature omits budget projections and
 events but cannot reset or bypass enforcement; the terminal error stays bounded.
-Unbudgeted sessions and old-client projections are unchanged. There is no stored
-format change beyond the slice-1 development epoch 16; final port epoch collapse
-is not part of this protocol slice.
+Unbudgeted sessions and old-client projections are unchanged. The cumulative
+budget ledger requires storage epoch 16 or later.
 
 ### UTC-day session-tree budgets (`session_tree_budget_windows_v1`)
 
-Protocol 1.2 at development writer epoch 26 negotiates this feature only with
+Protocol 1.2 at writer epoch 17 or later negotiates this feature only with
 `session_tree_budget_v1`. Offer both names and check the echoed features. A
 request with only `session_tree_budget` still configures a cumulative budget;
 negotiation alone never chooses a policy. To configure a renewing budget, pass
@@ -4987,10 +4978,9 @@ leaves the event pending for a later budget operation or recovery. No provider
 content, credentials, or tool payloads are stored in the sidecar or event row.
 Both follow normal session deletion and retention.
 
-The strict version 2 window sidecar (`zeta.session_tree_budget_windows_v1`)
-retains its slice 1 storage gate at development epoch 25. Slice 2 requires
-epoch 26 for durable rows (`zeta.session_tree_budget_window_event_v1`) and
-version 2 operation artifacts. With `idempotent_new_session_v1`, a
+Writer epoch 17 enables the strict version 2 window sidecar
+(`zeta.session_tree_budget_windows_v1`), durable window event rows
+(`zeta.session_tree_budget_window_event_v1`), and version 2 operation artifacts. With `idempotent_new_session_v1`, a
 window request uses request identity v2 and `zeta.new_session_operation_v2` with
 `zeta.new_session_operation_initial_settings_v2`. Pending recovery initializes
 stored limits and policy together before completing the operation. Exact

@@ -60,13 +60,11 @@ def test_notification_policy_is_private_and_validated(tmp_path, kind) -> None:
 
 
 @pytest.mark.platform
-def test_epoch_19_opens_old_root_but_refuses_advanced_home(tmp_path) -> None:
-    from zeta.storage_format import StorageFormatError, open_writer
+def test_epoch_15_keeps_legacy_notifications_without_policy_bounds(tmp_path) -> None:
+    from zeta.storage_format import StorageFormatError, advance
 
     sessions = tmp_path / "sessions"
-    with open_writer(tmp_path):
-        pass
-    (tmp_path / "storage-format.json").write_text('{"writer_epoch":19}\n')
+    advance(tmp_path, expected_epoch=0, target_epoch=15)
     with ConversationStore(sessions) as old:
         root = old.session_id
         legacy, _ = old.append_agent_notification_if_absent(notification_payloads()["agent_completion"])
@@ -79,11 +77,6 @@ def test_epoch_19_opens_old_root_but_refuses_advanced_home(tmp_path) -> None:
             })
     with ConversationStore(sessions, session_id=root) as reopened:
         assert [entry.data for entry in reopened.agent_notifications()] == [legacy.data]
-    advanced = tmp_path / "advanced"
-    with open_writer(advanced):
-        pass
-    with pytest.raises(StorageFormatError, match="newer than writer capability 19"):
-        open_writer(advanced, capability=19)
 
 
 @pytest.mark.asyncio

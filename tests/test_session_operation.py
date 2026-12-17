@@ -165,8 +165,8 @@ def test_cap_pending_reader_and_complete_writer(tmp_path):
     assert before == {p.name: p.read_bytes() for p in path.iterdir() if p.is_file()}
 
 
-@pytest.mark.parametrize("old_epoch", [22, 23])
-def test_epoch_compatibility(tmp_path, old_epoch):
+def test_epoch_compatibility(tmp_path):
+    old_epoch = 16
     advance(tmp_path, expected_epoch=0, target_epoch=old_epoch)
     proc = subprocess.run([sys.executable, "-c", """
 import asyncio, sys

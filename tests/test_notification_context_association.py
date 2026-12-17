@@ -57,7 +57,7 @@ def _associations(result):
 @pytest.mark.parametrize("first_delivery", ["stage", "ack"])
 @pytest.mark.parametrize("register_first", [True, False])
 async def test_physical_owner_survives_sibling_deliveries(tmp_path, work_kind, first_delivery, register_first):
-    store = await _new_store(tmp_path, epoch=23)
+    store = await _new_store(tmp_path, epoch=17)
     try:
         _task_catalog(store, [TASK])
         if work_kind == "child_run":
@@ -107,7 +107,7 @@ async def test_physical_owner_survives_sibling_deliveries(tmp_path, work_kind, f
 
 
 async def test_inactive_pre_registration_source_does_not_retire_work(tmp_path):
-    store = await _new_store(tmp_path, epoch=23)
+    store = await _new_store(tmp_path, epoch=17)
     try:
         _task_catalog(store, [TASK])
         anchor = await store.append_message_async(Message(
@@ -129,7 +129,7 @@ async def test_inactive_pre_registration_source_does_not_retire_work(tmp_path):
 
 @pytest.mark.parametrize("asynchronous", [False, True])
 async def test_committed_result_publishes_only_after_install(tmp_path, asynchronous):
-    store = await _new_store(tmp_path, epoch=23)
+    store = await _new_store(tmp_path, epoch=17)
     install_entered, install_release = asyncio.Event(), asyncio.Event()
     pending = None
     try:
@@ -191,8 +191,8 @@ async def test_committed_result_publishes_only_after_install(tmp_path, asynchron
         await asyncio.to_thread(reopened.close)
 
 
-async def test_epoch_22_to_23_keeps_v1_receipts_and_reads_v2(tmp_path):
-    store = await _new_store(tmp_path, epoch=22)
+async def test_epoch_16_to_17_keeps_v1_receipts_and_reads_v2(tmp_path):
+    store = await _new_store(tmp_path, epoch=16)
     other = "task-000000000002"
     try:
         _task_catalog(store, [TASK, other])
@@ -200,9 +200,9 @@ async def test_epoch_22_to_23_keeps_v1_receipts_and_reads_v2(tmp_path):
         assert _rows(store)[0]["data"]["version"] == 1
     finally:
         await asyncio.to_thread(store.close)
-    await asyncio.to_thread(advance, tmp_path, expected_epoch=22, target_epoch=23)
+    await asyncio.to_thread(advance, tmp_path, expected_epoch=16, target_epoch=17)
     with pytest.raises(StorageFormatError):
-        await asyncio.to_thread(open_writer, tmp_path, capability=22)
+        await asyncio.to_thread(open_writer, tmp_path, capability=16)
     store = await asyncio.to_thread(ConversationStore, tmp_path / "sessions", session_id="root")
     try:
         assert await _register(store, terminal_association=True) == {**old, "duplicate": True, "status": "registered"}
@@ -216,7 +216,7 @@ async def test_epoch_22_to_23_keeps_v1_receipts_and_reads_v2(tmp_path):
 
 @pytest.mark.parametrize("backward", [True, False])
 async def test_observer_requires_current_index(tmp_path, backward):
-    store = await _new_store(tmp_path, epoch=23)
+    store = await _new_store(tmp_path, epoch=17)
     params = {"before": None} if backward else {}
     try:
         _task_catalog(store, [TASK])
@@ -243,7 +243,7 @@ async def test_observer_requires_current_index(tmp_path, backward):
 
 
 async def test_serve_late_publication_and_required_pages(tmp_path, monkeypatch):
-    await asyncio.to_thread(advance, tmp_path, expected_epoch=0, target_epoch=23)
+    await asyncio.to_thread(advance, tmp_path, expected_epoch=0, target_epoch=17)
     backend = FakeBackend([])
     server = replay_server(tmp_path, "unix", lambda provider, model, home: (backend, model or "offline"))
     await server.start()
@@ -305,7 +305,7 @@ async def test_extension_rebuild_lifecycle(tmp_path, monkeypatch, backward, stat
 
     from zeta.core.store._history_index import HistoryIndex
 
-    store = await _new_store(tmp_path, epoch=23)
+    store = await _new_store(tmp_path, epoch=17)
     try:
         _task_catalog(store, [TASK])
         source = await _notice(store)
@@ -350,7 +350,7 @@ async def test_extension_rebuild_lifecycle(tmp_path, monkeypatch, backward, stat
 
 @pytest.mark.parametrize("invalidate", ["branch", "repair"])
 async def test_owner_suffix_does_not_stale_backward_boundary(tmp_path, invalidate):
-    store = await _new_store(tmp_path, epoch=23)
+    store = await _new_store(tmp_path, epoch=17)
     try:
         _task_catalog(store, [TASK])
         anchor = await store.append_message_async(Message(
@@ -387,7 +387,7 @@ async def test_owner_suffix_does_not_stale_backward_boundary(tmp_path, invalidat
 async def test_corrupt_v2_registration_fails_reload(tmp_path, corruption):
     from zeta.core.checkpoints import ConversationIntegrityError
 
-    store = await _new_store(tmp_path, epoch=23)
+    store = await _new_store(tmp_path, epoch=17)
     try:
         _task_catalog(store, [TASK])
         await _register(store, terminal_association=True)
@@ -413,7 +413,7 @@ async def test_capacity_and_wire_batch_limit_are_independent_of_staging_budget(t
     from zeta.agent.pending_delivery import StepDeliveryFlow
     from zeta.server.protocol import EventDescriptor, FrameCodec
 
-    store = await _new_store(tmp_path, epoch=23)
+    store = await _new_store(tmp_path, epoch=17)
     try:
         tasks = [f"task-{i:012d}" for i in range(1, 257)]
         _task_catalog(store, tasks)

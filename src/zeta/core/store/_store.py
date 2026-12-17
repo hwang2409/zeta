@@ -624,7 +624,7 @@ class ConversationStore(
                 if entry.data["version"] == 2 and not feature_enabled(
                     self._storage_lease.observed_epoch, StorageFeature.NOTIFICATION_CONTEXT_TERMINAL_ASSOCIATION,
                 ):
-                    raise ValueError("notification context v2 requires epoch 23")
+                    raise ValueError("notification context v2 requires an advanced storage epoch")
                 NotificationContextRegistry(self).validate_registration_entry(entry)
             if isinstance(payload, Message):
                 from .notification_context import (
@@ -644,7 +644,7 @@ class ConversationStore(
 
     def _require_budget_window_epoch(self) -> None:
         if not feature_enabled(
-            self._storage_lease.observed_epoch, StorageFeature.SESSION_TREE_BUDGET_WINDOW_PUBLICATION,
+            self._storage_lease.observed_epoch, StorageFeature.SESSION_TREE_BUDGET_WINDOWS,
         ):
             raise StorageFormatError("window budget events require an advanced storage epoch")
 

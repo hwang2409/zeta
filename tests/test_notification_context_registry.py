@@ -43,7 +43,7 @@ def _task_catalog(store, task_ids):
     ]))
 
 
-async def _new_store(home, *, epoch=21):
+async def _new_store(home, *, epoch=16):
     await asyncio.to_thread(advance, home, expected_epoch=0, target_epoch=epoch)
     def open_store():
         with open_writer(home) as lease:
@@ -65,7 +65,7 @@ def _rows(store):
 
 
 @asynccontextmanager
-async def _serve(home, *, version="1.2", features=(FEATURE,), epoch=21, existing=False, role="controller"):
+async def _serve(home, *, version="1.2", features=(FEATURE,), epoch=16, existing=False, role="controller"):
     if not existing:
         await asyncio.to_thread(advance, home, expected_epoch=0, target_epoch=epoch)
     server = ZetaServer(home=home, port=0, provider="codex",
@@ -119,9 +119,9 @@ async def test_register_wire_negotiation_closed_errors_and_durable_replay(tmp_pa
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("version", "features", "epoch"), [("1.1", (FEATURE,), 21), ("1.2", (), 21), ("1.2", (FEATURE,), 20)])
-async def test_unavailable_registration_does_not_dispatch(tmp_path, version, features, epoch):
-    async with _serve(tmp_path, version=version, features=features, epoch=epoch) as (_, call, capabilities):
+@pytest.mark.parametrize(("version", "features"), [("1.1", (FEATURE,)), ("1.2", ())])
+async def test_unavailable_registration_does_not_dispatch(tmp_path, version, features):
+    async with _serve(tmp_path, version=version, features=features) as (_, call, capabilities):
         assert FEATURE not in capabilities["features"] and METHOD not in capabilities["requests"]
         assert (await call(METHOD, _params()))["error"]["code"] == -32601
 
@@ -175,9 +175,8 @@ async def test_registration_bounds_and_exact_id_grammar(tmp_path):
 @pytest.mark.platform
 @pytest.mark.asyncio
 @pytest.mark.parametrize("state", ["no_identity", "terminal_task_only", "notice_pending", "staged", "acked", "registered_then_staged"])
-@pytest.mark.parametrize("epoch", [21, 22])
-async def test_terminal_timing_uses_root_receipts_not_task_status(tmp_path, state, epoch):
-    store = await _new_store(tmp_path, epoch=epoch)
+async def test_terminal_timing_uses_root_receipts_not_task_status(tmp_path, state):
+    store = await _new_store(tmp_path)
     try:
         if state != "no_identity":
             await asyncio.to_thread(_task_catalog, store, [TASK])
@@ -190,7 +189,7 @@ async def test_terminal_timing_uses_root_receipts_not_task_status(tmp_path, stat
                 staged = await store.stage_delivery_request(None, None, _select_notification_delivery)
                 assert staged.notification_ids == (notice.id,)
                 claim = registry.claimed_event(staged.notification_message)
-                if state == "registered_then_staged" and epoch == 22:
+                if state == "registered_then_staged":
                     assert claim == {"items": [{"correlation_key": "host-event", "work": _params()["work"]}]}
                 else:
                     assert claim is None
@@ -214,7 +213,7 @@ async def test_terminal_timing_uses_root_receipts_not_task_status(tmp_path, stat
 @pytest.mark.platform
 @pytest.mark.asyncio
 async def test_two_controllers_serialize_and_child_identity_survives(tmp_path):
-    await asyncio.to_thread(advance, tmp_path, expected_epoch=0, target_epoch=22)
+    await asyncio.to_thread(advance, tmp_path, expected_epoch=0, target_epoch=16)
     server = replay_server(tmp_path, "unix", lambda *_: (OfflineBackend(), "offline"))
     clients = []
     try:
@@ -252,7 +251,7 @@ async def test_two_controllers_serialize_and_child_identity_survives(tmp_path):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("notify", [True, False], ids=["terminal-before-notice", "notifications-disabled"])
 async def test_real_task_terminal_is_not_root_retirement(tmp_path, notify):
-    store = await _new_store(tmp_path, epoch=22)
+    store = await _new_store(tmp_path, epoch=16)
     terminal, release, published = asyncio.Event(), asyncio.Event(), asyncio.Event()
 
     async def publish(item):
@@ -315,7 +314,7 @@ async def test_real_task_terminal_is_not_root_retirement(tmp_path, notify):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("race", ["register-first", "stage-first", "duplicate", "conflict"])
 async def test_competing_root_writes_are_serialized(tmp_path, monkeypatch, race):
-    store = await _new_store(tmp_path, epoch=23)
+    store = await _new_store(tmp_path, epoch=17)
     held, competing = asyncio.Event(), asyncio.Event()
     release = threading.Event()
     loop = asyncio.get_running_loop()
@@ -389,21 +388,21 @@ async def test_competing_root_writes_are_serialized(tmp_path, monkeypatch, race)
 
 @pytest.mark.platform
 @pytest.mark.asyncio
-async def test_both_caps_expiry_and_epoch20_upgrade(tmp_path, monkeypatch):
-    store = await _new_store(tmp_path, epoch=20)
+async def test_both_caps_expiry_and_epoch_17_advance(tmp_path, monkeypatch):
+    store = await _new_store(tmp_path, epoch=16)
     try:
-        await store.append_message_async(Message(MessageRole.ASSISTANT, [TextContent("existing epoch-20 session")]))
+        await store.append_message_async(Message(MessageRole.ASSISTANT, [TextContent("existing epoch-16 session")]))
         assert not _rows(store)
     finally:
         await asyncio.to_thread(store.close)
-    await asyncio.to_thread(advance, tmp_path, expected_epoch=20, target_epoch=21)
+    await asyncio.to_thread(advance, tmp_path, expected_epoch=16, target_epoch=17)
     store = await asyncio.to_thread(ConversationStore, tmp_path / "sessions", session_id=ROOT)
     now = NOW
     # test-contract: seam advances the registry clock without waiting out the TTL.
     monkeypatch.setattr(registry, "_now", lambda: now)
     try:
         (old_row,) = store.branch_refs()
-        assert Message.from_dict(store.entry(old_row).data["message"]).content == [TextContent("existing epoch-20 session")]
+        assert Message.from_dict(store.entry(old_row).data["message"]).content == [TextContent("existing epoch-16 session")]
         assert not _rows(store)
         tasks = [f"task-{i:012x}" for i in range(258)]
         await asyncio.to_thread(_task_catalog, store, tasks)
@@ -420,8 +419,8 @@ async def test_both_caps_expiry_and_epoch20_upgrade(tmp_path, monkeypatch):
             assert (await _register(store, task=tasks[256], correlation_key="group-0"))["expires_at"] == "2026-12-22T00:01:00.000Z"
     finally:
         await asyncio.to_thread(store.close)
-    with pytest.raises(StorageFormatError, match="newer than writer capability 20"):
-        await asyncio.to_thread(open_writer, tmp_path, capability=20)
+    with pytest.raises(StorageFormatError, match="newer than writer capability 16"):
+        await asyncio.to_thread(open_writer, tmp_path, capability=16)
 
 
 @pytest.mark.platform
@@ -432,7 +431,7 @@ async def test_both_caps_expiry_and_epoch20_upgrade(tmp_path, monkeypatch):
     ("response", True, True), ("response", False, True),
 ])
 async def test_registration_fault_retries(tmp_path, monkeypatch, phase, cancel, committed):
-    store = await _new_store(tmp_path, epoch=22)
+    store = await _new_store(tmp_path, epoch=16)
     reached = asyncio.Event()
     release = threading.Event()
     loop = asyncio.get_running_loop()

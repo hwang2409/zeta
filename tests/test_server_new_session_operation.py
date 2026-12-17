@@ -64,11 +64,11 @@ async def _serve(home, *, version="1.2", features=(FEATURE,), backend=None):
         await server.close()
 
 
-@pytest.mark.parametrize(("epoch", "version"), [(23, "1.2"), (24, "1.0"), (24, "1.1"), (24, "1.2")])
+@pytest.mark.parametrize(("epoch", "version"), [(16, "1.2"), (17, "1.0"), (17, "1.1"), (17, "1.2")])
 async def test_gate_legacy_shape_and_wire_validation(tmp_path, epoch, version):
     advance(tmp_path, expected_epoch=0, target_epoch=epoch)
     async with _serve(tmp_path, version=version) as (_, call, hello):
-        enabled = epoch == 24 and version != "1.0"
+        enabled = epoch == 17 and version != "1.0"
         assert (FEATURE in hello.get("capabilities", {}).get("features", [])) is enabled
         for invalid in (None, True, "", "é" * 65, "\ud800"):
             reply = await call("new_session", {"operation_id": invalid})
@@ -83,7 +83,7 @@ async def test_gate_legacy_shape_and_wire_validation(tmp_path, epoch, version):
 
 
 async def test_retry_restart_and_conflict(tmp_path):
-    advance(tmp_path, expected_epoch=0, target_epoch=24)
+    advance(tmp_path, expected_epoch=0, target_epoch=17)
     params = {"operation_id": OPERATION, "model": None}
     async with _serve(tmp_path) as (server, call, _):
         created = (await call("new_session", params))["result"]
@@ -123,7 +123,7 @@ def _attachments(label):
 @pytest.mark.parametrize("mcp", ["first", "second", None])
 @pytest.mark.parametrize("commands", ["first", "second", None])
 async def test_retry_attachment_matches_resume(tmp_path, mcp, commands):
-    advance(tmp_path, expected_epoch=0, target_epoch=24)
+    advance(tmp_path, expected_epoch=0, target_epoch=17)
     (tmp_path / "mcp.json").write_text(json.dumps({"servers": {"page": {
         "transport": "streamable-http", "url": "http://127.0.0.1:9",
     }}}))
@@ -150,7 +150,7 @@ async def test_retry_attachment_matches_resume(tmp_path, mcp, commands):
 
 
 async def test_disconnected_exact_retry_sends_host_command_with_empty_base(tmp_path):
-    advance(tmp_path, expected_epoch=0, target_epoch=24)
+    advance(tmp_path, expected_epoch=0, target_epoch=17)
     backend = FakeBackend([ScriptedTurn(content=[TextContent("done")])])
     server = replay_server(tmp_path, "unix", lambda *_: (backend, "offline"))
     features = (FEATURE, "session_host_commands")
@@ -199,7 +199,7 @@ async def test_disconnected_exact_retry_sends_host_command_with_empty_base(tmp_p
 
 @pytest.mark.parametrize("parked", [False, True])
 async def test_retry_attaches_to_live_turn_and_replays_history(tmp_path, parked):
-    advance(tmp_path, expected_epoch=0, target_epoch=24)
+    advance(tmp_path, expected_epoch=0, target_epoch=17)
     backend = GatedBackend([([TextContent("held"), HOLD], [TextContent("held")])])
     features = (FEATURE, "resume_attach", "session_park", "approval_reconnect", "turn_reconnect", "session_replay_seq")
     async with _serve(tmp_path, features=features, backend=backend) as (_, call, _):
@@ -223,7 +223,7 @@ async def test_retry_attaches_to_live_turn_and_replays_history(tmp_path, parked)
 
 @pytest.mark.parametrize("window", [False, True], ids=["cumulative", "utc-day"])
 async def test_lost_reply_recovers_after_restart(tmp_path, monkeypatch, window):
-    advance(tmp_path, expected_epoch=0, target_epoch=26)
+    advance(tmp_path, expected_epoch=0, target_epoch=17)
     params = {"operation_id": OPERATION, **(_CONFIG if window else {_BUDGET: _CONFIG[_BUDGET]})}
     with monkeypatch.context() as patch:
         write = _Client._write
@@ -267,7 +267,7 @@ async def test_lost_reply_recovers_after_restart(tmp_path, monkeypatch, window):
 
 
 async def test_closed_wire_errors_leave_the_current_session_untouched(tmp_path, monkeypatch):
-    advance(tmp_path, expected_epoch=0, target_epoch=24)
+    advance(tmp_path, expected_epoch=0, target_epoch=17)
     async with _serve(tmp_path, features=(FEATURE, "session_mcp_bindings")) as (server, call, _):
         current = (await call("new_session"))["result"]["session"]["session_id"]
         control = server.controllers.attached().control
@@ -318,7 +318,7 @@ async def test_closed_wire_errors_leave_the_current_session_untouched(tmp_path, 
 
 
 async def test_refused_first_attachment_keeps_operation_and_retry_does_not_replay_headers(tmp_path):
-    advance(tmp_path, expected_epoch=0, target_epoch=24)
+    advance(tmp_path, expected_epoch=0, target_epoch=17)
     (tmp_path / "mcp.json").write_text(json.dumps({"servers": {"page": {
         "transport": "streamable-http", "url": "http://127.0.0.1:9",
     }}}))
@@ -340,7 +340,7 @@ async def test_refused_first_attachment_keeps_operation_and_retry_does_not_repla
 
 
 async def test_concurrent_create_uses_one_generation_and_does_not_steal_it(tmp_path, monkeypatch):
-    advance(tmp_path, expected_epoch=0, target_epoch=24)
+    advance(tmp_path, expected_epoch=0, target_epoch=17)
     features = (FEATURE, "multi_controller", "resume_attach")
     params = {"operation_id": OPERATION}
     preparing = threading.Event()

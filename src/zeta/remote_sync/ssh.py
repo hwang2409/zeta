@@ -406,7 +406,6 @@ _REMOTE_OPERATION = (
     f"\nOPERATION_FILE = {session_operation.OPERATION_FILE!r}\n"
     f"MAX_NEW_SESSION_OPERATION_ARTIFACT_BYTES = {session_operation.MAX_NEW_SESSION_OPERATION_ARTIFACT_BYTES}\n"
     f"_OPERATION_EPOCH = {FEATURE_EPOCHS[StorageFeature.IDEMPOTENT_NEW_SESSION]}\n"
-    f"_WINDOW_OPERATION_EPOCH = {FEATURE_EPOCHS[StorageFeature.SESSION_TREE_BUDGET_WINDOW_PUBLICATION]}\n"
     f"_WINDOW = {session_operation._WINDOW!r}\n"
     + "_ARTIFACT_KEYS = {" + ", ".join(
         f"{version}: frozenset({sorted(keys)!r})" for version, keys in session_operation._ARTIFACT_KEYS.items()
@@ -428,8 +427,7 @@ def _check_operation(home, ident, fd, *, exporting=False):
     if observed is None:
         return None
     artifact, info, data = observed
-    minimum_epoch = _WINDOW_OPERATION_EPOCH if artifact["version"] == 2 else _OPERATION_EPOCH
-    if _writer_epoch(home) < minimum_epoch or artifact["operation_digest"][:32] != ident:
+    if _writer_epoch(home) < _OPERATION_EPOCH or artifact["operation_digest"][:32] != ident:
         _reject("incompatible session operation record")
     if artifact["initial_settings_state"] != "complete":
         if exporting:

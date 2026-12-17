@@ -3566,12 +3566,11 @@ def test_ssh_operation_round_trip_validates_versioned_settings(tmp_path, monkeyp
         snapshot / "transfer.json", remote_sync_module._make_manifest(snapshot, str(tmp_path)),
     )
     transport = SshTransport("fake", str(target))
-    _set_remote_epoch(target, 25 if version == 2 else 24)
-    if version == 2:
-        with pytest.raises(RemoteSyncError, match="incompatible session operation record"):
-            transport.publish_session(snapshot, force=False)
-        assert not (target / "sessions" / sid).exists()
-        advance(target, expected_epoch=25, target_epoch=26)
+    _set_remote_epoch(target, 16)
+    with pytest.raises(RemoteSyncError, match="incompatible session operation record"):
+        transport.publish_session(snapshot, force=False)
+    assert not (target / "sessions" / sid).exists()
+    advance(target, expected_epoch=16, target_epoch=17)
     transport.publish_session(snapshot, force=False)
     assert (target / "sessions" / sid / OPERATION_FILE).read_bytes() == artifact
 
@@ -3781,7 +3780,7 @@ def test_install_rejects_unusable_operation_before_replacing_session(tmp_path, m
     )
 
     target = tmp_path / "target"
-    _set_remote_epoch(target, 23 if problem == "old-home" else writer_epoch())
+    _set_remote_epoch(target, 16 if problem == "old-home" else writer_epoch())
     identity = OperationIdentity.from_wire("install-validate", {})
     sid = identity.session_id
     manager = SessionManager(target)

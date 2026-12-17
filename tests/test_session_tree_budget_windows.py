@@ -54,7 +54,7 @@ def _canonical(data):
 
 @pytest.fixture
 def windowed(tmp_path):
-    sidecar = _root(tmp_path, epoch=25) / "session_tree_budget.json"
+    sidecar = _root(tmp_path, epoch=17) / "session_tree_budget.json"
     clock = Clock()
     owner = SessionTreeBudget(tmp_path, _ROOT.session_id, _OWNER, clock=clock)
     owner._initialize(_LIMITS, window_policy=_POLICY)
@@ -313,7 +313,7 @@ async def test_window_configuration_is_immutable_and_internal(windowed):
 @pytest.mark.platform
 @pytest.mark.asyncio
 async def test_committed_window_row_and_live_eligibility(tmp_path, monkeypatch, stop, rows_at_stop, live_at_stop, live_after):
-    advance(tmp_path, expected_epoch=0, target_epoch=26)
+    advance(tmp_path, expected_epoch=0, target_epoch=17)
     manager = SessionManager(tmp_path)
     opened = await asyncio.to_thread(manager.create, provider="codex", model="offline", cwd=tmp_path)
     root = opened.metadata.session_id

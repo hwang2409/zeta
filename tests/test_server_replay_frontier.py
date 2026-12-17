@@ -688,12 +688,12 @@ async def _run_scenario(tmp_path: Path, transport: Transport, name: str) -> tupl
     join_extra = observer_extra = ()
     create_params = None
     if name == "context_claim":
-        await asyncio.to_thread(advance, tmp_path, expected_epoch=0, target_epoch=22)
+        await asyncio.to_thread(advance, tmp_path, expected_epoch=0, target_epoch=16)
     elif name == "context_association":
-        await asyncio.to_thread(advance, tmp_path, expected_epoch=0, target_epoch=23)
+        await asyncio.to_thread(advance, tmp_path, expected_epoch=0, target_epoch=17)
         controller_extra = join_extra = ("notification_context_terminal_association_v1",)
     elif name == "window_budget_warning":
-        await asyncio.to_thread(advance, tmp_path, expected_epoch=0, target_epoch=26)
+        await asyncio.to_thread(advance, tmp_path, expected_epoch=0, target_epoch=17)
         controller_extra = observer_extra = join_extra = WINDOW_FEATURES
         create_params = {
             "session_tree_budget": {"request_limit": 10, "token_limit": 10, "provider_turn_limit": 10},

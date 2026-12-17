@@ -1423,7 +1423,7 @@ class _Client:
         ):
             offered.discard("idempotent_new_session_v1")
         if protocol_version != "1.2" or not feature_enabled(
-            self.server.manager.observed_storage_epoch, StorageFeature.SESSION_TREE_BUDGET_WINDOW_PUBLICATION,
+            self.server.manager.observed_storage_epoch, StorageFeature.SESSION_TREE_BUDGET_WINDOWS,
         ):
             offered.discard("session_tree_budget_windows_v1")
         accepted = negotiated_features(offered)
