@@ -31,6 +31,7 @@ from ..storage_format import (
     drain_releases,
     feature_enabled,
     pending_releases,
+    storage_upgrade,
 )
 from ..telemetry import Telemetry, TelemetryError
 from ..tools.code._guest import missing_runtime_notice
@@ -56,6 +57,7 @@ from .protocol import (
     MAX_FRAME_BYTES,
     ErrorDescriptor,
     EventDescriptor,
+    FeatureDescriptor,
     FrameCodec,
     FrameWriteOwner,
     MethodDescriptor,
@@ -93,6 +95,23 @@ def _redacted(error: Exception, traceback: TracebackType | None) -> ExcInfo:
 # A GC finalizer only queues a lease release; an idle serve must still run it,
 # or another process stays refused the session until serve's next lease call.
 IDLE_DRAIN_INTERVAL = 1.0
+# hello offers each of these only on a home whose epoch has the stored feature it needs
+_STORAGE_GATED_FEATURES: Mapping[FeatureDescriptor, StorageFeature] = MappingProxyType({
+    FeatureDescriptor.DELIVERY_TOOL_POLICY_V1: StorageFeature.DELIVERY_TOOL_POLICY_ACCEPTANCE,
+    FeatureDescriptor.NOTIFICATION_CONTEXT_V1: StorageFeature.NOTIFICATION_CONTEXT,
+    FeatureDescriptor.NOTIFICATION_CONTEXT_TERMINAL_ASSOCIATION_V1: (
+        StorageFeature.NOTIFICATION_CONTEXT_TERMINAL_ASSOCIATION
+    ),
+    FeatureDescriptor.IDEMPOTENT_NEW_SESSION_V1: StorageFeature.IDEMPOTENT_NEW_SESSION,
+    FeatureDescriptor.SESSION_TREE_BUDGET_WINDOWS_V1: StorageFeature.SESSION_TREE_BUDGET_WINDOWS,
+})
+
+
+def _storage_gated_off(home_epoch: int) -> set[str]:
+    return {
+        str(name) for name, feature in _STORAGE_GATED_FEATURES.items()
+        if not feature_enabled(home_epoch, feature)
+    }
 
 
 async def _drain_released_leases() -> None:
@@ -1405,27 +1424,11 @@ class _Client:
             offered = {item for item in offered if not item.startswith("projects")}
         if self.server._borrowed:
             offered.discard("session_park")
-        if not feature_enabled(
-            self.server.manager._storage_lease.observed_epoch, StorageFeature.DELIVERY_TOOL_POLICY_ACCEPTANCE,
-        ):
-            offered.discard("delivery_tool_policy_v1")
-        if protocol_version == "1.1" or not feature_enabled(
-            self.server.manager._storage_lease.observed_epoch, StorageFeature.NOTIFICATION_CONTEXT,
-        ):
-            offered.discard("notification_context_v1")
-        if not feature_enabled(
-            self.server.manager._storage_lease.observed_epoch,
-            StorageFeature.NOTIFICATION_CONTEXT_TERMINAL_ASSOCIATION,
-        ):
-            offered.discard("notification_context_terminal_association_v1")
-        if not feature_enabled(
-            self.server.manager.observed_storage_epoch, StorageFeature.IDEMPOTENT_NEW_SESSION,
-        ):
-            offered.discard("idempotent_new_session_v1")
-        if protocol_version != "1.2" or not feature_enabled(
-            self.server.manager.observed_storage_epoch, StorageFeature.SESSION_TREE_BUDGET_WINDOWS,
-        ):
-            offered.discard("session_tree_budget_windows_v1")
+        offered.difference_update(_storage_gated_off(self.server.manager.observed_storage_epoch))
+        if protocol_version == "1.1":
+            offered.discard(FeatureDescriptor.NOTIFICATION_CONTEXT_V1)
+        if protocol_version != "1.2":
+            offered.discard(FeatureDescriptor.SESSION_TREE_BUDGET_WINDOWS_V1)
         accepted = negotiated_features(offered)
         role = params.get("role", "controller")
         if role == "controller" and self.max_role == "observer":
@@ -1467,6 +1470,15 @@ class _Client:
             persistent_approval_grants_allowed=not self.server._enforce_approvals,
         )
         startup_notices = [*self.server._account_warnings, *filter(None, (missing_runtime_notice(),))]
+        upgrade = storage_upgrade(self.server.manager.observed_storage_epoch)
+        if upgrade is not None:
+            result["storage_upgrade"] = {
+                "home_epoch": upgrade.home_epoch,
+                "target_epoch": upgrade.target_epoch,
+                "unavailable_features": sorted(_storage_gated_off(upgrade.home_epoch)),
+                "command": upgrade.command,
+            }
+            startup_notices.append(upgrade.notice())
         if startup_notices:
             notices = result.setdefault("notices", [])
             assert isinstance(notices, list)
