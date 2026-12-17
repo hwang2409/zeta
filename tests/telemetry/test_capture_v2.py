@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import collections
 import hashlib
 import json
 import os
@@ -45,6 +46,7 @@ from zeta.telemetry.capture_client import (
     FrameType,
     encode_frame,
 )
+from zeta.telemetry.capture_sender import sender_for
 from zeta.telemetry.encrypted_stage import (
     CIPHERTEXT_RECORD_BYTES,
     MAX_CANONICAL_COUNTER,
@@ -3578,3 +3580,133 @@ async def test_acp_activity_refusal_keeps_terminal_receipts(tmp_path, refusal, r
             for output in outputs.values():
                 assert output.records == ()
                 assert output.incomplete_reason == reason
+
+
+
+def _capture_loss(env: _CaptureEnv) -> dict[str, object]:
+    """Closed enum/count pairs that a failed loss assertion prints."""
+    sender = sender_for(env.home)
+    with closing(sqlite3.connect(database_path(env.home))) as db:
+        terminals = collections.Counter(dict(db.execute(
+            "SELECT status,COUNT(*) FROM capture_terminals GROUP BY status")))
+        # The newest terminals ride the next control batch; they are recorded, not lost.
+        terminals.update(entry.status for entry in sender._live.entries)
+        return {
+            "output_terminal_reason": sorted(db.execute(
+                "SELECT terminal,incomplete_reason,COUNT(*) FROM output_attempts GROUP BY 1,2",
+            ).fetchall(), key=repr),
+            "capture_control_counts": dict(collections.Counter(dict(db.execute(
+                "SELECT reason,SUM(count) FROM capture_control_counts GROUP BY reason",
+            ))) + collections.Counter(sender._live.counters)),
+            "capture_terminals": dict(terminals),
+        }
+
+
+def _attempt_facts(home: Path, attempts: list[str]) -> dict[str, list[str]]:
+    """Each attempt's durable fact kinds in ordinal order, joined through its attempt link."""
+    with closing(sqlite3.connect(database_path(home))) as db:
+        linked = dict(db.execute(
+            "SELECT json_extract(scalar_json,'$.identity'),operation_id FROM fact_records "
+            "WHERE record_kind='link' AND subtype='attempt'"))
+        facts = {}
+        for attempt in attempts:
+            rows = db.execute("SELECT ordinal,record_kind FROM fact_records WHERE operation_id=? ORDER BY ordinal",
+                              (linked.get(attempt),)).fetchall()
+            assert [ordinal for ordinal, _ in rows] == list(range(len(rows))), (attempt, rows)
+            facts[attempt] = [kind for _, kind in rows]
+        return facts
+
+
+async def test_twelve_sequential_provider_attempts_preserve_complete_outputs_and_facts_under_real_dispatcher(
+    tmp_path: Path, output_attempt_ids: list[str], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The replay workload: eleven one-frame turns and one forty-frame turn, one at a time.
+    frames = [[f"turn {turn}"] for turn in range(11)] + [[f"part {index} " for index in range(39)]]
+    captures = []
+    begin_final_body = ObservationRecorder.begin_final_body
+
+    def observe_capture(recorder, *args, **kwargs):
+        handle = begin_final_body(recorder, *args, **kwargs)
+        captures.append(handle)
+        return handle
+
+    # test-contract: seam collect each request capture handle to wait for its terminal.
+    monkeypatch.setattr(ObservationRecorder, "begin_final_body", observe_capture)
+
+    class ProviderStream(httpx.AsyncByteStream):
+        def __init__(self, parts: list[str]) -> None:
+            self._parts = parts
+
+        async def __aiter__(self):
+            for part in self._parts:
+                yield json.dumps({"message": {"content": part}}).encode() + b"\n"
+            yield b'{"message":{"content":""},"done":true}\n'
+
+    def upstream(_request):
+        return httpx.Response(200, stream=ProviderStream(frames[len(captures) - 1]))
+
+    with _capture_env(tmp_path) as env:
+        (env.telemetry_dir / "home-id").write_text("a" * 32 + "\n")
+        async with httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as client:
+            backend = ollama.OllamaBackend(client=client)
+            for parts in frames:
+                with logical_call_scope(recorder=env.recorder, logical_owner_class="session",
+                                        socket_path=env.socket_path):
+                    text = "".join([event.delta async for event in backend._complete_once((), ()) if event.delta])
+                assert text == "".join(parts)
+                # As in the replay, the model reply takes longer than the request capture.
+                assert (await asyncio.to_thread(captures[-1].wait, hang_guard())).status == "available"
+        assert len(output_attempt_ids) == len(set(output_attempt_ids)) == len(captures) == 12
+        await _fence_output_writer()
+
+        loss = await asyncio.to_thread(_capture_loss, env)
+        assert loss == {
+            "output_terminal_reason": [("success", None, 12)],
+            "capture_control_counts": {},
+            "capture_terminals": {"available": 12},
+        }, repr(loss)
+        facts = await asyncio.to_thread(_attempt_facts, env.home, output_attempt_ids)
+        for attempt, parts in zip(output_attempt_ids, frames, strict=True):
+            assert facts[attempt][0] == "operation" and facts[attempt][-1] == "outcome", facts[attempt]
+            assert facts[attempt].count("version") == 7, facts[attempt]
+            result = await asyncio.to_thread(reader.completed_attempt_output, env.home, env.owner, attempt)
+            assert result.status == "available" and result.content.terminal == "success", result
+            assert result.content.incomplete_reason is None, result
+            records = [{k: v for _, k, v in _v2_obj_map(record)} for record in result.content.records]
+            [scalar] = [record for record in records if record.get("disposition") == "scalar"]
+            assert {k: v for _, k, v in _v2_obj_map(scalar["value"])}["text"] == "".join(parts)
+
+
+def test_output_leases_do_not_consume_fact_dispatch_capacity(tmp_path: Path) -> None:
+    from zeta.telemetry.final_body import observe_final_body
+
+    with _capture_env(tmp_path) as env:
+        (env.telemetry_dir / "home-id").write_text("a" * 32 + "\n")
+        # Fifteen attempts still stream their outputs while one more attempt starts
+        # and the ordered writer is busy, so every offered fact waits in its lane.
+        gate = threading.Event()
+        busy = _WRITER.submit(gate.wait, hang_guard())
+        held = [env.recorder.begin_attempt_output(f"held-{index}", _facts(0), socket_path=env.socket_path)
+                for index in range(15)]
+        try:
+            assert all(output.admitted for output in held)
+            with logical_call_scope(recorder=env.recorder, logical_owner_class="session",
+                                    socket_path=env.socket_path) as call:
+                output = observe_final_body(b'{"model":"m"}', endpoint_class="chat", serializer_version="v2",
+                                            adapter="ollama", provider="ollama", model="m")
+                assert output is not None and output.admitted
+                attempt = output.attempt_id
+                output.finish("success")
+                assert call.recorder is env.recorder
+        finally:
+            for index, lease in enumerate(held):
+                lease.observe("accepted", {"index": index})
+                lease.finish("success")
+            gate.set()
+            busy.result(hang_guard())
+        _WRITER.submit(lambda: None).result(hang_guard())
+        loss = _capture_loss(env)
+        assert loss["capture_control_counts"] == {}, repr(loss)
+        assert loss["output_terminal_reason"] == [("success", None, 16)], repr(loss)
+        kinds = _attempt_facts(env.home, [attempt])[attempt]
+        assert kinds[0] == "operation" and kinds[-1] == "outcome" and kinds.count("version") == 7, kinds
