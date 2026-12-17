@@ -90,18 +90,20 @@ def run_receiver(home: Path, idle_exit: bool = False, *, listener: socket.socket
             print(f"zeta otel receiver: cannot listen on {AUTHORITY}: {exc.strerror or exc}", file=sys.stderr)
             return 1
         with server_socket as bound:
-            return _serve(bound, f"{host}:{port}", directory, home_id, IDLE_EXIT_SECONDS if idle_exit else math.inf)
+            return _serve(bound, directory, home_id, IDLE_EXIT_SECONDS if idle_exit else math.inf)
     finally:
         os.close(lock)  # closing the descriptor releases the lock
 
 
-def _serve(listener: socket.socket, authority: str, directory: Path, home_id: str, idle_seconds: float) -> int:
+def _serve(listener: socket.socket, directory: Path, home_id: str, idle_seconds: float) -> int:
     import uvicorn
 
     from .app import IdleExitServer, IdleTimer, create_app
     from .capture import CaptureServer
 
     idle = IdleTimer(idle_seconds)
+    host, port = listener.getsockname()
+    authority = f"{host}:{port}"
     app = create_app(directory, home_id, idle, authority=authority, capture_factory=lambda writer: CaptureServer(directory, writer))
     print(f"zeta otel receiver: http://{authority}/v1/traces", flush=True)  # the listener already accepts into its backlog
     server = IdleExitServer(uvicorn.Config(app, log_level="warning", access_log=False, lifespan="on"), idle)
