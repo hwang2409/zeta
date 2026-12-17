@@ -9,26 +9,26 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Literal
 
-from ._unix_permissions import Absent, UnsafeDirectory, UnsafeKind, private_dir
-from .accounts.inspection import (
+from .._unix_permissions import Absent, UnsafeDirectory, UnsafeKind, private_dir
+from ..accounts.inspection import (
     AccountProvider,
     AccountRow,
     Inventory,
     RegistryState,
     inspect,
 )
-from .accounts.session import account_provider, api_key_mode
-from .config import home_settings
-from .config.settings import (
+from ..accounts.session import account_provider, api_key_mode
+from ..config import home_settings
+from ..config.settings import (
     LoadedSettings,
     ProviderMissing,
     ResolvedConfig,
     SettingsError,
     resolve,
 )
-from .core.project_context import ProjectDiscovery, discover_project
-from .core.session_files import SessionError
-from .models.catalog import validate_provider
+from ..core.project_context import ProjectDiscovery, discover_project
+from ..core.session_files import SessionError
+from ..models.catalog import validate_provider
 
 SetupReason = Literal[
     "provider_missing", "login_required", "account_default_missing", "account_unavailable",

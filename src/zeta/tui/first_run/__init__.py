@@ -25,19 +25,19 @@ from prompt_toolkit.layout import (
     Window,
 )
 
-from .._unix_permissions import UnsafeDirectory
-from ..accounts.inspection import inspect
-from ..accounts.login import login_failure_message, named_login
-from ..accounts.selection import select_account, select_provider
-from ..accounts.store import AccountId, AccountStore
-from ..config import home_settings
-from ..core.login_flow import run_login
-from ..core.project_context import discover_project
-from ..first_run import LaunchInput, NeedsSetup, Ready, check
-from ..first_run_output import message, text_lines
-from ..models.catalog import default_model
-from ..providers.login import build_login_provider, pkce_values
-from ..providers.ollama import ollama_endpoint
+from ..._unix_permissions import UnsafeDirectory
+from ...accounts.inspection import inspect
+from ...accounts.login import login_failure_message, named_login
+from ...accounts.selection import select_account, select_provider
+from ...accounts.store import AccountId, AccountStore
+from ...config import home_settings
+from ...core.login_flow import run_login
+from ...core.project_context import discover_project
+from ...first_run import LaunchInput, NeedsSetup, Ready, check
+from ...first_run.presentation import message, text_lines
+from ...models.catalog import default_model
+from ...providers.login import build_login_provider, pkce_values
+from ...providers.ollama import ollama_endpoint
 
 _NAMES = {"claude": "Claude", "codex": "Codex", "ollama": "Ollama"}
 _ACCOUNT_REASONS = {"provider_missing", "login_required", "account_default_missing", "account_unavailable"}

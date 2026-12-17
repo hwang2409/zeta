@@ -4,9 +4,9 @@ from __future__ import annotations
 
 from typing import Literal, NotRequired, TypedDict
 
-from ._unix_permissions import UnsafeKind
-from .accounts.inspection import AccountProvider, RegistryState
-from .first_run import HomeRole, NeedsSetup, SetupReason
+from .._unix_permissions import UnsafeKind
+from ..accounts.inspection import AccountProvider, RegistryState
+from . import HomeRole, NeedsSetup, SetupReason
 
 ErrorCode = Literal["setup_required", "home_unsafe", "settings_malformed", "settings_unsafe"]
 

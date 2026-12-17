@@ -20,7 +20,7 @@ from ...core.session_tree_budget import (
     BudgetLimits,
 )
 from ...first_run import NeedsSetup, check
-from ...first_run_output import data as setup_data
+from ...first_run.presentation import data as setup_data
 from ...mcp.config import (
     MCPServerConfig,
     home_config_path,

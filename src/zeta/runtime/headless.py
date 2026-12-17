@@ -54,7 +54,7 @@ from typing import IO, Any
 from ..core.session import SessionError
 from ..core.store import TranscriptLoadError
 from ..first_run import SetupRequired
-from ..first_run_output import data, exit_status, message, text_lines
+from ..first_run.presentation import data, exit_status, message, text_lines
 from ..protocol.types import MessageOrigin
 from .driver import (
     DENIAL_MARKER,
