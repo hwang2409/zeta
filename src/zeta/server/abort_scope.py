@@ -6,6 +6,7 @@ import asyncio
 from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING, Literal
 
+from ..core.store._client_delivery import valid_client_delivery_id
 from .protocol import ErrorDescriptor, ProtocolError
 
 if TYPE_CHECKING:
@@ -29,7 +30,9 @@ def clear_pending_steering(
     return {"cleared": loop.clear_pending_steering()}
 
 
-def parse_abort_scope(params: dict[str, object], features: set[str]) -> AbortScope:
+def parse_abort_request(
+    params: dict[str, object], features: set[str]
+) -> tuple[AbortScope, str | None]:
     """Validate an abort request without changing legacy unscoped behavior."""
 
     scope = params.get("scope", "session")
@@ -42,7 +45,20 @@ def parse_abort_scope(params: dict[str, object], features: set[str]) -> AbortSco
         raise ProtocolError(
             ErrorDescriptor.INVALID_PARAMS, "scope must be 'session' or 'foreground'"
         )
-    return scope
+    if "expected_delivery_id" not in params:
+        return scope, None
+    if "abort_expected_delivery" not in features:
+        raise ProtocolError(
+            ErrorDescriptor.INVALID_PARAMS,
+            "expected_delivery_id requires negotiated feature 'abort_expected_delivery'",
+        )
+    expected = params["expected_delivery_id"]
+    if not valid_client_delivery_id(expected):
+        raise ProtocolError(
+            ErrorDescriptor.INVALID_PARAMS,
+            "expected_delivery_id must be 1-128 ASCII letters, digits, '.', '_', ':', or '-'",
+        )
+    return scope, expected
 
 
 async def abort_active_turn(

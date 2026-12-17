@@ -449,6 +449,13 @@ class ClientDeliveryMixin:
 
         return tuple(without_client_delivery_marker(item.message) for item in self._client_steering)
 
+    def pending_client_steering_ids(self: ConversationStore) -> frozenset[str]:
+        return frozenset(
+            item.delivery_id
+            for item in self._client_steering
+            if item.delivery_id is not None
+        )
+
     @property
     def client_steering_claim(self: ConversationStore) -> ClientSteeringClaim | None:
         return self._client_steering_claim

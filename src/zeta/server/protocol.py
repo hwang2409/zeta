@@ -298,6 +298,7 @@ class FeatureDescriptor(StrEnum):
     SEND_HOST_CONTEXT = "send_host_context"
     DELIVERY_TOOL_POLICY_V1 = "delivery_tool_policy_v1"
     DELIVERY_ID = "delivery_id"
+    ABORT_EXPECTED_DELIVERY = "abort_expected_delivery", ("delivery_id",)
     SERVE_OBSERVERS = "serve_observers"
     APPROVAL_HISTORY = "approval_history"
     APPROVAL_RECONNECT = "approval_reconnect"
