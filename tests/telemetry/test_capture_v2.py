@@ -1798,6 +1798,8 @@ def test_capture_admits_into_fifo_while_child_is_busy(tmp_path: Path, monkeypatc
     child_pids = []
     finalized = []
     committed = []
+    # The ``available`` terminal is durable before the post-commit hook runs: wait for the hook itself.
+    committed_seen = {name: threading.Event() for name in replies}
     writer_effects = []
     recv_frame = capture_client._CancellableStream.recv_frame
     connect = sqlite3.connect
@@ -1836,6 +1838,7 @@ def test_capture_admits_into_fifo_while_child_is_busy(tmp_path: Path, monkeypatc
             finalized.append(data["attempt_id"])
         elif point == "after_commit_before_ack":
             committed.append(data["attempt_id"])
+            committed_seen[data["attempt_id"]].set()
 
     monkeypatch.setattr(capture_client._CancellableStream, "recv_frame", observe_reply)
     monkeypatch.setattr(sqlite3, "connect", observe_writer)
@@ -1870,6 +1873,7 @@ def test_capture_admits_into_fifo_while_child_is_busy(tmp_path: Path, monkeypatc
         assert first.wait(timeout=hang_guard()).status == "available"
         assert second.wait(timeout=hang_guard()).status == "available"
         assert first_lease.released and second_lease.released
+        assert committed_seen["second"].wait(timeout=hang_guard())
         assert finalized == committed == ["first", "second"]
 
         release.clear()
@@ -1887,6 +1891,7 @@ def test_capture_admits_into_fifo_while_child_is_busy(tmp_path: Path, monkeypatc
             release.set()
         assert blocker.wait(timeout=hang_guard()).status == "available"
         assert queued.wait(timeout=hang_guard()).status == "available"
+        assert committed_seen["cancel-queued"].wait(timeout=hang_guard())
         assert finalized == committed == ["first", "second", "blocker", "cancel-queued"]
         assert _row_counts(env.home) == (4, 4, 4, 4)
         assert len(writer_effects) == 5 and len(set(writer_effects)) == 1
