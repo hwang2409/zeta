@@ -203,7 +203,7 @@ class SessionAccountContext:
 
     def require_active_available(self, provider: str) -> None:
         canonical = account_provider(provider)
-        if canonical is None:
+        if canonical is None or api_key_mode(provider):
             return
         selected = self.resolve(canonical)
         if self.store.contains(selected):

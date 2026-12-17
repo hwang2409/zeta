@@ -614,7 +614,8 @@ def test_ephemeral_cleanup_when_create_app_raises(
     def _boom(*args_, **kwargs_):
         raise RuntimeError("simulated create_app failure")
 
-    monkeypatch.setattr("zeta.tui.bootstrap.load_settings", _boom)
+    # test-contract: seam fail after the ephemeral root is allocated, before session composition.
+    monkeypatch.setattr("zeta.tui.bootstrap._create_app_with_root", _boom)
 
     with pytest.raises(RuntimeError, match="simulated create_app failure"):
         create_app(build_parser().parse_args(["--provider", "codex", "--no-session"]))
