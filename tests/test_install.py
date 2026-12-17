@@ -831,16 +831,18 @@ def _qualify_tmux(host, tmux, zeta_home):
     env = dict(host.env, PATH='/usr/bin:/bin', TMUX_TMPDIR=str(zeta_home), ZETA_HOME=str(zeta_home), TERM='xterm')
     # Long-running process so tmux can observe the kernel command name. No
     # session is created and no provider is invoked.
-    command = shlex.join([str(host.L), 'serve', '--socket', str(zeta_home / 'listen.sock')])
+    log = zeta_home / 'serve.log'
+    command = 'exec ' + shlex.join([str(host.L), 'serve', '--socket', str(zeta_home / 'listen.sock')])
+    command += ' >' + shlex.quote(str(log)) + ' 2>&1'
     try:
-        subprocess.run([*server, 'new-session', '-d', command], env=env, check=True, timeout=hang_guard(10))
+        subprocess.run([*server, 'new-session', '-d', '-c', str(host.home), command], env=env, check=True, timeout=hang_guard(10))
         # Wait for the real server to bind, not for an arbitrary startup delay.
         import time
 
         deadline = time.monotonic() + hang_guard(10)
         while not (zeta_home / 'listen.sock').exists() and time.monotonic() < deadline:
             time.sleep(0.05)  # test-contract: latency the child owns the socket readiness event
-        assert (zeta_home / 'listen.sock').exists(), 'installed zeta serve did not bind'
+        assert (zeta_home / 'listen.sock').exists(), log.read_text() if log.exists() else 'serve pane did not start'
         observed = subprocess.check_output([*server, 'display-message', '-p', '#{pane_current_command}'], env=env,
                                           text=True, timeout=hang_guard(10))
         assert observed.strip() == 'zeta'
