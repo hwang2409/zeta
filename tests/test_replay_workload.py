@@ -1092,8 +1092,7 @@ def _ran_in_child_pytest(request) -> bool:
     # test in its own pytest process so the guard stays real there and never outlives it.
     if os.environ.get(_GUARD_CHILD):
         return False
-    env = {key: value for key, value in os.environ.items()
-           if not key.startswith("PYTEST_") and key != "ZETA_OWNER_COUNTS"}
+    env = {key: value for key, value in os.environ.items() if not key.startswith("PYTEST_")}
     result = subprocess.run(
         [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", request.node.nodeid],
         cwd=request.config.rootpath, env={**env, _GUARD_CHILD: "1"},
