@@ -23,7 +23,6 @@ from pathlib import Path
 from typing import NamedTuple
 
 from .. import project_schema
-from .._unix_permissions import private_temp_parent
 from ..memory_migration_plan import (
     LEGACY_MEMORY_FILES,
     build_migration_plan,
@@ -113,7 +112,12 @@ def _unpacked_transfer(
     private zeta home, never the system temp directory.
     """
 
-    with tempfile.TemporaryDirectory(prefix="zeta-project-transfer-", dir=private_temp_parent()) as temporary:
+    parent = None
+    if __package__:
+        from .._unix_permissions import private_temp_parent
+
+        parent = private_temp_parent()
+    with tempfile.TemporaryDirectory(prefix="zeta-project-transfer-", dir=parent) as temporary:
         if __package__:
             from ..storage_format import open_writer
 
