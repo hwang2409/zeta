@@ -55,6 +55,14 @@ async def telemetry_agent_tree(client, request_id, params, controller):
     return await _read(client, request_id, lambda reader, fits: reader.agent_tree(client.server.home, params, fits))
 
 
+async def telemetry_session_detail(client, request_id, params, controller):
+    return await _read(
+        client,
+        request_id,
+        lambda reader, fits: reader.TelemetryDetailReader(client.server.home).session_detail(params, fits),
+    )
+
+
 def _endpoint(home):
     """The configured ``[otel].endpoint``; read in the read executor, never on the event loop."""
     return load_settings(home=home).settings.otel_endpoint
@@ -74,6 +82,12 @@ async def _read(client, request_id, read: Callable[[Any, Callable[[object], bool
             raise ProtocolError(ErrorDescriptor.INVALID_TELEMETRY_PARAMS, "invalid params") from None
         except reader.TraceNotFound as exc:
             raise ProtocolError(ErrorDescriptor.TRACE_NOT_FOUND, "resource not found", {"id": exc.trace_id}) from None
+        except reader.OperationNotFound as exc:
+            raise ProtocolError(
+                ErrorDescriptor.TELEMETRY_OPERATION_NOT_FOUND,
+                "resource not found",
+                {"operation_id": exc.operation_id},
+            ) from None
         except reader.Unavailable:
             raise ProtocolError(ErrorDescriptor.TELEMETRY_OFF, "state unavailable", {"retryable": True}) from None
         except reader.SchemaMismatch:

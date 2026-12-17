@@ -636,6 +636,10 @@ class SlashSession(Protocol):
 
     def open_status_card(self, status: SlashStatus) -> None: ...
 
+    def prepare_slash_telemetry(self, args: str) -> object: ...
+
+    def publish_slash_telemetry(self, output: object) -> str: ...
+
     async def slash_mcp(self, args: str) -> str | ModelInputEnvelope: ...
 
     async def slash_approve(self, args: str) -> str: ...
@@ -964,6 +968,20 @@ def _publish_status(session: SlashSession, output: tuple[bool, SlashStatus]) -> 
         session.open_status_card(status)
         return ""
     return _format_status(status)
+
+
+def _prepare_telemetry(session: SlashSession, args: str) -> object:
+    return session.prepare_slash_telemetry(args)
+
+
+def _run_telemetry(inputs: object) -> object:
+    from ..tui.slash_handlers.telemetry_panel import run_telemetry_worker
+
+    return run_telemetry_worker(inputs)
+
+
+def _publish_telemetry(session: SlashSession, output: object) -> str:
+    return session.publish_slash_telemetry(output)
 
 
 def _run_init(
@@ -1303,6 +1321,15 @@ def _register_builtins(
                 _delegate("slash_steer"),
                 "steer the running turn with the oldest queued message",
                 reason=native,
+            )
+        )
+        registry.register(
+            SlashCommand.worker(
+                "telemetry",
+                _prepare_telemetry,
+                _run_telemetry,
+                _publish_telemetry,
+                "inspect retained scalar telemetry operations for this source root",
             )
         )
     registry.register(

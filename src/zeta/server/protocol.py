@@ -200,6 +200,11 @@ class ErrorDescriptor(Enum):
     CORRUPT_STATE = (-32000, "corrupt_state", "stored state is invalid or unsupported")
     STALE_STATE_SNAPSHOT = (-32009, "stale_state_snapshot", "the stored state changed during the read")
     TRACE_NOT_FOUND = (-32602, "trace_not_found", "the requested trace does not exist")
+    TELEMETRY_OPERATION_NOT_FOUND = (
+        -32602,
+        "telemetry_operation_not_found",
+        "the requested operation does not exist for the live session owner",
+    )
     TELEMETRY_OFF = (-32005, "telemetry_off", "no telemetry database exists")
     TELEMETRY_SCHEMA_MISMATCH = (
         -32000,
@@ -594,6 +599,7 @@ class MethodDescriptor(Enum):
     TELEMETRY_ERRORS = ("telemetry_errors", None, "telemetry_read_v1", Access.READ)
     TELEMETRY_SERIES = ("telemetry_series", None, "telemetry_read_v1", Access.READ)
     TELEMETRY_AGENT_TREE = ("telemetry_agent_tree", None, "telemetry_read_v1", Access.READ)
+    TELEMETRY_SESSION_DETAIL = ("telemetry_session_detail", None, "telemetry_read_v1", Access.READ)
 
     def __init__(
         self, wire: str, since: str | None, feature: str | None, access: Access,

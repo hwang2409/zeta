@@ -100,6 +100,7 @@ async def test_missing_database_is_unavailable_and_is_never_created(tmp_path: Pa
         status = await client.request("status", "telemetry_status")
         sessions = await client.request("sessions", "telemetry_sessions")
         trace = await client.request("trace", "telemetry_trace", {"trace_id": TRACE})
+        detail = await client.request("detail", "telemetry_session_detail", {"session_id": "a" * 32})
 
         assert status["result"] == {
             "enabled": False, "receiver": "stopped", "endpoint": None, "last_export": None, "last_export_ns": None,
@@ -107,7 +108,7 @@ async def test_missing_database_is_unavailable_and_is_never_created(tmp_path: Pa
             "oldest_rollup_ns": None, "over_cap": False, "health": health_view(),
         }
         unavailable = {"code": -32005, "message": "state unavailable", "data": {"code": "telemetry_off", "retryable": True}}
-        assert sessions["error"] == trace["error"] == unavailable
+        assert sessions["error"] == trace["error"] == detail["error"] == unavailable
         assert not database.exists(), "a telemetry read created the database"
     finally:
         await contract.close()
@@ -247,9 +248,10 @@ async def test_only_a_missing_database_is_off_and_every_bad_schema_is_refused(
             await client.request("status", "telemetry_status"),
             await client.request("sessions", "telemetry_sessions"),
             await client.request("trace", "telemetry_trace", {"trace_id": TRACE}),
+            await client.request("detail", "telemetry_session_detail", {"session_id": "e" * 32}),
         ]
 
-        assert [reply.get("error") for reply in replies] == [status_error, data_error, data_error], change
+        assert [reply.get("error") for reply in replies] == [status_error, data_error, data_error, data_error], change
     finally:
         await contract.close()
 
@@ -321,6 +323,46 @@ async def test_a_slow_read_does_not_block_the_event_loop(tmp_path: Path, monkeyp
         assert pong["result"] == {"pong": True}
         assert released == [True], "ping waited for the telemetry read: the read ran on the event loop"
         assert slow["id"] == "slow"
+    finally:
+        release.set()
+        await close_serve(server, writer, observer)
+
+
+@pytest.mark.asyncio
+async def test_a_slow_session_detail_read_does_not_block_the_event_loop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    release = threading.Event()
+    entered = threading.Event()
+    released: list[bool] = []
+    real_detail = reader.TelemetryDetailReader.session_detail
+
+    def slow_detail(self, params, fits):
+        entered.set()
+        released.append(release.wait(5))
+        return real_detail(self, params, fits)
+
+    monkeypatch.setattr(reader.TelemetryDetailReader, "session_detail", slow_detail)
+    server = ZetaServer(home=tmp_path / "home", socket_path=short_socket_path(tmp_path), provider="codex")
+    await await_or_fail(server.start(), what="serve start")
+    connect = asyncio.open_unix_connection
+    reader_stream, writer = await await_or_fail(connect(str(server.socket_path)), what="controller connect")
+    observer_stream, observer = await await_or_fail(connect(str(server.socket_path)), what="observer connect")
+    try:
+        await request(reader_stream, writer, "hello", "hello", {"protocol_version": "1.2", "features": FEATURES})
+        await request(observer_stream, observer, "hello", "hello",
+                      {"protocol_version": "1.2", "role": "observer", "features": ["serve_observers", "ping"]})
+        await send(reader_stream, writer, "slow-detail", "telemetry_session_detail", {"session_id": "a" * 32})
+        assert await asyncio.to_thread(entered.wait, 5), "slow session_detail read did not start"
+        await send(observer_stream, observer, "ping", "ping")
+
+        pong = await read(observer_stream)
+        release.set()
+        slow = await read(reader_stream)
+
+        assert pong["result"] == {"pong": True}
+        assert released == [True], "ping waited for telemetry_session_detail: the read ran on the event loop"
+        assert slow["id"] == "slow-detail"
     finally:
         release.set()
         await close_serve(server, writer, observer)
