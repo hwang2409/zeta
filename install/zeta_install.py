@@ -768,15 +768,15 @@ def publish_file(fd, name, data):
             os.unlink(temp, dir_fd=fd)
 
 
-def link_at(fd):
-    st = None if fd is None else lookup(fd, 'zeta')
+def link_at(fd, name='zeta'):
+    st = None if fd is None else lookup(fd, name)
     if st is None:
         return None, False
     if not stat.S_ISLNK(st.st_mode) or st.st_uid != UID:
         return None, True
-    target = os.readlink('zeta', dir_fd=fd)
-    after = lookup(fd, 'zeta')
-    require(after is not None and identity(st) == identity(after), 'zeta link changed')
+    target = os.readlink(name, dir_fd=fd)
+    after = lookup(fd, name)
+    require(after is not None and identity(st) == identity(after), f'{name} link changed')
     return target, True
 
 
@@ -954,7 +954,7 @@ def warn(message):
     print(f'zeta installer: {message}', file=sys.stderr)
 
 
-def sweep(releases, cache_releases, current, cache_tuple, I, B):
+def sweep(releases, cache_releases, current, cache_tuple, I, B, paths):
     try:
         for fd in (releases, cache_releases):
             if fd is not None:
@@ -965,11 +965,17 @@ def sweep(releases, cache_releases, current, cache_tuple, I, B):
         for fd, pattern in ((cache_tuple, r'\.archive\.new-'), (I, r'\.receipt\.new-'), (B, r'\.zeta\.new-')):
             if fd is not None:
                 for name in os.listdir(fd):
-                    if matches(pattern + NONCE, name):
+                    if not matches(pattern + NONCE, name):
+                        continue
+                    if fd == B:
+                        # Match the exact installer target even if its release was already pruned.
+                        target, _ = link_at(fd, name)
+                        owned = paths.link_release(target) is not None
+                    else:
                         st = lookup(fd, name)
-                        # Shared bin temps are owned only if they point into the fixed namespace.
-                        if st is not None and st.st_uid == UID and fd != B and stat.S_ISREG(st.st_mode):
-                            os.unlink(name, dir_fd=fd)
+                        owned = st is not None and st.st_uid == UID and stat.S_ISREG(st.st_mode)
+                    if owned:
+                        os.unlink(name, dir_fd=fd)
                 os.fsync(fd)
     except (OSError, Refusal) as exc:
         warn(f'could not finish sweep: {exc}')
@@ -1025,12 +1031,10 @@ def activate(releases, I, B, release, record, old_target, old_bytes):
                 else:
                     publish_file(I, RECEIPT, old_bytes)
             switch_link(B, old_target)
+            # Until the rollback is durable, a crash can still expose the new link.
+            os.fsync(B)
         except (OSError, Refusal) as rollback:
             raise Refusal(9, f'activation not committed: {exc}; rollback failed: {rollback}; rerun {release.url}') from rollback
-        try:
-            os.fsync(B)
-        except OSError as sync_error:
-            warn(f'rollback link restored but directory flush failed: {sync_error}')
         cleanup_release(releases, release.id)
         raise Refusal(8, f'activation rolled back: {exc}') from exc
 
@@ -1075,7 +1079,7 @@ def install(fds, paths, release, source, scratch):
             activate(releases, I, B, release, record, target if live else None, old_bytes)
         with (directory(C, 'releases') as cache_releases,
               walk(cache_releases, (release.id, release.tuple)) as current):
-            sweep(releases, cache_releases, release.id, current, I, B)
+            sweep(releases, cache_releases, release.id, current, I, B, paths)
 
 
 def run(home, operation, release, source, scratch):

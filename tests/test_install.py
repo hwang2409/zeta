@@ -28,6 +28,7 @@ from scripts.release import build_release, sync_install_docs
 from tests.support.http_servers import LoopbackHTTPServer
 from tests.support.owned import hang_guard
 from tests.test_release_build import generated_inputs
+from zeta.cli.main import build_parser
 
 pytestmark = pytest.mark.platform
 ROOT = Path(__file__).resolve().parents[1]
@@ -135,7 +136,33 @@ def loopback(tmp_path, monkeypatch):
 
 def test_docs_sync():
     readme = (ROOT / 'README.md').read_text()
-    assert readme.split(sync_install_docs.START)[1].split(sync_install_docs.END)[0] == sync_install_docs.section()
+    section = readme.split(sync_install_docs.START)[1].split(sync_install_docs.END)[0]
+    assert section == sync_install_docs.section()
+    commands = [snippet for snippet in section.split('`') if snippet.startswith('zeta login ')]
+    assert commands == ['zeta login anthropic --account default', 'zeta login codex --account default']
+    parser = build_parser()
+    for provider, command in zip(('anthropic', 'codex'), commands, strict=True):
+        args = parser.parse_args(shlex.split(command)[1:])
+        assert (args.command, args.provider, args.account) == ('login', provider, 'default')
+
+
+@pytest.mark.parametrize('target_kind', ['owned', 'foreign', 'traversal'])
+def test_sweep_only_removes_owned_bin_temp_link(host, loopback, target_kind):
+    dist, index = loopback('first')
+    owned = host.paths.target('0.0.0-g' + '0' * 12)
+    foreign = host.xdg / 'sentinel'
+    target = {'owned': owned, 'foreign': str(foreign),
+              'traversal': f'{host.paths.release(index["release_id"])}/../../foreign'}[target_kind]
+    temp = private(host.B) / ('.zeta.new-' + '0' * 32)
+    temp.symlink_to(target)
+    assert not Path(owned).exists()  # The abandoned release may already have been pruned.
+    host.shell(dist / 'install.sh')
+    if target_kind == 'owned':
+        assert not temp.is_symlink()
+    else:
+        assert os.readlink(temp) == target
+    assert foreign.read_text() == 'keep'
+    assert host.L.readlink() == Path(host.paths.target(index['release_id']))
 
 
 def test_I1_I2_I3_I4_I29_I32_I36_I40_I41_loopback(host, loopback, tmp_path):
@@ -304,8 +331,9 @@ def test_I10_I39_archive_rejects_before_activation(host, request_release, case):
     assert not (host.I / 'out').exists() and host.selected()[1]['intent'] is None
 
 
-@pytest.mark.parametrize(('stage', 'code'), [('python', 7), ('tool', 7), ('verify', 7), ('link', 7), ('receipt', 8), ('rollback', 9)])
-def test_I11_to_I17_activation_faults(host, loopback, monkeypatch, stage, code):
+@pytest.mark.parametrize(('stage', 'code'), [('python', 7), ('tool', 7), ('verify', 7), ('link', 7),
+                                             ('receipt', 8), ('rollback', 9), ('rollback_fsync', 9)])
+def test_I11_to_I17_activation_faults(host, loopback, monkeypatch, capsys, stage, code):
     first, _ = loopback('first')
     host.shell(first / 'install.sh')
     before = host.L.readlink(), (host.I / 'receipt').read_bytes()
@@ -323,6 +351,8 @@ def test_I11_to_I17_activation_faults(host, loopback, monkeypatch, stage, code):
         actual_run = subprocess.run
         actual_link = engine.switch_link
         actual_publish = engine.publish_file
+        actual_fsync = os.fsync
+        restored_fd = None
 
         def fail(command, *args, **kwargs):
             if stage in ('python', 'tool') and command[1] == stage or stage == 'verify' and command[1] == '-I':
@@ -330,25 +360,42 @@ def test_I11_to_I17_activation_faults(host, loopback, monkeypatch, stage, code):
             return actual_run(command, *args, **kwargs)
 
         def link(fd, target):
+            nonlocal restored_fd
             if stage == 'link' or stage == 'rollback' and target == str(before[0]):
                 raise OSError(errno.EIO, 'link fault')
             actual_link(fd, target)
+            if stage == 'rollback_fsync' and target == str(before[0]):
+                restored_fd = fd
 
         def receipt(fd, name, data):
-            if name == 'receipt' and stage in ('receipt', 'rollback'):
+            if name == 'receipt' and stage in ('receipt', 'rollback', 'rollback_fsync'):
                 raise OSError(errno.EIO, 'receipt fault')
             actual_publish(fd, name, data)
+
+        def fsync(fd):
+            if fd == restored_fd:
+                raise OSError(errno.EIO, 'rollback bin fsync fault')
+            actual_fsync(fd)
 
         fault.setattr(engine.subprocess, 'run', fail)
         fault.setattr(engine, 'switch_link', link)
         fault.setattr(engine, 'publish_file', receipt)
+        fault.setattr(engine.os, 'fsync', fsync)
         assert run_engine(host, digest) == code
     second_dir = Path(host.paths.release(index['release_id']))
     assert (host.I / 'receipt').read_bytes() == before[1]
     if code != 9:
         assert host.L.readlink() == before[0] and not second_dir.exists()
     else:
-        assert host.L.readlink() == Path(host.paths.target(index['release_id']))
+        recovery_url = f'{index["public_base_url"]}/releases/{index["release_id"]}/install.sh'
+        assert f'rerun {recovery_url}' in capsys.readouterr().err
+        new_target = Path(host.paths.target(index['release_id']))
+        if stage == 'rollback_fsync':
+            assert host.L.readlink() == before[0]
+            # Model a crash that loses the unflushed restoration of the old link.
+            host.L.unlink()
+            host.L.symlink_to(new_target)
+        assert host.L.readlink() == new_target and host.L.is_file()
         complete = (second_dir / '.complete').stat().st_ino
         host.shell(dist / 'install.sh', 'repair')
         assert (second_dir / '.complete').stat().st_ino == complete

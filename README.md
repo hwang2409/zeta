@@ -31,6 +31,6 @@ same lock, `~/.zeta-installer.lock`, and wait up to 300 seconds.
 Run `sh install.sh uninstall` to remove the install and its cache. It keeps
 shared directories, the lock, and all zeta accounts, credentials, and sessions.
 
-Then log in with `zeta login --provider anthropic` or
-`zeta login --provider openai`.
+Then log in with `zeta login anthropic --account default` or
+`zeta login codex --account default`.
 <!-- END GENERATED INSTALL -->
