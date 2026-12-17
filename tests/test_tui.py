@@ -70,6 +70,7 @@ import zeta.providers.login as provider_login_module
 import zeta.tui.app as tui_app_module
 import zeta.tui.runtime.prompt as prompt_runtime_module
 import zeta.tui.slash_handlers as slash_handlers_module
+from tests.support.account_homes import build_account_home
 from tests.support.account_processes import hold_provider_login_lock
 from tests.support.branch_reads import (
     branch_entries,
@@ -278,6 +279,12 @@ def _fixed_terminal_env(home: Path) -> dict[str, str]:
         ),
     )
     return env
+
+
+def _scripted_terminal_env(home: Path) -> dict[str, str]:
+    account = (AccountId("codex", "default"),)
+    build_account_home(home, account, available=account, defaults=account)
+    return _fixed_terminal_env(home)
 
 
 def _force_terminal_env(monkeypatch: pytest.MonkeyPatch, home: Path) -> None:
@@ -9537,7 +9544,7 @@ async def test_modify_other_keys_is_on_only_while_zeta_owns_the_terminal() -> No
 
 def test_main_exits_on_ctrl_d_at_empty_prompt(tmp_path: Path) -> None:
     with open_pty() as (master_fd, slave_fd):
-        env = _fixed_terminal_env(tmp_path / "zeta-home")
+        env = _scripted_terminal_env(tmp_path / "zeta-home")
         process = subprocess.Popen(
             [
                 sys.executable,
@@ -9578,7 +9585,7 @@ def test_main_pty_emits_vim_cursor_shapes_and_resets_on_toggle(
     tmp_path: Path,
 ) -> None:
     master_fd, slave_fd = pty.openpty()
-    env = _fixed_terminal_env(tmp_path / "zeta-home")
+    env = _scripted_terminal_env(tmp_path / "zeta-home")
     process = subprocess.Popen(
         [
             sys.executable,
@@ -9630,7 +9637,7 @@ def test_main_pty_normal_command_then_queued_enter_submits(
     tmp_path: Path,
 ) -> None:
     with open_pty() as (master_fd, slave_fd):
-        env = _fixed_terminal_env(tmp_path / "zeta-home")
+        env = _scripted_terminal_env(tmp_path / "zeta-home")
         process = subprocess.Popen(
             [
                 sys.executable,
@@ -12712,7 +12719,7 @@ def test_full_screen_pty_keeps_padded_margins_clean(
     session = f"zeta-pty-{uuid.uuid4().hex[:10]}"
     socket_dir = Path(tempfile.mkdtemp(prefix="zeta-tmux-", dir="/tmp"))
     socket = socket_dir / "sock"
-    env = _fixed_terminal_env(tmp_path / "zeta-home")
+    env = _scripted_terminal_env(tmp_path / "zeta-home")
 
     def cleanup() -> None:
         subprocess.run(["tmux", "-S", str(socket), "kill-server"], check=False)

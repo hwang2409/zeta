@@ -9,10 +9,12 @@ from pathlib import Path
 import httpx
 import pytest
 
+from tests.support.account_homes import build_account_home
 from tests.support.branch_reads import branch_messages
 from tests.support.completion import ManualDeadlineClock, completion_control
 from tests.support.fake_backend import FakeBackend
 from tests.support.owned import await_or_fail
+from zeta.accounts import AccountId
 from zeta.agent.durable import durable_message
 from zeta.config.settings import load_settings, resolve
 from zeta.core.project_context import ProjectContext
@@ -1135,6 +1137,8 @@ async def test_ollama_model_recovery_keeps_loop_responsive(
     else:
         # A serve model switch needs a fallback model from Claude or Codex.
         start_model = "gpt-5.6-luna"
+        account = (AccountId("codex", "default"),)
+        await asyncio.to_thread(build_account_home, home, account, available=account, defaults=account)
         runtime = ServerRuntime(home, cwd=tmp_path, provider="codex")
         await runtime.create_session(provider="codex", model=start_model)
         loop = runtime.loop
@@ -1294,6 +1298,8 @@ async def test_server_switch_to_ollama_caps_persisted_assembler_and_transport(
 
     monkeypatch.setattr(server_runtime, "default_backend", default_backend)
     monkeypatch.delenv("ZETA_OLLAMA_BASE_URL", raising=False)
+    account = (AccountId("anthropic", "default"),)
+    await asyncio.to_thread(build_account_home, home, account, available=account, defaults=account)
     runtime = ServerRuntime(home, cwd=project, provider="claude")
     try:
         await runtime.create_session(
