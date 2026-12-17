@@ -107,6 +107,7 @@ def main() -> int:
                 env = {k: v for k, v in os.environ.items() if not is_credential_name(k)}
                 env.update(
                     ZETA_HOME=str(home), ZETA_ACCOUNT_HOME=str(home),
+                    ZETA_REPLAY_SOURCE_HOME=str(source),
                     CODEX_HOME=str(home / "no-codex"), CLAUDE_CONFIG_DIR=str(home / "no-claude"),
                     **{REPLAY_RUN_ID_ENV: run_id},
                 )
