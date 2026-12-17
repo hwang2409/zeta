@@ -193,7 +193,8 @@ def storage_ok(samples, idle, captures, size):
     return (bool(samples) and all(row["canary_free"] and row["generation"] == idle["generation"] for row in [*samples, idle])
             and all(idle[field] == 0 for field in ("spool_bytes", "file_count", "tracked_fd_count", "raw_credits", "reserved", "active_streams"))
             and idle["raw_high"] <= 32 and idle["reserved_high"] <= 2 * size
-            and (not captures or idle["raw_high"] == 16 * len(captures) and idle["reserved_high"] == 2 * size))
+            # Upload credits are held only while a body uploads; the reservation is held to the terminal.
+            and (not captures or 16 <= idle["raw_high"] <= 16 * len(captures) and idle["reserved_high"] == 2 * size))
 
 
 def drain_controls(home):
