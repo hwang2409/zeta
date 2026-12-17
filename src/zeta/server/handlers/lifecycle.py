@@ -4,21 +4,38 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import os
 import re
 from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager, contextmanager
 from dataclasses import asdict, dataclass
 from typing import TYPE_CHECKING, Any
 
+from ...config import home_settings
 from ...config.home_settings import HomeSettingsError
 from ...core.session_execution import SessionOwnedError
-from ...core.session_files import SessionIdAmbiguousError, SessionNotFoundError
+from ...core.session_files import (
+    SessionError,
+    SessionIdAmbiguousError,
+    SessionNotFoundError,
+)
+from ...core.session_operation import (
+    OperationIdentity,
+    SessionGenerationChangedError,
+    SessionOperationCollisionError,
+    SessionOperationConflictError,
+    SessionOperationSettingsTooLargeError,
+)
+from ...core.session_operation.transaction import OpenedOperationSession
+from ...core.session_publication import SessionPublicationInProgressError
 from ...core.session_tree_budget import (
     BudgetConflict,
     BudgetEnableBusy,
     BudgetError,
     BudgetLimits,
 )
+from ...core.store import TranscriptLoadError
+from ...core.thread_call import run_must_complete_thread_call
 from ...mcp.config import (
     MCPServerConfig,
     home_config_path,
@@ -32,13 +49,20 @@ from .. import control as control_module
 from .. import model_selection
 from ..host_commands import SessionHostCommands
 from ..protocol import MAX_FRAME_BYTES, ErrorDescriptor, ProtocolError
-from ..session_visibility import ListedSessions, list_scope, require_stored_visible
+from ..session_visibility import (
+    ListedSessions,
+    list_scope,
+    read_scope,
+    require_stored_visible,
+    require_visible,
+)
 from . import validation
 from .resources.home_settings import home_settings_error
 
 if TYPE_CHECKING:
     from pathlib import Path
 
+    from ...config.settings import ResolvedConfig
     from ...runtime.loop import AgentLoop
     from ..session_controllers import SessionController, SessionUse
 
@@ -197,6 +221,8 @@ async def _budget_projection(self, controller: SessionUse | SessionController) -
 
 
 async def new_session(self, params: dict[str, Any], controller: SessionUse) -> dict[str, object]:
+    if "operation_id" in params:
+        return await controller.run(_operation_new_session(self, params, controller))
     return await _setup(self, _new_session, params, controller)
 
 
@@ -222,6 +248,103 @@ async def _setup(self, body: Any, params: dict[str, Any], controller: SessionUse
                 raise ProtocolError(ErrorDescriptor.INTERNAL_ERROR, "session tree budget unavailable") from None
 
     return await controller.run(setup())
+
+
+def _operation_busy() -> ProtocolError:
+    descriptor = ErrorDescriptor.NEW_SESSION_OPERATION_IN_PROGRESS
+    return ProtocolError(descriptor, descriptor.meaning, {"retryable": True})
+
+
+def _require_operation_utf8(value: object) -> None:
+    # Iterative to stay within the frame parser's nesting allowance.
+    pending = [value]
+    while pending:
+        item = pending.pop()
+        if isinstance(item, str):
+            item.encode("utf-8")
+        elif isinstance(item, dict):
+            pending.extend(item.keys())
+            pending.extend(item.values())
+        elif isinstance(item, list):
+            pending.extend(item)
+
+
+async def _operation_new_session(self, params, controller) -> dict[str, object]:
+    validation.require_feature(self, "idempotent_new_session_v1", "operation_id")
+    limits = _budget_limits(self, params)
+    for field, feature in (("mcp_bindings", "session_mcp_bindings"), ("host_commands", "session_host_commands")):
+        if field in params:
+            validation.require_feature(self, feature, field)
+    if "cwd" in params:
+        validation.require_feature(self, "session_cwd", "cwd")
+        if not os.path.isabs(validation.required_string(params, "cwd")) or "\0" in params["cwd"]:
+            raise ProtocolError(ErrorDescriptor.INVALID_PARAMS, "cwd must be an absolute directory path")
+    mode = validation.optional_string(params, "approval_mode")
+    if mode is not None:
+        validation.require_feature(self, "new_session_settings", "approval_mode")
+        model_selection.validate(validation.required_string(params, "model"), mode)
+    try:
+        _require_operation_utf8(params)
+        identity = OperationIdentity.from_wire(params["operation_id"], params)
+    except ValueError:
+        raise ProtocolError(ErrorDescriptor.INVALID_PARAMS, "invalid session operation request") from None
+
+    runtime = controller.runtime
+    record = self.server.controllers.resident(identity.session_id)
+    resident = record.runtime.opened if record is not None and not record.control.unhealthy() else None
+
+    prepared_config = None
+
+    def prepare():
+        nonlocal prepared_config
+        try:
+            approval = validation.approval_mode(runtime, params)
+            cwd = validation.directory(params, "cwd") if "cwd" in params else runtime.cwd.resolve(strict=True)
+            settings = home_settings.get(runtime.home)
+            if settings["settings_malformed"]:
+                raise HomeSettingsError("settings_malformed")
+            prepared, prepared_config = runtime.prepare_operation_settings(
+                cwd=cwd, provider=params.get("provider"), model=params.get("model"),
+                approval_mode=approval, budget_limits=limits, home_yolo=settings["home_yolo"],
+            )
+            return prepared
+        except HomeSettingsError as exc:
+            raise home_settings_error(exc) from None
+        except (ProtocolError, OSError, ValueError):
+            raise ProtocolError(ErrorDescriptor.INVALID_PARAMS, "invalid initial session settings") from None
+
+    try:
+        operation = await runtime.manager.create_or_recover_operation(
+            params["operation_id"], params, prepare=prepare, resident=resident,
+        )
+    except SessionOperationConflictError:
+        descriptor = ErrorDescriptor.NEW_SESSION_OPERATION_CONFLICT
+        raise ProtocolError(descriptor, descriptor.meaning) from None
+    except SessionOperationCollisionError:
+        descriptor = ErrorDescriptor.NEW_SESSION_OPERATION_COLLISION
+        raise ProtocolError(descriptor, descriptor.meaning) from None
+    except SessionOperationSettingsTooLargeError:
+        descriptor = ErrorDescriptor.NEW_SESSION_OPERATION_SETTINGS_TOO_LARGE
+        raise ProtocolError(descriptor, descriptor.meaning) from None
+    except (SessionPublicationInProgressError, SessionGenerationChangedError):
+        raise _operation_busy() from None
+    except SessionOwnedError as exc:
+        raise session_owned_protocol_error(exc) from None
+    except (SessionError, TranscriptLoadError, OSError, ValueError):
+        raise ProtocolError(ErrorDescriptor.INTERNAL_ERROR, "session operation storage unavailable") from None
+
+    try:
+        with controller.control.hold_wake_start():
+            result = await _resume_target(
+                self, params, controller, operation=operation,
+                prepared_config=None if operation.duplicate else prepared_config,
+            )
+        return {**result, "duplicate": operation.duplicate}
+    except SessionGenerationChangedError:
+        raise _operation_busy() from None
+    finally:
+        if operation.owns_store:
+            await run_must_complete_thread_call(operation.close)
 
 
 async def _new_session(
@@ -321,22 +444,46 @@ async def _resume(
     self, params: dict[str, Any], controller: SessionUse | SessionController
 ) -> dict[str, object]:
     limits = _budget_limits(self, params)
+    return await _resume_target(self, params, controller, limits=limits)
+
+
+def _require_operation_target(operation, record) -> None:
+    if operation is not None and (
+        record is None or (opened := record.runtime.opened) is None or not operation.matches(opened)
+    ):
+        raise _operation_busy()
+
+
+async def _resume_target(
+    self, params, controller, *, limits=None,
+    operation: OpenedOperationSession | None = None,
+    prepared_config: ResolvedConfig | None = None,
+) -> dict[str, object]:
     resident = None
     try:
         state = controller.runtime.state
         previous_session_id = state.metadata.session_id if state is not None else None
         commands = host_commands(self, params)
         park = "session_park" in self.features
-        session_id, exempt = await _resolve_session_id(self, params, controller)
         bindings = None
-        if "mcp_bindings" in params:
+        if operation is None:
+            session_id, exempt = await _resolve_session_id(self, params, controller)
+        else:
+            session_id = operation.generation.session_id
+            exempt = self.server.controllers.resident(session_id) is not None
+            if operation.duplicate and not exempt:
+                await _require_operation_visible(controller, operation)
+        if operation is not None:
+            stored = operation.opened.metadata
+        elif "mcp_bindings" in params:
             stored = await asyncio.to_thread(controller.runtime.manager.read_metadata, session_id)
+        if "mcp_bindings" in params:
             bindings = await mcp_bindings(self, params, controller, stored.cwd)
         if self.server.controllers.controller_mode == "multi":
-            resident = await _multi_resident(self, params, session_id, controller)
+            resident = await _multi_resident(self, params, session_id, controller, operation=operation)
         else:
             attached, park = await _resume_live_or_parked(
-                self, session_id, bindings, commands, park, controller, limits=limits
+                self, session_id, bindings, commands, park, controller, limits=limits, operation=operation,
             )
             if attached is not None:
                 return attached
@@ -346,22 +493,24 @@ async def _resume(
     if resident is not None:
         return await _resume_resident(self, session_id, resident, bindings, commands, controller, limits=limits)
     return await _resume_reopen(
-        self, params, session_id, bindings, commands, park, previous_session_id, controller,
-        exempt=exempt, limits=limits,
+        self, session_id, bindings, commands, park, previous_session_id, controller,
+        exempt=exempt, limits=limits, operation=operation, prepared_config=prepared_config,
     )
 
 
 async def _multi_resident(
-    self, params: dict[str, Any], session_id: str, controller: SessionUse | SessionController
+    self, params: dict[str, Any], session_id: str, controller: SessionUse | SessionController,
+    *, operation: OpenedOperationSession | None = None,
 ) -> SessionController | None:
     """Return the healthy resident record a multi resume takes in place (one
     record per session id); retire an unhealthy one so the resume reopens it."""
     controllers = self.server.controllers
     await controllers.wait_closed(session_id)
-    exact_attach = "resume_attach" in self.features and params["session_id"] == session_id
+    exact_attach = "resume_attach" in self.features and (operation is not None or params["session_id"] == session_id)
     resident = controllers.acquisition_target(self, session_id, reconnect=exact_attach)
     if resident is None:
         return None
+    _require_operation_target(operation, resident)
     if resident.control.unhealthy():
         controllers.require_lifecycle_idle(resident)
         if resident.control is not controller.control and controllers.owner_of(resident) in (None, self):
@@ -432,9 +581,15 @@ async def _configure_resident_budget(control, limits: BudgetLimits) -> None:
                 await control.runtime.loop.configure_session_tree_budget(limits, busy=control.holds_work)
 
 
+async def _require_operation_visible(controller, operation: OpenedOperationSession) -> None:
+    runtime = controller.runtime
+    await asyncio.to_thread(
+        require_visible, read_scope(runtime), runtime.manager.project_registry, operation.opened.metadata,
+    )
+
+
 async def _resume_reopen(
     self,
-    params: dict[str, Any],
     session_id: str,
     bindings: tuple[dict[str, dict[str, str]], dict[str, MCPServerConfig]] | None,
     commands: SessionHostCommands,
@@ -444,6 +599,8 @@ async def _resume_reopen(
     *,
     exempt: bool = False,
     limits: BudgetLimits | None = None,
+    operation: OpenedOperationSession | None = None,
+    prepared_config: ResolvedConfig | None = None,
 ) -> dict[str, object]:
     """Open the session from disk, in place or in a new pair. ``exempt``: it passed
     visibility only as resident; if it is no longer resident (its grace ended, or its
@@ -454,7 +611,18 @@ async def _resume_reopen(
         await self.server.controllers.wait_closed(session_id)
         if self.server.controllers.resident(session_id) is None:
             # before the swap, so a refusal still changes nothing
-            await require_stored_visible(controller.runtime, session_id)
+            if operation is None:
+                await require_stored_visible(controller.runtime, session_id)
+            else:
+                await _require_operation_visible(controller, operation)
+    if operation is not None:
+        current = controller.runtime.opened
+        if current is not None and current.metadata.session_id == session_id:
+            _require_operation_target(operation, controller)
+        if not operation.owns_store and (
+            current is None or current.store is not operation.opened.store or controller.control.unhealthy()
+        ):
+            raise _operation_busy()
     if limits is not None and controller.runtime.loop is not None and controller.runtime.session_id == session_id:
         await _configure_resident_budget(controller.control, limits)
     try:
@@ -476,10 +644,22 @@ async def _resume_reopen(
                 # defensive: the lease would not refuse this reopen (a lease held in this
                 # process is shared), so a record that left residency during the awaits
                 # above is checked as stored once more
-                await require_stored_visible(controller.runtime, session_id)
+                if operation is None:
+                    await require_stored_visible(controller.runtime, session_id)
+                else:
+                    await _require_operation_visible(controller, operation)
             runtime = (incoming.control if incoming is not None else controller.control).runtime
             budget_kwargs = {"budget_limits": limits} if limits is not None else {}
-            if unhealthy_same_session:
+            if operation is not None:
+                try:
+                    await runtime.resume_operation(
+                        operation, force=unhealthy_same_session, prepared_config=prepared_config,
+                    )
+                except OrphanedToolProcessError:
+                    raise ProtocolError(ErrorDescriptor.OPERATION_BUSY, "orphaned tool process", {
+                        "reason": "orphaned_tool_process",
+                    }) from None
+            elif unhealthy_same_session:
                 try:
                     await runtime.resume_session(session_id, force=True, **budget_kwargs)
                 except OrphanedToolProcessError as exc:
@@ -566,6 +746,7 @@ async def _resume_live_or_parked(
     park: bool,
     controller: SessionUse | SessionController,
     *, limits: BudgetLimits | None = None,
+    operation: OpenedOperationSession | None = None,
 ) -> tuple[dict[str, object] | None, bool]:
     """Attach to the open session's busy turn or to a parked pair and return the
     result; else return None and whether the reopen takes a new pair."""
@@ -585,9 +766,11 @@ async def _resume_live_or_parked(
         and not control._session_swap_active
         and not control.unhealthy()
     ):
+        _require_operation_target(operation, controller)
         return await _attach_live_turn(self, bindings, candidate, controller=controller, limits=limits), park
     parked = parking.get(session_id)
     if park and parked is not None:
+        _require_operation_target(operation, parked)
         if not parked.control.unhealthy():
             return await _attach_live_turn(self, bindings, candidate, parked=parked, controller=controller, limits=limits), park
         # as for the open session: close it (its turn ends disconnect), reopen from disk

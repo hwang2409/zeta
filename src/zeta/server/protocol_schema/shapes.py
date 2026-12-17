@@ -368,6 +368,7 @@ EVENT_PARAMS: dict[str, dict[str, object]] = {
 # error data fields beyond ``code``, keyed by ErrorDescriptor name: (always sent, sometimes sent)
 _RETRYABLE: tuple[dict[str, object], dict[str, object]] = ({}, {"retryable": BOOLEAN})
 ERROR_DATA_FIELDS: dict[str, tuple[dict[str, object], dict[str, object]]] = {
+    "NEW_SESSION_OPERATION_IN_PROGRESS": ({"retryable": {"const": True}}, {}),
     "NOTIFICATION_CONTEXT_INVALID": ({"reason": _enum("keys", "work", "correlation_key", "context", "depth", "count", "ttl")}, {}),
     "NOTIFICATION_CONTEXT_TOO_LARGE": ({"limit_bytes": {"const": 16_384}, "bytes": INTEGER}, {}),
     "NOTIFICATION_CONTEXT_WORK_NOT_FOUND": ({"work": _object({"kind": _enum("child_run", "background_task"), "id": STRING})}, {}),

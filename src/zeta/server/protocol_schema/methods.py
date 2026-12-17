@@ -389,6 +389,13 @@ _SESSION_RESULT = _object({"session": _ref("SessionMetadata")}, {"attached": {"c
 _BUDGET_RESULT = _object({"session": _ref("SessionMetadata")}, {
     "attached": {"const": "live_turn"}, "session_tree_budget": _ref("SessionTreeBudget"),
 })
+_OPERATION_RESULT = {
+    **_BUDGET_RESULT,
+    "required": [*_BUDGET_RESULT["required"], "duplicate"],
+    "properties": {**_BUDGET_RESULT["properties"], "duplicate": BOOLEAN},
+    "additionalProperties": False,
+}
+_OPERATION_ID = {**_TEXT, "maxLength": 128, "description": "At most 128 strict UTF-8 bytes."}
 _SESSION_START = _object(optional={
     "session_tree_budget": _ref("SessionTreeBudgetLimits"),
     "mcp_bindings": _array(OBJECT), "host_commands": _array(OBJECT),
@@ -421,9 +428,9 @@ _SESSION = {
     "new_session": (
         {**_SESSION_START, "properties": {
             **_SESSION_START["properties"], "provider": _nullable(_TEXT), "model": _nullable(_TEXT), "cwd": _TEXT,
-            "approval_mode": _nullable(_TEXT),
+            "approval_mode": _nullable(_TEXT), "operation_id": _OPERATION_ID,
         }},
-        _BUDGET_RESULT,
+        {"oneOf": [{**_BUDGET_RESULT, "not": {"required": ["duplicate"]}}, _OPERATION_RESULT]},
     ),
     "resume": ({**_SESSION_START, "required": ["session_id"], "properties": {
         **_SESSION_START["properties"], **_SESSION_ID,

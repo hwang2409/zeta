@@ -2442,7 +2442,9 @@ def test_operation_artifact_follows_session_into_retention(tmp_path):
     manager = SessionManager(home)
 
     def prepare():
-        return InitialSessionSettings("claude", "sonnet", str(tmp_path), "ask")
+        from zeta.core.session_operation.transaction import PreparedInitialSession
+
+        return PreparedInitialSession(InitialSessionSettings("claude", "sonnet", str(tmp_path), "ask"))
 
     operation = asyncio.run(manager.create_or_recover_operation("retention", {}, prepare=prepare))
     ident = operation.generation.session_id

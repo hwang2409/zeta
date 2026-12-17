@@ -23,6 +23,7 @@ from ..session_publication import run_owned_publication_transaction
 from ..session_tree_budget import SessionTreeBudget
 from . import (
     OPERATION_FILE,
+    InitialSessionSettings,
     OperationArtifact,
     SessionGeneration,
     SessionGenerationChangedError,
@@ -40,14 +41,43 @@ GENERATION_RECLASSIFY_LIMIT = 3
 
 
 @dataclass(frozen=True, slots=True)
+class PreparedInitialSession:
+    """Initial artifact values plus ordinary metadata for the winning create only."""
+
+    settings: InitialSessionSettings
+    project_id: str | None = None
+    tool_allow: tuple[str, ...] | None = None
+    tool_deny: tuple[str, ...] = ()
+    tool_allow_layers: tuple[tuple[str, ...], ...] = ()
+    compaction_budget: int = 200_000
+    budget_pinned: bool = False
+
+
+@dataclass(slots=True)
 class OpenedOperationSession:
     opened: OpenedSession
     generation: SessionGeneration
     duplicate: bool
     _owned: bool
 
+    def take_opened(self) -> OpenedSession:
+        """Transfer the pinned store to runtime composition, never a borrowed store."""
+        if not self._owned:
+            raise SessionGenerationChangedError("session operation generation changed; retry")
+        self._owned = False
+        return self.opened
+
+    @property
+    def owns_store(self) -> bool:
+        return self._owned
+
+    def matches(self, opened: OpenedSession) -> bool:
+        store = opened.store
+        return store.directory_fd >= 0 and store.directory_identity == self.generation.directory
+
     def close(self) -> None:
         if self._owned:
+            self._owned = False
             self.opened.store.close()
 
 
@@ -148,20 +178,35 @@ async def create_or_recover(manager, identity, prepare, resident):
                         raise SessionOperationCollisionError("session ID belongs to another generation")
                     if artifact.identity != identity:
                         raise SessionOperationConflictError("session operation request differs")
-                    borrowed = resident is not None and resident.store.directory_fd >= 0 and os.path.samestat(
-                        os.fstat(resident.store.directory_fd), os.fstat(fd),
+                    borrowed = (
+                        resident is not None and resident.store.directory_fd >= 0
+                        and resident.store.directory_identity == generation.directory
                     )
-                    if borrowed:
+                    if borrowed and artifact.state == "complete":
+                        # Use the transaction's own descriptor for proof: the
+                        # resident may finish retiring during this worker call.
+                        with session_root(manager.sessions_dir) as root_fd:
+                            os.fsync(root_fd)
+                        os.fsync(fd)
+                        prove(manager, session_id, fd, generation)
+                        if resident.store.directory_fd >= 0:
+                            return OpenedOperationSession(resident, generation, True, False)
+                    if borrowed and artifact.state == "pending":
                         opened, generation = finalize(manager, resident, generation)
                     else:
+                        borrowed = False
                         opened, generation = manager._open_published(session_id, fd, authority, generation)
                     return OpenedOperationSession(opened, generation, True, not borrowed)
         if prepared is None:
             return None
-        artifact, pending = prepared
+        creation, artifact, pending = prepared
         settings = artifact.settings
         opened = manager.create(
             provider=settings.provider, model=settings.model, cwd=settings.cwd,
+            project_id=creation.project_id, auto_project=False,
+            tool_allow=creation.tool_allow, tool_deny=creation.tool_deny,
+            tool_allow_layers=creation.tool_allow_layers, compaction_budget=creation.compaction_budget,
+            budget_pinned=creation.budget_pinned,
             _session_id=session_id, _publication_attempt=attempt, _pending_operation=pending,
         )
         try:
@@ -190,13 +235,13 @@ async def create_or_recover(manager, identity, prepare, resident):
         return result
     error = None
     try:
-        settings = await asyncio.to_thread(prepare)
-        artifact = OperationArtifact(identity, settings, "pending")
+        creation = await asyncio.to_thread(prepare)
+        artifact = OperationArtifact(identity, creation.settings, "pending")
         pending = artifact.encode()
         # The complete literal occupies one extra byte; reserve it before mutation.
         replace(artifact, state="complete").encode()
         _decode_operation(pending)
-        prepared = artifact, pending
+        prepared = creation, artifact, pending
     except Exception as exc:  # noqa: BLE001 - only re-raise if the durable path is still absent
         error = exc
     result = await classify()

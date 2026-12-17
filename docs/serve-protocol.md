@@ -900,6 +900,51 @@ not know it cannot silently ignore it. When enforcement is on, the presence
 of `approval_mode` is rejected with `-32602` even when negotiated; callers
 can still send `model` alone.
 
+#### Recovering an uncertain `new_session` reply
+
+Request `idempotent_new_session_v1` in `hello.features` on protocol 1.1 or
+1.2. The server echoes it only when the home enables the operation format
+(development writer epoch 24). A call without `operation_id` has the legacy
+behavior and result, even when the feature is negotiated.
+
+With the feature, `new_session.params.operation_id` accepts an opaque,
+client-generated string of 1–128 strict UTF-8 bytes. Use a fresh non-secret
+key for each intended session, and reuse it after cancellation, disconnect,
+or an unknown outcome. An exact retry, including after a server restart,
+returns the same session ID. The result adds only `duplicate`: `false`
+when this call created the durable session, `true` when it recovered an
+existing one. The existing optional `attached: "live_turn"` means the call
+joined a still-live turn; `attached` is never a boolean.
+
+The server compares the original wire values of `provider`, `model`, `cwd`,
+`approval_mode`, and `session_tree_budget`. Omission and explicit `null`
+are distinct on fields that accept `null`. A retry does not resolve initial
+defaults again or reset later session settings. The first create publishes a
+session-owned `new-session-operation.json` containing digests, not the raw
+key, and finalizes the initial approval and budget settings before a reply.
+A retry verifies and pins that exact generation; deleting the session deletes
+its operation binding. The canonical record is limited to 1,064,960 bytes
+in both pending and complete form, inclusive.
+
+`mcp_bindings` and `host_commands` are neither persisted nor hashed. Send
+current values on each retry: supplied fields replace rather than merge,
+subject to the same busy and ownership checks as `resume`. An omitted field
+follows ordinary `resume` omission semantics; it never replays values from
+the original create. For example, omitting MCP bindings does not clear an
+existing required-binding guard or re-supply headers to a disconnected
+attachment. An attachment failure does not delete the durable session.
+
+| JSON-RPC code | `data.code` | Condition |
+| --- | --- | --- |
+| `-32602` | — | Invalid request, including `operation_id` without negotiation or outside its UTF-8 bound. |
+| `-32005` | `new_session_operation_conflict` | The same key was used with different persisted wire values. |
+| `-32005` | `new_session_operation_collision` | The deterministic ID is occupied by another generation. |
+| `-32004` | `new_session_operation_in_progress` | Publication remains contended after 30 seconds, or generation proof cannot settle. Includes `data.retryable: true`. |
+| `-32602` | `new_session_operation_settings_too_large` | Initial settings cannot fit the canonical record. |
+
+Corrupt storage and refused attachments remain errors. This is a serve-only
+extension; TUI session state and rendering do not expose operation details.
+
 With the `session_host_commands` feature, `new_session` and `resume` accept an
 optional `host_commands` array that binds host commands to this attachment.
 Each item has exactly the keys `name`, `executable`, `summary`, and
@@ -3773,6 +3818,10 @@ Error descriptors are:
 | `method_not_found` | `-32601` | none | method or negotiated feature is not supported |
 | `invalid_params` | `-32602` | none | params have the wrong shape, value, or negotiated capability |
 | `delivery_tool_policy_invalid` | `-32602` | none | invalid delivery_tool_policy |
+| `new_session_operation_conflict` | `-32005` | `new_session_operation_conflict` | session operation request differs |
+| `new_session_operation_collision` | `-32005` | `new_session_operation_collision` | session ID belongs to another generation |
+| `new_session_operation_in_progress` | `-32004` | `new_session_operation_in_progress` | session operation in progress; retry |
+| `new_session_operation_settings_too_large` | `-32602` | `new_session_operation_settings_too_large` | initial session settings exceed the artifact limit |
 | `session_tree_budget_conflict` | `-32005` | `session_tree_budget_conflict` | session tree budget limits are immutable |
 | `session_tree_budget_external_harness` | `-32004` | `session_tree_budget_external_harness` | external harness child refused: session tree usage budget is configured |
 | `session_tree_budget_enable_busy` | `-32004` | `session_tree_budget_enable_busy` | session tree is not idle |
@@ -4664,6 +4713,7 @@ negotiate a feature sees the behavior from before the feature existed.
 | `mcp_action_revision_v1` | none | none | `mcp_server_test`, `mcp_auth_start`, and `mcp_auth_logout` accept the revision from `mcp_server_list` and reject stale revisions before acting |
 | `otel` | none | none | `session_settings` adds `telemetry` with enabled, state, and reason; requests accept top-level `traceparent` and `tracestate` |
 | `session_cwd` | none | none | `new_session` accepts `cwd` |
+| `idempotent_new_session_v1` | none | none | protocol 1.1 or later: recover the exact session created by `new_session(operation_id)` on an enabled home |
 | `session_tree_budget_v1` | none | none | Configure and observe an immutable root session-tree usage budget. |
 | `new_session_settings` | none | none | `new_session` accepts `approval_mode` (with `model`) as an initial setting |
 | `user_message_event` | none | none | `send`, `steer`, and `send_images` emit `user_message` |
