@@ -273,7 +273,7 @@ def _source_sessions(home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
 def short_home() -> Iterator[Path]:
     # bench.py binds its serve socket inside the home; AF_UNIX paths are
     # limited to about 100 bytes, which pytest's tmp_path can exceed.
-    home = Path(tempfile.mkdtemp(prefix="zb-", dir="/tmp"))
+    home = Path(tempfile.mkdtemp(prefix="zb-", dir=Path("/tmp").resolve()))
     try:
         yield home
     finally:

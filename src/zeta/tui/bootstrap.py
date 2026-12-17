@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Any
 
 from rich.text import Text
 
+from .._unix_permissions import private_temp_parent
 from ..accounts import AccountId, AccountStore, account_provider
 from ..accounts.home import AccountHome, AccountHomes
 from ..config.settings import SettingsError
@@ -261,7 +262,7 @@ def create_app(
     if ephemeral:
         import tempfile
 
-        ephemeral_root = Path(tempfile.mkdtemp(prefix="zeta-ephemeral-"))
+        ephemeral_root = Path(tempfile.mkdtemp(prefix="zeta-ephemeral-", dir=private_temp_parent()))
     try:
         with ExitStack() as cleanup:
             app = _create_app_with_root(
