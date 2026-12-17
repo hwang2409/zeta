@@ -7926,6 +7926,32 @@
         },
         "server": {
           "const": "zeta"
+        },
+        "storage_upgrade": {
+          "properties": {
+            "command": {
+              "type": "string"
+            },
+            "home_epoch": {
+              "type": "integer"
+            },
+            "target_epoch": {
+              "type": "integer"
+            },
+            "unavailable_features": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "command",
+            "home_epoch",
+            "target_epoch",
+            "unavailable_features"
+          ],
+          "type": "object"
         }
       },
       "required": [
