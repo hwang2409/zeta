@@ -32,6 +32,7 @@ import httpx
 import pytest
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
+from tests.support.capture import SettlingRecorder
 from tests.support.owned import hang_guard
 from tests.support.sockets import short_socket_path
 from zeta.core.store import ConversationStore
@@ -117,6 +118,7 @@ def _capture_env(
     use_default_socket: bool = False,
     seed_db: Callable[[Path], None] | None = None,
     owner_sweep_interval: float = content.SWEEP_INTERVAL_SECONDS,
+    worker_failed_after: float = capture.WORKER_FAILED_SECONDS,
 ):
     if use_default_socket:
         # Short /tmp home ensures default home/telemetry/capture-v2.sock fits macOS 104-byte sun_path.
@@ -135,7 +137,7 @@ def _capture_env(
         seed_db(db_path)
 
     owner = _make_owner(home, "session")
-    recorder = ObservationRecorder.capture(home, "session")
+    recorder = SettlingRecorder(ObservationRecorder.capture(home, "session"))
     assert recorder is not None
     sock_path = (telemetry_dir / "capture-v2.sock") if use_default_socket else short_socket_path(home, "cap")
 
@@ -149,6 +151,7 @@ def _capture_env(
         fault_hook=fault_hook,
         force_tx_spill=force_tx_spill,
         owner_sweep_interval=owner_sweep_interval,
+        worker_failed_after=worker_failed_after,
     )
     server.start()
     try:
@@ -907,7 +910,7 @@ threading.Event().wait()
                 + b'"}'
             )
             lease = BytesBodyRef(body)
-            recorder = ObservationRecorder.capture(home, "session")
+            recorder = SettlingRecorder(ObservationRecorder.capture(home, "session"))
             assert recorder is not None
             handle = recorder.begin_final_body(
                 owner, "crash-att-1", lease, _facts(len(body)), socket_path=sock_path,
@@ -918,8 +921,9 @@ threading.Event().wait()
 
             os.kill(proc.pid, signal.SIGKILL)
             proc.wait(timeout=hang_guard(10))
-            outcome = handle.wait(timeout=hang_guard(20))
-            assert outcome.status in ("connection_lost", "cancelled")
+            # The receiver owned the capture and died with it: no terminal exists.
+            outcome = handle.handle.wait(timeout=hang_guard(20))
+            assert outcome.status == "uploaded"
             assert lease.released
 
             # Inspect retained files BEFORE restart cleanup: ciphertext exists, ZERO plaintext, ZERO redacted spool!
@@ -937,7 +941,9 @@ threading.Event().wait()
             server2 = CaptureServer(telemetry_dir, writer2, home=home, socket_path=sock_path)
             try:
                 removed = server2.start()
-                assert removed >= len(retained_spools)
+                assert sum(removed.values()) >= len(retained_spools)
+                # The restarted receiver counts what its predecessor lost (an upper bound).
+                assert server2.health_snapshot["receiver_down_unrecorded_attempts"] in (1, 2)
                 assert server2.generation != first_gen
                 leftovers = [
                     p.name for p in telemetry_dir.iterdir()
@@ -1373,7 +1379,7 @@ def _run_lifecycle_scenario(tmp_path: Path, scenario: str, monkeypatch: pytest.M
         telemetry_dir.mkdir(mode=0o700, parents=True)
         os.chmod(telemetry_dir, 0o700)
         owner = _make_owner(home, "session")
-        recorder = ObservationRecorder.capture(home, "session")
+        recorder = SettlingRecorder(ObservationRecorder.capture(home, "session"))
         assert recorder is not None
         sock_path = short_socket_path(home, "dup-restart")
 
@@ -1977,7 +1983,7 @@ def test_cancelled_stopped_transform_is_reaped_and_generation_is_replaced(tmp_pa
         assert _row_counts(env.home) == (0, 0, 0, 0)
         _assert_zero_spools(env)
         owner = _make_owner(env.home, 'session')
-        recorder = ObservationRecorder.capture(env.home, owner.source_session_id)
+        recorder = SettlingRecorder(ObservationRecorder.capture(env.home, owner.source_session_id))
         assert recorder is not None
         result = recorder.begin_final_body(
             owner, 'new-worker', BytesBodyRef(raw), _facts(len(raw)), socket_path=env.socket_path,
@@ -2124,7 +2130,7 @@ def test_ingress_reservations(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, e
             assert large_lease.released and large_lease.read_calls == 0
 
         other_owner = _make_owner(env.home, "other")
-        other = ObservationRecorder.capture(env.home, "other")
+        other = SettlingRecorder(ObservationRecorder.capture(env.home, "other"))
         assert other is not None
         def wait_for_one_reservation():
             assert one_reservation.wait(timeout=hang_guard())
@@ -2847,7 +2853,7 @@ def test_attempt_output_refusal_keeps_scalar_receipt(tmp_path: Path, refusal: st
         if refusal == "cap":
             assert not env.writer.capacity.admits_raw()
         stale_owner = _make_owner(env.home, "stale")
-        stale_recorder = ObservationRecorder.for_owner(env.home, stale_owner)
+        stale_recorder = SettlingRecorder(ObservationRecorder.for_owner(env.home, stale_owner))
         replacement = _delete_owner(env.home, "stale", replace=True)
         with _hold_output_slots(env, refusal):
             attempt = env.recorder.begin_attempt_output("refused", _facts(0), socket_path=env.socket_path)

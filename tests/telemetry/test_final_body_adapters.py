@@ -19,6 +19,7 @@ from typing import Any
 import httpx
 import pytest
 
+from tests.support.capture import SettlingRecorder
 from tests.support.credentials import named_account_credentials
 from tests.support.fake_backend import FakeBackend
 from tests.support.owned import hang_guard
@@ -199,11 +200,11 @@ def _capture_env(
         create_incarnation(session_dir)
         owner = current_owner(home, "sess-root-1")
         assert owner is not None
-        recorder = ObservationRecorder.capture(home, "sess-root-1")
+        recorder = SettlingRecorder(ObservationRecorder.capture(home, "sess-root-1"))
         assert recorder is not None
     else:
         owner = SessionOwner("absent-sess", "0" * 32)
-        recorder = ObservationRecorder.for_owner(home, owner)
+        recorder = SettlingRecorder(ObservationRecorder.for_owner(home, owner))
 
     writer = store.Writer(database_path(home), max_bytes=max_bytes, clock_ns=clock_ns or time.time_ns)
     writer.start()
@@ -276,7 +277,7 @@ def test_typed_owner_union_and_raw_window_lifecycle(tmp_path: Path) -> None:
             assert owner_from_wire(owner_to_wire(owner)) == owner
             assert owner_liveness(owner, env.home) == "live"
             body = json.dumps({"scope": owner_scope(owner), "note": "safe"}).encode()
-            rec = ObservationRecorder.for_owner(env.home, owner)
+            rec = SettlingRecorder(ObservationRecorder.for_owner(env.home, owner))
             facts = CaptureFacts(
                 method="POST",
                 endpoint_class=endpoint,
@@ -795,7 +796,7 @@ async def test_codex_websearch_classified_as_model_tool_and_ddg_excluded(
         second_dir = env.home / "sessions" / "sess-root-2"
         second_dir.mkdir()
         create_incarnation(second_dir)
-        second_recorder = ObservationRecorder.capture(env.home, second_dir.name)
+        second_recorder = SettlingRecorder(ObservationRecorder.capture(env.home, second_dir.name))
         assert second_recorder is not None
 
         async with AsyncExitStack() as resources:
@@ -1143,7 +1144,7 @@ async def test_transport_starts_without_waiting_for_receiver_transform_or_commit
     session_dir = home / "sessions" / "sess-nonblock"
     session_dir.mkdir(parents=True)
     create_incarnation(session_dir)
-    recorder = ObservationRecorder.capture(home, "sess-nonblock")
+    recorder = SettlingRecorder(ObservationRecorder.capture(home, "sess-nonblock"))
     assert recorder is not None
 
     def check_liveness(owner: CaptureOwner, capture_home: Path) -> str:

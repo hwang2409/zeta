@@ -31,7 +31,7 @@ ROOT = Path(__file__).resolve().parents[2]
 STOP_SIGNALS = {signal.SIGINT, signal.SIGTERM, signal.SIGHUP}
 PROVIDER_CONTEXT_ENV = "ZETA_GATE_OLLAMA_NUM_CTX"
 PROVIDER_ROUTES = ("anthropic", "codex", "ollama", "raw", "websearch")
-VERSION = "zeta501-2d-r1"
+VERSION = "zeta501-2d-r2"
 SEED = 50102
 MIB = 1 << 20
 FULL_PAIRS = 10
@@ -423,7 +423,7 @@ def capture_wire():
     def observe(stream, **kwargs):
         kind, data = original(stream, **kwargs)
         stamp = now()
-        if kind in (FrameType.ADMIT, FrameType.START, FrameType.COMPLETE, FrameType.REFUSE, FrameType.ERROR):
+        if kind in (FrameType.ADMIT, FrameType.UPLOADED, FrameType.REFUSE, FrameType.ERROR):
             observed = frames.setdefault(threading.current_thread().name, {})
             observed.setdefault(kind.name, stamp)
             payload = decode_json_payload(data)
@@ -444,30 +444,55 @@ def begin(recorder, owner, name, body, *, socket_path=None):
     return recorder.begin_final_body(owner, name, lease, facts, socket_path=socket_path), lease
 
 
+def durable_outcome(home, owner, name, timeout):
+    """Wait for the receiver-written terminal; return status, the time it was seen, hash, and size."""
+    from zeta.telemetry.receiver.paths import database_path
+
+    key = (owner.source_session_id, owner.source_incarnation_id, name)
+    deadline = time.monotonic() + timeout
+    while True:
+        with closing(sqlite3.connect(database_path(home))) as db:
+            row = db.execute("SELECT status FROM capture_terminals WHERE session=? AND owner=? AND attempt=?", key).fetchone()
+            content = db.execute("SELECT blob_hash, canonical_bytes FROM content_attempts WHERE source_session_id=? "
+                                 "AND source_incarnation_id=? AND attempt_id=?", key).fetchone()
+        if row is not None:
+            seen = now()
+            if row[0] == "available" and content is not None:
+                return row[0], seen, content[0].removeprefix("v2:"), content[1]
+            return row[0], seen, None, None
+        if time.monotonic() >= deadline:
+            raise TimeoutError(f"capture {name} has no durable terminal")
+        time.sleep(.005)
+
+
 def content_receipt(home, owner, name, handle, lease, size, timeout, *, capacity_ok=False, smoke=False):
     from zeta.telemetry.lexical import REDACTED_SECRET
     from zeta.telemetry.receiver import reader
 
     result = handle.wait(timeout)
-    receipt = {"attempt": name, "status": result.status, "reads": lease.read_passes, "read_bytes": lease.total_bytes_read,
+    status, terminal_ns, redacted, canonical = result.status, None, None, None
+    if status in ("uploaded", "uploaded_unknown"):
+        # After UPLOADED the receiver owns the capture; its durable terminal is the outcome.
+        status, terminal_ns, redacted, canonical = durable_outcome(home, owner, name, timeout)
+    receipt = {"attempt": name, "status": status, "reads": lease.read_passes, "read_bytes": lease.total_bytes_read,
                "generation": result.receiver_generation, "released": lease.released, "outcome_attempt": result.attempt_id,
-               "read_calls": lease.read_calls, "redacted_sha256": result.redacted_hash}
-    if result.status == "available":
+               "read_calls": lease.read_calls, "redacted_sha256": redacted, "terminal_ns": terminal_ns}
+    if status == "available":
         status, manifest = reader.attempt_manifest(home, owner, name)
         readback = reader.observation_content(home, owner, name, "provider_attempt", 0)
         fields = {key: value for _, key, value in readback.content[1]} if readback.status == "available" else {}
         receipt["verified"] = (status == "available" and manifest is not None and manifest.representation_version == 2
                                and manifest.attempt_id == manifest.group_id == result.attempt_id == name
                                and manifest.kind == "provider_attempt" and manifest.ordinal == 0
-                               and manifest.terminal_status == result.status and manifest.blob_hash == result.redacted_hash
-                               and manifest.canonical_bytes == result.canonical_bytes
+                               and manifest.terminal_status == status and manifest.blob_hash == redacted
+                               and manifest.canonical_bytes == canonical
                                and fields.get("tools") == ["a", [TOOLS_TEXT * (8 if smoke else 4096)]]
                                and fields.get("safe") == "gate-readable"
                                and fields.get("tail") == REDACTED_SECRET
-                               and lease.released and lease.read_passes == 2 and lease.total_bytes_read == size * 2
-                               and lease.read_calls == 2 * ((size + 65535) // 65536))
+                               and lease.released and lease.read_passes == 1 and lease.total_bytes_read == size
+                               and lease.read_calls == (size + 65535) // 65536)
     else:
-        receipt["verified"] = capacity_ok and result.status == "capacity_refused" and lease.released and result.attempt_id == name
+        receipt["verified"] = capacity_ok and status == "capacity_refused" and lease.released and result.attempt_id == name
     return receipt
 
 
@@ -691,7 +716,8 @@ async def block(port, pids, home, home_id, recorder, owner, probe_recorder, prob
     for attempt, size, handle, lease, before in contention.result() or ():
         receipt = await asyncio.to_thread(content_receipt, home, owner, attempt, handle, lease, size, 0, smoke=smoke)
         frames = wire.pop(f"zeta-capture-{attempt[:16]}", {})
-        admitted, terminal = frames.get("ADMIT"), frames.get("COMPLETE")
+        # Admission is acceptance into the spool: from start_capture to UPLOADED (binding 2d gate).
+        admitted, terminal = frames.get("UPLOADED"), receipt["terminal_ns"]
         receipt.update(begin_ns=before, frames_ns=frames, admission_ns=admitted, terminal_ns=terminal,
                        admission_latency_ns=None if admitted is None else admitted - before,
                        time_to_available_ns=None if terminal is None else terminal - before)
@@ -799,8 +825,8 @@ async def standalone(home, pids, port, recorder, owner, wire, name, body, smoke,
             if isinstance(outcome, Exception):
                 raise outcome
     frames = wire.pop(f"zeta-capture-{name[:16]}", {})
-    admitted = frames.get("ADMIT")
-    terminal = frames.get("COMPLETE") or frames.get("REFUSE") or frames.get("ERROR")
+    admitted = frames.get("UPLOADED")
+    terminal = receipt["terminal_ns"] or frames.get("REFUSE") or frames.get("ERROR")
     available = receipt["status"] == "available"
     drained = await asyncio.to_thread(drain_controls, home)
     await quiescent(port)

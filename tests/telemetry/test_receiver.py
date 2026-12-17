@@ -18,6 +18,7 @@ from pathlib import Path
 
 import pytest
 
+from tests.support.capture import SettlingRecorder
 from tests.support.processes import wait_readable
 
 pytest.importorskip("opentelemetry.proto")
@@ -1441,7 +1442,7 @@ def test_capture_child_idle_and_active_deaths_count_crash_and_restart_once(tmp_p
     create_incarnation(session_root)
     owner = current_owner(home, "session")
     assert owner is not None
-    recorder = ObservationRecorder.capture(home, "session")
+    recorder = SettlingRecorder(ObservationRecorder.capture(home, "session"))
     assert recorder is not None
     sock_path = short_socket_path(home, "cap-health")
 

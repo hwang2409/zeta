@@ -16,6 +16,7 @@ from pathlib import Path
 
 import pytest
 
+from tests.support.capture import SettlingRecorder
 from tests.support.owned import hang_guard
 from tests.support.sockets import short_socket_path
 from zeta.session_incarnation import SessionOwner, create_incarnation, current_owner
@@ -257,7 +258,7 @@ def test_scaled_32mib_normal_path_real_socket_worker_writer_reclaim_checkpoint_a
     tdir.mkdir(parents=True, mode=0o700)
     os.chmod(tdir, 0o700)
     owner = _make_owner(home, "session")
-    recorder = ObservationRecorder.capture(home, "session")
+    recorder = SettlingRecorder(ObservationRecorder.capture(home, "session"))
     assert recorder is not None
     (tdir / "home-id").write_text(HOME_ID + "\n")
     sock_path = short_socket_path(home, "cap32")
@@ -592,7 +593,7 @@ def test_sole_writer_admission_cut_both_sides(tmp_path: Path, side: str) -> None
     tdir.mkdir(parents=True, mode=0o700)
     os.chmod(tdir, 0o700)
     owner = _make_owner(home, "session")
-    recorder = ObservationRecorder.capture(home, "session")
+    recorder = SettlingRecorder(ObservationRecorder.capture(home, "session"))
     assert recorder is not None
     sock_path = short_socket_path(home, f"cut-{side[:6]}")
 
@@ -698,7 +699,7 @@ def test_restart_above_cap_refuses_until_reclaim_below_low_water(tmp_path: Path)
     tdir.mkdir(parents=True, mode=0o700)
     os.chmod(tdir, 0o700)
     owner = _make_owner(home, "session")
-    recorder = ObservationRecorder.capture(home, "session")
+    recorder = SettlingRecorder(ObservationRecorder.capture(home, "session"))
     assert recorder is not None
     sock_path = short_socket_path(home, "restart")
 
@@ -775,7 +776,7 @@ def test_pinned_reader_warning_exceeding_allowance_and_recovery(tmp_path: Path, 
     tdir.mkdir(parents=True, mode=0o700)
     os.chmod(tdir, 0o700)
     owner = _make_owner(home, "session")
-    recorder = ObservationRecorder.capture(home, "session")
+    recorder = SettlingRecorder(ObservationRecorder.capture(home, "session"))
     assert recorder is not None
     (tdir / "home-id").write_text(HOME_ID + "\n")
     sock_path = short_socket_path(home, "pin")
@@ -1027,7 +1028,7 @@ def test_owner_deletion_queued_behind_admitted_commit_purges_before_resume(tmp_p
     tdir.mkdir(parents=True, mode=0o700)
     os.chmod(tdir, 0o700)
     owner = _make_owner(home, "session")
-    recorder = ObservationRecorder.capture(home, "session")
+    recorder = SettlingRecorder(ObservationRecorder.capture(home, "session"))
     assert recorder is not None
     sock_path = short_socket_path(home, "own-purge")
 

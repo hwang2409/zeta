@@ -5,6 +5,7 @@ from __future__ import annotations
 import http.client
 import os
 import socket
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -16,6 +17,7 @@ from unittest.mock import Mock
 
 import pytest
 
+from tests.support.capture import SettlingRecorder
 from tests.support.owned import hang_guard
 from tests.support.processes import wait_readable
 from tests.support.sockets import short_socket_path
@@ -473,8 +475,8 @@ def test_capture_worker_accepts_slow_startup_ready(monkeypatch):
 
 
 @pytest.mark.platform
-@pytest.mark.parametrize("cut", ["partial_pass1", "partial_pass2", "changed_generation", "duplicate_field"])
-def test_transform_rejects_incomplete_or_invalid_pass(tmp_path, cut):
+@pytest.mark.parametrize("cut", ["partial_chunk", "over_length", "short_total", "duplicate_field"])
+def test_upload_rejects_incomplete_or_invalid_body(tmp_path, cut):
     from zeta.telemetry.capture_client import (
         decode_json_payload,
         encode_frame,
@@ -515,28 +517,27 @@ def test_transform_rejects_incomplete_or_invalid_pass(tmp_path, cut):
                 "attempt_id": "test-attempt", "facts": facts.to_safe_dict(),
             })
             assert recv_frame(client)[0] is FrameType.ADMIT
-            assert recv_frame(client)[0] is FrameType.START
-            if cut == "duplicate_field":
-                client.sendall(encode_frame(FrameType.PASS1_BEGIN, b'{"generation":2,"generation":1}'))
-                kind, payload = recv_frame(client)
-                assert kind is FrameType.ERROR and decode_json_payload(payload)["reason"] == "body_changed"
+            chunk = pack_chunk_payload(0, 0, b"{}")
+            send_json_frame(client, FrameType.UPLOAD_BEGIN, {})
+            if cut == "partial_chunk":
+                client.sendall(encode_frame(FrameType.UPLOAD_CHUNK, chunk)[:-1])
+                # A stalled upload times out before the cut: no reply, a receiver-written row.
+                assert client.recv(1) == b"", "a partial chunk must time out without a commit"
             else:
-                send_json_frame(client, FrameType.PASS1_BEGIN, {"generation": 1})
-                chunk = pack_chunk_payload(0, 0, b"{}")
-                if cut == "partial_pass1":
-                    client.sendall(encode_frame(FrameType.PASS1_CHUNK, chunk)[:-1])
+                if cut == "over_length":
+                    client.sendall(encode_frame(FrameType.UPLOAD_CHUNK, pack_chunk_payload(0, 0, b"{} ")))
+                elif cut == "short_total":
+                    client.sendall(encode_frame(FrameType.UPLOAD_CHUNK, pack_chunk_payload(0, 0, b"{")))
+                    send_json_frame(client, FrameType.UPLOAD_END, {"total_wire_bytes": 1})
                 else:
-                    client.sendall(encode_frame(FrameType.PASS1_CHUNK, chunk))
-                    send_json_frame(client, FrameType.PASS1_END, {"total_wire_bytes": 2})
-                    assert recv_frame(client)[0] is FrameType.PASS1_READY
-                    send_json_frame(client, FrameType.PASS2_BEGIN, {"generation": 2 if cut == "changed_generation" else 1})
-                    if cut == "changed_generation":
-                        kind, payload = recv_frame(client)
-                        assert kind is FrameType.ERROR and decode_json_payload(payload)["reason"] == "body_changed"
-                    else:
-                        client.sendall(encode_frame(FrameType.PASS2_CHUNK, chunk)[:-1])
-                if cut.startswith("partial"):
-                    assert client.recv(1) == b"", "a partial chunk must time out without a commit"
+                    client.sendall(encode_frame(FrameType.UPLOAD_CHUNK, chunk))
+                    client.sendall(encode_frame(FrameType.UPLOAD_END, b'{"total_wire_bytes":2,"total_wire_bytes":2}'))
+                kind, payload = recv_frame(client)
+                assert kind is FrameType.REFUSE and decode_json_payload(payload)["reason"] == "content_invalid"
+        with closing(sqlite3.connect(database_path(tmp_path))) as db:
+            rows = db.execute("SELECT attempt, status FROM capture_terminals").fetchall()
+        # Every admitted capture leaves exactly one receiver-written terminal.
+        assert rows == [("test-attempt", "connection_lost" if cut == "partial_chunk" else "content_invalid")]
         assert server.wait_idle(), "invalid input left an attempt active"
         assert server.ledger.snapshot()["spool_bytes"] == 0
         assert server.ledger.snapshot()["tracked_fd_count"] == 0
@@ -690,7 +691,7 @@ def test_recorder_does_not_read_before_admission(tmp_path, receiver_present):
     root.mkdir(parents=True)
     create_incarnation(root)
     owner = current_owner(tmp_path, "session")
-    recorder = ObservationRecorder.capture(tmp_path, "session")
+    recorder = SettlingRecorder(ObservationRecorder.capture(tmp_path, "session"))
     assert owner is not None and recorder is not None
     directory = tmp_path / "telemetry"
     directory.mkdir(mode=0o700)
