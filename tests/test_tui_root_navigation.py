@@ -3623,7 +3623,7 @@ async def test_serve_operation_is_private_through_tui_checkpoint_replay(tmp_path
     from zeta.core.session_operation import OPERATION_FILE
 
     home = tmp_path / "home"
-    home.mkdir()
+    home.mkdir(mode=0o700)
     operation = "private-operation-key-for-checkpoint"
     transient = "private-host-command-value"
     async with _serve(home, features=(FEATURE, "session_host_commands")) as (_, call, _):
