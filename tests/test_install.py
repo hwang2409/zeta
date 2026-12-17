@@ -140,6 +140,9 @@ def test_docs_sync():
     assert section == sync_install_docs.section()
     commands = [snippet for snippet in section.split('`') if snippet.startswith('zeta login ')]
     assert commands == ['zeta login anthropic --account default', 'zeta login codex --account default']
+    first_run = readme.split(sync_install_docs.END)[1]
+    assert 'run `zeta` in a terminal' in first_run
+    assert '(docs/accounts.md#first-run)' in first_run
     parser = build_parser()
     for provider, command in zip(('anthropic', 'codex'), commands, strict=True):
         args = parser.parse_args(shlex.split(command)[1:])

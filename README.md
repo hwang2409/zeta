@@ -31,7 +31,10 @@ same lock, `~/.zeta-installer.lock`, and wait up to 300 seconds.
 Run `sh install.sh uninstall` to remove the install and its cache. It keeps
 shared directories, the lock, and all zeta accounts, credentials, and sessions.
 
-Then run `zeta` in a terminal. First-run setup lets you log in to Claude or
-Codex, choose a saved account, or connect to Ollama. For scripted or headless
-setup, see [accounts](docs/accounts.md#first-run).
+Then log in with `zeta login anthropic --account default` or
+`zeta login codex --account default`.
 <!-- END GENERATED INSTALL -->
+
+You can also run `zeta` in a terminal to log in to Claude or Codex, choose a
+saved account, or connect to Ollama. For scripted or headless setup, see
+[accounts](docs/accounts.md#first-run).
