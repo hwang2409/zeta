@@ -33,7 +33,7 @@ async def test_permissions_shows_effective_policy_without_changing_it(
 ) -> None:
     home = tmp_path / "home"
     project = tmp_path / "project"
-    home.mkdir()
+    home.mkdir(mode=0o700)
     (project / ".zeta").mkdir(parents=True)
     settings_path = home / "settings.toml"
     settings_path.write_text(
@@ -314,7 +314,7 @@ async def test_permissions_revokes_only_session_grants_without_replaying_calls(
     default: str,
 ) -> None:
     home = tmp_path / "home"
-    home.mkdir()
+    home.mkdir(mode=0o700)
     settings_path = home / "settings.toml"
     settings_path.write_text(
         '[approval]\nallow = ["bash(git status*)"]\nask = ["bash(git push*)"]\ndeny = ["bash(rm *)"]\n',

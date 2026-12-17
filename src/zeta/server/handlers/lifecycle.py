@@ -19,7 +19,7 @@ from ...core.session_tree_budget import (
     BudgetError,
     BudgetLimits,
 )
-from ...first_run import NeedsSetup, check
+from ...first_run import NeedsSetup
 from ...first_run.presentation import data as setup_data
 from ...mcp.config import (
     MCPServerConfig,
@@ -249,7 +249,7 @@ async def _new_session(
         candidate = host_commands(self, params)
         provider = validation.optional_string(params, "provider")
         preflight = await asyncio.to_thread(
-            lambda: check(controller.runtime.new_session_input(cwd, provider, initial_model))
+            controller.runtime.prepare_session, cwd, provider, initial_model
         )
         if isinstance(preflight, NeedsSetup):
             descriptor = {
@@ -266,9 +266,7 @@ async def _new_session(
             if incoming is None:
                 await controller.control._terminate_pending_approvals()
             await (incoming.control if incoming is not None else controller.control).runtime.create_session(
-                provider=provider,
-                model=initial_model,
-                cwd=cwd,
+                launch=preflight,
                 home_yolo=home_settings.get("home_yolo"),
                 **({"budget_limits": limits} if limits is not None else {}),
             )

@@ -66,7 +66,7 @@ async def test_serve_without_wasmtime_starts_without_code_and_says_how_to_fix_it
 
 def test_tui_without_wasmtime_starts_without_code_and_says_how_to_fix_it(tmp_path, monkeypatch, runtime_missing):
     home = tmp_path / "home"
-    home.mkdir()
+    home.mkdir(mode=0o700)
     (home / "settings.toml").write_text("[memory]\nenabled = false\n")
     monkeypatch.setenv("ZETA_HOME", str(home))
     monkeypatch.chdir(tmp_path)

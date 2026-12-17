@@ -898,7 +898,7 @@ def _endpoint_sources(
     monkeypatch: pytest.MonkeyPatch,
     environment_wins: bool,
 ) -> str:
-    home.mkdir(parents=True, exist_ok=True)
+    home.mkdir(mode=0o700, parents=True, exist_ok=True)
     (home / "settings.toml").write_text(
         'ollama_base_url = "http://settings.example"\n', encoding="utf-8"
     )
@@ -1212,7 +1212,7 @@ async def test_server_ollama_create_and_switch_budgets_match_everywhere(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     home = tmp_path / "home"
-    home.mkdir()
+    home.mkdir(mode=0o700)
     (home / "settings.toml").write_text(
         'provider = "ollama"\nmodel = "qwen3:4b"\ntoken_budget = 100000\n',
         encoding="utf-8",
@@ -1278,7 +1278,7 @@ async def test_server_switch_to_ollama_caps_persisted_assembler_and_transport(
 ) -> None:
     home = tmp_path / "home"
     project = tmp_path / "project"
-    home.mkdir()
+    home.mkdir(mode=0o700)
     project.mkdir()
     (home / "settings.toml").write_text(
         'provider = "claude"\nmodel = "claude-sonnet-4-6"\ntoken_budget = 100000\n',

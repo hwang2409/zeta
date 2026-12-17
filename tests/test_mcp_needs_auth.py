@@ -116,7 +116,7 @@ async def _start(
 
 async def _home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     home = tmp_path / "home"
-    home.mkdir()
+    home.mkdir(mode=0o700)
     monkeypatch.setenv("ZETA_HOME", str(home))
     initialize_storage_home(home)
     (tmp_path / "project").mkdir()

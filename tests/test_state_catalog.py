@@ -66,7 +66,7 @@ async def _call(client, **params):
 ))
 async def test_state_catalog_websocket(tmp_path: Path, monkeypatch, case):
     home = tmp_path / "home"
-    home.mkdir()
+    home.mkdir(mode=0o700)
     kind = case if case in KINDS else "profiles"
     folder = home / KINDS[kind]
     folder.mkdir()

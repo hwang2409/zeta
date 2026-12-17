@@ -473,7 +473,7 @@ def test_teardown_guard_allows_declared_append_creating_file(
 ) -> None:
     live_home = tmp_path / "live-home"
     history = live_home / "history"
-    live_home.mkdir()
+    live_home.mkdir(mode=0o700)
     live_home_write_guard = watch_home(live_home)
 
     live_home_write_guard.declare_external_append(history, b"external\n")
@@ -687,7 +687,7 @@ def test_teardown_guard_rejects_tmux_pane_without_home(
 ) -> None:
     live_home = tmp_path / "live-home"
     history = live_home / "history"
-    live_home.mkdir()
+    live_home.mkdir(mode=0o700)
     live_home_write_guard = watch_home(live_home)
     socket = f"zeta-test-{os.getpid()}"
     session = f"zeta-guard-{os.getpid()}"
@@ -733,7 +733,7 @@ def test_teardown_guard_rejects_tmux_session_manager_child(
     tmp_path: Path, watch_home
 ) -> None:
     live_home = tmp_path / "home" / ".zeta"
-    live_home.mkdir(parents=True)
+    live_home.mkdir(mode=0o700, parents=True)
     live_home_write_guard = watch_home(live_home)
     socket = f"zeta-test-session-manager-{os.getpid()}"
     session = f"zeta-guard-session-manager-{os.getpid()}"

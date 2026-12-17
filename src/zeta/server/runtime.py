@@ -13,7 +13,7 @@ from typing import Any, Literal
 
 from ..accounts import AccountId, account_provider, api_key_mode
 from ..accounts.home import AccountHome, AccountHomes
-from ..config.settings import load_settings
+from ..config.settings import load_settings, resolve_approval_default
 from ..config.settings import resolve as resolve_settings
 from ..core.approval import ApprovalPolicy
 from ..core.project_context import (
@@ -42,7 +42,7 @@ from ..core.slash import (
     effective_budget_for_model,
     resolve_session_budget,
 )
-from ..first_run import LaunchInput
+from ..first_run import LaunchInput, NeedsSetup, Ready, SetupRequired, check
 from ..models.catalog import REMOVED_PROVIDER_ERROR
 from ..project_context.projection import compose_with_stable_projection
 from ..project_registry import ProjectRegistryError
@@ -488,15 +488,15 @@ class ServerRuntime:
     def requires_account(self) -> bool:
         return self.backend_factory is None and not self._test_scripted_provider
 
-    def new_session_input(self, cwd: Path | None, provider: str | None, model: str | None) -> LaunchInput:
-        return LaunchInput(
+    def prepare_session(self, cwd: Path | None, provider: str | None, model: str | None) -> Ready | NeedsSetup:
+        return check(LaunchInput(
             home=self.home, account_home=account_home(self.home), cwd=cwd if cwd is not None else self.cwd,
             user_home=login_home(), cli_provider=provider if provider is not None else self._server_provider,
             cli_model=model if model is not None else self._server_model, cli_yolo=self.cli_yolo,
             cli_tools=self._server_tools, cli_disallowed_tools=self._server_disallowed_tools,
             cli_allow_hooks=self._allow_hooks, cli_auto_memory=self._auto_memory,
             enforce_approvals=self.enforce_approvals, require_account=self.requires_account,
-        )
+        ))
 
     async def create_session(
         self,
@@ -505,6 +505,7 @@ class ServerRuntime:
         model: str | None = None,
         cwd: Path | None = None,
         budget_limits: BudgetLimits | None = None,
+        launch: Ready | None = None,
         home_yolo: bool | None | Literal["reload"] = "reload",
     ) -> SessionMetadata:
         """Create a session in ``cwd``, or in the server launch directory.
@@ -514,12 +515,13 @@ class ServerRuntime:
         context files, skills, agents, and project association.
         """
 
-        session_cwd = cwd if cwd is not None else self.cwd
+        if launch is None:
+            result = await asyncio.to_thread(self.prepare_session, cwd, provider, model)
+            if isinstance(result, NeedsSetup):
+                raise SetupRequired(result)
+            launch = result
         composition = await self._run_setup(
-            session_cwd,
-            provider=provider,
-            model=model,
-            home_yolo=home_yolo,
+            launch.discovery.cwd, launch=launch, home_yolo=home_yolo,
         )
         await self._replace(composition, budget_limits=budget_limits)
         return self.metadata
@@ -553,12 +555,15 @@ class ServerRuntime:
         return scope
 
     def _new_session_project(
-        self, session_cwd: Path, provider: str | None, model: str | None,
-        home_yolo: bool | None | Literal["reload"],
+        self, launch: Ready, home_yolo: bool | None | Literal["reload"],
     ):
-        discovery = discover_project(session_cwd, user_home=login_home())
+        discovery = launch.discovery
         repo_root = discovery.primary_root or discovery.cwd
-        config = self._config(provider, model, project_root=repo_root, home_yolo=home_yolo)
+        config = launch.config
+        if home_yolo != "reload":
+            config = replace(config, yolo=resolve_approval_default(
+                home_yolo, self.cli_yolo, config.enforce_approvals,
+            ) == "allow")
         registry = self.manager.project_registry
         if registry is not None and config.auto_project:
             try:
@@ -581,12 +586,12 @@ class ServerRuntime:
         return discovery, repo_root, config, projection, session_project or cwd_project, cwd_project
 
     def _prepare_new_session(
-        self, session_cwd: Path, provider: str | None, model: str | None,
-        home_yolo: bool | None | Literal["reload"],
+        self, launch: Ready, home_yolo: bool | None | Literal["reload"],
     ) -> tuple[object, object, object, object, object, object]:
         discovery, repo_root, config, projection, session_project, cwd_project = (
-            self._new_session_project(session_cwd, provider, model, home_yolo)
+            self._new_session_project(launch, home_yolo)
         )
+        session_cwd = discovery.cwd
         skill_catalog = discover_session_skills(home=self.home, project_dir=repo_root)
         agent_catalog = discover_session_agents(home=self.home, project_dir=repo_root)
         registry = self.manager.project_registry
@@ -698,8 +703,7 @@ class ServerRuntime:
         *,
         session_id: str | None = None,
         budget_limits: BudgetLimits | None = None,
-        provider: str | None = None,
-        model: str | None = None,
+        launch: Ready | None = None,
         home_yolo: bool | None | Literal["reload"] = "reload",
     ) -> RuntimeComposition:
         async def setup() -> RuntimeComposition:
@@ -734,9 +738,8 @@ class ServerRuntime:
                         "project_discovery": discovery,
                     }
                 else:
-                    prepared = await asyncio.to_thread(
-                        self._prepare_new_session, session_cwd, provider, model, home_yolo
-                    )
+                    assert launch is not None
+                    prepared = await asyncio.to_thread(self._prepare_new_session, launch, home_yolo)
                     (
                         config,
                         skill_catalog,

@@ -252,7 +252,7 @@ def _account_setup(reason: SetupReason, provider: AccountProvider | None, invent
             steps.append(RecoveryStep(f"zeta login {stored} --account {row.label} --replace"))
         steps.append(RecoveryStep(f"zeta accounts default {stored}:{row.label}"))
         recoveries.append((*steps, _launch_step(row.provider)))
-    if provider is not None and not inventory.accounts:
+    if reason == "login_required" and provider is not None:
         stored = "anthropic" if provider == "claude" else "codex"
         recoveries.append((RecoveryStep(f"zeta login {stored} --account default"), _launch_step(provider)))
     if provider is None and not inventory.accounts:

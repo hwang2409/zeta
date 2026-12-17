@@ -2205,7 +2205,7 @@ def test_claude_keychain_bootstrap_reads_oauth_json(
 
     monkeypatch.delenv("ZETA_HOME", raising=False)
     monkeypatch.setattr(anthropic_module.Path, "home", lambda: tmp_path)
-    monkeypatch.setattr(anthropic_module.sys, "platform", "darwin")
+    monkeypatch.setattr(anthropic_module, "sys", SimpleNamespace(platform="darwin"))
     monkeypatch.setattr(anthropic_module.subprocess, "run", run)
     store = credential_store("claude", home=tmp_path / "zeta")
     assert store is not None
@@ -2238,7 +2238,7 @@ def test_claude_keychain_bootstrap_treats_invalid_output_as_missing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, result: object
 ) -> None:
     monkeypatch.setattr(anthropic_module.Path, "home", lambda: tmp_path)
-    monkeypatch.setattr(anthropic_module.sys, "platform", "darwin")
+    monkeypatch.setattr(anthropic_module, "sys", SimpleNamespace(platform="darwin"))
     monkeypatch.setattr(anthropic_module.subprocess, "run", lambda *args, **kwargs: result)
 
     assert anthropic_credentials(tmp_path / "zeta.json").bootstrap() is None
@@ -2251,7 +2251,7 @@ def test_claude_keychain_bootstrap_treats_timeout_as_missing(
         raise subprocess.TimeoutExpired(args[0], kwargs["timeout"])
 
     monkeypatch.setattr(anthropic_module.Path, "home", lambda: tmp_path)
-    monkeypatch.setattr(anthropic_module.sys, "platform", "darwin")
+    monkeypatch.setattr(anthropic_module, "sys", SimpleNamespace(platform="darwin"))
     monkeypatch.setattr(anthropic_module.subprocess, "run", run)
 
     assert anthropic_credentials(tmp_path / "zeta.json").bootstrap() is None
@@ -2273,7 +2273,7 @@ def test_claude_keychain_bootstrap_surfaces_os_errors(
     monkeypatch.delenv("ZETA_HOME", raising=False)
     monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
     monkeypatch.setattr(anthropic_module.Path, "home", lambda: tmp_path)
-    monkeypatch.setattr(anthropic_module.sys, "platform", "darwin")
+    monkeypatch.setattr(anthropic_module, "sys", SimpleNamespace(platform="darwin"))
     monkeypatch.setattr(anthropic_module.subprocess, "run", run)
 
     with pytest.raises(OSError) as caught:
@@ -2296,7 +2296,7 @@ def test_claude_file_bootstrap_wins_over_keychain(
     }))
     monkeypatch.delenv("ZETA_HOME", raising=False)
     monkeypatch.setattr(anthropic_module.Path, "home", lambda: tmp_path)
-    monkeypatch.setattr(anthropic_module.sys, "platform", "darwin")
+    monkeypatch.setattr(anthropic_module, "sys", SimpleNamespace(platform="darwin"))
     monkeypatch.setattr(
         anthropic_module.subprocess,
         "run",

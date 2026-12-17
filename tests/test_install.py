@@ -292,7 +292,11 @@ def request_release(host, loopback, monkeypatch):
 
 
 def run_engine(host, digest, operation='install'):
-    return engine.main(['--archive', str(host.archive), '--index', str(host.index), '--index-sha256', digest, operation])
+    previous_umask = os.umask(0o077)
+    try:
+        return engine.main(['--archive', str(host.archive), '--index', str(host.index), '--index-sha256', digest, operation])
+    finally:
+        os.umask(previous_umask)
 
 
 def changed_archive(host, index, row, case):

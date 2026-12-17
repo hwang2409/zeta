@@ -70,6 +70,7 @@ def prepared_storage_home(home: Path, shape: StorageHomeShape) -> Iterator[None]
             home,
             dirs_exist_ok=True,
         )
+        home.chmod(0o700)  # copytree applies the source directory mode
     else:
         lock_path.touch()
 

@@ -230,7 +230,8 @@ async def test_parked_approval_is_read_from_join_after_resume(tmp_path: Path, mo
         # A failed preflight must not swap or park the live attachment, or
         # terminate its outstanding approval.
         unsafe = tmp_path / "unsafe-account-home"
-        unsafe.mkdir(mode=0o755)
+        unsafe.mkdir()
+        unsafe.chmod(0o755)
         with monkeypatch.context() as setup:
             setup.setenv("ZETA_ACCOUNT_HOME", str(unsafe))
             refused = await client.error("new_session", {"provider": "codex"})

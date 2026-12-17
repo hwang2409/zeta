@@ -1478,7 +1478,7 @@ class _Client:
 def _home() -> Path:
     from ..core.session import env_home
 
-    return env_home().expanduser()
+    return env_home()
 
 
 __all__ = ["ZetaServer"]

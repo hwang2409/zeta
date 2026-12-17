@@ -354,7 +354,7 @@ def bootstrap_tui_storage_format(monkeypatch: pytest.MonkeyPatch):
     registry_init = ToolRegistry.__init__
 
     def open_test_writer(home: Path):
-        home.mkdir(parents=True, exist_ok=True)
+        home.mkdir(mode=0o700, parents=True, exist_ok=True)
         if not (home / "storage-format.json").exists():
             advance(home, expected_epoch=0)
         result = []

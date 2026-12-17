@@ -75,6 +75,7 @@ def _server(
     *,
     provider: str = "codex",
 ) -> ZetaServer:
+    tmp_path.mkdir(mode=0o700, parents=True, exist_ok=True)
     backend = backend or FakeBackend([])
     return ZetaServer(
         home=tmp_path / "home",

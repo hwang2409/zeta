@@ -2188,7 +2188,7 @@ def test_p06_3_generated_project_programs_refuse_manifestless_state_like_local(
     tmp_path: Path, pattern: str
 ) -> None:
     def seed(home: Path) -> None:
-        home.mkdir()
+        home.mkdir(mode=0o700)
         if pattern.endswith("/*"):
             (home / pattern[:-2]).mkdir()
             (home / pattern[:-2] / "existing").write_text("state\n")
@@ -2270,7 +2270,7 @@ def test_concurrent_remote_first_opens_all_wait_for_one_bootstrap(
 
 def test_remote_first_open_waits_for_a_held_bootstrap(tmp_path: Path) -> None:
     home = tmp_path / "remote-home"
-    home.mkdir()
+    home.mkdir(mode=0o700)
     holder = os.open(home / ".storage-format.lock", os.O_RDWR | os.O_CREAT, 0o600)
     try:
         fcntl.flock(holder, fcntl.LOCK_EX)
@@ -3299,7 +3299,7 @@ def test_machine_id_temp_file_cleaned_after_write_failure(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     home = tmp_path / "home"
-    home.mkdir()
+    home.mkdir(mode=0o700)
     created: list[Path] = []
     original_mkstemp = memory_module.tempfile.mkstemp
 
@@ -3329,7 +3329,7 @@ def test_machine_id_existing_file_permissions_repaired(
 ) -> None:
     _install_ssh_shim(tmp_path, monkeypatch)
     home = tmp_path / "home"
-    home.mkdir()
+    home.mkdir(mode=0o700)
     path = home / ".machine-id"
     path.write_text("0123456789abcdef0123456789abcdef\n", encoding="ascii")
     path.chmod(0o644)
@@ -3477,7 +3477,7 @@ def test_sync_refuses_equal_local_and_remote_machine_id(tmp_path: Path) -> None:
 
 def test_corrupt_machine_id_repaired_once_under_concurrency(tmp_path: Path) -> None:
     home = tmp_path / "home"
-    home.mkdir()
+    home.mkdir(mode=0o700)
     path = home / ".machine-id"
     path.write_text("not-an-id\n", encoding="ascii")
     count = 16

@@ -239,6 +239,80 @@ async def test_real_serve_setup_refusal_leaves_attachment_and_retry_creates_one_
 
 @pytest.mark.platform
 @pytest.mark.asyncio
+async def test_named_unavailable_without_default_renders_exact_recovery(tmp_path, monkeypatch):
+    auth = tmp_path / "auth"
+    _registry(auth, accounts=(AccountId("codex", "work"),))
+    with _terminal(tmp_path, (60, 16), "--provider", "codex") as (_, see, key, _):
+        see("> codex:work — unavailable")
+        key(b"\r")
+        see("re-login to")
+        key(b"\x03")
+        see("setup cancelled")
+    command = "zeta login codex --account work --replace"
+    default = "zeta accounts default codex:work"
+    for args in ((), ("-p", "unused")):
+        text = _cli(tmp_path, "--provider", "codex", *args)
+        assert text.returncode == 2
+        assert "codex:work (unavailable)" in text.stderr
+        assert command in text.stderr and default in text.stderr
+    wire = _cli(tmp_path, "--provider", "codex", "-p", "unused", "--format", "json")
+    assert wire.returncode == 2
+    line, = wire.stdout.splitlines()
+    data = json.loads(line)["data"]
+    assert data["reason"] == "account_unavailable"
+    assert data["accounts"] == [{"account": "codex:work", "label": "work", "provider": "codex", "available": False}]
+    assert data["recoveries"] == [[{"surface": "cli", "command": command}, {"surface": "cli", "command": default},
+                                   {"surface": "serve", "command": "new_session.provider=codex"}]]
+    monkeypatch.setenv("ZETA_ACCOUNT_HOME", str(auth))
+    contract = await ServeContract.start(tmp_path, "websocket", scripted_provider=False)
+    try:
+        client = await contract.connect("controller")
+        await client.request("hello", "hello", {"protocol_version": "1.2"})
+        response = await client.request("new", "new_session", {"provider": "codex"})
+        assert response["error"]["code"] == -32005
+        assert response["error"]["data"] == data
+    finally:
+        await contract.close()
+
+
+@pytest.mark.platform
+def test_ollama_failure_renders_two_copyable_commands(tmp_path):
+    with _terminal(tmp_path, (100, 25), "--no-auto-memory") as (_, see, key, output):
+        see("use local models")
+        key(b"\x1b[B" * 4 + b"\r")
+        see("enter confirm")
+        key(b"\r")
+        see("ollama pull qwen3:4b")
+        assert b"ollama serve\x1b[0m\r\r\n" in output
+        key(b"\x03")
+        see("setup cancelled")
+
+
+@pytest.mark.platform
+@pytest.mark.asyncio
+@pytest.mark.parametrize("raw_home", ["state", "~/state"])
+async def test_relative_and_tilde_zeta_home_on_launch(tmp_path, monkeypatch, raw_home):
+    overrides = {"ZETA_HOME": raw_home}
+    headless = _cli(tmp_path, "--provider", "codex", "-p", "unused", **overrides)
+    assert headless.returncode == 2, headless.stderr
+    assert "provider login is required" in headless.stderr
+    with _terminal(tmp_path, (60, 16), "--provider", "codex", **overrides) as (_, see, key, _):
+        see("provider login is required")
+        key(b"\x03")
+        see("setup cancelled")
+    assert not (tmp_path / "state").exists()
+    monkeypatch.setenv("HOME", str(tmp_path))
+    contract = await ServeContract.start(tmp_path, "websocket", env_home_override=raw_home)
+    try:
+        client = await contract.connect("controller")
+        await client.request("hello", "hello", {"protocol_version": "1.2"})
+        assert "result" in await client.request("new", "new_session", {"provider": "codex"})
+        assert len(list((tmp_path / "state" / "sessions").glob("*/meta.json"))) == 1
+    finally:
+        await contract.close()
+
+@pytest.mark.platform
+@pytest.mark.asyncio
 @pytest.mark.parametrize("kind", ["unsafe_mode", "symlink", "not_directory", "missing_parent", "parent_unsafe", "darwin_acl", "account_registry_conflict", "account_registry_corrupt"])
 async def test_integrity_refusals_render_across_surfaces(tmp_path, monkeypatch, kind):
     if kind == "darwin_acl" and sys.platform != "darwin":

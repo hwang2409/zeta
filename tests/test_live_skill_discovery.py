@@ -150,7 +150,7 @@ async def test_live_live_config_ignores_user_skill_marker_and_replaces_owned_ind
     user_block = (
         "<zeta-skills>\nAvailable skills:\n- user: keep this text\n</zeta-skills>"
     )
-    home.mkdir()
+    home.mkdir(mode=0o700)
     (home / "AGENTS.md").write_text(
         f"home identity before\n{user_block}\nhome identity after\n",
         encoding="utf-8",

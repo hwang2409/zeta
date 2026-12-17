@@ -1338,7 +1338,7 @@ async def test_approved_file_execution(
     store_home = tmp_path
     if case == "restricted_spill_symlink_home":
         real_home = tmp_path / "home"
-        real_home.mkdir()
+        real_home.mkdir(mode=0o700)
         linked_home = tmp_path / "linked-home"
         linked_home.symlink_to(real_home, target_is_directory=True)
         monkeypatch.setenv("ZETA_HOME", str(linked_home))

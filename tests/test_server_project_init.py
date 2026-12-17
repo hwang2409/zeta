@@ -176,7 +176,7 @@ def _case_insensitive(directory: Path) -> bool:
 
 
 async def _in_process_server(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, home: Path):
-    home.mkdir(parents=True)
+    home.mkdir(mode=0o700, parents=True)
     # test-contract: seam the account home comes from the password database, not the environment
     monkeypatch.setattr(project_init, "login_home", lambda: home, raising=False)
     server = _server(tmp_path)

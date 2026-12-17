@@ -44,7 +44,7 @@ _DESCRIPTIONS: dict[SetupReason, str] = {
     "provider_missing": "no provider or model is configured",
     "login_required": "provider login is required",
     "account_default_missing": "no default account is selected",
-    "account_unavailable": "the default account or its credentials are unavailable",
+    "account_unavailable": "no usable account is selected",
     "account_registry_conflict": "accounts.json is missing but account directories exist",
     "account_registry_corrupt": "accounts.json is unreadable, malformed, or conflicting",
     "local_provider_unavailable": "Ollama is not reachable or the default model is missing",

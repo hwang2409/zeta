@@ -437,7 +437,7 @@ def test_tui_never_opens_legacy_history_file(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     home = tmp_path / "zeta-home"
-    home.mkdir()
+    home.mkdir(mode=0o700)
     history = home / "history"
     history.write_text("persisted-line\n", encoding="utf-8")
     monkeypatch.setenv("ZETA_HOME", str(home))

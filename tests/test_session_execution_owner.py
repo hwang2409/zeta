@@ -787,7 +787,7 @@ def test_format_socket_and_execution_lock_order_across_processes(
     connections: list[Any] = []
     processes: list[multiprocessing.Process] = []
     home = tmp_path / "home"
-    home.mkdir()
+    home.mkdir(mode=0o700)
     (home / "storage-format.json").write_text('{"writer_epoch":2}\n')
     session_id = _created_session(home, tmp_path)
     try:
@@ -813,7 +813,7 @@ def test_format_socket_and_execution_lock_order_across_processes(
         assert owner.exitcode == 0
 
         advanced_home = tmp_path / "advanced-home"
-        advanced_home.mkdir()
+        advanced_home.mkdir(mode=0o700)
         (advanced_home / "storage-format.json").write_text('{"writer_epoch":3}\n')
         session_recv, session_send = multiprocessing.Pipe(duplex=False)
         connections.extend((session_recv, session_send))

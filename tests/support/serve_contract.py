@@ -216,11 +216,11 @@ class ServeContract:
         self._clients: list[ServeClient] = []
 
     @classmethod
-    async def start(cls, root: Path, transport: Transport, *flags: str, scripted_provider: bool = True, provider: str | None = "codex") -> ServeContract:
+    async def start(cls, root: Path, transport: Transport, *flags: str, scripted_provider: bool = True, provider: str | None = "codex", env_home_override: str | None = None) -> ServeContract:
         socket_path = short_socket_path(root)
-        home = root / "home"
+        home = root / "home" if env_home_override is None else root / Path(env_home_override).expanduser()
         environment = os.environ.copy()
-        environment["ZETA_HOME"] = str(home)
+        environment["ZETA_HOME"] = env_home_override if env_home_override is not None else str(home)
         if scripted_provider:
             environment["ZETA_TEST_SCRIPTED_PROVIDER"] = "1"
         else:
@@ -246,6 +246,7 @@ class ServeContract:
             str(root),
             "--no-auto-memory",
             env=environment,
+            cwd=root if env_home_override is not None else None,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )

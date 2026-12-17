@@ -33,7 +33,7 @@ from ...accounts.store import AccountId, AccountStore
 from ...config import home_settings
 from ...core.login_flow import run_login
 from ...core.project_context import discover_project
-from ...first_run import LaunchInput, NeedsSetup, Ready, check
+from ...first_run import LaunchInput, NeedsSetup, Ready, RecoveryStep, check
 from ...first_run.presentation import message, text_lines
 from ...models.catalog import default_model
 from ...providers.login import build_login_provider, pkce_values
@@ -172,7 +172,7 @@ class _Guide:
                 identity = row.account if account.name == row.label else f"{row.account} (label: {row.label})"
                 action = "available" if row.available else "unavailable · re-login"
                 rows.append(_Choice(f"{identity} — {action}", provider, account, row.available, relogin=not row.available))
-            if not named and not self.setup.accounts_truncated:
+            if not self.setup.accounts and not self.setup.accounts_truncated:
                 rows.append(_Choice(f"{_NAMES[provider]} — log in", provider, self._default(provider)))
             rows.append(_Choice(f"{_NAMES[provider]} — add another", provider, add=True))
         if self.setup.provider is None:
@@ -339,7 +339,9 @@ class _Guide:
         work.checkpoint()
         if choice.account is None:
             if not _probe_ollama(launch):
-                return NeedsSetup("local_provider_unavailable", "ollama", action="ollama serve / ollama pull qwen3:4b")
+                return NeedsSetup("local_provider_unavailable", "ollama", recoveries=(
+                    (RecoveryStep("ollama serve"),), (RecoveryStep("ollama pull qwen3:4b"),),
+                ))
             selection = select_provider(launch.home, "ollama", checkpoint=work.checkpoint)
         else:
             store = AccountStore(launch.account_home)

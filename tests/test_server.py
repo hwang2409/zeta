@@ -5742,7 +5742,7 @@ async def test_serve_and_tui_composition_have_matching_runtime_defaults(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     home = tmp_path / "zeta-home"
-    home.mkdir()
+    home.mkdir(mode=0o700)
     (home / "settings.toml").write_text(
         'provider = "codex"\n'
         "token_budget = 12345\n"
@@ -7666,7 +7666,7 @@ def test_plain_serve_resolves_provider_from_settings(
     from zeta.models.catalog import PROVIDER_MODELS, known_model_names
 
     home = tmp_path / "home"
-    home.mkdir()
+    home.mkdir(mode=0o700)
     (home / "settings.toml").write_text(settings_text)
     monkeypatch.setenv("ZETA_HOME", str(home))
     monkeypatch.chdir(tmp_path)
@@ -9154,7 +9154,7 @@ async def _raw_response_line(
 
 def _configure_acp_for_wire_baseline(home: Path) -> None:
     # Keep the byte baseline focused on slash compatibility, without a startup diagnostic.
-    home.mkdir()
+    home.mkdir(mode=0o700)
     (home / "acp.json").write_text('{"agents":{"sample":{"command":"false","args":[]}}}')
 
 
@@ -9295,7 +9295,7 @@ async def test_serve_retention_pin_unsafe_sidecar_fails_closed(tmp_path: Path) -
 @pytest.mark.asyncio
 async def test_slash_run_rejects_pin_mutation_below_retention_epoch(tmp_path: Path) -> None:
     home = tmp_path / "home"
-    home.mkdir()
+    home.mkdir(mode=0o700)
     (home / "storage-format.json").write_text('{"writer_epoch":7}\n')
     server = ZetaServer(home=home, cwd=tmp_path, port=0, provider="codex")
     reader, writer, session_id = await _ready_extensions(server)
@@ -10123,7 +10123,7 @@ async def test_slash_status_uses_live_hooks_usage_and_cost_over_real_transport(
     from zeta.tui.app import _status_card_lines
 
     home = tmp_path / "home"
-    home.mkdir()
+    home.mkdir(mode=0o700)
     (home / "hooks.toml").write_text(
         '[[hook]]\nevent = "stop"\ncommand = "true"\n', encoding="utf-8"
     )
@@ -13625,7 +13625,7 @@ async def test_slash_run_mcp_credential_evidence_recovery(
 ) -> None:
     home = tmp_path / "home"
     project = tmp_path / "project"
-    home.mkdir()
+    home.mkdir(mode=0o700)
     project.mkdir()
     initialize_storage_home(home)
     (home / "mcp.json").write_text(

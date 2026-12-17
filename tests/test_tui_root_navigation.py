@@ -124,7 +124,7 @@ def _write_root_home(home: Path) -> RootHome:
     holds only a few rows.
     """
 
-    home.mkdir()
+    home.mkdir(mode=0o700)
     store = ConversationStore(home / "sessions")
     store.append_message(
         Message(
@@ -2313,7 +2313,7 @@ async def test_an_eviction_keeps_the_prompt_the_new_front_shows_above_its_failed
     tmp_path: Path,
 ) -> None:
     home = tmp_path / "home"
-    home.mkdir()
+    home.mkdir(mode=0o700)
     store = ConversationStore(home / "sessions")
     try:
         for turn in range(300):
@@ -3376,7 +3376,7 @@ async def test_a_reload_keeps_the_view_on_the_printed_row_at_its_top(root_home: 
 
 
 def _small_root_home(path: Path) -> RootHome:
-    path.mkdir()
+    path.mkdir(mode=0o700)
     store = ConversationStore(path / "sessions")
     try:
         store.append_message(

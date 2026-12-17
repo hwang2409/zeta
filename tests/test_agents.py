@@ -276,7 +276,7 @@ async def test_model_selected_child_resolves_ollama_endpoint_centrally(
 ) -> None:
     home = tmp_path / "home"
     project = tmp_path / "project"
-    home.mkdir()
+    home.mkdir(mode=0o700)
     (home / "settings.toml").write_text(
         'ollama_base_url = "http://settings.example"\n', encoding="utf-8"
     )
@@ -456,7 +456,7 @@ async def test_custom_agent_model_selects_the_child_backend(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     home = tmp_path / "home"
-    home.mkdir()
+    home.mkdir(mode=0o700)
     monkeypatch.setenv("ZETA_HOME", str(home))
     _write_agent(
         home / "agents" / "modelled.md",

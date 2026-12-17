@@ -815,7 +815,7 @@ def test_project_instructions_unregistered_git_repo_suggests_project_init(
     root = tmp_path / "project"
     root.mkdir()
     subprocess.run(["git", "init", "-q"], cwd=root, check=True)
-    home.mkdir()
+    home.mkdir(mode=0o700)
     (home / "settings.toml").write_text("auto_project = false\n")
     monkeypatch.setenv("ZETA_HOME", str(home))
     monkeypatch.chdir(root)
