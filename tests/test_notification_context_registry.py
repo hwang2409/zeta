@@ -369,9 +369,12 @@ async def test_competing_root_writes_are_serialized(tmp_path, monkeypatch, race)
                 "correlation_key": "host-event", "work": _params()["work"],
             }]}
         else:
-            assert result == registry.RegistrationRefusal("work_retired")
+            assert isinstance(result, dict) and result.get("status") == "terminal_associated", result
+            assert result["accepted"] is True and result["duplicate"] is False
+            assert result["source"] == {"notification_id": notice.id}
             assert registry.claimed_event(staged.notification_message) is None
-        assert len(_rows(store)) == int(race == "register-first")
+            assert _rows(store)[0]["data"]["terminal_source"] == result["source"]
+        assert len(_rows(store)) == 1
     finally:
         release.set()
         await await_or_fail(asyncio.gather(*commands, return_exceptions=True), what="drain store commands")
