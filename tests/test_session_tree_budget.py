@@ -426,8 +426,8 @@ asyncio.run(run())
 @pytest.mark.platform
 @pytest.mark.asyncio
 async def test_main_home_advances_all_multichannel_storage_features(tmp_path):
-    main_epoch = 15
-    port_epoch = 16
+    predecessor_epoch = 15
+    multichannel_epoch = 16
     features = (
         StorageFeature.SESSION_TREE_BUDGET,
         StorageFeature.DELIVERY_TOOL_POLICY,
@@ -437,7 +437,7 @@ async def test_main_home_advances_all_multichannel_storage_features(tmp_path):
         StorageFeature.NOTIFICATION_CONTEXT,
         StorageFeature.STAGED_NOTIFICATION_CONTEXT,
     )
-    root = _root(tmp_path, epoch=main_epoch)
+    root = _root(tmp_path, epoch=predecessor_epoch)
     contents = [TextContent("existing main session")]
 
     # The main writer exits before the offline format advance.
@@ -465,7 +465,7 @@ with ConversationStore(sys.argv[1], session_id=sys.argv[2]) as store:
         subprocess.run, (sys.executable, "-c", write_session, str(root.parent), root.name, contents[0].text),
         check=True, timeout=hang_guard(),
     )
-    await asyncio.to_thread(assert_features, main_epoch, False)
+    await asyncio.to_thread(assert_features, predecessor_epoch, False)
     owner = SessionTreeBudget(tmp_path, _ROOT.session_id, _OWNER)
     assert await owner.snapshot() is None
     turn = await owner.admit_turn(_ROOT)
@@ -473,16 +473,18 @@ with ConversationStore(sys.argv[1], session_id=sys.argv[2]) as store:
     with pytest.raises(BudgetError, match="requires an advanced storage epoch"):
         await owner.create(BudgetLimits(2, 1, 3))
     assert not (root / "session_tree_budget.json").exists()
-    await asyncio.to_thread(advance, tmp_path, expected_epoch=main_epoch)
-    await asyncio.to_thread(assert_features, port_epoch, True)
+    await asyncio.to_thread(
+        advance, tmp_path, expected_epoch=predecessor_epoch, target_epoch=multichannel_epoch,
+    )
+    await asyncio.to_thread(assert_features, multichannel_epoch, True)
     await asyncio.to_thread(assert_existing_session_is_readable)
     assert await owner.snapshot() is None  # No historical counters are inferred.
     await owner.create(BudgetLimits(2, 1, 3))
     with pytest.raises(StorageFormatError, match="newer than writer capability 15"):
-        verify(tmp_path, capability=main_epoch)
+        verify(tmp_path, capability=predecessor_epoch)
     with pytest.raises(StorageFormatError, match="newer than writer capability 15"):
-        await asyncio.to_thread(open_writer, tmp_path, capability=main_epoch)
-    assert verify(tmp_path).writer_epoch == port_epoch
+        await asyncio.to_thread(open_writer, tmp_path, capability=predecessor_epoch)
+    assert verify(tmp_path).writer_epoch == multichannel_epoch
     assert (await owner.snapshot()).used == BudgetCounters(0, 0, 0)
     with pytest.raises(BudgetError, match="changed after turn admission"):
         await owner.admit_attempt(turn)
