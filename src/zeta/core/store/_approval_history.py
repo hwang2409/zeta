@@ -30,6 +30,7 @@ class _ApprovalNowSnapshot:
     states: dict[str, tuple[ToolCall, str | None]]
     resolutions: dict[str, Mapping[str, Any]]
     pending: tuple[tuple[int, str, Mapping[str, object]], ...]
+    policy_bound: frozenset[str]
 
 
 def validate_approval_history_data(data: Mapping[str, Any]) -> None:
@@ -184,6 +185,7 @@ class ApprovalHistoryStoreMixin:
         resolutions: dict[str, Mapping[str, Any]] = {}
         resolved: set[str] = set()
         requested: list[tuple[int, str, Mapping[str, object]]] = []
+        policy_bound: set[str] = set()
         for entry in self.approval_payloads():
             if entry.type == "message":
                 for request in entry.data.get("approval_requests", []):
@@ -193,6 +195,8 @@ class ApprovalHistoryStoreMixin:
                         None,
                     )
                     requested.append((entry.seq, request_id, request["tool_call"]))
+                    if "delivery_tool_policy_bound" in entry.data["message"].get("metadata", {}):
+                        policy_bound.add(request_id)
             elif entry.type == "approval_resolution":
                 request_id = entry.data["request_id"]
                 resolved.add(request_id)
@@ -205,7 +209,7 @@ class ApprovalHistoryStoreMixin:
                 key=lambda row: row[0],
             )
         )
-        return _ApprovalNowSnapshot(states, resolutions, pending)
+        return _ApprovalNowSnapshot(states, resolutions, pending, frozenset(policy_bound))
 
     # The owner loop reads the request it just published (ApprovalPolicy and the
     # serve admission) and the resolution it just wrote (the stale sweep) from
@@ -214,6 +218,9 @@ class ApprovalHistoryStoreMixin:
         self, request_id: str
     ) -> tuple[ToolCall, str | None] | None:
         return self._approval_now_snapshot().states.get(request_id)
+
+    def approval_requires_live_delivery(self, request_id: str) -> bool:
+        return request_id in self._approval_now_snapshot().policy_bound
 
     def remember_pending_approval_execution(
         self, request_id: str, definition: tuple[str, str | None]

@@ -53,6 +53,8 @@ def _page(store, request_id, features, source, start, backward, limit, max_bytes
         "include_delivery_id": {"delivery_id", "user_message_event", "user_message_delivery_id"} <= features,
         "fidelity": "session_history_fidelity" in features,
         "content_read": "content_read" in features,
+        "notification_context": "notification_context_v1" in features,
+        "delivery_policy": "delivery_tool_policy_v1" in features,
         "approval_origin": "tool_approval_origin" in features,
     }
     projection = history_projection(store, served_turn_end="served_turn_end" in features, **row_features)

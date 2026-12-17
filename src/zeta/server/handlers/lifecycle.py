@@ -7,12 +7,18 @@ import contextlib
 import re
 from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager, contextmanager
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from typing import TYPE_CHECKING, Any
 
 from ...config.home_settings import HomeSettingsError
 from ...core.session_execution import SessionOwnedError
 from ...core.session_files import SessionIdAmbiguousError, SessionNotFoundError
+from ...core.session_tree_budget import (
+    BudgetConflict,
+    BudgetEnableBusy,
+    BudgetError,
+    BudgetLimits,
+)
 from ...mcp.config import (
     MCPServerConfig,
     home_config_path,
@@ -167,6 +173,29 @@ async def _session_swap(
                 raise
 
 
+_BUDGET = "session_tree_budget"
+_BUDGET_FEATURE = "session_tree_budget_v1"
+
+
+def _budget_limits(self, params: dict[str, Any]) -> BudgetLimits | None:
+    if _BUDGET not in params:
+        return None
+    validation.require_feature(self, _BUDGET_FEATURE, _BUDGET)
+    try:
+        return BudgetLimits.from_mapping(params[_BUDGET])
+    except BudgetError:
+        raise ProtocolError(ErrorDescriptor.INVALID_PARAMS, "invalid session_tree_budget") from None
+
+
+async def _budget_projection(self, controller: SessionUse | SessionController) -> dict[str, object]:
+    loop = controller.runtime.loop
+    if _BUDGET_FEATURE in self.features and loop is not None:
+        owner = await loop.prepare_session_tree_budget()
+        if owner is not None and (snapshot := await owner.snapshot()) is not None:
+            return {_BUDGET: snapshot.to_wire()}
+    return {}
+
+
 async def new_session(self, params: dict[str, Any], controller: SessionUse) -> dict[str, object]:
     return await _setup(self, _new_session, params, controller)
 
@@ -183,7 +212,14 @@ async def _setup(self, body: Any, params: dict[str, Any], controller: SessionUse
     async def setup() -> dict[str, object]:
         # a queued wake may not start its setup while this state change runs
         with controller.control.hold_wake_start():
-            return await body(self, params, controller)
+            try:
+                return await body(self, params, controller)
+            except BudgetConflict as exc:
+                raise ProtocolError(ErrorDescriptor.SESSION_TREE_BUDGET_CONFLICT, str(exc), asdict(exc.limits)) from None
+            except BudgetEnableBusy:
+                raise ProtocolError(ErrorDescriptor.SESSION_TREE_BUDGET_ENABLE_BUSY, "session tree is not idle") from None
+            except BudgetError:
+                raise ProtocolError(ErrorDescriptor.INTERNAL_ERROR, "session tree budget unavailable") from None
 
     return await controller.run(setup())
 
@@ -191,6 +227,7 @@ async def _setup(self, body: Any, params: dict[str, Any], controller: SessionUse
 async def _new_session(
     self, params: dict[str, Any], controller: SessionUse | SessionController
 ) -> dict[str, object]:
+    limits = _budget_limits(self, params)
     acquisition = None
     try:
         cwd = None
@@ -222,6 +259,7 @@ async def _new_session(
                 model=initial_model,
                 cwd=cwd,
                 home_yolo=home_settings["home_yolo"],
+                **({"budget_limits": limits} if limits is not None else {}),
             )
             if incoming is not None:
                 if self.server.controllers.controller_mode == "multi":
@@ -259,7 +297,7 @@ async def _new_session(
             await controller.control.controller_ready()
             await _publish_project_registry_notice(self, controller)
             await controller.control.publish_session_grant_reset()
-            snapshot = {"session": session_snapshot(self, controller)}
+            snapshot = {"session": session_snapshot(self, controller), **await _budget_projection(self, controller)}
             if acquisition is not None:
                 self.server.controllers.commit_session(acquisition, self.resident_release_policy).release()
                 await leaving.leave(self)
@@ -282,6 +320,7 @@ def _clear_unopened_host_commands(controller: SessionUse | SessionController) ->
 async def _resume(
     self, params: dict[str, Any], controller: SessionUse | SessionController
 ) -> dict[str, object]:
+    limits = _budget_limits(self, params)
     resident = None
     try:
         state = controller.runtime.state
@@ -297,7 +336,7 @@ async def _resume(
             resident = await _multi_resident(self, params, session_id, controller)
         else:
             attached, park = await _resume_live_or_parked(
-                self, session_id, bindings, commands, park, controller
+                self, session_id, bindings, commands, park, controller, limits=limits
             )
             if attached is not None:
                 return attached
@@ -305,10 +344,10 @@ async def _resume(
         _clear_unopened_host_commands(controller)
         raise
     if resident is not None:
-        return await _resume_resident(self, session_id, resident, bindings, commands, controller)
+        return await _resume_resident(self, session_id, resident, bindings, commands, controller, limits=limits)
     return await _resume_reopen(
         self, params, session_id, bindings, commands, park, previous_session_id, controller,
-        exempt=exempt,
+        exempt=exempt, limits=limits,
     )
 
 
@@ -342,6 +381,7 @@ async def _resume_resident(
     bindings: tuple[dict[str, dict[str, str]], dict[str, MCPServerConfig]] | None,
     commands: SessionHostCommands,
     controller: SessionUse | SessionController,
+    *, limits: BudgetLimits | None = None,
 ) -> dict[str, object]:
     """Attach this multi controller to the session's resident record."""
     acquisition = None
@@ -362,7 +402,7 @@ async def _resume_resident(
                             ErrorDescriptor.CONNECTION_CAPACITY, "another client is already connected"
                         )
                 attached = await _attach_live_turn(
-                    self, bindings, commands, controller=target_use
+                    self, bindings, commands, controller=target_use, limits=limits
                 )
                 if acquisition.previous is not acquisition.target:
                     await target_use.control.publish_session_grant_reset()
@@ -381,6 +421,17 @@ async def _resume_resident(
             target_use.release()
 
 
+async def _configure_resident_budget(control, limits: BudgetLimits) -> None:
+    # A resident turn may use an identical existing configuration, but must
+    # not start an unlimited dispatch while a first sidecar is being created.
+    with control.hold_wake_start():
+        if control.holds_work() or control._session_swap_active:
+            await control.runtime.loop.configure_session_tree_budget(limits, busy=lambda: True)
+        else:
+            with control.reserve_session_swap():
+                await control.runtime.loop.configure_session_tree_budget(limits, busy=control.holds_work)
+
+
 async def _resume_reopen(
     self,
     params: dict[str, Any],
@@ -392,6 +443,7 @@ async def _resume_reopen(
     controller: SessionUse | SessionController,
     *,
     exempt: bool = False,
+    limits: BudgetLimits | None = None,
 ) -> dict[str, object]:
     """Open the session from disk, in place or in a new pair. ``exempt``: it passed
     visibility only as resident; if it is no longer resident (its grace ended, or its
@@ -403,6 +455,8 @@ async def _resume_reopen(
         if self.server.controllers.resident(session_id) is None:
             # before the swap, so a refusal still changes nothing
             await require_stored_visible(controller.runtime, session_id)
+    if limits is not None and controller.runtime.loop is not None and controller.runtime.session_id == session_id:
+        await _configure_resident_budget(controller.control, limits)
     try:
         async with _session_swap(self, park, controller, session_id) as (incoming, leaving):
             if not multi:
@@ -424,9 +478,10 @@ async def _resume_reopen(
                 # above is checked as stored once more
                 await require_stored_visible(controller.runtime, session_id)
             runtime = (incoming.control if incoming is not None else controller.control).runtime
+            budget_kwargs = {"budget_limits": limits} if limits is not None else {}
             if unhealthy_same_session:
                 try:
-                    await runtime.resume_session(session_id, force=True)
+                    await runtime.resume_session(session_id, force=True, **budget_kwargs)
                 except OrphanedToolProcessError as exc:
                     raise ProtocolError(
                         ErrorDescriptor.OPERATION_BUSY, str(exc),
@@ -440,6 +495,8 @@ async def _resume_reopen(
                         str(exc),
                         {"session_id": session_id},
                     ) from exc
+                except BudgetError:
+                    raise
                 except Exception as exc:
                     raise ProtocolError(
                         ErrorDescriptor.INTERNAL_ERROR,
@@ -447,7 +504,7 @@ async def _resume_reopen(
                     ) from exc
             else:
                 try:
-                    await runtime.resume_session(session_id)
+                    await runtime.resume_session(session_id, **budget_kwargs)
                 except OrphanedToolProcessError as exc:
                     raise ProtocolError(
                         ErrorDescriptor.OPERATION_BUSY, str(exc),
@@ -487,7 +544,7 @@ async def _resume_reopen(
             await controller.control.controller_ready()
             await _publish_project_registry_notice(self, controller)
             await controller.control.publish_session_grant_reset()
-            snapshot = {"session": session_snapshot(self, controller)}
+            snapshot = {"session": session_snapshot(self, controller), **await _budget_projection(self, controller)}
             if acquisition is not None:
                 self.server.controllers.commit_session(acquisition, self.resident_release_policy).release()
                 await leaving.leave(self)
@@ -508,6 +565,7 @@ async def _resume_live_or_parked(
     candidate: SessionHostCommands,
     park: bool,
     controller: SessionUse | SessionController,
+    *, limits: BudgetLimits | None = None,
 ) -> tuple[dict[str, object] | None, bool]:
     """Attach to the open session's busy turn or to a parked pair and return the
     result; else return None and whether the reopen takes a new pair."""
@@ -527,11 +585,11 @@ async def _resume_live_or_parked(
         and not control._session_swap_active
         and not control.unhealthy()
     ):
-        return await _attach_live_turn(self, bindings, candidate, controller=controller), park
+        return await _attach_live_turn(self, bindings, candidate, controller=controller, limits=limits), park
     parked = parking.get(session_id)
     if park and parked is not None:
         if not parked.control.unhealthy():
-            return await _attach_live_turn(self, bindings, candidate, parked=parked, controller=controller), park
+            return await _attach_live_turn(self, bindings, candidate, parked=parked, controller=controller, limits=limits), park
         # as for the open session: close it (its turn ends disconnect), reopen from disk
         parking.close(parked.control)
         await self.server.controllers.wait_closed(session_id)
@@ -579,6 +637,7 @@ async def _attach_live_turn(
     candidate: SessionHostCommands,
     *,
     parked: SessionController | None = None,
+    limits: BudgetLimits | None = None,
     controller: SessionUse | SessionController,
 ) -> dict[str, object]:
     """Attach to the active session's busy turn, or to a ``parked`` pair, without
@@ -609,9 +668,12 @@ async def _attach_live_turn(
                 ErrorDescriptor.OPERATION_BUSY,
                 "mcp_bindings cannot change during a live turn",
             )
+    if limits is not None:
+        await _configure_resident_budget(control, limits)
     if parked is not None:
         # one step after the last await: the pair cannot start closing first
         controller = self.server.attach(parked, self)
+    self.hold_resume_wake(control)
     # Bind host commands before the await, so a turn that ends meanwhile never
     # sees a half-attached session. The running turn keeps its snapshot.
     with control.hold_binding_transition():
@@ -632,8 +694,9 @@ async def _attach_live_turn(
                 # the turn ended during the rebind, or a parked pair only held background
                 # work: this is a plain resume of an idle session
                 await control.controller_ready()
-                return {"session": session_snapshot(self, controller)}
-            return {"session": session_snapshot(self, controller), "attached": "live_turn"}
+                return {"session": session_snapshot(self, controller), **await _budget_projection(self, controller)}
+            return {"session": session_snapshot(self, controller), "attached": "live_turn",
+                    **await _budget_projection(self, controller)}
         except BaseException:
             control._active_host_commands, control._host_binding_required = previous
             raise
@@ -897,6 +960,15 @@ async def status(
     slash_command = controller.control.slash_lock.status()
     if slash_command is not None:
         status["slash_command"] = slash_command
+    try:
+        status.update(await _budget_projection(self, controller))
+    except BudgetError:
+        raise ProtocolError(ErrorDescriptor.INTERNAL_ERROR, "session tree budget unavailable") from None
+    if "delivery_tool_policy_v1" in self.features:
+        from ...runtime.status import viewed_delivery_policy
+
+        if (summary := viewed_delivery_policy(loop)) is not None:
+            status["delivery_tool_policy"] = summary
     return status
 
 

@@ -77,7 +77,6 @@ from .session_controllers import (
 from .session_replay import ReplayScopeId
 from .session_visibility import ReadScope, read_scope
 from .transport import TcpDiscovery, WebSocketServer, _UnixSocketListener
-from .turn_context import PendingTurnContexts
 
 logger = logging.getLogger(__name__)
 
@@ -253,7 +252,6 @@ class ZetaServer:
         self._frame_writes = FrameWriteOwner()
         self._idle_drain: asyncio.Task[None] | None = None
         self._close_task: CloseOnce | None = None
-        self.turn_contexts = PendingTurnContexts()
         self.foreground_event_publisher = foreground_event_publisher or ForegroundEventPublisher()
         self._account_homes = None if self._borrowed else runtime.account_homes
         control = ServeControl(self, runtime, self.foreground_event_publisher)
@@ -698,6 +696,8 @@ class _Client:
         # holder and the refused connection (no behavior change).
         self._request: tuple[str, str | int, float] | None = None
         self._run_task: asyncio.Task[object] | None = None
+        self._resume_wake: ServeControl | None = None
+        self._resume_scope = contextlib.ExitStack()
         self._chunk_read: asyncio.Task[bytes] | None = None
         # read while an ordinary request runs: running control-lane tasks, and the rest in wire order
         self._control: set[asyncio.Task[bool]] = set()
@@ -902,7 +902,17 @@ class _Client:
     async def _handle(self, request: dict[str, Any]) -> bool:
         """Return whether a rejected hello may be retried on this socket."""
         with request_settlement() as settlement:
-            return await self._handle_request(request, settlement)
+            if request["method"] != "resume":
+                return await self._handle_request(request, settlement)
+            with self._resume_scope:
+                try:
+                    return await self._handle_request(request, settlement)
+                finally:
+                    self._resume_wake = None
+
+    def hold_resume_wake(self, control: ServeControl) -> None:
+        self._resume_scope.enter_context(control.hold_wake_attach(self))
+        self._resume_wake = control
 
     async def _handle_request(
         self, request: dict[str, Any], settlement: RequestSettlement,
@@ -941,6 +951,11 @@ class _Client:
                 )
             else:
                 written = await self._write(self.codec.response(request_id, result))
+            if (
+                written and request["method"] == "resume" and self._resume_wake is not None
+                and isinstance(result, dict) and result.get("attached") == "live_turn"
+            ):
+                self._resume_wake.replay_wake_start(self)
             if (
                 written
                 and request["method"] == "hello"
@@ -1390,6 +1405,14 @@ class _Client:
             offered = {item for item in offered if not item.startswith("projects")}
         if self.server._borrowed:
             offered.discard("session_park")
+        if not feature_enabled(
+            self.server.manager._storage_lease.observed_epoch, StorageFeature.DELIVERY_TOOL_POLICY_ACCEPTANCE,
+        ):
+            offered.discard("delivery_tool_policy_v1")
+        if protocol_version == "1.1" or not feature_enabled(
+            self.server.manager._storage_lease.observed_epoch, StorageFeature.NOTIFICATION_CONTEXT,
+        ):
+            offered.discard("notification_context_v1")
         accepted = negotiated_features(offered)
         role = params.get("role", "controller")
         if role == "controller" and self.max_role == "observer":

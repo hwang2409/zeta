@@ -107,6 +107,7 @@ from .core.context_parts.admission import (
     RequestBudgetExceeded,
     SessionRequestAdmission,
 )
+from .core.session_tree_budget import BudgetError
 from .protocol.types import (
     CompletionBackend,
     ContentBlock,
@@ -289,6 +290,7 @@ class CompactionPolicy:
         backend: CompletionBackend | None = None,
         max_source_tokens: int = SUMMARY_SOURCE_TOKEN_LIMIT,
         max_fallback_chars: int | None = None,
+        map_concurrency: int = 3,
         on_success: Callable[[], Awaitable[None] | None] | None = None,
         on_usage: Callable[[Mapping[str, Any]], None] | None = None,
         on_telemetry: Callable[[Mapping[str, Any]], None] | None = None,
@@ -424,7 +426,7 @@ class CompactionPolicy:
             record_telemetry(1, 0.0, perf_counter() - started)
             return result
         map_started = perf_counter()
-        semaphore = asyncio.Semaphore(3)
+        semaphore = asyncio.Semaphore(map_concurrency)
         map_failed = asyncio.Event()
 
         async def map_one(source: str, fallback_source: str) -> str:
@@ -781,6 +783,7 @@ class CompactionPolicy:
                     if isinstance(
                         exc,
                         (
+                            BudgetError,
                             CompletionCleanupError,
                             SummaryCompletionError,
                             RequestBudgetExceeded,

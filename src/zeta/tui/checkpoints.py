@@ -56,6 +56,7 @@ from .render import (
     approval_row_text,
     is_retryable_error,
     render_error_card,
+    render_event,
     render_markdown,
     render_thought,
 )
@@ -1005,6 +1006,14 @@ class HistoryEntryRenderer:
         message = entry.message
         if message is None:
             raise RuntimeError("TUI message projection is missing its message")
+        from ..core.store.notification_context import CLAIMED_EVENT, claimed_event
+
+        if (claim := claimed_event(message)) is not None:
+            key = f"{entry.id}:{CLAIMED_EVENT}"
+            if key not in self._rendered_messages:
+                self._rendered_messages.add(key)
+                self._print_unit(render_event(StreamEvent(StreamEventType.NOTIFICATION_CONTEXT_CLAIMED, data=claim)), blank_before=True)
+            return
         if is_passive_harness_message(message):
             notice_text = _visible_harness_notice_text(message)
             if notice_text is not None:

@@ -307,6 +307,8 @@ def row_facts(
         )
     if entry.type == "warning":
         return (entry.data.get("kind"),)
+    if entry.type == "child_run_started":
+        return (entry.data["run_id"],)
     if entry.type == "notification":
         data = entry.data
         return tuple(data.get(key) for key in ("kind", "task_id", "child_instance_id", "display_only"))

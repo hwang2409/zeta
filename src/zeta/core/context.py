@@ -23,6 +23,7 @@ from ..context_accounting import (
     cooperative_call as _cooperative_call,
     message_token_count as _message_token_count,
 )
+from .session_tree_budget import BudgetPurpose
 from .context_parts.admission import (
     AdmittedSessionRequest,
     RequestBudgetExceeded,
@@ -307,17 +308,23 @@ class ContextAssembler(ContextMarkerMixin):
                 raise BudgetExceeded(f"{exc}; {model_limit}") from exc
             raise BudgetExceeded(str(exc)) from exc
 
-    def dispatch_admitted_request(
+    @property
+    def request_admission(self) -> SessionRequestAdmission:
+        return self._request_admission
+
+    async def dispatch_admitted_request(
         self,
         backend: CompletionBackend,
         request: AdmittedSessionRequest,
         *,
         control: Any,
+        purpose: BudgetPurpose = "foreground",
     ) -> Any:
         """Dispatch a request previously admitted for the current session."""
 
-        completion = self._request_admission.dispatch(
-            backend, request, control=control
+        completion = await self._request_admission.dispatch(
+            backend, request.messages, request.tool_schemas, control=control,
+            purpose=purpose, estimated_tokens=request.estimated_tokens,
         )
         # only session requests set the display; a summary request does not
         self._display_tokens = request.estimated_tokens
@@ -720,6 +727,8 @@ class ContextAssembler(ContextMarkerMixin):
                 [item.message for item in candidates],
                 backend=admitted_backend,
                 max_fallback_chars=low,
+                # A budgeted session can own only one physical attempt at a time.
+                map_concurrency=1 if self._request_admission.tree_budget is not None else 3,
                 # Product backends can expose smaller windows than model cards.
                 # Bound each request and summarize larger ranges in chunks.
                 # Keep the budget-relative bound for small configured budgets.

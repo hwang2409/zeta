@@ -34,6 +34,7 @@ from .agent_progress import (
     remove_live_agent_lifecycle,
 )
 from .checkpoints import ConversationIntegrityError, _now, load_session_json
+from .delivery_tool_policy import DELIVERY_POLICY_BOUNDS
 from .session_files import (
     child_directory,
     read_session_file,
@@ -554,6 +555,10 @@ class AgentStateMixin:
         if resume is not None:
             if not self.child_recovery_enabled or not background:
                 raise ValueError("child recovery is unavailable for this marker")
+            if "delivery_tool_policy" in resume and not self.child_delivery_policy_enabled:
+                raise ValueError("child delivery tool policy requires a newer storage epoch")
+            if DELIVERY_POLICY_BOUNDS in resume and not self.deferred_delivery_policy_enabled:
+                raise ValueError("deferred delivery policy requires a newer storage epoch")
             validate_child_resume(resume)
         with self._append_lock():
             self._load()
@@ -577,6 +582,14 @@ class AgentStateMixin:
             marker.update(_agent_type_metadata(agent_type))
             self._child_markers.put(child_instance_id or tool_call.id, marker)
             self._write_session_state(self.bash_cwd, self._todo_items)
+
+    @property
+    def deferred_delivery_policy_enabled(self) -> bool:
+        return feature_enabled(self._storage_lease.observed_epoch, StorageFeature.DELIVERY_TOOL_POLICY_DEFERRED)
+
+    @property
+    def child_delivery_policy_enabled(self) -> bool:
+        return feature_enabled(self._storage_lease.observed_epoch, StorageFeature.DELIVERY_TOOL_POLICY_CHILD)
 
     @property
     def child_recovery_enabled(self) -> bool:

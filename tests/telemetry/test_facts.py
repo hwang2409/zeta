@@ -817,7 +817,10 @@ async def test_request_admission_and_dispatch_mirror(source_projection, branch):
         request = await admission.admit(messages, [])
         budget = CompletionRetryBudget(max_attempts=0 if branch == 'exhausted' else 1)
         control = CompletionControl(None, ResetPolicy.NO_RESET, budget, None)
-        run = admission.dispatch(backend, request, control=control)
+        run = await admission.dispatch(
+            backend, request.messages, request.tool_schemas, control=control,
+            purpose="foreground", estimated_tokens=request.estimated_tokens,
+        )
         try:
             if branch == 'exhausted':
                 with pytest.raises(RuntimeError, match='provider retry budget exhausted'):

@@ -1447,14 +1447,14 @@ async def test_wake_held_across_session_change_does_not_run_on_old_session(
 ) -> None:
     server, reader, writer, session_id = await _serve_after_first_turn(tmp_path)
     started: list[str] = []
-    original_run = server.turn_contexts.run_notification_turn
+    original_run = AgentLoop.run_notification_turn
 
-    async def observed_run(woken_session_id: str, *args: Any, **kwargs: Any):
-        started.append(woken_session_id)
-        return await original_run(woken_session_id, *args, **kwargs)
+    def observed_run(loop: AgentLoop, *args: Any, **kwargs: Any):
+        started.append(loop.store.session_id)
+        return original_run(loop, *args, **kwargs)
 
     # test-contract: seam the notification turn body starts only after the start gate
-    monkeypatch.setattr(server.turn_contexts, "run_notification_turn", observed_run)
+    monkeypatch.setattr(AgentLoop, "run_notification_turn", observed_run)
     hold = server.controllers.attached().control.hold_wake_start()
     hold.__enter__()
     held = True
@@ -1584,10 +1584,10 @@ async def test_pre_dispatch_stall_is_visible_while_durable_stage_is_shielded(
         await _request(reader, writer, 3, "send", {"text": "start"})
         await await_or_fail(entered.wait(), what="child delivery committed before install")
         assert child_store is not None
-        assert child_store.agent_lifecycle()["current_step"] == "turn 1: admitting request"
+        assert child_store.agent_lifecycle()["current_step"] == "turn 1: claiming delivery"
         clock.advance(15 * 60)
         await await_or_fail(cancelled.wait(), what="watchdog cancelled durable stage")
-        step = "turn 1: stalled 15m in request admission, cancelling"
+        step = "turn 1: stalled 15m in delivery claim, cancelling"
         assert child_store.agent_lifecycle()["current_step"] == step
         assert backend.child_prompts == []
         assert not release.is_set()
@@ -1599,7 +1599,7 @@ async def test_pre_dispatch_stall_is_visible_while_durable_stage_is_shielded(
         )
         notice = frames[-1]["params"]["data"]
         assert notice["text"] == (
-            "turn stalled for 15 min while admitting request (stage: request admission)"
+            "turn stalled for 15 min while claiming delivery (stage: delivery claim)"
         )
         assert any(
             frame.get("params", {}).get("data", {}).get("step") == step

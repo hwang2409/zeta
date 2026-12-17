@@ -8,7 +8,6 @@ from typing import Any
 
 from ...mcp import MCPManagementError, MCPToolRefreshError
 from .. import abort_scope, accounts, model_selection, slash_commands
-from .. import control as session_grants
 from ..protocol import (
     APPROVAL_SCOPES,
     RESOURCE_METHODS,
@@ -32,7 +31,7 @@ from . import (
     settings,
     validation,
 )
-from .resources import interaction
+from .resources import interaction, notification_context, session_grants
 from .run_work import cancel_background_task, list_run_work
 from .state import (
     state_accounts,
@@ -129,7 +128,7 @@ RESOLVE: dict[MethodDescriptor | tuple[str, str], Resolve] = {
     _M.LOGIN_CANCEL: _O,
     _M.LOGIN_PROVIDERS: _N,
     _M.PING: _N,
-    _M.SET_TURN_CONTEXT: _F,
+    (notification_context.FEATURE, notification_context.REGISTER): _O,
     _M.LIST_PROJECTS: _N,
     _M.PROJECT_SHOW: _N,
     _M.PROJECT_MEMORY_LOG: _N,
@@ -223,6 +222,8 @@ def _policy_key(descriptor: MethodDescriptor | ResourceDescriptor) -> MethodDesc
 def _valid_resolve_policy(descriptor: MethodDescriptor | ResourceDescriptor, policy: Resolve) -> bool:
     if _policy_key(descriptor) == (interaction.FEATURE, interaction.JOIN):
         return descriptor.access is Access.CONTROLLER_WRITE and policy is Resolve.INTERACTION_JOIN
+    if isinstance(descriptor, ResourceDescriptor) and descriptor.access is Access.SESSION_MUTATION:
+        return policy is Resolve.OWNED
     access = descriptor.access
     return (
         policy is not Resolve.INTERACTION_JOIN
@@ -388,7 +389,8 @@ async def child_run_events(client, request_id, params, controller):
             )
             result = connections.finish_replay_join(pending, history, frontier_seq, None)
             current = connections.child_runs.current(params["run_id"])
-            return {**result, "child": current[0] if current is not None else row, "revision": current[1] if current is not None else 0}
+            child = child_runs.project_policy(client, selected.runtime.loop, current[0] if current is not None else row)
+            return {**result, "child": child, "revision": current[1] if current is not None else 0}
 
 
 async def _mutable_store(controller, params):
@@ -567,12 +569,6 @@ async def ping(client, request_id, params, controller):
     return {"pong": True}
 
 
-async def set_turn_context(client, request_id, params, controller):
-    return client.server.turn_contexts.set_request(
-        client.features, controller.runtime, params
-    )
-
-
 async def _project(client, request_id, params, method, **kwargs):
     return await asyncio.to_thread(
         method, partial(client.codec.response_fits, request_id), params, **kwargs,
@@ -709,7 +705,6 @@ HANDLERS: dict[MethodDescriptor, Handler] = {
     MethodDescriptor.LOGIN_CANCEL: login_cancel,
     MethodDescriptor.LOGIN_PROVIDERS: login_providers,
     MethodDescriptor.PING: ping,
-    MethodDescriptor.SET_TURN_CONTEXT: set_turn_context,
     MethodDescriptor.LIST_PROJECTS: list_projects,
     MethodDescriptor.PROJECT_SHOW: project_show,
     MethodDescriptor.PROJECT_MEMORY_LOG: project_memory_log,
@@ -788,10 +783,16 @@ async def dispatch(
     method: str,
     params: dict[str, Any],
 ) -> object:
+    if method != notification_context.REGISTER and "delivery_tool_policy" in params and (
+        method not in {"send", "steer"} or "delivery_tool_policy_v1" not in client.features  # type: ignore[attr-defined]
+    ):
+        raise ProtocolError(ErrorDescriptor.INVALID_PARAMS, "invalid params")
     handled, result = await client._route_request(request_id, method, params)  # type: ignore[attr-defined]
     if handled:
         return result
     descriptor = MethodDescriptor.for_wire(method, client.features)  # type: ignore[attr-defined]
+    if method == notification_context.REGISTER and descriptor is not None:
+        _require_negotiated(client, descriptor)
     require_access(
         getattr(client, "role", None), method, descriptor.access if descriptor is not None else None,
         # home_settings_v1 shipped on main before the shared resource codes and keeps main's reply
@@ -801,6 +802,11 @@ async def dispatch(
         raise ProtocolError(
             ErrorDescriptor.METHOD_NOT_FOUND, f"method not found: {method}"
         )
+    if (
+        "session_tree_budget" in params and method != notification_context.REGISTER
+        and descriptor not in {MethodDescriptor.NEW_SESSION, MethodDescriptor.RESUME}
+    ):
+        raise ProtocolError(ErrorDescriptor.INVALID_PARAMS, "session_tree_budget is only valid on new_session and resume")
     policy = RESOLVE[_policy_key(descriptor)]
     handler = descriptor.handler if isinstance(descriptor, ResourceDescriptor) else HANDLERS[descriptor]
     if policy is not Resolve.OWNED_FIRST:

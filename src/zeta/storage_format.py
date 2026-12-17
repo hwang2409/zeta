@@ -49,6 +49,13 @@ class StorageFeature(StrEnum):
     CHILD_RECOVERY = "child_recovery"
     PROVIDER_RECOVERY = "provider_recovery"
     CHILD_QUESTION_HOLD = "child_question_hold"
+    SESSION_TREE_BUDGET = "session_tree_budget"
+    DELIVERY_TOOL_POLICY = "delivery_tool_policy"
+    DELIVERY_TOOL_POLICY_DEFERRED = "delivery_tool_policy_deferred"
+    DELIVERY_TOOL_POLICY_CHILD = "delivery_tool_policy_child"
+    DELIVERY_TOOL_POLICY_ACCEPTANCE = "delivery_tool_policy_acceptance"
+    STAGED_NOTIFICATION_CONTEXT = "staged_notification_context"
+    NOTIFICATION_CONTEXT = "notification_context"
     GOOGLE_ACCOUNT = "google_account"  # stored google entries stay readable; no writer
 
 
@@ -66,6 +73,13 @@ FEATURE_EPOCHS: Final[dict[StorageFeature, int]] = {
     StorageFeature.CHILD_RECOVERY: 13,
     StorageFeature.GOOGLE_ACCOUNT: 14,
     StorageFeature.EXTERNAL_CHILD_PROCESS: 15,
+    StorageFeature.SESSION_TREE_BUDGET: 16,
+    StorageFeature.DELIVERY_TOOL_POLICY: 16,  # reserved root/revision format
+    StorageFeature.DELIVERY_TOOL_POLICY_ACCEPTANCE: 16,  # live delivery rows
+    StorageFeature.DELIVERY_TOOL_POLICY_DEFERRED: 16,
+    StorageFeature.NOTIFICATION_CONTEXT: 16,
+    StorageFeature.STAGED_NOTIFICATION_CONTEXT: 16,
+    StorageFeature.DELIVERY_TOOL_POLICY_CHILD: 16,  # child resume lower bound and non-replayable approvals
     StorageFeature.CHILD_QUESTION_HOLD: 13,
     StorageFeature.PROVIDER_RECOVERY: 13,
     # APPROVAL_RESTART_REASON and INBOX_DURABLE_INTENT must be fixed int literals
@@ -162,12 +176,22 @@ ACCEPTED_KEY_SETS: Final[dict[str, frozenset[str]]] = {
         "harness", "process", "depth", "cwd", "description", "session_id", "prompt_seq", "prompt_state",
         "effective_max_turns",
     }),
+    "child_resume_policy_binding": frozenset({"delivery_tool_policy", "delivery_policy_bounds"}),
     "child_resume_preset": frozenset({
         "name", "source", "tool_names", "preamble", "prompt_suffix", "allow_delegation",
         "accepts_follow_ups", "explicit_finish", "max_child_depth", "max_turns",
     }),
     "hook_config": frozenset({"hook"}),
     "hook_record": frozenset({"event", "command", "timeout_seconds", "tools", "on_error"}),
+    "notification_context_registered": frozenset({
+        "version", "work", "correlation_key", "context", "ttl_seconds", "registered_at", "expires_at",
+    }),
+    "zeta.notification_context_v1": frozenset({"version", "matches"}),
+    "notification_context_match": frozenset({
+        "registration_row_id", "work", "correlation_key", "notification_ids",
+    }),
+    "notification_context_work": frozenset({"kind", "id"}),
+    "notification_context_envelope": frozenset({"data", "label"}),
     "notification_marker": frozenset({"notification_id"}),
     "turn_history": frozenset({"turn_id", "reason"}),
     "prompt_component": frozenset({"offset", "length", "digest"}),
@@ -176,8 +200,8 @@ ACCEPTED_KEY_SETS: Final[dict[str, frozenset[str]]] = {
     "child_run": frozenset({"run_id", "parent_run_id", "name", "task", "started_at"}),
     "inbox_delegation": frozenset({"from_project", "kind"}),
     "pending_queue_closed": frozenset(),
-    "client_delivery_accepted_outcome": frozenset({"accepted", "session_id"}),
-    "client_delivery_steer_accepted_outcome": frozenset({"accepted"}),
+    "client_delivery_accepted_outcome": frozenset({"accepted", "session_id", "delivery_tool_policy"}),
+    "client_delivery_steer_accepted_outcome": frozenset({"accepted", "delivery_tool_policy"}),
     "fact_floor_root": frozenset({"version", "oldest", "newest"}),
     "fact_floor_aggregate": frozenset({"fact", "first_seq", "last_seq", "value_rank"}),
     "fact_pr": frozenset({"type", "pr"}),
@@ -217,9 +241,9 @@ ACCEPTED_KEY_SETS: Final[dict[str, frozenset[str]]] = {
     'memory_migration_source': frozenset({'source_digest', 'source_version'}),
     'memory_operation_receipt': frozenset({'automatic', 'operation_id', 'reason', 'reconciliation_key', 'result_ids', 'target_ids', 'type'}),
     'background_output_journal_commit': frozenset({'length', 'offset', 'task_id'}),
-    'client_delivery_send_acceptance': frozenset({'delivery_id', 'method', 'outcome', 'status'}),
-    'client_delivery_steer_acceptance': frozenset({'delivery_id', 'method', 'outcome', 'status'}),
-    'client_delivery_queued_steer_acceptance_message': frozenset({'accepted_message', 'delivery_id', 'method', 'outcome', 'status'}),
+    'client_delivery_send_acceptance': frozenset({'delivery_id', 'method', 'outcome', 'status', "delivery_tool_policy", "policy_request_digest"}),
+    'client_delivery_steer_acceptance': frozenset({'delivery_id', 'method', 'outcome', 'status', "delivery_tool_policy", "policy_request_digest"}),
+    'client_delivery_queued_steer_acceptance_message': frozenset({'accepted_message', 'delivery_id', 'method', 'outcome', 'status', "delivery_tool_policy", "policy_request_digest"}),
     'client_delivery_delivered_transition': frozenset({'delivery_id', 'method', 'status'}),
     'client_delivery_dropped_transition': frozenset({'delivery_id', 'method', 'reason', 'status'}),
     'tool_result_text': frozenset({'annotations', 'full_size', 'full_size_chars', 'next_offset', 'spill_path', 'text', 'truncated', 'type'}),

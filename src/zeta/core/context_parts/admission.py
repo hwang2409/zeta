@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
 from ...protocol.types import (
@@ -26,6 +26,7 @@ from ...telemetry.facts import (
 )
 from ...telemetry.final_body import current_logical_call, logical_call_scope
 from ...telemetry.owner import SessionOwner
+from ..session_tree_budget import BudgetPurpose, BudgetSource, SessionTreeBudget
 
 if TYPE_CHECKING:
     from ...telemetry import SpanHandle
@@ -86,6 +87,8 @@ class SessionRequestAdmission:
         self._begin_attempt = begin_attempt
         self._backend = backend
         self.capture_recorder = capture_recorder
+        self.tree_budget: SessionTreeBudget | None = None
+        self.source_session_id = ""
 
     async def admit(
         self,
@@ -117,15 +120,24 @@ class SessionRequestAdmission:
             estimated_tokens,
         )
 
-    def dispatch(
+    async def dispatch(
         self,
         backend: CompletionBackend,
-        request: AdmittedSessionRequest,
+        messages: Sequence[Message],
+        tool_schemas: Sequence[Mapping[str, Any]],
         *,
         control: Any,
-        logical_owner_class: str = "session",
+        purpose: BudgetPurpose,
+        estimated_tokens: int | None = None,
     ) -> Any:
         """Dispatch only an admitted request and record its exact estimate."""
+
+        if self.tree_budget is not None:
+            turn = await self.tree_budget.admit_turn(BudgetSource(self.source_session_id, purpose))
+            control = replace(control, session_tree_turn=turn)
+        if estimated_tokens is None:
+            # Memory reconciliation already owns its project capture scope.
+            return backend.complete(messages, tool_schemas, control=control)
 
         recorder = self.capture_recorder
         socket_path = None
@@ -138,7 +150,7 @@ class SessionRequestAdmission:
             socket_path = active.socket_path
         with logical_call_scope(
             recorder=recorder,
-            logical_owner_class=logical_owner_class,
+            logical_owner_class="compaction" if purpose == "compaction" else "session",
             socket_path=socket_path,
         ) as call:
             operation = recorder.begin_operation(Operation(Kind.CONTEXT), socket_path=socket_path) if recorder else None
@@ -148,15 +160,15 @@ class SessionRequestAdmission:
                 start = operation.offset_ns()
             outcome = Result.SUCCESS
             try:
-                self._begin_attempt(request.messages, request.estimated_tokens)
-                return backend.complete(request.messages, request.tool_schemas, control=control)
+                self._begin_attempt(messages, estimated_tokens)
+                return backend.complete(messages, tool_schemas, control=control)
             except BaseException as exc:
                 outcome = Result.CANCELLED if isinstance(exc, asyncio.CancelledError) else Result.FAILED
                 raise
             finally:
                 if operation is not None:
                     operation.phase(PhaseFact('dispatch', start, operation.offset_ns()))
-                    operation.finish(OperationOutcome(Kind.CONTEXT, outcome, request.estimated_tokens))
+                    operation.finish(OperationOutcome(Kind.CONTEXT, outcome, estimated_tokens))
 
     def update_backend(self, backend: CompletionBackend) -> None:
         """Replace the backend used by admitted compaction requests."""
@@ -179,11 +191,9 @@ class SessionRequestAdmission:
         request = await self.admit(messages, tool_schemas)
         with InferenceObservation() as inference:
             inference.start(self._inference_span(self._backend))
-            completion = self.dispatch(
-                self._backend,
-                request,
-                control=control,
-                logical_owner_class="compaction",
+            completion = await self.dispatch(
+                self._backend, request.messages, request.tool_schemas, control=control,
+                purpose="compaction", estimated_tokens=request.estimated_tokens,
             )
             try:
                 async for event in completion:

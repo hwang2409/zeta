@@ -274,6 +274,20 @@ def test_strict_production_validators_are_bound_to_registry(
 
         return validate
 
+    registration = {
+        "version": 1, "work": {"kind": "background_task", "id": "task-000000000001"},
+        "correlation_key": "item", "context": {"data": None}, "ttl_seconds": 60,
+        "registered_at": "2026-12-01T00:00:00.000Z", "expires_at": "2026-12-01T00:01:00.000Z",
+    }
+    from zeta.core.store.notification_context import validate_matches
+
+    match = {
+        "registration_row_id": "registration", "work": {"kind": "background_task", "id": "task-000000000001"},
+        "correlation_key": "ref", "notification_ids": ["notification"],
+    }
+    claim = {"version": 1, "matches": [match]}
+    validate_registration = store_entry("notification_context_registered")
+
     def exact(label: str, fields: set[str]) -> Validator:
         return lambda payload: _exact_dict(payload, fields, label)
 
@@ -592,6 +606,10 @@ def test_strict_production_validators_are_bound_to_registry(
         "question_id": "q", "state": "answered", "question": "continue?", "options": [],
         "held_at_turn_limit": True, "ancestor_target_ids": [None], "settlement_turn": 2,
     }
+    from zeta.core.delivery_tool_policy import PolicyRequest, PolicyRevision
+
+    patch = PolicyRequest.from_wire({"approval_mode": "ask"})
+    binding = PolicyRevision("0" * 32, "root", 1, 0, patch.admit_send(), patch.digest()).to_stored()
     cases = [
         ShapeCase("acp_config", acp_root, {"agents": {}}, frozenset({"agents"})),
         ShapeCase(
@@ -602,6 +620,8 @@ def test_strict_production_validators_are_bound_to_registry(
         ),
         ShapeCase("child_question_state", store_entry("child_question_state"), question,
                   frozenset(question) - {"settlement_turn"}),
+        ShapeCase("child_resume_policy_binding", lambda data: validate_child_resume({**resume, **data}),
+                  {"delivery_tool_policy": binding}, frozenset()),
         ShapeCase("child_resume", validate_child_resume, resume, frozenset(resume)),
         ShapeCase("external_child_resume", validate_child_resume, external, frozenset(external)),
         ShapeCase("child_resume_preset", lambda data: validate_child_resume({**resume, "preset": data}), preset, frozenset(preset)),
@@ -625,6 +645,36 @@ def test_strict_production_validators_are_bound_to_registry(
             todo,
             {"content": "ship", "status": "pending"},
             frozenset({"content", "status"}),
+        ),
+        ShapeCase(
+            "zeta.notification_context_v1",
+            lambda payload: validate_matches("root", payload),
+            claim,
+            frozenset({"version", "matches"}),
+        ),
+        ShapeCase(
+            "notification_context_match",
+            lambda payload: validate_matches("root", {**claim, "matches": [payload]}),
+            match,
+            frozenset(match),
+        ),
+        ShapeCase(
+            "notification_context_registered",
+            validate_registration,
+            registration,
+            frozenset({"version", "work", "correlation_key", "context", "ttl_seconds", "registered_at", "expires_at"}),
+        ),
+        ShapeCase(
+            "notification_context_work",
+            lambda payload: validate_registration({**registration, "work": payload}),
+            {"kind": "background_task", "id": "task-000000000001"},
+            frozenset({"kind", "id"}),
+        ),
+        ShapeCase(
+            "notification_context_envelope",
+            lambda payload: validate_registration({**registration, "context": payload}),
+            {"data": {"untrusted_arbitrary_key": True}, "label": "test"},
+            frozenset({"data"}),
         ),
         ShapeCase(
             "notification_marker",
