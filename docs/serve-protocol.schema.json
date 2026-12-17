@@ -7059,6 +7059,12 @@
     }
   },
   "features": {
+    "abort_expected_delivery": {
+      "implies": [],
+      "requires": [
+        "delivery_id"
+      ]
+    },
     "abort_scope": {
       "implies": [],
       "requires": []
@@ -7469,6 +7475,10 @@
       "feature": null,
       "params": {
         "properties": {
+          "expected_delivery_id": {
+            "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
+            "type": "string"
+          },
           "scope": {
             "enum": [
               "session",
@@ -7482,6 +7492,12 @@
         "properties": {
           "aborted": {
             "type": "boolean"
+          },
+          "skipped": {
+            "enum": [
+              "no_turn",
+              "other_turn"
+            ]
           }
         },
         "required": [

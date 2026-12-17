@@ -493,7 +493,13 @@ _SESSION = {
         _object({**_DECISION, "decision": {"const": "approve"}}, {"scope": STRING}),
     ),
     "deny": (_object({"request_id": STRING}), _object({**_DECISION, "decision": {"const": "deny"}})),
-    "abort": (_object(optional={"scope": _enum("session", "foreground")}), _object({"aborted": BOOLEAN})),
+    "abort": (
+        _object(optional={
+            "scope": _enum("session", "foreground"),
+            "expected_delivery_id": {"type": "string", "pattern": "^[A-Za-z0-9_.:-]{1,128}$"},
+        }),
+        _object({"aborted": BOOLEAN}, {"skipped": _enum("no_turn", "other_turn")}),
+    ),
     "clear_steering": (OBJECT, _object({"cleared": INTEGER})),
     "delivery_status": (
         _object({"delivery_id": {"type": "string", "pattern": "^[A-Za-z0-9_.:-]{1,128}$"}}),

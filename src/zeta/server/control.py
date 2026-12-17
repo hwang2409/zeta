@@ -89,6 +89,7 @@ class ServeControl:
         self.foreground_event_publisher = foreground_event_publisher
         self._turn_generation = 0
         self._abort_claim: tuple[int, asyncio.Task[dict[str, object]]] | None = None
+        self._turn_deliveries: frozenset[str] = frozenset()
         self._turn_task: asyncio.Task[None] | None = None
         # The scheduled notification turn; a send may preempt it before it starts.
         self._notification_task: asyncio.Task[None] | None = None
@@ -152,6 +153,7 @@ class ServeControl:
         origin: MessageOrigin = MessageOrigin.USER,
         persist_user_message: bool = True,
         allow_assistant_reset: bool = True,
+        deliveries: frozenset[str] = frozenset(),
     ) -> None:
         host_commands = self._active_host_commands
         loop = self.runtime.loop
@@ -164,8 +166,7 @@ class ServeControl:
             loop.cancel_scheduled_notification_turn()
             if notification_task is not None and not notification_task.done():
                 notification_task.cancel()
-        self._turn_generation += 1
-        self._abort_claim = None
+        self._begin_generation(deliveries)
         self._turn_task = asyncio.create_task(
             self._run_turn(
                 text,
@@ -182,6 +183,12 @@ class ServeControl:
         session_id = self.runtime.session_id
         if connections is not None and session_id is not None:
             connections.close_deferred_replay_when_done(session_id, self._turn_task)
+
+    def _begin_generation(self, deliveries: frozenset[str] = frozenset()) -> None:
+        # The only increment per turn start: delivery.py predicts generation + 1.
+        self._turn_generation += 1
+        self._abort_claim = None
+        self._turn_deliveries = deliveries
 
     def unhealthy(self) -> bool:
         return self._approvals.state.health is not None
@@ -751,8 +758,7 @@ class ServeControl:
             host_commands = self._active_host_commands
             if self.runtime.state is not None:
                 self.runtime.state.tool_started()
-            self._turn_generation += 1
-            self._abort_claim = None
+            self._begin_generation()
             self._turn_task = asyncio.create_task(
                 self._resume_tool(batch, host_commands, turn_id=uuid.uuid4().hex)
             )
@@ -800,10 +806,23 @@ class ServeControl:
         return self._approvals.settle_rule_allow(request_id)
 
     async def abort(
-        self, scope: abort_scope.AbortScope = "session", *, use: SessionUse | None = None
+        self,
+        scope: abort_scope.AbortScope = "session",
+        *,
+        expected_delivery_id: str | None = None,
+        use: SessionUse | None = None,
     ) -> dict[str, object]:
         generation = self._turn_generation
         claim = self._abort_claim
+        if expected_delivery_id is not None:
+            # Decided in this synchronous block, so no turn starts or ends between.
+            owned = expected_delivery_id in self._turn_deliveries
+            if not (owned and claim is not None and claim[0] == generation):
+                turn_task = self._turn_task
+                if turn_task is None or turn_task.done():
+                    return {"aborted": False, "skipped": "no_turn"}
+                if not owned:
+                    return {"aborted": False, "skipped": "other_turn"}
         if claim is not None and claim[0] == generation:
             return await asyncio.shield(claim[1])
         turn_task = self._turn_task
@@ -956,8 +975,7 @@ class ServeControl:
         ) or not loop.schedule_notification_turn():
             return
         self._notification_turn_started = False
-        self._turn_generation += 1
-        self._abort_claim = None
+        self._begin_generation()
         self._turn_cancel_outcome = None
         self._turn_task = self._notification_task = asyncio.create_task(
             self._run_notification_turn(

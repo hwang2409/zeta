@@ -87,6 +87,10 @@ FEATURE_EFFECTS: dict[FeatureDescriptor, str] = {
         '`send` and `steer` accept durable idempotency IDs; with `send_images_delivery_id`, `send_images` '
         'does too; adds `delivery_status`; with `session_history_fidelity`, also the `delivery_status` event'
     ),
+    FeatureDescriptor.ABORT_EXPECTED_DELIVERY: (
+        '`abort` accepts `expected_delivery_id` and stops only a turn that delivery started; otherwise it '
+        'returns `skipped: "no_turn" \\| "other_turn"` (see [conditional abort](#conditional-abort))'
+    ),
     FeatureDescriptor.SERVE_OBSERVERS: (
         '`hello` accepts `role: "observer"` for a read-only connection (see "read-only observers"); observers '
         'use the same `list_sessions` catalog projection as controllers'

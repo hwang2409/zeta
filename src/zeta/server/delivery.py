@@ -204,6 +204,7 @@ class DeliveryRequests:
                 control.start_turn(
                     value.text, origin=value.origin, user_message=message,
                     persist_user_message=False, allow_assistant_reset="assistant_reset" in features,
+                    deliveries=frozenset() if echo_id is None else frozenset({echo_id}),
                 )
 
         await _deliver_after_commit(
@@ -326,6 +327,7 @@ class DeliveryRequests:
                 message,
                 persist_user_message=False,
                 allow_assistant_reset="assistant_reset" in features,
+                deliveries=frozenset() if delivery_id is None else frozenset({delivery_id}),
             ),
             canceled=canceled_after_commit,
         )
@@ -554,6 +556,8 @@ class DeliveryRequests:
                         ),
                         persist_user_message=False,
                         allow_assistant_reset=allow_assistant_reset,
+                        # Queued steer ids may be server-random; they never match.
+                        deliveries=state.opened.store.pending_client_steering_ids(),
                     )
                 return
             if not shutting_down and not controller_present:
