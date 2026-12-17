@@ -1346,7 +1346,7 @@ async def test_external_pending_controls_settle(tmp_path, stop, pending):
 async def test_external_repeated_resume(tmp_path, monkeypatch, restriction):
     budgeted = restriction == "budget"
     if budgeted:
-        advance(tmp_path, expected_epoch=0, target_epoch=16)
+        advance(tmp_path, expected_epoch=0)
     def forbidden(*args, **kwargs):
         pytest.fail('native backend selected for external recovery')
 

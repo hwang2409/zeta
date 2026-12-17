@@ -1915,10 +1915,9 @@ invalid order, and widening revisions fail closed.
 The root log is the sole authority. Loss of a complete tail row also loses
 that row's steer and actions; a surviving valid prefix is indistinguishable
 from a log that ended there and is treated as the apparent head. A reference
-to an absent row still fails closed. Development storage epoch 20 includes
-the private causal-bound keys used by child resume and deferred work. There
-is no independent policy-head artifact. This slice does not change stored
-keys or collapse the feature-branch epochs for the final port to main.
+to an absent row still fails closed. Storage epoch 16 includes the delivery policy acceptance
+rows and the private causal-bound keys used by child resume and deferred work.
+There is no independent policy-head artifact.
 
 ### delivery session guard (`delivery_session_guard` feature)
 
@@ -2070,7 +2069,7 @@ Servers without this feature ignore unknown `send` params, so a client must send
 ### `notification_context_register` (`notification_context_v1` feature)
 
 Requires protocol 1.2, a controller with the attached root session, and storage
-writer epoch 21. The method can run while work is active. It stores untrusted
+writer epoch 16 or later. The method can run while work is active. It stores untrusted
 host data; it does not start a turn or change policy or routing.
 
 ```json
@@ -2105,7 +2104,7 @@ retirement. A different active registration for the same work conflicts; an
 expired registration cannot be replaced. Active limits are 256 per session and
 64 per correlation key. Deleting the session deletes its registrations.
 
-At writer epoch 22, a model-visible child completion or background task exit
+At writer epoch 16 or later, a model-visible child completion or background task exit
 can carry the registered context. The selector charges the entire escaped
 notification message before staging. A message that does not fit does not
 consume the registration. Once staged, the registration is consumed even if
@@ -4772,9 +4771,7 @@ provider, account, prompt, or retry data.
 A restart retains limits and charges, retiring stale in-flight markers without
 inventing usage. Reconnecting without the feature omits budget projections and
 events but cannot reset or bypass enforcement; the terminal error stays bounded.
-Unbudgeted sessions and old-client projections are unchanged. There is no stored
-format change beyond the slice-1 development epoch 16; final port epoch collapse
-is not part of this protocol slice.
+Unbudgeted sessions and old-client projections are unchanged. The budget ledger requires storage epoch 16 or later.
 
 ## read-only observers
 

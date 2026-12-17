@@ -3,7 +3,6 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
-from pathlib import Path
 
 import pytest
 from rich.console import Console
@@ -40,7 +39,7 @@ from zeta.protocol.types import (
 from zeta.providers.completion import owned_completion
 from zeta.runtime.loop import AgentLoop
 from zeta.skills import SkillCatalog
-from zeta.storage_format import StorageFormatError, advance, open_writer
+from zeta.storage_format import advance
 from zeta.tui.checkpoints import HistoryEntryRenderer
 from zeta.tui.render import render_event
 from zeta.tui.transcript.root_history_source import project_entry
@@ -57,7 +56,7 @@ async def _stage(store, budget=None, counter=None):
 @pytest.mark.platform
 @pytest.mark.asyncio
 async def test_selector_charges_exact_context_and_skips_oversize(tmp_path):
-    store = await _new_store(tmp_path, epoch=22)
+    store = await _new_store(tmp_path)
     try:
         other = "task-000000000002"
         _task_catalog(store, [TASK])
@@ -93,7 +92,7 @@ async def test_selector_charges_exact_context_and_skips_oversize(tmp_path):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("reverse", [False, True])
 async def test_exact_mixed_claim_survives_retry_restart_and_renders(tmp_path, reverse):
-    store = await _new_store(tmp_path, epoch=22)
+    store = await _new_store(tmp_path)
     try:
         anchor = await store.append_message_async(with_message_origin(Message(MessageRole.USER, [TextContent("before notification")]), MessageOrigin.USER))
         _task_catalog(store, [TASK])
@@ -166,30 +165,8 @@ async def test_exact_mixed_claim_survives_retry_restart_and_renders(tmp_path, re
 
 @pytest.mark.platform
 @pytest.mark.asyncio
-async def test_epoch_21_root_opens_and_writer_refuses_epoch_22(tmp_path: Path):
-    store = await _new_store(tmp_path, epoch=21)
-    try:
-        _task_catalog(store, [TASK])
-        await _register(store)
-        notice = await _notice(store)
-    finally:
-        await asyncio.to_thread(store.close)
-    await asyncio.to_thread(advance, tmp_path, expected_epoch=21, target_epoch=22)
-    reopened = await asyncio.to_thread(ConversationStore, tmp_path / "sessions", session_id="root")
-    try:
-        staged = await _stage(reopened)
-        assert staged.notification_ids == (notice.id,)
-        assert claimed_event(staged.notification_message) is not None
-    finally:
-        await asyncio.to_thread(reopened.close)
-    with pytest.raises(StorageFormatError, match="newer than writer capability 21"):
-        await asyncio.to_thread(open_writer, tmp_path, capability=21)
-
-
-@pytest.mark.platform
-@pytest.mark.asyncio
 async def test_serve_claim_precedes_refresh_and_is_negotiated(tmp_path, monkeypatch):
-    await asyncio.to_thread(advance, tmp_path, expected_epoch=0, target_epoch=22)
+    await asyncio.to_thread(advance, tmp_path, expected_epoch=0)
     backend = FakeBackend([ScriptedTurn(content=[TextContent("done")])])
     server = replay_server(tmp_path, "unix", lambda provider, model, home: (backend, model or "offline"))
     await server.start()
@@ -302,7 +279,7 @@ def _claim_rows(store):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("cut", ["before-stage", "after-stage", "after-event", "after-ack"])
 async def test_notification_wake_restart_matrix(tmp_path, monkeypatch, cut):
-    store = await _new_store(tmp_path, epoch=22)
+    store = await _new_store(tmp_path)
     backend = FakeBackend([ScriptedTurn(content=[TextContent("first wake")])])
     loop = AgentLoop(backend, store, skill_catalog=SkillCatalog.empty(), skip_mcp_mount=True)
     entered, release = asyncio.Event(), asyncio.Event()
@@ -404,7 +381,7 @@ async def test_notification_wake_restart_matrix(tmp_path, monkeypatch, cut):
 @pytest.mark.platform
 @pytest.mark.asyncio
 async def test_full_request_schema_deferral_keeps_frozen_claim(tmp_path, monkeypatch):
-    store = await _new_store(tmp_path, epoch=22)
+    store = await _new_store(tmp_path)
     backend = FakeBackend([ScriptedTurn(content=[TextContent("recovered")])])
     loop = AgentLoop(backend, store, skill_catalog=SkillCatalog.empty(), skip_mcp_mount=True, token_budget=2000)
     try:
@@ -439,7 +416,7 @@ async def test_full_request_schema_deferral_keeps_frozen_claim(tmp_path, monkeyp
 @pytest.mark.platform
 @pytest.mark.asyncio
 async def test_zeta_510_refusal_keeps_frozen_claim(tmp_path):
-    store = await _new_store(tmp_path, epoch=22)
+    store = await _new_store(tmp_path)
     backend = FakeBackend([])
     budget = SessionTreeBudget(tmp_path, store.session_id, "a" * 32)
     loop = AgentLoop(
@@ -474,7 +451,7 @@ async def test_zeta_510_refusal_keeps_frozen_claim(tmp_path):
 @pytest.mark.platform
 @pytest.mark.asyncio
 async def test_notification_during_mcp_is_claimed_by_next_wake(tmp_path, monkeypatch):
-    store = await _new_store(tmp_path, epoch=22)
+    store = await _new_store(tmp_path)
     backend = FakeBackend([ScriptedTurn(content=[TextContent("first")]), ScriptedTurn(content=[TextContent("second")])])
     loop = AgentLoop(backend, store, skill_catalog=SkillCatalog.empty(), skip_mcp_mount=True)
     late = "task-000000000002"

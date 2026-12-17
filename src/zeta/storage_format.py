@@ -26,8 +26,7 @@ from typing import Any, Final, Self
 from ._unix_permissions import make_private_directory
 from .locking import format_lock, open_created, shape_lock
 
-# Additive development epoch on feature/serve-multichannel. Collapse at the main port.
-WRITER_EPOCH: Final = 22
+WRITER_EPOCH: Final = 16
 P06_FEATURE_EPOCH: Final = 6
 CHILD_QUESTION_STATES: Final = frozenset({"pending", "answered", "withdrawn"})
 
@@ -72,12 +71,12 @@ FEATURE_EPOCHS: Final[dict[StorageFeature, int]] = {
     StorageFeature.GOOGLE_ACCOUNT: 14,
     StorageFeature.EXTERNAL_CHILD_PROCESS: 15,
     StorageFeature.SESSION_TREE_BUDGET: 16,
-    StorageFeature.DELIVERY_TOOL_POLICY: 17,  # reserved root/revision format
-    StorageFeature.DELIVERY_TOOL_POLICY_ACCEPTANCE: 18,  # live delivery rows
-    StorageFeature.DELIVERY_TOOL_POLICY_DEFERRED: 20,
-    StorageFeature.NOTIFICATION_CONTEXT: 21,
-    StorageFeature.STAGED_NOTIFICATION_CONTEXT: 22,
-    StorageFeature.DELIVERY_TOOL_POLICY_CHILD: 19,  # child resume lower bound and non-replayable approvals
+    StorageFeature.DELIVERY_TOOL_POLICY: 16,  # reserved root/revision format
+    StorageFeature.DELIVERY_TOOL_POLICY_ACCEPTANCE: 16,  # live delivery rows
+    StorageFeature.DELIVERY_TOOL_POLICY_DEFERRED: 16,
+    StorageFeature.NOTIFICATION_CONTEXT: 16,
+    StorageFeature.STAGED_NOTIFICATION_CONTEXT: 16,
+    StorageFeature.DELIVERY_TOOL_POLICY_CHILD: 16,  # child resume lower bound and non-replayable approvals
     StorageFeature.CHILD_QUESTION_HOLD: 13,
     StorageFeature.PROVIDER_RECOVERY: 13,
     # APPROVAL_RESTART_REASON and INBOX_DURABLE_INTENT must be fixed int literals

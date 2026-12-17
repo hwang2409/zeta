@@ -46,7 +46,7 @@ _USAGE = normalize_usage({
 
 @pytest.fixture
 def owner(tmp_path):
-    advance(tmp_path, expected_epoch=0, target_epoch=16)
+    advance(tmp_path, expected_epoch=0)
     (tmp_path / "sessions" / "root").mkdir(parents=True)
     return SessionTreeBudget(tmp_path, "root", "a" * 32)
 

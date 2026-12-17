@@ -22,6 +22,8 @@ from zeta.core.session_tree_budget import (
     BudgetUsageError,
     SessionTreeBudget,
 )
+from zeta.core.store import ConversationStore
+from zeta.protocol.types import Message, TextContent
 from zeta.protocol.usage import normalize_usage
 from zeta.storage_format import (
     StorageFeature,
@@ -39,7 +41,7 @@ _OTHER = "b" * 32
 _USAGE = {"input_tokens": 3, "output_tokens": 2}
 
 
-def _root(home, epoch=16):
+def _root(home, epoch=None):
     root = home / "sessions" / _ROOT.session_id
     advance(home, expected_epoch=0, target_epoch=epoch)
     root.mkdir(parents=True)
@@ -413,69 +415,64 @@ asyncio.run(run())
 
 @pytest.mark.platform
 @pytest.mark.asyncio
-async def test_feature_home_refuses_epoch_15_and_old_root_stays_unlimited(tmp_path):
-    root = _root(tmp_path, epoch=15)
+async def test_main_home_advances_all_multichannel_storage_features(tmp_path):
+    main_epoch = 15
+    port_epoch = 16
+    features = (
+        StorageFeature.SESSION_TREE_BUDGET,
+        StorageFeature.DELIVERY_TOOL_POLICY,
+        StorageFeature.DELIVERY_TOOL_POLICY_ACCEPTANCE,
+        StorageFeature.DELIVERY_TOOL_POLICY_CHILD,
+        StorageFeature.DELIVERY_TOOL_POLICY_DEFERRED,
+        StorageFeature.NOTIFICATION_CONTEXT,
+        StorageFeature.STAGED_NOTIFICATION_CONTEXT,
+    )
+    root = _root(tmp_path, epoch=main_epoch)
+    contents = [TextContent("existing main session")]
+
+    # The main writer exits before the offline format advance.
+    write_session = """
+import sys
+from zeta.core.store import ConversationStore
+from zeta.protocol.types import Message, MessageRole, TextContent
+
+with ConversationStore(sys.argv[1], session_id=sys.argv[2]) as store:
+    store.append_message(Message(MessageRole.ASSISTANT, [TextContent(sys.argv[3])]))
+"""
+
+    def assert_existing_session_is_readable():
+        with ConversationStore(root.parent, session_id=root.name, _must_exist=True) as store:
+            (row,) = store.branch_refs()
+            assert Message.from_dict(store.entry(row).data["message"]).content == contents
+
+    def assert_features(epoch, enabled):
+        with open_writer(tmp_path) as lease:
+            assert lease.observed_epoch == epoch
+            for feature in features:
+                assert feature_enabled(lease.observed_epoch, feature) is enabled, feature
+
+    await asyncio.to_thread(
+        subprocess.run, (sys.executable, "-c", write_session, str(root.parent), root.name, contents[0].text),
+        check=True, timeout=hang_guard(),
+    )
+    await asyncio.to_thread(assert_features, main_epoch, False)
     owner = SessionTreeBudget(tmp_path, _ROOT.session_id, _OWNER)
     assert await owner.snapshot() is None
     turn = await owner.admit_turn(_ROOT)
     assert (await owner.admit_attempt(turn)).update.snapshot is None
     with pytest.raises(BudgetError, match="requires an advanced storage epoch"):
         await owner.create(BudgetLimits(2, 1, 3))
-    assert not list(root.iterdir())
-    await asyncio.to_thread(advance, tmp_path, expected_epoch=15, target_epoch=16)
+    assert not (root / "session_tree_budget.json").exists()
+    await asyncio.to_thread(advance, tmp_path, expected_epoch=main_epoch)
+    await asyncio.to_thread(assert_features, port_epoch, True)
+    await asyncio.to_thread(assert_existing_session_is_readable)
     assert await owner.snapshot() is None  # No historical counters are inferred.
     await owner.create(BudgetLimits(2, 1, 3))
     with pytest.raises(StorageFormatError, match="newer than writer capability 15"):
-        verify(tmp_path, capability=15)
+        verify(tmp_path, capability=main_epoch)
     with pytest.raises(StorageFormatError, match="newer than writer capability 15"):
-        await asyncio.to_thread(open_writer, tmp_path, capability=15)
-    assert verify(tmp_path).writer_epoch == 16
+        await asyncio.to_thread(open_writer, tmp_path, capability=main_epoch)
+    assert verify(tmp_path).writer_epoch == port_epoch
     assert (await owner.snapshot()).used == BudgetCounters(0, 0, 0)
     with pytest.raises(BudgetError, match="changed after turn admission"):
         await owner.admit_attempt(turn)
-
-
-@pytest.mark.platform
-@pytest.mark.asyncio
-async def test_policy_epoch_refuses_older_writers_and_preserves_existing_roots(tmp_path):
-    _root(tmp_path, epoch=15)
-    unlimited = SessionTreeBudget(tmp_path, _ROOT.session_id, _OWNER)
-    budget_id = "budget-root"
-    budget = SessionTreeBudget(tmp_path, budget_id, _OWNER)
-    policy = StorageFeature.DELIVERY_TOOL_POLICY
-
-    def writer_observes(epoch, **kwargs):
-        with open_writer(tmp_path, **kwargs) as lease:
-            assert lease.observed_epoch == epoch
-            assert feature_enabled(lease.observed_epoch, policy) == (epoch >= 17)
-            assert feature_enabled(lease.observed_epoch, StorageFeature.DELIVERY_TOOL_POLICY_ACCEPTANCE) == (epoch >= 18)
-
-    await asyncio.to_thread(writer_observes, 15, capability=15)
-    await asyncio.to_thread(writer_observes, 15)
-    assert await unlimited.snapshot() is None
-    await asyncio.to_thread(advance, tmp_path, expected_epoch=15, target_epoch=16)
-    (tmp_path / "sessions" / budget_id).mkdir()
-    initial = await budget.create(BudgetLimits(2, 100, 3))
-    await asyncio.to_thread(writer_observes, 16, capability=16)
-    await asyncio.to_thread(writer_observes, 16)
-    assert await budget.snapshot() == initial
-
-    await asyncio.to_thread(advance, tmp_path, expected_epoch=16, target_epoch=17)
-    for capability in (15, 16):
-        error = f"stored format 17 is newer than writer capability {capability}"
-        with pytest.raises(StorageFormatError, match=error):
-            await asyncio.to_thread(open_writer, tmp_path, capability=capability)
-        with pytest.raises(StorageFormatError, match=error):
-            verify(tmp_path, capability=capability)
-    await asyncio.to_thread(writer_observes, 17)
-    assert verify(tmp_path).writer_epoch == 17
-    assert await unlimited.snapshot() is None
-    assert (await unlimited.admit_attempt(await unlimited.admit_turn(_ROOT))).update.snapshot is None
-    assert await budget.snapshot() == initial
-
-    await asyncio.to_thread(advance, tmp_path, expected_epoch=17, target_epoch=18)
-    with pytest.raises(StorageFormatError, match="stored format 18 is newer than writer capability 17"):
-        await asyncio.to_thread(open_writer, tmp_path, capability=17)
-    await asyncio.to_thread(writer_observes, 18)
-    assert await unlimited.snapshot() is None
-    assert await budget.snapshot() == initial

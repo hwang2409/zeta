@@ -661,7 +661,7 @@ async def _run_scenario(tmp_path: Path, transport: Transport, name: str) -> tupl
     backend = scenario.backend(tmp_path)
     controller_extra = ("content_read",) if name == "send_images_content_read" else ()
     if name == "context_claim":
-        await asyncio.to_thread(advance, tmp_path, expected_epoch=0, target_epoch=22)
+        await asyncio.to_thread(advance, tmp_path, expected_epoch=0)
     serve = await _serve(tmp_path, transport, backend, controller_extra=controller_extra)
     try:
         await serve.join(serve.observer)

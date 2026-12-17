@@ -29,7 +29,6 @@ from zeta.protocol.types import (
 )
 from zeta.providers.completion import owned_completion
 from zeta.server import ZetaServer
-from zeta.storage_format import StorageFormatError, advance, open_writer
 from zeta.tools.registry import ToolRegistry
 
 pytest_plugins = ("tests.support.socket_fixtures",)
@@ -63,7 +62,7 @@ class Backend:
 
 @asynccontextmanager
 async def serve(
-    home, *, features=(FEATURE, "delivery_id", "user_message_event"), resume=None, policy_available=True, capture_events=False,
+    home, *, features=(FEATURE, "delivery_id", "user_message_event"), resume=None, capture_events=False,
 ):
     backend = Backend()
     server = ZetaServer(
@@ -87,7 +86,7 @@ async def serve(
     try:
         hello, _ = await rpc("hello", protocol_version="1.2", features=list(features))
         if FEATURE in features:
-            assert (FEATURE in hello["result"]["capabilities"]["features"]) is policy_available
+            assert (FEATURE in hello["result"]["capabilities"]["features"])
         if resume is None:
             response, _ = await rpc("new_session", provider="codex")
         else:
@@ -387,35 +386,6 @@ async def test_exact_replay_after_recent_detail_eviction(tmp_path, monkeypatch):
         assert read_threads and owner_thread not in read_threads
 
 
-@pytest.mark.platform
-@pytest.mark.asyncio
-async def test_epoch_17_home_stays_legacy_until_advanced(tmp_path):
-    advance(tmp_path, expected_epoch=0, target_epoch=17)
-    async with serve(tmp_path, policy_available=False) as (rpc, control, backend):
-        rejected, _ = await rpc("send", text="no write", delivery_tool_policy={"tools": []})
-        assert rejected["error"] == {"code": -32602, "message": "invalid params"}
-        store = control.runtime.opened.store
-        before = resident_entries(store)
-        with pytest.raises(StorageFormatError, match="requires an advanced storage epoch"):
-            await store.append_client_delivery_async(
-                "bad", "send", "delivered", {"accepted": True, "session_id": store.session_id},
-                policy_request_digest="a" * 64,
-            )
-        assert resident_entries(store) == before
-        legacy, _ = await rpc("send", text="legacy", delivery_id="legacy")
-        assert legacy["result"] == {"accepted": True, "session_id": store.session_id}
-        assert store.client_delivery("legacy").policy_request_digest is None
-        await asyncio.wait_for(backend.started.wait(), hang_guard(10))
-
-
-@pytest.mark.platform
-def test_epoch_17_writer_refuses_epoch_18_home(tmp_path):
-    advance(tmp_path, expected_epoch=0, target_epoch=17)
-    advance(tmp_path, expected_epoch=17, target_epoch=18)
-    with pytest.raises(StorageFormatError, match="stored format 18 is newer than writer capability 17"):
-        open_writer(tmp_path, capability=17).close()
-
-
 @pytest.mark.asyncio
 async def test_provider_schema_is_exact_and_independent_send_restores_base(tmp_path, monkeypatch):
     observed = []
@@ -439,14 +409,6 @@ async def test_provider_schema_is_exact_and_independent_send_restores_base(tmp_p
         assert "result" in response
         await asyncio.wait_for(asyncio.shield(control._turn_task), hang_guard(10))
         assert "bash" in observed[-1]
-
-
-@pytest.mark.platform
-def test_epoch_18_writer_refuses_child_policy_home(tmp_path):
-    advance(tmp_path, expected_epoch=0, target_epoch=18)
-    advance(tmp_path, expected_epoch=18, target_epoch=19)
-    with pytest.raises(StorageFormatError, match="stored format 19 is newer than writer capability 18"):
-        open_writer(tmp_path, capability=18)
 
 
 @asynccontextmanager

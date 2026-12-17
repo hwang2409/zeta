@@ -39,7 +39,7 @@ async def _budget_event(reader, name):
 
 
 async def test_budget_config_projection_and_immutable_restart(tmp_path):
-    advance(tmp_path, expected_epoch=0, target_epoch=16)
+    advance(tmp_path, expected_epoch=0)
     server = _server(tmp_path)
     reader, writer = await _connect(server)
     try:
@@ -93,7 +93,7 @@ async def test_budget_config_projection_and_immutable_restart(tmp_path):
 
 
 async def test_child_crossing_serve_to_tui(tmp_path, monkeypatch):
-    advance(tmp_path, expected_epoch=0, target_epoch=16)
+    advance(tmp_path, expected_epoch=0)
     child_backend = _Backend(*(
         _Attempt([_end(normalize_usage({"input_tokens": tokens, "output_tokens": 0}))])
         for tokens in (8, 2)
@@ -154,7 +154,7 @@ async def test_child_crossing_serve_to_tui(tmp_path, monkeypatch):
 
 
 async def test_cold_enable_and_corrupt_restart_fail_closed(tmp_path):
-    advance(tmp_path, expected_epoch=0, target_epoch=16)
+    advance(tmp_path, expected_epoch=0)
     server = _server(tmp_path)
     reader, writer = await _connect(server)
     try:
