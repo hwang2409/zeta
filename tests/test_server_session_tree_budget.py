@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import json
+from datetime import UTC, datetime
+from itertools import product
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -10,7 +13,12 @@ from tests.support.owned import await_or_fail
 from tests.test_server import _connect, _event, _request
 from tests.test_session_tree_budget_enforcement import _Attempt, _Backend, _end
 from zeta.agent import runner
-from zeta.core.session_tree_budget import BudgetSnapshot, BudgetSource
+from zeta.core import session_tree_budget as budget_module
+from zeta.core.session_tree_budget import (
+    BudgetSnapshot,
+    BudgetSource,
+    BudgetWindowSnapshot,
+)
 from zeta.protocol.types import StreamEvent, StreamEventType
 from zeta.protocol.usage import normalize_usage
 from zeta.server import ZetaServer
@@ -21,6 +29,10 @@ from zeta.tui.render import format_status, render_event
 pytestmark = [pytest.mark.asyncio, pytest.mark.platform]
 FEATURE = "session_tree_budget_v1"
 FIELD = "session_tree_budget"
+WINDOW_FEATURE = "session_tree_budget_windows_v1"
+WINDOW = "session_tree_budget_window"
+POLICY = {"kind": "utc_day", "warning_percents": [70, 90]}
+
 LIMITS = {"request_limit": 5, "token_limit": 10, "provider_turn_limit": 5}
 
 
@@ -92,8 +104,15 @@ async def test_budget_config_projection_and_immutable_restart(tmp_path):
         await server.close()
 
 
-async def test_child_crossing_serve_to_tui(tmp_path, monkeypatch):
-    advance(tmp_path, expected_epoch=0, target_epoch=16)
+@pytest.mark.parametrize("window", [False, True], ids=["cumulative", "utc-day"])
+async def test_child_crossing_serve_to_tui(tmp_path, monkeypatch, window):
+    advance(tmp_path, expected_epoch=0, target_epoch=26)
+    now = datetime(2026, 12, 17, 23, 59, tzinfo=UTC)
+    monkeypatch.setattr(budget_module._SystemUtcClock, "utc_now", lambda _: now)
+    config = {FIELD: LIMITS, **({WINDOW: POLICY} if window else {})}
+    event_type = (StreamEventType.SESSION_TREE_BUDGET_WINDOW_CHANGED if window
+                  else StreamEventType.SESSION_TREE_BUDGET_CHANGED)
+    label = "budget today" if window else "budget"
     child_backend = _Backend(*(
         _Attempt([_end(normalize_usage({"input_tokens": tokens, "output_tokens": 0}))])
         for tokens in (8, 2)
@@ -107,8 +126,8 @@ async def test_child_crossing_serve_to_tui(tmp_path, monkeypatch):
     server = _server(tmp_path)
     reader, writer = await _connect(server)
     try:
-        await _hello(reader, writer, [FEATURE, "child_run_control_v1"])
-        created = (await _request(reader, writer, 2, "new_session", {FIELD: LIMITS}))[-1]["result"]
+        await _hello(reader, writer, [FEATURE, "child_run_control_v1", *([WINDOW_FEATURE] if window else [])])
+        created = (await _request(reader, writer, 2, "new_session", config))[-1]["result"]
         loop = server.controllers.attached().runtime.loop
         sid = created["session"]["session_id"]
         child = None
@@ -118,7 +137,7 @@ async def test_child_crossing_serve_to_tui(tmp_path, monkeypatch):
             _streaming=False, _spinner_active=False, _undo_candidate=None, _loop_state="streaming",
             viewed_child_approvals=(), pending_approvals=(),
         )
-        assert "budget 0%" in format_status(**viewed_session_status(app)).plain
+        assert f"{label} 0%" in format_status(**viewed_session_status(app)).plain
         external = (await _request(reader, writer, 8, "child_run_spawn", {
             "session_id": sid, "agent_type": "external-fixture", "task": "refused offline", "model": "gemini-4-neon-high",
         }))[-1]["error"]
@@ -128,25 +147,39 @@ async def test_child_crossing_serve_to_tui(tmp_path, monkeypatch):
         }
         params = {"session_id": sid, "agent_type": "general", "task": "offline budget test"}
         first = (await _request(reader, writer, 3, "child_run_spawn", params))[-1]["result"]["data"]["run_id"]
-        warning = await _budget_event(reader, "session_tree_budget_changed")
+        warning = await _budget_event(reader, event_type.value)
         assert warning["session_id"] == sid
         assert warning["data"]["source_session_id"] == first
-        event = StreamEvent(StreamEventType.SESSION_TREE_BUDGET_CHANGED, data=warning["data"])
-        assert render_event(event).plain == "root budget warning: tokens reached 80%"
-        assert "budget 80%" in format_status(**viewed_session_status(app)).plain
+        event = StreamEvent(event_type, data=warning["data"])
+        expected_warning = ("root budget 2026-12-17 warning: tokens reached 70% (8/10)" if window
+                            else "root budget warning: tokens reached 80%")
+        assert render_event(event).plain == expected_warning
+        assert f"{label} 80%" in format_status(**viewed_session_status(app)).plain
         child = {"handle": first, "state": "waiting", "model": "offline"}
         segments = format_status(**viewed_session_status(app)).plain.split("  ")
         assert "waiting" in segments
         assert "parent: streaming" in segments
-        assert "root budget 80%" in segments
+        assert f"root {label} 80%" in segments
         second = (await _request(reader, writer, 4, "child_run_spawn", params))[-1]["result"]["data"]["run_id"]
-        exhausted = await _budget_event(reader, "session_tree_budget_changed")
+        if window:
+            assert (await _budget_event(reader, event_type.value))["data"]["threshold_percent"] == 90
+        exhausted = await _budget_event(reader, event_type.value)
         assert exhausted["data"]["transition"] == "exhausted"
-        assert "root budget exhausted" in format_status(**viewed_session_status(app)).plain
-        assert second in render_event(StreamEvent(event.type, data=exhausted["data"])).plain
+        assert f"root {label} exhausted" in format_status(**viewed_session_status(app)).plain
+        rendered = render_event(StreamEvent(event.type, data=exhausted["data"])).plain
+        assert ("exhausted: tokens (10/10)" if window else second) in rendered
         assert render_event(StreamEvent(event.type, data={**event.data, "extra": True})) is None
-        baseline = (await _request(reader, writer, 3, "status", {}))[-1]["result"][FIELD]
-        assert BudgetSnapshot.from_wire(baseline).exhausted == ("tokens",)
+        baseline = (await _request(reader, writer, 30, "status", {}))[-1]["result"][WINDOW if window else FIELD]
+        assert (BudgetWindowSnapshot if window else BudgetSnapshot).from_wire(baseline).exhausted == ("tokens",)
+        if window:
+            now = datetime(2026, 12, 18, tzinfo=UTC)
+            await _request(reader, writer, 31, "status", {})
+            history = (await _request(reader, writer, 32, "session_history", {"session_id": sid}))[-1]["result"]
+            rows = [row for row in history["messages"] if row.get("event") == event_type.value]
+            assert [row["data"]["transition"] for row in rows] == ["warning", "warning", "exhausted", "renewal"]
+            assert rows[0]["data"] == warning["data"]
+            assert render_event(StreamEvent(event_type, data=rows[-1]["data"])).plain == "root budget 2026-12-18 renewed"
+            assert "root budget today 0%" in format_status(**viewed_session_status(app)).plain
     finally:
         writer.close()
         await writer.wait_closed()
@@ -192,3 +225,122 @@ async def test_cold_enable_and_corrupt_restart_fail_closed(tmp_path):
         writer.close()
         await writer.wait_closed()
         await server.close()
+
+
+@pytest.mark.parametrize("epoch,version,offered", [
+    (26, "1.2", []), (26, "1.2", [FEATURE]), (26, "1.2", [WINDOW_FEATURE]),
+    (26, "1.2", [FEATURE, WINDOW_FEATURE]), (26, "1.1", [FEATURE, WINDOW_FEATURE]),
+    (24, "1.2", [FEATURE, WINDOW_FEATURE]), (25, "1.2", [FEATURE, WINDOW_FEATURE]),
+])
+async def test_window_request_and_negotiation_matrix(tmp_path, epoch, version, offered):
+    advance(tmp_path, expected_epoch=0, target_epoch=epoch)
+    server = _server(tmp_path)
+    reader, writer = await _connect(server)
+    try:
+        hello = (await _request(reader, writer, 1, "hello", {"protocol_version": version, "features": offered}))[-1]
+        supports_budget = FEATURE in offered
+        supports_window = supports_budget and WINDOW_FEATURE in offered and epoch == 26 and version == "1.2"
+        assert hello["result"]["capabilities"]["features"] == [
+            *([FEATURE] if supports_budget else []), *([WINDOW_FEATURE] if supports_window else []),
+        ]
+        for limits, window in product((False, True), repeat=2):
+            config = {**({FIELD: LIMITS} if limits else {}), **({WINDOW: POLICY} if window else {})}
+            reply = (await _request(reader, writer, 2, "new_session", config))[-1]
+            if (limits and not supports_budget) or (window and not (supports_window and limits)):
+                assert reply["error"]["code"] == -32602
+            else:
+                assert (WINDOW in reply["result"]) == window
+                assert (FIELD in reply["result"]) == (limits and not window)
+    finally:
+        writer.close()
+        await writer.wait_closed()
+        await server.close()
+
+
+@pytest.mark.parametrize("preconfigured", [False, True], ids=["first-config", "exact-reattach"])
+async def test_multi_resident_resume_preserves_window_policy(tmp_path, preconfigured):
+    advance(tmp_path, expected_epoch=0, target_epoch=26)
+    server = _server(tmp_path)
+    reader, writer = await _connect(server)
+    config = {FIELD: LIMITS, WINDOW: POLICY}
+    try:
+        features = ["multi_controller", "resume_attach", FEATURE, WINDOW_FEATURE]
+        assert set(await _hello(reader, writer, features)) == set(features)
+        assert server.controllers.controller_mode == "multi"
+        created = (await _request(reader, writer, 2, "new_session", config if preconfigured else {}))[-1]["result"]
+        sid = created["session"]["session_id"]
+        resident = server.controllers.resident(sid)
+        assert resident is not None
+        assert (WINDOW in created) == preconfigured
+
+        reply = (await _request(reader, writer, 3, "resume", {"session_id": sid, **config}))[-1]
+        assert WINDOW in reply.get("result", {}), reply
+        result = reply["result"]
+        assert FIELD not in result
+        snapshot = BudgetWindowSnapshot.from_wire(result[WINDOW])
+        assert snapshot.root_session_id == sid
+        assert snapshot.kind == "utc_day"
+        assert server.controllers.resident(sid) is resident
+        sidecar = tmp_path / "sessions" / sid / "session_tree_budget.json"
+        assert json.loads(sidecar.read_text())["config"]["policy"] == POLICY
+    finally:
+        writer.close()
+        await writer.wait_closed()
+        await server.close()
+
+
+async def test_attaching_to_a_window_never_converts_or_weakens_it(tmp_path):
+    advance(tmp_path, expected_epoch=0, target_epoch=26)
+    targets = {}
+    for features in ([FEATURE, WINDOW_FEATURE], [FEATURE], []):
+        server = _server(tmp_path)
+        reader, writer = await _connect(server)
+
+        async def call(method, params, reader=reader, writer=writer):
+            return (await _request(reader, writer, 2, method, params))[-1]
+
+        try:
+            await _hello(reader, writer, features)
+            if WINDOW_FEATURE in features:
+                for name, config in (("unbudgeted", {}), ("cumulative", {FIELD: LIMITS})):
+                    targets[name] = (await call("new_session", config))["result"]["session"]["session_id"]
+                targets["window"] = targets["unbudgeted"]
+                config = {FIELD: LIMITS, WINDOW: POLICY}
+                sid = targets["window"]
+                for candidate in (config, config, {}):
+                    assert WINDOW in (await call("resume", {"session_id": sid, **candidate}))["result"]
+                for target, candidate, policy in (
+                    ("window", {FIELD: LIMITS}, POLICY),
+                    ("window", {**config, WINDOW: {**POLICY, "warning_percents": [65]}}, POLICY),
+                    ("window", {**config, FIELD: {**LIMITS, "token_limit": 20}}, POLICY),
+                    ("cumulative", config, None),
+                ):
+                    error = (await call("resume", {"session_id": targets[target], **candidate}))["error"]
+                    assert error["code"] == -32005
+                    assert error["data"] == {"code": "session_tree_budget_window_conflict", FIELD: LIMITS, WINDOW: policy}
+                owner = await server.controllers.attached().runtime.loop.prepare_session_tree_budget()
+                for _ in range(LIMITS["provider_turn_limit"]):
+                    await owner.admit_turn(BudgetSource(sid, "foreground"))
+            else:
+                sid = targets["window"]
+                error = (await call("resume", {"session_id": sid, FIELD: LIMITS}))["error"]
+                if FEATURE in features:
+                    assert error["data"] == {"code": "session_tree_budget_conflict", **LIMITS}
+                else:
+                    assert error["code"] == -32602
+            for method, params in (("resume", {"session_id": sid}), ("status", {})):
+                projection = (await call(method, params))["result"]
+                assert FIELD not in projection and (WINDOW in projection) == (WINDOW_FEATURE in features)
+            history = (await call("session_history", {"session_id": sid}))["result"]["messages"]
+            assert any(row.get("event") == "session_tree_budget_window_changed" for row in history) == (
+                WINDOW_FEATURE in features
+            )
+            await call("send", {"text": "must be refused"})
+            error = await _budget_event(reader, "error")
+            assert error["error"]["code"] == "session_tree_budget_exhausted"
+            assert FIELD not in error.get("data", {})
+            assert (WINDOW in error.get("data", {})) == (WINDOW_FEATURE in features)
+        finally:
+            writer.close()
+            await writer.wait_closed()
+            await server.close()

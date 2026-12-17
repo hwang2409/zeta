@@ -968,6 +968,10 @@ class HistoryEntryRenderer:
         return None
 
     def _render_event_entry(self, entry: Any) -> str | None:
+        if entry.type == "session_tree_budget_window_event":
+            event = StreamEvent(StreamEventType.SESSION_TREE_BUDGET_WINDOW_CHANGED, data=entry.data)
+            self._print_unit(render_event(event), blank_before=True)
+            return None
         if entry.type == "notification_context_associated":
             event = StreamEvent(StreamEventType.NOTIFICATION_CONTEXT_ASSOCIATED, data=entry.data)
             self._print_unit(render_event(event), blank_before=True)

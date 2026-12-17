@@ -27,7 +27,7 @@ from ._unix_permissions import make_private_directory
 from .locking import format_lock, open_created, shape_lock
 
 # Additive development epoch on feature/serve-multichannel. Collapse at the main port.
-WRITER_EPOCH: Final = 25
+WRITER_EPOCH: Final = 26
 P06_FEATURE_EPOCH: Final = 6
 CHILD_QUESTION_STATES: Final = frozenset({"pending", "answered", "withdrawn"})
 
@@ -58,6 +58,7 @@ class StorageFeature(StrEnum):
     NOTIFICATION_CONTEXT = "notification_context"
     IDEMPOTENT_NEW_SESSION = "idempotent_new_session"
     SESSION_TREE_BUDGET_WINDOWS = "session_tree_budget_windows"
+    SESSION_TREE_BUDGET_WINDOW_PUBLICATION = "session_tree_budget_window_publication"
     GOOGLE_ACCOUNT = "google_account"  # stored google entries stay readable; no writer
 
 
@@ -83,6 +84,7 @@ FEATURE_EPOCHS: Final[dict[StorageFeature, int]] = {
     StorageFeature.NOTIFICATION_CONTEXT_TERMINAL_ASSOCIATION: 23,
     StorageFeature.IDEMPOTENT_NEW_SESSION: 24,
     StorageFeature.SESSION_TREE_BUDGET_WINDOWS: 25,
+    StorageFeature.SESSION_TREE_BUDGET_WINDOW_PUBLICATION: 26,  # durable events and operation v2
     StorageFeature.DELIVERY_TOOL_POLICY_CHILD: 19,  # child resume lower bound and non-replayable approvals
     StorageFeature.CHILD_QUESTION_HOLD: 13,
     StorageFeature.PROVIDER_RECOVERY: 13,
@@ -197,6 +199,17 @@ ACCEPTED_KEY_SETS: Final[dict[str, frozenset[str]]] = {
     "zeta.new_session_operation_v1": frozenset({
         "version", "operation_digest", "request_identity_digest", "initial_settings",
         "initial_settings_state",
+    }),
+    "zeta.session_tree_budget_window_event_v1": frozenset({
+        "transition", "event_id", "window_id", "session_tree_budget_window", "metric", "threshold_percent",
+        "source_session_id", "source_kind", "previous_window_id", "skipped_windows",
+    }),
+    "zeta.new_session_operation_v2": frozenset({
+        "version", "operation_digest", "request_identity_digest", "initial_settings",
+        "initial_settings_state",
+    }),
+    "zeta.new_session_operation_initial_settings_v2": frozenset({
+        "provider", "model", "cwd", "approval_mode", "session_tree_budget", "session_tree_budget_window",
     }),
     "zeta.notification_context_v1": frozenset({"version", "matches"}),
     "notification_context_match": frozenset({

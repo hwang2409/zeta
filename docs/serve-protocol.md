@@ -3882,6 +3882,7 @@ Error descriptors are:
 | `new_session_operation_in_progress` | `-32004` | `new_session_operation_in_progress` | session operation in progress; retry |
 | `new_session_operation_settings_too_large` | `-32602` | `new_session_operation_settings_too_large` | initial session settings exceed the artifact limit |
 | `session_tree_budget_conflict` | `-32005` | `session_tree_budget_conflict` | session tree budget limits are immutable |
+| `session_tree_budget_window_conflict` | `-32005` | `session_tree_budget_window_conflict` | session tree budget configuration is immutable |
 | `session_tree_budget_external_harness` | `-32004` | `session_tree_budget_external_harness` | external harness child refused: session tree usage budget is configured |
 | `session_tree_budget_enable_busy` | `-32004` | `session_tree_budget_enable_busy` | session tree is not idle |
 | `notification_context_invalid` | `-32602` | `notification_context_invalid` | invalid notification context registration |
@@ -4053,6 +4054,7 @@ Event routing is:
 | `notification_context_claimed` | `notification_context_v1` | `read` | session | no | none | `notification_context_terminal_association_v1` |
 | `notification_context_associated` | `notification_context_terminal_association_v1` | `read` | session | no | none | none |
 | `delivery_tool_policy_changed` | `delivery_tool_policy_v1` | `read` | session | no | none | none |
+| `session_tree_budget_window_changed` | `session_tree_budget_windows_v1` | `read` | session | no | none | none |
 | `session_tree_budget_changed` | `session_tree_budget_v1` | `read` | session | no | none | none |
 | `error` | none | `read` | session | no | none | none |
 | `delivery_status` | `delivery_id`, `session_history_fidelity` | `read` | session | no | none | none |
@@ -4774,6 +4776,7 @@ negotiate a feature sees the behavior from before the feature existed.
 | `session_cwd` | none | none | `new_session` accepts `cwd` |
 | `idempotent_new_session_v1` | none | none | protocol 1.1 or later: recover the exact session created by `new_session(operation_id)` on an enabled home |
 | `session_tree_budget_v1` | none | none | Configure and observe an immutable root session-tree usage budget. |
+| `session_tree_budget_windows_v1` | `session_tree_budget_v1` | none | Configure UTC-day windows and observe committed budget changes (protocol 1.2). |
 | `new_session_settings` | none | none | `new_session` accepts `approval_mode` (with `model`) as an initial setting |
 | `user_message_event` | none | none | `send`, `steer`, and `send_images` emit `user_message` |
 | `user_message_delivery_id` | none | none | with `user_message_event` and `delivery_id`, adds `delivery_id` to matching `user_message` events and `session_history` user rows |
@@ -4914,6 +4917,87 @@ events but cannot reset or bypass enforcement; the terminal error stays bounded.
 Unbudgeted sessions and old-client projections are unchanged. There is no stored
 format change beyond the slice-1 development epoch 16; final port epoch collapse
 is not part of this protocol slice.
+
+### UTC-day session-tree budgets (`session_tree_budget_windows_v1`)
+
+Protocol 1.2 at development writer epoch 26 negotiates this feature only with
+`session_tree_budget_v1`. Offer both names and check the echoed features. A
+request with only `session_tree_budget` still configures a cumulative budget;
+negotiation alone never chooses a policy. To configure a renewing budget, pass
+both fields on `new_session` or idle-root `resume`:
+
+```json
+{
+  "session_tree_budget": {"request_limit":1000,"token_limit":5000000,"provider_turn_limit":500},
+  "session_tree_budget_window": {"kind":"utc_day","warning_percents":[70,90]}
+}
+```
+
+`utc_day` is the only kind. The warning array has one to eight strictly
+increasing integers in 1–99. Invalid, partial (policy without limits), and
+unnegotiated configurations return `-32602` before lookup or mutation. Without
+either field, `new_session` creates an unbudgeted root and `resume` attaches
+without configuring or comparing. An existing configuration is immutable:
+exact input attaches, but changing limits or thresholds or converting budget
+kinds requires a new root. When both features are negotiated, a mismatch
+involving a window returns `-32005` with closed data `{code:
+"session_tree_budget_window_conflict", session_tree_budget,
+session_tree_budget_window}` containing the stored limits and policy (`null`
+for a cumulative root). A cumulative-only client attempting to configure a
+windowed root receives the legacy limits-only `session_tree_budget_conflict`;
+a conflicting cumulative-to-cumulative configuration also keeps that error.
+
+On a windowed root, `new_session`, `resume`, and `status` project only
+`session_tree_budget_window`, and only to clients with both features. The
+snapshot has `root_session_id`, `state`, `kind`, `window_id`, `starts_at`,
+`ends_at`, `warning_percents`, `limits`, `used`, `remaining`, `exhausted`,
+`in_flight`, `updated_at`, and `next_warning_percent` (an integer or `null`).
+The accounting maps have the same keys as cumulative budgets. The end is
+exclusive and timestamps are UTC. A refused call still emits
+`session_tree_budget_exhausted`; window-aware clients also receive
+`data.session_tree_budget_window`. A client without window support can attach
+and remains subject to enforcement; it gets no window events or snapshots,
+not even a cumulative substitute. Cumulative roots always use the v1 projection.
+
+All three limits renew together. The first accounting operation to observe a
+later UTC date opens that date and emits one renewal, even if several days
+were skipped. Clock rollback never reopens an older window. Requests and
+their observed tokens belong to the day assigned at attempt admission (under
+the root ledger lock), even if settlement happens after midnight. Provider
+turns belong to their own admission day. Unobserved tokens are not invented
+on cancellation or recovery. Old windows are kept until their last in-flight
+attempt and pending event are cleared. There is no midnight timer or polling.
+
+`session_tree_budget_window_changed` is a root live event and a system row in
+`session_history` and history/replay joins. The closed `data` always has
+`transition`, `event_id`, `window_id`, and `session_tree_budget_window` (the
+exact usage at the crossing). `warning` adds `metric`, `threshold_percent`,
+`source_session_id`, and `source_kind`; `exhausted` omits `threshold_percent`;
+`renewal` adds only `previous_window_id` and `skipped_windows`. Equality counts
+as crossing; a charge can emit several ordered warnings before exhaustion.
+A late settlement can emit an old-window event but cannot replace the current
+window in status or the TUI footer.
+
+The root sidecar commits accounting and a pending event together. A deterministic
+conversation append is authoritative; only a new committed row may be published
+live, and both a new and a duplicate append may clear the pending event. A crash
+or cancellation after append can omit the live frame, but history recovers it.
+Live delivery is at most once and best effort, not exactly once. A failed append
+leaves the event pending for a later budget operation or recovery. No provider
+content, credentials, or tool payloads are stored in the sidecar or event row.
+Both follow normal session deletion and retention.
+
+The strict version 2 window sidecar (`zeta.session_tree_budget_windows_v1`)
+retains its slice 1 storage gate at development epoch 25. Slice 2 requires
+epoch 26 for durable rows (`zeta.session_tree_budget_window_event_v1`) and
+version 2 operation artifacts. With `idempotent_new_session_v1`, a
+window request uses request identity v2 and `zeta.new_session_operation_v2` with
+`zeta.new_session_operation_initial_settings_v2`. Pending recovery initializes
+stored limits and policy together before completing the operation. Exact
+retries (including reordered object keys) recover the same root. Changed valid
+limits or thresholds, or omission of a stored policy, conflict; an invalid
+kind or warning order is invalid before identity classification. Cumulative
+v1 ledger and operation bytes are unchanged and are not migrated.
 
 ## read-only observers
 

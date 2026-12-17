@@ -17,12 +17,13 @@ from typing import BinaryIO
 from urllib.parse import unquote, urlparse
 
 from .. import memory_migration_plan, project_schema, storage_format
-from ..core import session_operation, session_publication
+from ..core import session_operation, session_publication, session_tree_budget
 from ..core.process_env import subprocess_env
 from ..core.session_files import (
     GENERATION_DOMAIN,
     REFERENCES_DOMAIN,
     SESSION_REFERENCE_GENERATION,
+    SessionError,
     quarantine_path,
     reservation_path,
 )
@@ -272,7 +273,7 @@ print(value, end="")
 # "{ident}" placeholder is filled at remote runtime by str.format).
 _RESERVATION_RELATIVE = reservation_path(Path(), "{ident}").as_posix()
 _QUARANTINE_RELATIVE = quarantine_path(Path(), "{ident}").as_posix()
-_SESSION_REFERENCE_GATE = _REMOTE_WRITER_EPOCH + _REMOTE_OPEN_CREATED + rf'''
+_SESSION_REFERENCE_GATE = "from __future__ import annotations\n" + _REMOTE_WRITER_EPOCH + _REMOTE_OPEN_CREATED + rf'''
 _SESSION_RETENTION_EPOCH = {FEATURE_EPOCHS[StorageFeature.SESSION_RETENTION]}
 _GENERATION_NAME = {SESSION_REFERENCE_GENERATION!r}
 _REFERENCE_LOCK_NAME = {domain_lock_name(RETENTION_HOME_ID, REFERENCES_DOMAIN)!r}
@@ -405,9 +406,17 @@ _REMOTE_OPERATION = (
     f"\nOPERATION_FILE = {session_operation.OPERATION_FILE!r}\n"
     f"MAX_NEW_SESSION_OPERATION_ARTIFACT_BYTES = {session_operation.MAX_NEW_SESSION_OPERATION_ARTIFACT_BYTES}\n"
     f"_OPERATION_EPOCH = {FEATURE_EPOCHS[StorageFeature.IDEMPOTENT_NEW_SESSION]}\n"
+    f"_WINDOW_OPERATION_EPOCH = {FEATURE_EPOCHS[StorageFeature.SESSION_TREE_BUDGET_WINDOW_PUBLICATION]}\n"
+    f"_WINDOW = {session_operation._WINDOW!r}\n"
+    + "_ARTIFACT_KEYS = {" + ", ".join(
+        f"{version}: frozenset({sorted(keys)!r})" for version, keys in session_operation._ARTIFACT_KEYS.items()
+    ) + "}\n"
     + "".join(f"{name} = frozenset({sorted(getattr(session_operation, name))!r})\n"
-              for name in ("_ARTIFACT_KEYS", "_SETTINGS_KEYS", "_BUDGET_KEYS"))
+              for name in ("_SETTINGS_KEYS", "_SETTINGS_V2", "_BUDGET_KEYS"))
     + "\n".join(inspect.getsource(fn) for fn in (
+        SessionError, session_tree_budget.BudgetError, session_tree_budget._count,
+        session_tree_budget._invalid, session_tree_budget._object,
+        session_tree_budget._window_policy_parts, session_tree_budget._validate_window_policy,
         session_operation._canonical, session_operation._decode_operation, session_operation._read_operation,
     ))
     + r'''
@@ -419,7 +428,8 @@ def _check_operation(home, ident, fd, *, exporting=False):
     if observed is None:
         return None
     artifact, info, data = observed
-    if _writer_epoch(home) < _OPERATION_EPOCH or artifact["operation_digest"][:32] != ident:
+    minimum_epoch = _WINDOW_OPERATION_EPOCH if artifact["version"] == 2 else _OPERATION_EPOCH
+    if _writer_epoch(home) < minimum_epoch or artifact["operation_digest"][:32] != ident:
         _reject("incompatible session operation record")
     if artifact["initial_settings_state"] != "complete":
         if exporting:

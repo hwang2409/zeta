@@ -70,6 +70,7 @@ def child_history(
     fidelity: bool,
     approval_origin: bool = False,
     delivery_policy: bool = False,
+    window_budget: bool = False,
     notification_context: bool = False,
 ) -> dict:
     """Serve one child history page from a stable observer snapshot.
@@ -89,6 +90,7 @@ def child_history(
             child_runs=True,
             approval_origin=approval_origin,
             delivery_policy=delivery_policy,
+            window_budget=window_budget,
             notification_context=notification_context,
         )
 
@@ -182,6 +184,7 @@ def _fit_history_groups(
     child_runs: bool = False,
     approval_origin: bool = False,
     delivery_policy: bool = False,
+    window_budget: bool = False,
     notification_context: bool = False,
 ) -> tuple[
     list[dict[str, object]],
@@ -225,6 +228,7 @@ def _fit_history_groups(
                 content_read=content_read,
                 approval_origin=approval_origin,
                 delivery_policy=delivery_policy,
+                window_budget=window_budget,
                 notification_context=notification_context,
                 backward=backward,
                 validator=validator,
@@ -268,6 +272,7 @@ def _fit_history_groups(
                 content_read=content_read,
                 approval_origin=approval_origin,
                 delivery_policy=delivery_policy,
+                window_budget=window_budget,
                 notification_context=notification_context,
                 empty_page_size=page_empty_size,
             )
@@ -306,6 +311,7 @@ def _forward_page_history(
     child_runs: bool = False,
     approval_origin: bool = False,
     delivery_policy: bool = False,
+    window_budget: bool = False,
     notification_context: bool = False,
 ) -> tuple[dict[str, object], HistoryProjection]:
     entry_count = len(projection.entry_groups) - 1
@@ -323,6 +329,7 @@ def _forward_page_history(
         content_read=content_read,
         approval_origin=approval_origin,
         delivery_policy=delivery_policy,
+        window_budget=window_budget,
         notification_context=notification_context,
         backward=False,
         child_runs=child_runs,
@@ -347,6 +354,7 @@ def _backward_page_history(
     child_runs: bool = False,
     approval_origin: bool = False,
     delivery_policy: bool = False,
+    window_budget: bool = False,
     notification_context: bool = False,
     snapshot_checked: bool = False,
 ) -> tuple[dict[str, object], HistoryProjection]:
@@ -375,6 +383,7 @@ def _backward_page_history(
         content_read=content_read,
         approval_origin=approval_origin,
         delivery_policy=delivery_policy,
+        window_budget=window_budget,
         notification_context=notification_context,
         backward=True,
         validator=validator,
@@ -404,6 +413,7 @@ def page_history(
     child_runs: bool = False,
     approval_origin: bool = False,
     delivery_policy: bool = False,
+    window_budget: bool = False,
     notification_context: bool = False,
 ) -> tuple[dict[str, object], HistoryProjection]:
     assert cursor is not None
@@ -420,6 +430,7 @@ def page_history(
             child_runs=child_runs,
             approval_origin=approval_origin,
             delivery_policy=delivery_policy,
+            window_budget=window_budget,
             notification_context=notification_context,
         )
     return _forward_page_history(
@@ -431,6 +442,7 @@ def page_history(
         child_runs=child_runs,
         approval_origin=approval_origin,
         delivery_policy=delivery_policy,
+        window_budget=window_budget,
         notification_context=notification_context,
     )
 
@@ -448,6 +460,7 @@ def _publish_projected_page(
     child_runs: bool = False,
     approval_origin: bool = False,
     delivery_policy: bool = False,
+    window_budget: bool = False,
     notification_context: bool = False,
 ) -> dict:
     with _cache_creation_lock:
@@ -460,6 +473,7 @@ def _publish_projected_page(
             child_runs=child_runs,
             approval_origin=approval_origin,
             delivery_policy=delivery_policy,
+            window_budget=window_budget,
             notification_context=notification_context,
         )
         if (
@@ -476,6 +490,7 @@ def _publish_projected_page(
                 child_runs=child_runs,
                 approval_origin=approval_origin,
                 delivery_policy=delivery_policy,
+                window_budget=window_budget,
                 notification_context=notification_context,
                 cached=_CachedProjection(generation, expanded, cached.closed),
             )
@@ -493,6 +508,7 @@ def _backward_history_page(
     child_runs: bool = False,
     approval_origin: bool = False,
     delivery_policy: bool = False,
+    window_budget: bool = False,
     notification_context: bool = False,
     supplied_validator: object = _MISSING_VALIDATOR,
 ) -> tuple[dict, int, str | None]:
@@ -508,6 +524,7 @@ def _backward_history_page(
         child_runs=child_runs,
         approval_origin=approval_origin,
         delivery_policy=delivery_policy,
+        window_budget=window_budget,
         notification_context=notification_context,
     )
     end, validator = _projected_history_validator(
@@ -529,6 +546,7 @@ def _backward_history_page(
         content_read=content_read,
         approval_origin=approval_origin,
         delivery_policy=delivery_policy,
+        window_budget=window_budget,
         notification_context=notification_context,
         backward=True,
         validator=validator,
@@ -547,6 +565,7 @@ def _backward_history_page(
         child_runs=child_runs,
         approval_origin=approval_origin,
         delivery_policy=delivery_policy,
+        window_budget=window_budget,
         notification_context=notification_context,
     ), projection.frontier, projection.frontier_row_id
 
@@ -561,6 +580,7 @@ def replay_history(
     child_runs: bool = False,
     approval_origin: bool = False,
     delivery_policy: bool = False,
+    window_budget: bool = False,
     notification_context: bool = False,
     terminal_association: bool = False,
     supplied_validator: object = _MISSING_VALIDATOR,
@@ -572,7 +592,7 @@ def replay_history(
             store, None, supplied_validator,
             include_delivery_id=include_delivery_id, fidelity=fidelity, content_read=content_read,
             served_turn_end=served_turn_end, approval_origin=approval_origin,
-            delivery_policy=delivery_policy, notification_context=notification_context,
+            delivery_policy=delivery_policy, window_budget=window_budget, notification_context=notification_context,
             terminal_association=True,
         )
     return _stable_history_read(
@@ -587,6 +607,7 @@ def replay_history(
             child_runs=child_runs,
             approval_origin=approval_origin,
             delivery_policy=delivery_policy,
+            window_budget=window_budget,
             notification_context=notification_context,
             supplied_validator=supplied_validator,
         ),
@@ -605,6 +626,7 @@ def _projected_forward_history_request(
     child_runs: bool = False,
     approval_origin: bool = False,
     delivery_policy: bool = False,
+    window_budget: bool = False,
     notification_context: bool = False,
 ) -> dict:
     store = runtime.opened.store
@@ -618,6 +640,7 @@ def _projected_forward_history_request(
         child_runs=child_runs,
         approval_origin=approval_origin,
         delivery_policy=delivery_policy,
+        window_budget=window_budget,
         notification_context=notification_context,
     )
     result, expanded = page_history(
@@ -629,6 +652,7 @@ def _projected_forward_history_request(
         child_runs=child_runs,
         approval_origin=approval_origin,
         delivery_policy=delivery_policy,
+        window_budget=window_budget,
         notification_context=notification_context,
     )
     return _publish_projected_page(
@@ -643,6 +667,7 @@ def _projected_forward_history_request(
         child_runs=child_runs,
         approval_origin=approval_origin,
         delivery_policy=delivery_policy,
+        window_budget=window_budget,
         notification_context=notification_context,
     )
 
@@ -658,6 +683,7 @@ def _projected_backward_history_request(
     child_runs: bool = False,
     approval_origin: bool = False,
     delivery_policy: bool = False,
+    window_budget: bool = False,
     notification_context: bool = False,
 ) -> dict:
     store = runtime.opened.store
@@ -671,6 +697,7 @@ def _projected_backward_history_request(
         child_runs=child_runs,
         approval_origin=approval_origin,
         delivery_policy=delivery_policy,
+        window_budget=window_budget,
         notification_context=notification_context,
     )
     before = params["before"]
@@ -691,6 +718,7 @@ def _projected_backward_history_request(
         content_read=content_read,
         approval_origin=approval_origin,
         delivery_policy=delivery_policy,
+        window_budget=window_budget,
         notification_context=notification_context,
         backward=True,
         validator=validator,
@@ -710,6 +738,7 @@ def _projected_backward_history_request(
         child_runs=child_runs,
         approval_origin=approval_origin,
         delivery_policy=delivery_policy,
+        window_budget=window_budget,
         notification_context=notification_context,
     )
 
@@ -725,6 +754,7 @@ def _backward_history_request(
     child_runs: bool = False,
     approval_origin: bool = False,
     delivery_policy: bool = False,
+    window_budget: bool = False,
     notification_context: bool = False,
     terminal_association: bool = False,
 ) -> dict:
@@ -735,7 +765,7 @@ def _backward_history_request(
         indexed = _indexed_backward_history(
             store, before, validator, include_delivery_id=include_delivery_id,
             fidelity=fidelity, content_read=content_read, served_turn_end=served_turn_end,
-            approval_origin=approval_origin, delivery_policy=delivery_policy,
+            approval_origin=approval_origin, delivery_policy=delivery_policy, window_budget=window_budget,
             notification_context=notification_context, terminal_association=terminal_association,
         )
         if indexed is not None:
@@ -743,14 +773,14 @@ def _backward_history_request(
     return _projected_backward_history_request(
         runtime, params, include_delivery_id=include_delivery_id, fidelity=fidelity,
         content_read=content_read, served_turn_end=served_turn_end, child_runs=child_runs,
-        approval_origin=approval_origin, delivery_policy=delivery_policy,
+        approval_origin=approval_origin, delivery_policy=delivery_policy, window_budget=window_budget,
         notification_context=notification_context,
     )
 
 
 def _indexed_backward_history(
     store, before, validator, *, include_delivery_id, fidelity, content_read,
-    served_turn_end, approval_origin, delivery_policy, notification_context, terminal_association,
+    served_turn_end, approval_origin, delivery_policy, window_budget, notification_context, terminal_association,
 ):
     read_page = getattr(store, "history_index_page", None)
     try:
@@ -788,6 +818,7 @@ def _indexed_backward_history(
         first_page=before is None,
         approval_origin=approval_origin,
         delivery_policy=delivery_policy,
+        window_budget=window_budget,
         notification_context=notification_context and not terminal_association,
         snapshot_checked=True,
     )
@@ -810,6 +841,7 @@ def _forward_history_request(
     child_runs: bool = False,
     approval_origin: bool = False,
     delivery_policy: bool = False,
+    window_budget: bool = False,
     notification_context: bool = False,
     terminal_association: bool = False,
 ) -> dict:
@@ -833,6 +865,7 @@ def _forward_history_request(
             child_runs=child_runs,
             approval_origin=approval_origin,
             delivery_policy=delivery_policy,
+            window_budget=window_budget,
             notification_context=notification_context,
         )
     projection = history_projection_from_groups(
@@ -848,6 +881,7 @@ def _forward_history_request(
         content_read=content_read,
         approval_origin=approval_origin,
         delivery_policy=delivery_policy,
+        window_budget=window_budget,
         notification_context=notification_context and not terminal_association,
     )
     local_next = result["next_offset"]
@@ -897,6 +931,7 @@ def history(
     child_runs: bool = False,
     approval_origin: bool = False,
     delivery_policy: bool = False,
+    window_budget: bool = False,
     notification_context: bool = False,
     terminal_association: bool = False,
 ) -> dict:
@@ -920,6 +955,7 @@ def history(
                 child_runs=child_runs,
                 approval_origin=approval_origin,
                 delivery_policy=delivery_policy,
+                window_budget=window_budget,
                 notification_context=notification_context,
                 terminal_association=terminal_association,
             ),
@@ -946,6 +982,7 @@ def history(
             child_runs=child_runs,
             approval_origin=approval_origin,
             delivery_policy=delivery_policy,
+            window_budget=window_budget,
             notification_context=notification_context,
             terminal_association=terminal_association,
         ),

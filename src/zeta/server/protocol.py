@@ -40,6 +40,9 @@ class ErrorDescriptor(Enum):
     NEW_SESSION_OPERATION_IN_PROGRESS = (-32004, "new_session_operation_in_progress", "session operation in progress; retry")
     NEW_SESSION_OPERATION_SETTINGS_TOO_LARGE = (-32602, "new_session_operation_settings_too_large", "initial session settings exceed the artifact limit")
     SESSION_TREE_BUDGET_CONFLICT = (-32005, "session_tree_budget_conflict", "session tree budget limits are immutable")
+    SESSION_TREE_BUDGET_WINDOW_CONFLICT = (
+        -32005, "session_tree_budget_window_conflict", "session tree budget configuration is immutable",
+    )
     SESSION_TREE_BUDGET_EXTERNAL_HARNESS = (
         -32004, "session_tree_budget_external_harness",
         "external harness child refused: session tree usage budget is configured",
@@ -286,6 +289,7 @@ class FeatureDescriptor(StrEnum):
     SESSION_CWD = "session_cwd"
     IDEMPOTENT_NEW_SESSION_V1 = "idempotent_new_session_v1"
     SESSION_TREE_BUDGET_V1 = "session_tree_budget_v1"
+    SESSION_TREE_BUDGET_WINDOWS_V1 = "session_tree_budget_windows_v1", ("session_tree_budget_v1",)
     NEW_SESSION_SETTINGS = "new_session_settings"
     USER_MESSAGE_EVENT = "user_message_event"
     USER_MESSAGE_DELIVERY_ID = "user_message_delivery_id"
@@ -433,6 +437,9 @@ class EventDescriptor(StrEnum):
         ("notification_context_terminal_association_v1",),
     )
     DELIVERY_TOOL_POLICY_CHANGED = "delivery_tool_policy_changed", _EventRoute(("delivery_tool_policy_v1",))
+    SESSION_TREE_BUDGET_WINDOW_CHANGED = (
+        "session_tree_budget_window_changed", _EventRoute(("session_tree_budget_windows_v1",)),
+    )
     SESSION_TREE_BUDGET_CHANGED = "session_tree_budget_changed", _EventRoute(("session_tree_budget_v1",))
     ERROR = "error"
     DELIVERY_STATUS = "delivery_status", _EventRoute(("session_history_fidelity", "delivery_id"))

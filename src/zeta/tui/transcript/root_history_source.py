@@ -90,7 +90,7 @@ def project_entry(entry: Any) -> TUIReplayEntry:
         data: dict[str, Any] = {}
     elif entry.type in {
         "approval_resolution", "checkpoint", "fork", "compaction", "notification",
-        "notification_ack", "notification_tui_presented", "turn_end", "warning",
+        "notification_ack", "notification_tui_presented", "turn_end", "warning", "session_tree_budget_window_event",
     }:
         data = copy.deepcopy(entry.data)
     else:

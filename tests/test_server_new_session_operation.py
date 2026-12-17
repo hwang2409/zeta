@@ -30,6 +30,12 @@ from zeta.storage_format import advance
 pytestmark = [pytest.mark.asyncio, pytest.mark.platform]
 FEATURE = "idempotent_new_session_v1"
 OPERATION = "opaque-ack-recovery-key"
+_WINDOW_FEATURES = (FEATURE, "session_tree_budget_v1", "session_tree_budget_windows_v1")
+_WINDOW = "session_tree_budget_window"
+_BUDGET = "session_tree_budget"
+_CONFIG = {_BUDGET: {"request_limit": 10, "token_limit": 100, "provider_turn_limit": 20},
+           _WINDOW: {"kind": "utc_day", "warning_percents": [70, 90]}}
+
 
 
 @asynccontextmanager
@@ -215,9 +221,10 @@ async def test_retry_attaches_to_live_turn_and_replays_history(tmp_path, parked)
             backend.open_all()
 
 
-async def test_lost_reply_recovers_after_restart(tmp_path, monkeypatch):
-    advance(tmp_path, expected_epoch=0, target_epoch=24)
-    params = {"operation_id": OPERATION}
+@pytest.mark.parametrize("window", [False, True], ids=["cumulative", "utc-day"])
+async def test_lost_reply_recovers_after_restart(tmp_path, monkeypatch, window):
+    advance(tmp_path, expected_epoch=0, target_epoch=26)
+    params = {"operation_id": OPERATION, **(_CONFIG if window else {_BUDGET: _CONFIG[_BUDGET]})}
     with monkeypatch.context() as patch:
         write = _Client._write
 
@@ -231,13 +238,31 @@ async def test_lost_reply_recovers_after_restart(tmp_path, monkeypatch):
 
         # test-contract: seam drop only the committed wire acknowledgement
         patch.setattr(_Client, "_write", drop_ack)
-        async with _serve(tmp_path) as (_, call, _):
+        async with _serve(tmp_path, features=_WINDOW_FEATURES) as (_, call, _):
             with pytest.raises(AssertionError, match="server closed the socket"):
                 await call("new_session", params)
-    async with _serve(tmp_path) as (_, call, _):
-        retry = (await call("new_session", params))["result"]
+    async with _serve(tmp_path, features=_WINDOW_FEATURES) as (_, call, _):
+        retry = (await call("new_session", {k: dict(reversed(tuple(v.items()))) if isinstance(v, dict) else v
+                                            for k, v in reversed(tuple(params.items()))}))["result"]
         assert retry["duplicate"] is True
         assert retry["session"]["session_id"] == OperationIdentity.from_wire(OPERATION, {}).session_id
+        invalid_kind = {**params, _WINDOW: {"kind": "not-a-day", "warning_percents": [70]}}
+        with monkeypatch.context() as patch:
+            def no_identity(*args):
+                pytest.fail("invalid configuration reached operation identity construction")
+
+            patch.setattr(OperationIdentity, "from_wire", classmethod(no_identity))
+            for invalid in (invalid_kind, {**params, _WINDOW: {"kind": "utc_day", "warning_percents": [90, 70]}},
+                            {"operation_id": OPERATION, _WINDOW: _CONFIG[_WINDOW]}):
+                assert (await call("new_session", invalid))["error"]["code"] == -32602
+        conflicts = (
+            {**params, _BUDGET: {**_CONFIG[_BUDGET], "token_limit": 101}},
+            {**params, _WINDOW: {"kind": "utc_day", "warning_percents": [75, 90]}},
+            {k: v for k, v in params.items() if k != _WINDOW},
+        ) if window else ({**params, _WINDOW: _CONFIG[_WINDOW]},)
+        for conflict in conflicts:
+            error = (await call("new_session", conflict))["error"]
+            assert error["data"] == {"code": "new_session_operation_conflict"}
         assert len(list((tmp_path / "sessions").glob("*/meta.json"))) == 1
 
 

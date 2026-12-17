@@ -81,9 +81,13 @@ class OpenedOperationSession:
             self.opened.store.close()
 
 
-def check_epoch(manager: SessionManager) -> None:
+def check_epoch(manager: SessionManager, version: int = 1) -> None:
     if not feature_enabled(manager.observed_storage_epoch, StorageFeature.IDEMPOTENT_NEW_SESSION):
         raise SessionError("idempotent session creation requires an advanced storage epoch")
+    if version == 2 and not feature_enabled(
+        manager.observed_storage_epoch, StorageFeature.SESSION_TREE_BUDGET_WINDOW_PUBLICATION,
+    ):
+        raise SessionError("windowed session creation requires an advanced storage epoch")
 
 
 @contextmanager
@@ -115,7 +119,7 @@ def finalize(manager, opened, expected):
     fd = store.directory_fd
     artifact = prove(manager, session_id, fd, expected)
     assert artifact is not None
-    check_epoch(manager)
+    check_epoch(manager, artifact.identity.version)
     if artifact.identity.session_id != session_id:
         raise SessionOperationCollisionError("session operation does not own this ID")
     with session_root(manager.sessions_dir) as root_fd:
@@ -144,7 +148,8 @@ def finalize(manager, opened, expected):
                 manager._write_unlocked(metadata, directory_fd=meta_fd)
         metadata._execution_lease = store.execution_lease
         SessionTreeBudget(manager.home, session_id, store.execution_lease.epoch)._initialize(
-            settings.session_tree_budget, pinned=(manager.observed_storage_epoch, fd),
+            settings.session_tree_budget, window_policy=settings.session_tree_budget_window,
+            pinned=(manager.observed_storage_epoch, fd),
         )
         prove(manager, session_id, fd, expected)
         atomic_publish_file(fd, OPERATION_FILE, complete_bytes)
@@ -179,7 +184,7 @@ def _recover_published(manager, session_id, fd, authority, generation, artifact,
 
 
 async def create_or_recover(manager, identity, prepare, resident):
-    check_epoch(manager)
+    check_epoch(manager, identity.version)
     session_id = identity.session_id
     prepared = None
 

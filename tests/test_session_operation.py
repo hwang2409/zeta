@@ -15,7 +15,11 @@ from tests.support.owned import hang_guard
 from zeta.core import session_operation as operation
 from zeta.core.session import SessionManager
 from zeta.core.session_operation import transaction
-from zeta.core.session_tree_budget import BudgetLimits, SessionTreeBudget
+from zeta.core.session_tree_budget import (
+    BudgetLimits,
+    BudgetWindowPolicy,
+    SessionTreeBudget,
+)
 from zeta.storage_format import WRITER_EPOCH, advance
 
 pytestmark = pytest.mark.platform
@@ -285,20 +289,27 @@ async def test_cancellation_at_publish_and_finalize_steps(tmp_path, monkeypatch,
     finally:
         await asyncio.to_thread(retry.close)
     # An untaken created store would keep a lifetime flock and block deletion.
+    sidecar = manager.sessions_dir / ident / "session_tree_budget.json"
+    assert sidecar.is_file()
     await manager.delete_async(ident[:8])
+    assert not sidecar.exists()
     assert not (manager.sessions_dir / ident).exists()
 
 
 @pytest.mark.parametrize("step", ["move-meta", "approval", "budget", "complete", "after-replace", "after-sync"])
-def test_restart_repairs_before_complete_and_never_resets_after(tmp_path, step):
+@pytest.mark.parametrize("window", [False, True], ids=["cumulative", "utc-day"])
+def test_restart_repairs_before_complete_and_never_resets_after(tmp_path, step, window):
     home = tmp_path / "zeta"
     code = r'''
 import asyncio, os, sys
 from zeta.core.session import SessionManager
 from zeta.core.session_operation import InitialSessionSettings
 from zeta.core.session_operation import transaction
-from zeta.core.session_tree_budget import BudgetLimits, SessionTreeBudget
-home, cwd, step = sys.argv[1:]
+from zeta.core.session_tree_budget import BudgetLimits, BudgetWindowPolicy, SessionTreeBudget
+home, cwd, step, window = sys.argv[1:]
+wire = {"session_tree_budget": {"request_limit": 3, "token_limit": 500, "provider_turn_limit": 5}}
+policy = BudgetWindowPolicy((70, 90)) if window == "True" else None
+if policy is not None: wire["session_tree_budget_window"] = policy.to_wire()
 manager = SessionManager(home)
 stop = lambda *a, **kw: os._exit(73)
 if step == "move-meta":
@@ -319,18 +330,25 @@ else:
             publish(fd, name, data)
         stop()
     transaction.atomic_publish_file = finish
-asyncio.run(manager.create_or_recover_operation("restart", {}, prepare=lambda: transaction.PreparedInitialSession(InitialSessionSettings(
-    "claude", "haiku", cwd, "ask", BudgetLimits(3, 500, 5),
+asyncio.run(manager.create_or_recover_operation("restart", wire, prepare=lambda: transaction.PreparedInitialSession(InitialSessionSettings(
+    "claude", "haiku", cwd, "ask", BudgetLimits(3, 500, 5), policy,
 ))))
 '''
-    proc = subprocess.run([sys.executable, "-c", code, str(home), str(tmp_path), step],
+    proc = subprocess.run([sys.executable, "-c", code, str(home), str(tmp_path), step, str(window)],
                           check=False, capture_output=True, text=True, timeout=hang_guard(20))
     assert proc.returncode == 73, proc.stderr
     manager = SessionManager(home)
-    ident = operation.OperationIdentity.from_wire("restart", {}).session_id
+    limits = BudgetLimits(3, 500, 5)
+    policy = BudgetWindowPolicy((70, 90)) if window else None
+    params = {"session_tree_budget": {"request_limit": 3, "token_limit": 500, "provider_turn_limit": 5}}
+    if policy is not None:
+        params["session_tree_budget_window"] = policy.to_wire()
+    ident = operation.OperationIdentity.from_wire("restart", params).session_id
     if step == "move-meta":
         created = asyncio.run(manager.create_or_recover_operation(
-            "restart", {}, prepare=lambda: transaction.PreparedInitialSession(settings(tmp_path, session_tree_budget=BudgetLimits(3, 500, 5))),
+            "restart", params, prepare=lambda: transaction.PreparedInitialSession(
+                settings(tmp_path, session_tree_budget=limits, session_tree_budget_window=policy),
+            ),
         ))
         try:
             assert not created.duplicate
@@ -348,9 +366,12 @@ asyncio.run(manager.create_or_recover_operation("restart", {}, prepare=lambda: t
         manager._mutate(ident, deny, execution_lease=store.execution_lease)
         ledger = SessionTreeBudget(home, ident, store.execution_lease.epoch)
         snapshot = asyncio.run(ledger.snapshot())
-        assert BudgetLimits.from_counters(snapshot.limits) == BudgetLimits(3, 500, 5)
+        assert BudgetLimits.from_counters(snapshot.limits) == limits
+        if window:
+            assert snapshot.warning_percents == (70, 90)
+            assert json.loads((store.session_dir / operation.OPERATION_FILE).read_bytes())["version"] == 2
     ledger_before = snapshot
-    completed = asyncio.run(manager.create_or_recover_operation("restart", {}, prepare=never_prepare))
+    completed = asyncio.run(manager.create_or_recover_operation("restart", params, prepare=never_prepare))
     try:
         assert completed.duplicate and completed.opened.metadata.approval_mode == "deny"
         assert completed.generation.artifact[-1] == "complete"

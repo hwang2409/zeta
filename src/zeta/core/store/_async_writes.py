@@ -1158,6 +1158,21 @@ class AsyncDurableWritesMixin:
         async with self._async_write_lock:
             return await self._commit_async_unlocked(command, expected_generation)
 
+    async def append_budget_window_event_async(self: ConversationStore, data: dict[str, Any]) -> CommittedDelta[Any]:
+        from ..checkpoints.mutation import (
+            AppendConversationRows,
+            ConversationDedupeKey,
+            ConversationRow,
+        )
+        from ..session_tree_budget import WINDOW_EVENT_KEY, WINDOW_EVENT_ROW
+
+        command = AppendConversationRows(
+            (ConversationRow(WINDOW_EVENT_ROW, data),),
+            ConversationDedupeKey(namespace=WINDOW_EVENT_KEY, id=data["event_id"]),
+        )
+        async with self._async_write_lock:
+            return await self._commit_async_unlocked(command, self.conversation_generation)
+
     async def _before_committed_install(self: ConversationStore) -> None:
         """Test seam after durability and before resident installation."""
 

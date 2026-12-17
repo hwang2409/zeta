@@ -246,12 +246,20 @@ def _terminal_transition(_context: EntryValidationContext, entry: Any) -> None:
     validate_terminal_transition_data(entry.data)
 
 
+def _budget_window_event(context: EntryValidationContext, entry: Any) -> None:
+    from ..session_tree_budget import parse_window_event
+
+    if parse_window_event(entry.data).root_session_id != context.session_id:
+        raise ValueError("window event belongs to another session")
+
+
 CONVERSATION_ENTRY_SPECS: dict[str, ConversationEntrySpec] = {
     "message": ConversationEntrySpec(_message),
     "child_run_started": ConversationEntrySpec(_child_run_started),
     "compaction": ConversationEntrySpec(_compaction),
     "client_delivery": ConversationEntrySpec(_client_delivery),
     "warning": ConversationEntrySpec(_warning),
+    "session_tree_budget_window_event": ConversationEntrySpec(_budget_window_event),
     "checkpoint": ConversationEntrySpec(_checkpoint_or_fork),
     "fork": ConversationEntrySpec(_checkpoint_or_fork),
     "approval_resolution": ConversationEntrySpec(_approval_resolution),

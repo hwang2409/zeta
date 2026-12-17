@@ -1422,6 +1422,10 @@ class _Client:
             self.server.manager.observed_storage_epoch, StorageFeature.IDEMPOTENT_NEW_SESSION,
         ):
             offered.discard("idempotent_new_session_v1")
+        if protocol_version != "1.2" or not feature_enabled(
+            self.server.manager.observed_storage_epoch, StorageFeature.SESSION_TREE_BUDGET_WINDOW_PUBLICATION,
+        ):
+            offered.discard("session_tree_budget_windows_v1")
         accepted = negotiated_features(offered)
         role = params.get("role", "controller")
         if role == "controller" and self.max_role == "observer":

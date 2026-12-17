@@ -161,8 +161,11 @@ DEFS: dict[str, dict[str, object]] = {
         _params({"id": STRING, "role": {"const": "system"},
                  "event": {"const": "notification_context_associated"},
                  "data": _ref("NotificationContextAssociation")}),
+        _object({"id": STRING, "role": {"const": "system"},
+                 "event": {"const": "session_tree_budget_window_changed"},
+                 "data": _ref("SessionTreeBudgetWindowEvent")}, closed=True),
         # a durable event row: approval, turn, delivery, served_turn_end, or a child lifecycle row
-        _object({"id": STRING, "role": {"const": "system"}, "event": STRING}),
+        _object({"id": STRING, "role": {"const": "system"}, "event": {**STRING, "not": {"const": "session_tree_budget_window_changed"}}}),
         # a child lifecycle row interleaved by the child-run feeds; it has no message id
         _object({"event": STRING, "session_id": STRING, "run_id": STRING, "sequence": INTEGER, "child": _ref("ChildRun")}),
     ]},
@@ -388,6 +391,7 @@ _ACCOUNTS = _object({"accounts": _array(_ACCOUNT)})
 _SESSION_RESULT = _object({"session": _ref("SessionMetadata")}, {"attached": {"const": "live_turn"}})
 _BUDGET_RESULT = _object({"session": _ref("SessionMetadata")}, {
     "attached": {"const": "live_turn"}, "session_tree_budget": _ref("SessionTreeBudget"),
+    "session_tree_budget_window": _ref("SessionTreeBudgetWindow"),
 })
 _OPERATION_RESULT = {
     **_BUDGET_RESULT,
@@ -396,10 +400,14 @@ _OPERATION_RESULT = {
     "additionalProperties": False,
 }
 _OPERATION_ID = {**_TEXT, "maxLength": 128, "description": "At most 128 strict UTF-8 bytes."}
-_SESSION_START = _object(optional={
-    "session_tree_budget": _ref("SessionTreeBudgetLimits"),
-    "mcp_bindings": _array(OBJECT), "host_commands": _array(OBJECT),
-})
+_SESSION_START = {
+    **_object(optional={
+        "session_tree_budget": _ref("SessionTreeBudgetLimits"),
+        "session_tree_budget_window": _ref("SessionTreeBudgetWindowPolicy"),
+        "mcp_bindings": _array(OBJECT), "host_commands": _array(OBJECT),
+    }),
+    "dependentRequired": {"session_tree_budget_window": ["session_tree_budget"]},
+}
 _DECISION = {"accepted": BOOLEAN, "request_id": STRING}
 _TASK = _object(
     {"id": STRING, "status": STRING, "command": STRING, "elapsed_seconds": {"type": "number"}, "cancelable": BOOLEAN},
@@ -455,6 +463,7 @@ _SESSION = {
             },
             {"max_agent_depth": INTEGER, "pending_approvals_truncated": BOOLEAN, "parked_sessions": _array(OBJECT),
              "telemetry": _object(_TELEMETRY_LIVE), "session_tree_budget": _ref("SessionTreeBudget"),
+             "session_tree_budget_window": _ref("SessionTreeBudgetWindow"),
              "delivery_tool_policy": _ref("DeliveryToolPolicySummary")},
         ),
     ),

@@ -76,6 +76,7 @@ from zeta.skills import SkillCatalog
 from zeta.storage_format import (
     GATED_HOME_PATHS,
     StorageFormatError,
+    advance,
     open_writer,
     writer_epoch,
 )
@@ -3527,6 +3528,61 @@ def test_source_transfer_refuses_busy_stripe_and_excludes_coordination(tmp_path,
     assert [item.session_id for item in manager.list_sessions()] == [ident]
     assert [item.session_id for item in manager.list_session_previews()] == [ident]
     assert remote_sync_module._directory_digest(destination) == remote_sync_module._directory_digest(payload)
+
+
+@pytest.mark.platform
+@pytest.mark.parametrize("version", [1, 2])
+def test_ssh_operation_round_trip_validates_versioned_settings(tmp_path, monkeypatch, version):
+    from dataclasses import asdict
+
+    from zeta.core.session_operation import (
+        OPERATION_FILE,
+        InitialSessionSettings,
+        OperationArtifact,
+        OperationIdentity,
+    )
+    from zeta.core.session_tree_budget import BudgetLimits, BudgetWindowPolicy
+
+    _install_ssh_shim(tmp_path, monkeypatch)
+    source, target = tmp_path / "source", tmp_path / "target"
+    limits = BudgetLimits(10, 100, 10)
+    policy = BudgetWindowPolicy((70, 90)) if version == 2 else None
+    wire = {"session_tree_budget_window": policy.to_wire(), "session_tree_budget": asdict(limits)} if policy else {}
+    identity = OperationIdentity.from_wire("ssh-versioned", wire)
+    sid = identity.session_id
+    manager = SessionManager(source)
+    opened = manager.create(provider="codex", model="offline", cwd=tmp_path, _session_id=sid)
+    opened.store.close()
+    marker = manager.sessions_dir / sid / OPERATION_FILE
+    artifact = OperationArtifact(
+        identity, InitialSessionSettings("codex", "offline", str(tmp_path), "ask", limits, policy), "complete",
+    ).encode()
+    marker.write_bytes(artifact)
+    marker.chmod(0o600)
+    snapshot = tmp_path / sid
+    SshTransport("fake", str(source)).fetch_session(sid, snapshot)
+    assert (snapshot / OPERATION_FILE).read_bytes() == artifact
+    remote_sync_module._write_json(
+        snapshot / "transfer.json", remote_sync_module._make_manifest(snapshot, str(tmp_path)),
+    )
+    transport = SshTransport("fake", str(target))
+    _set_remote_epoch(target, 25 if version == 2 else 24)
+    if version == 2:
+        with pytest.raises(RemoteSyncError, match="incompatible session operation record"):
+            transport.publish_session(snapshot, force=False)
+        assert not (target / "sessions" / sid).exists()
+        advance(target, expected_epoch=25, target_epoch=26)
+    transport.publish_session(snapshot, force=False)
+    assert (target / "sessions" / sid / OPERATION_FILE).read_bytes() == artifact
+
+    row = json.loads(artifact)
+    if version == 2:
+        row["initial_settings"]["session_tree_budget_window"]["warning_percents"] = [90, 70]
+    else:
+        row["initial_settings"]["session_tree_budget_window"] = {"kind": "utc_day", "warning_percents": [70]}
+    marker.write_text(json.dumps(row, sort_keys=True, separators=(",", ":")))
+    with pytest.raises(RemoteSyncError, match="invalid or unsafe session operation record"):
+        SshTransport("fake", str(source)).fetch_session(sid, tmp_path / "invalid")
 
 
 @pytest.mark.platform

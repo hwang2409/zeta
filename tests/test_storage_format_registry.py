@@ -29,7 +29,11 @@ from zeta.context_eviction.receipt_constructors import (
 from zeta.core.checkpoints import ConversationEntry
 from zeta.core.hooks import _parse_hooks
 from zeta.core.session_operation import _canonical, _decode_operation
-from zeta.core.session_tree_budget import _WindowLedger
+from zeta.core.session_tree_budget import (
+    _window_event_id,
+    _WindowLedger,
+    parse_window_event,
+)
 from zeta.core.store import ConversationStore
 from zeta.core.store._approval_display import (
     validated_approval_display,
@@ -612,6 +616,24 @@ def test_strict_production_validators_are_bound_to_registry(
 
     patch = PolicyRequest.from_wire({"approval_mode": "ask"})
     binding = PolicyRevision("0" * 32, "root", 1, 0, patch.admit_send(), patch.digest()).to_stored()
+    window_limits = {"request_limit": 20, "token_limit": 100, "provider_turn_limit": 20}
+    window_policy = {"kind": "utc_day", "warning_percents": [70, 90]}
+    window_settings = {"provider": "claude", "model": "model", "cwd": "/path", "approval_mode": "ask",
+                       "session_tree_budget": window_limits, "session_tree_budget_window": window_policy}
+    operation_v2 = {"version": 2, "operation_digest": "a" * 64, "request_identity_digest": "b" * 64,
+                    "initial_settings": window_settings, "initial_settings_state": "pending"}
+    counters = {"requests": 20, "tokens": 100, "provider_turns": 20}
+    window_event = {
+        "transition": "renewal", "window_id": "2026-12-17", "previous_window_id": "2026-12-16",
+        "skipped_windows": 0, "session_tree_budget_window": {
+            "root_session_id": "root", "state": "active", **window_policy, "window_id": "2026-12-17",
+            "starts_at": "2026-12-17T00:00:00Z", "ends_at": "2026-12-18T00:00:00Z",
+            "limits": counters, "used": dict.fromkeys(counters, 0), "remaining": counters,
+            "in_flight": 0, "exhausted": [], "updated_at": "2026-12-17T00:00:00.000000Z",
+            "next_warning_percent": 70,
+        },
+    }
+    window_event["event_id"] = _window_event_id("root", "2026-12-17", "renewal", window_event)
     cases = [
         ShapeCase("acp_config", acp_root, {"agents": {}}, frozenset({"agents"})),
         ShapeCase(
@@ -1584,6 +1606,13 @@ def test_strict_production_validators_are_bound_to_registry(
             frozenset({"version", "root_session_id", "config", "current_window_id", "windows",
                        "in_flight_attempts", "outbox"}),
         ),
+        ShapeCase("zeta.session_tree_budget_window_event_v1", parse_window_event,
+                  window_event, frozenset(window_event)),
+        ShapeCase("zeta.new_session_operation_v2", lambda row: _decode_operation(_canonical(row)),
+                  operation_v2, frozenset(operation_v2)),
+        ShapeCase("zeta.new_session_operation_initial_settings_v2",
+                  lambda row: _decode_operation(_canonical({**operation_v2, "initial_settings": row})),
+                  window_settings, frozenset(window_settings)),
         ShapeCase(
             "zeta.new_session_operation_v1",
             lambda row: _decode_operation(_canonical(row)),

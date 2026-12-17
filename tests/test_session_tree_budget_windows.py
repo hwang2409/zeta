@@ -3,14 +3,19 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import subprocess
+import sys
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta, timezone
+from types import SimpleNamespace
 
 import pytest
 
-from tests.support.owned import await_or_fail
+from tests.support.owned import await_or_fail, hang_guard
 from tests.test_session_tree_budget import _CHILD, _OTHER, _OWNER, _ROOT, _root
 from zeta.core import session_tree_budget as budget_module
+from zeta.core.checkpoints.mutation import ConversationDedupeConflict
+from zeta.core.session import SessionManager
 from zeta.core.session_tree_budget import (
     BudgetConflict,
     BudgetCounters,
@@ -21,6 +26,9 @@ from zeta.core.session_tree_budget import (
     BudgetWindowPolicy,
     SessionTreeBudget,
 )
+from zeta.core.store import ConversationStore
+from zeta.runtime.loop.session_startup import SessionStartupMixin
+from zeta.storage_format import advance
 
 _DAY_1 = "2026-12-17"
 _DAY_2 = "2026-12-18"
@@ -291,3 +299,135 @@ async def test_window_configuration_is_immutable_and_internal(windowed):
     with pytest.raises(BudgetConflict):
         await asyncio.to_thread(owner._initialize, _LIMITS, window_policy=BudgetWindowPolicy((80,)))
     assert sidecar.read_bytes() == original
+
+
+@pytest.mark.parametrize("stop,rows_at_stop,live_at_stop,live_after", [
+    pytest.param("before-append", 0, 0, 1, id="ledger-committed-append-absent"),
+    pytest.param("before-install", 1, 0, 0, id="append-committed-install-not-returned"),
+    pytest.param("hard-crash", 1, 0, 0, id="process-dies-after-durable-append"),
+    pytest.param("before-live", 1, 0, 0, id="installed-live-not-called"),
+    pytest.param("before-ack", 1, 1, 1, id="live-called-ack-not-committed"),
+    pytest.param("two-drainers", 1, 0, 1, id="duplicate-acks-before-winner-publishes"),
+    pytest.param("conflict", 1, 0, 0, id="different-content-never-acked"),
+])
+@pytest.mark.platform
+@pytest.mark.asyncio
+async def test_committed_window_row_and_live_eligibility(tmp_path, monkeypatch, stop, rows_at_stop, live_at_stop, live_after):
+    advance(tmp_path, expected_epoch=0, target_epoch=26)
+    manager = SessionManager(tmp_path)
+    opened = await asyncio.to_thread(manager.create, provider="codex", model="offline", cwd=tmp_path)
+    root = opened.metadata.session_id
+    store = opened.store
+    clock = Clock()
+    live = []
+    owner = SessionTreeBudget(tmp_path, root, store.execution_lease.epoch, clock=clock)
+    loop = SessionStartupMixin()
+    loop.store = store
+    loop.context_assembler = SimpleNamespace(request_admission=SimpleNamespace(tree_budget=owner))
+    loop._publish_background_event = live.append
+    arrived = asyncio.Event()
+    release = asyncio.Event()
+    task = None
+
+    async def pause():
+        arrived.set()
+        await await_or_fail(release.wait(), what="release the stopped window drainer")
+
+    real_append = ConversationStore.append_budget_window_event_async
+    real_ack = SessionTreeBudget._ack_window_event
+
+    async def append(store, data):
+        if stop == "before-append":
+            await pause()
+        delta = await real_append(store, data)
+        if stop == "before-live" or (stop == "two-drainers" and not delta.duplicate):
+            await pause()
+        return delta
+
+    async def ack(self, event_id):
+        if stop == "before-ack":
+            await pause()
+        await real_ack(self, event_id)
+
+    try:
+        await owner.create(_LIMITS, window_policy=_POLICY)
+        clock.now = _MIDNIGHT
+        pending = await owner._pending_window_events()
+        (event,) = pending
+        if stop == "conflict":
+            # Same deterministic transition, different exact observed state.
+            snapshot = {**event["session_tree_budget_window"], "updated_at": "2026-12-18T00:00:01.000000Z"}
+            await real_append(store, {**event, "session_tree_budget_window": snapshot})
+            with pytest.raises(ConversationDedupeConflict):
+                await loop._drain_budget_window_events(pending)
+            # test-contract: durability a conflicting row leaves its outbox receipt pending.
+            assert await owner._pending_window_events() == pending
+            assert live == []
+            return
+        if stop == "hard-crash":
+            await asyncio.to_thread(store.close)
+            # The worker exits after the conversation write, before it can
+            # install, publish or acknowledge. Reopen from disk below.
+            crash_code = r'''
+import asyncio, json, os, sys
+from zeta.core.session import SessionManager
+manager = SessionManager(sys.argv[1])
+opened = manager.open(sys.argv[2])
+async def stop():
+    os._exit(73)
+opened.store._before_committed_install = stop
+asyncio.run(opened.store.append_budget_window_event_async(json.loads(sys.argv[3])))
+'''
+            result = await asyncio.to_thread(
+                subprocess.run, [sys.executable, "-c", crash_code, str(tmp_path), root, json.dumps(event)],
+                capture_output=True, check=False, timeout=hang_guard(20),
+            )
+            assert result.returncode == 73, result.stderr
+            assert (store.session_dir / "conversation.jsonl").read_bytes().count(
+                b'"type":"session_tree_budget_window_event"'
+            ) == rows_at_stop
+        else:
+            with monkeypatch.context() as patch:
+                patch.setattr(ConversationStore, "append_budget_window_event_async", append)
+                # test-contract: durability stop after live publication but before acknowledging.
+                patch.setattr(SessionTreeBudget, "_ack_window_event", ack)
+                if stop == "before-install":
+                    # test-contract: durability stop after the log commit but before resident install.
+                    patch.setattr(store, "_before_committed_install", pause)
+                task = asyncio.create_task(loop._drain_budget_window_events(pending))
+                await await_or_fail(arrived.wait(), what=f"window drainer stopped at {stop}")
+                raw_log = (store.session_dir / "conversation.jsonl").read_bytes() if rows_at_stop else b""
+                assert raw_log.count(b'"type":"session_tree_budget_window_event"') == rows_at_stop
+                assert len(live) == live_at_stop
+                if stop == "two-drainers":
+                    await loop._drain_budget_window_events(pending)
+                    # test-contract: durability duplicate acknowledgement wins before live publication.
+                    assert not await owner._pending_window_events()
+                    assert live == []
+                    release.set()
+                    await await_or_fail(task, what="winner publishes after duplicate acknowledges")
+                else:
+                    task.cancel()
+                    release.set()
+                    with pytest.raises(asyncio.CancelledError):
+                        await await_or_fail(task, what="cancel window drainer without retrying live")
+                    # test-contract: durability cancellation cannot silently acknowledge an event.
+                    assert await owner._pending_window_events() == pending
+        await asyncio.to_thread(store.close)
+        reopened = await asyncio.to_thread(manager.open, root)
+        loop.store = reopened.store
+        owner = SessionTreeBudget(tmp_path, root, reopened.store.execution_lease.epoch, clock=clock)
+        loop.context_assembler.request_admission.tree_budget = owner
+        await loop._drain_budget_window_events(await owner._pending_window_events())
+        assert len(live) == live_after
+        rows = [reopened.store.entry(ref) for ref in reopened.store.resident_refs()
+                if ref.type == budget_module.WINDOW_EVENT_ROW]
+        assert len(rows) == 1 and rows[0].data == event
+        # test-contract: durability both new and duplicate appends clear the matching receipt.
+        assert not await owner._pending_window_events()
+    finally:
+        release.set()
+        if task is not None and not task.done():
+            task.cancel()
+            await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), hang_guard())
+        await asyncio.to_thread(loop.store.close)

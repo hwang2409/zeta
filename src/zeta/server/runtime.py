@@ -41,10 +41,11 @@ from ..core.session_operation.transaction import (
     PreparedInitialSession,
 )
 from ..core.session_tree_budget import (
-    BudgetConflict,
     BudgetEnableBusy,
     BudgetLimits,
+    BudgetWindowPolicy,
     SessionTreeBudget,
+    compare_budget_config,
 )
 from ..core.slash import (
     UsageTracker,
@@ -502,6 +503,7 @@ class ServerRuntime:
         model: str | None = None,
         cwd: Path | None = None,
         budget_limits: BudgetLimits | None = None,
+        window_policy: BudgetWindowPolicy | None = None,
         home_yolo: bool | None | Literal["reload"] = "reload",
     ) -> SessionMetadata:
         """Create a session in ``cwd``, or in the server launch directory.
@@ -518,7 +520,7 @@ class ServerRuntime:
             model=model,
             home_yolo=home_yolo,
         )
-        await self._replace(composition, budget_limits=budget_limits)
+        await self._replace(composition, budget_limits=budget_limits, window_policy=window_policy)
         return self.metadata
 
     async def capture_launch_scope(self) -> None:
@@ -671,7 +673,7 @@ class ServerRuntime:
     def prepare_operation_settings(
         self, *, cwd: Path, provider: str | None, model: str | None,
         approval_mode: str | None, budget_limits: BudgetLimits | None,
-        home_yolo: bool | None,
+        home_yolo: bool | None, window_policy: BudgetWindowPolicy | None = None,
     ) -> tuple[PreparedInitialSession, ResolvedConfig]:
         """Resolve the first creator's defaults; never called for a classified retry."""
         discovery, _, config, _, project, _ = self._new_session_project(cwd, provider, model, home_yolo)
@@ -680,7 +682,7 @@ class ServerRuntime:
         budget, pinned = resolve_session_budget(0, False, config.provider, model, config.token_budget)
         project = discovery.project or project
         return PreparedInitialSession(
-            InitialSessionSettings(config.provider, model, str(cwd), mode, budget_limits),
+            InitialSessionSettings(config.provider, model, str(cwd), mode, budget_limits, window_policy),
             project_id=project.project_id if project is not None else None,
             tool_allow=config.tool_allow, tool_deny=config.tool_deny, tool_allow_layers=config.tool_allow_layers,
             compaction_budget=budget, budget_pinned=pinned,
@@ -704,7 +706,8 @@ class ServerRuntime:
         await self._replace(composition)
 
     async def resume_session(
-        self, session_id: str, *, force: bool = False, budget_limits: BudgetLimits | None = None
+        self, session_id: str, *, force: bool = False, budget_limits: BudgetLimits | None = None,
+        window_policy: BudgetWindowPolicy | None = None,
     ) -> SessionMetadata:
         if self._state is not None and self._state.session_id == session_id:
             if not force:
@@ -716,8 +719,8 @@ class ServerRuntime:
             raise ValueError(REMOVED_PROVIDER_ERROR)
         session_cwd = await self._session_cwd(metadata)
 
-        composition = await self._run_setup(session_cwd, session_id=session_id, budget_limits=budget_limits)
-        await self._replace(composition, budget_limits=budget_limits)
+        composition = await self._run_setup(session_cwd, session_id=session_id, budget_limits=budget_limits, window_policy=window_policy)
+        await self._replace(composition, budget_limits=budget_limits, window_policy=window_policy)
         return self.metadata
 
     @staticmethod
@@ -730,12 +733,13 @@ class ServerRuntime:
         *,
         session_id: str | None = None,
         budget_limits: BudgetLimits | None = None,
+        window_policy: BudgetWindowPolicy | None = None,
         provider: str | None = None,
         model: str | None = None,
         home_yolo: bool | None | Literal["reload"] = "reload",
     ) -> RuntimeComposition:
         if session_id is not None:
-            return await self._await_setup(self._open_and_compose(session_id, session_cwd, budget_limits))
+            return await self._await_setup(self._open_and_compose(session_id, session_cwd, budget_limits, window_policy))
         return await self._await_setup(self._compose_new(session_cwd, provider, model, home_yolo))
 
     async def _compose_new(self, session_cwd, provider, model, home_yolo) -> RuntimeComposition:
@@ -758,6 +762,7 @@ class ServerRuntime:
 
     async def _open_and_compose(
         self, session_id: str, session_cwd: Path, budget_limits: BudgetLimits | None,
+        window_policy: BudgetWindowPolicy | None,
     ) -> RuntimeComposition:
         opened = await asyncio.to_thread(self.manager.open, session_id)
         try:
@@ -769,8 +774,8 @@ class ServerRuntime:
                 if current is None:
                     if await asyncio.to_thread(self._budget_recovery_busy, store):
                         raise BudgetEnableBusy("session tree is not idle")
-                elif (stored := BudgetLimits.from_counters(current.limits)) != budget_limits:
-                    raise BudgetConflict(stored)
+                else:
+                    compare_budget_config(current, budget_limits, window_policy)
         except BaseException:
             await asyncio.to_thread(opened.store.close)
             raise
@@ -902,11 +907,12 @@ class ServerRuntime:
 
     async def _replace(
         self, composition: RuntimeComposition, *, budget_limits: BudgetLimits | None = None,
+        window_policy: BudgetWindowPolicy | None = None,
     ) -> None:
         state = SessionState.from_composition(composition)
         try:
             if budget_limits is not None:
-                await state.loop.configure_session_tree_budget(budget_limits)
+                await state.loop.configure_session_tree_budget(budget_limits, window_policy=window_policy)
             else:
                 await state.loop.prepare_session_tree_budget()
             await self.close()
