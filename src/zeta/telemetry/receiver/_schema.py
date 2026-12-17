@@ -190,6 +190,7 @@ V11_SCHEMA = (
     f"""CREATE TABLE hourly_content_volume (
     hour_ns INTEGER NOT NULL CHECK (hour_ns >= 0 AND hour_ns % 3600000000000 = 0),
     kind TEXT NOT NULL CHECK (kind IN ({_KINDS_SQL})),
+    latest_ns INTEGER NOT NULL CHECK (latest_ns >= hour_ns AND latest_ns < hour_ns + 3600000000000),
     accepted_observations INTEGER NOT NULL DEFAULT 0 CHECK (accepted_observations >= 0),
     canonical_bytes_known INTEGER NOT NULL DEFAULT 0 CHECK (canonical_bytes_known >= 0),
     canonical_observations_known INTEGER NOT NULL DEFAULT 0 CHECK (canonical_observations_known >= 0),
@@ -205,7 +206,7 @@ V11_SCHEMA = (
 ) STRICT""",
     f"""CREATE TABLE hourly_retained_size (
     hour_ns INTEGER PRIMARY KEY CHECK (hour_ns >= 0 AND hour_ns % 3600000000000 = 0),
-    sampled INTEGER NOT NULL DEFAULT 0 CHECK (sampled IN (0, 1)),
+    latest_sample_ns INTEGER CHECK (latest_sample_ns >= hour_ns AND latest_sample_ns < hour_ns + 3600000000000),
     covered_ns INTEGER NOT NULL DEFAULT 0 CHECK (covered_ns BETWEEN 0 AND 3600000000000),
     covered_end_ns INTEGER CHECK (
         covered_end_ns IS NULL

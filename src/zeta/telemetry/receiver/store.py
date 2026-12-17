@@ -1137,7 +1137,7 @@ class Writer:
             self._update_sql_meta(now_ns, stalled=True)
             return
         after_cp = self._capacity.sample("checkpoint")
-        self._volume.observe_post_checkpoint(self._connection, now_ns, after_cp)
+        self._volume.observe_post_checkpoint(self._connection, self._clock_ns(), after_cp)
         if after_cp.capacity_state == CapacityState.AVAILABLE:
             self._stalled_bytes = None
             self._reclaim_pending_blobs.clear()
@@ -1160,7 +1160,7 @@ class Writer:
             cp_ok = self._reclaim_pages(before_bytes=after_cp.used_bytes, deleted_rows=age_rows + orphans)
             self._update_sql_meta(now_ns, stalled=not cp_ok)
             snap_age = self._capacity.sample("checkpoint" if cp_ok else "reclaim")
-            self._volume.observe_post_checkpoint(self._connection, now_ns, snap_age)
+            self._volume.observe_post_checkpoint(self._connection, self._clock_ns(), snap_age)
             return
 
         # 5. Bounded orphan blob cleanup (from previous content deletions or interrupted sweeps).
@@ -1172,7 +1172,7 @@ class Writer:
             cp_ok = self._reclaim_pages(before_bytes=after_cp.used_bytes)
             self._update_sql_meta(now_ns, stalled=not cp_ok)
             snap_blob = self._capacity.sample("checkpoint" if cp_ok else "reclaim")
-            self._volume.observe_post_checkpoint(self._connection, now_ns, snap_blob)
+            self._volume.observe_post_checkpoint(self._connection, self._clock_ns(), snap_blob)
             return
 
         if not self._incremental:
@@ -1192,13 +1192,13 @@ class Writer:
             cp_ok = self._reclaim_pages(before_bytes=after_cp.used_bytes, deleted_rows=deleted_content)
             self._update_sql_meta(now_ns, stalled=not cp_ok)
             snap_content = self._capacity.sample("checkpoint" if cp_ok else "reclaim")
-            self._volume.observe_post_checkpoint(self._connection, now_ns, snap_content)
+            self._volume.observe_post_checkpoint(self._connection, self._clock_ns(), snap_content)
             return
 
         if deleted_operations := facts.prune(self._connection, None):
             self._last_prune_ns = now_ns
             self._reclaim_pages(before_bytes=after_cp.used_bytes, deleted_rows=deleted_operations)
-            self._volume.observe_post_checkpoint(self._connection, now_ns, self._capacity.snapshot())
+            self._volume.observe_post_checkpoint(self._connection, self._clock_ns(), self._capacity.snapshot())
             return
 
         # 7. Delete oldest retained raw spans in bounded chunks (preserve 90-day scalar rollups).
@@ -1209,7 +1209,7 @@ class Writer:
             self._last_prune_ns = self._clock_ns()
             cp_ok = self._reclaim_pages(before_bytes=after_cp.used_bytes, deleted_rows=deleted_spans)
             final_snap = self._capacity.sample("checkpoint" if cp_ok else "reclaim")
-            self._volume.observe_post_checkpoint(self._connection, now_ns, final_snap)
+            self._volume.observe_post_checkpoint(self._connection, self._clock_ns(), final_snap)
             freelist_post_span = int(self._connection.execute("PRAGMA freelist_count").fetchone()[0])
             if not cp_ok or final_snap.used_bytes is None:
                 self._update_sql_meta(now_ns, stalled=True)

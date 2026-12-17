@@ -823,6 +823,9 @@ def _format_volume_7d(volume: Mapping[str, Any] | None) -> list[str]:
     for name in ("db_bytes", "wal_bytes", "shm_bytes", "journal_bytes", "spool_bytes", "used_bytes"):
         lines.append(_format_volume_retained(f"volume 7d retained {name.replace('_', ' ')}", retained[name]))
     partial = volume["current_partial"]
+    if partial is None:
+        lines.append("  volume 7d current partial: unavailable")
+        return lines
     p_content = partial["content"]
     through = _display_health_value("covered_through_ns", partial["covered_through_ns"])
     lines.append(

@@ -585,6 +585,70 @@ def _make_finalized_spool(
 
 
 @pytest.mark.platform
+@pytest.mark.parametrize("same_hour", [False, True], ids=["earlier-hour", "same-hour"])
+def test_v11_current_partial_after_clock_retreat(tmp_path: Path, monkeypatch, same_hour: bool) -> None:
+    from zeta.telemetry.receiver import content
+    from zeta.telemetry.receiver.capacity import RetainedMeasurement
+
+    db_path = tmp_path / "telemetry" / "telemetry.sqlite3"
+    db_path.parent.mkdir()
+    owner = _make_live_owner(tmp_path, "a" * 32)
+    midnight = 20_000 * DAY
+    hour = store.HOUR_NS
+    earlier = midnight + hour
+    later = midnight + 3 * hour + 1
+    clock = [midnight]
+    size = [100_000]
+    writer = Writer(db_path, clock_ns=lambda: clock[0])
+    # test-contract: seam inject deterministic retained-size samples through the normal writer path.
+    monkeypatch.setattr(writer.capacity, "_measurer", lambda _p, _l: RetainedMeasurement(
+        db_bytes=size[0], wal_bytes=0, shm_bytes=0, journal_bytes=0, spool_bytes=0, used_bytes=size[0],
+    ))
+
+    async def record(key: str) -> None:
+        await await_or_fail(
+            writer.submit_content(content.Observation(owner, key, "tool", 0, {"at": key})),
+            what="content commit",
+        )
+
+    writer.start()
+    try:
+        clock[0] = earlier
+        asyncio.run(record("early"))
+        clock[0] = later
+        size[0] = 900_000
+        asyncio.run(record("late"))
+        partial = writer.storage_status["volume_7d"]["current_partial"]
+        assert partial["content"]["accepted_observations"] == 2
+        assert partial["retained"]["used_bytes"]["peak"] == 900_000
+
+        clock[0] = later - 1 if same_hour else earlier
+        size[0] = 100_000
+        writer.maintenance_step(clock[0])
+        projection = writer.storage_status["volume_7d"]
+        assert projection["last_sample_ns"] == clock[0]
+        partial = projection["current_partial"]
+        if same_hour:
+            assert partial is None, "a mixed hour cannot report exact content or retained totals"
+        else:
+            assert partial["covered_through_ns"] == clock[0]
+            assert partial["content"]["accepted_observations"] == 1, "exclude the future-hour observation"
+            assert partial["covered_ns"] == hour
+            assert partial["retained"]["used_bytes"] == {
+                "start": 100_000, "end": 100_000, "peak": 100_000, "net_change": 0, "peak_excursion": 0,
+            }
+
+        clock[0] = later
+        writer.maintenance_step(clock[0])
+        recovered = writer.storage_status["volume_7d"]["current_partial"]
+        assert recovered["covered_through_ns"] == later
+        assert recovered["content"]["accepted_observations"] == 2
+        assert recovered["retained"]["used_bytes"]["peak"] == 900_000
+    finally:
+        writer.close()
+
+
+@pytest.mark.platform
 @pytest.mark.parametrize(
     "case_id",
     [

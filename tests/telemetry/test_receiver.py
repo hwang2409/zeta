@@ -1050,6 +1050,12 @@ async def test_soft_cap_health_serve_tui_parity_and_old_payload_compat(tmp_path,
             ],
         ),
         (
+            "partial-unavailable",
+            {**collecting_volume, "current_partial": None},
+            {**collecting_volume, "current_partial": None},
+            ["volume 7d current partial: unavailable"],
+        ),
+        (
             "complete-cached",
             complete_volume,
             complete_volume,

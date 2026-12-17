@@ -2967,7 +2967,10 @@
             "day_start_ns",
             "retained"
           ],
-          "type": "object"
+          "type": [
+            "object",
+            "null"
+          ]
         },
         "days": {
           "items": {

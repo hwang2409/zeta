@@ -335,7 +335,7 @@ DEFS["telemetry_volume_7d"] = _object({
         "wire_bytes": _VOLUME_BYTE_SUMMARY,
     }),
     "retained": _VOLUME_RETAINED,
-    "current_partial": _VOLUME_CURRENT_PARTIAL,
+    "current_partial": {**_VOLUME_CURRENT_PARTIAL, "type": ["object", "null"]},
 })
 DEFS["telemetry_health"] = _object({
     "receiver": _nullable(_PROCESS_HEALTH), "exporter": _nullable(_PROCESS_HEALTH),

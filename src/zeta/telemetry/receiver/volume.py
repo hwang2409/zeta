@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import sqlite3
 import threading
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 from ..health import VOLUME_CONTENT_FIELDS, VOLUME_RETAINED_COMPONENTS, VolumeState
 
@@ -23,14 +23,15 @@ WINDOW_HOURS = WINDOW_DAYS * 24
 
 _CONTENT_UPSERT = """
 INSERT INTO hourly_content_volume (
-    hour_ns, kind,
+    hour_ns, kind, latest_ns,
     accepted_observations,
     canonical_bytes_known, canonical_observations_known, canonical_observations_unknown,
     logical_compressed_bytes_known, compressed_observations_known, compressed_observations_unknown,
     new_unique_blob_bytes,
     known_wire_bytes, wire_observations_known, wire_observations_unknown
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(hour_ns, kind) DO UPDATE SET
+    latest_ns = MAX(latest_ns, excluded.latest_ns),
     accepted_observations = accepted_observations + excluded.accepted_observations,
     canonical_bytes_known = canonical_bytes_known + excluded.canonical_bytes_known,
     canonical_observations_known = canonical_observations_known + excluded.canonical_observations_known,
@@ -50,11 +51,25 @@ _RETAINED_SELECT_COLS = ", ".join(
     for stat in ("start", "end", "peak")
 )
 
-_RETAINED_UPDATE = "UPDATE hourly_retained_size SET sampled = 1, " + ", ".join(
+_RETAINED_UPDATE = "UPDATE hourly_retained_size SET latest_sample_ns = ?, " + ", ".join(
     f"{comp}_{stat} = ?" for comp in VOLUME_RETAINED_COMPONENTS for stat in ("start", "end", "peak")
 ) + " WHERE hour_ns = ?"
 
 _CONTENT_SUM_COLS = ", ".join(f"COALESCE(SUM({col}), 0)" for col in VOLUME_CONTENT_FIELDS)
+
+
+class _RetainedSample(NamedTuple):
+    latest_ns: int
+    stats: tuple[int | None, ...]
+
+    def append(self, sample: _RetainedSample) -> _RetainedSample:
+        return _RetainedSample(max(self.latest_ns, sample.latest_ns), _combine_samples([self.stats, sample.stats]))
+
+
+class _RetainedHour(NamedTuple):
+    covered_ns: int
+    covered_end_ns: int | None
+    sample: _RetainedSample | None
 
 
 def hour_floor(ns: int) -> int:
@@ -122,13 +137,16 @@ def _snapshot_stats(snap: CapacitySnapshot) -> tuple[int | None, ...]:
     return tuple(getattr(snap, comp) for comp in VOLUME_RETAINED_COMPONENTS for _ in range(3))
 
 
-def _record_snapshot_tx(connection: sqlite3.Connection, hour: int, stats: tuple[int | None, ...]) -> None:
+def _record_snapshot_tx(connection: sqlite3.Connection, sample: _RetainedSample) -> None:
+    hour = hour_floor(sample.latest_ns)
     connection.execute("INSERT OR IGNORE INTO hourly_retained_size (hour_ns) VALUES (?)", (hour,))
     existing = connection.execute(
-        f"SELECT {_RETAINED_SELECT_COLS} FROM hourly_retained_size WHERE hour_ns = ? AND sampled = 1", (hour,),
+        f"SELECT latest_sample_ns, {_RETAINED_SELECT_COLS} FROM hourly_retained_size "
+        "WHERE hour_ns = ? AND latest_sample_ns IS NOT NULL", (hour,),
     ).fetchone()
-    merged = stats if existing is None else _combine_samples([existing, stats])
-    connection.execute(_RETAINED_UPDATE, (*merged, hour))
+    if existing is not None:
+        sample = _RetainedSample(existing[0], existing[1:]).append(sample)
+    connection.execute(_RETAINED_UPDATE, (sample.latest_ns, *sample.stats, hour))
 
 
 def _advance_coverage_tx(connection: sqlite3.Connection, now_ns: int) -> None:
@@ -206,52 +224,97 @@ def _prune_tx(connection: sqlite3.Connection, now_ns: int) -> None:
     connection.execute("DELETE FROM hourly_retained_size WHERE hour_ns < ?", (cutoff,))
 
 
+def _load_hours(
+    connection: sqlite3.Connection,
+    start: int,
+    end: int,
+    pending_retained: dict[int, _RetainedSample] | None,
+) -> tuple[dict[int, tuple[int, dict[str, int]]], dict[int, _RetainedHour]]:
+    content_by_hour = {
+        hour: (latest_ns, dict(zip(VOLUME_CONTENT_FIELDS, counts, strict=True)))
+        for hour, latest_ns, *counts in connection.execute(
+            f"SELECT hour_ns, MAX(latest_ns), {_CONTENT_SUM_COLS} FROM hourly_content_volume "
+            "WHERE hour_ns >= ? AND hour_ns < ? GROUP BY hour_ns",
+            (start, end),
+        )
+    }
+    retained_by_hour = {
+        hour: _RetainedHour(covered_ns, covered_end_ns, None if latest_ns is None else _RetainedSample(latest_ns, tuple(stats)))
+        for hour, covered_ns, covered_end_ns, latest_ns, *stats in connection.execute(
+            f"SELECT hour_ns, covered_ns, covered_end_ns, latest_sample_ns, {_RETAINED_SELECT_COLS} "
+            "FROM hourly_retained_size WHERE hour_ns >= ? AND hour_ns < ?",
+            (start, end),
+        )
+    }
+    for hour, pending in (pending_retained or {}).items():
+        if start <= hour < end:
+            covered_ns, covered_end_ns, sample = retained_by_hour.get(hour, _RetainedHour(0, None, None))
+            retained_by_hour[hour] = _RetainedHour(
+                covered_ns, covered_end_ns, pending if sample is None else sample.append(pending),
+            )
+    return content_by_hour, retained_by_hour
+
+
+def _current_partial(
+    day_start: int,
+    through: int,
+    content_by_hour: dict[int, tuple[int, dict[str, int]]],
+    retained_by_hour: dict[int, _RetainedHour],
+) -> dict[str, Any] | None:
+    last_hour = hour_floor(through)
+    latest_content, _ = content_by_hour.get(last_hour, (0, {}))
+    last_covered_ns, covered_end, sample = retained_by_hour.get(last_hour, _RetainedHour(0, None, None))
+    # Whole later hours were excluded by the query. A boundary-hour aggregate
+    # cannot be split if an observation or retained sample lies past the
+    # inclusive watermark. Keep the rows for when the clock catches up.
+    if max(latest_content, sample.latest_ns if sample else 0) > through:
+        return None
+    if covered_end is not None and covered_end > through:
+        elapsed = through - last_hour
+        # Clip an empty prefix or one known to have full coverage. A duration
+        # and end alone cannot locate gaps in a partially covered prefix.
+        if elapsed != 0 and last_covered_ns != HOUR_NS:
+            return None
+        last_covered_ns = elapsed
+
+    content = _zero_content()
+    retained_rows = []
+    covered_ns = covered_hours = 0
+    for hour in range(day_start, last_hour + HOUR_NS, HOUR_NS):
+        if hour_content := content_by_hour.get(hour):
+            for col, count in hour_content[1].items():
+                content[col] += count
+        if hour_retained := retained_by_hour.get(hour):
+            duration = last_covered_ns if hour == last_hour else hour_retained.covered_ns
+            covered_ns += duration
+            covered_hours += duration == HOUR_NS
+            if hour_retained.sample is not None:
+                retained_rows.append(hour_retained.sample.stats)
+    return {
+        "day_start_ns": day_start,
+        "covered_through_ns": through,
+        "covered_ns": covered_ns,
+        "covered_hours": covered_hours,
+        "content": content,
+        "retained": _aggregate_retained(retained_rows),
+    }
+
+
 def _build_projection(
     connection: sqlite3.Connection,
     now_ns: int,
     *,
-    pending_retained: dict[int, tuple[int | None, ...]] | None = None,
+    pending_retained: dict[int, _RetainedSample] | None = None,
 ) -> dict[str, Any]:
-    clamped = max(0, int(now_ns))
-    window_start, window_end = window_bounds(clamped)
-    partial_end = window_end + DAY_NS
-
+    window_start, window_end = window_bounds(now_ns)
     cov_row = connection.execute(
         "SELECT segment_started_ns, last_sample_ns, first_fully_covered_hour_ns "
         "FROM volume_coverage WHERE singleton = 1",
     ).fetchone()
-    if cov_row is None:
-        segment_started_ns = clamped
-        last_sample_ns = clamped
-        first_full: int | None = None
-    else:
-        segment_started_ns, last_sample_ns, first_full = cov_row
-
-    # Load all hourly content sums in [window_start, partial_end).
-    content_by_hour: dict[int, dict[str, int]] = {}
-    for row in connection.execute(
-        f"SELECT hour_ns, {_CONTENT_SUM_COLS} FROM hourly_content_volume "
-        "WHERE hour_ns >= ? AND hour_ns < ? GROUP BY hour_ns ORDER BY hour_ns",
-        (window_start, partial_end),
-    ):
-        content_by_hour[row[0]] = dict(zip(VOLUME_CONTENT_FIELDS, row[1:], strict=True))
-
-    # Load all hourly retained-size rows in [window_start, partial_end).
-    retained_by_hour: dict[int, tuple[int, tuple[int | None, ...] | None]] = {}
-    for row in connection.execute(
-        f"SELECT hour_ns, covered_ns, sampled, {_RETAINED_SELECT_COLS} FROM hourly_retained_size "
-        "WHERE hour_ns >= ? AND hour_ns < ? ORDER BY hour_ns",
-        (window_start, partial_end),
-    ):
-        retained_by_hour[row[0]] = (row[1], row[3:] if row[2] else None)
-    if pending_retained:
-        for p_hour, p_stats in pending_retained.items():
-            if window_start <= p_hour < partial_end:
-                if p_hour in retained_by_hour:
-                    cov_ns, db_stats = retained_by_hour[p_hour]
-                    retained_by_hour[p_hour] = (cov_ns, p_stats if db_stats is None else _combine_samples([db_stats, p_stats]))
-                else:
-                    retained_by_hour[p_hour] = (0, tuple(p_stats))
+    segment_started_ns, last_sample_ns, first_full = cov_row or (now_ns, now_ns, None)
+    content_by_hour, retained_by_hour = _load_hours(
+        connection, window_start, hour_floor(now_ns) + HOUR_NS, pending_retained,
+    )
 
     # Build daily rows for complete UTC days in [window_start, window_end).
     days: list[dict[str, Any]] = []
@@ -269,17 +332,16 @@ def _build_projection(
             hour = day_start + h_offset * HOUR_NS
             hour_content = content_by_hour.get(hour)
             if hour_content is not None:
-                for col in VOLUME_CONTENT_FIELDS:
-                    day_content[col] += hour_content[col]
-                    window_content_total[col] += hour_content[col]
+                for col, count in hour_content[1].items():
+                    day_content[col] += count
+                    window_content_total[col] += count
             hour_ret = retained_by_hour.get(hour)
             if hour_ret is not None:
-                cov_ns, stats = hour_ret
-                if cov_ns == HOUR_NS:
+                if hour_ret.covered_ns == HOUR_NS:
                     day_covered_hours += 1
-                if stats is not None:
-                    day_retained_rows.append(stats)
-                    window_retained_rows.append(stats)
+                if hour_ret.sample is not None:
+                    day_retained_rows.append(hour_ret.sample.stats)
+                    window_retained_rows.append(hour_ret.sample.stats)
 
         covered_hours_total += day_covered_hours
         is_covered = day_covered_hours == 24
@@ -381,35 +443,6 @@ def _build_projection(
 
     window_retained = _aggregate_retained(window_retained_rows)
 
-    # Current partial day [window_end, partial_end).
-    partial_content = _zero_content()
-    partial_retained_rows: list[tuple[int | None, ...]] = []
-    partial_covered_ns = 0
-    partial_covered_hours = 0
-    for h_offset in range(24):
-        hour = window_end + h_offset * HOUR_NS
-        hour_content = content_by_hour.get(hour)
-        if hour_content is not None:
-            for col in VOLUME_CONTENT_FIELDS:
-                partial_content[col] += hour_content[col]
-        hour_ret = retained_by_hour.get(hour)
-        if hour_ret is not None:
-            cov_ns, stats = hour_ret
-            partial_covered_ns += cov_ns
-            if cov_ns == HOUR_NS:
-                partial_covered_hours += 1
-            if stats is not None:
-                partial_retained_rows.append(stats)
-
-    current_partial = {
-        "day_start_ns": window_end,
-        "covered_through_ns": last_sample_ns,
-        "covered_ns": min(DAY_NS, partial_covered_ns),
-        "covered_hours": partial_covered_hours,
-        "content": partial_content,
-        "retained": _aggregate_retained(partial_retained_rows),
-    }
-
     return {
         "state": state,
         "window_start_ns": window_start,
@@ -424,7 +457,7 @@ def _build_projection(
         "days": days,
         "summary": summary,
         "retained": window_retained,
-        "current_partial": current_partial,
+        "current_partial": _current_partial(window_end, now_ns, content_by_hour, retained_by_hour),
     }
 
 
@@ -434,7 +467,7 @@ class VolumeTracker:
     def __init__(self) -> None:
         self._owner_thread_id: int | None = None
         self._projection: dict[str, Any] | None = None
-        self._pending_retained: dict[int, tuple[int | None, ...]] = {}
+        self._pending_retained: dict[int, _RetainedSample] = {}
 
     @property
     def owner_thread_id(self) -> int | None:
@@ -469,7 +502,7 @@ class VolumeTracker:
                 (clamped, clamped),
             )
             if snap is not None:
-                _record_snapshot_tx(connection, hour_floor(clamped), _snapshot_stats(snap))
+                _record_snapshot_tx(connection, _RetainedSample(clamped, _snapshot_stats(snap)))
             projection = _build_projection(connection, clamped)
         self._pending_retained.clear()
         self._projection = projection
@@ -484,15 +517,16 @@ class VolumeTracker:
         self._require_writer_thread()
         if not accounting.accepted:
             return
-        hour = hour_floor(max(0, int(now_ns)))
+        clamped = max(0, int(now_ns))
         c_known = accounting.canonical_bytes is not None
         l_known = accounting.logical_compressed_bytes is not None
         w_known = accounting.wire_bytes is not None
         connection.execute(
             _CONTENT_UPSERT,
             (
-                hour,
+                hour_floor(clamped),
                 accounting.kind,
+                clamped,
                 1,
                 accounting.canonical_bytes if c_known else 0,
                 int(c_known),
@@ -523,7 +557,7 @@ class VolumeTracker:
             self._flush_pending_tx(connection)
             _advance_coverage_tx(connection, clamped)
             if snap is not None:
-                _record_snapshot_tx(connection, hour_floor(clamped), _snapshot_stats(snap))
+                _record_snapshot_tx(connection, _RetainedSample(clamped, _snapshot_stats(snap)))
             if prune:
                 _prune_tx(connection, clamped)
             projection = _build_projection(connection, clamped)
@@ -540,9 +574,9 @@ class VolumeTracker:
         self._require_writer_thread()
         clamped = max(0, int(now_ns))
         hour = hour_floor(clamped)
-        stats = _snapshot_stats(snap)
+        sample = _RetainedSample(clamped, _snapshot_stats(snap))
         previous = self._pending_retained.get(hour)
-        self._pending_retained[hour] = stats if previous is None else _combine_samples([previous, stats])
+        self._pending_retained[hour] = sample if previous is None else previous.append(sample)
         self._projection = _build_projection(connection, clamped, pending_retained=self._pending_retained)
 
     def flush_pending(self, connection: sqlite3.Connection) -> None:
@@ -556,5 +590,5 @@ class VolumeTracker:
         self._pending_retained.clear()
 
     def _flush_pending_tx(self, connection: sqlite3.Connection) -> None:
-        for hour, stats in sorted(self._pending_retained.items()):
-            _record_snapshot_tx(connection, hour, stats)
+        for sample in self._pending_retained.values():
+            _record_snapshot_tx(connection, sample)

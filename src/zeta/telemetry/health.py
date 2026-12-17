@@ -405,8 +405,9 @@ def _volume_7d_health(volume: object) -> dict[str, Any] | None:
     if acc is None or uniq is None or canon is None or comp is None or wire is None:
         return None
     retained = _volume_retained_health(volume.get("retained"))
-    current_partial = _volume_current_partial_health(volume.get("current_partial"))
-    if retained is None or current_partial is None:
+    raw_partial = volume.get("current_partial")
+    current_partial = _volume_current_partial_health(raw_partial)
+    if retained is None or "current_partial" not in volume or (raw_partial is not None and current_partial is None):
         return None
     return {
         "state": state,

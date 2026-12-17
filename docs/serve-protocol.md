@@ -1406,7 +1406,9 @@ stats. An external collector does not expose its own health through zeta.
     maximum observed value. File-size deltas are retained-size changes,
     not SQLite/WAL write amplification;
   - `current_partial`: current partial UTC day counters and global retained-size
-    summary with its exact `covered_through_ns` watermark.
+    summary with its inclusive `covered_through_ns` watermark. `null` when
+    a clock retreat leaves the boundary hour with data or coverage that
+    cannot be split at that watermark. The complete-day window is still reported.
 - `capture`: `null` when unavailable or when reading from an older receiver
   that does not emit capture health. Every unknown or unowned metric is `null`,
   not zero; unknown enum values, out-of-range numbers (`< 0` or `>= 2^63`),
