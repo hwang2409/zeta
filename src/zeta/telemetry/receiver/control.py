@@ -90,6 +90,31 @@ def _apply(db: sqlite3.Connection, home: Path, batch: Batch, now: int) -> None:
                    ((now // DAY_NS, reason, count, CONTROL_COUNTER_MAX) for reason, count in batch.counters))
 
 
+def apply_receiver_terminals(
+    db: sqlite3.Connection, home: Path, entries: tuple[tuple[str, str, str, str], ...], now: int,
+) -> None:
+    """Write receiver-decided capture terminals ``(session, owner, attempt, status)`` in one transaction.
+
+    The rule is ``_apply``'s: no row for an owner that is gone, and committed content wins.
+    Liveness is read once per owner.
+    """
+    live: dict[tuple[str, str], bool] = {}
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        for session, owner_id, attempt, status in entries:
+            if (session, owner_id) not in live:
+                live[(session, owner_id)] = owner_liveness(owner_from_storage_key(session, owner_id), home) == "live"
+            if not live[(session, owner_id)]:
+                continue
+            key = (session, owner_id, attempt)
+            committed = db.execute(
+                "SELECT 1 FROM content_attempts WHERE source_session_id=? AND source_incarnation_id=? AND attempt_id=?",
+                key,
+            ).fetchone()
+            db.execute("INSERT OR IGNORE INTO capture_terminals VALUES(?,?,?,?,?)",
+                       (*key, "available" if committed else status, now))
+
+
 def _command(db: sqlite3.Connection, home: Path, request: Request, now: int) -> dict:
     action = request.action
     if action == "sweep":

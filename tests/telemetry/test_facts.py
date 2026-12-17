@@ -4,6 +4,7 @@ from dataclasses import asdict, replace
 
 import pytest
 
+from tests.support.capture import SettlingRecorder
 from zeta.session_incarnation import create_incarnation, current_owner
 from zeta.telemetry import facts
 from zeta.telemetry.owner import HomeOwner, ProjectOwner
@@ -123,7 +124,7 @@ def test_lost_ack_orders_queued_facts_after_receiver_receipt(operation, fault_st
     server = CaptureServer(path, writer, home=home, socket_path=socket_path, fault_hook=fault)
     try:
         server.start()
-        recorder = ObservationRecorder.for_owner(home, opening.owner)
+        recorder = SettlingRecorder(ObservationRecorder.for_owner(home, opening.owner))
         handle = recorder.begin_operation(facts.Operation(facts.Kind.MODEL), socket_path=socket_path)
         handle.decision(facts.DecisionFact(facts.Decision.RETRY))
         handle.finish(facts.OperationOutcome(facts.Kind.MODEL, facts.Result.SUCCESS))
@@ -878,7 +879,7 @@ def test_retention_quarantine_is_observed_without_attributing_stage(tmp_path):
         (placeholder / '.session-incarnation').unlink()
         placeholder.rmdir()
         root = _arm_fault_fixture(env.home)['root']
-        recorder = ObservationRecorder.capture(env.home, root)
+        recorder = SettlingRecorder(ObservationRecorder.capture(env.home, root))
         assert recorder is not None
         decision(recorder, facts.Kind.SESSION, facts.Decision.ACCEPTED, socket_path=env.socket_path)
         _WRITER.submit(lambda: None).result(hang_guard())

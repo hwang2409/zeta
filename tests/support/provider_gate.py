@@ -10,6 +10,7 @@ from time import monotonic_ns
 
 import httpx
 
+from tests.support.capture import settle
 from tests.support.credentials import named_account_credentials
 from tests.support.provider_peers import (
     FakeCodexCredential,
@@ -259,10 +260,10 @@ def verify_available(home, sends, offers, *, timeout):
         raise RuntimeError('replays did not share a logical call')
     rows = []
     for ordinal, (sent, offer) in enumerate(zip(sends, offers, strict=True)):
-        terminal = offer.handle.wait(timeout)
+        terminal = settle(home, offer.owner, offer.handle, timeout)
         if not (terminal.status == 'available' and terminal.attempt_id == offer.attempt
-                and offer.lease.released and offer.lease.read_passes == 2
-                and offer.lease.total_bytes_read == sent.size * 2 and offer.facts.wire_bytes == sent.size
+                and offer.lease.released and offer.lease.read_passes == 1
+                and offer.lease.total_bytes_read == sent.size and offer.facts.wire_bytes == sent.size
                 and offer.facts.attempt_ordinal == ordinal and offer.body_id == sent.body_id):
             raise RuntimeError(f'wrong capture or lease receipt: {terminal.status}, wire_bytes={sent.size}')
         status, manifest = reader.attempt_manifest(home, offer.owner, offer.attempt)
@@ -277,6 +278,6 @@ def verify_available(home, sends, offers, *, timeout):
             raise RuntimeError('canonical readback differs from complete redacted wire tree')
         rows.append({'attempt': offer.attempt, 'status': terminal.status, 'wire_bytes': sent.size,
                      'redacted_sha256': terminal.redacted_hash, 'canonical_bytes': terminal.canonical_bytes,
-                     'read_bytes': offer.lease.total_bytes_read, 'generation': terminal.receiver_generation,
+                     'read_bytes': offer.lease.total_bytes_read,
                      'facts': manifest.safe_facts})
     return rows

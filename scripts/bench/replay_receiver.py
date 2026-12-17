@@ -167,7 +167,7 @@ def _bench_app(factory: Any, *args: Any, stop: threading.Event, **kwargs: Any) -
         def _publish_health_locked(self) -> None:
             super()._publish_health_locked()
             snap = self._writer.capacity.snapshot()
-            if self._reserved_bytes > snap.max_bytes:
+            if self._admission.reserved > snap.max_bytes:
                 self.reservation_over = True
 
     app = factory(*args, **{**kwargs, "capture_factory": lambda writer: ObservedCapture(args[0], writer)})
@@ -181,11 +181,13 @@ def _bench_app(factory: Any, *args: Any, stop: threading.Event, **kwargs: Any) -
         with writer._queue.mutex:
             current = {"queue_depth": len(writer._queue.queue), "queue_bytes": writer._queue._bytes}
             controls = writer._queue._control_entries
-        with capture._lock:
-            current.update(raw_bytes=capture._raw_credits * _limits(writer.capacity.snapshot().max_bytes)["max_chunk_bytes"],
-                           reservations=capture._reserved_bytes)
-            res_peak = capture._reserved_bytes_high_water
-            active = len(capture._connections)
+        admission = capture._admission
+        with capture._ingress:
+            current.update(raw_bytes=admission.credits * _limits(writer.capacity.snapshot().max_bytes)["max_chunk_bytes"],
+                           reservations=admission.reserved)
+            res_peak = admission.reserved_high_water
+            # Uploads in progress and receiver-owned jobs both keep the receiver busy.
+            active = len(capture._connections) + admission.admitted
         cap = writer.capacity.snapshot()
         current["spool_bytes"] = cap.spool_bytes
         return JSONResponse({"now": current, "limits": _limits(cap.max_bytes), "peaks": peaks.read(),

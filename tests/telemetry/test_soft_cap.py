@@ -16,6 +16,7 @@ from pathlib import Path
 
 import pytest
 
+from tests.support.capture import SettlingRecorder, durable_terminal
 from tests.support.owned import hang_guard
 from tests.support.sockets import short_socket_path
 from zeta.session_incarnation import SessionOwner, create_incarnation, current_owner
@@ -257,7 +258,7 @@ def test_scaled_32mib_normal_path_real_socket_worker_writer_reclaim_checkpoint_a
     tdir.mkdir(parents=True, mode=0o700)
     os.chmod(tdir, 0o700)
     owner = _make_owner(home, "session")
-    recorder = ObservationRecorder.capture(home, "session")
+    recorder = SettlingRecorder(ObservationRecorder.capture(home, "session"))
     assert recorder is not None
     (tdir / "home-id").write_text(HOME_ID + "\n")
     sock_path = short_socket_path(home, "cap32")
@@ -592,7 +593,7 @@ def test_sole_writer_admission_cut_both_sides(tmp_path: Path, side: str) -> None
     tdir.mkdir(parents=True, mode=0o700)
     os.chmod(tdir, 0o700)
     owner = _make_owner(home, "session")
-    recorder = ObservationRecorder.capture(home, "session")
+    recorder = SettlingRecorder(ObservationRecorder.capture(home, "session"))
     assert recorder is not None
     sock_path = short_socket_path(home, f"cut-{side[:6]}")
 
@@ -638,16 +639,20 @@ def test_sole_writer_admission_cut_both_sides(tmp_path: Path, side: str) -> None
     server.start()
     pinned_reader: sqlite3.Connection | None = None
     try:
-        if side == "after_cut_and_lost_ack":
+        if side != "after_cut_owner_deleted":
             # Pin a read transaction so background reclaim cannot evict the committed row before we verify replay.
             pinned_reader = sqlite3.connect(f"{database_path(home).as_uri()}?mode=ro", uri=True, isolation_level=None)
             pinned_reader.execute("BEGIN")
             pinned_reader.execute("SELECT count(*) FROM content_observations").fetchone()
         body = b'{"safe":"cut-payload"}'
         facts = _facts(len(body), media_type="application/json", group_id="cut-group")
-        outcome = recorder.begin_final_body(
-            owner, "att-cut", BytesBodyRef(body), facts, socket_path=sock_path,
-        ).wait(timeout=hang_guard(20))
+        handle = recorder.begin_final_body(owner, "att-cut", BytesBodyRef(body), facts, socket_path=sock_path)
+        if side == "after_cut_owner_deleted":
+            # The deleted owner's capture leaves with its session: no durable terminal is written.
+            outcome = handle.handle.wait(timeout=hang_guard(20))
+            assert server.wait_idle(timeout=hang_guard())
+        else:
+            outcome = handle.wait(timeout=hang_guard(20))
         assert latched.is_set()
 
         if side == "before_cut":
@@ -657,8 +662,8 @@ def test_sole_writer_admission_cut_both_sides(tmp_path: Path, side: str) -> None
             # Only our synthetic big_spool should remain; attempt's spools and pinned fd are completely gone.
             assert server.ledger.snapshot()["tracked_fd_count"] == 0
         elif side == "after_cut_and_lost_ack":
-            # First call lost its ack after commit; content IS durably committed and readable!
-            assert outcome.status == "connection_lost"
+            # A failure after the commit cannot replace the ``available`` the commit wrote.
+            assert outcome.status == "available"
             assert _row_counts(home) == (1, 1, 1, 1)
             assert reader.observation_content(home, owner, "cut-group", "provider_attempt", 0).status == "available"
             assert server.wait_idle(timeout=5.0)
@@ -676,10 +681,11 @@ def test_sole_writer_admission_cut_both_sides(tmp_path: Path, side: str) -> None
             ).wait(timeout=hang_guard(20))
             assert other.status == "capacity_refused"
         else:
-            # Past the cut, commit failed due to owner deletion -> must return source_absent, NOT capacity_refused!
-            assert outcome.status == "source_absent"
-            assert _row_counts(home) == (0, 0, 0, 0)
+            # Past the cut, the commit fails because the owner is gone, never with capacity_refused.
+            assert outcome.status == "uploaded"
             assert server.wait_idle(timeout=5.0)
+            assert durable_terminal(home, owner, "att-cut") is None
+            assert _row_counts(home) == (0, 0, 0, 0)
             assert server.ledger.snapshot()["tracked_fd_count"] == 0
     finally:
         if pinned_reader is not None:
@@ -698,7 +704,7 @@ def test_restart_above_cap_refuses_until_reclaim_below_low_water(tmp_path: Path)
     tdir.mkdir(parents=True, mode=0o700)
     os.chmod(tdir, 0o700)
     owner = _make_owner(home, "session")
-    recorder = ObservationRecorder.capture(home, "session")
+    recorder = SettlingRecorder(ObservationRecorder.capture(home, "session"))
     assert recorder is not None
     sock_path = short_socket_path(home, "restart")
 
@@ -775,7 +781,7 @@ def test_pinned_reader_warning_exceeding_allowance_and_recovery(tmp_path: Path, 
     tdir.mkdir(parents=True, mode=0o700)
     os.chmod(tdir, 0o700)
     owner = _make_owner(home, "session")
-    recorder = ObservationRecorder.capture(home, "session")
+    recorder = SettlingRecorder(ObservationRecorder.capture(home, "session"))
     assert recorder is not None
     (tdir / "home-id").write_text(HOME_ID + "\n")
     sock_path = short_socket_path(home, "pin")
@@ -1027,7 +1033,7 @@ def test_owner_deletion_queued_behind_admitted_commit_purges_before_resume(tmp_p
     tdir.mkdir(parents=True, mode=0o700)
     os.chmod(tdir, 0o700)
     owner = _make_owner(home, "session")
-    recorder = ObservationRecorder.capture(home, "session")
+    recorder = SettlingRecorder(ObservationRecorder.capture(home, "session"))
     assert recorder is not None
     sock_path = short_socket_path(home, "own-purge")
 

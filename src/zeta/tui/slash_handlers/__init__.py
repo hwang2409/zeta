@@ -209,10 +209,13 @@ class SlashHandlerMixin(TelemetryPanelMixin):
         if receiver is None:
             return None
         state = receiver.state if receiver.error is None else f"{receiver.state} ({receiver.error})"
+        lost = (receiver.capture or {}).get("receiver_down_unrecorded_attempts")
+        # An upper bound: the receiver that restarted counted what its predecessor left behind.
+        lost_text = f" · up to {lost} captures lost at receiver restart" if lost else ""
         if live["last_export_ns"] is None:
-            return f"{OTLP_URL} {state}, no export yet"
+            return f"{OTLP_URL} {state}, no export yet{lost_text}"
         age = max(0, (time.time_ns() - live["last_export_ns"]) // 1_000_000_000)
-        return f"{OTLP_URL} {state}, last export {live['last_export']} {age}s ago"
+        return f"{OTLP_URL} {state}, last export {live['last_export']} {age}s ago{lost_text}"
 
     def model_choices(self) -> tuple[str, ...]:
         """Models the picker and the composer completer offer for this provider."""
