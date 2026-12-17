@@ -161,8 +161,8 @@ def storage_sample(capture, directory):
             cap = capture._writer.capacity.snapshot()
             receipt = dict(monotonic_ns=stamp, child=child.pid if child and child.poll() is None else None,
                            generation=capture.generation, raw_credits=health["raw_credits"],
-                           raw_high=health["raw_credits_high_water"], reserved=capture._reserved_bytes,
-                           reserved_high=capture._reserved_bytes_high_water, used_bytes=cap.used_bytes,
+                           raw_high=health["raw_credits_high_water"], reserved=capture._admission.reserved,
+                           reserved_high=capture._admission.reserved_high_water, used_bytes=cap.used_bytes,
                            max_bytes=cap.max_bytes, capacity_state=str(cap.capacity_state),
                            active_streams=health["active_streams"], **inventory)
         pinned = len(fds)
@@ -231,9 +231,11 @@ def drain_controls(home):
                 committed["watermark"] = response["watermark"]
             return response
 
-        if not sender.recover(exchange) or committed.get("sequence") != committed.get("watermark") or not committed:
+        if not sender.recover(exchange, home / "telemetry" / "capture-v2.sock") or (
+                "sequence" in committed and committed["sequence"] != committed["watermark"]):
             raise RuntimeError("capture control drain not proven")
-    return committed
+    # Empty when no client terminal was pending: the receiver writes ``available`` with the content.
+    return committed if "sequence" in committed else {}
 
 
 async def serve(home, home_id, heart_path):
@@ -564,7 +566,7 @@ async def block(port, pids, home, home_id, recorder, owner, probe_recorder, prob
     rows, offered, accepted, memory = [], set(), set(), []
     traffic_stop = threading.Event()
     capture_window, captures, live = [], [], []
-    provider_terminals, provider_refs, provider_commits = set(), set(), set()
+    provider_terminals, provider_refs = set(), set()
     provider_window = []
     start = now() + 30_000_000
     end = start + int(seconds * 1e9)
@@ -633,17 +635,17 @@ async def block(port, pids, home, home_id, recorder, owner, probe_recorder, prob
                         sent, = sends
                         if offers:
                             offer, = offers
-                            result = await asyncio.to_thread(offer.handle.wait, 3)
-                            require(result.status == "available" and offer.lease.released
-                                    and offer.body_id == sent.body_id and offer.lease.total_bytes_read == 2 * sent.size,
+                            status = (await asyncio.to_thread(offer.handle.wait, 3)).status
+                            if status in ("uploaded", "uploaded_unknown"):
+                                status = (await asyncio.to_thread(durable_outcome, home, offer.owner, offer.attempt, 3))[0]
+                            require(status == "available" and offer.lease.released
+                                    and offer.body_id == sent.body_id and offer.lease.total_bytes_read == sent.size,
                                     "real send probe lost capture")
                             identity = owner_storage_key(offer.owner)
-                            provider_terminals.add((*identity, offer.attempt, result.status))
+                            provider_terminals.add((*identity, offer.attempt, status))
                             provider_refs.add((*identity, offer.facts.group_id, "provider_attempt", 0))
                             control = await asyncio.to_thread(drain_controls, home)
-                            require(control["entries"] == 1, "real send probe control mismatch")
-                            provider_commits.add((control["incarnation"], control["sequence"].to_bytes(8),
-                                                  bytes.fromhex(control["sha256"])))
+                            require(not control, "a committed capture left a client terminal batch")
                     elapsed = sent.wire_ns - sent.started_ns
                     metrics.setdefault(f"send_start.{route}", []).append(elapsed)
                     metrics["send_start"].append(elapsed)
@@ -739,7 +741,6 @@ async def block(port, pids, home, home_id, recorder, owner, probe_recorder, prob
                        for row in captures}
     expected_commit = {(drained["incarnation"], drained["sequence"].to_bytes(8), bytes.fromhex(drained["sha256"]))} if drained else set()
     exact_terminals |= provider_terminals
-    expected_commit |= provider_commits
     committed = spans_after - spans_before
     before_counts, after_counts = observations(previous), observations(current)
     delta = {key: count - before_counts.get(key, 0) for key, count in after_counts.items()}
@@ -757,7 +758,7 @@ async def block(port, pids, home, home_id, recorder, owner, probe_recorder, prob
         "terminals": sorted(terminals_after - terminals_before),
         "controls_exact": (terminals_after == terminals_before | exact_terminals and counts_after == counts_before
                            and commits_after == commits_before | expected_commit
-                           and (drained is None or len(captures) == drained["entries"])),
+                           and not drained),
         "control_drain": drained,
         "zero_loss": (offered == accepted and len(offered) == req_count and len(committed) == span_count == 8 * len(offered)
                       and committed == {(trace, i.to_bytes(8, "big")) for trace in offered for i in range(1, 9)}
@@ -835,11 +836,12 @@ async def standalone(home, pids, port, recorder, owner, wire, name, body, smoke,
     idle_after = await asyncio.to_thread(command, "inspect")
     after = await asyncio.to_thread(snapshot, home)
     DB_terminal = (owner.source_session_id, owner.source_incarnation_id, name, receipt["status"])
-    commit = (drained["incarnation"], drained["sequence"].to_bytes(8), bytes.fromhex(drained["sha256"]))
+    # Only a client-side refusal leaves a client terminal batch; ``available`` is receiver-written.
+    commits = {(drained["incarnation"], drained["sequence"].to_bytes(8), bytes.fromhex(drained["sha256"]))} if drained else set()
     content_ok = (after[2] == before[2] | ({DB_terminal} if available else set())
                   and after[6] == before[6] | ({(*DB_terminal[:3], "provider_attempt", 0)} if available else set()))
-    exact = (after[3] == before[3] | {DB_terminal} and after[4] == before[4] and after[5] == before[5] | {commit}
-             and drained["entries"] == 1 and content_ok)
+    exact = (after[3] == before[3] | {DB_terminal} and after[4] == before[4] and after[5] == before[5] | commits
+             and drained.get("entries", 0) == (0 if available else 1) and content_ok)
     capacity_proven = (not available and name == "unbounded" and admitted is None and receipt["reads"] == 0
                        and frames.get("REFUSE_reason", frames.get("ERROR_reason")) == "capacity_refused"
                        and any(row["used_bytes"] is not None and (row["capacity_state"] != "available"
@@ -898,7 +900,7 @@ async def provider_outage(home, recorder, workload, open_receiver):
         identity = owner_storage_key(restored.owner)
         expected = (*identity, restored.attempt, "available")
         require(attempts == terminals == {expected} and refs == {(*identity, restored.facts.group_id, "provider_attempt", 0)}
-                and control["entries"] == 1
+                and not control
                 and [(reason, count) for _, reason, count in counts] == [("receiver_unavailable", 1)],
                 "outage emitted content/terminal or recovery did not commit exactly once")
     return {"outage": outcome.status, "outage_bytes_read": 0, "recovered": rows, "controls": control}

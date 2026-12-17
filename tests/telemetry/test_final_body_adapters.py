@@ -19,7 +19,7 @@ from typing import Any
 import httpx
 import pytest
 
-from tests.support.capture import SettlingRecorder
+from tests.support.capture import SettlingHandle, SettlingRecorder
 from tests.support.credentials import named_account_credentials
 from tests.support.fake_backend import FakeBackend
 from tests.support.owned import hang_guard
@@ -115,7 +115,7 @@ class _CapturedCall:
     facts: CaptureFacts
     body_obj: bytes
     body_bytes: bytes
-    handle: CaptureHandle
+    handle: SettlingHandle
 
 
 class _CaptureSpy:
@@ -143,7 +143,9 @@ class _CaptureSpy:
             effective_socket = socket_path if socket_path is not None else kwargs.pop("socket_path", None)
             handle = original(recorder, owner, attempt, body_ref, facts, socket_path=effective_socket, **kwargs)
             with self._lock:
-                self.calls.append(_CapturedCall(owner, attempt, facts, body_obj, raw_copy, handle))
+                self.calls.append(_CapturedCall(
+                    owner, attempt, facts, body_obj, raw_copy, SettlingHandle(recorder.home, owner, handle),
+                ))
             return handle
 
         # Use default socket_path only when caller did not supply one.
