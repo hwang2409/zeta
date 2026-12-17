@@ -2120,28 +2120,29 @@ def test_ingress_reservations(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, e
         assert 0 < health["raw_credits_high_water"] <= 32
 
 
-@pytest.mark.parametrize("phase", ["pass1_chunk", "before_pass2_begin"])
 @pytest.mark.parametrize("cut", ["cancel", "disconnect", "no_progress"])
-def test_partial_peer_write_purges_and_reuses_child(tmp_path, monkeypatch, phase, cut):
+def test_partial_upload_write_purges_and_reuses_child(tmp_path, monkeypatch, cut):
+    """A client stuck in a partial upload write keeps its own terminal; the receiver keeps nothing."""
     import socket
 
     from zeta.telemetry import capture_client as client
+    from zeta.telemetry.receiver import _raw_spool
 
     paused, release, blocked = threading.Event(), threading.Event(), threading.Event()
-    target = client.FrameType.PASS1_CHUNK if phase == "pass1_chunk" else client.FrameType.PASS2_CHUNK
     send_frame = client._CancellableStream.send_frame
     send = socket.socket.send
+    append = _raw_spool.RawSpool.append
     peer = None
     written = 0
 
-    def send_with_small_buffer(stream, frame, data):
+    def send_with_small_buffer(stream, frame, data, **kwargs):
         nonlocal peer
-        if frame == target and len(data) > 4096 and not release.is_set():
-            assert paused.wait(hang_guard()), "child did not halt at the pass milestone"
+        if frame == client.FrameType.UPLOAD_CHUNK and len(data) > 4096 and not release.is_set():
+            assert paused.wait(hang_guard()), "receiver did not stop reading the upload"
             stream._sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
             assert stream._sock.getsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF) < len(data)
             peer = stream._sock
-        return send_frame(stream, frame, data)
+        return send_frame(stream, frame, data, **kwargs)
 
     def observe_send(sock, data, *args):
         nonlocal written
@@ -2155,14 +2156,17 @@ def test_partial_peer_write_purges_and_reuses_child(tmp_path, monkeypatch, phase
             written += count
         return count
 
-    def fault(point, _):
-        if point == phase and not paused.is_set():
+    def stalled_append(spool, data):
+        append(spool, data)
+        if not paused.is_set():
             paused.set()
-            assert release.wait(hang_guard()), "test did not release the child broker"
+            assert release.wait(hang_guard()), "test did not release the receiver"
 
     monkeypatch.setattr(client._CancellableStream, "send_frame", send_with_small_buffer)
     monkeypatch.setattr(socket.socket, "send", observe_send)
-    with _capture_env(tmp_path, fault_hook=fault) as env:
+    # test-contract: seam stall the receiver after the first sealed chunk so the client write blocks.
+    monkeypatch.setattr(_raw_spool.RawSpool, "append", stalled_append)
+    with _capture_env(tmp_path) as env:
         child = env.server._worker.process
         assert child is not None
         generation = env.server.generation
@@ -2178,7 +2182,8 @@ def test_partial_peer_write_purges_and_reuses_child(tmp_path, monkeypatch, phase
             assert peer is not None and 0 < written < 64 * 1024, "no actual partial write"
             assert env.server.ledger.snapshot()["tracked_fd_count"] > 0
             assert env.server.health_snapshot["raw_credits"] == 16
-            assert env.server._reserved_bytes == 2 * len(body)
+            # test-contract: seam the admission owner's reservation total has no health field.
+            assert env.server._admission.reserved == 2 * len(body)
             if cut == "cancel":
                 handle.cancel()
             elif cut == "disconnect":
@@ -2189,8 +2194,9 @@ def test_partial_peer_write_purges_and_reuses_child(tmp_path, monkeypatch, phase
             assert lease.released
         finally:
             release.set()
+        assert env.server.wait_idle(timeout=hang_guard())
         _assert_zero_spools(env)
-        assert env.server._reserved_bytes == env.server.health_snapshot["raw_credits"] == 0
+        assert env.server._admission.reserved == env.server.health_snapshot["raw_credits"] == 0
         assert _row_counts(env.home) == (0, 0, 0, 0)
 
         retry = BytesBodyRef(b'{"safe":"reuse"}')
@@ -2202,11 +2208,15 @@ def test_partial_peer_write_purges_and_reuses_child(tmp_path, monkeypatch, phase
         assert env.server.generation == generation
         assert env.server._worker.process is child and child.poll() is None
         assert _row_counts(env.home) == (1, 1, 1, 1)
+        # Both sides record a pre-cut failure; the first non-``available`` row wins. A cancel
+        # mid-frame closes the socket, so the receiver may have observed only EOF.
+        observed = {outcome.status, "connection_lost"}
         with closing(sqlite3.connect(database_path(env.home))) as db:
-            assert db.execute("SELECT attempt,status FROM capture_terminals").fetchall() == [("partial", outcome.status)]
+            rows = db.execute("SELECT attempt,status FROM capture_terminals WHERE attempt='partial'").fetchall()
+        assert len(rows) == 1 and rows[0][1] in observed, rows
 
 
-@pytest.mark.parametrize("phase", ["pass1_chunk", "pass2_scalar_staged"])
+@pytest.mark.parametrize("phase", ["upload_chunk", "pass2_scalar_staged"])
 def test_shutdown_aborts_in_flight_pass_and_flushes_accepted_controls(tmp_path, monkeypatch, phase):
     import socket
     from concurrent.futures import ThreadPoolExecutor
@@ -2220,9 +2230,19 @@ def test_shutdown_aborts_in_flight_pass_and_flushes_accepted_controls(tmp_path, 
         recv_frame,
         send_json_frame,
     )
+    from zeta.telemetry.receiver import _raw_spool
 
     in_pass, at_admission, control_accepted = (threading.Event() for _ in range(3))
     resume_capture, resume_control, writer_closing = (threading.Event() for _ in range(3))
+    append = _raw_spool.RawSpool.append
+
+    def observed_append(spool, data):
+        append(spool, data)
+        if phase == "upload_chunk":
+            in_pass.set()
+
+    # test-contract: seam observe the receiver sealing the upload's first chunk.
+    monkeypatch.setattr(_raw_spool.RawSpool, "append", observed_append)
 
     def fault(point, info):
         if point == phase:
@@ -2292,15 +2312,13 @@ def test_shutdown_aborts_in_flight_pass_and_flushes_accepted_controls(tmp_path, 
         try:
             hello(capture, "in-flight")
             read(capture, FrameType.ADMIT)
-            read(capture, FrameType.START)
-            send_json_frame(capture, FrameType.PASS1_BEGIN, {"generation": 1})
-            capture.sendall(encode_frame(FrameType.PASS1_CHUNK, pack_chunk_payload(0, 0, body)))
+            send_json_frame(capture, FrameType.UPLOAD_BEGIN, {})
+            capture.sendall(encode_frame(FrameType.UPLOAD_CHUNK, pack_chunk_payload(0, 0, body)))
             if phase == "pass2_scalar_staged":
-                send_json_frame(capture, FrameType.PASS1_END, {"total_wire_bytes": len(body)})
-                read(capture, FrameType.PASS1_READY)
-                send_json_frame(capture, FrameType.PASS2_BEGIN, {"generation": 1})
-                capture.sendall(encode_frame(FrameType.PASS2_CHUNK, pack_chunk_payload(0, 0, body)))
-            # Deliberately never send the active pass's END.
+                # The receiver owns this capture; its transform is held in pass 2.
+                send_json_frame(capture, FrameType.UPLOAD_END, {"total_wire_bytes": len(body)})
+                read(capture, FrameType.UPLOADED)
+            # In the upload phase, deliberately never send UPLOAD_END.
             assert in_pass.wait(hang_guard()), f"no in-flight milestone for {phase}"
             hello(late, "late")
             assert at_admission.wait(hang_guard())
@@ -2312,12 +2330,13 @@ def test_shutdown_aborts_in_flight_pass_and_flushes_accepted_controls(tmp_path, 
             })
             assert control_accepted.wait(hang_guard())
             assert env.server.ledger.snapshot()["tracked_fd_count"] > 0
-            assert env.server._reserved_bytes == 2 * len(body)
+            # test-contract: seam the admission owner's reservation total has no health field.
+            assert env.server._admission.reserved == 2 * len(body)
             stopped = pool.submit(shutdown)
             for peer in (capture, late, controls):
                 assert peer.recv(1) == b"", "shutdown must cut off peers before either gate is released"
             assert env.server.health_snapshot["state"] == "stopping"
-            assert env.server.health_snapshot["raw_credits"] == 16
+            assert env.server.health_snapshot["raw_credits"] == (16 if phase == "upload_chunk" else 0)
             resume_capture.set()
             assert writer_closing.wait(hang_guard()), "shutdown waited for capture completion"
             assert child.poll() is not None
@@ -2332,14 +2351,15 @@ def test_shutdown_aborts_in_flight_pass_and_flushes_accepted_controls(tmp_path, 
         assert channel.fileno() == listener.fileno() == -1
         assert env.server._wake_r == env.server._wake_w == -1
         assert not env.server._attempts and not env.server._pending and not env.server._connections
-        assert env.server._reserved_bytes == env.server.health_snapshot["raw_credits"] == 0
+        assert env.server._admission.reserved == env.server.health_snapshot["raw_credits"] == 0
         assert env.server.health_snapshot["raw_credits_high_water"] == 16
         assert env.server.health_snapshot["active_streams"] == 0
         assert env.server.health_snapshot["shutdown_count"] == 1
         assert not env.writer._thread.is_alive()
         with closing(sqlite3.connect(database_path(env.home))) as db:
-            assert db.execute("SELECT attempt,status FROM capture_terminals").fetchall() == [
-                ("accepted-control", "cancelled"),
+            # Every capture the receiver admitted, uploading or owned, gets ``stopping``.
+            assert sorted(db.execute("SELECT attempt,status FROM capture_terminals").fetchall()) == [
+                ("accepted-control", "cancelled"), ("in-flight", "stopping"),
             ]
             assert db.execute("SELECT incarnation,sequence FROM capture_commits").fetchall() == [
                 (incarnation, (1).to_bytes(8)),

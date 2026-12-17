@@ -124,8 +124,11 @@ class CaptureAdmission:
         """Caller holds the lock. Uploads in progress do not count against handshakes."""
         return not self.stopping and connections - self.credits // _CLIENT_RAW_WINDOW < _MAX_HANDSHAKES
 
-    def admit(self, wire_bytes: int) -> _Grant | str:
-        """Return a grant or the closed refusal reason. Only the cap gives ``capacity_refused``."""
+    def admit(self, wire_bytes: int, record: _AttemptRecord) -> _Grant | str:
+        """Return a grant, set on ``record`` under the lock, or the closed refusal reason.
+
+        Only the cap gives ``capacity_refused``.
+        """
         charge = STAGING_FACTOR * wire_bytes
         deadline = time.monotonic() + ADMISSION_WAIT_SECONDS
         with self._cond:
@@ -156,7 +159,9 @@ class CaptureAdmission:
             self.reserved += charge
             self.credits_high_water = max(self.credits_high_water, self.credits)
             self.reserved_high_water = max(self.reserved_high_water, self.reserved)
-            return _Grant(charge)
+            # Set under the lock, so a shutdown snapshot sees every admission.
+            record.grant = _Grant(charge)
+            return record.grant
 
     def own_locked(self, grant: _Grant) -> None:
         """The cut: the upload is done, so its credits return. Caller holds the lock."""
@@ -187,6 +192,7 @@ class _AttemptRecord:
     decided: threading.Event = field(default_factory=threading.Event)
     status: str = "in_flight"
     owned: bool = False
+    grant: _Grant | None = None
     job: _QueuedCapture | None = None
 
 
@@ -734,7 +740,7 @@ class CaptureServer:
             record.status = status
             self._send_error(conn, status, frame_type=FrameType.REFUSE)
             return
-        grant = self._admission.admit(facts.wire_bytes)
+        grant = self._admission.admit(facts.wire_bytes, record)
         if isinstance(grant, str):
             # Refused before any body byte: the client reads this reply and records it.
             record.status = grant
@@ -848,7 +854,7 @@ class CaptureServer:
                 status = "connection_lost"
                 try:
                     status = self._run_transform(job)
-                except Exception:  # noqa: BLE001 - isolate per-attempt failures from the FIFO owner.
+                except Exception:  # isolate per-attempt failures from the FIFO owner
                     logging.getLogger(__name__).exception("capture transform failed unexpectedly")
                 finally:
                     self._finish_job(job, status)
@@ -1025,7 +1031,8 @@ class CaptureServer:
             # Every admitted capture, uploading or owned, gets a durable terminal
             # before any socket closes. A refusal the client never reads is still recorded.
             admitted = [(record.owner, key[2]) for key, record in self._attempts.items()
-                        if not record.done.is_set() and (record.owned or record.connection is not None)]
+                        if not record.done.is_set() and record.grant is not None
+                        and (record.owned or record.connection is not None)]
         if first_close:
             self._writer.commit_capture_terminals([(owner, attempt, "stopping") for owner, attempt in admitted])
         if self._wake_w >= 0:
