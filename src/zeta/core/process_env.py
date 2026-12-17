@@ -148,24 +148,27 @@ def _apply_subprocess_defaults(environment: dict[str, str]) -> None:
 
 
 def _tmux_tmpdir() -> str:
-    """Return a private, per-home tmux socket dir, creating it 0700.
+    """Return a private, per-home tmux socket dir, creating each missing component 0700.
 
-    On any filesystem error (read-only home, a symlink or file at the path, an
-    unowned dir) fall back to a per-process temp dir so a tool spawn never
-    fails and still never reaches the host tmux server.
+    Runs before the first-run home check (project discovery's git env), so a
+    home it creates must already be owner-only. On any filesystem error or
+    unproven path (read-only home, a symlink or file at the path, an unowned
+    dir) fall back to a per-process temp dir so a tool spawn never fails and
+    still never reaches the host tmux server.
     """
 
+    from .._unix_permissions import prepare_socket_directory
     from .session import env_home
 
     try:
         path = env_home() / "run" / "tmux"
-        path.mkdir(parents=True, exist_ok=True)
+        prepare_socket_directory(path)
         info = path.lstat()
         if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
             raise OSError(f"{path} is not a directory owned by this user")
         path.chmod(0o700)
         return str(path)
-    except OSError:
+    except (OSError, ValueError):
         global _FALLBACK_TMUX_TMPDIR
         if _FALLBACK_TMUX_TMPDIR is None:
             _FALLBACK_TMUX_TMPDIR = tempfile.mkdtemp(prefix="zeta-tmux-")

@@ -113,6 +113,20 @@ def test_unsafe_home_is_never_adopted(launch: LaunchInput, role: str, kind: str)
     assert not _files(target)
 
 
+def test_fresh_machine_first_launch_creates_only_private_home_dirs(launch: LaunchInput, monkeypatch: pytest.MonkeyPatch) -> None:
+    # A fresh machine: no home, the default umask, and no TMUX_TMPDIR, so project
+    # discovery's git environment creates the per-home tmux socket directory.
+    monkeypatch.delenv("TMUX_TMPDIR", raising=False)
+    previous = os.umask(0o022)
+    try:
+        result = check(launch)
+    finally:
+        os.umask(previous)
+    assert isinstance(result, NeedsSetup) and result.reason == "provider_missing", result
+    for created in (launch.home, launch.home / "run", launch.home / "run" / "tmux"):
+        assert stat.S_IMODE(created.stat().st_mode) == 0o700, created
+
+
 def test_private_dir_creation_eexist_never_chmods_existing_leaf(launch: LaunchInput, monkeypatch: pytest.MonkeyPatch) -> None:
     mkdir = os.mkdir
 
