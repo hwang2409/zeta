@@ -98,6 +98,42 @@ def feature_enabled(home_epoch: int, feature: StorageFeature) -> bool:
     return home_epoch >= FEATURE_EPOCHS[feature]
 
 
+@dataclass(frozen=True)
+class StorageUpgrade:
+    """A home below this writer's epoch, the stored features it keeps off, and the advance command."""
+
+    home_epoch: int
+    target_epoch: int
+    features: tuple[StorageFeature, ...]
+
+    @property
+    def command(self) -> str:
+        return (
+            f"zeta storage-format advance --expected-epoch {self.home_epoch} "
+            f"--target-epoch {self.target_epoch}"
+        )
+
+    def notice(self) -> str:
+        names = ", ".join(self.features)
+        return (
+            f"this zeta home is at storage epoch {self.home_epoch}; {names} stay off until "
+            f"it is advanced to epoch {self.target_epoch}. stop every zeta process that uses "
+            f"this home, then run: {self.command}"
+        )
+
+
+def storage_upgrade(home_epoch: int) -> StorageUpgrade | None:
+    """The one owner of "home below this writer's epoch, these features off, this command"."""
+    if home_epoch >= WRITER_EPOCH:
+        return None
+    # GOOGLE_ACCOUNT has no writer, so an older home loses nothing by not having it.
+    off = tuple(
+        feature for feature in StorageFeature
+        if feature is not StorageFeature.GOOGLE_ACCOUNT and not feature_enabled(home_epoch, feature)
+    )
+    return StorageUpgrade(home_epoch, WRITER_EPOCH, off) if off else None
+
+
 # Abort reasons a stored approval resolution may carry. `grace_expired` is
 # reserved for the approval reconnect grace (not emitted yet). `server_restarted`
 # is written by restart recovery at or above APPROVAL_RESTART_REASON's epoch.
