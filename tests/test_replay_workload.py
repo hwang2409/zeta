@@ -1193,7 +1193,7 @@ def test_telemetry_on_replay_owns_a_private_receiver_endpoint_when_builtin_port_
             assert set(receiver_imports) <= set(row["head"]["imports"])
             assert row["transport"]["requests"] == row["transport"]["terminals"] == 12
             assert any(value is not None for value in exported), "the replay did not export to its receiver"
-            assert row["retained"]["schema_version"] == 11
+            assert row["retained"]["schema_version"] == 12
             assert len(listeners) == 1 and probes == set(listeners) and default not in probes
             assert len(spawned) == 2 and spawned[0].poll() == 0 and spawned[1].poll() == 0
             for child in spawned:
