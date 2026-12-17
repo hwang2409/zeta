@@ -20,11 +20,12 @@ import threading
 import time
 import tracemalloc
 import zlib
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
 from queue import Queue
+from typing import Self
 
 import httpx
 import pytest
@@ -2430,6 +2431,47 @@ def test_shutdown_aborts_in_flight_pass_and_flushes_accepted_controls(tmp_path, 
             ]
 
 
+class _OutputPublication:
+    """Own the one-shot gates at real publication milestones for this table."""
+
+    def __init__(self, *stages: str) -> None:
+        self._gates = {stage: (threading.Event(), threading.Event()) for stage in stages}
+        self._lock = threading.Lock()
+
+    @contextmanager
+    def hold_after(self, stage: str) -> Iterator[bool]:
+        gate = self._gates.get(stage)
+        if gate is None:
+            yield False
+            return
+        reached, release = gate
+        with self._lock:
+            first = not reached.is_set()
+            reached.set()
+        yield first
+        if first and not release.wait(hang_guard()):
+            raise TimeoutError(f"publication milestone not released: {stage}")
+
+    def hold(self, stage: str) -> bool:
+        with self.hold_after(stage) as held:
+            return held
+
+    def wait(self, stage: str) -> None:
+        reached, _ = self._gates[stage]
+        assert reached.wait(hang_guard()), f"publication milestone not reached: {stage}"
+
+    def release(self, stage: str) -> None:
+        _, release = self._gates[stage]
+        release.set()
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        for stage in self._gates:
+            self.release(stage)
+
+
 @pytest.mark.parametrize("case", (
     "success", "cancel-before-open", "cancel-open-commit", "cancel-open-ack",
     "cancel-content-commit", "cancel-content-ack", "fail-before-open", "lose-open-ack",
@@ -2445,38 +2487,46 @@ def test_completed_attempt_output(tmp_path: Path, case: str, monkeypatch: pytest
     fourth = {"disposition": "accepted", "value": "three", "record_ordinal": 3}
     cancel = case.startswith("cancel-")
     terminal = "cancelled" if cancel else "success"
-    cut = {"cancel-before-open": "send", "cancel-open-commit": "o0", "cancel-content-commit": "o1",
-           "lose-open-ack": "o0", "lose-content-ack": "o1", "lose-terminal-ack": "o2", "process-loss": "o1"}.get(case)
+    cut = {
+        "cancel-before-open": "before-open-send",
+        "cancel-open-commit": "open-committed",
+        "cancel-open-ack": "open-acknowledged",
+        "cancel-content-commit": "content-committed",
+        "cancel-content-ack": "content-acknowledged",
+        "lose-open-ack": "open-committed",
+        "lose-content-ack": "content-committed",
+        "lose-terminal-ack": "terminal-committed",
+        "process-loss": "content-committed",
+    }.get(case)
     drop_ordinal = {"fail-before-open": 0, "fail-after-open-ack": 1, "fail-after-content-ack": 2}.get(case)
-    reached, release = threading.Event(), threading.Event()
-    terminal_reached, terminal_release = threading.Event(), threading.Event()
-    child_open = threading.Event()
+    open_cuts = {"before-open-send", "open-committed"}
+    cancel_before_content = cancel and (cut in open_cuts or cut == "open-acknowledged")
+    batch_final = not cancel and case != "fail-after-open-ack"
+    stages = [cut] if cut is not None and cut not in {"open-acknowledged", "content-acknowledged"} else []
+    if cancel:
+        stages.append("before-terminal-send")
+    if case == "process-loss":
+        stages.append("open-committed")
+    if case == "duplicate":
+        stages.append("first-complete-send")
+    if batch_final:
+        stages.append("before-final-dequeue")
+    publication = _OutputPublication(*stages)
     exchanges, acks = Queue(), Queue()
     send, exchange, commit = AttemptOutput._send, AttemptOutput._exchange, store.Writer.commit_output
 
-    def hold():
-        reached.set()
-        if not release.wait(hang_guard()):
-            raise TimeoutError("publication cut not released")
-
     def fault(event, facts):
-        if event != "after_commit_before_ack":
-            return
-        if case == "process-loss" and facts["attempt_id"] == "series-o0":
-            child_open.set()
-        if facts["attempt_id"] == f"series-{cut}" and not reached.is_set():
-            hold()
-            if case.startswith("lose-"):
+        if event == "after_commit_before_ack":
+            stage = {"series-o0": "open-committed", "series-o1": "content-committed",
+                     "series-o2": "terminal-committed"}.get(facts["attempt_id"])
+            if stage is not None and publication.hold(stage) and case.startswith("lose-"):
                 raise OSError("drop committed acknowledgement")
 
     def send_at_cut(output, rows, terminal):
-        if cut == "send":
-            if output._ordinal == 0:
-                hold()
-            elif terminal == "cancelled":
-                terminal_reached.set()
-                if not terminal_release.wait(hang_guard()):
-                    raise TimeoutError("terminal send not released")
+        if output._ordinal == 0:
+            publication.hold("before-open-send")
+        if terminal is not None:
+            publication.hold("before-terminal-send")
         result = send(output, rows, terminal)
         acks.put(result)
         return result
@@ -2484,13 +2534,11 @@ def test_completed_attempt_output(tmp_path: Path, case: str, monkeypatch: pytest
     send_frame = capture.send_json_frame
 
     def hold_first_complete(conn, kind, payload):
-        if kind is not FrameType.COMPLETE or reached.is_set():
+        if kind is not FrameType.COMPLETE:
             return send_frame(conn, kind, payload)
-        reached.set()
-        send_frame(conn, kind, payload)
         # Keep the first handler in the wire send until the exact replay returns.
-        if not release.wait(hang_guard()):
-            raise TimeoutError("replay did not return after COMPLETE")
+        with publication.hold_after("first-complete-send"):
+            send_frame(conn, kind, payload)
 
     def exchange_frames(output, frame):
         result = exchange(output, frame)
@@ -2517,10 +2565,11 @@ def test_completed_attempt_output(tmp_path: Path, case: str, monkeypatch: pytest
     if case == "duplicate":
         monkeypatch.setattr(capture, "send_json_frame", hold_first_complete)  # test-contract: seam hold after wire ACK
 
-    with _capture_env(tmp_path, fault_hook=fault, max_bytes=1 if case == "receipt-only" else MAX_BYTES) as env, ExitStack() as stack:
-        stack.callback(release.set)
-        stack.callback(terminal_release.set)
-
+    with (
+        _capture_env(tmp_path, fault_hook=fault, max_bytes=1 if case == "receipt-only" else MAX_BYTES) as env,
+        ExitStack() as stack,
+        publication,
+    ):
         def read():
             return reader.completed_attempt_output(env.home, env.owner, "series")
 
@@ -2565,16 +2614,17 @@ threading.Event().wait(30)
 """
             with subprocess.Popen([sys.executable, "-c", code, str(env.home), str(env.socket_path)], stdin=subprocess.PIPE) as child:
                 try:
-                    assert child_open.wait(hang_guard())
+                    publication.wait("open-committed")
                     open_only()
+                    publication.release("open-committed")
                     child.stdin.write(b"+")
                     child.stdin.flush()
-                    assert reached.wait(hang_guard())
+                    publication.wait("content-committed")
                     open_only()
                 finally:
                     child.kill()
                     child.wait(timeout=hang_guard())
-                    release.set()
+            publication.release("content-committed")
             restart(listen=False)
             available("process_lost", "process_lost", first, second)
             return
@@ -2582,12 +2632,24 @@ threading.Event().wait(30)
         output = env.recorder.begin_attempt_output("series", _facts(0), socket_path=env.socket_path)
         assert output is not None
         stack.callback(output.finish, terminal)
-        if cut in {"send", "o0"}:
-            assert reached.wait(hang_guard())
+
+        def observe_cut(stage):
+            publication.wait(stage)
             open_only()
             if cancel:
                 output.finish(terminal)
-            release.set()
+            publication.release(stage)
+
+        def observe_after_ack(stage, *, cancellation_queued):
+            if cut == stage:
+                output.finish(terminal)
+            if cancellation_queued:
+                # An ACK confirms a commit but cannot fence the next send.
+                publication.wait("before-terminal-send")
+            open_only()
+
+        if cut in open_cuts:
+            observe_cut(cut)
         if case == "receipt-only":
             output.finish(terminal)
             ack("capacity_refused")
@@ -2603,50 +2665,36 @@ threading.Event().wait(30)
         ack()
         if case == "duplicate":
             assert exchanges.get(timeout=hang_guard()) is None
-            release.set()
-        if cut == "send":
-            # The open ACK does not stop the writer from sending the queued cancellation.
-            assert terminal_reached.wait(hang_guard()), "queued cancellation did not reach the send gate"
-        open_only()
-        if cut == "send":
-            terminal_release.set()
-        if case not in {"cancel-before-open", "cancel-open-commit", "cancel-open-ack"}:
+            publication.wait("first-complete-send")
+            publication.release("first-complete-send")
+        observe_after_ack("open-acknowledged", cancellation_queued=cancel_before_content)
+        if not cancel_before_content:
             output.observe("accepted", f"one {secret}")
-            if cut == "o1":
-                assert reached.wait(hang_guard())
-                open_only()
-                if cancel:
-                    output.finish(terminal)
-                release.set()
+            if cut == "content-committed":
+                observe_cut(cut)
             ack("receiver_unavailable" if case == "fail-after-open-ack" else None)
-            open_only()
+            observe_after_ack("content-acknowledged", cancellation_queued=cancel)
             if case in {"conflict", "duplicate"}:
                 assert exchanges.get(timeout=hang_guard()) == ("redacted_conflict" if case == "conflict" else None)
             if case == "receiver-restart":
                 restart(listen=True)
                 open_only()
 
-        if not cancel and case != "fail-after-open-ack":
+        if batch_final:
             # Queue the final record and finish together before the worker can dequeue them.
-            paused, resume = threading.Event(), threading.Event()
-
-            def pause_worker():
-                paused.set()
-                return resume.wait(hang_guard())
-
-            pause = _WRITER.submit(pause_worker)
-            try:
-                assert paused.wait(hang_guard())
-                output.observe("accepted", "two")
-                output.observe("accepted", "three")
-                output.finish(terminal)
-            finally:
-                resume.set()
+            pause = _WRITER.submit(publication.hold, "before-final-dequeue")
+            publication.wait("before-final-dequeue")
+            output.observe("accepted", "two")
+            output.observe("accepted", "three")
+            output.finish(terminal)
+            publication.release("before-final-dequeue")
             assert pause.result(timeout=hang_guard())
         else:
             output.finish(terminal)
         output.finish("transport_error")  # duplicate finish cannot replace the first terminal
-        expected = (first,) if case in {"cancel-before-open", "cancel-open-commit", "cancel-open-ack"} else (first, second)
+        if cancel:
+            publication.release("before-terminal-send")
+        expected = (first,) if cancel_before_content else (first, second)
         if case in {"fail-after-open-ack", "fail-after-content-ack"}:
             if case == "fail-after-content-ack":
                 ack("receiver_unavailable")
@@ -2655,10 +2703,10 @@ threading.Event().wait(30)
         else:
             if not cancel:
                 expected += (third, fourth)
-            if case == "lose-terminal-ack":
-                assert reached.wait(hang_guard())
+            if cut == "terminal-committed":
+                publication.wait(cut)
                 available(terminal, None, *expected)
-                release.set()
+                publication.release(cut)
             ack()
             if case == "duplicate":
                 assert exchanges.get(timeout=hang_guard()) is None
