@@ -292,25 +292,88 @@ def _rename_exclusive(dir_fd: int, source: str, target: str) -> None:
         raise OSError(err, os.strerror(err), target)
 
 
-def publish_json_exclusive(path: Path, payload: dict[str, Any], *, temporary: Path | None = None) -> None:
-    """Flush the exclusive temp, rename without clobbering, then fsync its directory."""
-    raw = (json.dumps(payload, indent=2, sort_keys=True, allow_nan=False) + "\n").encode()
-    parent = path.parent
+_EXIT_SIGNALS = (signal.SIGHUP, signal.SIGINT, signal.SIGTERM)
+
+
+class _Interrupted(BaseException):
+    """Unwind preparation once; ordinary workload error handlers must not catch it."""
+
+
+def publish_json_exclusive(
+    path: Path,
+    prepare: Callable[[], dict[str, Any]],
+    *,
+    temporary: Path | None = None,
+    interrupted_receipt: Callable[[], dict[str, Any]] | None = None,
+) -> bool:
+    """Prepare and publish terminal evidence; return whether it passed.
+
+    A signal can unwind preparation, but only latches once publication starts.
+    After the exclusive rename is durable, withdraw an interrupted publication
+    before returning. Receipts then commit a failed row; summaries stay absent.
+    Only this invocation's own final entry may be withdrawn.
+    """
     tmp = temporary or path.with_name(f".{path.name}.{secrets.token_hex(16)}.tmp")
-    if tmp.parent != parent or tmp == path:
+    if tmp.parent != path.parent or tmp == path:
         raise ValueError("output staging must be a distinct sibling")
-    dir_fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    try:
-        fd = os.open(tmp.name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=dir_fd)
+    interrupted = preparing = False
+
+    def latch(_sig: int, _frame: object) -> None:
+        nonlocal interrupted
+        first = not interrupted
+        interrupted = True
+        if first and preparing:
+            raise _Interrupted
+
+    with contextlib.ExitStack() as handlers:
+        for sig in _EXIT_SIGNALS:
+            handlers.callback(signal.signal, sig, signal.signal(sig, latch))
         try:
-            with os.fdopen(fd, "wb") as handle:
-                handle.write(raw)
-                handle.flush()
-                os.fsync(handle.fileno())
-            _rename_exclusive(dir_fd, tmp.name, path.name)
-            os.fsync(dir_fd)
+            try:
+                preparing = True
+                if not interrupted:
+                    payload = prepare()
+            finally:
+                preparing = False
+        except _Interrupted:
+            pass
+
+        publish_candidate = not interrupted
+        if not publish_candidate and interrupted_receipt is None:
+            return False
+        dir_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            if publish_candidate:
+                _commit_json(dir_fd, tmp.name, path.name, payload)
+                if not interrupted:
+                    return payload["verdict"] == "passed"
+                _withdraw_json(dir_fd, path.name)
+            if interrupted_receipt is not None:
+                _commit_json(dir_fd, tmp.name, path.name, interrupted_receipt())
+            return False
         finally:
-            with contextlib.suppress(FileNotFoundError):
-                os.unlink(tmp.name, dir_fd=dir_fd)
-    finally:
-        os.close(dir_fd)
+            os.close(dir_fd)
+
+
+def _commit_json(dir_fd: int, tmp: str, final: str, payload: dict[str, Any]) -> None:
+    raw = (json.dumps(payload, indent=2, sort_keys=True, allow_nan=False) + "\n").encode()
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=dir_fd)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(raw)
+            handle.flush()
+            os.fsync(handle.fileno())
+        _rename_exclusive(dir_fd, tmp, final)
+    except BaseException:
+        os.unlink(tmp, dir_fd=dir_fd)
+        raise
+    try:
+        os.fsync(dir_fd)
+    except OSError:
+        _withdraw_json(dir_fd, final)
+        raise
+
+
+def _withdraw_json(dir_fd: int, final: str) -> None:
+    os.unlink(final, dir_fd=dir_fd)
+    os.fsync(dir_fd)

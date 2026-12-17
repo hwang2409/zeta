@@ -6,7 +6,6 @@ import asyncio
 import contextlib
 import json
 import os
-import signal
 import subprocess
 import sys
 import time
@@ -46,26 +45,6 @@ PROMPT = " › ".encode()
 READY = "bench ready"
 TURNS = tuple(f"bench turn {index:02d}" for index in range(10))
 STREAM = "bench stream"
-EXIT_SIGNALS = (signal.SIGHUP, signal.SIGINT, signal.SIGTERM)
-
-
-class Interrupted(Exception):
-    """A catchable interruption; never serialize arbitrary exception text."""
-
-
-@contextlib.contextmanager
-def terminal_signals() -> Iterator[list[int]]:
-    caught: list[int] = []
-
-    def interrupt(sig: int, _frame: object) -> None:
-        if not caught:
-            caught.append(sig)
-            raise Interrupted
-
-    with contextlib.ExitStack() as stack:
-        for sig in EXIT_SIGNALS:
-            stack.callback(signal.signal, sig, signal.signal(sig, interrupt))
-        yield caught
 
 
 def _scale(store: Any, metadata: Any) -> dict:
@@ -374,49 +353,49 @@ def run(args: Any, argv: list[str], tui_type: Any) -> int:
         return 1
     raw = path.with_name(f".{path.name}.{args.run_id}.tmp")
     row = _receipt(args, argv, path, raw)
-    with terminal_signals() as caught:
-        try:
-            identity = {"session_id": args.session_id, "requested_head": args.head, "worktree": args.tree}
-            att = validate_replay_home(**identity)
-            source = os.environ.get("ZETA_REPLAY_SOURCE_HOME")
-            if source:
-                require(not att.home.is_relative_to(Path(source).resolve()), "source home is not a copy")
-            row["attestation"] = {"version": att.version, "run_id": att.run_id,
-                                  "allowed_digest": digest(att.allowed_session_ids), "isolated": True}
-            row["head"].update(start=att.head, start_clean=True, worktree=str(att.worktree))
-            _run_production(att, row, tui_type)
-            row["reason"] = "head"
-            end = validate_replay_home(**identity)
-            require(end == att, "attestation changed during replay")
-            row["head"].update(end=end.head, end_clean=True,
-                               imports=sorted(set(row["head"]["imports"] + _imports())))
-            row["reason"] = "health"
-            _finish_clock(row)
-            validate_header(row, args.head)
-            validate_evidence(row, args.head)
-            row.update(verdict="passed", reason=None)
-        except Interrupted:
-            row["reason"] = "interrupted"
-        except TimeoutError:
-            row["reason"] = "timeout"
-        except Exception:  # noqa: BLE001 - every workload failure must publish
-            # Paths, provider data and transcript text can appear in exceptions.
-            # The closed phase code is the only error information in the receipt.
-            print(f"replay workload failed: {row['reason']}", file=sys.stderr)
+    try:
+        return int(not publish_json_exclusive(
+            path, lambda: _measure(args, row, tui_type), temporary=raw,
+            interrupted_receipt=lambda: _interrupted_receipt(row),
+        ))
+    except OSError as exc:
+        print(f"receipt publication failed: {exc}", file=sys.stderr)
+        return 1
+
+
+def _measure(args: Any, row: dict, tui_type: Any) -> dict:
+    try:
+        identity = {"session_id": args.session_id, "requested_head": args.head, "worktree": args.tree}
+        att = validate_replay_home(**identity)
+        source = os.environ.get("ZETA_REPLAY_SOURCE_HOME")
+        if source:
+            require(not att.home.is_relative_to(Path(source).resolve()), "source home is not a copy")
+        row["attestation"] = {"version": att.version, "run_id": att.run_id,
+                              "allowed_digest": digest(att.allowed_session_ids), "isolated": True}
+        row["head"].update(start=att.head, start_clean=True, worktree=str(att.worktree))
+        _run_production(att, row, tui_type)
+        row["reason"] = "head"
+        end = validate_replay_home(**identity)
+        require(end == att, "attestation changed during replay")
+        row["head"].update(end=end.head, end_clean=True,
+                           imports=sorted(set(row["head"]["imports"] + _imports())))
+        row["reason"] = "health"
         _finish_clock(row)
-        if caught:
-            row.update(verdict="failed", reason="interrupted")
-        try:
-            publish_json_exclusive(path, row, temporary=raw)
-        except Interrupted:
-            if not os.path.lexists(path):
-                row.update(verdict="failed", reason="interrupted")
-                _finish_clock(row)
-                publish_json_exclusive(path, row, temporary=raw)
-        except OSError as exc:
-            print(f"receipt publication failed: {exc}", file=sys.stderr)
-            return 1
-    return int(row["verdict"] != "passed")
+        validate_header(row, args.head)
+        validate_evidence(row, args.head)
+        row.update(verdict="passed", reason=None)
+    except TimeoutError:
+        row["reason"] = "timeout"
+    except Exception:  # noqa: BLE001 - every workload failure must publish
+        # Paths, provider data and transcript text can appear in exceptions.
+        print(f"replay workload failed: {row['reason']}", file=sys.stderr)
+    _finish_clock(row)
+    return row
+
+
+def _interrupted_receipt(row: dict) -> dict:
+    _finish_clock(row)
+    return {**row, "verdict": "failed", "reason": "interrupted"}
 
 
 def _finish_clock(row: dict) -> None:

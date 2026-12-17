@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import importlib
 import json
 import os
 import signal
@@ -23,10 +22,39 @@ HEAD = "a" * 40
 @pytest.fixture
 def modules(monkeypatch):
     monkeypatch.syspath_prepend(str(BENCH))
-    return SimpleNamespace(**{
-        module: importlib.import_module(f"replay_{module}")
-        for module in ("workload", "receipts", "primitives", "receiver")
-    })
+    import replay_primitives
+    import replay_receipts
+    import replay_receiver
+    import replay_workload
+
+    return SimpleNamespace(primitives=replay_primitives, receipts=replay_receipts,
+                           receiver=replay_receiver, workload=replay_workload)
+
+
+def complete_volume():
+    day_ns = 86_400 * 10**9
+    content = dict.fromkeys((
+        "accepted_observations", "new_unique_blob_bytes",
+        "canonical_bytes_known", "canonical_observations_known", "canonical_observations_unknown",
+        "logical_compressed_bytes_known", "compressed_observations_known", "compressed_observations_unknown",
+        "known_wire_bytes", "wire_observations_known", "wire_observations_unknown",
+    ), 0)
+    retained = {component: dict.fromkeys(("start", "end", "peak", "net_change", "peak_excursion"))
+                for component in ("db_bytes", "wal_bytes", "shm_bytes", "journal_bytes", "spool_bytes", "used_bytes")}
+    ranks = {"available": True, "low": 0, "p50": 0, "p95": 0}
+    return {
+        "state": "complete", "window_start_ns": 0, "window_end_ns": 7 * day_ns,
+        "segment_started_ns": 0, "last_sample_ns": 7 * day_ns, "first_fully_covered_hour_ns": 0,
+        "covered_days": 7, "uncovered_days": 0, "covered_hours": 168, "uncovered_hours": 0,
+        "days": [{"day_start_ns": index * day_ns, "covered": True, "covered_hours": 24, "uncovered_hours": 0,
+                  "content": content.copy(), "retained": retained} for index in range(7)],
+        "summary": {
+            **{key: {**ranks, "total": 0} for key in ("accepted_observations", "new_unique_blob_bytes")},
+            **{key: {**ranks, "known_bytes": 0, "known_observations": 0, "unknown_observations": 0}
+               for key in ("canonical_bytes", "logical_compressed_bytes", "wire_bytes")},
+        },
+        "retained": retained, "current_partial": None,
+    }
 
 
 @pytest.fixture
@@ -52,7 +80,7 @@ def evidence(modules, tmp_path):
             start = dict.fromkeys(r.SCALE, sid_index + 1)
             health, retained = modules.receiver.empty_evidence()
             if state == "on":
-                retained["volume_7d"] = {"state": "collecting", "covered_days": 0}
+                retained["volume_7d"] = complete_volume()
                 retained["end"]["db_bytes"] = retained["peak"]["db_bytes"] = retained["net"]["db_bytes"] = 1
                 health["peak"]["queue_depth"] = 1
             row.update(
@@ -122,6 +150,78 @@ def test_invalid_evidence_cannot_qualify(modules, evidence, field, change, messa
         modules.receipts.evaluate(evidence, HEAD)
 
 
+def test_collecting_zero_day_projection_cannot_qualify(modules, evidence):
+    evidence[1]["retained"]["volume_7d"] = {"state": "collecting", "covered_days": 0}
+    with pytest.raises(ValueError, match="volume"):
+        modules.receipts.evaluate(evidence, HEAD)
+
+
+@pytest.mark.parametrize(("field", "value", "error"), [
+    (("state",), "collecting", "incomplete v11 volume coverage"),
+    (("covered_days",), 6, "incomplete v11 volume coverage"),
+    (("days", 0, "covered_hours"), 23, "incomplete v11 volume day coverage"),
+    (("days", 1, "day_start_ns"), 0, "incomplete v11 volume day coverage"),
+    (("days", 0, "content", "extra"), 0, "wrong receipt fields"),
+    (("summary", "wire_bytes", "p95"), True, "invalid v11 volume distribution"),
+])
+def test_complete_projection_cannot_forge_coverage_or_schema(modules, evidence, field, value, error):
+    projection = evidence[1]["retained"]["volume_7d"]
+    *parents, key = field
+    for parent in parents:
+        projection = projection[parent]
+    projection[key] = value
+    with pytest.raises(ValueError, match=error):
+        modules.receipts.evaluate(evidence, HEAD)
+
+
+@pytest.mark.platform
+@pytest.mark.parametrize("artifact", ["receipt", "summary"])
+def test_signal_after_rename_cannot_leave_passing_artifact(modules, evidence, tmp_path, monkeypatch, artifact):
+    work = modules.workload
+    if artifact == "receipt":
+        row = evidence[0]
+        path = Path(row["paths"]["terminal"])
+        args = SimpleNamespace(receipt=[path], output=tmp_path / "summary.json", head=HEAD,
+                               tree=tmp_path, telemetry="off", **{k: row[k] for k in ("run_id", "pair_id", "sample_id", "order", "session_id")})
+        att = SimpleNamespace(version=1, run_id=row["attestation"]["run_id"],
+                              allowed_session_ids=[args.session_id], head=HEAD, worktree=tmp_path, home=tmp_path)
+        monkeypatch.setattr(work, "validate_replay_home", lambda **_kwargs: att)
+        # test-contract: seam supply synthetic completed measurements without a replay
+        monkeypatch.setattr(work, "_run_production", lambda _att, receipt, _tui: receipt.update(row))
+        # test-contract: seam provide the synthetic worktree import list
+        monkeypatch.setattr(work, "_imports", list)
+        def invoke():
+            return work.run(args, [], None)
+    else:
+        path = tmp_path / "summary.json"
+        paths = [Path(row["paths"]["terminal"]) for row in evidence]
+        for source, row in zip(paths, evidence, strict=True):
+            source.write_text(json.dumps(row))
+        def invoke():
+            return modules.receipts.score(paths, path, HEAD)
+
+    real_fsync = os.fsync
+    delivered = False
+
+    def interrupt_directory_sync(fd):
+        nonlocal delivered
+        if not delivered and stat.S_ISDIR(os.fstat(fd).st_mode):
+            delivered = True
+            signal.raise_signal(signal.SIGINT)
+        real_fsync(fd)
+
+    # test-contract: expose the signal cut after rename and before directory sync
+    monkeypatch.setattr(modules.primitives.os, "fsync", interrupt_directory_sync)
+    try:
+        status = invoke()
+    except KeyboardInterrupt:
+        status = 130
+    assert delivered
+    visible = json.loads(path.read_text())["verdict"] if path.exists() else None
+    assert visible == ("failed" if artifact == "receipt" else None)
+    assert status == 1
+
+
 def test_pair_positions_are_executed_in_order(modules, evidence):
     first, second = evidence[:2]
     first["order"], second["order"] = second["order"], first["order"]
@@ -164,37 +264,137 @@ sys.exit(bench.main(['--score-telemetry-pairs', '--head', head, '--output', outp
     assert not source.exists()
 
 
-@pytest.mark.platform
-def test_publication_flush_rename_sync_and_exclusion(modules, tmp_path, monkeypatch):
-    p = modules.primitives
-    final, staging = tmp_path / "out.json", tmp_path / ".out.json.tmp"
-    events = []
-    real_fsync, real_rename = os.fsync, p._rename_exclusive
+_PUBLISH_STEPS = ("dir-open", "encode", "temp-open", "write", "flush", "file-sync", "file-close", "rename", "dir-sync")
 
-    def fsync(fd):
-        events.append(("dir" if stat.S_ISDIR(os.fstat(fd).st_mode) else "file", final.exists()))
-        return real_fsync(fd)
+
+@pytest.mark.platform
+@pytest.mark.parametrize("artifact", ["receipt", "summary"])
+@pytest.mark.parametrize(("case", "cut"), [
+    ("success", None), ("signal", "prepare"), ("restart", None), ("duplicate", None),
+    *((case, cut) for case in ("signal", "failure") for cut in _PUBLISH_STEPS),
+])
+def test_terminal_publication(modules, tmp_path, monkeypatch, artifact, case, cut):
+    p = modules.primitives
+    final, staging = tmp_path / f"{artifact}.json", tmp_path / f".{artifact}.json.tmp"
+    events = []
+    fired = False
+    real_open, real_fdopen, real_sync, real_rename = os.open, os.fdopen, os.fsync, p._rename_exclusive
+    real_dumps = json.dumps
+    old_handler = signal.getsignal(signal.SIGTERM)
+
+    def step(name):
+        nonlocal fired
+        events.append(name)
+        if cut == name and not fired:
+            fired = True
+            if case == "signal":
+                signal.raise_signal(signal.SIGTERM)
+            else:
+                raise OSError(f"injected {name}")
+
+    def encode(*args, **kwargs):
+        step("encode")
+        return real_dumps(*args, **kwargs)
+
+    def open_path(*args, **kwargs):
+        step("temp-open" if kwargs else "dir-open")
+        return real_open(*args, **kwargs)
+
+    def open_file(*args):
+        handle = real_fdopen(*args)
+
+        class File:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_exc):
+                handle.close()
+                step("file-close")
+
+            def write(self, raw):
+                step("write")
+                return handle.write(raw)
+
+            def flush(self):
+                step("flush")
+                return handle.flush()
+
+            def fileno(self):
+                return handle.fileno()
+
+        return File()
+
+    def sync(fd):
+        if not stat.S_ISDIR(os.fstat(fd).st_mode):
+            step("file-sync")
+        elif final.exists():
+            step("dir-sync")
+        else:
+            events.append("withdraw-sync")
+        real_sync(fd)
 
     def rename(*args):
-        assert json.loads(staging.read_text()) == {"verdict": "passed"}
-        assert not final.exists()
-        events.append(("rename", False))
+        step("rename")
         return real_rename(*args)
 
-    monkeypatch.setattr(p.os, "fsync", fsync)
-    # test-contract: durability inspect and restore the actual atomic rename seam
-    monkeypatch.setattr(p, "_rename_exclusive", rename)
-    p.publish_json_exclusive(final, {"verdict": "passed"}, temporary=staging)
-    assert events == [("file", False), ("rename", False), ("dir", True)]
+    def prepare():
+        step("prepare")
+        return {"verdict": "passed"}
+
+    def failed_receipt():
+        events.append("failed-receipt")
+        return {"verdict": "failed", "reason": "interrupted"}
+
+    def publish():
+        return p.publish_json_exclusive(final, prepare, temporary=staging,
+                                        interrupted_receipt=failed_receipt if artifact == "receipt" else None)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(p, "json", SimpleNamespace(dumps=encode))
+        # test-contract: fault injection at the real file/directory operations
+        patch.setattr(p, "os", SimpleNamespace(**{**vars(os), "open": open_path, "fdopen": open_file, "fsync": sync}))
+        # test-contract: durability inject before the exclusive rename syscall
+        patch.setattr(p, "_rename_exclusive", rename)
+        if case == "failure":
+            with pytest.raises(OSError, match=f"injected {cut}"):
+                publish()
+            assert not final.exists()
+            assert ("withdraw-sync" in events) == (cut == "dir-sync")
+        elif case == "signal":
+            assert publish() is False
+            assert fired
+            if cut == "prepare":
+                assert "withdraw-sync" not in events
+                assert events.count("dir-sync") == int(artifact == "receipt")
+            else:
+                first_commit = ["prepare", *_PUBLISH_STEPS]
+                assert events[:len(first_commit) + 1] == [*first_commit, "withdraw-sync"]
+            if artifact == "receipt":
+                assert json.loads(final.read_text()) == {"verdict": "failed", "reason": "interrupted"}
+            else:
+                assert not final.exists()
+        elif case == "restart":
+            staging.write_text('{"verdict":"passed"}')
+            with pytest.raises(FileExistsError):
+                publish()
+            assert not final.exists()
+            assert staging.read_text() == '{"verdict":"passed"}'
+            assert p.publish_json_exclusive(final, prepare) is True
+            assert staging.read_text() == '{"verdict":"passed"}'
+            staging.unlink()
+        elif case == "duplicate":
+            final.write_text('{"verdict":"failed"}')
+            with pytest.raises(FileExistsError):
+                publish()
+            assert final.read_text() == '{"verdict":"failed"}'
+        else:
+            assert publish() is True
+            assert events == ["prepare", *_PUBLISH_STEPS]
+            assert json.loads(final.read_text()) == {"verdict": "passed"}
+            assert final.stat().st_nlink == 1
+            assert stat.S_IMODE(final.stat().st_mode) == 0o600
     assert not staging.exists()
-    assert final.stat().st_nlink == 1
-    assert stat.S_IMODE(final.stat().st_mode) == 0o600
-    # test-contract: durability inspect and restore the actual atomic rename seam
-    monkeypatch.setattr(p, "_rename_exclusive", real_rename)
-    with pytest.raises(FileExistsError):
-        p.publish_json_exclusive(final, {"verdict": "failed"}, temporary=staging)
-    assert json.loads(final.read_text()) == {"verdict": "passed"}
-    assert not staging.exists()
+    assert signal.getsignal(signal.SIGTERM) is old_handler
 
 
 @pytest.mark.parametrize(("exception", "reason"), [(TimeoutError, "timeout"), (RuntimeError, "settings"), (None, "interrupted")])
