@@ -1401,8 +1401,10 @@ stats. An external collector does not expose its own health through zeta.
   - `retained`: global retained-size `start`, `end`, `peak`, `net_change`
     (`end - start`, negative after WAL checkpoint/prune/reclaim), and
     `peak_excursion` (`peak - start`) for `db_bytes`, `wal_bytes`, `shm_bytes`,
-    `journal_bytes`, `spool_bytes`, and `used_bytes`. File-size deltas are
-    retained-size changes, not SQLite/WAL write amplification;
+    `journal_bytes`, `spool_bytes`, and `used_bytes`. Unavailable first or
+    last samples and changes that depend on them are `null`; `peak` is the
+    maximum observed value. File-size deltas are retained-size changes,
+    not SQLite/WAL write amplification;
   - `current_partial`: current partial UTC day counters and global retained-size
     summary with its exact `covered_through_ns` watermark.
 - `capture`: `null` when unavailable or when reading from an older receiver

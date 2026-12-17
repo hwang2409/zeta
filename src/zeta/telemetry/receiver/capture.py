@@ -92,7 +92,6 @@ class _AttemptRecord:
     status: str = "in_flight"
     redacted_hash: str | None = None
     canonical_bytes: int | None = None
-    validated_wire_bytes: int | None = None
 
 
 @dataclass(slots=True, eq=False)
@@ -749,7 +748,7 @@ class CaptureServer:
                 raise CaptureCancelledError("cancelled")
             send_json_frame(conn, FrameType.START, {"chunk_size": MAX_CHUNK_BYTES})
             try:
-                finalized = self._worker.transform(
+                result = self._worker.transform(
                     conn, self._ledger, owner_tag, attempt_id, facts,
                     check_base_active, self._fault_hook, self._force_tx_spill,
                 )
@@ -757,11 +756,12 @@ class CaptureServer:
                 # A broken child cannot keep a named file alive past cleanup.
                 self._record_worker_death(restart_delay=0.1)
                 return
-            if isinstance(finalized, str):
-                terminal_status = finalized
-                if finalized not in ("connection_lost", "cancelled"):
-                    self._send_error(conn, finalized)
+            if isinstance(result, str):
+                terminal_status = result
+                if result not in ("connection_lost", "cancelled"):
+                    self._send_error(conn, result)
                 return
+            finalized, validated_wire_bytes = result
             check_commit()
             if self._fault_hook is not None:
                 self._fault_hook("after_finalize_before_commit", {
@@ -772,14 +772,13 @@ class CaptureServer:
             # Release the redundant uncompressed spool before sole-writer SQLite copy; only compressed_file is pinned.
             self._ledger.purge_file(finalized.redacted_file)
             check_commit()
-            record.validated_wire_bytes = facts.wire_bytes
             obs = content.FinalizedObservation(
                 owner=owner, attempt_id=attempt_id, group_id=facts.group_id, kind=facts.kind,
                 ordinal=facts.attempt_ordinal, redacted_hash=finalized.redacted_hash,
                 canonical_bytes=finalized.canonical_bytes, compressed_bytes=finalized.compressed_bytes,
                 compressed_fd=finalized.compressed_file.fd, safe_facts_json=record.facts_json,
                 representation_version=REPRESENTATION_VERSION,
-                validated_wire_bytes=record.validated_wire_bytes,
+                validated_wire_bytes=validated_wire_bytes,
             )
             self._writer.submit_finalized_sync(
                 obs, spool=finalized.compressed_file, fault_hook=self._fault_hook, check_active=check_commit,

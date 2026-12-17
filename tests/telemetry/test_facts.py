@@ -41,9 +41,9 @@ def test_reconcile_only_missing_suffix(operation, committed_before_ack_loss):
     if committed_before_ack_loss:
         commit(db, home, decision)
     report = replace(opening, record=None, uncertain=facts.Uncertain(1, 1, 2))
-    commit(db, home, report)
+    assert commit(db, home, report) == (None, 0 if committed_before_ack_loss else 1)
     changes = db.total_changes
-    commit(db, home, report)
+    assert commit(db, home, report) == (None, 0)
     assert db.total_changes == changes
     terminal = replace(opening, record=facts.Record(2, 3, facts.OperationOutcome(facts.Kind.MODEL, facts.Result.SUCCESS)))
     commit(db, home, terminal)
@@ -63,7 +63,7 @@ def test_expired_report_does_not_recreate_pruned_operation(operation):
     assert projection.prune(db, 101) == 1
     report = replace(opening, record=None, uncertain=facts.Uncertain(1, 2, 3))
     for _ in range(2):
-        assert commit(db, home, report, cutoff=101) == 'facts_expired_report'
+        assert commit(db, home, report, cutoff=101) == ('facts_expired_report', 0)
     assert iter_operations(home, opening.owner) == []
     assert db.execute('SELECT count(*) FROM fact_generations').fetchone()[0] == 0
 
@@ -72,10 +72,10 @@ def test_typed_duplicate_conflict_leaves_committed_record_unchanged(operation):
     home, db, opening = operation
     commit(db, home, opening)
     decision = replace(opening, record=facts.Record(1, 1, facts.DecisionFact(facts.Decision.RETRY)))
-    commit(db, home, decision)
-    assert commit(db, home, decision) is None
+    assert commit(db, home, decision) == (None, 1)
+    assert commit(db, home, decision) == (None, 0)
     conflict = replace(decision, record=facts.Record(1, 1, facts.DecisionFact(facts.Decision.STALL)))
-    assert commit(db, home, conflict) == 'facts_idempotence_conflict'
+    assert commit(db, home, conflict) == ('facts_idempotence_conflict', 0)
     page, = iter_operations(home, opening.owner)
     assert page['records'][1]['scalar']['trigger'] == 'retry'
     assert page['completeness'] == 'telemetry_loss'

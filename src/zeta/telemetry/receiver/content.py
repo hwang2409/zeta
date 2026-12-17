@@ -272,8 +272,8 @@ class FinalizedObservation:
     compressed_bytes: int
     compressed_fd: int
     safe_facts_json: str
+    validated_wire_bytes: int
     representation_version: int = REPRESENTATION_VERSION
-    validated_wire_bytes: int | None = None
 
     @property
     def key(self) -> tuple[str, str, str, str, int]:
@@ -838,13 +838,8 @@ def insert_finalized(
         parsed_facts = CaptureFacts.from_safe_dict(json.loads(item.safe_facts_json))
     except (ValueError, TypeError, KeyError):
         raise TransformIntegrityError() from None
-    wire_bytes: int | None
-    if item.validated_wire_bytes is not None:
-        if type(item.validated_wire_bytes) is not int or item.validated_wire_bytes != parsed_facts.wire_bytes:
-            raise TransformIntegrityError()
-        wire_bytes = parsed_facts.wire_bytes
-    else:
-        wire_bytes = None
+    if type(item.validated_wire_bytes) is not int or item.validated_wire_bytes != parsed_facts.wire_bytes:
+        raise TransformIntegrityError()
     state = owner_liveness(owner, home)
     if state != "live":
         raise ContentRefused(state)
@@ -931,7 +926,7 @@ def insert_finalized(
                 canonical_bytes=item.canonical_bytes,
                 logical_compressed_bytes=item.compressed_bytes,
                 new_unique_blob_bytes=item.compressed_bytes if newly_stored else 0,
-                wire_bytes=wire_bytes,
+                wire_bytes=parsed_facts.wire_bytes,
             )
             if obs_inserted
             else InsertAccounting(accepted=False, kind=item.kind)

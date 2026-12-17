@@ -1026,6 +1026,16 @@ def test_v11_volume_accounting_matrix(case_id: str, tmp_path: Path, monkeypatch)
             assert ret["used_bytes"] == {
                 "start": 152_768, "end": 112_768, "peak": 432_768, "net_change": -40_000, "peak_excursion": 280_000,
             }
+            # A failed measurement is not a zero or a stale end value.
+            clock[0] += 10**9
+            # test-contract: seam inject a failed retained-size measurement only.
+            monkeypatch.setattr(writer.capacity, "_measurer", lambda _p, _l: None)
+            writer.maintenance_step(clock[0])
+            unavailable = writer.storage_status["volume_7d"]["current_partial"]["retained"]["used_bytes"]
+            assert unavailable["end"] is None
+            assert unavailable["net_change"] is None
+            assert unavailable["peak"] == 432_768
+
             # Global table must have exactly one row for the hour (never duplicated per kind).
             with contextlib.closing(sqlite3.connect(db_path)) as db:
                 assert db.execute("SELECT count(*) FROM hourly_retained_size WHERE hour_ns = ?", (base_day + hour,)).fetchone() == (1,)

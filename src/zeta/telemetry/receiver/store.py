@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import queue
 import sqlite3
@@ -43,6 +44,8 @@ from .capacity import (
 )
 from .paths import MAX_BYTES, RAW_DAYS, ROLLUP_DAYS
 from .projector import EVENT_COLUMNS, SPAN_COLUMNS, root_session_id
+
+log = logging.getLogger(__name__)
 
 SCHEMA_VERSION = 11
 SCALAR_PROJECTION_VERSION = 10
@@ -793,7 +796,7 @@ class Writer:
             self._observe_layout()
             self._update_sql_meta(now_ns)
             snap = self._capacity.sample("control")
-            self._volume.record_sample(self._connection, now_ns, snap)
+            self._record_volume_sample(snap, prune=request.action == "sweep")
 
     def _enqueue(self, item: _Payload, *, wire_bytes: int = 0) -> asyncio.Future:
         loop = asyncio.get_running_loop(); future = loop.create_future()
@@ -885,10 +888,6 @@ class Writer:
                 except (OSError, RuntimeError, ValueError, sqlite3.Error):
                     self._counts.add(Kind.FACT, Outcome.FAILED, Reason.FACTS_INTERNAL_COMMIT_FAILED)
                 self._fact_capacity = self._capacity.snapshot()
-                if self._volume.projection is None:
-                    self._volume.record_sample(self._connection, self._clock_ns(), self._fact_capacity, prune=True)
-                if self._fact_capacity.capacity_state == CapacityState.RECLAIM_STALLED:
-                    self._reclaim_wake.clear()
             except BaseException: self._connection.close(); raise
         except BaseException as exc:  # noqa: BLE001 - start() re-raises it to the lifespan
             self._startup_error = exc; return
@@ -913,8 +912,6 @@ class Writer:
                     self._maintain_content()
                 if not self._stopping.is_set():
                     self._maintain_capacity()
-                if item == () and not self._stopping.is_set():
-                    self._maintain_volume()
         finally:
             try:
                 self._volume.flush_pending(self._connection)
@@ -946,7 +943,7 @@ class Writer:
                 elif isinstance(rows, _SandboxReady):
                     outcome = facts.sandbox_ready(self._connection, self._home)
                     snap = self._capacity.sample("commit")
-                    self._volume.record_sample(self._connection, self._clock_ns(), snap)
+                    self._record_volume_sample(snap)
                 elif isinstance(rows, FactBatch):
                     outcome = self._commit_facts(rows)
                 elif isinstance(rows, (content.Observation, content.Output)):
@@ -962,16 +959,17 @@ class Writer:
 
     def _commit_facts(self, batch: FactBatch) -> str | None:
         now = self._clock_ns()
-        result = facts.commit(self._connection, self._home, batch, now - RAW_DAYS * DAY_NS,
-                              admits_raw=self._capacity.admits_raw)
+        result, inserted = facts.commit(self._connection, self._home, batch, now - RAW_DAYS * DAY_NS,
+                                        admits_raw=self._capacity.admits_raw)
         if result is not None:
             self._counts.add(Kind.FACT, Outcome.DROPPED, Reason(result))
-        else:
+        elif inserted:
+            self._counts.add(Kind.FACT, Outcome.ACCEPTED, Reason.OK, inserted)
             self.committed_sequence = self._connection.execute("SELECT committed_sequence FROM viewer_meta").fetchone()[0]
         self._observe_layout()
         self._update_sql_meta(now)
         snap = self._capacity.sample("commit")
-        self._volume.record_sample(self._connection, now, snap)
+        self._record_volume_sample(snap)
         return result
 
     def _commit_content(self, item: content.Observation | content.Output) -> None:
@@ -987,7 +985,7 @@ class Writer:
         self._observe_layout()
         self._update_sql_meta(now_ns)
         snap = self._capacity.sample("commit")
-        self._volume.record_sample(self._connection, now_ns, snap)
+        self._record_volume_sample(snap)
 
     def _dispatch_finalized(self, task: _FinalizedTask, reply: Callable[[object], None]) -> None:
         finalized, spool, fault_hook, check_active = task
@@ -1021,16 +1019,23 @@ class Writer:
                 outcome = None
         except Exception as exc:  # noqa: BLE001 - preserve non-capacity r17 failure truth past the cut
             outcome = exc
-        snap = self._capacity.sample("commit")
-        with self._step_lock:
-            self._observe_layout()
-            sample_ns = self._clock_ns()
-            self._update_sql_meta(sample_ns)
-            self._volume.record_sample(self._connection, sample_ns, snap)
         try:
+            with self._step_lock:
+                self._observe_layout()
+                self._update_sql_meta(self._clock_ns())
+            snap = self._capacity.sample("commit")
+            self._record_volume_sample(snap)
             reply(outcome)
         finally:
             self._capacity.finish_admitted_finalized(spool.file_id)
+
+    def _record_volume_sample(self, snap: CapacitySnapshot, *, prune: bool = False) -> None:
+        # A failure after the owning transaction commits must not change its receipt
+        # or terminate the writer during an idle maintenance turn.
+        try:
+            self._volume.record_sample(self._connection, self._clock_ns(), snap, prune=prune)
+        except sqlite3.Error:
+            log.exception("telemetry volume sample failed")
 
     def _maintain_content(self) -> None:
         now = self._sweep_clock()
@@ -1075,11 +1080,6 @@ class Writer:
             except (OSError, RuntimeError, ValueError, sqlite3.Error):
                 self._counts.add(Kind.FACT, Outcome.FAILED, Reason.FACTS_INTERNAL_COMMIT_FAILED)
             self._fact_capacity = snap
-
-    def _maintain_volume(self) -> None:
-        with self._step_lock:
-            snap = self._capacity.sample("maintenance")
-            self._volume.record_sample(self._connection, self._clock_ns(), snap, prune=True)
 
     def _maintain_capacity(self) -> None:
         snap = self._capacity.snapshot()
@@ -1257,7 +1257,7 @@ class Writer:
         self.committed_sequence = sequence
         self._observe_layout()
         self._update_sql_meta(self._last_commit_ns)
-        self._capacity.sample("commit")
+        self._record_volume_sample(self._capacity.sample("commit"))
         self._maintenance_step_locked(self._last_commit_ns)
         if self._content_sweep is None:
             self._next_sweep = self._sweep_clock()
@@ -1442,9 +1442,8 @@ class Writer:
 
     def _maintenance_step_locked(self, now_ns: int) -> dict[str, Any]:
         self._observe_layout()
-        volume_ns = self._clock_ns()
         before_snap = self._capacity.sample("reclaim")
-        self._volume.record_sample(self._connection, volume_ns, before_snap, prune=True)
+        self._record_volume_sample(before_snap, prune=True)
         before = before_snap.used_bytes or 0
         age_family, age_rows = self._age_step(now_ns)
         swept_keys, orphans = self._sweep_orphans()
@@ -1462,7 +1461,7 @@ class Writer:
         if stalled or not checkpointed:
             self._capacity.mark_reclaim_stalled()
         after_snap = self._capacity.sample("checkpoint" if checkpointed else "reclaim")
-        self._volume.observe_post_checkpoint(self._connection, volume_ns, after_snap)
+        self._volume.observe_post_checkpoint(self._connection, self._clock_ns(), after_snap)
         after = after_snap.used_bytes
         over = after is None or after > after_snap.max_bytes or after_snap.capacity_state != CapacityState.AVAILABLE
         is_stalled = over and (stalled or not checkpointed or after is None)

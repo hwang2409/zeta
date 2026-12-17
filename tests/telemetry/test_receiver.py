@@ -1064,7 +1064,13 @@ async def test_soft_cap_health_serve_tui_parity_and_old_payload_compat(tmp_path,
             ],
         ),
     ):
-        injected_payload = {**payload, "storage": {**storage, "volume_7d": raw_vol}}
+        # test-contract: seam replace only the writer-published projection; serialize via real /health.
+        with monkeypatch.context() as cached:
+            from zeta.telemetry.receiver.volume import VolumeTracker
+
+            cached.setattr(VolumeTracker, "projection", property(lambda self, value=raw_vol: value))
+            with TestClient(create_app(directory, HOME_ID, max_bytes=cap), base_url="http://127.0.0.1:4323") as client:
+                injected_payload = client.get("/health").json()
         _, proj_storage, _ = receiver_health(injected_payload)
         assert proj_storage is not None
         assert proj_storage["volume_7d"] == expected_vol, label
