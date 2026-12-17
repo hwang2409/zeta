@@ -210,7 +210,6 @@ sdist = {{url = "https://unreachable.invalid/{sdist.name}", hash = "sha256:{sdis
         # test-contract: seam external uv/pip adapter; no public index or host build toolchain in this test.
         monkeypatch.setattr(release, "_run", run)
         if uv_program is not None:
-            # test-contract: stand-in executable only after the fixture native inputs pass validation.
             # test-contract: seam preserve native validation before choosing the runnable adapter.
             validate_bundle = release._bundle
 

@@ -411,6 +411,12 @@ class _Ownership:
         data = slot_bytes(generation, dict(self._diagnostics, intent=intent))
         if generation == 0:
             data += bytes(SLOT)  # leave the second slot invalid, without truncation
+        else:
+            # The format hashes the payload, not the generation header. A
+            # torn overwrite could give an old valid payload a newer generation.
+            # Invalidate only the inactive slot durably before reusing it.
+            write_all(self._lock, bytes(SLOT), target * SLOT)
+            os.fsync(self._lock)
         write_all(self._lock, data, target * SLOT)
         os.fsync(self._lock)
         self._generation, self._active, self._intent = generation, target, intent

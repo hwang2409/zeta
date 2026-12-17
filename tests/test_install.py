@@ -583,8 +583,15 @@ def publish_at(self, intent):
         die()
     if point == 'torn-created' and phase == 'created':
         data = engine.slot_bytes(self._generation + 1, dict(self._diagnostics, intent=intent))
-        os.pwrite(self._lock, data[:80], (1 - self._active) * engine.SLOT)
-        die()
+        output = os.pwrite
+        offset = (1 - self._active) * engine.SLOT
+        def tear(fd, buf, at):
+            if fd == self._lock and bytes(buf) == data:
+                output(fd, buf[:80], offset)
+                os.fsync(fd)
+                die()
+            return output(fd, buf, at)
+        os.pwrite = tear
     publish(self, intent)
     if phase is not None and point == phase:
         die()
@@ -679,7 +686,8 @@ def test_I62_every_slot_byte_boundary():
     states = [None, None, intent, created, dict(created, phase='marked'), None]
     for i in range(2, len(states)):
         previous = engine.slot_bytes(i, diagnostics(states[i - 1]))
-        inactive = engine.slot_bytes(i - 1, diagnostics(states[i - 2]))
+        # A durable invalidation is required before any byte of the new generation.
+        inactive = bytes(engine.SLOT)
         next_ = engine.slot_bytes(i + 1, diagnostics(states[i]))
         old = engine.parse_slot(previous)
         for at in range(engine.SLOT + 1):
@@ -768,9 +776,9 @@ def test_I73_both_initialized_slots_corrupt(host, request_release, role):
 
 def test_production_entrypoint_and_native_runtime(tmp_path):
     """Opt-in local qualification: exact production defaults, no publication."""
-    interpreter = os.environ.get('ZETA_RELEASE_QUALIFY_PYTHON')
+    interpreter = os.environ.get('INSTALLER_QUALIFY_PYTHON')
     if not interpreter:
-        pytest.skip('set ZETA_RELEASE_QUALIFY_PYTHON to a builder Python with pip and packaging')
+        pytest.skip('set INSTALLER_QUALIFY_PYTHON to a builder Python with pip and packaging')
     host = Host(tmp_path)
     out = tmp_path / 'production'
     cli = ROOT / 'scripts/release/build_release.py'
