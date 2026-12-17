@@ -1284,7 +1284,7 @@ integer Unix nanoseconds; ids are lowercase hex strings; absent values are
 `telemetry_status` takes `{}` and returns:
 
 ```json
-{"enabled":true,"receiver":"ready","endpoint":"builtin","last_export":null,"last_export_ns":null,"raw_days":14,"rollup_days":90,"max_bytes":1073741824,"used_bytes":0,"oldest_raw_ns":null,"oldest_rollup_ns":null,"over_cap":false,"health":{"receiver":null,"exporter":null,"storage":null,"capture":null}}
+{"enabled":true,"receiver":"ready","endpoint":"builtin","last_export":null,"last_export_ns":null,"raw_days":14,"rollup_days":90,"max_bytes":1073741824,"used_bytes":0,"oldest_raw_ns":null,"oldest_rollup_ns":null,"over_cap":false,"volume_7d":null,"health":{"receiver":null,"exporter":null,"storage":null,"capture":null}}
 ```
 
 - `enabled`: `[otel].endpoint` is configured and the database exists.
@@ -1308,6 +1308,11 @@ integer Unix nanoseconds; ids are lowercase hex strings; absent values are
   with `capacity_refused` while bounded reclaim and checkpoint reduce usage
   strictly below `low_water_bytes`. Rollups and dedup fingerprints still expire
   by age.
+- `volume_7d`: bounded cached seven-day content volume and global retained-size
+  projection (`telemetry_volume_7d` or `null` when unavailable or reading from
+  an older receiver). Equal to `health.storage.volume_7d` when `health.storage`
+  is present; never computed by querying SQLite or the filesystem on serve or
+  TUI event loops. `telemetry_session_detail` never carries `volume_7d`.
 
 A missing database is not an error here: a home without telemetry returns
 `enabled:false`, `receiver:"stopped"`, and `used_bytes:0`.
@@ -1374,6 +1379,36 @@ stats. An external collector does not expose its own health through zeta.
 - `storage.capacity_warning`: sticky episode warning (`pinned_reader`,
   `schema_or_page_size_change`, `normal_path_overshoot`, `measurement_failed`,
   or `null` when none).
+- `storage.volume_7d`: writer-cached bounded seven-day volume projection
+  (`null` when unavailable). Tracks exact UTC coverage over the seven complete
+  UTC days `[D(now) - 7d, D(now))` plus the current partial UTC day
+  `[D(now), now]` without bridging receiver restarts:
+  - `state`: `complete` only when all seven complete UTC days (all 168 UTC
+    hours) have exact full coverage; otherwise `collecting` with exact
+    `covered_days`, `uncovered_days`, `covered_hours`, and `uncovered_hours`
+    (uncovered days have `content: null` and `retained: null`, never
+    synthesized zeros; event-free covered days report exact zero volume);
+  - `window_start_ns`, `window_end_ns`, `segment_started_ns`, `last_sample_ns`,
+    and nullable `first_fully_covered_hour_ns`;
+  - `days`: up to seven daily UTC rows (`day_start_ns`, `covered`,
+    `covered_hours`, `uncovered_hours`, `content`, `retained`);
+  - `summary`: non-interpolated nearest-rank `low`, `p50` (4th), and `p95`
+    (7th) across the seven covered days for `accepted_observations`,
+    `new_unique_blob_bytes`, `canonical_bytes`, `logical_compressed_bytes`,
+    and `wire_bytes`. A byte family with any unknown observation sets
+    `available: false` and `low`/`p50`/`p95: null` while keeping exact
+    `known_bytes`, `known_observations`, and `unknown_observations`;
+  - `retained`: global retained-size `start`, `end`, `peak`, `net_change`
+    (`end - start`, negative after WAL checkpoint/prune/reclaim), and
+    `peak_excursion` (`peak - start`) for `db_bytes`, `wal_bytes`, `shm_bytes`,
+    `journal_bytes`, `spool_bytes`, and `used_bytes`. Unavailable first or
+    last samples and changes that depend on them are `null`; `peak` is the
+    maximum observed value. File-size deltas are retained-size changes,
+    not SQLite/WAL write amplification;
+  - `current_partial`: current partial UTC day counters and global retained-size
+    summary with its inclusive `covered_through_ns` watermark. `null` when
+    a clock retreat leaves the boundary hour with data or coverage that
+    cannot be split at that watermark. The complete-day window is still reported.
 - `capture`: `null` when unavailable or when reading from an older receiver
   that does not emit capture health. Every unknown or unowned metric is `null`,
   not zero; unknown enum values, out-of-range numbers (`< 0` or `>= 2^63`),

@@ -56,7 +56,7 @@ TELEMETRY_READ_V1 = (
 
 # exact v1 shapes from design-api.md (errors gain G8's agent_name and mcp_* fields)
 STATUS = {"enabled": 0, "receiver": 0, "endpoint": 0, "last_export": 0, "last_export_ns": 0, "raw_days": 0, "rollup_days": 0,
-          "max_bytes": 0, "used_bytes": 0, "oldest_raw_ns": 0, "oldest_rollup_ns": 0, "over_cap": 0, "health": {
+          "max_bytes": 0, "used_bytes": 0, "oldest_raw_ns": 0, "oldest_rollup_ns": 0, "over_cap": 0, "volume_7d": None, "health": {
               "receiver": None, "exporter": None, "storage": {
                   "db_bytes": 0, "wal_bytes": 0, "shm_bytes": 0, "journal_bytes": 0, "spool_bytes": 0,
                   "used_bytes": 0, "peak_bytes": None, "max_bytes": 0, "low_water_bytes": 0, "normal_overshoot_bytes": 0,
@@ -64,6 +64,7 @@ STATUS = {"enabled": 0, "receiver": 0, "endpoint": 0, "last_export": 0, "last_ex
                   "last_commit_ns": None, "last_prune_ns": None, "last_reclaim_ns": None,
                   "episode_started_ns": None, "warning_since_ns": None, "last_measurement_ns": None, "last_checkpoint_ns": None,
                   "orphan_count": None, "cap_state": "within_cap", "capacity_state": None, "capacity_warning": None,
+                  "volume_7d": None,
               },
               "capture": None,
           }}
@@ -335,7 +336,7 @@ def _seed_detail_facts(home: Path, owner, operation: str, *payloads: facts.Scala
                 owner, operation, facts.Anchor("c" * 32, 1, (), 100, 50), 0,
                 facts.Record(index, index, payload),
             )
-            assert fact_projection.commit(db, home, facts.decode(facts.encode(batch)), 0, admits_raw=lambda: True) is None
+            assert fact_projection.commit(db, home, facts.decode(facts.encode(batch)), 0, admits_raw=lambda: True) == (None, 1)
 
 
 @pytest.fixture(scope="module")

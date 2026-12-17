@@ -85,7 +85,7 @@ def _seed_op(home: Path, path: Path, session_id: str, operation_id: str, *payloa
             )
             assert fact_projection.commit(
                 db, home, facts.decode(facts.encode(batch)), 0, admits_raw=lambda: True,
-            ) is None
+            ) == (None, 1)
 
 
 def _paint_rows(app: TUIApp, width: int = 80, height: int = 40) -> list[str]:

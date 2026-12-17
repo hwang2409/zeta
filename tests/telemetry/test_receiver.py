@@ -251,7 +251,7 @@ def test_receiver_start_migrates_a_schema_1_database_and_keeps_its_rows(tmp_path
     assert _sessions(database)["items"][0]["span_count"] == 2
     connection = sqlite3.connect(database)
     try:
-        assert connection.execute("PRAGMA user_version").fetchone()[0] == 10
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == store_module.SCHEMA_VERSION
         assert connection.execute("SELECT schema_version, committed_sequence FROM viewer_meta").fetchone() == (10, 2)
     finally:
         connection.close()
@@ -899,7 +899,215 @@ async def test_soft_cap_health_serve_tui_parity_and_old_payload_compat(tmp_path,
     assert "last checkpoint: 20" in warned_rendered
     assert "last reclaim: 20" in warned_rendered
 
-    # Old receiver payload (missing new slice-2b fields) stays readable via nullable allowlisted fields.
+    # Cached volume_7d (live collecting, injected collecting with boundary noise, and complete with negative net_change)
+    # traverses /health -> allowlist -> serve telemetry_status schema -> real TUI _status_card_lines identically.
+    from tests.support.serve_contract import validate_reply
+
+    assert storage["volume_7d"] is not None
+    assert storage["volume_7d"]["state"] == "collecting"
+    assert allowlisted_storage["volume_7d"] == storage["volume_7d"]
+    assert result["volume_7d"] == storage["volume_7d"]
+    assert result["health"]["storage"]["volume_7d"] == storage["volume_7d"]
+    validate_reply("telemetry_status", {}, reply)
+    assert "volume 7d state: collecting" in rendered
+    assert "amplification" not in rendered.lower()
+
+    day_ns = 86_400 * 10**9
+    d0 = 20_000 * day_ns
+    zero_content = {
+        "accepted_observations": 0, "canonical_bytes_known": 0, "canonical_observations_known": 0,
+        "canonical_observations_unknown": 0, "logical_compressed_bytes_known": 0, "compressed_observations_known": 0,
+        "compressed_observations_unknown": 0, "new_unique_blob_bytes": 0, "known_wire_bytes": 0,
+        "wire_observations_known": 0, "wire_observations_unknown": 0,
+    }
+    zero_comp = {"start": 0, "end": 0, "peak": 0, "net_change": 0, "peak_excursion": 0}
+    complete_retained = {
+        "db_bytes": {"start": 65_536, "end": 49_152, "peak": 98_304, "net_change": -16_384, "peak_excursion": 32_768},
+        "wal_bytes": {"start": 32_768, "end": 0, "peak": 131_072, "net_change": -32_768, "peak_excursion": 98_304},
+        "shm_bytes": {"start": 32_768, "end": 32_768, "peak": 32_768, "net_change": 0, "peak_excursion": 0},
+        "journal_bytes": zero_comp,
+        "spool_bytes": zero_comp,
+        "used_bytes": {"start": 131_072, "end": 81_920, "peak": 262_144, "net_change": -49_152, "peak_excursion": 131_072},
+    }
+    collecting_volume = {
+        "state": "collecting",
+        "window_start_ns": d0,
+        "window_end_ns": d0 + 7 * day_ns,
+        "segment_started_ns": d0 + 5 * day_ns,
+        "last_sample_ns": d0 + 7 * day_ns + 3_600 * 10**9,
+        "first_fully_covered_hour_ns": d0 + 5 * day_ns,
+        "covered_days": 2,
+        "uncovered_days": 5,
+        "covered_hours": 48,
+        "uncovered_hours": 120,
+        "days": [
+            {
+                "day_start_ns": d0 + i * day_ns,
+                "covered": i >= 5,
+                "covered_hours": 24 if i >= 5 else 0,
+                "uncovered_hours": 0 if i >= 5 else 24,
+                "content": zero_content if i >= 5 else None,
+                "retained": complete_retained if i >= 5 else None,
+            }
+            for i in range(7)
+        ],
+        "summary": {
+            "accepted_observations": {"available": False, "total": 0, "low": None, "p50": None, "p95": None},
+            "new_unique_blob_bytes": {"available": False, "total": 0, "low": None, "p50": None, "p95": None},
+            "canonical_bytes": {
+                "available": False, "known_bytes": 0, "known_observations": 0, "unknown_observations": 0,
+                "low": None, "p50": None, "p95": None,
+            },
+            "logical_compressed_bytes": {
+                "available": False, "known_bytes": 0, "known_observations": 0, "unknown_observations": 0,
+                "low": None, "p50": None, "p95": None,
+            },
+            "wire_bytes": {
+                "available": False, "known_bytes": 0, "known_observations": 0, "unknown_observations": 0,
+                "low": None, "p50": None, "p95": None,
+            },
+        },
+        "retained": complete_retained,
+        "current_partial": {
+            "day_start_ns": d0 + 7 * day_ns,
+            "covered_through_ns": d0 + 7 * day_ns + 3_600 * 10**9,
+            "covered_ns": 3_600 * 10**9,
+            "covered_hours": 1,
+            "content": {**zero_content, "accepted_observations": 3, "canonical_bytes_known": 900, "canonical_observations_known": 3},
+            "retained": complete_retained,
+        },
+    }
+    complete_volume = {
+        "state": "complete",
+        "window_start_ns": d0,
+        "window_end_ns": d0 + 7 * day_ns,
+        "segment_started_ns": d0,
+        "last_sample_ns": d0 + 7 * day_ns + 3_600 * 10**9,
+        "first_fully_covered_hour_ns": d0,
+        "covered_days": 7,
+        "uncovered_days": 0,
+        "covered_hours": 168,
+        "uncovered_hours": 0,
+        "days": [
+            {
+                "day_start_ns": d0 + i * day_ns,
+                "covered": True,
+                "covered_hours": 24,
+                "uncovered_hours": 0,
+                "content": {
+                    **zero_content,
+                    "accepted_observations": i + 1,
+                    "canonical_bytes_known": (i + 1) * 100,
+                    "canonical_observations_known": i + 1,
+                    "logical_compressed_bytes_known": (i + 1) * 50,
+                    "compressed_observations_known": i + 1,
+                    "new_unique_blob_bytes": (i + 1) * 40,
+                    "known_wire_bytes": (i + 1) * 80,
+                    "wire_observations_known": i,
+                    "wire_observations_unknown": 1,
+                },
+                "retained": complete_retained,
+            }
+            for i in range(7)
+        ],
+        "summary": {
+            "accepted_observations": {"available": True, "total": 28, "low": 1, "p50": 4, "p95": 7},
+            "new_unique_blob_bytes": {"available": True, "total": 1120, "low": 40, "p50": 160, "p95": 280},
+            "canonical_bytes": {
+                "available": True, "known_bytes": 2800, "known_observations": 28, "unknown_observations": 0,
+                "low": 100, "p50": 400, "p95": 700,
+            },
+            "logical_compressed_bytes": {
+                "available": True, "known_bytes": 1400, "known_observations": 28, "unknown_observations": 0,
+                "low": 50, "p50": 200, "p95": 350,
+            },
+            "wire_bytes": {
+                "available": False, "known_bytes": 2240, "known_observations": 21, "unknown_observations": 7,
+                "low": None, "p50": None, "p95": None,
+            },
+        },
+        "retained": complete_retained,
+        "current_partial": {
+            "day_start_ns": d0 + 7 * day_ns,
+            "covered_through_ns": d0 + 7 * day_ns + 3_600 * 10**9,
+            "covered_ns": 3_600 * 10**9,
+            "covered_hours": 1,
+            "content": zero_content,
+            "retained": complete_retained,
+        },
+    }
+
+    for label, raw_vol, expected_vol, expected_lines in (
+        (
+            "collecting-cached",
+            {**collecting_volume, "unexpected_secret": "must-not-escape"},
+            collecting_volume,
+            [
+                "volume 7d state: collecting (covered 2/7 days, 48/168 hours; uncovered 5 days, 120 hours)",
+                "volume 7d accepted observations: total=0 low=unavailable p50=unavailable p95=unavailable",
+                "volume 7d current partial:",
+                "accepted=3",
+            ],
+        ),
+        (
+            "partial-unavailable",
+            {**collecting_volume, "current_partial": None},
+            {**collecting_volume, "current_partial": None},
+            ["volume 7d current partial: unavailable"],
+        ),
+        (
+            "complete-cached",
+            complete_volume,
+            complete_volume,
+            [
+                "volume 7d state: complete (covered 7/7 days, 168/168 hours; uncovered 0 days, 0 hours)",
+                "volume 7d accepted observations: total=28 low=1 p50=4 p95=7",
+                "volume 7d canonical bytes: known=2800 (28 known, 0 unknown) low=100 p50=400 p95=700",
+                "volume 7d logical compressed bytes: known=1400 (28 known, 0 unknown) low=50 p50=200 p95=350",
+                "volume 7d new unique blob bytes: total=1120 low=40 p50=160 p95=280",
+                "volume 7d wire bytes: known=2240 (21 known, 7 unknown) low=unavailable p50=unavailable p95=unavailable",
+                "volume 7d retained used bytes: start=131072 end=81920 peak=262144 net change=-49152 peak excursion=131072",
+            ],
+        ),
+    ):
+        # test-contract: seam replace only the writer-published projection; serialize via real /health.
+        with monkeypatch.context() as cached:
+            from zeta.telemetry.receiver.volume import VolumeTracker
+
+            cached.setattr(VolumeTracker, "projection", property(lambda self, value=raw_vol: value))
+            with TestClient(create_app(directory, HOME_ID, max_bytes=cap), base_url="http://127.0.0.1:4323") as client:
+                injected_payload = client.get("/health").json()
+        _, proj_storage, _ = receiver_health(injected_payload)
+        assert proj_storage is not None
+        assert proj_storage["volume_7d"] == expected_vol, label
+        assert "unexpected_secret" not in json.dumps(proj_storage)
+
+        # test-contract: seam loopback /health transport only; tests real allowlist, serve schema, and TUI renderer
+        monkeypatch.setattr(process, "running_health", lambda host, port, p=injected_payload: p)
+        async with _serve(tmp_path) as serve:
+            vol_reply = await serve.request(f"vol-{label}", "telemetry_status")
+            detail_reply = await serve.request(f"detail-{label}", "telemetry_session_detail", {"session_id": "a" * 32})
+        validate_reply("telemetry_status", {}, vol_reply)
+        vol_result = vol_reply["result"]
+        assert vol_result["volume_7d"] == expected_vol, label
+        assert vol_result["health"]["storage"]["volume_7d"] == expected_vol, label
+        assert "volume_7d" not in detail_reply.get("result", {})
+
+        vol_status = SlashStatus(
+            session_id="status", provider="codex", model="test", retained_tail=6,
+            tokens_used_this_session=0, tokens_in_current_context=0, compaction_marker_count=0,
+            pending_approvals=(), otel_live={
+                "receiver": "ready", "last_export": None, "last_export_ns": None,
+                "health": vol_result["health"],
+            },
+        )
+        vol_rendered = "\n".join("".join(text for _, text in row) for row in _status_card_lines(vol_status, width=160))
+        for expected_line in expected_lines:
+            assert expected_line in vol_rendered, (label, expected_line)
+        assert "must-not-escape" not in vol_rendered
+        assert "amplification" not in vol_rendered.lower()
+
+    # Old receiver payload (missing new slice-2b/8a fields) stays readable via nullable allowlisted fields.
     old_payload = {
         "home_id": HOME_ID,
         "health": payload["health"],
@@ -918,6 +1126,7 @@ async def test_soft_cap_health_serve_tui_parity_and_old_payload_compat(tmp_path,
     assert old_storage["peak_bytes"] is None
     assert old_storage["journal_bytes"] is None
     assert old_storage["spool_bytes"] is None
+    assert old_storage["volume_7d"] is None
     old_status = SlashStatus(
         session_id="status", provider="codex", model="test", retained_tail=6,
         tokens_used_this_session=0, tokens_in_current_context=0, compaction_marker_count=0,
@@ -929,6 +1138,7 @@ async def test_soft_cap_health_serve_tui_parity_and_old_payload_compat(tmp_path,
     old_rendered = "\n".join("".join(text for _, text in row) for row in _status_card_lines(old_status, width=120))
     assert "capacity state: unavailable" in old_rendered
     assert "capacity warning: unavailable" in old_rendered
+    assert "volume 7d: unavailable" in old_rendered
 
 
 @pytest.mark.platform
