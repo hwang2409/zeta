@@ -14,7 +14,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from ..storage_format import release_later
-from .attempt_output import _birth, _dispatch_fact, _exchange
+from .attempt_output import _FACTS, _birth, _dispatch_fact, _exchange
 from .capture_client import FrameType, encode_frame
 from .capture_sender import sender_for
 from .facts import (
@@ -180,13 +180,28 @@ class OperationHandle:
         while True:
             with self._lock:
                 if not self._pending:
-                    self._scheduled = False
+                    self._end_drain()
                     return
                 item = self._pending.popleft()
-            if isinstance(item, Record):
-                self._write(item)
-            else:
-                self._write_version(*item)
+            try:
+                if isinstance(item, Record):
+                    self._write(item)
+                else:
+                    self._write_version(*item)
+            except BaseException:
+                # The record in flight and every record queued behind it are lost and
+                # counted. A later offer starts a new drain; the receiver records the gap.
+                with self._lock:
+                    dropped = 1 + len(self._pending)
+                    self._pending.clear()
+                    self._end_drain()
+                sender_for(self._home).count('content_invalid', dropped)
+                raise
+
+    def _end_drain(self) -> None:
+        """Called with the producer lock: no offer can see the flag and the lease disagree."""
+        self._scheduled = False
+        _FACTS.release()
 
     def _write_version(self, ordinal: int, offset: int, build: Callable[[], VersionFact]) -> None:
         if self._disabled:

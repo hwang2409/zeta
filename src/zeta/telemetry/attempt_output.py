@@ -46,8 +46,10 @@ CAPTURE_DRAIN_SECONDS = 5.0
 class _Lane:
     """One bounded admission lane on the ordered capture writer.
 
-    Admission never blocks a producer. A lease lasts until the writer has sent
-    the lane's work, so an idle lane has nothing left in this process.
+    Admission never blocks a producer. An output's lease covers its whole
+    lifetime, from open until the writer has sent its terminal. A receipt,
+    fact, or link lease lasts until the writer has sent that work. An idle
+    lane has nothing left in this process.
     """
 
     def __init__(self, capacity: int) -> None:
@@ -112,18 +114,15 @@ def _exchange(home: Path, socket_path: Path | None, frame: bytes, *, tries: int)
     return None if kind is FrameType.COMPLETE else json.loads(result)["reason"]
 
 def _dispatch_fact(drain: Callable[[], None]) -> bool:
-    """Run one operation's queued facts on the writer under one fact-lane lease."""
+    """Run one operation's queued facts on the writer under one fact-lane lease.
+
+    The drain releases the lease in the same critical section that ends it, so a
+    later offer never sees a held lease without a drain.
+    """
     if not _FACTS.admit():
         return False
-
-    def write() -> None:
-        try:
-            drain()
-        finally:
-            _FACTS.release()
-
     try:
-        _WRITER.submit(write)
+        _WRITER.submit(drain)
     except RuntimeError:
         _FACTS.release()
         return False
