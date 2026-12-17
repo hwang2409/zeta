@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import threading
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from types import SimpleNamespace
@@ -9,8 +10,9 @@ from types import SimpleNamespace
 import pytest
 
 from tests.support.fake_backend import FakeBackend
-from tests.support.owned import await_or_fail
+from tests.support.owned import await_or_fail, hang_guard
 from tests.support.serve_contract import check_schema, validate_frame, validate_reply
+from tests.support.server_client import open_serve_tcp
 from tests.test_server import _connect, _request
 from tests.test_server_in_flight_replay import HOLD, GatedBackend
 from zeta.core import session_publication
@@ -275,3 +277,46 @@ async def test_refused_first_attachment_keeps_operation_and_retry_does_not_repla
         control = server.controllers.attached().control
         assert control._active_mcp_bindings == {}
         assert control._active_host_commands.commands == ()
+
+
+async def test_concurrent_create_uses_one_generation_and_does_not_steal_it(tmp_path, monkeypatch):
+    advance(tmp_path, expected_epoch=0, target_epoch=24)
+    features = (FEATURE, "multi_controller", "resume_attach")
+    params = {"operation_id": OPERATION}
+    preparing = threading.Event()
+    release = threading.Event()
+    prepare = ServerRuntime.prepare_operation_settings
+
+    def slow_first(runtime, **kwargs):
+        if not preparing.is_set():
+            preparing.set()
+            assert release.wait(hang_guard(10))
+        return prepare(runtime, **kwargs)
+
+    monkeypatch.setattr(ServerRuntime, "prepare_operation_settings", slow_first)
+    async with _serve(tmp_path, features=features) as (server, call, _):
+        reader, writer = await open_serve_tcp(server)
+        first = asyncio.create_task(call("new_session", params))
+        try:
+            assert await asyncio.to_thread(preparing.wait, hang_guard(10))
+            hello = (await _request(reader, writer, 11, "hello", {
+                "protocol_version": "1.2", "features": list(features),
+            }))[-1]
+            assert FEATURE in hello["result"]["capabilities"]["features"]
+            winner = (await _request(reader, writer, 12, "new_session", params))[-1]["result"]
+            assert winner["duplicate"] is False
+            release.set()
+            refused = await await_or_fail(first, what="losing request settles without taking the owner")
+            assert refused["error"]["code"] == -32014
+        finally:
+            release.set()
+            writer.close()
+            await writer.wait_closed()
+            if not first.done():
+                first.cancel()
+                await asyncio.wait_for(asyncio.gather(first, return_exceptions=True), hang_guard(10))
+        await await_or_fail(server.controllers.wait_closed(winner["session"]["session_id"]), what="winner disconnects")
+        exact = (await call("new_session", params))["result"]
+        assert exact["duplicate"] is True
+        assert exact["session"]["session_id"] == winner["session"]["session_id"]
+        assert len(list((tmp_path / "sessions").glob("*/meta.json"))) == 1
