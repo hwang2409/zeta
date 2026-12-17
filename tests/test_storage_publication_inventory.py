@@ -105,6 +105,8 @@ _RAW_PUBLICATION = {
 _RAW_DELETION = {
     # a removed worktree's receipt, in the repository's git dir
     ("worktrees/__init__.py", "remove", "unlink"),
+    # Private temporary executable alias; not stored session or project data.
+    ("cli/process_name.py", "_name_darwin_process", "unlink"),
     ("accounts/logout.py", "_remove_directory_files", "unlink"),
     ("accounts/publication.py", "atomic_publish", "unlink"),
     # Stale unpublished credential temps only; the canonical file is untouched.
