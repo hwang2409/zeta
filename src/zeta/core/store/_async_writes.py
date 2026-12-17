@@ -79,7 +79,7 @@ class _StoreMutationCommand:
     def apply(self, store: Any) -> Any:
         raise NotImplementedError
 
-    def after_persisted(self) -> None:
+    def after_persisted(self, result: object) -> None:
         pass
 
 
@@ -115,7 +115,7 @@ class _AppendMessageCommand(_StoreMutationCommand):
     def apply(self, store: Any) -> Any:
         return store.append_message(self.message, parent_id=self.parent_id)
 
-    def after_persisted(self) -> None:
+    def after_persisted(self, result: object) -> None:
         if self.callback is not None:
             self.callback()
 
@@ -145,7 +145,7 @@ class _AppendChildRunStartedCommand(_StoreMutationCommand):
             self.run_id, self.parent_run_id, self.name, self.task, self.started_at
         )
 
-    def after_persisted(self) -> None:
+    def after_persisted(self, result: object) -> None:
         if self.callback is not None:
             self.callback()
 
@@ -182,7 +182,7 @@ class _AppendClientDeliveryCommand(_StoreMutationCommand):
             delivery_tool_policy=self.delivery_tool_policy,
         )
 
-    def after_persisted(self) -> None:
+    def after_persisted(self, result: object) -> None:
         if self.callback is not None:
             self.callback()
 
@@ -196,7 +196,7 @@ class _DeliverClientSteeringCommand(_StoreMutationCommand):
     def apply(self, store: Any) -> None:
         store._deliver_client_steering(self.claim, self.require_active)
 
-    def after_persisted(self) -> None:
+    def after_persisted(self, result: object) -> None:
         self.consume()
 
 
@@ -210,7 +210,7 @@ class _DropClientSteeringCommand(_StoreMutationCommand):
         with store._append_lock():
             return store._drop_client_steering_unlocked(self.queued, self.reason)
 
-    def after_persisted(self) -> None:
+    def after_persisted(self, result: object) -> None:
         self.consume()
 
 
@@ -990,7 +990,7 @@ class AsyncDurableWritesMixin:
         with self._mutation_lock:
             delta = execute_mutation(self, command, expected_generation)
         if isinstance(command, _StoreMutationCommand):
-            command.after_persisted()
+            command.after_persisted(delta.result)
         return delta
 
     def _before_committed_mutation(self: ConversationStore) -> None:
@@ -1158,6 +1158,21 @@ class AsyncDurableWritesMixin:
         async with self._async_write_lock:
             return await self._commit_async_unlocked(command, expected_generation)
 
+    async def append_budget_window_event_async(self: ConversationStore, data: dict[str, Any]) -> CommittedDelta[Any]:
+        from ..checkpoints.mutation import (
+            AppendConversationRows,
+            ConversationDedupeKey,
+            ConversationRow,
+        )
+        from ..session_tree_budget import WINDOW_EVENT_KEY, WINDOW_EVENT_ROW
+
+        command = AppendConversationRows(
+            (ConversationRow(WINDOW_EVENT_ROW, data),),
+            ConversationDedupeKey(namespace=WINDOW_EVENT_KEY, id=data["event_id"]),
+        )
+        async with self._async_write_lock:
+            return await self._commit_async_unlocked(command, self.conversation_generation)
+
     async def _before_committed_install(self: ConversationStore) -> None:
         """Test seam after durability and before resident installation."""
 
@@ -1181,7 +1196,7 @@ class AsyncDurableWritesMixin:
             raise outcome.error
         assert outcome.delta is not None
         if isinstance(command, _StoreMutationCommand):
-            command.after_persisted()
+            command.after_persisted(outcome.delta.result)
         return outcome.delta
 
     async def _commit_async_unlocked(

@@ -6,7 +6,7 @@ import fcntl
 import os
 import time
 from collections.abc import Callable, Iterator
-from contextlib import AbstractContextManager, contextmanager, nullcontext
+from contextlib import contextmanager, nullcontext
 
 from ...locking import execution_lock, shape_lock
 from ..session_files import open_session_file
@@ -39,7 +39,6 @@ class ExecutionOwnerStoreMixin:
         wait: bool = True,
         observer: bool = False,
         rank_execution: bool = True,
-        nested_authority: AbstractContextManager[object] | None = None,
         after_shape: Callable[[], None] | None = None,
     ) -> Iterator[bool]:
         """Lock and synchronize the log before exposing resident state."""
@@ -54,7 +53,7 @@ class ExecutionOwnerStoreMixin:
         )
         started = False
         try:
-            with authority, nested_authority or nullcontext():
+            with authority:
                 with shape_lock(), os.fdopen(
                     open_session_file(
                         self.directory_fd, ".lock", os.O_RDWR | os.O_CREAT

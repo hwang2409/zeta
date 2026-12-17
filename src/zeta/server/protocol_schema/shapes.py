@@ -49,6 +49,23 @@ _BUDGET_LIMIT = {"type": "integer", "minimum": 1, "maximum": 2**63 - 1}
 _BUDGET_METRICS = ("requests", "tokens", "provider_turns")
 _BUDGET_SOURCE = {"type": "string", "pattern": "^[A-Za-z0-9_:-]{1,128}$"}
 
+_WINDOW_ID = {"type": "string", "format": "date", "pattern": r"^\d{4}-\d{2}-\d{2}$"}
+_UTC = {"type": "string", "format": "date-time", "pattern": "Z$"}
+_PERCENT = {"type": "integer", "minimum": 1, "maximum": 99}
+_WINDOW_POLICY = {
+    "kind": {"const": "utc_day"},
+    "warning_percents": {"type": "array", "items": _PERCENT, "minItems": 1, "maxItems": 8, "uniqueItems": True,
+                         "description": "Strictly increasing."},
+}
+_WINDOW_EVENT = {
+    "event_id": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "window_id": _WINDOW_ID, "session_tree_budget_window": _ref("SessionTreeBudgetWindow"),
+}
+_WINDOW_SOURCE = {
+    "metric": _enum(*_BUDGET_METRICS), "source_session_id": _BUDGET_SOURCE,
+    "source_kind": _enum("foreground", "background", "notification", "compaction", "memory"),
+}
+
 DEFS: dict[str, dict[str, object]] = {
     "DeliveryToolPolicySummary": {
         **_object({
@@ -72,6 +89,23 @@ DEFS: dict[str, dict[str, object]] = {
         "in_flight": _NONNEGATIVE, "exhausted": {"type": "array", "items": _enum(*_BUDGET_METRICS), "uniqueItems": True},
         "updated_at": {"type": "string", "format": "date-time"},
     }, closed=True),
+    "SessionTreeBudgetWindowPolicy": _object(_WINDOW_POLICY, closed=True),
+    "SessionTreeBudgetWindow": _object({
+        **_WINDOW_POLICY, "root_session_id": _BUDGET_SOURCE, "state": _enum("active", "warning", "exhausted"),
+        "window_id": _WINDOW_ID, "starts_at": _UTC, "ends_at": _UTC, "updated_at": _UTC,
+        "limits": _object(dict.fromkeys(_BUDGET_METRICS, _BUDGET_LIMIT), closed=True),
+        "used": _object(dict.fromkeys(_BUDGET_METRICS, _NONNEGATIVE), closed=True),
+        "remaining": _object(dict.fromkeys(_BUDGET_METRICS, _NONNEGATIVE), closed=True),
+        "in_flight": _NONNEGATIVE, "exhausted": {"type": "array", "items": _enum(*_BUDGET_METRICS), "uniqueItems": True},
+        "next_warning_percent": _nullable(_PERCENT),
+    }, closed=True),
+    "SessionTreeBudgetWindowEvent": {"oneOf": [
+        _object({**_WINDOW_EVENT, **_WINDOW_SOURCE, "transition": {"const": "warning"},
+                 "threshold_percent": _PERCENT}, closed=True),
+        _object({**_WINDOW_EVENT, **_WINDOW_SOURCE, "transition": {"const": "exhausted"}}, closed=True),
+        _object({**_WINDOW_EVENT, "transition": {"const": "renewal"}, "previous_window_id": _WINDOW_ID,
+                 "skipped_windows": _NONNEGATIVE}, closed=True),
+    ]},
     "ToolCall": _object(
         {"id": STRING, "name": STRING, "arguments": OBJECT},
         # arguments_truncated with session_history_fidelity; approval_origin with tool_approval_origin
@@ -280,10 +314,13 @@ _EVENT_FIELDS: dict[str, tuple[dict[str, object], dict[str, object]]] = {
     "agent_end": (_DATA, {}),
     # the frame-size fallback drops data
     "error": ({"error": _object({"code": STRING, "message": STRING})}, {
-        "data": _object(optional={"session_tree_budget": _ref("SessionTreeBudget")}),
+        "data": _object(optional={"session_tree_budget": _ref("SessionTreeBudget"),
+                                  "session_tree_budget_window": _ref("SessionTreeBudgetWindow")}),
     }),
+    "notification_context_associated": ({"data": _ref("NotificationContextAssociation")}, {}),
     "notification_context_claimed": ({"data": _ref("NotificationContextClaim")}, {}),
     "delivery_tool_policy_changed": ({"data": _ref("DeliveryToolPolicySummary")}, {}),
+    "session_tree_budget_window_changed": ({"data": _ref("SessionTreeBudgetWindowEvent")}, {}),
     "session_tree_budget_changed": ({"data": _object({
         "transition": _enum("warning", "exhausted"), "metric": _enum(*_BUDGET_METRICS),
         "source_session_id": _BUDGET_SOURCE,
@@ -397,6 +434,7 @@ ERROR_DATA_FIELDS: dict[str, tuple[dict[str, object], dict[str, object]]] = {
     }, {}),
     "SETTINGS_MALFORMED": ({}, {**_SETUP_COMMON, "reason": {"const": "settings_malformed"}, "action": _COMMAND}),
     "SETTINGS_UNSAFE": ({}, {**_SETUP_COMMON, "reason": {"const": "settings_unsafe"}, "action": _COMMAND}),
+    "NEW_SESSION_OPERATION_IN_PROGRESS": ({"retryable": {"const": True}}, {}),
     "NOTIFICATION_CONTEXT_INVALID": ({"reason": _enum("keys", "work", "correlation_key", "context", "depth", "count", "ttl")}, {}),
     "NOTIFICATION_CONTEXT_TOO_LARGE": ({"limit_bytes": {"const": 16_384}, "bytes": INTEGER}, {}),
     "NOTIFICATION_CONTEXT_WORK_NOT_FOUND": ({"work": _object({"kind": _enum("child_run", "background_task"), "id": STRING})}, {}),
@@ -404,6 +442,10 @@ ERROR_DATA_FIELDS: dict[str, tuple[dict[str, object], dict[str, object]]] = {
     "SESSION_TREE_BUDGET_CONFLICT": (dict.fromkeys(
         ("request_limit", "token_limit", "provider_turn_limit"), _BUDGET_LIMIT,
     ), {}),
+    "SESSION_TREE_BUDGET_WINDOW_CONFLICT": ({
+        "session_tree_budget": _ref("SessionTreeBudgetLimits"),
+        "session_tree_budget_window": _nullable(_ref("SessionTreeBudgetWindowPolicy")),
+    }, {}),
     "PROTOCOL_MISMATCH": ({}, {"requested": True, "supported": STRINGS}),
     "OPERATION_BUSY": ({}, {
         "reason": STRING, "parked": STRINGS, "session_id": STRING,

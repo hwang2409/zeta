@@ -10,13 +10,6 @@ from typing import Any
 
 import pytest
 
-import zeta.core.session as session_module
-import zeta.core.session_files as session_files_module
-import zeta.core.session_links as session_links_module
-import zeta.project_inbox as project_inbox_module
-import zeta.project_inbox_sent.delivery as project_inbox_delivery_module
-import zeta.project_registry as project_registry_module
-import zeta.remote_sync as remote_sync_module
 from tests.support.owned import await_or_fail
 from zeta.attention_forks import create_discussion_fork
 from zeta.attention_records import AttentionStore
@@ -286,26 +279,18 @@ _ROUTES = (
 )
 
 
-def _patch_reference_publication(monkeypatch: pytest.MonkeyPatch, calls: list[int]) -> None:
-    real = session_files_module.reference_publication
+def _patch_reference_publication(monkeypatch: pytest.MonkeyPatch, calls: list[Path]) -> None:
+    real = SessionReferenceGate._admit
 
     @contextmanager
-    def counted(*args: Any, **kwargs: Any) -> Iterator[Any]:
-        calls.append(1)
-        assert len(calls) == 1, "public operation entered reference publication more than once"
-        with real(*args, **kwargs) as authority:
+    def counted(gate: SessionReferenceGate, *args: Any, **kwargs: Any) -> Iterator[Any]:
+        assert gate.home not in calls, "public operation entered the same home more than once"
+        calls.append(gate.home)
+        with real(gate, *args, **kwargs) as authority:
             yield authority
 
-    for module in (
-        session_files_module,
-        session_module,
-        session_links_module,
-        project_inbox_module,
-        project_inbox_delivery_module,
-        project_registry_module,
-        remote_sync_module,
-    ):
-        monkeypatch.setattr(module, "reference_publication", counted)
+    # test-contract: seam count actual shared admissions per home across both entry styles.
+    monkeypatch.setattr(SessionReferenceGate, "_admit", counted)
 
 
 def _published_files(home: Path) -> dict[str, bytes]:
@@ -353,7 +338,8 @@ def test_public_reference_writers_enter_once_refuse_without_partial_publication_
                 match="session reference unavailable",
             ):
                 refused.run()
-        assert len(calls) == 1
+        assert calls[-1] == refused.home
+        assert len(calls) == (2 if name in {"local-publish", "local-pull"} else 1)
         assert _published_files(refused.home) == before, f"{name} published after refusal"
     finally:
         refused.close()
@@ -364,7 +350,8 @@ def test_public_reference_writers_enter_once_refuse_without_partial_publication_
         with monkeypatch.context() as patch:
             _patch_reference_publication(patch, calls)
             success.run()
-        assert len(calls) == 1, f"{name} entered reference publication {len(calls)} times"
+        assert calls[-1] == success.home
+        assert len(calls) == (2 if name in {"local-publish", "local-pull"} else 1)
     finally:
         success.close()
 

@@ -1005,6 +1005,7 @@ async def test_inactive_owner_preserves_authority_until_session_exists(tmp_path:
         await asyncio.to_thread(lease.close)
 
 
+@pytest.mark.platform
 @pytest.mark.asyncio
 async def test_started_owner_guards_public_loop_session_open(tmp_path: Path, monkeypatch) -> None:
     home = tmp_path / "home"
@@ -1033,7 +1034,7 @@ async def test_started_owner_guards_public_loop_session_open(tmp_path: Path, mon
         await asyncio.wait_for(asyncio.to_thread(entered.wait, 10), 10)
         with pytest.raises(
             RuntimeError,
-            match="retention lock requested on an asyncio event-loop thread; use asyncio.to_thread",
+            match="lock requested on an asyncio event-loop thread",
         ):
             manager.open(session_id)
     finally:

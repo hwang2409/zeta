@@ -6,6 +6,9 @@ from pathlib import Path
 # Direct durability callbacks are permitted only behind a gated writer, for
 # immutable payloads, or for an intrinsic append format.
 _DURABILITY_CALLBACKS = {
+    ("core/session.py", "create", "atomic_publish_file"),  # private operation staging
+    ("core/session_operation/transaction.py", "finalize", "atomic_publish_file"),  # under stripe and generation pin, gated for v1/v2
+    # Both ledger versions publish through this root-scoped, epoch-gated flock.
     ("core/session_tree_budget/__init__.py", "_publish", "atomic_publish_file"),
     ("core/transcript_recovery/__init__.py", "_abandon_recovery", "write_json_file"),
     ("core/transcript_recovery/__init__.py", "reconcile_pending", "write_json_file"),

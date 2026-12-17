@@ -26,7 +26,7 @@ from typing import Any, Final, Self
 from ._unix_permissions import Absent, private_dir
 from .locking import format_lock, open_created, shape_lock
 
-WRITER_EPOCH: Final = 16
+WRITER_EPOCH: Final = 17
 P06_FEATURE_EPOCH: Final = 6
 CHILD_QUESTION_STATES: Final = frozenset({"pending", "answered", "withdrawn"})
 
@@ -53,7 +53,10 @@ class StorageFeature(StrEnum):
     DELIVERY_TOOL_POLICY_CHILD = "delivery_tool_policy_child"
     DELIVERY_TOOL_POLICY_ACCEPTANCE = "delivery_tool_policy_acceptance"
     STAGED_NOTIFICATION_CONTEXT = "staged_notification_context"
+    NOTIFICATION_CONTEXT_TERMINAL_ASSOCIATION = "notification_context_terminal_association"
     NOTIFICATION_CONTEXT = "notification_context"
+    IDEMPOTENT_NEW_SESSION = "idempotent_new_session"
+    SESSION_TREE_BUDGET_WINDOWS = "session_tree_budget_windows"
     GOOGLE_ACCOUNT = "google_account"  # stored google entries stay readable; no writer
 
 
@@ -76,6 +79,9 @@ FEATURE_EPOCHS: Final[dict[StorageFeature, int]] = {
     StorageFeature.DELIVERY_TOOL_POLICY_DEFERRED: 16,
     StorageFeature.NOTIFICATION_CONTEXT: 16,
     StorageFeature.STAGED_NOTIFICATION_CONTEXT: 16,
+    StorageFeature.NOTIFICATION_CONTEXT_TERMINAL_ASSOCIATION: 17,
+    StorageFeature.IDEMPOTENT_NEW_SESSION: 17,
+    StorageFeature.SESSION_TREE_BUDGET_WINDOWS: 17,
     StorageFeature.DELIVERY_TOOL_POLICY_CHILD: 16,  # child resume lower bound and non-replayable approvals
     StorageFeature.CHILD_QUESTION_HOLD: 13,
     StorageFeature.PROVIDER_RECOVERY: 13,
@@ -181,7 +187,26 @@ ACCEPTED_KEY_SETS: Final[dict[str, frozenset[str]]] = {
     "hook_config": frozenset({"hook"}),
     "hook_record": frozenset({"event", "command", "timeout_seconds", "tools", "on_error"}),
     "notification_context_registered": frozenset({
-        "version", "work", "correlation_key", "context", "ttl_seconds", "registered_at", "expires_at",
+        "version", "work", "correlation_key", "context", "ttl_seconds", "registered_at", "expires_at", "terminal_source",
+    }),
+    "zeta.session_tree_budget_windows_v1": frozenset({
+        "version", "root_session_id", "config", "current_window_id", "windows",
+        "in_flight_attempts", "outbox",
+    }),
+    "zeta.new_session_operation_v1": frozenset({
+        "version", "operation_digest", "request_identity_digest", "initial_settings",
+        "initial_settings_state",
+    }),
+    "zeta.session_tree_budget_window_event_v1": frozenset({
+        "transition", "event_id", "window_id", "session_tree_budget_window", "metric", "threshold_percent",
+        "source_session_id", "source_kind", "previous_window_id", "skipped_windows",
+    }),
+    "zeta.new_session_operation_v2": frozenset({
+        "version", "operation_digest", "request_identity_digest", "initial_settings",
+        "initial_settings_state",
+    }),
+    "zeta.new_session_operation_initial_settings_v2": frozenset({
+        "provider", "model", "cwd", "approval_mode", "session_tree_budget", "session_tree_budget_window",
     }),
     "zeta.notification_context_v1": frozenset({"version", "matches"}),
     "notification_context_match": frozenset({

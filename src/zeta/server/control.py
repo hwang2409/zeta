@@ -88,7 +88,7 @@ class ServeControl:
         self.in_flight = InFlightReply()
         self.foreground_event_publisher = foreground_event_publisher
         self._turn_generation = 0
-        self._abort_claim: tuple[int, asyncio.Task[dict[str, object]]] | None = None
+        self._turn_deliveries: frozenset[str] = frozenset()
         self._turn_task: asyncio.Task[None] | None = None
         # The scheduled notification turn; a send may preempt it before it starts.
         self._notification_task: asyncio.Task[None] | None = None
@@ -106,6 +106,7 @@ class ServeControl:
         self._no_state_change = asyncio.Event()
         self._no_state_change.set()
         self._session_swap_active = False
+        self._announced_associations: set[tuple[str, str]] = set()
         self._binding_transitions = 0
         self._binding_clear_task: asyncio.Task[None] | None = None
         self._session_swap_id: str | None = None
@@ -142,6 +143,21 @@ class ServeControl:
             is_closing=lambda: self.server.controllers.is_closing(self),
             grant_published=self._publish_session_grant,
         )
+        self._turn_abort = abort_scope.TurnAbort(
+            session_id=lambda: self.runtime.session_id,
+            loop=lambda: self.runtime.loop,
+            terminate_approvals=lambda **kwargs: self._terminate_pending_approvals(
+                reason="turn_canceled", **kwargs
+            ),
+            mark_canceled=self._mark_turn_canceled,
+            # a wake still at the start gate has nothing to keep; cancel it, as
+            # waiting for it would hold this request's gate forever.
+            cancel_task=lambda task: not any(
+                isinstance(key, str) for key in self._approvals.active_keys()
+            )
+            or (task is self._notification_task and not self._wake_admitted),
+            notify=lambda *args: self._notify(*args),
+        )
 
     def start_turn(
         self,
@@ -151,6 +167,7 @@ class ServeControl:
         origin: MessageOrigin = MessageOrigin.USER,
         persist_user_message: bool = True,
         allow_assistant_reset: bool = True,
+        deliveries: frozenset[str] = frozenset(),
     ) -> None:
         host_commands = self._active_host_commands
         loop = self.runtime.loop
@@ -163,8 +180,7 @@ class ServeControl:
             loop.cancel_scheduled_notification_turn()
             if notification_task is not None and not notification_task.done():
                 notification_task.cancel()
-        self._turn_generation += 1
-        self._abort_claim = None
+        self._begin_generation(deliveries)
         self._turn_task = asyncio.create_task(
             self._run_turn(
                 text,
@@ -181,6 +197,12 @@ class ServeControl:
         session_id = self.runtime.session_id
         if connections is not None and session_id is not None:
             connections.close_deferred_replay_when_done(session_id, self._turn_task)
+
+    def _begin_generation(self, deliveries: frozenset[str] = frozenset()) -> None:
+        # The only increment per turn start: delivery.py predicts generation + 1.
+        self._turn_generation += 1
+        self._turn_abort.reset()
+        self._turn_deliveries = deliveries
 
     def unhealthy(self) -> bool:
         return self._approvals.state.health is not None
@@ -750,8 +772,7 @@ class ServeControl:
             host_commands = self._active_host_commands
             if self.runtime.state is not None:
                 self.runtime.state.tool_started()
-            self._turn_generation += 1
-            self._abort_claim = None
+            self._begin_generation()
             self._turn_task = asyncio.create_task(
                 self._resume_tool(batch, host_commands, turn_id=uuid.uuid4().hex)
             )
@@ -799,57 +820,24 @@ class ServeControl:
         return self._approvals.settle_rule_allow(request_id)
 
     async def abort(
-        self, scope: abort_scope.AbortScope = "session", *, use: SessionUse | None = None
+        self,
+        scope: abort_scope.AbortScope = "session",
+        *,
+        expected_delivery_id: str | None = None,
+        use: SessionUse | None = None,
     ) -> dict[str, object]:
-        generation = self._turn_generation
-        claim = self._abort_claim
-        if claim is not None and claim[0] == generation:
-            return await asyncio.shield(claim[1])
-        turn_task = self._turn_task
-        if turn_task is None or turn_task.done():
-            return {"aborted": False}
-        completion = asyncio.create_task(self._abort_turn(turn_task, scope))
-        self._abort_claim = (generation, completion)
-        if use is not None:
-            use.transfer_to(completion)
-        return await asyncio.shield(completion)
-
-    async def _abort_turn(
-        self, turn_task: asyncio.Task[None], scope: abort_scope.AbortScope
-    ) -> dict[str, object]:
-        session_id = self.runtime.session_id
-        outcome = (
-            TurnOutcome.FOREGROUND_CANCELED
-            if scope == "foreground"
-            else TurnOutcome.SESSION_CANCELED
+        return await self._turn_abort.abort(
+            self._turn_generation,
+            self._turn_task,
+            scope,
+            owned=None
+            if expected_delivery_id is None
+            else expected_delivery_id in self._turn_deliveries,
+            use=use,
         )
-        def mark_canceled() -> None:
-            if turn_task is not None and not turn_task.done():
-                self._turn_cancel_outcome = outcome
 
-        aborted = await abort_scope.abort_active_turn(
-            turn_task,
-            scope=scope,
-            loop=self.runtime.loop,
-            terminate_approvals=functools.partial(
-                self._terminate_pending_approvals, reason="turn_canceled"
-            ),
-            before_cancel=mark_canceled,
-            # a wake still at the start gate has nothing to keep; cancel it, as
-            # waiting for it would hold this request's gate forever.
-            cancel_task=not any(
-                isinstance(key, str) for key in self._approvals.active_keys()
-            )
-            or (turn_task is self._notification_task and not self._wake_admitted),
-        )
-        if aborted:
-            await self._notify(
-                event_contract.AUXILIARY_WIRE_EVENTS[
-                    event_contract.AuxiliaryEvent.TURN_ABORTED
-                ],
-                session_id,
-            )
-        return {"aborted": aborted}
+    def _mark_turn_canceled(self, outcome: TurnOutcome) -> None:
+        self._turn_cancel_outcome = outcome
 
     async def _run_turn(
         self,
@@ -955,8 +943,7 @@ class ServeControl:
         ) or not loop.schedule_notification_turn():
             return
         self._notification_turn_started = False
-        self._turn_generation += 1
-        self._abort_claim = None
+        self._begin_generation()
         self._turn_cancel_outcome = None
         self._turn_task = self._notification_task = asyncio.create_task(
             self._run_notification_turn(
@@ -1185,11 +1172,22 @@ class ServeControl:
             and state.session_id == session_id
         )
         kind = event.type
-        if kind is StreamEventType.NOTIFICATION_CONTEXT_CLAIMED:
-            await self._notify(
-                EventDescriptor.NOTIFICATION_CONTEXT_CLAIMED, session_id,
-                data=event.data, replay_row=RowFacts(seq=event.row_seq),
-            )
+        if kind is StreamEventType.NOTIFICATION_CONTEXT_ASSOCIATED:
+            if session_id is not None and (data := self._new_associations(session_id, event.data)):
+                from ..core.store.notification_context import claim_projection
+
+                row = RowFacts(seq=event.row_seq)
+                # Admit both projections before waiting for either writer.
+                claim = self._admit_event(
+                    EventDescriptor.NOTIFICATION_CONTEXT_CLAIMED, session_id,
+                    data=claim_projection(data), replay_row=row,
+                )
+                association = self._admit_event(
+                    EventDescriptor.NOTIFICATION_CONTEXT_ASSOCIATED, session_id,
+                    data=data, replay_row=row,
+                )
+                await claim.delivered()
+                await association.delivered()
             return
         if kind is StreamEventType.DELIVERY_TOOL_POLICY_CHANGED:
             return  # Delivery admission owns publication with the committed row sequence.
@@ -1431,6 +1429,22 @@ class ServeControl:
         if admitted:
             return True
         return await self._admit_event(event, session_id, feature_fields=feature_fields, **fields).delivered()
+
+    def _new_associations(self, session_id: str, data: dict) -> dict | None:
+        items = []
+        for item in data["items"]:
+            key = (session_id, item["source"]["notification_id"])
+            if key not in self._announced_associations:
+                self._announced_associations.add(key)
+                items.append(item)
+        return {"items": items} if items else None
+
+    def publish_terminal_association(self, session_id: str, data: dict, seq: int) -> None:
+        if fresh := self._new_associations(session_id, data):
+            self._admit_event(
+                EventDescriptor.NOTIFICATION_CONTEXT_ASSOCIATED, session_id,
+                wait_for_write=False, data=fresh, replay_row=RowFacts(seq=seq),
+            )
 
     def _admit_event(
         self, event: EventDescriptor, session_id: str | None, *, wait_for_write: bool = True,

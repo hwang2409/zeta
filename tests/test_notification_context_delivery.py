@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+from pathlib import Path
 
 import pytest
 from rich.console import Console
@@ -26,7 +27,11 @@ from zeta.core.context import ContextAssembler
 from zeta.core.session_tree_budget import BudgetLimits, BudgetSource, SessionTreeBudget
 from zeta.core.store import ConversationStore
 from zeta.core.store._step_delivery import NotificationInput
-from zeta.core.store.notification_context import RegistrationRefusal, claimed_event
+from zeta.core.store.notification_context import (
+    RegistrationRefusal,
+    association_event,
+    claimed_event,
+)
 from zeta.protocol.types import (
     Message,
     MessageOrigin,
@@ -39,10 +44,10 @@ from zeta.protocol.types import (
 from zeta.providers.completion import owned_completion
 from zeta.runtime.loop import AgentLoop
 from zeta.skills import SkillCatalog
-from zeta.storage_format import advance
+from zeta.storage_format import StorageFormatError, advance, open_writer
 from zeta.tui.checkpoints import HistoryEntryRenderer
 from zeta.tui.render import render_event
-from zeta.tui.transcript.root_history_source import project_entry
+from zeta.tui.transcript.root_history_source import RootTUIHistorySource, project_entry
 
 
 async def _notice(store, task=TASK, command="true"):
@@ -56,7 +61,7 @@ async def _stage(store, budget=None, counter=None):
 @pytest.mark.platform
 @pytest.mark.asyncio
 async def test_selector_charges_exact_context_and_skips_oversize(tmp_path):
-    store = await _new_store(tmp_path)
+    store = await _new_store(tmp_path, epoch=16)
     try:
         other = "task-000000000002"
         _task_catalog(store, [TASK])
@@ -92,7 +97,7 @@ async def test_selector_charges_exact_context_and_skips_oversize(tmp_path):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("reverse", [False, True])
 async def test_exact_mixed_claim_survives_retry_restart_and_renders(tmp_path, reverse):
-    store = await _new_store(tmp_path)
+    store = await _new_store(tmp_path, epoch=17)
     try:
         anchor = await store.append_message_async(with_message_origin(Message(MessageRole.USER, [TextContent("before notification")]), MessageOrigin.USER))
         _task_catalog(store, [TASK])
@@ -115,9 +120,10 @@ async def test_exact_mixed_claim_survives_retry_restart_and_renders(tmp_path, re
         assert claim.staged.notification_ids == ((task_notice.id, unrelated.id, child_notice.id) if reverse else
                                                   (unrelated.id, child_notice.id, task_notice.id))
         first, second = [work, _params()["work"]][::(-1 if reverse else 1)]
+        sources = [task_notice.id, child_notice.id] if reverse else [child_notice.id, task_notice.id]
         assert event.data == {"items": [
-            {"correlation_key": "host-event", "work": first},
-            {"correlation_key": "host-event", "work": second},
+            {"correlation_key": "host-event", "work": work, "source": {"notification_id": source}}
+            for work, source in zip((first, second), sources, strict=True)
         ]}
         message = claim.staged.notification_message
         block = message.content[0]
@@ -139,8 +145,9 @@ async def test_exact_mixed_claim_survives_retry_restart_and_renders(tmp_path, re
             (), presenter=None, print_unit=lambda unit, **_: rendered.append(unit),
             print_user=lambda _: None, print_system=lambda _: None, provider=None, offer_retry=False,
         )
-        replay.render(project_entry(entry))
-        replay.render(project_entry(entry))
+        page = await RootTUIHistorySource(store).page()
+        (unit,) = [unit for unit in page.units if unit.entry_id == f"{entry.id}:notification_context_associated"]
+        replay.render(unit.value)
         assert rendered == [render_event(event)]
         assert rendered[0].plain.endswith(" · 1 more")
         assert "private" not in rendered[0].plain
@@ -165,8 +172,30 @@ async def test_exact_mixed_claim_survives_retry_restart_and_renders(tmp_path, re
 
 @pytest.mark.platform
 @pytest.mark.asyncio
+async def test_registration_and_pending_notice_survive_epoch_17_advance(tmp_path: Path):
+    store = await _new_store(tmp_path, epoch=16)
+    try:
+        _task_catalog(store, [TASK])
+        await _register(store)
+        notice = await _notice(store)
+    finally:
+        await asyncio.to_thread(store.close)
+    await asyncio.to_thread(advance, tmp_path, expected_epoch=16, target_epoch=17)
+    reopened = await asyncio.to_thread(ConversationStore, tmp_path / "sessions", session_id="root")
+    try:
+        staged = await _stage(reopened)
+        assert staged.notification_ids == (notice.id,)
+        assert claimed_event(staged.notification_message) is not None
+    finally:
+        await asyncio.to_thread(reopened.close)
+    with pytest.raises(StorageFormatError, match="newer than writer capability 16"):
+        await asyncio.to_thread(open_writer, tmp_path, capability=16)
+
+
+@pytest.mark.platform
+@pytest.mark.asyncio
 async def test_serve_claim_precedes_refresh_and_is_negotiated(tmp_path, monkeypatch):
-    await asyncio.to_thread(advance, tmp_path, expected_epoch=0)
+    await asyncio.to_thread(advance, tmp_path, expected_epoch=0, target_epoch=16)
     backend = FakeBackend([ScriptedTurn(content=[TextContent("done")])])
     server = replay_server(tmp_path, "unix", lambda provider, model, home: (backend, model or "offline"))
     await server.start()
@@ -265,7 +294,7 @@ async def _collect_notification_wake(loop, events):
 
 
 def _claim_events(events):
-    return [event for event in events if event.type is StreamEventType.NOTIFICATION_CONTEXT_CLAIMED]
+    return [event for event in events if event.type is StreamEventType.NOTIFICATION_CONTEXT_ASSOCIATED]
 
 
 def _claim_rows(store):
@@ -279,7 +308,7 @@ def _claim_rows(store):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("cut", ["before-stage", "after-stage", "after-event", "after-ack"])
 async def test_notification_wake_restart_matrix(tmp_path, monkeypatch, cut):
-    store = await _new_store(tmp_path)
+    store = await _new_store(tmp_path, epoch=16)
     backend = FakeBackend([ScriptedTurn(content=[TextContent("first wake")])])
     loop = AgentLoop(backend, store, skill_catalog=SkillCatalog.empty(), skip_mcp_mount=True)
     entered, release = asyncio.Event(), asyncio.Event()
@@ -363,7 +392,7 @@ async def test_notification_wake_restart_matrix(tmp_path, monkeypatch, cut):
         else:
             (event,) = _claim_events(recovered)
             message = project_entry(store.entry(source)).message
-            assert (event.row_seq, event.data) == (source.seq, claimed_event(message))
+            assert (event.row_seq, event.data) == (source.seq, association_event(message))
             assert [item for messages, _ in reopened_backend.calls for item in messages if claimed_event(item)] == [message, message]
             assert sum(event.type is StreamEventType.RETRY for event in recovered) == 1
         assert not store.agent_notifications()
@@ -381,7 +410,7 @@ async def test_notification_wake_restart_matrix(tmp_path, monkeypatch, cut):
 @pytest.mark.platform
 @pytest.mark.asyncio
 async def test_full_request_schema_deferral_keeps_frozen_claim(tmp_path, monkeypatch):
-    store = await _new_store(tmp_path)
+    store = await _new_store(tmp_path, epoch=16)
     backend = FakeBackend([ScriptedTurn(content=[TextContent("recovered")])])
     loop = AgentLoop(backend, store, skill_catalog=SkillCatalog.empty(), skip_mcp_mount=True, token_budget=2000)
     try:
@@ -398,7 +427,7 @@ async def test_full_request_schema_deferral_keeps_frozen_claim(tmp_path, monkeyp
         (event,) = _claim_events(refused)
         staged = await _stage(store)
         assert staged.notification_ids == (notice.id,)
-        assert (event.row_seq, event.data) == (staged.notification_source[1], claimed_event(staged.notification_message))
+        assert (event.row_seq, event.data) == (staged.notification_source[1], association_event(staged.notification_message))
         assert await _register(store, correlation_key="different") == RegistrationRefusal("work_retired")
         with monkeypatch.context() as patch:
             # test-contract: seam change only the schema to test reuse of the same stage.
@@ -416,7 +445,7 @@ async def test_full_request_schema_deferral_keeps_frozen_claim(tmp_path, monkeyp
 @pytest.mark.platform
 @pytest.mark.asyncio
 async def test_zeta_510_refusal_keeps_frozen_claim(tmp_path):
-    store = await _new_store(tmp_path)
+    store = await _new_store(tmp_path, epoch=16)
     backend = FakeBackend([])
     budget = SessionTreeBudget(tmp_path, store.session_id, "a" * 32)
     loop = AgentLoop(
@@ -435,7 +464,7 @@ async def test_zeta_510_refusal_keeps_frozen_claim(tmp_path):
         (event,) = _claim_events(events)
         assert staged.notification_ids == (notice.id,)
         assert event.row_seq == staged.notification_source[1]
-        assert event.data == claimed_event(staged.notification_message)
+        assert event.data == association_event(staged.notification_message)
         await await_or_fail(_collect_notification_wake(loop, events), what="second exhausted wake")
         assert [e.error.code for e in events if e.type is StreamEventType.ERROR].count("session_tree_budget_exhausted") == 2
         assert _claim_events(events) == [event]
@@ -451,7 +480,7 @@ async def test_zeta_510_refusal_keeps_frozen_claim(tmp_path):
 @pytest.mark.platform
 @pytest.mark.asyncio
 async def test_notification_during_mcp_is_claimed_by_next_wake(tmp_path, monkeypatch):
-    store = await _new_store(tmp_path)
+    store = await _new_store(tmp_path, epoch=16)
     backend = FakeBackend([ScriptedTurn(content=[TextContent("first")]), ScriptedTurn(content=[TextContent("second")])])
     loop = AgentLoop(backend, store, skill_catalog=SkillCatalog.empty(), skip_mcp_mount=True)
     late = "task-000000000002"
@@ -470,11 +499,14 @@ async def test_notification_during_mcp_is_claimed_by_next_wake(tmp_path, monkeyp
             patches.setattr(loop, "_ensure_mcp_servers", setup)
             await await_or_fail(_collect_notification_wake(loop, events), what="first wake with MCP setup")
         assert [e.data["items"][0]["correlation_key"] for e in _claim_events(events)] == ["first"]
-        assert [row.data["task_id"] for row in store.agent_notifications()] == [late]
+        (pending,) = store.agent_notifications()
+        assert pending.data["task_id"] == late
+        late_id = pending.id
         await await_or_fail(_collect_notification_wake(loop, events), what="wake for the durable MCP-time notification")
         first, second = _claim_events(events)
         assert first.row_seq < second.row_seq
-        assert second.data == {"items": [{"correlation_key": "second", "work": late_work}]}
+        assert second.data == {"items": [{"correlation_key": "second", "work": late_work,
+                                           "source": {"notification_id": late_id}}]}
         assert store.agent_notifications() == []
     finally:
         await loop.close()

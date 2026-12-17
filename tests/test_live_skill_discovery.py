@@ -520,7 +520,7 @@ async def test_touch_adopts_metadata_without_reverting_live_prompt(
     _install_live_skill(home)
     await loop.refresh_live_config()
 
-    other = SessionManager(home).open(loop.session_metadata.session_id)
+    other = (await asyncio.to_thread(SessionManager(home).open, loop.session_metadata.session_id))
     try:
         await asyncio.to_thread(
             lambda: SessionManager(home).record_override(
@@ -624,7 +624,7 @@ async def test_concurrent_resume_keeps_live_prompt_components_with_live_config(
         )
     )
     _install_live_skill(home, "first", "first description")
-    second = manager.open(first.metadata.session_id)
+    second = (await asyncio.to_thread(manager.open, first.metadata.session_id))
     resumed = await asyncio.to_thread(
         lambda: resume_prompt(
             second.metadata,
@@ -758,7 +758,7 @@ async def test_resume_replaces_live_skill_index_and_refreshes_memory(
     await loop.close()
     opened.store.close()
 
-    resumed = manager.open(opened.metadata.session_id)
+    resumed = (await asyncio.to_thread(manager.open, opened.metadata.session_id))
     try:
         result = await asyncio.to_thread(
             lambda: resume_prompt(

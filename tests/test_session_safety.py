@@ -15,6 +15,7 @@ from threading import Event
 
 import pytest
 
+from tests.support.owned import await_or_fail, hang_guard
 from tests.support.processes import SPAWN_DEADLINE_SECONDS, readline_ready
 from tests.support.serve_close import close_serve
 from tests.support.server_client import open_serve_tcp, request, tcp_token
@@ -274,7 +275,8 @@ def test_directory_deleted_before_lease_acquisition_stays_deleted(tmp_path, monk
         nonlocal deleted
         if not deleted and operation == fcntl.LOCK_SH | fcntl.LOCK_NB:
             deleted = True
-            manager.delete(sid)
+            with ThreadPoolExecutor(max_workers=1) as deleter:
+                deleter.submit(manager.delete, sid).result(timeout=hang_guard(10))
         return flock(fd, operation)
 
     monkeypatch.setattr(fcntl, "flock", delete_before_shared_lease)
@@ -284,13 +286,19 @@ def test_directory_deleted_before_lease_acquisition_stays_deleted(tmp_path, monk
 
 
 def test_resume_racing_delete_never_recreates_directory(tmp_path, monkeypatch):
+    from zeta.core.session_publication import SessionPublicationInProgressError
+
     manager, sid = closed_session(tmp_path)
 
     def delete_before_store_open(*args, **kwargs):
-        manager.delete(sid)
+        with pytest.raises(SessionPublicationInProgressError):
+            manager.delete(sid)
         return ConversationStore(*args, **kwargs)
 
     monkeypatch.setattr(session_module, "ConversationStore", delete_before_store_open)
+    with manager.open(sid).store, pytest.raises(SessionInUseError):
+        manager.delete(sid)
+    manager.delete(sid)
     with pytest.raises(SessionError):
         manager.open(sid)
     assert not (manager.sessions_dir / sid).exists()
@@ -766,7 +774,7 @@ async def test_session_lifecycle_has_no_absolute_session_file_operations(tmp_pat
         assert any(event.type == StreamEventType.MESSAGE_UPDATE for event in turn)
         tasks = runtime.loop.tool_registry.background_tasks
         task_id, _ = await tasks.start("printf background", tmp_path, log_path=store.session_dir / "background.log")
-        await tasks.wait(task_id)
+        await await_or_fail(tasks.wait(task_id), what="background task finished")
         runtime.policy.always_allow = ("bash(printf foreground)",)
         result = await run_shell_macro(
             runtime.loop.tool_registry,
@@ -794,7 +802,7 @@ async def test_session_lifecycle_has_no_absolute_session_file_operations(tmp_pat
         await runtime.resume_session(sid)
         assert runtime.loop.tool_registry.background_tasks.records[0].task_id == task_id
         await runtime.close()
-        runtime.manager.delete(sid)
+        await runtime.manager.delete_async(sid)
     finally:
         if runtime is not None:
             await runtime.close()
@@ -841,10 +849,10 @@ async def test_background_descriptor_keeps_lease_until_registry_close(tmp_path):
     store.close()
     try:
         with pytest.raises(SessionInUseError):
-            manager.delete(store.session_id)
+            await manager.delete_async(store.session_id)
     finally:
         await tasks.close()
-    manager.delete(store.session_id)
+    await manager.delete_async(store.session_id)
 
 
 def test_composer_persistence_survives_directory_swap(tmp_path, monkeypatch):
