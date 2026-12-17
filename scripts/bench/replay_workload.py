@@ -25,8 +25,10 @@ from replay_primitives import (
     stop_process_group,
 )
 from replay_receipts import (
+    FAILURES,
     FIELDS,
     FRAMES,
+    PREFLIGHT_FIELDS,
     SAMPLE_COUNTS,
     SCALE,
     STUB,
@@ -34,13 +36,16 @@ from replay_receipts import (
     WORKLOAD,
     digest,
     endpoint,
+    fixture_proof_digest,
     hex_id,
+    read_artifact,
     require,
+    require_same_fixture,
     validate_evidence,
     validate_header,
+    validate_preflight,
 )
 
-BUDGET = 8192
 PROMPT = " › ".encode()
 READY = "bench ready"
 TURNS = tuple(f"bench turn {index:02d}" for index in range(10))
@@ -61,7 +66,7 @@ def eviction_messages() -> Iterator[tuple[str, str]]:
             yield role, f"slice8 eviction {role} {index:02d}: {filler}"
 
 
-def _settings(home: Path, state: str) -> dict:
+def _settings(home: Path, state: str, row: dict) -> dict:
     from zeta.config import home_settings
     from zeta.config.settings import load_settings
 
@@ -69,7 +74,9 @@ def _settings(home: Path, state: str) -> dict:
     home_settings.update(home, before["revision"], [{"key": "telemetry.enabled", "value": state == "on"}])
     home_readback = home_settings.get(home)["settings"]["telemetry"]
     effective = home_settings.telemetry_projection(load_settings(home=home, project_dir=home / ".zeta").settings)
-    require(home_readback == effective == endpoint(state), "wrong telemetry readback")
+    if home_readback != effective or effective != endpoint(state):
+        _step(row, "settings", "settings_mismatch")
+        raise ValueError("wrong telemetry readback")
     return {"home": home_readback, "production": effective}
 
 
@@ -84,9 +91,7 @@ def _normalized_message(message: Any) -> dict:
     return value
 
 
-def _evict(home: Path, sid: str) -> tuple[dict, dict]:
-    from zeta.core.context import ContextAssembler
-    from zeta.core.session import SessionManager
+def _pressure_messages() -> tuple:
     from zeta.protocol.types import (
         Message,
         MessageOrigin,
@@ -95,33 +100,112 @@ def _evict(home: Path, sid: str) -> tuple[dict, dict]:
         user_message_for_turn,
     )
 
+    return tuple(
+        user_message_for_turn(text, origin=MessageOrigin.USER) if role == "user"
+        else Message(MessageRole.ASSISTANT, [TextContent(text)])
+        for role, text in eviction_messages()
+    )
+
+
+def _assembler(opened: Any, budget: int) -> Any:
+    from zeta.core.context import ContextAssembler
+
+    return ContextAssembler(
+        opened.store, token_budget=budget, retained_tail=opened.metadata.retained_tail,
+        system_prompt=opened.metadata.system_prompt,
+    )
+
+
+def _measure_fixture(home: Path, row: dict, pressure: tuple) -> None:
+    _step(row, "fixture_measure")
+    from zeta.core.context_parts.pressure import NoCompactionPressure
+    from zeta.core.session import SessionManager
+
+    opened = SessionManager(home).open(row["session_id"], _read_only=True)
+    with opened.store:
+        assembler = _assembler(opened, 1)
+        try:
+            measured = asyncio.run(assembler.measure_compaction_pressure(pressure))
+        except NoCompactionPressure:
+            _step(row, "fixture_select")
+            raise
+    floor, full = measured.fixed_floor_tokens, measured.pressured_context_tokens
+    target = (floor + full) // 2
+    if not floor < target < full:
+        _step(row, "fixture_select")
+        raise ValueError("no pressure interval")
+    low, high = 1, 2 * target + 2
+    while low < high:
+        mid = (low + high) // 2
+        assembler.update_token_budget(mid)
+        if assembler.estimator_token_budget < target:
+            low = mid + 1
+        else:
+            high = mid
+    assembler.update_token_budget(low)
+    assembly = assembler.estimator_token_budget
+    if not target <= assembly < full:
+        _step(row, "fixture_select")
+        raise ValueError("no calibrated pressure interval")
+    fixture = {
+        "pressure_pairs": len(pressure) // 2, "pressure_messages": len(pressure),
+        "fixed_floor_tokens": floor, "pressured_context_tokens": full,
+        "target_budget_tokens": target, "pinned_provider_budget": low, "assembly_budget_tokens": assembly,
+    }
+    proof = fixture_proof_digest(fixture, row["session_id"], row["head"]["requested"])
+    row.update(fixture=fixture, fixture_proof_digest=proof)
+
+
+def _verify_fixture(row: dict, path: Path) -> None:
+    _step(row, "evidence_validation")
+    _outside_homes(path)
+    preflight = read_artifact(path)
+    validate_preflight(preflight, row["head"]["requested"])
+    require(preflight["session_id"] == row["session_id"], "wrong preflight session")
+    require(preflight["attestation"]["run_id"] != row["attestation"]["run_id"], "reused replay home")
+    _step(row, "fixture_measure", "fixture_changed")
+    require_same_fixture(row, preflight)
+
+
+def _evict(home: Path, row: dict, pressure: tuple) -> tuple[dict, dict]:
+    _step(row, "session_open")
+    from zeta.core.context import BudgetExceeded
+    from zeta.core.session import SessionManager
+
+    sid = row["session_id"]
+    budget = row["fixture"]["pinned_provider_budget"]
     manager = SessionManager(home)
     opened = manager.open(sid)
     with opened.store as store:
         start = _scale(store, opened.metadata)
-        manager.record_budget(opened.metadata, budget=BUDGET, pinned=True, touch=False)
+        _step(row, "budget_write")
+        manager.record_budget(opened.metadata, budget=budget, pinned=True, touch=False)
+        _step(row, "budget_readback")
         persisted = manager.read_metadata(sid)
-        require(persisted.compaction_budget == BUDGET and persisted.budget_pinned, "missing pinned budget")
-        for role, text in eviction_messages():
-            message = (
-                user_message_for_turn(text, origin=MessageOrigin.USER)
-                if role == "user"
-                else Message(MessageRole.ASSISTANT, [TextContent(text)])
-            )
+        require(persisted.compaction_budget == budget and persisted.budget_pinned, "missing pinned budget")
+        assembler = _assembler(opened, budget)
+        require(assembler.estimator_token_budget == row["fixture"]["assembly_budget_tokens"],
+                "wrong assembly budget")
+        _step(row, "pressure_append")
+        for message in pressure:
             store.append_message(message)
         before = _scale(store, persisted)
-        assembler = ContextAssembler(
-            store, token_budget=BUDGET, retained_tail=persisted.retained_tail, system_prompt=persisted.system_prompt,
-        )
 
         async def compact():
             store.bind_owner_thread()
             return await assembler.assemble_context(force=True, bypass_eviction_hysteresis=True)
 
-        context = asyncio.run(compact())
+        _step(row, "forced_compaction")
+        try:
+            context = asyncio.run(compact())
+        except BudgetExceeded:
+            _step(row, "forced_compaction", "budget_exceeded")
+            raise
+        _step(row, "marker_check")
         marker = store.latest_compaction_marker()
         after = _scale(store, persisted)
         require(marker is not None and after["markers"] > before["markers"], "no forced eviction marker")
+        _step(row, "parity_build")
         inputs = {
             "messages": [_normalized_message(msg) for msg in context.messages],
             "tokens": context.token_count,
@@ -130,7 +214,9 @@ def _evict(home: Path, sid: str) -> tuple[dict, dict]:
             "delta": {key: after[key] - before[key] for key in SCALE if key != "budget"},
         }
         hashes = {key: digest(value) for key, value in inputs.items()}
-    return {"start": start, "end": after, "pinned_budget": BUDGET}, {"inputs": hashes, "input_digest": digest(hashes), "digest": digest(inputs)}
+        parity = {"inputs": hashes, "input_digest": digest(hashes), "digest": digest(inputs)}
+        _step(row, "cleanup")
+    return {"start": start, "end": after, "pinned_budget": budget}, parity
 
 
 def _end_scale(home: Path, sid: str) -> dict:
@@ -243,17 +329,23 @@ def _transport(stub: StubOllama) -> dict:
             "unexpected": stub.unexpected_requests}
 
 
-def _run_production(attestation: Any, row: dict, tui_type: Any) -> None:
-    from replay_receiver import Receiver, empty_evidence
-
+def _run_production(attestation: Any, row: dict, tui_type: Any, preflight_path: Path) -> None:
     home, sid = attestation.home, attestation.session_id
+    _step(row, "fixture_measure")
+    pressure = _pressure_messages()
+    _measure_fixture(home, row, pressure)
+    _verify_fixture(row, preflight_path)
+    _step(row, "watchdog_read")
     stall_file = home / "logs/tui-stalls.jsonl"
     offset = stall_file.stat().st_size if stall_file.exists() else 0
-    row["reason"] = "settings"
-    row["settings"] = _settings(home, row["state"])
-    row["reason"] = "eviction"
+    _step(row, "settings")
+    row["settings"] = _settings(home, row["state"], row)
+    _step(row, "provider_pin")
     pin_stub_provider(attestation.session_dir)
-    row["scale"], row["parity"] = _evict(home, sid)
+    row["scale"], row["parity"] = _evict(home, row, pressure)
+    _step(row, "receiver_start")
+    from replay_receiver import Receiver, empty_evidence
+
     # Install the guard in the parent as well. It is active only in this command.
     with contextlib.ExitStack() as stack:
         script = [
@@ -267,17 +359,20 @@ def _run_production(attestation: Any, row: dict, tui_type: Any) -> None:
         stack.callback(_restore_guard, old)
         os.environ["ZETA_BENCH_GUARD_LOG"] = str(runtime.guard_log)
         exec(GUARD_SOURCE, {})  # noqa: S102 - fixed local guard source
-        row["reason"] = "receiver"
         receiver = stack.enter_context(Receiver(home, runtime, sid)) if row["state"] == "on" else None
-        row["reason"] = "transport"
+        _step(row, "tui_drive")
         tui = tui_type(runtime, home, sid, home)
         try:
             row["samples"] = drive_tui(tui, stub)
-        finally:
+        except BaseException:
             tui.close()
-            row["processes"]["tui"] = tui.process.returncode
-            row["transport"] = _transport(stub)
-        row["reason"] = "health"
+            raise
+        _step(row, "cleanup")
+        tui.close()
+        row["processes"]["tui"] = tui.process.returncode
+        _step(row, "tui_drive")
+        row["transport"] = _transport(stub)
+        _step(row, "health_readback")
         row["scale"]["end"] = _end_scale(home, sid)
         if receiver:
             row["health"], row["retained"] = receiver.finish()
@@ -286,9 +381,9 @@ def _run_production(attestation: Any, row: dict, tui_type: Any) -> None:
             require(not (home / "telemetry").exists(), "telemetry off created receiver state")
             row["health"], row["retained"] = empty_evidence()
         row["processes"]["idle"] = True
-        row["reason"] = "watchdog"
+        _step(row, "watchdog_read")
         row["watchdog"] = watchdog(stall_file, offset, sid)
-        row["reason"] = "cleanup"
+        _step(row, "cleanup")
         require(not runtime.guard_log.exists(), "loopback guard refused activity")
         row["head"]["imports"].extend(_child_imports(runtime.site, tui.process.pid))
         if receiver:
@@ -324,79 +419,138 @@ def _receipt(args: Any, argv: list[str], path: Path, raw: Path) -> dict:
               "worktree": str(args.tree.absolute()), "imports": []},
         argv=argv, stub=STUB, paths={"raw": str(raw), "terminal": str(path), "summary": str(args.output.absolute())},
         processes={"tui": None, "receiver": None, "idle": False, "clean": False},
-        verdict="failed", reason="attestation",
+        verdict="failed",
     )
     return row
 
 
-def _outputs(args: Any, path: Path) -> None:
-    require(path.suffix == ".json" and args.output.suffix == ".json", "evidence uses .json paths")
-    require(path != args.output.absolute(), "use separate receipt and summary paths")
-    require(not os.path.lexists(path) and not os.path.lexists(args.output), "evidence path already exists")
-    for key in ("run_id", "sample_id", "pair_id"):
-        require(hex_id(getattr(args, key), 32), f"invalid {key}")
-    require(1 <= args.order <= 10, "invalid order")
+def _step(row: dict, step: str, code: str | None = None) -> None:
+    row.update(failure_step=step, failure_code=FAILURES[step][0] if code is None else code)
+
+
+def _diagnostic(step: str, code: str) -> None:
+    print(f"replay workload failed: {step} / {code}", file=sys.stderr)
+
+
+def _outside_homes(path: Path) -> None:
     # Refuse the real home and the wrapper's source even on a failed attestation.
     home = os.environ.get("ZETA_HOME")
     source = os.environ.get("ZETA_REPLAY_SOURCE_HOME")
     forbidden = [Path.home().resolve() / ".zeta", *(Path(p).resolve() for p in (home, source) if p)]
-    for target in (path, args.output):
-        require(not any(target.resolve().is_relative_to(root) for root in forbidden), "evidence path is inside a home")
+    resolved = path.resolve()
+    require(not any(resolved.is_relative_to(root) for root in forbidden), "evidence path is inside a home")
+
+
+def _outputs(*paths: Path) -> None:
+    require(len(set(paths)) == len(paths), "use separate evidence paths")
+    for path in paths:
+        require(path.suffix == ".json" and not os.path.lexists(path), "expected a new JSON path")
+        _outside_homes(path)
+
+
+def _run_ids(args: Any) -> None:
+    for key in ("run_id", "sample_id", "pair_id"):
+        require(hex_id(getattr(args, key), 32), f"invalid {key}")
+    require(1 <= args.order <= 10, "invalid order")
 
 
 def run(args: Any, argv: list[str], tui_type: Any) -> int:
     path = args.receipt[0].absolute()
     try:
-        _outputs(args, path)
-    except (OSError, ValueError) as exc:
-        print(f"replay workload refused: {exc}", file=sys.stderr)
+        _outputs(path, args.output.absolute())
+        _run_ids(args)
+    except (OSError, ValueError, RuntimeError):
+        _diagnostic("publication", "publication_failed")
         return 1
     raw = path.with_name(f".{path.name}.{args.run_id}.tmp")
     row = _receipt(args, argv, path, raw)
+    return _publish(path, row, lambda att: _run_production(att, row, tui_type, args.preflight[0]), args, raw=raw)
+
+
+def preflight(args: Any) -> int:
+    path = args.receipt[0].absolute()
+    try:
+        _outputs(path)
+    except (OSError, ValueError, RuntimeError):
+        _diagnostic("publication", "publication_failed")
+        return 1
+    row = dict.fromkeys(PREFLIGHT_FIELDS)
+    row.update(version=VERSION, workload=WORKLOAD,
+               session_id=args.session_id if hex_id(args.session_id, 32) else None, verdict="failed",
+               head={"requested": args.head if hex_id(args.head, 40) else None, "start": None, "end": None, "start_clean": False, "end_clean": False})
+
+    def measure(att):
+        _step(row, "fixture_measure")
+        _measure_fixture(att.home, row, _pressure_messages())
+
+    return _publish(path, row, measure, args)
+
+
+def _publish(path: Path, row: dict, work: Any, args: Any, *, raw: Path | None = None) -> int:
+    _step(row, "attestation")
     try:
         return int(not publish_json_exclusive(
-            path, lambda: _measure(args, row, tui_type), temporary=raw,
+            path, lambda: _measure(args, row, work), temporary=raw,
             interrupted_receipt=lambda: _interrupted_receipt(row),
         ))
-    except OSError as exc:
-        print(f"receipt publication failed: {exc}", file=sys.stderr)
+    except OSError:
+        _diagnostic("publication", "publication_failed")
         return 1
 
 
-def _measure(args: Any, row: dict, tui_type: Any) -> dict:
+def _attest(args: Any) -> Any:
+    require(hex_id(args.session_id, 32) and hex_id(args.head, 40), "invalid replay identity")
+    att = validate_replay_home(session_id=args.session_id, requested_head=args.head, worktree=args.tree)
+    source = os.environ.get("ZETA_REPLAY_SOURCE_HOME")
+    if source:
+        require(not att.home.is_relative_to(Path(source).resolve()), "source home is not a copy")
+    return att
+
+
+def _measure(args: Any, row: dict, work: Any) -> dict:
+    is_run = "clock" in row
     try:
-        identity = {"session_id": args.session_id, "requested_head": args.head, "worktree": args.tree}
-        att = validate_replay_home(**identity)
-        source = os.environ.get("ZETA_REPLAY_SOURCE_HOME")
-        if source:
-            require(not att.home.is_relative_to(Path(source).resolve()), "source home is not a copy")
+        att = _attest(args)
         row["attestation"] = {"version": att.version, "run_id": att.run_id,
                               "allowed_digest": digest(att.allowed_session_ids), "isolated": True}
-        row["head"].update(start=att.head, start_clean=True, worktree=str(att.worktree))
-        _run_production(att, row, tui_type)
-        row["reason"] = "head"
-        end = validate_replay_home(**identity)
+        row["head"].update(start=att.head, start_clean=True)
+        if is_run:
+            row["head"]["worktree"] = str(att.worktree)
+        work(att)
+        _step(row, "final_attestation")
+        end = _attest(args)
         require(end == att, "attestation changed during replay")
-        row["head"].update(end=end.head, end_clean=True,
-                           imports=sorted(set(row["head"]["imports"] + _imports())))
-        row["reason"] = "health"
-        _finish_clock(row)
-        validate_header(row, args.head)
-        validate_evidence(row, args.head)
-        row.update(verdict="passed", reason=None)
+        row["head"].update(end=end.head, end_clean=True)
+        imports = _imports()
+        if is_run:
+            imports = sorted(set(row["head"]["imports"] + imports))
+            row["head"]["imports"] = imports
+        require(all(Path(p).is_relative_to(att.worktree / "src/zeta") for p in imports), "foreign import")
+        _step(row, "evidence_validation")
+        candidate = {**row, "verdict": "passed", "failure_step": None, "failure_code": None}
+        if is_run:
+            _finish_clock(row)
+            validate_header(candidate, args.head)
+            validate_evidence(candidate, args.head)
+        else:
+            validate_preflight(candidate, args.head)
+        _step(row, "publication")
+        return candidate
     except TimeoutError:
-        row["reason"] = "timeout"
-    except Exception:  # noqa: BLE001 - every workload failure must publish
-        # Paths, provider data and transcript text can appear in exceptions.
-        print(f"replay workload failed: {row['reason']}", file=sys.stderr)
+        row["failure_code"] = "timeout"
+    except Exception:  # noqa: BLE001, S110 - report only the closed pair below
+        pass
+    _diagnostic(row["failure_step"], row["failure_code"])
     _finish_clock(row)
     return row
 
 
 def _interrupted_receipt(row: dict) -> dict:
     _finish_clock(row)
-    return {**row, "verdict": "failed", "reason": "interrupted"}
+    _diagnostic(row["failure_step"], "interrupted")
+    return {**row, "verdict": "failed", "failure_code": "interrupted"}
 
 
 def _finish_clock(row: dict) -> None:
-    row["clock"].update(utc_end_ns=time.time_ns(), mono_end_ns=time.monotonic_ns())
+    if "clock" in row:
+        row["clock"].update(utc_end_ns=time.time_ns(), mono_end_ns=time.monotonic_ns())

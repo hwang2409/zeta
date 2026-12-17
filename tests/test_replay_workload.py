@@ -71,6 +71,7 @@ def evidence(modules, tmp_path):
     rows = []
     r = modules.receipts
     for sid_index in range(2):
+        budget = 5000 + 1000 * sid_index
         for index in range(10):
             run = len(rows) + 1
             state = "off" if index % 4 in (0, 3) else "on"
@@ -93,9 +94,13 @@ def evidence(modules, tmp_path):
                 retained["end"]["db_bytes"] = retained["peak"]["db_bytes"] = retained["net"]["db_bytes"] = 1
                 health["peak"]["queue_depth"] = 1
             row.update(
-                verdict="passed", reason=None, attestation={"version": 1, "run_id": f"{1000 + run:032x}",
+                verdict="passed", fixture={
+                    "pressure_pairs": 20, "pressure_messages": 40, "fixed_floor_tokens": budget - 500,
+                    "pressured_context_tokens": budget + 500, "target_budget_tokens": budget,
+                    "pinned_provider_budget": budget, "assembly_budget_tokens": budget,
+                }, attestation={"version": 1, "run_id": f"{1000 + run:032x}",
                     "allowed_digest": r.digest([args.session_id]), "isolated": True},
-                scale={"start": start, "end": {**start, "markers": start["markers"] + 1, "budget": 8192}, "pinned_budget": 8192},
+                scale={"start": start, "end": {**start, "markers": start["markers"] + 1, "budget": budget}, "pinned_budget": budget},
                 settings={key: r.endpoint(state) for key in ("home", "production")},
                 transport={"requests": 12, "terminals": 12, "frames": r.FRAMES.copy(), "unexpected": 0},
                 samples={key: [[100.0, 1.5] for _ in range(count)] for key, count in r.SAMPLE_COUNTS.items()},
@@ -103,12 +108,32 @@ def evidence(modules, tmp_path):
                 processes={"tui": 0, "receiver": 0 if state == "on" else None, "idle": True, "clean": True},
                 health=health, retained=retained,
             )
+            row["fixture_proof_digest"] = r.fixture_proof_digest(row["fixture"], args.session_id, HEAD)
             rows.append(row)
     return rows
 
 
-def test_exact_alternation_and_raw_nearest_rank_threshold(modules, evidence):
-    result = modules.receipts.evaluate(evidence, HEAD)
+@pytest.fixture
+def preflights(evidence):
+    return [{
+        **{key: row[key] for key in ("version", "workload", "session_id", "verdict", "fixture_proof_digest",
+                                     "failure_step", "failure_code")},
+        "fixture": row["fixture"].copy(),
+        "head": {key: value for key, value in row["head"].items() if key not in ("worktree", "imports")},
+        "attestation": {**row["attestation"], "run_id": f"{2000 + index:032x}"},
+    } for index, row in enumerate(evidence[::10])]
+
+
+@pytest.fixture
+def preflight_paths(preflights, tmp_path):
+    paths = [tmp_path / f"preflight-{index}.json" for index in range(2)]
+    for path, row in zip(paths, preflights, strict=True):
+        path.write_text(json.dumps(row))
+    return paths
+
+
+def test_exact_alternation_and_raw_nearest_rank_threshold(modules, evidence, preflights):
+    result = modules.receipts.evaluate(evidence, preflights, HEAD)
     assert result["verdict"] == "passed"
     assert [p["index"] for p in result["pairs"]] == list(range(1, 6)) * 2
     assert [[run["state"] for run in p["runs"]] for p in result["pairs"]] == [["off", "on"], ["on", "off"]] * 2 + [["off", "on"]] + [["off", "on"], ["on", "off"]] * 2 + [["off", "on"]]
@@ -120,16 +145,16 @@ def test_exact_alternation_and_raw_nearest_rank_threshold(modules, evidence):
         sample[0] = 101
     for sample in on[95:]:
         sample[0] = 1000
-    boundary = modules.receipts.evaluate(evidence, HEAD)
+    boundary = modules.receipts.evaluate(evidence, preflights, HEAD)
     assert boundary["timings"]["on"]["provider_send"]["p50_ms"] == 101
     assert boundary["timings"]["on"]["provider_send"]["p95_ms"] == 101
     assert boundary["verdict"] == "passed"
     on[94][0] = 101.001
-    assert modules.receipts.evaluate(evidence, HEAD)["verdict"] == "failed"
+    assert modules.receipts.evaluate(evidence, preflights, HEAD)["verdict"] == "failed"
 
 
 @pytest.mark.parametrize(("field", "change", "message"), [
-    ("version", 2, "wrong receipt version"),
+    ("version", 1, "wrong receipt version"),
     ("workload", "telemetry-v2", "wrong workload"),
     ("head.end", "b" * 40, "mixed head"),
     ("head.end_clean", False, "dirty head"),
@@ -142,31 +167,31 @@ def test_exact_alternation_and_raw_nearest_rank_threshold(modules, evidence):
     ("parity.input_digest", "b" * 64, "wrong parity digest"),
     ("paths.raw", "relative", "invalid evidence paths"),
     ("pair_id", "f" * 32, "mixed pair"),
-    ("session_id", "c" * 32, "expected two sessions"),
+    ("session_id", "c" * 32, "unexpected session"),
     ("health.loss.unknown", 1, "telemetry loss"),
     ("health.peak.queue_depth", 65, "queue bound exceeded"),
     ("health.peak.reservations", 100, "off run has receiver evidence"),
     ("watchdog.count", 1, "TUI watchdog stall"),
     ("processes.clean", False, "nonterminal process"),
 ])
-def test_invalid_evidence_cannot_qualify(modules, evidence, field, change, message):
+def test_invalid_evidence_cannot_qualify(modules, evidence, preflights, field, change, message):
     leaf = evidence[0]
     *parents, key = field.split(".")
     for parent in parents:
         leaf = leaf[parent]
     leaf[key] = change
     with pytest.raises(ValueError, match=message):
-        modules.receipts.evaluate(evidence, HEAD)
+        modules.receipts.evaluate(evidence, preflights, HEAD)
 
 
-def test_exact_20_fresh_receipts_can_qualify(modules, evidence, tmp_path):
+def test_exact_20_fresh_receipts_can_qualify(modules, evidence, preflight_paths, tmp_path):
     paths = [Path(row["paths"]["terminal"]) for row in evidence]
     for path, row in zip(paths, evidence, strict=True):
         path.write_text(json.dumps(row))
     output = tmp_path / "summary.json"
-    modules.receipts.score(paths, output, HEAD)
+    modules.receipts.score(paths, preflight_paths, output, HEAD)
     summary = json.loads(output.read_text())
-    assert summary["verdict"] == "passed", summary["reason"]
+    assert summary["verdict"] == "passed", summary["failure_code"]
     assert sum(len(pair["runs"]) for pair in summary["pairs"]) == 20
     assert {state: summary["timings"][state]["provider_send"]["n"] for state in ("off", "on")} == {"off": 100, "on": 100}
 
@@ -200,20 +225,20 @@ def test_exact_20_fresh_receipts_can_qualify(modules, evidence, tmp_path):
     (("current_partial", "content", "accepted_observations"), -1, "invalid counters"),
     (("current_partial", "content", "extra"), 0, "wrong receipt fields"),
 ])
-def test_fresh_projection_cannot_forge_coverage_or_schema(modules, evidence, field, value, error):
+def test_fresh_projection_cannot_forge_coverage_or_schema(modules, evidence, preflights, field, value, error):
     projection = evidence[1]["retained"]["volume_7d"]
     *parents, key = field
     for parent in parents:
         projection = projection[parent]
     projection[key] = value
     with pytest.raises(ValueError, match=error):
-        modules.receipts.evaluate(evidence, HEAD)
+        modules.receipts.evaluate(evidence, preflights, HEAD)
 
 
-def test_missing_on_schema_cannot_qualify(modules, evidence):
+def test_missing_on_schema_cannot_qualify(modules, evidence, preflights):
     del evidence[1]["retained"]["schema_version"]
     with pytest.raises(ValueError, match="wrong receipt fields"):
-        modules.receipts.evaluate(evidence, HEAD)
+        modules.receipts.evaluate(evidence, preflights, HEAD)
 
 
 @pytest.mark.parametrize(("index", "field", "value", "error"), [
@@ -224,26 +249,26 @@ def test_missing_on_schema_cannot_qualify(modules, evidence):
     (0, "schema_version", 11, "off run has receiver evidence"),
     (0, "volume_7d", {}, "off run has receiver evidence"),
 ])
-def test_wrong_off_or_on_evidence_cannot_qualify(modules, evidence, index, field, value, error):
+def test_wrong_off_or_on_evidence_cannot_qualify(modules, evidence, preflights, index, field, value, error):
     evidence[index]["retained"][field] = value
     with pytest.raises(ValueError, match=error):
-        modules.receipts.evaluate(evidence, HEAD)
+        modules.receipts.evaluate(evidence, preflights, HEAD)
 
 
 @pytest.mark.platform
 @pytest.mark.parametrize("artifact", ["receipt", "summary"])
-def test_signal_after_rename_cannot_leave_passing_artifact(modules, evidence, tmp_path, monkeypatch, artifact):
+def test_signal_after_rename_cannot_leave_passing_artifact(modules, evidence, preflight_paths, tmp_path, monkeypatch, artifact):
     work = modules.workload
     if artifact == "receipt":
         row = evidence[0]
         path = Path(row["paths"]["terminal"])
-        args = SimpleNamespace(receipt=[path], output=tmp_path / "summary.json", head=HEAD,
+        args = SimpleNamespace(receipt=[path], preflight=[preflight_paths[0]], output=tmp_path / "summary.json", head=HEAD,
                                tree=tmp_path, telemetry="off", **{k: row[k] for k in ("run_id", "pair_id", "sample_id", "order", "session_id")})
         att = SimpleNamespace(version=1, run_id=row["attestation"]["run_id"],
                               allowed_session_ids=[args.session_id], head=HEAD, worktree=tmp_path, home=tmp_path)
         monkeypatch.setattr(work, "validate_replay_home", lambda **_kwargs: att)
         # test-contract: seam supply synthetic completed measurements without a replay
-        monkeypatch.setattr(work, "_run_production", lambda _att, receipt, _tui: receipt.update(row))
+        monkeypatch.setattr(work, "_run_production", lambda _att, receipt, _tui, _preflight: receipt.update(row))
         # test-contract: seam provide the synthetic worktree import list
         monkeypatch.setattr(work, "_imports", list)
         def invoke():
@@ -254,7 +279,7 @@ def test_signal_after_rename_cannot_leave_passing_artifact(modules, evidence, tm
         for source, row in zip(paths, evidence, strict=True):
             source.write_text(json.dumps(row))
         def invoke():
-            return modules.receipts.score(paths, path, HEAD)
+            return modules.receipts.score(paths, preflight_paths, path, HEAD)
 
     real_fsync = os.fsync
     delivered = False
@@ -278,19 +303,19 @@ def test_signal_after_rename_cannot_leave_passing_artifact(modules, evidence, tm
     assert status == 1
 
 
-def test_pair_positions_are_executed_in_order(modules, evidence):
+def test_pair_positions_are_executed_in_order(modules, evidence, preflights):
     first, second = evidence[:2]
     first["order"], second["order"] = second["order"], first["order"]
     first["clock"], second["clock"] = second["clock"], first["clock"]
     with pytest.raises(ValueError, match="nonalternating pair order"):
-        modules.receipts.evaluate(evidence, HEAD)
+        modules.receipts.evaluate(evidence, preflights, HEAD)
 
 
-def test_scorer_cli_uses_only_receipts_and_no_home(evidence, tmp_path):
+def test_scorer_cli_uses_only_receipts_and_no_home(evidence, preflight_paths, tmp_path):
     code = """
 import os, sys
 from pathlib import Path
-script, prefix, head, output, *paths = sys.argv[1:]
+script, prefix, head, output, a, b, *paths = sys.argv[1:]
 sys.path.insert(0, str(Path(script).parent))
 def audit(event, args):
     if event == 'import' and (args[0] in ('zeta', 'sandbox', 'replay_workload', 'replay_receiver')):
@@ -299,7 +324,7 @@ def audit(event, args):
         raise AssertionError('opened home')
 sys.addaudithook(audit)
 import bench
-sys.exit(bench.main(['--score-telemetry-pairs', '--head', head, '--output', output,
+sys.exit(bench.main(['--score-telemetry-pairs', '--head', head, '--output', output, '--preflight', a, '--preflight', b,
                      *(value for p in paths for value in ('--receipt', p))]))
 """
     paths = [Path(row["paths"]["terminal"]) for row in evidence]
@@ -308,7 +333,7 @@ sys.exit(bench.main(['--score-telemetry-pairs', '--head', head, '--output', outp
     output = tmp_path / "summary.json"
     source = tmp_path / "do-not-open"
     env = {**os.environ, "ZETA_HOME": str(source)}
-    argv = [sys.executable, "-c", code, str(BENCH / "bench.py"), str(source), HEAD, str(output), *map(str, paths)]
+    argv = [sys.executable, "-c", code, str(BENCH / "bench.py"), str(source), HEAD, str(output), *map(str, [*preflight_paths, *paths])]
     result = subprocess.run(argv, env=env, capture_output=True, timeout=hang_guard(15), check=False)
     assert result.returncode == 0, result.stderr.decode()
     assert json.loads(output.read_text())["verdict"] == "passed"
@@ -399,7 +424,7 @@ def test_terminal_publication(modules, tmp_path, monkeypatch, artifact, case, cu
 
     def failed_receipt():
         events.append("failed-receipt")
-        return {"verdict": "failed", "reason": "interrupted"}
+        return {"verdict": "failed", "failure_step": "publication", "failure_code": "interrupted"}
 
     def publish():
         return p.publish_json_exclusive(final, prepare, temporary=staging,
@@ -426,7 +451,7 @@ def test_terminal_publication(modules, tmp_path, monkeypatch, artifact, case, cu
                 first_commit = ["prepare", *_PUBLISH_STEPS]
                 assert events[:len(first_commit) + 1] == [*first_commit, "withdraw-sync"]
             if artifact == "receipt":
-                assert json.loads(final.read_text()) == {"verdict": "failed", "reason": "interrupted"}
+                assert json.loads(final.read_text()) == {"verdict": "failed", "failure_step": "publication", "failure_code": "interrupted"}
             else:
                 assert not final.exists()
         elif case == "restart":
@@ -453,29 +478,47 @@ def test_terminal_publication(modules, tmp_path, monkeypatch, artifact, case, cu
     assert signal.getsignal(signal.SIGTERM) is old_handler
 
 
-@pytest.mark.parametrize(("exception", "reason"), [(TimeoutError, "timeout"), (RuntimeError, "settings"), (None, "interrupted")])
-def test_catchable_failure_publishes_terminal_receipt(modules, tmp_path, monkeypatch, exception, reason):
+@pytest.mark.parametrize(("exception", "step", "code"), [
+    (TimeoutError, "settings", "timeout"), (RuntimeError, "settings", "settings_failed"),
+    (None, "settings", "interrupted"), (RuntimeError, "fixture_measure", "fixture_measure_failed"),
+])
+def test_catchable_failure_publishes_terminal_receipt(modules, tmp_path, monkeypatch, capsys, exception, step, code):
     work = modules.workload
-    args = SimpleNamespace(receipt=[tmp_path / "out.json"], output=tmp_path / "summary.json", run_id="1" * 32,
-                           pair_id="2" * 32, sample_id="3" * 32, order=1, session_id="0" * 32, telemetry="on", head=HEAD, tree=tmp_path)
-    att = SimpleNamespace(version=1, run_id="4" * 32, allowed_session_ids=[args.session_id], head=HEAD, worktree=tmp_path)
+    args = SimpleNamespace(receipt=[tmp_path / "out.json"], preflight=[tmp_path / "preflight.json"],
+                           output=tmp_path / "summary.json", run_id="1" * 32, pair_id="2" * 32, sample_id="3" * 32,
+                           order=1, session_id="0" * 32, telemetry="on", head=HEAD, tree=tmp_path)
+    att = SimpleNamespace(version=1, run_id="4" * 32, allowed_session_ids=[args.session_id], head=HEAD,
+                          worktree=tmp_path, home=tmp_path, session_id=args.session_id)
     monkeypatch.setattr(work, "validate_replay_home", lambda **_kwargs: att)
+    private = ("/private/home", "provider-payload", "PRIVATE source transcript", "PrivateFailure")
 
-    def failed(*args):
-        args[1]["reason"] = "settings"
+    def failed(*_args):
         if exception is not None:
-            raise exception("PRIVATE source transcript")
+            raise type(private[-1], (exception,), {})(" ".join(private[:-1]))
         signal.raise_signal(signal.SIGTERM)
 
-    # test-contract: seam inject faults without opening the retained workload
-    monkeypatch.setattr(work, "_run_production", failed)
+    # test-contract: inject at named operations and keep all private error detail out of evidence
+    if step == "fixture_measure":
+        from zeta.core.session import SessionManager
+
+        # test-contract: seam simulate a failed store open
+        monkeypatch.setattr(SessionManager, "open", failed)
+    else:
+        # test-contract: seam isolate settings from fixture evidence
+        monkeypatch.setattr(work, "_measure_fixture", lambda *_: None)
+        # test-contract: seam isolate settings from preflight input
+        monkeypatch.setattr(work, "_verify_fixture", lambda *_: None)
+        # test-contract: seam simulate private settings errors
+        monkeypatch.setattr(work, "_settings", failed)
     assert work.run(args, [], None) == 1
     raw = args.receipt[0].read_text()
     receipt = json.loads(raw)
     assert receipt["verdict"] == "failed"
-    assert receipt["reason"] == reason
+    assert (receipt["failure_step"], receipt["failure_code"]) == (step, code)
     assert receipt.keys() == set(modules.receipts.FIELDS)
-    assert "PRIVATE source transcript" not in raw
+    stderr = capsys.readouterr().err
+    assert stderr == f"replay workload failed: {step} / {code}\n"
+    assert all(value not in raw + stderr for value in private)
     assert not Path(receipt["paths"]["raw"]).exists()
 
 
@@ -493,7 +536,7 @@ def test_ordinary_home_refuses_before_production(modules, tmp_path, monkeypatch)
     # test-contract: seam forbid any production open after attestation refusal
     monkeypatch.setattr(modules.workload, "_run_production", production)
     assert modules.workload.run(args, [], None) == 1
-    assert json.loads(args.receipt[0].read_text())["reason"] == "attestation"
+    assert json.loads(args.receipt[0].read_text())["failure_code"] == "attestation_refused"
     assert not list(home.iterdir())
 
 
@@ -545,33 +588,77 @@ def test_fixed_order_turns_and_probes_without_wall_clock(modules, monkeypatch):
     ]
 
 
-def test_production_eviction_parity_on_independent_synthetic_sessions(modules, tmp_path):
+@pytest.mark.parametrize("prompt_words", [1, 7000])
+def test_production_eviction_parity_on_independent_synthetic_sessions(modules, tmp_path, monkeypatch, prompt_words):
     from zeta.core.session import SessionManager
+    from zeta.protocol.types import Message, MessageRole, TextContent
 
+    work = modules.workload
+    sid = "0" * 32
+    state = SimpleNamespace(att=None)
+    monkeypatch.setattr(work, "validate_replay_home", lambda **_: state.att)
+    # test-contract: seam simulate imports from the synthetic worktree
+    monkeypatch.setattr(work, "_imports", list)
+
+    def no_transport(*_a, **_kw):
+        raise RuntimeError("private test transport cut")
+
+    # test-contract: run real measurement and forced compaction before cutting at transport startup
+    monkeypatch.setattr(work, "StubOllama", no_transport)
     runs = []
-    for state in ("off", "on"):
-        home = tmp_path / state
+    preflight_path = tmp_path / "preflight.json"
+    for index, mode in enumerate(("preflight", "off", "on", "changed"), 1):
+        home = tmp_path / mode
         manager = SessionManager(home)
-        opened = manager.create(provider="ollama", model="bench-stub", cwd=home, auto_project=False)
-        sid = opened.metadata.session_id
+        opened = manager.create(provider="ollama", model="bench-stub", cwd=home, auto_project=False, _session_id=sid,
+                                system_prompt="synthetic floor " * (prompt_words + (mode == "changed")))
+        opened.store.append_message(Message(MessageRole.ASSISTANT, [TextContent("private synthetic turn")],
+                                            metadata={"context_calibration_ratio": 1.5}))
         opened.store.close()
-        scale, parity = modules.workload._evict(home, sid)
-        assert scale["start"]["markers"] == 0
-        assert scale["end"]["markers"] == 1
-        assert scale["end"]["budget"] == 8192
-        assert "slice8 eviction" not in json.dumps(parity)
-        runs.append(parity)
+        before = {p: p.read_bytes() for p in home.rglob("*") if p.is_file()}
+        state.att = SimpleNamespace(version=1, run_id=f"{index:032x}", allowed_session_ids=[sid], head=HEAD,
+                                    worktree=tmp_path, home=home, session_id=sid, session_dir=home / "sessions" / sid)
+        path = tmp_path / f"{mode}.json"
+        args = SimpleNamespace(receipt=[path], session_id=sid, head=HEAD, tree=tmp_path, telemetry=mode,
+                               run_id="1" * 32, pair_id="2" * 32, sample_id="3" * 32, order=1,
+                               preflight=[preflight_path], output=tmp_path / "summary.json")
+        if mode == "preflight":
+            assert work.preflight(args) == 0
+            assert {p: p.read_bytes() for p in home.rglob("*") if p.is_file()} == before
+            preflight = json.loads(path.read_text())
+            assert preflight.keys() == set(modules.receipts.PREFLIGHT_FIELDS)
+            assert (preflight["fixture"]["fixed_floor_tokens"] > 8192) == (prompt_words == 7000)
+        else:
+            assert work.run(args, [], None) == 1
+            run = json.loads(path.read_text())
+            if mode == "changed":
+                assert (run["failure_step"], run["failure_code"]) == ("fixture_measure", "fixture_changed")
+                assert {p: p.read_bytes() for p in home.rglob("*") if p.is_file()} == before
+            else:
+                assert run["failure_step"] == "receiver_start"
+                assert run["fixture"] == preflight["fixture"]
+                assert run["fixture_proof_digest"] == preflight["fixture_proof_digest"]
+                fixture = run["fixture"]
+                assert fixture["fixed_floor_tokens"] < fixture["assembly_budget_tokens"] < fixture["pressured_context_tokens"]
+                assert fixture["pinned_provider_budget"] > fixture["assembly_budget_tokens"]
+                assert run["scale"]["end"]["budget"] == fixture["pinned_provider_budget"]
+                assert run["scale"]["end"]["markers"] == 1
+                assert run["scale"]["end"]["branch_head"] - run["scale"]["start"]["branch_head"] == 41
+                runs.append(run["parity"])
+        assert all(secret not in path.read_text() for secret in ("private synthetic turn", "synthetic floor", "slice8 eviction"))
     assert runs[0] == runs[1]
 
 
 def test_signal_during_staging_cannot_publish_a_pass(modules, tmp_path, monkeypatch):
     work, primitives = modules.workload, modules.primitives
     args = SimpleNamespace(
-        receipt=[tmp_path / "result.json"], output=tmp_path / "summary.json", run_id="3" * 32,
+        receipt=[tmp_path / "result.json"], preflight=[tmp_path / "preflight.json"], output=tmp_path / "summary.json", run_id="3" * 32,
         sample_id="4" * 32, pair_id="5" * 32, order=1, session_id="0" * 32, telemetry="off", head=HEAD, tree=tmp_path,
     )
     att = SimpleNamespace(version=1, run_id="1" * 32, allowed_session_ids=[args.session_id], head=HEAD, worktree=tmp_path)
     monkeypatch.setattr(work, "validate_replay_home", lambda **_: att)
+    # test-contract: seam simulate imports from the synthetic worktree
+    monkeypatch.setattr(work, "_imports", list)
     # test-contract: seam inject faults without opening the retained workload
     monkeypatch.setattr(work, "_run_production", lambda *_: None)
     monkeypatch.setattr(work, "validate_evidence", lambda *_: None)
@@ -590,5 +677,194 @@ def test_signal_during_staging_cannot_publish_a_pass(modules, tmp_path, monkeypa
     assert work.run(args, [], None) == 1
     terminal = json.loads(args.receipt[0].read_text())
     assert terminal["verdict"] == "failed"
-    assert terminal["reason"] == "interrupted"
+    assert (terminal["failure_step"], terminal["failure_code"]) == ("publication", "interrupted")
     assert not Path(terminal["paths"]["raw"]).exists()
+
+
+@pytest.mark.parametrize(("step", "codes"), [
+    ("attestation", "attestation_refused"),
+    ("fixture_measure", "fixture_measure_failed fixture_changed"), ("fixture_select", "fixture_incompatible"),
+    ("settings", "settings_failed settings_mismatch"), ("provider_pin", "provider_pin_failed"),
+    ("session_open", "session_open_failed"), ("budget_write", "budget_write_failed"),
+    ("budget_readback", "budget_readback_mismatch"), ("pressure_append", "pressure_append_failed"),
+    ("forced_compaction", "compaction_failed budget_exceeded"), ("marker_check", "marker_missing"),
+    ("parity_build", "parity_build_failed"), ("receiver_start", "receiver_failed"), ("tui_drive", "tui_failed"),
+    ("health_readback", "health_failed"), ("watchdog_read", "watchdog_failed"), ("cleanup", "cleanup_failed"),
+    ("final_attestation", "head_or_import_changed"), ("evidence_validation", "evidence_invalid"),
+    ("publication", "publication_failed"),
+])
+def test_closed_failure_pairs(modules, step, codes):
+    receipts = modules.receipts
+    allowed = {*codes.split(), "timeout", "interrupted"}
+    for code in allowed:
+        row = {"failure_step": step, "failure_code": code, "verdict": "failed"}
+        receipts.validate_terminal(row)
+        with pytest.raises(ValueError, match="unexpected failure pair"):
+            receipts.validate_terminal({**row, "verdict": "passed"})
+    for invalid in ({code for values in receipts.FAILURES.values() for code in values} - allowed) | {None, "private"}:
+        with pytest.raises(ValueError, match="invalid failure pair"):
+            receipts.validate_terminal({"failure_step": step, "failure_code": invalid, "verdict": "failed"})
+
+
+@pytest.mark.parametrize(("artifact", "key", "value", "error"), [
+    ("run", "fixture.pressure_pairs", 21, "pressure size"),
+    ("run", "fixture.pressure_messages", True, "invalid counters"),
+    ("run", "fixture.assembly_budget_tokens", 9999, "fixture interval"),
+    ("run", "fixture_proof_digest", "fixture-v1:" + "0" * 64, "wrong fixture proof"),
+    ("run", "scale.pinned_budget", 5001, "wrong eviction fixture"),
+    ("run", "scale.end.budget", 5001, "wrong eviction fixture"),
+    ("run", "reason", "eviction", "wrong receipt fields"),
+    ("preflight", "head.requested", "b" * 40, "mixed head"),
+    ("preflight", "session_id", "e" * 32, "wrong fixture proof"),
+    ("preflight", "fixture.pinned_provider_budget", 5001, "wrong fixture proof"),
+    ("preflight", "verdict", "failed", "invalid failure pair"),
+])
+def test_fixture_changes_cannot_qualify(modules, evidence, preflights, artifact, key, value, error):
+    leaf = preflights[0] if artifact == "preflight" else evidence[9]
+    *parents, field = key.split(".")
+    for parent in parents:
+        leaf = leaf[parent]
+    leaf[field] = value
+    with pytest.raises(ValueError, match=error):
+        modules.receipts.evaluate(evidence, preflights, HEAD)
+
+
+@pytest.mark.parametrize("which", ["last_run", "preflight", "missing", "extra", "duplicate", "substitute"])
+def test_preflight_identity_required_for_all_ten(modules, evidence, preflights, which):
+    if which == "missing":
+        preflights.pop()
+    elif which in ("extra", "duplicate"):
+        preflights[-1 if which == "duplicate" else len(preflights):] = [preflights[0]]
+    else:
+        changed = evidence[9] if which == "last_run" else preflights[0]
+        if which == "substitute":
+            changed["session_id"] = "e" * 32
+        else:
+            changed["fixture"]["pressured_context_tokens"] += 1  # same valid midpoint
+        changed["fixture_proof_digest"] = modules.receipts.fixture_proof_digest(changed["fixture"], changed["session_id"], HEAD)
+    with pytest.raises(ValueError, match="preflight|unexpected session"):
+        modules.receipts.evaluate(evidence, preflights, HEAD)
+
+
+def test_fixture_proof_is_canonical_and_closed(modules, preflights):
+    import hashlib
+
+    row = preflights[0]
+    digest = modules.receipts.fixture_proof_digest
+    payload = {
+        "proof_schema": "telemetry-v1-fixture-proof-v1", "receipt_schema": 2,
+        "workload": "telemetry-v1", "session_id": row["session_id"], "head": HEAD, "fixture": row["fixture"],
+    }
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+    assert row["fixture_proof_digest"] == "fixture-v1:" + hashlib.sha256(canonical).hexdigest()
+    assert digest(dict(reversed(list(row["fixture"].items()))), row["session_id"], HEAD) == row["fixture_proof_digest"]
+    for key in ("messages", "row_id", "path", "content_hash", "attestation", "clock", "parity"):
+        with pytest.raises(ValueError, match="wrong receipt fields"):
+            digest({**row["fixture"], key: "private"}, row["session_id"], HEAD)
+
+
+def test_bench_readme_commands_match_parser(modules):
+    import re
+    import shlex
+
+    import bench
+
+    readme = (BENCH / "README.md").read_text().split("### `telemetry-v1` qualification", 1)[1]
+    commands = re.findall(r"```sh\n(.*?)\n```", readme, re.DOTALL)
+    args = [shlex.split(command.replace("\\\n", "").split("bench.py ", 1)[1]) for command in commands]
+    preflight = bench.parse_args(args[0])
+    assert preflight.preflight_telemetry_v1 and preflight.replay_home
+    assert preflight.receipt == [Path("$PREFLIGHT")]
+    run = bench.parse_args([{"$STATE": "on", "$ORDER": "1"}.get(token, token) for token in args[1]])
+    assert run.workload == "telemetry-v1" and run.preflight == [Path("$PREFLIGHT")]
+    for invalid in ("--workload telemetry-v1", "--score-telemetry-pairs", "--session fresh", "--probe context",
+                    "--telemetry off", "--pair-id pair", "--run-id run", "--sample-id sample", "--order 1",
+                    "--output summary.json", "--receipt second.json", "--preflight other.json"):
+        with pytest.raises(SystemExit) as exc:
+            bench.parse_args([*args[0], *invalid.split()])
+        assert exc.value.code == 2
+
+
+@pytest.mark.parametrize("fault", ["gap", "snapshot", "accounting", "measurement"])
+def test_preflight_measurement_failures_do_not_mutate(modules, tmp_path, monkeypatch, capsys, fault):
+    from zeta.core.context import ContextAssembler
+    from zeta.core.context_parts.pressure import CompactionPressure
+    from zeta.core.session import SessionManager
+    from zeta.core.store import ConversationStore
+
+    home = tmp_path / "copy"
+    opened = SessionManager(home).create(provider="ollama", model="bench-stub", cwd=home, auto_project=False)
+    sid = opened.metadata.session_id
+    opened.store.close()
+    before = {p: p.read_bytes() for p in home.rglob("*") if p.is_file()}
+    att = SimpleNamespace(version=1, run_id="1" * 32, allowed_session_ids=[sid], head=HEAD, worktree=tmp_path, home=home)
+    work = modules.workload
+    monkeypatch.setattr(work, "validate_replay_home", lambda **_: att)
+    private = "/private/file PRIVATE provider payload and transcript text"
+
+    def fail(*_a, **_kw):
+        raise type("PrivateException", (RuntimeError,), {})(private)
+
+    if fault == "gap":
+        async def measure(*_a):
+            return CompactionPressure(1, 2)
+
+        monkeypatch.setattr(ContextAssembler, "measure_compaction_pressure", measure)
+    elif fault == "snapshot":
+        # test-contract: seam inject read failure during snapshot load
+        monkeypatch.setattr(ConversationStore, "stream_rows", fail)
+    elif fault == "accounting":
+        # test-contract: seam inject failure inside production accounting
+        monkeypatch.setattr(ContextAssembler, "_count", fail)
+    else:
+        monkeypatch.setattr(ContextAssembler, "measure_compaction_pressure", fail)
+    args = SimpleNamespace(receipt=[tmp_path / "preflight.json"], session_id=sid, head=HEAD, tree=tmp_path)
+    assert work.preflight(args) == 1
+    raw = args.receipt[0].read_text()
+    result = json.loads(raw)
+    pair = ("fixture_select", "fixture_incompatible") if fault == "gap" else ("fixture_measure", "fixture_measure_failed")
+    assert result["verdict"] == "failed" and (result["failure_step"], result["failure_code"]) == pair
+    stderr = capsys.readouterr().err
+    assert stderr == f"replay workload failed: {pair[0]} / {pair[1]}\n"
+    assert all(s not in raw + stderr for s in (private, "PrivateException", str(tmp_path)))
+    assert {p: p.read_bytes() for p in home.rglob("*") if p.is_file()} == before
+
+
+@pytest.mark.parametrize("fault", ["ordinary", "head", "import", "session_symlink", "output_inside_home"])
+def test_preflight_refuses_before_open(modules, tmp_path, monkeypatch, capsys, fault):
+    from zeta.core.session import SessionManager
+
+    home = tmp_path / "copy"
+    sid, run_id = "1" * 32, "2" * 32
+    session = home / "sessions" / sid
+    session.mkdir(parents=True)
+    if fault == "session_symlink":
+        session.rmdir()
+        session.symlink_to(tmp_path)
+    if fault != "ordinary":
+        att = home / ".replay-home-v1.json"
+        att.write_text(json.dumps({"version": 1, "run_id": run_id, "allowed_session_ids": [sid]}))
+        att.chmod(0o600)
+    monkeypatch.setenv("ZETA_HOME", str(home))
+    monkeypatch.setenv("ZETA_REPLAY_RUN_ID", run_id)
+
+    def opened(*_a, **_kw):
+        pytest.fail("preflight opened an unattested session")
+
+    monkeypatch.setattr(SessionManager, "open", opened)
+    tree = BENCH.parents[1]
+    if fault == "import":
+        tree = tmp_path / "foreign-tree"
+        (tree / "src/zeta").mkdir(parents=True)
+    path = (home if fault == "output_inside_home" else tmp_path) / "preflight.json"
+    assert modules.workload.preflight(SimpleNamespace(receipt=[path], tree=tree, head=HEAD, session_id=sid)) == 1
+    stderr = capsys.readouterr().err
+    if fault == "output_inside_home":
+        assert not path.exists() and stderr.endswith("publication / publication_failed\n")
+    else:
+        raw = path.read_text()
+        result = json.loads(raw)
+        assert (result["failure_step"], result["failure_code"]) == ("attestation", "attestation_refused")
+        assert stderr.endswith("attestation / attestation_refused\n")
+        assert str(tmp_path) not in raw
+    assert str(tmp_path) not in stderr

@@ -140,3 +140,49 @@ TUI open, `replay_attestation.validate_replay_home()` refuses the run unless:
 running `--replay-home` directly against an ordinary home containing a valid
 closed session is therefore refused before any production open or write, leaving
 the source home unchanged.
+
+### `telemetry-v1` qualification
+
+before the first measured run, publish one passed preflight per selected
+session, both at the same exact clean head. use a fresh wrapper copy for each
+preflight and each run. preflight is read-only: it measures one fixed block of
+20 user/assistant pairs against the production context. it rejects a session
+unless the compactible floor is below the calibrated assembly budget and the
+assembly budget is below the pressured context. selection takes the midpoint of
+the interval and pins the smallest provider budget that reaches it. the block
+never grows or repeats.
+
+```sh
+uv run python scripts/bench/replay_session.py --session "$SESSION" -- \
+  uv run python scripts/bench/bench.py --replay-home --session-id "$SESSION" --head "$HEAD" \
+  --preflight-telemetry-v1 --receipt "$PREFLIGHT"
+```
+
+for each session, run orders 1–10 in pairs `off/on`, `on/off`, `off/on`,
+`on/off`, `off/on`. each run takes its session's preflight and a new receipt
+path; all runs name the same intended summary. use fresh run and sample ids
+for each run, and one pair id shared by the two runs in each pair.
+
+```sh
+uv run python scripts/bench/replay_session.py --session "$SESSION" -- \
+  uv run python scripts/bench/bench.py --replay-home --session-id "$SESSION" --head "$HEAD" \
+  --workload telemetry-v1 --preflight "$PREFLIGHT" --receipt "$RECEIPT" --output "$SUMMARY" \
+  --telemetry "$STATE" --run-id "$RUN" --sample-id "$SAMPLE" --pair-id "$PAIR" --order "$ORDER"
+```
+
+with all 20 passed terminal receipts, invoke `bench.py --score-telemetry-pairs`
+with `--head`, `--output`, both `--preflight` inputs, and one `--receipt` per
+run. schema v2 requires each session's preflight and all ten runs to agree on
+all fixture integers and `fixture_proof_digest`. the scorer recomputes the
+canonical proof from those integers, the session id, and the exact head and
+schema/workload identity. the separate compaction parity digest is only an
+off/on pair check. timing and other gate results still come from run receipts;
+fresh on runs must report receiver schema 11 `collecting`.
+
+failed artifacts use closed `failure_step` / `failure_code` pairs, not exception
+text. `fixture_measure / fixture_measure_failed` means a measurement operation
+failed; `fixture_select / fixture_incompatible` means no usable interval;
+`fixture_measure / fixture_changed` means a new measurement differs from the
+preflight. a missing or failed preflight blocks the start. after any failed or
+incomplete run, reject the entire attempt and restart all 20 from fresh copies
+and new artifacts after review. schema v1 receipts cannot qualify.

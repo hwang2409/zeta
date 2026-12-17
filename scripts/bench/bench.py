@@ -70,15 +70,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "telemetry-v1 runs only through replay_session.py. Prepare one new receipt "
         "per run, and give all runs the same intended summary path. For each of "
         "two sessions use orders 1–10: off/on, on/off, off/on, on/off, off/on. "
-        "Score all 20 terminal JSON receipts together; no warmups or exclusions."
+        "Score two preflights and all 20 terminal JSON receipts together; no exclusions."
     ))
     parser.add_argument(
         "--replay-home",
         action="store_true",
         help="validate a wrapper-attested replay ZETA_HOME without copying",
     )
-    parser.add_argument("--score-telemetry-pairs", action="store_true")
-    parser.add_argument("--workload", choices=["telemetry-v1"])
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--score-telemetry-pairs", action="store_true")
+    mode.add_argument("--preflight-telemetry-v1", action="store_true")
+    mode.add_argument("--workload", choices=["telemetry-v1"])
+    parser.add_argument("--preflight", type=Path, action="append", help="passed preflight JSON input")
     parser.add_argument("--telemetry", choices=["off", "on"])
     for name in ("run-id", "pair-id", "sample-id"):
         parser.add_argument(f"--{name}")
@@ -116,20 +119,44 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             parser.error("--replay-home requires --head")
         if args.session or args.probe:
             parser.error("--replay-home cannot be combined with exploratory --session or --probe")
-    workload_options = (args.telemetry, args.run_id, args.pair_id, args.sample_id, args.order)
-    if args.score_telemetry_pairs:
-        if args.replay_home or args.workload or args.session or args.probe or any(v is not None for v in workload_options):
-            parser.error("scoring reads receipts only")
-        if not args.head or not args.receipt or not args.output:
-            parser.error("scoring requires --head, --receipt and --output")
-    elif args.workload:
-        if not args.replay_home or any(v is None for v in workload_options):
-            parser.error("workload requires attested replay, telemetry, run/pair/sample ids and order")
-        if not args.receipt or len(args.receipt) != 1 or not args.output:
-            parser.error("workload requires one --receipt and the intended --output")
-    elif args.receipt or args.output or any(v is not None for v in workload_options):
-        parser.error("evidence flags require workload or scoring mode")
+    _validate_evidence_mode(parser, args)
     return args
+
+
+def _validate_evidence_mode(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
+    run_options = (args.telemetry, args.run_id, args.pair_id, args.sample_id, args.order)
+    run_option_count = sum(value is not None for value in run_options)
+    receipt_count = len(args.receipt or [])
+    preflight_count = len(args.preflight or [])
+    checks: tuple[tuple[bool, str], ...]
+    if args.score_telemetry_pairs:
+        checks = (
+            (any((args.replay_home, args.workload, args.session, args.probe, run_option_count)),
+             "scoring reads receipts only"),
+            (not all((args.head, receipt_count, args.output, preflight_count == 2)),
+             "scoring requires --head, two --preflight inputs, --receipt and --output"),
+        )
+    elif args.preflight_telemetry_v1:
+        checks = ((
+            any((not args.replay_home, preflight_count, args.output, args.serve_traffic_only,
+                 run_option_count, receipt_count != 1)),
+            "preflight requires attested replay and one --receipt, with no run or summary options",
+        ),)
+    elif args.workload:
+        checks = (
+            (not args.replay_home or run_option_count != len(run_options),
+             "workload requires attested replay, telemetry, run/pair/sample ids and order"),
+            (not all((receipt_count == 1, preflight_count == 1, args.output)),
+             "workload requires one --preflight, one --receipt and the intended --output"),
+        )
+    else:
+        checks = ((
+            any((receipt_count, preflight_count, args.output, run_option_count)),
+            "evidence flags require workload or scoring mode",
+        ),)
+    for invalid, error in checks:
+        if invalid:
+            parser.error(error)
 
 
 # Populated only by exploratory mode; --replay-home never imports sandbox/copy helpers.
@@ -940,10 +967,14 @@ def main(argv: list[str] | None = None) -> int:
         from replay_receipts import score
 
         try:
-            return score(args.receipt, args.output, args.head)
-        except (OSError, ValueError) as exc:
-            print(f"scorer refused: {exc}", file=sys.stderr)
+            return score(args.receipt, args.preflight, args.output, args.head)
+        except (OSError, ValueError):
+            print("scorer refused: publication / publication_failed", file=sys.stderr)
             return 1
+    if args.preflight_telemetry_v1:
+        from replay_workload import preflight
+
+        return preflight(args)
     if args.workload:
         from replay_workload import run
 

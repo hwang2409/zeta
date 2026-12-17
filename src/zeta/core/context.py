@@ -10,6 +10,7 @@ from typing import Any, NoReturn
 from .context_parts.budget import ContextRequestBudget
 from .context_parts.markers import ContextMarkerMixin
 from .context_parts.preparation import ContextPreparation
+from .context_parts.pressure import CompactionPressure, measure_compaction_pressure
 from .context_parts.types import (
     AssembledContext,
     _AssemblyPreparation,
@@ -87,14 +88,6 @@ BudgetExceeded = RequestBudgetExceeded
 
 class StaleBranchError(RuntimeError):
     """The active branch changed while a summary was in flight."""
-
-
-def _text_from_message(message: Message) -> str:
-    parts: list[str] = []
-    for block in message.content:
-        if isinstance(block, TextContent):
-            parts.append(block.text)
-    return "".join(parts)
 
 
 class ContextAssembler(ContextMarkerMixin):
@@ -443,6 +436,9 @@ class ContextAssembler(ContextMarkerMixin):
         """Drop an unconsumed preparation, including its message graph."""
         self._preparation_owner.discard()
 
+    async def measure_compaction_pressure(self, pressure_messages: Sequence[Message]) -> CompactionPressure:
+        """Measure a hypothetical append without preparing or changing context."""
+        return await measure_compaction_pressure(self, pressure_messages)
 
     async def prepare_context(
         self,
@@ -1341,11 +1337,11 @@ class ContextAssembler(ContextMarkerMixin):
         self, system_append: str = "", system_prompt: Message | None = None
     ) -> Message | None:
         prompt = self.system_prompt if system_prompt is None else system_prompt
-        if not _text_from_message(prompt).strip():
+        base = "".join(block.text for block in prompt.content if isinstance(block, TextContent))
+        if not base.strip():
             return None
         if not system_append:
             return prompt
-        base = _text_from_message(prompt)
         return Message(MessageRole.SYSTEM, [TextContent(f"{base}\n\n{system_append}")])
 
     def _total_tokens(self, messages: Sequence[Message]) -> int:
