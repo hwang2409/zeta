@@ -67,6 +67,9 @@ FEATURE_EFFECTS: dict[FeatureDescriptor, str] = {
     ),
     FeatureDescriptor.PROJECTS_MEMORY_V2: '`project_show` and `project_memory_log` return the entry-memory views',
     FeatureDescriptor.ABORT_SCOPE: '`abort` accepts `scope: "session" \\| "foreground"`; adds `clear_steering`',
+    FeatureDescriptor.NOTIFICATION_CONTEXT_TERMINAL_ASSOCIATION_V1: (
+        "protocol 1.2; adds terminal association receipts and `notification_context_associated`"
+    ),
     FeatureDescriptor.NOTIFICATION_CONTEXT_V1: 'adds `notification_context_register` and `notification_context_claimed`',
     FeatureDescriptor.SEND_HOST_CONTEXT: (
         '`send` accepts `host_context`, bounded host data stored with that user message and framed for the '
@@ -257,10 +260,11 @@ def errors_table() -> str:
 
 
 def events_table() -> str:
-    return _table(("event", "features", "access", "destination", "legacy observers", "gated fields"), [
+    return _table(("event", "features", "access", "destination", "legacy observers", "gated fields", "excluded features"), [
         (_code(item.value), _names(item.features), _code(item.access.value), item.destination,
          "yes" if item.legacy_observers else "no",
-         "; ".join(f"{_code(name)} needs {_names(needs)}" for name, needs in item.field_features.items()) or "none")
+         "; ".join(f"{_code(name)} needs {_names(needs)}" for name, needs in item.field_features.items()) or "none",
+         _names(item.excluded_features))
         for item in EventDescriptor
     ])
 
@@ -330,6 +334,7 @@ def bundle() -> str:
             item.value: {
                 "features": sorted(item.features), "access": item.access.value, "destination": item.destination,
                 "legacy_observers": item.legacy_observers,
+                **({"excluded_features": sorted(item.excluded_features)} if item.excluded_features else {}),
                 "field_features": {name: sorted(needs) for name, needs in item.field_features.items()},
                 "params": EVENT_PARAMS[item.value],
             }

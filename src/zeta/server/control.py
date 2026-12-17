@@ -106,6 +106,7 @@ class ServeControl:
         self._no_state_change = asyncio.Event()
         self._no_state_change.set()
         self._session_swap_active = False
+        self._announced_associations: set[tuple[str, str]] = set()
         self._binding_transitions = 0
         self._binding_clear_task: asyncio.Task[None] | None = None
         self._session_swap_id: str | None = None
@@ -1185,11 +1186,22 @@ class ServeControl:
             and state.session_id == session_id
         )
         kind = event.type
-        if kind is StreamEventType.NOTIFICATION_CONTEXT_CLAIMED:
-            await self._notify(
-                EventDescriptor.NOTIFICATION_CONTEXT_CLAIMED, session_id,
-                data=event.data, replay_row=RowFacts(seq=event.row_seq),
-            )
+        if kind is StreamEventType.NOTIFICATION_CONTEXT_ASSOCIATED:
+            if session_id is not None and (data := self._new_associations(session_id, event.data)):
+                from ..core.store.notification_context import claim_projection
+
+                row = RowFacts(seq=event.row_seq)
+                # Admit both projections before waiting for either writer.
+                claim = self._admit_event(
+                    EventDescriptor.NOTIFICATION_CONTEXT_CLAIMED, session_id,
+                    data=claim_projection(data), replay_row=row,
+                )
+                association = self._admit_event(
+                    EventDescriptor.NOTIFICATION_CONTEXT_ASSOCIATED, session_id,
+                    data=data, replay_row=row,
+                )
+                await claim.delivered()
+                await association.delivered()
             return
         if kind is StreamEventType.DELIVERY_TOOL_POLICY_CHANGED:
             return  # Delivery admission owns publication with the committed row sequence.
@@ -1431,6 +1443,22 @@ class ServeControl:
         if admitted:
             return True
         return await self._admit_event(event, session_id, feature_fields=feature_fields, **fields).delivered()
+
+    def _new_associations(self, session_id: str, data: dict) -> dict | None:
+        items = []
+        for item in data["items"]:
+            key = (session_id, item["source"]["notification_id"])
+            if key not in self._announced_associations:
+                self._announced_associations.add(key)
+                items.append(item)
+        return {"items": items} if items else None
+
+    def publish_terminal_association(self, session_id: str, data: dict, seq: int) -> None:
+        if fresh := self._new_associations(session_id, data):
+            self._admit_event(
+                EventDescriptor.NOTIFICATION_CONTEXT_ASSOCIATED, session_id,
+                wait_for_write=False, data=fresh, replay_row=RowFacts(seq=seq),
+            )
 
     def _admit_event(
         self, event: EventDescriptor, session_id: str | None, *, wait_for_write: bool = True,

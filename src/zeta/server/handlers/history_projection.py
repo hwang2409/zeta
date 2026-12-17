@@ -23,6 +23,9 @@ from ...core.store.notification_context import (
     STAGED_CONTEXT,
     claimed_event,
 )
+from ...core.store.notification_context.history import (
+    history_row as association_history_row,
+)
 from ...protocol.host_context import HOST_CONTEXT_METADATA
 from ...protocol.host_context import wire as host_context_wire
 from ...protocol.types import (
@@ -82,6 +85,7 @@ class HistoryProjection:
     frontier_row_id: str | None = None
     approval_origins: Mapping[str, object] = MappingProxyType({})
     nested_anchors: frozenset[str] = frozenset()
+    association_owners: Mapping[str, dict] = MappingProxyType({})
 
 
 @dataclass
@@ -317,6 +321,7 @@ def history_projection_from_groups(
     *,
     served_turn_end: bool,
     nested_anchors: frozenset[str],
+    association_owners: Mapping[str, dict] = MappingProxyType({}),
 ) -> HistoryProjection:
     groups = tuple(
         tuple(
@@ -334,6 +339,7 @@ def history_projection_from_groups(
         MappingProxyType(entry_index),
         approval_origins=MappingProxyType(_approval_origins(entry_index.values())),
         nested_anchors=nested_anchors,
+        association_owners=association_owners,
     )
 
 
@@ -634,6 +640,9 @@ def _history_entry_rows(
         stored = entry.data.get("_notification")
         return [] if stored is None else [_notification_row(entry.data["notification_id"], stored)]
 
+    if entry_type == "notification_context_registered":
+        return []  # Only the derived public owner fact appears in history.
+
     message = entry.data["message"]
     content = []
     for index, block in enumerate(message.get("content", [])):
@@ -810,7 +819,7 @@ def _history_group(
     raw = [
         _annotate_nested_history(row, projection)
         for entry in projection.entry_groups[index]
-        for row in _history_entry_rows(
+        for row in (*_history_entry_rows(
             entry,
             projection.approval_calls,
             projection.approval_origins,
@@ -820,7 +829,8 @@ def _history_group(
             approval_origin=approval_origin,
             delivery_policy=delivery_policy,
             notification_context=notification_context,
-        )
+        ), *([association_history_row(entry.id, projection.association_owners[entry.id])]
+              if entry.id in projection.association_owners else []))
     ]
     if codec is None:
         codec = FrameCodec()

@@ -7,7 +7,7 @@ from collections.abc import Callable
 from types import SimpleNamespace
 
 from ...core.store import ObserverSnapshotChanged
-from ...core.store._history_index import InvalidHistoryPageRequest
+from ...core.store._history_index import InvalidHistoryPageRequest, StaleHistoryBoundary
 from ..protocol import MAX_REQUEST_ID_BYTES, ErrorDescriptor, FrameCodec, ProtocolError
 from ..runtime import ServerRuntime
 from . import child_run_lifecycle
@@ -562,10 +562,19 @@ def replay_history(
     approval_origin: bool = False,
     delivery_policy: bool = False,
     notification_context: bool = False,
+    terminal_association: bool = False,
     supplied_validator: object = _MISSING_VALIDATOR,
 ) -> tuple[dict, int, str | None]:
     """Return the newest backward page and its stable frontier row."""
     store = runtime.opened.store
+    if terminal_association:
+        return _indexed_backward_history(
+            store, None, supplied_validator,
+            include_delivery_id=include_delivery_id, fidelity=fidelity, content_read=content_read,
+            served_turn_end=served_turn_end, approval_origin=approval_origin,
+            delivery_policy=delivery_policy, notification_context=notification_context,
+            terminal_association=True,
+        )
     return _stable_history_read(
         lambda _final: store,
         lambda _store: _backward_history_page(
@@ -717,44 +726,56 @@ def _backward_history_request(
     approval_origin: bool = False,
     delivery_policy: bool = False,
     notification_context: bool = False,
+    terminal_association: bool = False,
 ) -> dict:
-    before = params["before"]
-    validator = params.get("history_validator")
-    requested_end = validator.get("end") if isinstance(validator, dict) else None
     store = runtime.opened.store
-    read_page = None if child_runs else getattr(store, "history_index_page", None)
+    before = params["before"]
+    validator = params.get("history_validator", _MISSING_VALIDATOR)
+    if terminal_association or not child_runs:
+        indexed = _indexed_backward_history(
+            store, before, validator, include_delivery_id=include_delivery_id,
+            fidelity=fidelity, content_read=content_read, served_turn_end=served_turn_end,
+            approval_origin=approval_origin, delivery_policy=delivery_policy,
+            notification_context=notification_context, terminal_association=terminal_association,
+        )
+        if indexed is not None:
+            return indexed[0]
+    return _projected_backward_history_request(
+        runtime, params, include_delivery_id=include_delivery_id, fidelity=fidelity,
+        content_read=content_read, served_turn_end=served_turn_end, child_runs=child_runs,
+        approval_origin=approval_origin, delivery_policy=delivery_policy,
+        notification_context=notification_context,
+    )
+
+
+def _indexed_backward_history(
+    store, before, validator, *, include_delivery_id, fidelity, content_read,
+    served_turn_end, approval_origin, delivery_policy, notification_context, terminal_association,
+):
+    read_page = getattr(store, "history_index_page", None)
     try:
-        page = read_page(
-            {
-                "backward": True,
-                "before": before,
-                **({"end": requested_end} if before is not None else {}),
-            }
-        ) if read_page is not None else None
+        page = read_page({
+            "backward": True, "before": before,
+            **({"end": validator["end"]} if validator is not _MISSING_VALIDATOR else {}),
+        }) if read_page is not None else None
     except InvalidHistoryPageRequest as exc:
         raise ProtocolError(ErrorDescriptor.INVALID_PARAMS, str(exc)) from exc
+    except StaleHistoryBoundary as exc:
+        raise ProtocolError(
+            ErrorDescriptor.HISTORY_SNAPSHOT_STALE,
+            "session history changed; restart from the newest page",
+        ) from exc
     if page is None:
-        return _projected_backward_history_request(
-            runtime,
-            params,
-            include_delivery_id=include_delivery_id,
-            fidelity=fidelity,
-            content_read=content_read,
-            served_turn_end=served_turn_end,
-            child_runs=child_runs,
-            approval_origin=approval_origin,
-            delivery_policy=delivery_policy,
-            notification_context=notification_context,
-        )
+        if terminal_association:
+            raise ProtocolError(ErrorDescriptor.STATE_READ_UNAVAILABLE, "state unavailable", {"retryable": True})
+        return None
     validator = history_validator(
-        (page.total, page.endpoint, page.repair_generation),
-        supplied=(
-            _MISSING_VALIDATOR if before is None else params["history_validator"]
-        ),
+        (page.total, page.endpoint, page.repair_generation), supplied=validator,
     )
     projection = history_projection_from_groups(
         page.groups, page.approval_calls, served_turn_end=served_turn_end,
         nested_anchors=page.nested_anchors,
+        **({"association_owners": page.association_owners or {}} if terminal_association else {}),
     )
     local_before = len(page.groups)
     result, _expanded = _backward_page_history(
@@ -767,7 +788,7 @@ def _backward_history_request(
         first_page=before is None,
         approval_origin=approval_origin,
         delivery_policy=delivery_policy,
-        notification_context=notification_context,
+        notification_context=notification_context and not terminal_association,
         snapshot_checked=True,
     )
     boundary = result["next_before"]
@@ -775,7 +796,7 @@ def _backward_history_request(
         page.start if page.start > 0 else None
     )
     result["history_validator"] = validator
-    return result
+    return result, *page.frontier
 
 
 def _forward_history_request(
@@ -790,15 +811,18 @@ def _forward_history_request(
     approval_origin: bool = False,
     delivery_policy: bool = False,
     notification_context: bool = False,
+    terminal_association: bool = False,
 ) -> dict:
     store = runtime.opened.store
-    read_page = None if child_runs else getattr(store, "history_index_page", None)
+    read_page = None if child_runs and not terminal_association else getattr(store, "history_index_page", None)
     offset = params.get("offset", 0)
     try:
         page = read_page({"offset": offset}) if read_page is not None else None
     except InvalidHistoryPageRequest as exc:
         raise ProtocolError(ErrorDescriptor.INVALID_PARAMS, str(exc)) from exc
     if page is None:
+        if terminal_association:
+            raise ProtocolError(ErrorDescriptor.STATE_READ_UNAVAILABLE, "state unavailable", {"retryable": True})
         return _projected_forward_history_request(
             runtime,
             params,
@@ -814,6 +838,7 @@ def _forward_history_request(
     projection = history_projection_from_groups(
         page.groups, page.approval_calls, served_turn_end=served_turn_end,
         nested_anchors=page.nested_anchors,
+        **({"association_owners": page.association_owners or {}} if terminal_association else {}),
     )
     result, _expanded = page_history(
         projection,
@@ -823,7 +848,7 @@ def _forward_history_request(
         content_read=content_read,
         approval_origin=approval_origin,
         delivery_policy=delivery_policy,
-        notification_context=notification_context,
+        notification_context=notification_context and not terminal_association,
     )
     local_next = result["next_offset"]
     consumed = len(page.groups) if local_next is None else local_next
@@ -873,6 +898,7 @@ def history(
     approval_origin: bool = False,
     delivery_policy: bool = False,
     notification_context: bool = False,
+    terminal_association: bool = False,
 ) -> dict:
     backward_keys = {"before", "history_validator"}
     if backward_keys.intersection(params) and not backward_enabled:
@@ -895,6 +921,7 @@ def history(
                 approval_origin=approval_origin,
                 delivery_policy=delivery_policy,
                 notification_context=notification_context,
+                terminal_association=terminal_association,
             ),
             has_end=params["before"] is not None,
         )
@@ -920,6 +947,7 @@ def history(
             approval_origin=approval_origin,
             delivery_policy=delivery_policy,
             notification_context=notification_context,
+            terminal_association=terminal_association,
         ),
         has_end=False,
     )

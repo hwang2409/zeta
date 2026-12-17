@@ -2132,6 +2132,34 @@ may contain the escaped model frame; the event has no context payload.
 | `-32005` at either capacity limit | `{"code":"notification_context_capacity","limit":256}` |
 | `-32000` corrupt transcript | existing storage error; no context echoed |
 
+#### terminal associations (`notification_context_terminal_association_v1`)
+
+Offer this feature with `notification_context_v1` on protocol 1.2. The existing
+method adds `status: "registered"` for a pending receipt, or
+`status: "terminal_associated"` and `source: {"notification_id": "..."}` when
+an eligible terminal completion was already staged or acknowledged on the
+active branch. An exact retry changes only `duplicate`. A changed retry is
+`notification_context_conflict`, even after consumption or expiry. Without the
+extension the original source-free result and `notification_context_work_retired`
+behavior still apply.
+
+The extension receives `notification_context_associated` instead of
+`notification_context_claimed`. `data.items` contains 1–256 objects with only
+`correlation_key`, `work: {"kind", "id"}`, and `source: {"notification_id"}`.
+Deduplicate the live event and the receipt by session ID and source notification
+ID. History IDs are `<owner-row-id>:notification_context_associated`. The owner
+is the late registration row or the first consuming staged message or direct
+acknowledgement after registration. A later branch switch cannot transfer
+ownership. Direct acknowledgements add no live signal; consult history.
+
+Extension history requires a current derived history index. A writable store
+can rebuild it; a read-only observer cannot. If no indexed page is available,
+both forward and backward reads return JSON-RPC `-32005`, message
+`state unavailable`, and data `{"code":"state_unavailable","retryable":true}`.
+Appending a suffix does not invalidate a pinned backward continuation; a changed
+boundary or transcript repair does.
+
+
 ### `approve` and `deny`
 
 Params: required `request_id`, a non-empty string matching an approval request,
@@ -3881,61 +3909,62 @@ Every event frame is `{"jsonrpc": "2.0", "method": "event", "params": {...}}`;
 Event routing is:
 
 <!-- generated:events -->
-| event | features | access | destination | legacy observers | gated fields |
-| --- | --- | --- | --- | --- | --- |
-| `agent_start` | none | `read` | session | no | none |
-| `turn_start` | none | `read` | session | no | none |
-| `compaction_start` | none | `read` | session | no | none |
-| `compaction_end` | none | `read` | session | no | none |
-| `message_start` | none | `read` | session | no | none |
-| `assistant_delta` | none | `read` | session | no | none |
-| `assistant_message` | none | `read` | session | no | none |
-| `retry` | none | `read` | session | no | none |
-| `assistant_reset` | `assistant_reset` | `read` | session | no | none |
-| `approval_request` | none | `read` | session | no | none |
-| `approval_end` | none | `read` | session | no | none |
-| `tool_start` | none | `read` | session | no | none |
-| `tool_output` | none | `read` | session | no | none |
-| `tool_end` | none | `read` | session | no | none |
-| `sub_agent_receipt` | none | `read` | session | no | none |
-| `child_idle` | none | `read` | session | no | none |
-| `child_recovered` | `child_recovery` | `read` | session | no | none |
-| `child_suspended` | `child_recovery` | `read` | session | no | none |
-| `child_hold` | none | `read` | session | no | none |
-| `child_stall` | none | `read` | session | no | none |
-| `task_exit_notification` | none | `read` | session | no | none |
-| `project_inbox_notification` | none | `read` | session | no | none |
-| `project_inbox_health` | none | `read` | session | no | none |
-| `child_question` | none | `read` | session | no | none |
-| `child_question_withdrawn` | none | `read` | session | no | none |
-| `child_message_delivered` | none | `read` | session | no | none |
-| `account_limit` | none | `read` | session | no | none |
-| `account_state_unknown` | none | `read` | session | no | none |
-| `turn_end` | none | `read` | session | no | none |
-| `served_turn_end` | none | `read` | session | no | none |
-| `agent_end` | none | `read` | session | no | none |
-| `notification_context_claimed` | `notification_context_v1` | `read` | session | no | none |
-| `delivery_tool_policy_changed` | `delivery_tool_policy_v1` | `read` | session | no | none |
-| `session_tree_budget_changed` | `session_tree_budget_v1` | `read` | session | no | none |
-| `error` | none | `read` | session | no | none |
-| `delivery_status` | `delivery_id`, `session_history_fidelity` | `read` | session | no | none |
-| `memory_updated` | `memory_updated` | `read` | session | no | none |
-| `turn_aborted` | none | `read` | session | no | none |
-| `usage` | none | `read` | session | no | none |
-| `user_message` | `user_message_event` | `read` | session | no | `delivery_id` needs `delivery_id`, `user_message_delivery_id` |
-| `session_grants_changed` | `session_grants` | `read` | session | yes | none |
-| `session_settings_changed` | none | `read` | session | yes | none |
-| `replay_stream_ended` | none | `read` | connection | no | none |
-| `config_changed` | `live_config_changed` | `read` | session | no | none |
-| `child_started` | `child_run_events` | `read` | session | no | none |
-| `child_progress` | `child_run_events` | `read` | session | no | none |
-| `child_ended` | `child_run_events` | `read` | session | no | none |
-| `background_task_updated` | `run_work` | `controller_read` | session | no | none |
-| `session_retention` | `session_retention` | `controller_read` | session | yes | none |
-| `todo_updated` | `run_work` | `controller_read` | session | no | none |
-| `zeta_updated` | `zeta_updated` | `read` | global | no | none |
-| `server_closing` | none | `read` | global | no | none |
-| `parked_session_changed` | `session_park` | `controller_read` | connection | no | none |
+| event | features | access | destination | legacy observers | gated fields | excluded features |
+| --- | --- | --- | --- | --- | --- | --- |
+| `agent_start` | none | `read` | session | no | none | none |
+| `turn_start` | none | `read` | session | no | none | none |
+| `compaction_start` | none | `read` | session | no | none | none |
+| `compaction_end` | none | `read` | session | no | none | none |
+| `message_start` | none | `read` | session | no | none | none |
+| `assistant_delta` | none | `read` | session | no | none | none |
+| `assistant_message` | none | `read` | session | no | none | none |
+| `retry` | none | `read` | session | no | none | none |
+| `assistant_reset` | `assistant_reset` | `read` | session | no | none | none |
+| `approval_request` | none | `read` | session | no | none | none |
+| `approval_end` | none | `read` | session | no | none | none |
+| `tool_start` | none | `read` | session | no | none | none |
+| `tool_output` | none | `read` | session | no | none | none |
+| `tool_end` | none | `read` | session | no | none | none |
+| `sub_agent_receipt` | none | `read` | session | no | none | none |
+| `child_idle` | none | `read` | session | no | none | none |
+| `child_recovered` | `child_recovery` | `read` | session | no | none | none |
+| `child_suspended` | `child_recovery` | `read` | session | no | none | none |
+| `child_hold` | none | `read` | session | no | none | none |
+| `child_stall` | none | `read` | session | no | none | none |
+| `task_exit_notification` | none | `read` | session | no | none | none |
+| `project_inbox_notification` | none | `read` | session | no | none | none |
+| `project_inbox_health` | none | `read` | session | no | none | none |
+| `child_question` | none | `read` | session | no | none | none |
+| `child_question_withdrawn` | none | `read` | session | no | none | none |
+| `child_message_delivered` | none | `read` | session | no | none | none |
+| `account_limit` | none | `read` | session | no | none | none |
+| `account_state_unknown` | none | `read` | session | no | none | none |
+| `turn_end` | none | `read` | session | no | none | none |
+| `served_turn_end` | none | `read` | session | no | none | none |
+| `agent_end` | none | `read` | session | no | none | none |
+| `notification_context_claimed` | `notification_context_v1` | `read` | session | no | none | `notification_context_terminal_association_v1` |
+| `notification_context_associated` | `notification_context_terminal_association_v1` | `read` | session | no | none | none |
+| `delivery_tool_policy_changed` | `delivery_tool_policy_v1` | `read` | session | no | none | none |
+| `session_tree_budget_changed` | `session_tree_budget_v1` | `read` | session | no | none | none |
+| `error` | none | `read` | session | no | none | none |
+| `delivery_status` | `delivery_id`, `session_history_fidelity` | `read` | session | no | none | none |
+| `memory_updated` | `memory_updated` | `read` | session | no | none | none |
+| `turn_aborted` | none | `read` | session | no | none | none |
+| `usage` | none | `read` | session | no | none | none |
+| `user_message` | `user_message_event` | `read` | session | no | `delivery_id` needs `delivery_id`, `user_message_delivery_id` | none |
+| `session_grants_changed` | `session_grants` | `read` | session | yes | none | none |
+| `session_settings_changed` | none | `read` | session | yes | none | none |
+| `replay_stream_ended` | none | `read` | connection | no | none | none |
+| `config_changed` | `live_config_changed` | `read` | session | no | none | none |
+| `child_started` | `child_run_events` | `read` | session | no | none | none |
+| `child_progress` | `child_run_events` | `read` | session | no | none | none |
+| `child_ended` | `child_run_events` | `read` | session | no | none | none |
+| `background_task_updated` | `run_work` | `controller_read` | session | no | none | none |
+| `session_retention` | `session_retention` | `controller_read` | session | yes | none | none |
+| `todo_updated` | `run_work` | `controller_read` | session | no | none | none |
+| `zeta_updated` | `zeta_updated` | `read` | global | no | none | none |
+| `server_closing` | none | `read` | global | no | none | none |
+| `parked_session_changed` | `session_park` | `controller_read` | connection | no | none | none |
 <!-- /generated:events -->
 
 A connection receives an event only if it negotiated every feature in
@@ -4650,6 +4679,7 @@ negotiate a feature sees the behavior from before the feature existed.
 | `projects-memory-v2` | `projects` | none | `project_show` and `project_memory_log` return the entry-memory views |
 | `abort_scope` | none | none | `abort` accepts `scope: "session" \| "foreground"`; adds `clear_steering` |
 | `notification_context_v1` | none | none | adds `notification_context_register` and `notification_context_claimed` |
+| `notification_context_terminal_association_v1` | `notification_context_v1` | none | protocol 1.2; adds terminal association receipts and `notification_context_associated` |
 | `send_host_context` | none | none | `send` accepts `host_context`, bounded host data stored with that user message and framed for the model as data; `steer` and `send_images` reject it |
 | `delivery_tool_policy_v1` | none | none | enforces [delivery-scoped tool narrowing](#delivery-scoped-tool-policy) and enables its bounded result, status, event, and history projections |
 | `delivery_id` | none | none | `send` and `steer` accept durable idempotency IDs; with `send_images_delivery_id`, `send_images` does too; adds `delivery_status`; with `session_history_fidelity`, also the `delivery_status` event |

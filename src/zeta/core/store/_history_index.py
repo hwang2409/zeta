@@ -18,6 +18,8 @@ from ...agent.receipt import encode_json
 from .. import history_status, session_files
 from ..checkpoints import ConversationEntry
 from . import _row_history
+from .notification_context import history as association_history
+from .notification_context.fold import AssociationFold
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -45,6 +47,10 @@ class HistoryIndexThreadSafetyError(HistoryIndexError):
 
 class StaleHistorySnapshot(HistoryIndexError):
     """the authoritative transcript changed during a history request."""
+
+
+class StaleHistoryBoundary(HistoryIndexError):
+    """A valid index no longer contains the requested pinned end."""
 
 
 class InvalidHistoryPageRequest(HistoryIndexError):
@@ -78,6 +84,8 @@ class IndexedHistoryPage:
     endpoint: str | None
     repair_generation: str | None
     nested_anchors: frozenset[str] = frozenset()
+    association_owners: Mapping[str, dict] | None = None
+    frontier: tuple[int, str | None] = (0, None)
 
 
 class RebuildSource(NamedTuple):
@@ -93,7 +101,7 @@ class HistoryIndex:
 
     PAGE_LIMIT = 128
     PAGE_BYTES = 1024 * 1024
-    SCHEMA_VERSION = 14
+    SCHEMA_VERSION = 15
     _NAME = "history-index.sqlite3"
     _STAGING_NAME = "history-index.sqlite3.rebuild"
 
@@ -235,6 +243,7 @@ class HistoryIndex:
             "ON message_tool_calls(call_id,entry_seq)"
         )
         _row_history.create_schema(connection)
+        association_history.create_table(connection)
         connection.execute(
             "CREATE TABLE IF NOT EXISTS active_approval_requests ("
             "request_id TEXT PRIMARY KEY, request_seq INTEGER NOT NULL, "
@@ -424,6 +433,7 @@ class HistoryIndex:
                 "entries_tui_group",
             ):
                 connection.execute(f"DROP INDEX {index}")
+            fold = AssociationFold(self._session_name)
             group = 0
             tui_group = 0
             with connection:
@@ -440,11 +450,17 @@ class HistoryIndex:
                         if isinstance(entry, Mapping)
                         else json.loads(encoded)
                     )
+                    owner_count = len(fold.consumed_by_registration)
+                    fold.feed(entry_id, parent_id, entry_type, data)
+                    owns_association = len(fold.consumed_by_registration) != owner_count
+                    public_data = association_history.public_entry_data(entry_type, data)
+                    if public_data is not data:
+                        encoded = self._value(public_data)
                     active = entry_id in active_ids
                     history_group = (
-                        group if active and _row_history.belongs_in_history(entry_type, data) else None
+                        group if active and (owns_association or _row_history.belongs_in_history(entry_type, data)) else None
                     )
-                    if active and _row_history.starts_next_group(entry_type, data):
+                    if active and (owns_association or _row_history.starts_next_group(entry_type, data)):
                         group += 1
                     tui_history_group = tui_group if active else None
                     if active:
@@ -479,7 +495,7 @@ class HistoryIndex:
                         warm_batch.clear()
                     if active:
                         _row_history.write_text(
-                            connection, seq, entry_id, entry_type, data
+                            connection, seq, entry_id, entry_type, public_data
                         )
                     if active and entry_type == "message":
                         self._write_tool_calls(connection, seq, entry_id, data)
@@ -513,6 +529,7 @@ class HistoryIndex:
                     "VALUES(?,?,?,?)",
                     warm_batch,
                 )
+                association_history.write_owners(connection, fold)
                 connection.execute("CREATE INDEX entries_parent ON entries(parent_id)")
                 connection.execute("CREATE INDEX entries_type ON entries(type)")
                 connection.execute(
@@ -646,12 +663,16 @@ class HistoryIndex:
     ) -> None:
         if not entries:
             return
+        if any(association_history.affects_ownership(entry) for entry in entries):
+            raise HistoryIndexUnavailableError("association ownership requires a rebuild")
         expected_seq = int(
             connection.execute("SELECT COALESCE(MAX(seq),0) + 1 FROM entries").fetchone()[0]
         )
         if expected_seq != self._row(entries[0])[0]:
             raise HistoryIndexUnavailableError("history index delta is not contiguous")
         stored = history_status.stored_facts(connection) or {}
+        if stored.get("schema_version") != self.SCHEMA_VERSION:
+            raise HistoryIndexUnavailableError("outdated history index schema")
         projected, total, tui_total = self._project_entries(
             entries,
             int(stored.get("history_groups", 0)),
@@ -947,14 +968,13 @@ class HistoryIndex:
         connection: sqlite3.Connection,
         request: Mapping[str, object],
         total: int,
-        stored_generation: object,
+        stored: Mapping[str, object],
     ) -> IndexedHistoryPage:
         start, stop = self._page_bounds(request, total)
         groups, request_ids = self._read_groups(connection, start, stop)
         groups = _row_history.settle_notifications(connection, groups)
         endpoint_row = connection.execute(
-            "SELECT id FROM entries WHERE history_group=? AND type IN "
-            "('message','notification','warning') ORDER BY seq DESC LIMIT 1",
+            "SELECT id FROM entries WHERE history_group=? ORDER BY seq DESC LIMIT 1",
             (total - 1,),
         ).fetchone() if total else None
         return IndexedHistoryPage(
@@ -962,8 +982,10 @@ class HistoryIndex:
             start,
             total,
             self._approval_calls(connection, request_ids),
-            endpoint_row[0] if endpoint_row else None, stored_generation if isinstance(stored_generation, str) else None,
+            endpoint_row[0] if endpoint_row else None, stored.get("repair_generation"),
             _row_history.nested_anchors(connection, groups),
+            association_history.read_owners(connection, groups) or None,
+            (stored["last_seq"], stored["last_id"]),
         )
 
     def page(self, request: object, g0: object) -> IndexedHistoryPage:
@@ -976,9 +998,10 @@ class HistoryIndex:
             try:
                 page_request = request if isinstance(request, Mapping) else vars(request)
                 connection = self._connection(write=False)
+                connection.execute("BEGIN")
                 stored = history_status.stored_facts(connection)
                 requested = history_status.facts(g0)
-                if stored is None or any(
+                if stored is None or stored.get("schema_version") != self.SCHEMA_VERSION or any(
                     stored.get(key) != value for key, value in requested.items()
                 ):
                     self._available = False
@@ -986,10 +1009,8 @@ class HistoryIndex:
                 current_total = int(stored.get("history_groups", 0))
                 total = int(page_request.get("end", current_total))
                 if total < 0 or total > current_total:
-                    raise StaleHistorySnapshot
-                return self._query_page(
-                    connection, page_request, total, stored.get("repair_generation")
-                )
+                    raise StaleHistoryBoundary
+                return self._query_page(connection, page_request, total, stored)
             except HistoryIndexError:
                 raise
             except (OSError, sqlite3.Error, TypeError, ValueError, json.JSONDecodeError) as exc:
@@ -1005,8 +1026,9 @@ class HistoryIndex:
             self._check_open()
             try:
                 with closing(self._connection(write=False)) as connection:
+                    connection.execute("BEGIN")
                     stored = history_status.stored_facts(connection)
-                    if stored is None:
+                    if stored is None or stored.get("schema_version") != self.SCHEMA_VERSION:
                         raise StaleHistorySnapshot
                     yield connection, stored
             except (OSError, sqlite3.Error, TypeError, ValueError) as exc:
@@ -1055,6 +1077,7 @@ class HistoryIndex:
                 stored.get("repair_generation")
                 if isinstance(stored.get("repair_generation"), str)
                 else None,
+                association_owners=association_history.read_owners(connection, groups) or None,
             )
 
     def tui_search(

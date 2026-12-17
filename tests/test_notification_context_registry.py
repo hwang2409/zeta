@@ -52,9 +52,9 @@ async def _new_store(home, *, epoch=21):
     return await asyncio.to_thread(open_store)
 
 
-async def _register(store, **overrides):
+async def _register(store, *, terminal_association=False, **overrides):
     return await await_or_fail(
-        registry.NotificationContextRegistry(store).register(_params(store.session_id, **overrides)),
+        registry.NotificationContextRegistry(store).register(_params(store.session_id, **overrides), terminal_association=terminal_association),
         what="commit notification context",
     )
 
@@ -309,7 +309,7 @@ async def test_real_task_terminal_is_not_root_retirement(tmp_path, notify):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("race", ["register-first", "stage-first", "duplicate", "conflict"])
 async def test_competing_root_writes_are_serialized(tmp_path, monkeypatch, race):
-    store = await _new_store(tmp_path, epoch=22)
+    store = await _new_store(tmp_path, epoch=23)
     held, competing = asyncio.Event(), asyncio.Event()
     release = threading.Event()
     loop = asyncio.get_running_loop()
@@ -340,7 +340,7 @@ async def test_competing_root_writes_are_serialized(tmp_path, monkeypatch, race)
             # test-contract: seam observe when the competing command reaches the write sequencer.
             patch.setattr(store, "_commit_storage_command", observed)
             async def register():
-                return await _register(store)
+                return await _register(store, terminal_association=race == "stage-first")
 
             async def different():
                 return await _register(store, correlation_key="other")

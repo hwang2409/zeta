@@ -1,0 +1,444 @@
+from __future__ import annotations
+
+import asyncio
+import json
+from types import SimpleNamespace
+
+import pytest
+
+from tests.support.fake_backend import FakeBackend
+from tests.support.notification_fixtures import notification_payloads
+from tests.support.owned import await_or_fail
+from tests.support.replay_transport import connect_replay, negotiate, replay_server
+from tests.support.serve_contract import check_schema
+from tests.test_notification_context_delivery import _notice, _stage
+from tests.test_notification_context_registry import (
+    FEATURE,
+    METHOD,
+    TASK,
+    _new_store,
+    _params,
+    _register,
+    _rows,
+    _task_catalog,
+)
+from zeta.core.store import ConversationStore
+from zeta.core.store._step_delivery import NotificationInput
+from zeta.core.store.notification_context import (
+    NotificationContextRegistry,
+    RegistrationRefusal,
+    _RegisterCommand,
+    _Registration,
+    claimed_event,
+)
+from zeta.protocol.types import Message, MessageRole, TextContent
+from zeta.server.handlers.history import history
+from zeta.server.protocol import ErrorDescriptor, ProtocolError
+from zeta.storage_format import StorageFormatError, advance, open_writer
+from zeta.tui.checkpoints import HistoryEntryRenderer
+from zeta.tui.transcript.root_history_source import RootTUIHistorySource
+
+EXTENSION = "notification_context_terminal_association_v1"
+EVENT = "notification_context_associated"
+UNAVAILABLE = {"code": -32005, "message": "state unavailable", "data": {"code": "state_unavailable", "retryable": True}}
+pytestmark = [pytest.mark.platform, pytest.mark.asyncio]
+
+
+def _read(store, **params):
+    return history(SimpleNamespace(opened=SimpleNamespace(store=store)), params,
+                   notification_context=True, terminal_association=True, backward_enabled=True)
+
+
+def _associations(result):
+    return [row for row in result["messages"] if row.get("event") == EVENT]
+
+
+@pytest.mark.parametrize("work_kind", ["background_task", "child_run"])
+@pytest.mark.parametrize("first_delivery", ["stage", "ack"])
+@pytest.mark.parametrize("register_first", [True, False])
+async def test_physical_owner_survives_sibling_deliveries(tmp_path, work_kind, first_delivery, register_first):
+    store = await _new_store(tmp_path, epoch=23)
+    try:
+        _task_catalog(store, [TASK])
+        if work_kind == "child_run":
+            await store.append_child_run_started_async("root:1", None, None, "worker", "2026-12-15T00:00:00Z")
+        work = {"kind": work_kind, "id": TASK if work_kind == "background_task" else "root:1"}
+
+        async def notice():
+            if work_kind == "background_task":
+                return await _notice(store)
+            row, appended = await store.append_agent_notification_if_absent_async(notification_payloads()["agent_completion"])
+            assert appended
+            return row
+
+        anchor = await store.append_message_async(Message(
+            MessageRole.USER, [TextContent("fork here")], metadata={"zeta.origin": "user"},
+        ))
+        if register_first:
+            receipt = await _register(store, work=work, terminal_association=True)
+            assert receipt["status"] == "registered"
+        source = await notice()
+        if first_delivery == "stage":
+            staged = await _stage(store)
+            assert (claimed_event(staged.notification_message) is not None) is register_first
+        else:
+            await store.acknowledge_staged_delivery(None, (source.id,))
+        if not register_first:
+            receipt = await _register(store, work=work, terminal_association=True)
+            assert receipt["source"] == {"notification_id": source.id}
+        original_tip = store.branch_refs()[-1].id
+        (owner,) = _associations(await asyncio.to_thread(_read, store))
+        assert owner["data"]["items"][0]["source"] == {"notification_id": source.id}
+        assert owner["id"] == f"{original_tip}:{EVENT}"
+        await store.append_message_fork_async(anchor.id)
+        sibling = await notice()
+        assert sibling.id != source.id
+        sibling_stage = await _stage(store)
+        assert claimed_event(sibling_stage.notification_message) is None
+        await store.acknowledge_staged_delivery(None, (sibling.id,))
+        assert not _associations(await asyncio.to_thread(_read, store, before=None))
+        assert await _register(store, work=work, terminal_association=True) == {**receipt, "duplicate": True}
+        assert await _register(store, work=work, correlation_key="different", terminal_association=True) == RegistrationRefusal("conflict")
+        await store.switch_to_branch_async(original_tip)
+        assert _associations(await asyncio.to_thread(_read, store, before=None)) == [owner]
+        assert len(_rows(store)) == 1
+    finally:
+        await asyncio.to_thread(store.close)
+
+
+async def test_inactive_pre_registration_source_does_not_retire_work(tmp_path):
+    store = await _new_store(tmp_path, epoch=23)
+    try:
+        _task_catalog(store, [TASK])
+        anchor = await store.append_message_async(Message(
+            MessageRole.USER, [TextContent("fork here")], metadata={"zeta.origin": "user"},
+        ))
+        old = await _notice(store)
+        await store.acknowledge_staged_delivery(None, (old.id,))
+        await store.append_message_fork_async(anchor.id)
+        active = await _notice(store)
+        assert await _register(store) == RegistrationRefusal("work_retired")
+        receipt = await _register(store, terminal_association=True)
+        assert receipt["status"] == "registered" and "source" not in receipt
+        await store.acknowledge_staged_delivery(None, (active.id,))
+        (owner,) = _associations(await asyncio.to_thread(_read, store))
+        assert owner["data"]["items"][0]["source"] == {"notification_id": active.id}
+    finally:
+        await asyncio.to_thread(store.close)
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+async def test_committed_result_publishes_only_after_install(tmp_path, asynchronous):
+    store = await _new_store(tmp_path, epoch=23)
+    install_entered, install_release = asyncio.Event(), asyncio.Event()
+    pending = None
+    try:
+        _task_catalog(store, [TASK])
+        source = await _notice(store)
+        await _stage(store)
+        params = _params(context={"data": "private-association-context"})
+        published = []
+
+        def publish(data, seq):
+            assert store.branch_refs()[-1].seq == seq
+            assert _rows(store)[-1]["seq"] == seq
+            published.append(data)
+
+        registry = NotificationContextRegistry(store)
+        if asynchronous:
+            async def install():
+                install_entered.set()
+                await await_or_fail(install_release.wait(), what="release install")
+
+            # test-contract: seam delays resident installation after the durable write.
+            store._before_committed_install = install
+            pending = asyncio.create_task(registry.register(params, terminal_association=True, publish=publish))
+            await await_or_fail(install_entered.wait(), what="durable registration before install")
+            assert len(_rows(store)) == 1 and not published
+            pending.cancel()
+            install_release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await await_or_fail(pending, what="finish cancelled registration")
+        else:
+            command = _RegisterCommand(request=_Registration.parse(store.session_id, params),
+                                       terminal_association=True, publish=publish)
+            delta = store.commit(command, store.conversation_generation)
+            assert delta.result.receipt["source"] == {"notification_id": source.id}
+        assert published == [{"items": [{"work": params["work"], "correlation_key": params["correlation_key"],
+                                         "source": {"notification_id": source.id}}]}]
+        retry = await registry.register(params, terminal_association=True, publish=publish)
+        assert retry["duplicate"] and len(published) == 1
+        page = await RootTUIHistorySource(store).page()
+        (unit,) = [unit for unit in page.units if unit.entry_id.endswith(f":{EVENT}")]
+        rendered = []
+        renderer = HistoryEntryRenderer((), presenter=None, print_unit=lambda value, **_: rendered.append(value),
+                                       print_user=lambda _: None, print_system=lambda _: None, provider=None, offer_retry=False)
+        renderer.render(unit.value)
+        assert rendered[0].plain == f"notification context associated · task {TASK} · host-event"
+        (owner,) = _associations(await asyncio.to_thread(_read, store, before=None))
+        assert (unit.entry_id, unit.value.data) == (owner["id"], owner["data"])
+        assert b"private-association-context" not in (store.session_dir / "history-index.sqlite3").read_bytes()
+    finally:
+        install_release.set()
+        if pending is not None:
+            await await_or_fail(asyncio.gather(pending, return_exceptions=True), what="drain registration")
+        await asyncio.to_thread(store.close)
+    reopened = await asyncio.to_thread(ConversationStore, tmp_path / "sessions", session_id="root")
+    try:
+        assert await _register(reopened, terminal_association=True, context=params["context"]) == retry
+        assert _associations(await asyncio.to_thread(_read, reopened)) == [owner]
+    finally:
+        await asyncio.to_thread(reopened.close)
+
+
+async def test_epoch_22_to_23_keeps_v1_receipts_and_reads_v2(tmp_path):
+    store = await _new_store(tmp_path, epoch=22)
+    other = "task-000000000002"
+    try:
+        _task_catalog(store, [TASK, other])
+        old = await _register(store)
+        assert _rows(store)[0]["data"]["version"] == 1
+    finally:
+        await asyncio.to_thread(store.close)
+    await asyncio.to_thread(advance, tmp_path, expected_epoch=22, target_epoch=23)
+    with pytest.raises(StorageFormatError):
+        await asyncio.to_thread(open_writer, tmp_path, capability=22)
+    store = await asyncio.to_thread(ConversationStore, tmp_path / "sessions", session_id="root")
+    try:
+        assert await _register(store, terminal_association=True) == {**old, "duplicate": True, "status": "registered"}
+        receipt = await _register(store, task=other)
+        assert "status" not in receipt and "source" not in receipt
+        assert _rows(store)[1]["data"]["version"] == 2
+        assert _rows(store)[1]["data"]["terminal_source"] is None
+    finally:
+        await asyncio.to_thread(store.close)
+
+
+@pytest.mark.parametrize("backward", [True, False])
+async def test_observer_requires_current_index(tmp_path, backward):
+    store = await _new_store(tmp_path, epoch=23)
+    params = {"before": None} if backward else {}
+    try:
+        _task_catalog(store, [TASK])
+        notice = await _notice(store)
+        await store.acknowledge_staged_delivery(None, (notice.id,))
+        await _register(store, terminal_association=True)
+        expected = await asyncio.to_thread(_read, store, **params)
+        root = store.session_dir
+    finally:
+        await asyncio.to_thread(store.close)
+    async def query():
+        observer = await asyncio.to_thread(ConversationStore, root.parent, session_id=root.name, _read_only=True, _observer_snapshot=True)
+        try:
+            return await asyncio.to_thread(_read, observer, **params)
+        finally:
+            await asyncio.to_thread(observer.close)
+    assert await query() == expected
+    (root / "history-index.sqlite3").unlink()
+    with pytest.raises(ProtocolError) as exc:
+        await query()
+    assert exc.value.descriptor is ErrorDescriptor.STATE_READ_UNAVAILABLE
+    assert exc.value.data == UNAVAILABLE["data"]
+    assert not (root / "history-index.sqlite3").exists()
+
+
+async def test_serve_late_publication_and_required_pages(tmp_path, monkeypatch):
+    await asyncio.to_thread(advance, tmp_path, expected_epoch=0, target_epoch=23)
+    backend = FakeBackend([])
+    server = replay_server(tmp_path, "unix", lambda provider, model, home: (backend, model or "offline"))
+    await server.start()
+    clients = []
+    try:
+        for _ in range(3):
+            clients.append(await connect_replay(server, "unix"))
+        controller, observer, legacy = clients
+        await negotiate(controller, protocol_version="1.2", extra=(FEATURE, EXTENSION))
+        session = (await controller.request(2, "new_session", {}))["result"]["session"]["session_id"]
+        for client, features in ((observer, (FEATURE, EXTENSION)), (legacy, (FEATURE,))):
+            await negotiate(client, observer=True, protocol_version="1.2", extra=features)
+            joined = await client.request(2, "session_history_and_subscribe", {"session_id": session})
+            assert "result" in joined, joined
+        store = server.controllers.attached().runtime.opened.store
+        _task_catalog(store, [TASK])
+        await store.commit_delivery_input(NotificationInput(
+            "task_exit", {"task_id": TASK, "headline": "finished", "exit_code": 0}, dedupe_key=TASK,
+        ))
+        (source,) = store.agent_notifications()
+        await _stage(store)
+        before = await observer.request(3, "session_history", {"session_id": session})
+        assert not _associations(before["result"])
+        params = _params(session, context={"data": "private payload"})
+        receipt = (await controller.request(4, METHOD, params))["result"]
+        assert receipt["status"] == "terminal_associated" and receipt["source"] == {"notification_id": source.id}
+        associated = await observer.event(EVENT)
+        check_schema(associated, f"/events/{EVENT}/params")
+        for direction in ({}, {"before": None}):
+            for client in (observer, legacy):
+                result = (await client.request(5, "session_history", {"session_id": session, **direction}))["result"]
+                if client is legacy:
+                    assert not _associations(result)
+                else:
+                    (owner,) = _associations(result)
+                    assert owner["data"] == associated["data"]
+                    assert "private payload" not in json.dumps(result)
+        assert (await controller.request(6, METHOD, params))["result"] == {**receipt, "duplicate": True}
+        assert not backend.calls
+        # test-contract: seam makes the indexed read unavailable after its join attempt.
+        monkeypatch.setattr(store, "history_index_page", lambda _request: None)
+        for direction in ({}, {"before": None}):
+            reply = await observer.request(7, "session_history", {"session_id": session, **direction})
+            assert reply == {"jsonrpc": "2.0", "id": 7, "error": UNAVAILABLE}
+            assert "result" in await legacy.request(7, "session_history", {"session_id": session, **direction})
+        assert not any(frame.get("params", {}).get("event") == EVENT for frame in legacy.wire_received)
+        assert [frame["params"] for frame in observer.wire_received if frame.get("params", {}).get("event") == EVENT] == [associated]
+    finally:
+        for client in reversed(clients):
+            await client.close()
+        await server.close()
+
+
+@pytest.mark.parametrize("backward", [True, False])
+@pytest.mark.parametrize("state", ["schema14", "failed", "cancelled"])
+async def test_extension_rebuild_lifecycle(tmp_path, monkeypatch, backward, state):
+    import sqlite3
+    import threading
+
+    from zeta.core.store._history_index import HistoryIndex
+
+    store = await _new_store(tmp_path, epoch=23)
+    try:
+        _task_catalog(store, [TASK])
+        source = await _notice(store)
+        await store.acknowledge_staged_delivery(None, (source.id,))
+        await _register(store, terminal_association=True)
+        params = {"before": None} if backward else {}
+        expected = await asyncio.to_thread(_read, store, **params)
+        index_path = store.session_dir / "history-index.sqlite3"
+        if state == "schema14":
+            with sqlite3.connect(index_path) as db:
+                db.execute("UPDATE meta SET value=json_set(value,'$.schema_version',14) WHERE key='facts'")
+                db.execute("DROP TABLE association_owners")
+        else:
+            index_path.unlink()
+        store._history_index._mark_unavailable()
+        if state == "cancelled":
+            store._history_index.cancel_rebuilds()
+        threads = []
+        original = HistoryIndex._rebuild
+
+        def rebuild(self, *args):
+            threads.append(threading.current_thread().name)
+            if state == "failed":
+                raise OSError("injected index write failure")
+            return original(self, *args)
+
+        # test-contract: seam observes the real off-loop rebuild and injects index I/O failure.
+        monkeypatch.setattr(HistoryIndex, "_rebuild", rebuild)
+        if state == "schema14":
+            assert await asyncio.to_thread(_read, store, **params) == expected
+            assert threads and all(name.startswith("zeta-history-rebuild-") for name in threads)
+        else:
+            with pytest.raises(ProtocolError) as exc:
+                await asyncio.to_thread(_read, store, **params)
+            assert (exc.value.code, exc.value.message, exc.value.data) == (
+                UNAVAILABLE["code"], UNAVAILABLE["message"], UNAVAILABLE["data"],
+            )
+            assert bool(threads) is (state == "failed")
+    finally:
+        await asyncio.to_thread(store.close)
+
+
+@pytest.mark.parametrize("invalidate", ["branch", "repair"])
+async def test_owner_suffix_does_not_stale_backward_boundary(tmp_path, invalidate):
+    store = await _new_store(tmp_path, epoch=23)
+    try:
+        _task_catalog(store, [TASK])
+        anchor = await store.append_message_async(Message(
+            MessageRole.USER, [TextContent("fork here")], metadata={"zeta.origin": "user"},
+        ))
+        for i in range(145):
+            await store.append_message_async(Message(MessageRole.ASSISTANT, [TextContent(f"reply {i}")]))
+        source = await _notice(store)
+        await store.acknowledge_staged_delivery(None, (source.id,))
+        newest = await asyncio.to_thread(_read, store, before=None)
+        before = newest["next_before"]
+        assert before is not None
+        request = {"before": before, "history_validator": newest["history_validator"]}
+        page = await asyncio.to_thread(_read, store, **request)
+        await _register(store, terminal_association=True)
+        assert await asyncio.to_thread(_read, store, **request) == page
+        assert not _associations(page)
+        assert len(_associations(await asyncio.to_thread(_read, store, before=None))) == 1
+        if invalidate == "branch":
+            await store.append_message_fork_async(anchor.id)
+        else:
+            # test-contract: seam isolates the repair-lineage validator from repair mechanics.
+            store._repair_generation = "test-repair"
+            store._history_index._mark_unavailable()
+            await asyncio.to_thread(store._sync_history_index, ())
+        with pytest.raises(ProtocolError) as exc:
+            await asyncio.to_thread(_read, store, **request)
+        assert exc.value.descriptor is ErrorDescriptor.HISTORY_SNAPSHOT_STALE
+    finally:
+        await asyncio.to_thread(store.close)
+
+
+@pytest.mark.parametrize("corruption", ["future", "missing", "mismatched", "unknown_key"])
+async def test_corrupt_v2_registration_fails_reload(tmp_path, corruption):
+    from zeta.core.checkpoints import ConversationIntegrityError
+
+    store = await _new_store(tmp_path, epoch=23)
+    try:
+        _task_catalog(store, [TASK])
+        await _register(store, terminal_association=True)
+        log = store.session_dir / "conversation.jsonl"
+    finally:
+        await asyncio.to_thread(store.close)
+    raw = log.read_text().splitlines()
+    row = json.loads(raw[-1])
+    if corruption == "future":
+        row["data"]["version"] = 3
+    elif corruption == "missing":
+        del row["data"]["terminal_source"]
+    elif corruption == "mismatched":
+        row["data"]["terminal_source"] = {"notification_id": "nonexistent"}
+    else:
+        row["data"]["terminal_source"] = {"notification_id": "nonexistent", "context": "private"}
+    log.write_text("\n".join([*raw[:-1], json.dumps(row)]) + "\n")
+    with pytest.raises(ConversationIntegrityError):
+        await asyncio.to_thread(ConversationStore, tmp_path / "sessions", session_id="root", _read_only=True)
+
+
+async def test_capacity_and_wire_batch_limit_are_independent_of_staging_budget(tmp_path):
+    from zeta.agent.pending_delivery import StepDeliveryFlow
+    from zeta.server.protocol import EventDescriptor, FrameCodec
+
+    store = await _new_store(tmp_path, epoch=23)
+    try:
+        tasks = [f"task-{i:012d}" for i in range(1, 257)]
+        _task_catalog(store, tasks)
+        for i, task in enumerate(tasks):
+            receipt = await _register(store, task=task, correlation_key=f"batch-{i // 64}", terminal_association=True)
+            assert receipt["status"] == "registered"
+        ids = [(await _notice(store, task)).id for task in tasks]
+        flow = StepDeliveryFlow(store)
+        claim = await flow.claim_request("idle_start")
+        event = flow.announce_notification_context(claim)
+        assert event is not None
+        items = event.data["items"]
+        assert [item["source"]["notification_id"] for item in items] == ids[:len(items)]
+        assert 1 <= len(items) <= 256
+        wire_items = [
+            {"correlation_key": f"batch-{i // 64}", "work": {"kind": "background_task", "id": task},
+             "source": {"notification_id": source}}
+            for i, (task, source) in enumerate(zip(tasks, ids, strict=True))
+        ]
+        for n in (1, 64, 65, 256):
+            data = {"items": wire_items[:n]}
+            frame = FrameCodec().notification(EventDescriptor.NOTIFICATION_CONTEXT_ASSOCIATED, store.session_id, data=data)
+            check_schema(json.loads(frame)["params"], f"/events/{EVENT}/params")
+        (owner,) = _associations(await asyncio.to_thread(_read, store, before=None))
+        assert owner["data"] == event.data
+        assert flow.announce_notification_context(claim) is None
+    finally:
+        await asyncio.to_thread(store.close)

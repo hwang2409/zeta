@@ -967,6 +967,10 @@ class HistoryEntryRenderer:
         return None
 
     def _render_event_entry(self, entry: Any) -> str | None:
+        if entry.type == "notification_context_associated":
+            event = StreamEvent(StreamEventType.NOTIFICATION_CONTEXT_ASSOCIATED, data=entry.data)
+            self._print_unit(render_event(event), blank_before=True)
+            return None
         # A wake_start warning row keeps its cause for serve and the model; the TUI hides it.
         if entry.type == "warning" and entry.data.get("kind") == "transcript_recovery":
             self._print_system(

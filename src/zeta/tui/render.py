@@ -515,6 +515,7 @@ def _compact_notification_text(value: str, limit: int) -> str:
 # by design. Keep this exhaustive when adding a StreamEventType member.
 BACKGROUND_EVENTS_RENDERED_IMMEDIATELY = frozenset({
     StreamEventType.NOTIFICATION_CONTEXT_CLAIMED,
+    StreamEventType.NOTIFICATION_CONTEXT_ASSOCIATED,
     StreamEventType.SESSION_TREE_BUDGET_CHANGED,
     StreamEventType.ERROR,
     StreamEventType.CONFIG_CHANGED,
@@ -522,6 +523,7 @@ BACKGROUND_EVENTS_RENDERED_IMMEDIATELY = frozenset({
 })
 STREAM_EVENTS_RENDERED = frozenset({
     StreamEventType.NOTIFICATION_CONTEXT_CLAIMED,
+    StreamEventType.NOTIFICATION_CONTEXT_ASSOCIATED,
     StreamEventType.DELIVERY_TOOL_POLICY_CHANGED,
     StreamEventType.SESSION_TREE_BUDGET_CHANGED,
     StreamEventType.SESSION_SETTINGS_CHANGED,
@@ -594,6 +596,7 @@ EVENT_ROWS: dict[StreamEventType, EventRow | Callable[[StreamEvent, bool], Event
     StreamEventType.TURN_END: _turn_end_row,
     StreamEventType.ERROR: _error_row,
     StreamEventType.NOTIFICATION_CONTEXT_CLAIMED: EventRow.ECHO,
+    StreamEventType.NOTIFICATION_CONTEXT_ASSOCIATED: EventRow.ECHO,
     StreamEventType.DELIVERY_TOOL_POLICY_CHANGED: EventRow.NOTICE,
     StreamEventType.SESSION_TREE_BUDGET_CHANGED: EventRow.NOTICE,
     StreamEventType.RETRY: _retry_row,
@@ -842,13 +845,14 @@ def render_event(
     Text deltas return None. The app owns their newline buffer and status bar.
     """
 
-    if event.type is StreamEventType.NOTIFICATION_CONTEXT_CLAIMED:
+    if event.type in {StreamEventType.NOTIFICATION_CONTEXT_CLAIMED, StreamEventType.NOTIFICATION_CONTEXT_ASSOCIATED}:
+        action = "associated" if event.type is StreamEventType.NOTIFICATION_CONTEXT_ASSOCIATED else "claimed"
         first, *rest = event.data["items"]
         work = first["work"]
         kind = "child" if work["kind"] == "child_run" else "task"
         suffix = f" · {len(rest)} more" if rest else ""
         return Text(
-            f"notification context claimed · {kind} {work['id'][:48]} · {first['correlation_key'][:48]}{suffix}",
+            f"notification context {action} · {kind} {work['id'][:48]} · {first['correlation_key'][:48]}{suffix}",
             style=theme.DIM,
         )
     if event.type is StreamEventType.DELIVERY_TOOL_POLICY_CHANGED:

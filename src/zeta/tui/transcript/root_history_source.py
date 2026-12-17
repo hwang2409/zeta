@@ -10,6 +10,7 @@ from dataclasses import dataclass, replace
 from typing import Any, Literal
 
 from ...core.store._rows import MessageFacts
+from ...core.store.notification_context import ASSOCIATED_EVENT, STAGED_CONTEXT
 from ...protocol.types import (
     FAILED_TURN_MARKER,
     MESSAGE_ORIGIN_METADATA,
@@ -145,10 +146,21 @@ class RootTUIHistorySource:
                 and not self._store.is_agent_notification_presented_to_tui(entry.id)
             )
         )
+        def association_units(entry: Any) -> tuple[list[TUIHistoryUnit], int]:
+            data = (indexed.association_owners or {}).get(entry.id)
+            if data is None:
+                return [], 0
+            row_id = f"{entry.id}:{ASSOCIATED_EVENT}"
+            value = TUIReplayEntry(entry.seq, row_id, ASSOCIATED_EVENT, data)
+            return [TUIHistoryUnit(row_id, value)], len(str(data).encode())
+
         def bundle(entry: Any) -> tuple[list[TUIHistoryUnit], int]:
             projected: list[tuple[str, Any]] = []
             if entry.type == "message":
                 message = Message.from_dict(entry.data["message"])
+                if STAGED_CONTEXT in message.metadata and indexed.association_owners is not None:
+                    # The derived owner (if any), not the private staged frame, is public.
+                    return association_units(entry)
                 if (
                     message.role is MessageRole.ASSISTANT
                     and message.metadata.get(FAILED_TURN_MARKER)
@@ -195,7 +207,8 @@ class RootTUIHistorySource:
                 value = project_entry(item)
                 units.append(TUIHistoryUnit(entry_id, value))
                 decoded_bytes += len(str(value).encode("utf-8", errors="replace"))
-            return units, decoded_bytes
+            association, size = association_units(entry)
+            return units + association, decoded_bytes + size
 
         scan = reversed(entries) if direction == "older" else iter(entries)
         selected: list[tuple[list[TUIHistoryUnit], int]] = []
