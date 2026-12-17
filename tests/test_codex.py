@@ -3496,6 +3496,7 @@ async def test_bootstrap_reads_codex_store_without_writing_codex_auth(
     )
     original = auth_path.read_text()
     monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    (tmp_path / "zeta").mkdir(mode=0o700)
     store = codex_credentials(tmp_path / "zeta" / "codex.json")
     client = client_for(sse(message_stream()))
     assert await store.access_token(client) == access_token()

@@ -76,6 +76,8 @@ def _console_environment(home: Path) -> dict[str, str]:
     environment.update(
         {
             "ZETA_HOME": str(home),
+            "ZETA_ALLOW_API_KEY": "1",
+            "ANTHROPIC_API_KEY": "fixture-not-used",
             "TERM": "xterm-256color",
             "COLUMNS": "100",
             "LINES": "30",
@@ -168,13 +170,13 @@ def _run_console_surface(
         "headless": [
             str(console),
             "--provider",
-            "codex",
+            "claude",
             "--model",
             "offline",
             "-p",
             "hello",
         ],
-        "tui": [str(console), "--provider", "codex", "--model", "offline"],
+        "tui": [str(console), "--provider", "claude", "--model", "offline"],
         "serve": [
             str(console),
             "serve",
@@ -183,7 +185,7 @@ def _run_console_surface(
             "--socket",
             str(socket_path),
             "--provider",
-            "codex",
+            "claude",
             "--model",
             "offline",
             "--no-auto-memory",

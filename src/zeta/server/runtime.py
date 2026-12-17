@@ -1039,15 +1039,11 @@ class ServerRuntime:
         model: str | None,
         *,
         project_root: Path | None = None,
-        home_yolo: bool | None | Literal["reload"] = "reload",
     ):
         project_dir = (project_root if project_root is not None else self.cwd) / ".zeta"
         settings = load_settings(home=self.home, project_dir=project_dir)
         return resolve_settings(
-            replace(
-                settings.settings, enforce_approvals=self.enforce_approvals,
-                yolo=settings.settings.yolo if home_yolo == "reload" else home_yolo,
-            ),
+            replace(settings.settings, enforce_approvals=self.enforce_approvals),
             cli_provider=provider if provider is not None else self._server_provider,
             cli_model=model if model is not None else self._server_model,
             cli_yolo=self.cli_yolo,

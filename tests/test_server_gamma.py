@@ -956,7 +956,7 @@ async def test_send_images_with_delivery_id_keeps_serve_loop_responsive(
     output = io.BytesIO()
     Image.new("RGB", (3000, 180), "white").save(output, format="PNG")
     backend = FakeBackend([ScriptedTurn([TextContent("seen")])])
-    server = _server(tmp_path, backend, _launch(tmp_path), provider="anthropic")
+    server = _server(tmp_path, backend, _launch(tmp_path), provider="claude")
     reader, writer = await _connect(server)
     try:
         await _hello(reader, writer, ["delivery_id", "send_images_delivery_id"])
@@ -1099,7 +1099,7 @@ async def test_send_images_publication_is_off_event_loop(
     monkeypatch.setattr(send_images, "write_session_file", record_publish)
     backend = FakeBackend([ScriptedTurn([TextContent("seen")])])
     server = _server(
-        tmp_path, backend, _launch(tmp_path), provider="anthropic"
+        tmp_path, backend, _launch(tmp_path), provider="claude"
     )
     reader, writer = await _connect(server)
     try:

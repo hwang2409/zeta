@@ -217,6 +217,7 @@ class ServeContract:
 
     @classmethod
     async def start(cls, root: Path, transport: Transport, *flags: str, scripted_provider: bool = True, provider: str | None = "codex", env_home_override: str | None = None) -> ServeContract:
+        root.mkdir(mode=0o700, parents=True, exist_ok=True)
         socket_path = short_socket_path(root)
         home = root / "home" if env_home_override is None else root / Path(env_home_override).expanduser()
         environment = os.environ.copy()

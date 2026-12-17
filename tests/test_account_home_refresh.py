@@ -402,7 +402,9 @@ async def test_account_home_owns_refresh_and_publish(
 ) -> None:
     scenario, refreshes, expected = ROWS[row]
     caplog.set_level(logging.INFO)
-    path = tmp_path / "parent" / "home"
+    parent = tmp_path / "parent"
+    parent.mkdir(mode=0o700)
+    path = parent / "home"
     await asyncio.to_thread(initialize_storage_home, path)
     homes = AccountHomes()
     home = Home(path, homes, await asyncio.to_thread(homes.open, path), asyncio.get_running_loop())

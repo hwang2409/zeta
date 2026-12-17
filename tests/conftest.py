@@ -548,7 +548,7 @@ async def close_direct_test_runtime_owners(monkeypatch: pytest.MonkeyPatch):
 
     @wraps(account_store_init)
     def tracked_account_store_init(store, *args, **kwargs):
-        home = Path(args[0] if args else kwargs["home"])
+        home = Path(args[0] if args else kwargs["home"]).expanduser().absolute()
         ensure_format(home)
         account_store_init(store, *args, **kwargs)
 

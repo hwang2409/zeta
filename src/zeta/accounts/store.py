@@ -134,7 +134,7 @@ class AccountStore(_AccountRegistry):
     """Own the durable account catalog, credentials, and process locks."""
 
     def __init__(self, home: str | Path, *, refreshes: _RefreshTasks | None = None) -> None:
-        self.home = Path(home).expanduser()
+        self.home = Path(home).expanduser().absolute()
         self.registry = self.home / "accounts.json"
         self.accounts = self.home / "accounts"
         self._expected_identity: tuple[int, int] | None = None

@@ -16,6 +16,7 @@ from pathlib import Path
 
 import pytest
 
+from tests.support.account_homes import build_account_home
 from tests.support.processes import (
     SPAWN_DEADLINE_SECONDS,
     open_pty,
@@ -150,7 +151,7 @@ def test_browser_failure_shows_url_and_esc_or_sigint_drains_login(tmp_path, canc
         key(b"\r")
         see("enter confirm")
         key(b"\r")
-        see("browser did not open")
+        see("did not open;")
         see("https://example.invalid/authorize?fixture=login")
         key(b"\x19")
         see("\x1b]52;c;")
@@ -241,6 +242,8 @@ async def test_real_serve_setup_refusal_leaves_attachment_and_retry_creates_one_
 @pytest.mark.asyncio
 async def test_named_unavailable_without_default_renders_exact_recovery(tmp_path, monkeypatch):
     auth = tmp_path / "auth"
+    await asyncio.to_thread(build_account_home, auth, (AccountId("codex", "work"),))
+    # Registration initially sets a default; remove only that selection.
     _registry(auth, accounts=(AccountId("codex", "work"),))
     with _terminal(tmp_path, (60, 16), "--provider", "codex") as (_, see, key, _):
         see("> codex:work — unavailable")
