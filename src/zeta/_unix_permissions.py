@@ -13,6 +13,13 @@ from pathlib import Path
 from typing import Literal, Self
 
 
+def private_temp_parent() -> str | None:
+    """Choose the system scratch parent for internally created private homes."""
+    # Darwin spells its default temp directory through /var, a symlink.
+    # Use the canonical system scratch parent without resolving user paths.
+    return "/private/tmp" if sys.platform == "darwin" else None
+
+
 @cache
 def _darwin_acl() -> ctypes.CDLL:
     libc = ctypes.CDLL(None, use_errno=True)
