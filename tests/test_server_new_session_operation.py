@@ -9,8 +9,9 @@ from types import SimpleNamespace
 
 import pytest
 
-from tests.support.fake_backend import FakeBackend
+from tests.support.fake_backend import FakeBackend, ScriptedTurn
 from tests.support.owned import await_or_fail, hang_guard
+from tests.support.replay_transport import connect_replay, negotiate, replay_server
 from tests.support.serve_contract import check_schema, validate_frame, validate_reply
 from tests.support.server_client import open_serve_tcp
 from tests.test_server import _connect, _request
@@ -21,7 +22,7 @@ from zeta.core.session_operation import (
     OPERATION_FILE,
     OperationIdentity,
 )
-from zeta.protocol.types import TextContent
+from zeta.protocol.types import MessageRole, TextContent
 from zeta.server import ZetaServer
 from zeta.server.runtime import ServerRuntime
 from zeta.server.server import _Client
@@ -154,6 +155,54 @@ async def test_retry_attachment_matches_resume(tmp_path, mcp, commands):
         assert control._active_host_commands == bound
         assert not any(value in path.read_bytes() for path in (tmp_path / "sessions" / sid).iterdir()
                        if path.is_file() for value in (b"Bearer first", b"Bearer second", b"TRANSIENT_COMMAND_TOKEN"))
+
+
+async def test_disconnected_exact_retry_sends_host_command_with_empty_base(tmp_path):
+    advance(tmp_path, expected_epoch=0, target_epoch=24)
+    backend = FakeBackend([ScriptedTurn(content=[TextContent("done")])])
+    server = replay_server(tmp_path, "unix", lambda *_: (backend, "offline"))
+    features = (FEATURE, "session_host_commands")
+    command_a, command_b = "fixture-command-a", "fixture-command-b"
+    params = {"operation_id": OPERATION, "host_commands": _attachments(command_a)["host_commands"]}
+    try:
+        first = await connect_replay(server, "unix")
+        try:
+            await negotiate(first, replay=False, extra=features, protocol_version="1.2")
+            created = (await first.request(2, "new_session", params))["result"]
+            assert created["duplicate"] is False
+            # Wait for the server to observe the disconnect before claiming the session again.
+            first.writer.write_eof()
+            await await_or_fail(first.reader.read(), what="server closes the first socket")
+        finally:
+            await first.close()
+
+        second = await connect_replay(server, "unix")
+        try:
+            await negotiate(second, replay=False, extra=features, protocol_version="1.2")
+            retry = (await second.request(2, "new_session", params))["result"]
+            assert retry["duplicate"] is True
+            assert retry["session"]["session_id"] == created["session"]["session_id"]
+            loop = server.controllers.attached().runtime.loop
+            assert loop is not None
+            assert loop.context_assembler.system_prompt.content == [TextContent("")]
+
+            sent = await second.request(3, "send", {"text": "check the current attachment"})
+            assert sent["result"]["accepted"] is True
+            await second.event("turn_end")
+
+            [(messages, _)] = backend.calls
+            system_text = "\n".join(
+                block.text
+                for message in messages if message.role is MessageRole.SYSTEM
+                for block in message.content if isinstance(block, TextContent)
+            )
+            assert command_a in system_text
+            assert command_b not in system_text
+            assert "TRANSIENT_COMMAND_TOKEN" not in system_text
+        finally:
+            await second.close()
+    finally:
+        await server.close()
 
 
 @pytest.mark.parametrize("parked", [False, True])
