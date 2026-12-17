@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import re
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
@@ -18,7 +18,7 @@ from ....storage_format import (
     feature_enabled,
     reject_unknown_keys,
 )
-from ...checkpoints import ConversationEntry, ConversationIntegrityError
+from ...checkpoints import ConversationEntry
 from ...process.background_catalog import (
     parse_background_task_id,
     read_background_task_records,
@@ -37,6 +37,7 @@ if TYPE_CHECKING:
     from .._store import ConversationStore
 
 STAGED_CONTEXT = "zeta.notification_context_v1"
+ASSOCIATED_EVENT = "notification_context_associated"
 CLAIMED_EVENT = "notification_context_claimed"
 _ROW = "notification_context_registered"
 _STAMP = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3}Z")
@@ -109,23 +110,32 @@ class _StoredRegistration:
     request: _Registration
     registered_at: datetime
     expires_at: datetime
+    version: int = 1
+    terminal_source: str | None = None
 
     def data(self) -> dict[str, Any]:
         return {
-            "version": 1,
+            "version": self.version,
             "work": self.request.work.wire(),
             "correlation_key": self.request.correlation_key,
             "context": json.loads(self.request.canonical_context),
             "ttl_seconds": self.request.ttl_seconds,
             "registered_at": _stamp(self.registered_at),
             "expires_at": _stamp(self.expires_at),
+            **({"terminal_source": self.source()} if self.version == 2 else {}),
         }
 
-    def result(self, session_id: str, *, duplicate: bool) -> dict[str, object]:
+    def source(self) -> dict[str, str] | None:
+        return None if self.terminal_source is None else {"notification_id": self.terminal_source}
+
+    def result(self, session_id: str, *, duplicate: bool, terminal_association: bool) -> dict[str, object]:
         return {
             "accepted": True, "duplicate": duplicate, "session_id": session_id,
             "work": self.request.work.wire(), "correlation_key": self.request.correlation_key,
             "expires_at": _stamp(self.expires_at),
+            **({"status": "registered"} if terminal_association and self.terminal_source is None else {}),
+            **({"status": "terminal_associated", "source": self.source()}
+               if terminal_association and self.terminal_source is not None else {}),
         }
 
 
@@ -141,8 +151,16 @@ def _parse_stamp(value: object) -> datetime:
 
 def validate_registration(session_id: str, data: dict[str, Any]) -> _StoredRegistration:
     reject_unknown_keys(data, "notification_context_registered")
-    if type(data.get("version")) is not int or data["version"] != 1 or "ttl_seconds" not in data:
-        raise ValueError("invalid registration version or TTL")
+    version = data.get("version")
+    if (type(version) is not int or version not in (1, 2) or "ttl_seconds" not in data
+            or ("terminal_source" in data) != (version == 2)):
+        raise ValueError("invalid registration version, source or TTL")
+    source = data.get("terminal_source")
+    if source is not None and (
+        type(source) is not dict or set(source) != {"notification_id"}
+        or type(source["notification_id"]) is not str or not source["notification_id"]
+    ):
+        raise ValueError("invalid terminal source")
     work, context = data["work"], data["context"]
     if type(work) is not dict or type(context) is not dict:
         raise ValueError("invalid notification context registration")
@@ -157,7 +175,7 @@ def validate_registration(session_id: str, data: dict[str, Any]) -> _StoredRegis
         raise ValueError("invalid registration expiry") from None
     if expires_at != expected_expiry:
         raise ValueError("invalid registration expiry")
-    return _StoredRegistration(request, registered_at, expires_at)
+    return _StoredRegistration(request, registered_at, expires_at, version, source and source["notification_id"])
 
 
 @dataclass(frozen=True, slots=True)
@@ -191,80 +209,102 @@ def _identity_exists(store: ConversationStore, work: WorkIdentity) -> bool:
     return True
 
 
+@dataclass(frozen=True, slots=True)
+class _RegistrationCommit:
+    receipt: dict[str, object]
+    owner_seq: int | None = None
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class _RegisterCommand(_StoreMutationCommand):
     request: _Registration
+    terminal_association: bool = False
+    publish: Callable[[dict[str, object], int], None] | None = None
 
-    def apply(self, store: ConversationStore) -> dict[str, object] | RegistrationRefusal:
-        return NotificationContextRegistry(store)._commit(self.request)
+    def apply(self, store: ConversationStore) -> _RegistrationCommit | RegistrationRefusal:
+        return NotificationContextRegistry(store)._commit(self.request, self.terminal_association)
+
+    def after_persisted(self, result: object) -> None:
+        if self.publish is not None and isinstance(result, _RegistrationCommit) and result.owner_seq is not None:
+            item = {key: result.receipt[key] for key in ("correlation_key", "work", "source")}
+            self.publish({"items": [item]}, result.owner_seq)
 
 
 class NotificationContextRegistry:
-    """One root log decides replay, conflict, retirement and capacity.
-
-    No registry state lives outside the transcript. Neither a terminal identity
-    nor a missing notification can prove that the producer will not publish.
-    """
+    """The root log owns canonical registration and physical consumption."""
 
     def __init__(self, store: ConversationStore) -> None:
         self._store = store
 
-    async def register(self, params: dict[str, Any]) -> dict[str, object] | RegistrationRefusal:
+    async def register(
+        self, params: dict[str, Any], *, terminal_association: bool = False,
+        publish: Callable[[dict[str, object], int], None] | None = None,
+    ) -> dict[str, object] | RegistrationRefusal:
         store = self._store
         request = _Registration.parse(store.session_id, params)
         if not await store._to_thread_store(lambda: _identity_exists(store, request.work)):
             return RegistrationRefusal("work_not_found")
-        return await store._commit_storage_command(_RegisterCommand(request=request))
+        result = await store._commit_storage_command(_RegisterCommand(
+            request=request, terminal_association=terminal_association, publish=publish,
+        ))
+        return result.receipt if isinstance(result, _RegistrationCommit) else result
 
-    def _commit(self, request: _Registration) -> dict[str, object] | RegistrationRefusal:
+    def _commit(self, request: _Registration, terminal_association: bool) -> _RegistrationCommit | RegistrationRefusal:
         store = self._store
-        if not feature_enabled(store._storage_lease.observed_epoch, StorageFeature.NOTIFICATION_CONTEXT):
+        epoch = store._storage_lease.observed_epoch
+        version = 2 if feature_enabled(epoch, StorageFeature.NOTIFICATION_CONTEXT_TERMINAL_ASSOCIATION) else 1
+        if not feature_enabled(epoch, StorageFeature.NOTIFICATION_CONTEXT) or terminal_association and version < 2:
             raise StorageFormatError("notification context requires an advanced storage epoch")
         with store._append_lock():
             now = _now()
-            prior, retired = self._fold()
-            previous_ref = prior.get(request.work)
-            previous = previous_ref[1] if previous_ref is not None else None
-            if previous is not None and previous.request == request:
-                return previous.result(store.session_id, duplicate=True)
-            if request.work in retired or previous is not None and now >= previous.expires_at:
+            fold = self._fold()
+            prior = fold.canonical_by_work
+            previous = prior.get(request.work)
+            if previous is not None and previous[1].request == request:
+                return _RegistrationCommit(previous[1].result(
+                    store.session_id, duplicate=True, terminal_association=terminal_association,
+                ))
+            if not terminal_association and (
+                request.work in fold.delivered_work or previous is not None and now >= previous[1].expires_at
+            ):
                 return RegistrationRefusal("work_retired")
             if previous is not None:
                 return RegistrationRefusal("conflict")
-            active = Counter(
-                row.request.correlation_key for work, (_, row) in prior.items()
-                if now < row.expires_at and work not in retired
+            source = None
+            if terminal_association:
+                source = fold.select_source(request.work, (ref.id for ref in store.branch_refs()))
+            if source is None:
+                active = Counter(
+                    row.request.correlation_key for row_id, row in prior.values()
+                    if now < row.expires_at and row_id not in fold.consumed_by_registration
+                )
+                if active.total() >= CAPACITY or active[request.correlation_key] >= _CORRELATION_CAPACITY:
+                    return RegistrationRefusal("capacity")
+            row = _StoredRegistration(request, now, now + timedelta(seconds=request.ttl_seconds), version, source)
+            entry = store._append_row_unlocked(_ROW, row.data())
+            return _RegistrationCommit(
+                row.result(store.session_id, duplicate=False, terminal_association=terminal_association),
+                entry.seq if source is not None else None,
             )
-            if active.total() >= CAPACITY or active[request.correlation_key] >= _CORRELATION_CAPACITY:
-                return RegistrationRefusal("capacity")
-            row = _StoredRegistration(request, now, now + timedelta(seconds=request.ttl_seconds))
-            store._append_row_unlocked(_ROW, row.data())
-            return row.result(store.session_id, duplicate=False)
 
-    def _fold(self) -> tuple[dict[WorkIdentity, tuple[str, _StoredRegistration]], set[WorkIdentity]]:
-        store = self._store
-        rows = store._resident_rows
-        prior: dict[WorkIdentity, tuple[str, _StoredRegistration]] = {}
-        terminal: dict[str, WorkIdentity] = {}
-        retired: set[WorkIdentity] = set()
-        # Physical order, not the active branch: a fork does not undo staging or ack.
+    def _fold(self):
+        from .fold import AssociationFold
+
+        rows = self._store._resident_rows
+        fold = AssociationFold(self._store.session_id)
         for ref in rows.rows:
-            if ref.type == _ROW:
-                row = validate_registration(store.session_id, rows.entry(ref).data)
-                if row.request.work in prior:
-                    raise ConversationIntegrityError("duplicate notification context registration")
-                prior[row.request.work] = (ref.id, row)
-            elif ref.type == "notification":
-                if (work := _eligible_work(*ref.facts)) is not None:
-                    terminal[ref.id] = work
-            elif terminal and ref.type == "notification_ack":
-                work = terminal.get(rows.entry(ref).data["notification_id"])
-                if work is not None:
-                    retired.add(work)
-            elif isinstance(ref.facts, MessageFacts):
-                retired.update(terminal[item] for item in ref.facts.agent_notification_ids if item in terminal)
-        return prior, retired
+            if ref.type == "notification":
+                fold.record_notification(ref.id, ref.parent_id, _eligible_work(*ref.facts))
+            elif ref.type in {_ROW, "notification_ack"} or (
+                isinstance(ref.facts, MessageFacts) and ref.facts.agent_notification_ids
+            ):
+                fold.feed(ref.id, ref.parent_id, ref.type, rows.entry(ref).data)
+            else:
+                fold.parents[ref.id] = ref.parent_id
+        return fold
 
+    def validate_registration_entry(self, entry: ConversationEntry) -> None:
+        self._fold().feed(entry.id, entry.parent_id, entry.type, entry.data)
 
     def stage_exact(self, pending: Sequence[ConversationEntry]) -> _StageContext:
         """Snapshot eligible registrations under the exact stage append lock."""
@@ -273,11 +313,11 @@ class NotificationContextRegistry:
         works = {work for entry in pending if (work := _entry_work(entry)) is not None}
         if not works:
             return _StageContext({})
-        prior, retired = self._fold()
+        fold = self._fold()
         now = _now()
         return _StageContext({
-            work: ref for work, ref in prior.items()
-            if work in works and work not in retired and now < ref[1].expires_at
+            work: ref for work, ref in fold.canonical_by_work.items()
+            if work in works and ref[0] not in fold.consumed_by_registration and now < ref[1].expires_at
         })
 
     def validate_staged(self, entry: ConversationEntry, message: Message) -> None:
@@ -287,13 +327,14 @@ class NotificationContextRegistry:
             raise ValueError("notification context is not on a staged notification")
         if len(message.content) != 1 or not isinstance(message.content[0], TextContent):
             raise ValueError("invalid staged notification text")
-        prior, retired = self._fold()
+        fold = self._fold()
         referenced = {}
         for match in matches:
             work = WorkIdentity.parse(self._store.session_id, match["work"])
-            if work in referenced or work in retired or work not in prior:
+            if work in referenced or work not in fold.canonical_by_work:
                 raise ValueError("notification context registration unavailable")
-            referenced[work] = prior[work]
+            referenced[work] = fold.canonical_by_work[work]
+        fold.feed(entry.id, entry.parent_id, entry.type, entry.data)
         notifications = self._linked_notifications(entry, message)
         expected, frame = _StageContext(referenced).projection(notifications)
         if matches != expected or not message.content[0].text.startswith(frame + "[zeta] background update: "):
@@ -391,6 +432,25 @@ class _StageContext:
             message, content=[TextContent(frame + message.content[0].text)],
             metadata={**message.metadata, STAGED_CONTEXT: {"version": 1, "matches": matches}},
         )
+
+
+def association_event(message: Message) -> dict[str, Any] | None:
+    """Project the committed stage's public source-bearing items."""
+    value = message.metadata.get(STAGED_CONTEXT)
+    if value is None:
+        return None
+    return {"items": [
+        {"correlation_key": match["correlation_key"], "work": dict(match["work"]),
+         "source": {"notification_id": match["notification_ids"][0]}}
+        for match in value["matches"]
+    ]}
+
+
+def claim_projection(association: dict[str, Any]) -> dict[str, Any]:
+    return {"items": [
+        {"correlation_key": item["correlation_key"], "work": item["work"]}
+        for item in association["items"]
+    ]}
 
 
 def claimed_event(message: Message) -> dict[str, Any] | None:

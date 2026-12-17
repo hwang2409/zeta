@@ -274,6 +274,7 @@ ROUTES: dict[tuple[EventDescriptor, str], Source] = {
     **{(event, "display"): LIVE for event in _NOTIFICATION_EVENTS},
     (EventDescriptor.DELIVERY_STATUS, ""): CARRIED,
     (EventDescriptor.NOTIFICATION_CONTEXT_CLAIMED, ""): CARRIED,
+    (EventDescriptor.NOTIFICATION_CONTEXT_ASSOCIATED, ""): CARRIED,
     (EventDescriptor.DELIVERY_TOOL_POLICY_CHANGED, ""): CARRIED,
 }
 

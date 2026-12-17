@@ -556,6 +556,30 @@
           "type": "object"
         },
         {
+          "additionalProperties": false,
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/NotificationContextAssociation"
+            },
+            "event": {
+              "const": "notification_context_associated"
+            },
+            "id": {
+              "type": "string"
+            },
+            "role": {
+              "const": "system"
+            }
+          },
+          "required": [
+            "data",
+            "event",
+            "id",
+            "role"
+          ],
+          "type": "object"
+        },
+        {
           "properties": {
             "event": {
               "type": "string"
@@ -861,6 +885,88 @@
       "required": [
         "content",
         "role"
+      ],
+      "type": "object"
+    },
+    "NotificationContextAssociation": {
+      "additionalProperties": false,
+      "properties": {
+        "items": {
+          "items": {
+            "additionalProperties": false,
+            "properties": {
+              "correlation_key": {
+                "maxLength": 256,
+                "minLength": 1,
+                "type": "string"
+              },
+              "source": {
+                "additionalProperties": false,
+                "properties": {
+                  "notification_id": {
+                    "minLength": 1,
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "notification_id"
+                ],
+                "type": "object"
+              },
+              "work": {
+                "oneOf": [
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "id": {
+                        "maxLength": 256,
+                        "pattern": "^[^:]+(?::[1-9][0-9]*){1,64}$",
+                        "type": "string"
+                      },
+                      "kind": {
+                        "const": "child_run"
+                      }
+                    },
+                    "required": [
+                      "id",
+                      "kind"
+                    ],
+                    "type": "object"
+                  },
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "id": {
+                        "pattern": "^task-[0-9a-f]{12}$",
+                        "type": "string"
+                      },
+                      "kind": {
+                        "const": "background_task"
+                      }
+                    },
+                    "required": [
+                      "id",
+                      "kind"
+                    ],
+                    "type": "object"
+                  }
+                ]
+              }
+            },
+            "required": [
+              "correlation_key",
+              "source",
+              "work"
+            ],
+            "type": "object"
+          },
+          "maxItems": 256,
+          "minItems": 1,
+          "type": "array"
+        }
+      },
+      "required": [
+        "items"
       ],
       "type": "object"
     },
@@ -4633,9 +4739,41 @@
         "type": "object"
       }
     },
+    "notification_context_associated": {
+      "access": "read",
+      "destination": "session",
+      "features": [
+        "notification_context_terminal_association_v1"
+      ],
+      "field_features": {},
+      "legacy_observers": false,
+      "params": {
+        "allOf": [
+          {
+            "$ref": "#/$defs/EventParams"
+          }
+        ],
+        "properties": {
+          "data": {
+            "$ref": "#/$defs/NotificationContextAssociation"
+          },
+          "event": {
+            "const": "notification_context_associated"
+          }
+        },
+        "required": [
+          "data",
+          "event"
+        ],
+        "type": "object"
+      }
+    },
     "notification_context_claimed": {
       "access": "read",
       "destination": "session",
+      "excluded_features": [
+        "notification_context_terminal_association_v1"
+      ],
       "features": [
         "notification_context_v1"
       ],
@@ -6545,6 +6683,12 @@
     "new_session_settings": {
       "implies": [],
       "requires": []
+    },
+    "notification_context_terminal_association_v1": {
+      "implies": [],
+      "requires": [
+        "notification_context_v1"
+      ]
     },
     "notification_context_v1": {
       "implies": [],
@@ -9691,75 +9835,243 @@
         "type": "object"
       },
       "result": {
-        "additionalProperties": false,
-        "properties": {
-          "accepted": {
-            "const": true
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "accepted": {
+                "const": true
+              },
+              "correlation_key": {
+                "maxLength": 256,
+                "minLength": 1,
+                "type": "string"
+              },
+              "duplicate": {
+                "type": "boolean"
+              },
+              "expires_at": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "session_id": {
+                "type": "string"
+              },
+              "work": {
+                "oneOf": [
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "id": {
+                        "maxLength": 256,
+                        "pattern": "^[^:]+(?::[1-9][0-9]*){1,64}$",
+                        "type": "string"
+                      },
+                      "kind": {
+                        "const": "child_run"
+                      }
+                    },
+                    "required": [
+                      "id",
+                      "kind"
+                    ],
+                    "type": "object"
+                  },
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "id": {
+                        "pattern": "^task-[0-9a-f]{12}$",
+                        "type": "string"
+                      },
+                      "kind": {
+                        "const": "background_task"
+                      }
+                    },
+                    "required": [
+                      "id",
+                      "kind"
+                    ],
+                    "type": "object"
+                  }
+                ]
+              }
+            },
+            "required": [
+              "accepted",
+              "correlation_key",
+              "duplicate",
+              "expires_at",
+              "session_id",
+              "work"
+            ],
+            "type": "object"
           },
-          "correlation_key": {
-            "maxLength": 256,
-            "minLength": 1,
-            "type": "string"
+          {
+            "additionalProperties": false,
+            "properties": {
+              "accepted": {
+                "const": true
+              },
+              "correlation_key": {
+                "maxLength": 256,
+                "minLength": 1,
+                "type": "string"
+              },
+              "duplicate": {
+                "type": "boolean"
+              },
+              "expires_at": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "session_id": {
+                "type": "string"
+              },
+              "status": {
+                "const": "registered"
+              },
+              "work": {
+                "oneOf": [
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "id": {
+                        "maxLength": 256,
+                        "pattern": "^[^:]+(?::[1-9][0-9]*){1,64}$",
+                        "type": "string"
+                      },
+                      "kind": {
+                        "const": "child_run"
+                      }
+                    },
+                    "required": [
+                      "id",
+                      "kind"
+                    ],
+                    "type": "object"
+                  },
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "id": {
+                        "pattern": "^task-[0-9a-f]{12}$",
+                        "type": "string"
+                      },
+                      "kind": {
+                        "const": "background_task"
+                      }
+                    },
+                    "required": [
+                      "id",
+                      "kind"
+                    ],
+                    "type": "object"
+                  }
+                ]
+              }
+            },
+            "required": [
+              "accepted",
+              "correlation_key",
+              "duplicate",
+              "expires_at",
+              "session_id",
+              "status",
+              "work"
+            ],
+            "type": "object"
           },
-          "duplicate": {
-            "type": "boolean"
-          },
-          "expires_at": {
-            "format": "date-time",
-            "type": "string"
-          },
-          "session_id": {
-            "type": "string"
-          },
-          "work": {
-            "oneOf": [
-              {
+          {
+            "additionalProperties": false,
+            "properties": {
+              "accepted": {
+                "const": true
+              },
+              "correlation_key": {
+                "maxLength": 256,
+                "minLength": 1,
+                "type": "string"
+              },
+              "duplicate": {
+                "type": "boolean"
+              },
+              "expires_at": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "session_id": {
+                "type": "string"
+              },
+              "source": {
                 "additionalProperties": false,
                 "properties": {
-                  "id": {
-                    "maxLength": 256,
-                    "pattern": "^[^:]+(?::[1-9][0-9]*){1,64}$",
+                  "notification_id": {
+                    "minLength": 1,
                     "type": "string"
-                  },
-                  "kind": {
-                    "const": "child_run"
                   }
                 },
                 "required": [
-                  "id",
-                  "kind"
+                  "notification_id"
                 ],
                 "type": "object"
               },
-              {
-                "additionalProperties": false,
-                "properties": {
-                  "id": {
-                    "pattern": "^task-[0-9a-f]{12}$",
-                    "type": "string"
+              "status": {
+                "const": "terminal_associated"
+              },
+              "work": {
+                "oneOf": [
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "id": {
+                        "maxLength": 256,
+                        "pattern": "^[^:]+(?::[1-9][0-9]*){1,64}$",
+                        "type": "string"
+                      },
+                      "kind": {
+                        "const": "child_run"
+                      }
+                    },
+                    "required": [
+                      "id",
+                      "kind"
+                    ],
+                    "type": "object"
                   },
-                  "kind": {
-                    "const": "background_task"
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "id": {
+                        "pattern": "^task-[0-9a-f]{12}$",
+                        "type": "string"
+                      },
+                      "kind": {
+                        "const": "background_task"
+                      }
+                    },
+                    "required": [
+                      "id",
+                      "kind"
+                    ],
+                    "type": "object"
                   }
-                },
-                "required": [
-                  "id",
-                  "kind"
-                ],
-                "type": "object"
+                ]
               }
-            ]
+            },
+            "required": [
+              "accepted",
+              "correlation_key",
+              "duplicate",
+              "expires_at",
+              "session_id",
+              "source",
+              "status",
+              "work"
+            ],
+            "type": "object"
           }
-        },
-        "required": [
-          "accepted",
-          "correlation_key",
-          "duplicate",
-          "expires_at",
-          "session_id",
-          "work"
-        ],
-        "type": "object"
+        ]
       },
       "since": "1.2"
     },

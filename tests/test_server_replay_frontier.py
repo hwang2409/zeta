@@ -96,10 +96,10 @@ class Serve:
     def store(self) -> Any:
         return self.server.controllers.attached().runtime.opened.store
 
-    async def client(self) -> ReplayClient:
+    async def client(self, *, extra: tuple[str, ...] = ()) -> ReplayClient:
         client = await connect_replay(self.server, self.transport)
         self.clients.append(client)
-        await negotiate(client, observer=True, extra=CONTROLLER_FEATURES, protocol_version="1.2")
+        await negotiate(client, observer=True, extra=CONTROLLER_FEATURES + extra, protocol_version="1.2")
         return client
 
     async def join(self, client: ReplayClient) -> dict[str, Any]:
@@ -219,7 +219,11 @@ def _history_rows_for(
             for row in history
             if row.get("event") == event.value and row.get("request_id") == fields["request_id"]
         ]
-    if event in {EventDescriptor.DELIVERY_TOOL_POLICY_CHANGED, EventDescriptor.NOTIFICATION_CONTEXT_CLAIMED}:
+    if event in {
+        EventDescriptor.DELIVERY_TOOL_POLICY_CHANGED,
+        EventDescriptor.NOTIFICATION_CONTEXT_CLAIMED,
+        EventDescriptor.NOTIFICATION_CONTEXT_ASSOCIATED,
+    }:
         return [row for row in history if row.get("event") == event.value and row.get("data") == data]
     if event is EventDescriptor.DELIVERY_STATUS:
         return [
@@ -602,6 +606,7 @@ SCENARIOS = {
         "background_child_idle", _background_backend, lambda s, b: _background(s, b, wait_for_parent_idle=True)
     ),
     "context_claim": Scenario("context_claim", lambda tmp: _text_backend("ok"), _context_claim),
+    "context_association": Scenario("context_association", lambda tmp: _text_backend("ok"), _context_claim),
     "notification_wake": Scenario("notification_wake", lambda tmp: _text_backend("ok"), _notification_wake),
     "dropped_steer": Scenario("dropped_steer", lambda tmp: BlockingBackend(), _dropped_steer),
     "synthetic_abort": Scenario("synthetic_abort", lambda tmp: FakeBackend([]), lambda s, b: _synthetic_abort(s)),
@@ -631,6 +636,7 @@ PREMISE_SCENARIOS: dict[Route, tuple[str, ...]] = {
     (EventDescriptor.DELIVERY_STATUS, ""): ("dropped_steer",),
     (EventDescriptor.DELIVERY_TOOL_POLICY_CHANGED, ""): ("delivery_idle",),
     (EventDescriptor.NOTIFICATION_CONTEXT_CLAIMED, ""): ("context_claim",),
+    (EventDescriptor.NOTIFICATION_CONTEXT_ASSOCIATED, ""): ("context_association",),
     (EventDescriptor.CHILD_STARTED, ""): ("background_child",),
     (EventDescriptor.CHILD_ENDED, ""): ("background_child",),
     **{(event, "durable"): (f"notification_{event.value}",)
@@ -660,13 +666,17 @@ async def _run_scenario(tmp_path: Path, transport: Transport, name: str) -> tupl
     scenario = SCENARIOS[name]
     backend = scenario.backend(tmp_path)
     controller_extra = ("content_read",) if name == "send_images_content_read" else ()
+    join_extra = ()
     if name == "context_claim":
         await asyncio.to_thread(advance, tmp_path, expected_epoch=0, target_epoch=22)
+    elif name == "context_association":
+        await asyncio.to_thread(advance, tmp_path, expected_epoch=0, target_epoch=23)
+        controller_extra = join_extra = ("notification_context_terminal_association_v1",)
     serve = await _serve(tmp_path, transport, backend, controller_extra=controller_extra)
     try:
         await serve.join(serve.observer)
         await scenario.run(serve, backend)
-        later = await serve.client()
+        later = await serve.client(extra=join_extra)
         reply = await later.request(
             serve.request_id(), "session_history_and_subscribe", {"session_id": serve.session_id}
         )
@@ -739,9 +749,10 @@ async def test_premise_row_backed_frame_covers_its_history_row(
             matched = _history_rows_for(route[0], fields, facts, history)
             assert len({row["id"] for row in matched}) == 1, (route, fields, matched)
             row_id = matched[0]["id"]
-            if route[0] is EventDescriptor.NOTIFICATION_CONTEXT_CLAIMED:
-                assert row_id.endswith(":notification_context_claimed")
-                row_id = row_id.removesuffix(":notification_context_claimed")
+            if route[0] in {EventDescriptor.NOTIFICATION_CONTEXT_CLAIMED, EventDescriptor.NOTIFICATION_CONTEXT_ASSOCIATED}:
+                suffix = f":{route[0].value}"
+                assert row_id.endswith(suffix)
+                row_id = row_id.removesuffix(suffix)
             covered_seq = matched[0].get("sequence", seqs.get(row_id))
             assert covers == covered_seq, (route, covers, matched[0])
     finally:

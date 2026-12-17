@@ -1413,6 +1413,11 @@ class _Client:
             self.server.manager._storage_lease.observed_epoch, StorageFeature.NOTIFICATION_CONTEXT,
         ):
             offered.discard("notification_context_v1")
+        if not feature_enabled(
+            self.server.manager._storage_lease.observed_epoch,
+            StorageFeature.NOTIFICATION_CONTEXT_TERMINAL_ASSOCIATION,
+        ):
+            offered.discard("notification_context_terminal_association_v1")
         accepted = negotiated_features(offered)
         role = params.get("role", "controller")
         if role == "controller" and self.max_role == "observer":

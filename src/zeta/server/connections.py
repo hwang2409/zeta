@@ -375,7 +375,8 @@ class ConnectionRegistry(ReplayOutput):
         required = event.features
         if required_feature is not None:
             required |= frozenset({required_feature})
-        if not required <= history_features(state.features):
+        features = history_features(state.features)
+        if not required <= features or event.excluded_features & features:
             return True
         return (
             event is EventDescriptor.APPROVAL_END
@@ -1079,6 +1080,7 @@ class ConnectionRegistry(ReplayOutput):
                     approval_origin="tool_approval_origin" in features,
                     delivery_policy="delivery_tool_policy_v1" in features,
                     notification_context="notification_context_v1" in features,
+                    terminal_association="notification_context_terminal_association_v1" in features,
                 ),
                 selected,
             )

@@ -122,7 +122,19 @@ _MEMORY_MUTATION = _params(
     },
 )
 
+_NOTIFICATION_SOURCE = _params({"notification_id": _TEXT})
+_NOTIFICATION_RESULT = {
+    "accepted": {"const": True}, "duplicate": BOOLEAN, "session_id": STRING,
+    "work": _NOTIFICATION_WORK, "correlation_key": _NOTIFICATION_CORRELATION,
+    "expires_at": {"type": "string", "format": "date-time"},
+}
+
 DEFS: dict[str, dict[str, object]] = {
+    "NotificationContextAssociation": _params({"items": {
+        "type": "array", "minItems": 1, "maxItems": 256,
+        "items": _params({"work": _NOTIFICATION_WORK, "correlation_key": _NOTIFICATION_CORRELATION,
+                          "source": _NOTIFICATION_SOURCE}),
+    }}),
     "HomeSettings": _object({
         "telemetry": _object({"source": STRING, "editable": BOOLEAN}, {"enabled": BOOLEAN}),
         "approval": _object({"default": _enum("ask", "allow", "unknown")}, {"effective_default": STRING}),
@@ -146,6 +158,9 @@ DEFS: dict[str, dict[str, object]] = {
         _params({"id": STRING, "role": {"const": "system"},
                  "event": {"const": "notification_context_claimed"},
                  "data": _ref("NotificationContextClaim")}),
+        _params({"id": STRING, "role": {"const": "system"},
+                 "event": {"const": "notification_context_associated"},
+                 "data": _ref("NotificationContextAssociation")}),
         # a durable event row: approval, turn, delivery, served_turn_end, or a child lifecycle row
         _object({"id": STRING, "role": {"const": "system"}, "event": STRING}),
         # a child lifecycle row interleaved by the child-run feeds; it has no message id
@@ -474,11 +489,12 @@ _SESSION = {
             "correlation_key": _NOTIFICATION_CORRELATION,
             "context": _params({"data": {}}, {"label": {"type": "string", "minLength": 1, "maxLength": 80}}),
         }, {"ttl_seconds": {"type": "integer", "minimum": MIN_TTL, "maximum": MAX_TTL, "default": DEFAULT_TTL}}),
-        _params({
-            "accepted": {"const": True}, "duplicate": BOOLEAN, "session_id": STRING,
-            "work": _NOTIFICATION_WORK, "correlation_key": _NOTIFICATION_CORRELATION,
-            "expires_at": {"type": "string", "format": "date-time"},
-        }),
+        {"oneOf": [
+            _params(_NOTIFICATION_RESULT),
+            _params({**_NOTIFICATION_RESULT, "status": {"const": "registered"}}),
+            _params({**_NOTIFICATION_RESULT, "status": {"const": "terminal_associated"},
+                     "source": _NOTIFICATION_SOURCE}),
+        ]},
     ),
     "session_tree": (_object(_SESSION_ID), _BRANCHES),
     "switch_branch": (_object({**_SESSION_ID, "head_id": _TEXT}), _BRANCHES),
