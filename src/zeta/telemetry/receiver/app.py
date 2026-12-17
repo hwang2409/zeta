@@ -22,7 +22,7 @@ from starlette.routing import Route
 from ..health import Kind, Outcome, ProcessHealth, Reason
 from ..spool import CapacityRefused
 from .capacity import SAMPLE_INTERVAL_SECONDS
-from .process import AUTHORITY, OTLP_URL, URL
+from .process import AUTHORITY
 from .projector import MAX_BODY_BYTES, Reject, project_request
 from .store import SCHEMA_VERSION, Writer
 
@@ -73,9 +73,10 @@ class _Guard:
     The exact ``Host`` check stops DNS-rebinding pages; a present ``Origin`` must be the receiver's own.
     """
 
-    def __init__(self, app: Any, health: ProcessHealth) -> None:
+    def __init__(self, app: Any, health: ProcessHealth, authority: str) -> None:
         self.app = app
         self.health = health
+        self.authority = authority
 
     def _reject(self, scope: Any, reason: Reason, status: int, message: str) -> JSONResponse:
         if scope["path"] == "/v1/traces" and scope["method"] == "POST":
@@ -94,9 +95,9 @@ class _Guard:
 
         headers = Headers(scope=scope)
         origins = headers.getlist("origin")
-        if headers.getlist("host") != [AUTHORITY]:
+        if headers.getlist("host") != [self.authority]:
             await self._reject(scope, Reason.INVALID_HOST, 400, "invalid host")(scope, receive, send_with_headers)
-        elif origins and origins != [URL.rstrip("/")]:
+        elif origins and origins != [f"http://{self.authority}"]:
             await self._reject(scope, Reason.INVALID_ORIGIN, 403, "invalid origin")(scope, receive, send_with_headers)
         else:
             await self.app(scope, receive, send_with_headers)
@@ -107,6 +108,7 @@ def create_app(
     home_id: str,
     idle: IdleTimer | None = None,
     *,
+    authority: str = AUTHORITY,
     capture_factory=None,
     capture_health: Callable[[], dict[str, Any] | None] | None = None,
     max_bytes: int | None = None,
@@ -202,7 +204,7 @@ def create_app(
             "home_id": home_id,
             "schema_version": SCHEMA_VERSION,
             "protocol": "http/protobuf",
-            "otlp_url": OTLP_URL,
+            "otlp_url": f"http://{authority}/v1/traces",
             "ready": True,
             "storage": writer.storage_status,
             "capture": capture_snapshot,
@@ -233,6 +235,6 @@ def create_app(
         Route("/v1/traces", ingest, methods=["POST"]),
         Route("/health", health, methods=["GET"]),
     ]
-    app = Starlette(routes=routes, middleware=[Middleware(_Guard, health=process_health)], lifespan=lifespan)
+    app = Starlette(routes=routes, middleware=[Middleware(_Guard, health=process_health, authority=authority)], lifespan=lifespan)
     app.state.writer = writer
     return app

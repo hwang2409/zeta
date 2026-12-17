@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import json
 import os
 import signal
+import socket
 import stat
 import subprocess
 import sys
@@ -1080,6 +1082,158 @@ def test_production_eviction_parity_on_independent_synthetic_sessions(modules, t
                 runs.append(run["parity"])
         assert all(secret not in path.read_text() for secret in ("private synthetic turn", "synthetic floor", "slice8 eviction"))
     assert runs[0] == runs[1]
+
+
+@pytest.mark.platform
+def test_telemetry_on_replay_owns_a_private_receiver_endpoint_when_builtin_port_is_in_use(
+    modules, tmp_path, monkeypatch,
+):
+    from bench import Tui
+    from sandbox import copy_replay_home
+
+    from zeta.core.session import SessionManager
+    from zeta.telemetry.receiver import process
+
+    work = modules.workload
+    source = tmp_path / "source"
+    home = tmp_path / "copy"
+    opened = SessionManager(source).create(provider="ollama", model="bench-stub", cwd=source, auto_project=False)
+    sid = opened.metadata.session_id
+    opened.store.close()
+    preflight_home = tmp_path / "preflight-copy"
+    copy_replay_home(source, preflight_home, [sid])
+    copy_replay_home(source, home, [sid])
+    att = SimpleNamespace(version=1, run_id="1" * 32, allowed_session_ids=[sid], head=HEAD,
+                          worktree=BENCH.parents[1], home=home, session_id=sid, session_dir=home / "sessions" / sid)
+    # test-contract: synthetic attestation; run real preflight, eviction, receiver and TUI
+    monkeypatch.setattr(work, "validate_replay_home", lambda **_: att if args.receipt == [receipt] else preflight_att)
+    receipt = tmp_path / "run.json"
+    preflight = tmp_path / "preflight.json"
+    args = SimpleNamespace(receipt=[preflight], session_id=sid, head=HEAD, tree=att.worktree, telemetry="on",
+                           run_id="2" * 32, pair_id="3" * 32, sample_id="4" * 32, order=1,
+                           preflight=[preflight], output=tmp_path / "summary.json")
+    preflight_att = SimpleNamespace(**{**vars(att), "home": preflight_home, "run_id": "5" * 32})
+    assert work.preflight(args) == 0
+    args.receipt = [receipt]
+    spawned = []
+    probes = set()
+    spawn = work.LocalRuntime.spawn
+    health = process.running_health
+
+    listeners = []
+    exported = []
+
+    def observe_health(host, port):
+        probes.add((host, port))
+        result = health(host, port)
+        if result is not None:
+            assert result["otlp_url"] == f"http://{host}:{port}/v1/traces"
+            exported.append(result["health"]["receiver"]["last_ingest_ns"])
+        return result
+
+    def observe_spawn(argv, **kwargs):
+        for fd in kwargs.get("pass_fds", ()):
+            with socket.fromfd(fd, socket.AF_INET, socket.SOCK_STREAM) as listener:
+                address = listener.getsockname()
+                with pytest.raises(OSError) as exc, socket.create_server(address):
+                    pytest.fail("listener address was not reserved before spawn")
+                assert exc.value.errno == errno.EADDRINUSE
+                listeners.append(address)
+        child = spawn(argv, **kwargs)
+        spawned.append(child)
+        return child
+
+    # Use a test-owned stand-in for the fixed port, never touch the host's real receiver.
+    with socket.create_server((process.HOST, 0)) as occupied:
+        default = occupied.getsockname()
+        monkeypatch.setattr(process, "PORT", default[1])
+        monkeypatch.setattr(process, "running_health", observe_health)
+        monkeypatch.setattr(work.LocalRuntime, "spawn", staticmethod(observe_spawn))
+        runtime_init = work.LocalRuntime.__init__
+
+        def use_test_default(runtime, *values):
+            runtime_init(runtime, *values)
+            with (runtime.site / "sitecustomize.py").open("a") as hook:
+                hook.write("from zeta.telemetry.receiver import process, autostart\n"
+                           f"process.PORT = autostart.PORT = {default[1]}\n")
+
+        # test-contract: seam hold the default listener in both parent and children without using a fixed port
+        monkeypatch.setattr(work.LocalRuntime, "__init__", use_test_default)
+        def stop_after_receiver_shutdown(*_args):
+            raise RuntimeError("intentional cut after receiver health readback and shutdown")
+
+        # test-contract: seam stop after exercising endpoint ownership; terminal qualification is separate
+        monkeypatch.setattr(work, "watchdog", stop_after_receiver_shutdown)
+        try:
+            code = work.run(args, [], Tui)
+            row = json.loads(receipt.read_text())
+            failure = (row["failure_step"], row["failure_code"])
+            assert row["failure_step"] != "receiver_start", f"replay did not own a private receiver endpoint: {failure}"
+            assert code == 1 and failure == ("watchdog_read", "watchdog_failed")
+            assert row["transport"]["requests"] == row["transport"]["terminals"] == 12
+            assert any(value is not None for value in exported), "the replay did not export to its receiver"
+            assert row["retained"]["schema_version"] == 11
+            assert row["processes"] == {"tui": 0, "receiver": spawned[0].returncode, "idle": True, "clean": False}
+            assert len(listeners) == 1 and probes == set(listeners) and default not in probes
+            assert len(spawned) == 2 and spawned[0].poll() in (0, -signal.SIGTERM) and spawned[1].poll() == 0
+            for child in spawned:
+                with pytest.raises(ProcessLookupError):
+                    os.killpg(child.pid, 0)
+            with socket.create_server(listeners[0]):
+                assert occupied.getsockname() == default
+            occupied.setblocking(False)
+            with pytest.raises(BlockingIOError):
+                occupied.accept()
+        finally:
+            for child in spawned:
+                if child.poll() is None:
+                    work.LocalRuntime.stop(child)
+
+
+@pytest.mark.platform
+@pytest.mark.parametrize("fault", ["spawn", "readiness"])
+def test_replay_receiver_releases_listener_and_child_after_startup_failure(modules, tmp_path, monkeypatch, fault):
+    from zeta.telemetry.receiver import process
+
+    work = modules.workload
+    work._settings(tmp_path, "on", {})
+    runtime = work.LocalRuntime(tmp_path, BENCH.parents[1], SimpleNamespace(url="http://127.0.0.1"))
+    addresses = []
+    children = []
+    spawn = runtime.spawn
+    health = process.running_health
+
+    def fail_at_spawn(argv, *, pass_fds, **kwargs):
+        (fd,) = pass_fds
+        with socket.fromfd(fd, socket.AF_INET, socket.SOCK_STREAM) as listener:
+            addresses.append(listener.getsockname())
+        if fault == "spawn":
+            raise OSError("injected startup failure")
+        child = spawn(argv, pass_fds=pass_fds, **kwargs)
+        children.append(child)
+        return child
+
+    def fail_at_readiness(host, port):
+        if health(host, port) is not None:
+            raise OSError("injected startup failure")
+
+    monkeypatch.setattr(runtime, "spawn", fail_at_spawn)
+    monkeypatch.setattr(process, "running_health", fail_at_readiness)
+    try:
+        with pytest.raises(OSError, match="injected startup failure"), modules.receiver.Receiver(tmp_path, runtime, "0" * 32):
+            pytest.fail("receiver entered after failed startup")
+        (address,) = addresses
+        assert len(children) == (fault == "readiness")
+        for child in children:
+            assert child.poll() is not None
+            with pytest.raises(ProcessLookupError):
+                os.killpg(child.pid, 0)
+        with socket.create_server(address) as rebound:
+            assert rebound.getsockname() == address
+    finally:
+        for child in children:
+            if child.poll() is None:
+                runtime.stop(child)
 
 
 def test_signal_during_staging_cannot_publish_a_pass(modules, tmp_path, monkeypatch):

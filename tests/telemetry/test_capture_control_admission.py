@@ -154,7 +154,7 @@ raise SystemExit(process.run_receiver(home))
                 wait_readable(receiver.stdout, what="receiver HTTP port")
                 port = int(receiver.stdout.readline())
                 with closing(http.client.HTTPConnection("127.0.0.1", port, timeout=5)) as connection:
-                    connection.request("GET", "/health", headers={"Host": "127.0.0.1:4323"})
+                    connection.request("GET", "/health", headers={"Host": f"127.0.0.1:{port}"})
                     response = connection.getresponse()
                     assert response.status == 200
                     response.read()

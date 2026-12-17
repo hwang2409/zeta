@@ -366,6 +366,8 @@ def _run_production(attestation: Any, row: dict, tui_type: Any, preflight_path: 
         os.environ["ZETA_BENCH_GUARD_LOG"] = str(runtime.guard_log)
         exec(GUARD_SOURCE, {})  # noqa: S102 - fixed local guard source
         receiver = stack.enter_context(Receiver(home, runtime, sid)) if row["state"] == "on" else None
+        if receiver is not None:
+            runtime.tui_launcher = f"from replay_receiver import launch_tui; launch_tui({receiver.address!r})"
         _step(row, "tui_drive")
         tui = tui_type(runtime, home, sid, home)
         try:
