@@ -244,7 +244,7 @@ def validate_health(row: dict) -> None:
         require(not any(peak.values()) and not any(c.values()) and retained["schema_version"] is None
                 and retained["volume_7d"] is None and retained["retained_window_ns"] is None, "off run has receiver evidence")
     else:
-        require(type(retained["schema_version"]) is int and retained["schema_version"] == 11, "receiver schema is not v11")
+        require(type(retained["schema_version"]) is int and retained["schema_version"] == 12, "receiver schema is not v12")
         _validate_volume(retained["volume_7d"])
         require(retained["retained_window_ns"] is None or type(retained["retained_window_ns"]) is int and retained["retained_window_ns"] >= 0, "invalid retained window")
 

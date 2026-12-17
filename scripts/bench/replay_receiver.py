@@ -323,7 +323,7 @@ class Receiver:
         require(bench["limits"] == self.start["limits"] and not bench["reservation_over"] and not bench["peaks"]["unsafe"], "unsafe capacity measurements")
         capture = health["capture"]
         process = health["health"]["receiver"]
-        require(health["schema_version"] == self.start_health["schema_version"] == 11, "receiver schema is not v11")
+        require(health["schema_version"] == self.start_health["schema_version"] == 12, "receiver schema is not v12")
         storage = health["storage"]
         start_storage = self.start_health["storage"]
         limits = bench["limits"]

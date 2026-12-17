@@ -94,7 +94,7 @@ def evidence(modules, tmp_path):
             start = dict.fromkeys(r.SCALE, sid_index + 1)
             health, retained = modules.receiver.empty_evidence()
             if state == "on":
-                retained.update(schema_version=11, volume_7d=collecting_volume())
+                retained.update(schema_version=12, volume_7d=collecting_volume())
                 retained["end"]["db_bytes"] = retained["peak"]["db_bytes"] = retained["net"]["db_bytes"] = 1
                 health["peak"]["queue_depth"] = 1
             row.update(
@@ -246,9 +246,9 @@ def test_missing_on_schema_cannot_qualify(modules, evidence, preflights):
 
 
 @pytest.mark.parametrize(("index", "field", "value", "error"), [
-    (1, "schema_version", None, "receiver schema is not v11"),
-    (1, "schema_version", 10, "receiver schema is not v11"),
-    (1, "schema_version", 11.0, "receiver schema is not v11"),
+    (1, "schema_version", None, "receiver schema is not v12"),
+    (1, "schema_version", 11, "receiver schema is not v12"),
+    (1, "schema_version", 12.0, "receiver schema is not v12"),
     (1, "volume_7d", {"state": "collecting", "covered_days": 0}, "wrong v11 volume fields"),
     (0, "schema_version", 11, "off run has receiver evidence"),
     (0, "volume_7d", {}, "off run has receiver evidence"),
