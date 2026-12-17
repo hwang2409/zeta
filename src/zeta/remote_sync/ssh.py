@@ -103,6 +103,9 @@ _REMOTE_LEASE_HOME = "\n".join(
 )
 
 
+_REMOTE_OPEN_CREATED = f"\n_CREATE_RACE_RETRIES = {_CREATE_RACE_RETRIES}\n{inspect.getsource(open_created)}\n"
+
+
 _REMOTE_WRITER_EPOCH = rf'''
 import contextlib, fcntl, json, os, pathlib, secrets, stat, sys, time
 from pathlib import Path
@@ -120,6 +123,7 @@ def _reject(reason): print(f"zeta-remote: {{reason}}", file=sys.stderr); sys.exi
 def _epoch_fail(reason): print(f"zeta-remote: {{reason}}", file=sys.stderr); sys.exit(53)
 
 {_REMOTE_LEASE_HOME}
+{_REMOTE_OPEN_CREATED}
 
 def _writer_epoch(home):
     # storage_format.open_writer's lease: bootstrap only an empty home, then
@@ -129,7 +133,7 @@ def _writer_epoch(home):
     home.mkdir(parents=True, exist_ok=True, mode=0o700)
     try:
         home_fd = os.open(home, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-        lock_fd = os.open({storage_format._LOCK!r}, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600, dir_fd=home_fd)
+        lock_fd = open_created({storage_format._LOCK!r}, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600, dir_fd=home_fd)
     except OSError: _epoch_fail("cannot open the remote stored-format lock")
     try:
         reason = _lease_home(lock_fd, home, home_fd)
@@ -150,10 +154,7 @@ def _writer_epoch(home):
 
 
 # Remote Python need not have zeta installed; ship the same retry policy with it.
-_REMOTE_OPEN_CREATED = f"\n_CREATE_RACE_RETRIES = {_CREATE_RACE_RETRIES}\n{inspect.getsource(open_created)}\n"
-
-
-_PROJECT_AUTHORITY = _REMOTE_WRITER_EPOCH + _REMOTE_OPEN_CREATED + r'''
+_PROJECT_AUTHORITY = _REMOTE_WRITER_EPOCH + r'''
 def _lock_file(directory_fd, name, operation):
     try:
         fd = open_created(name, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600, dir_fd=directory_fd)
@@ -302,7 +303,7 @@ print(value, end="")
 # "{ident}" placeholder is filled at remote runtime by str.format).
 _RESERVATION_RELATIVE = reservation_path(Path(), "{ident}").as_posix()
 _QUARANTINE_RELATIVE = quarantine_path(Path(), "{ident}").as_posix()
-_SESSION_REFERENCE_GATE = _REMOTE_WRITER_EPOCH + _REMOTE_OPEN_CREATED + rf'''
+_SESSION_REFERENCE_GATE = _REMOTE_WRITER_EPOCH + rf'''
 _SESSION_RETENTION_EPOCH = {FEATURE_EPOCHS[StorageFeature.SESSION_RETENTION]}
 _GENERATION_NAME = {SESSION_REFERENCE_GENERATION!r}
 _REFERENCE_LOCK_NAME = {domain_lock_name(RETENTION_HOME_ID, REFERENCES_DOMAIN)!r}
