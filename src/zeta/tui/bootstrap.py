@@ -6,7 +6,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import threading
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from contextlib import ExitStack
 from dataclasses import replace
 from pathlib import Path
@@ -17,12 +17,10 @@ from rich.text import Text
 
 from ..accounts import AccountId, AccountStore, account_provider
 from ..accounts.home import AccountHome, AccountHomes
-from ..config.settings import ResolvedConfig, SettingsError, load_settings
-from ..config.settings import resolve as resolve_settings
+from ..config.settings import SettingsError
 from ..core.project_context import (
     PromptArgumentError,
     associate_project_discovery,
-    discover_project,
     load_project_context,
     project_context_projection_for_discovery,
     resolve_project_context_from_projects,
@@ -36,9 +34,11 @@ from ..core.session import (
     account_home,
     env_home,
     format_relative_age,
+    login_home,
     persist_metadata_change,
 )
 from ..core.slash import resolve_session_budget
+from ..first_run import LaunchInput, NeedsSetup, Ready, Resume, SetupRequired, check
 from ..models.catalog import REMOVED_PROVIDER_ERROR
 from ..project_context.projection import compose_with_stable_projection
 from ..protocol.types import CompletionBackend, StreamEvent, StreamEventType
@@ -238,10 +238,24 @@ def format_picker_row(index: int, preview: SessionPreview) -> str:
 
 
 def create_app(
-    args: argparse.Namespace, *, account_homes: AccountHomes | None = None
+    args: argparse.Namespace, *, account_homes: AccountHomes | None = None,
+    guide: Callable[[LaunchInput, NeedsSetup], Ready] | None = None,
+    before_writers: Callable[[Path], None] | None = None,
 ) -> TUIApp:
     home = env_home()
-    account_warnings = AccountStore(account_home(home)).migrate()
+    launch = LaunchInput(
+        home=home, account_home=account_home(home), cwd=Path.cwd(), user_home=login_home(),
+        cli_provider=getattr(args, "provider", None), cli_model=getattr(args, "model", None),
+        cli_yolo=getattr(args, "yolo", None), cli_token_budget=getattr(args, "token_budget", None),
+        cli_tools=getattr(args, "tools", None), cli_disallowed_tools=getattr(args, "disallowed_tools", None),
+        cli_allow_hooks=getattr(args, "allow_hooks", None), cli_auto_memory=getattr(args, "auto_memory", None),
+        force_provider=getattr(args, "force_provider", False),
+    )
+    resuming = getattr(args, "continue_session", False) or getattr(args, "resume", None) is not None
+    ready = None if resuming else _ready(launch, guide)
+    if before_writers is not None:
+        before_writers(home)
+    account_warnings = AccountStore(launch.account_home).migrate()
     ephemeral = bool(getattr(args, "no_session", False))
     ephemeral_root: Path | None = None
     if ephemeral:
@@ -251,7 +265,7 @@ def create_app(
     try:
         with ExitStack() as cleanup:
             app = _create_app_with_root(
-                args, home, ephemeral_root, cleanup, account_warnings, account_homes
+                args, launch, ready, guide, ephemeral_root, cleanup, account_warnings, account_homes
             )
             cleanup.pop_all()
             return app
@@ -263,9 +277,23 @@ def create_app(
         raise
 
 
+def _ready(launch: LaunchInput, guide: Callable[[LaunchInput, NeedsSetup], Ready] | None) -> Ready:
+    try:
+        result = check(launch)
+        if isinstance(result, Ready):
+            return result
+        if guide is not None:
+            return guide(launch, result)
+        raise SetupRequired(result)
+    except SettingsError as exc:
+        raise SessionError(str(exc)) from exc
+
+
 def _create_app_with_root(
     args: argparse.Namespace,
-    home: Path,
+    launch: LaunchInput,
+    ready: Ready | None,
+    guide: Callable[[LaunchInput, NeedsSetup], Ready] | None,
     ephemeral_root: Path | None,
     cleanup: ExitStack,
     account_warnings: Sequence[str] = (),
@@ -275,6 +303,7 @@ def _create_app_with_root(
     # ``zeta.tui.app`` (and preserve ``zeta.tui.app.build_backend`` patches).
     from . import app as _app
 
+    home = launch.home
     ephemeral = ephemeral_root is not None
     runtime_home = ephemeral_root if ephemeral else home
     assert runtime_home is not None
@@ -296,18 +325,15 @@ def _create_app_with_root(
         )
     except PromptArgumentError as exc:
         raise SessionError(str(exc)) from exc
-    invocation_cwd = Path.cwd()
+    invocation_cwd = launch.cwd
     continue_session = getattr(args, "continue_session", False)
     resume_id = getattr(args, "resume", None)
-    force_provider = getattr(args, "force_provider", False)
     resuming = continue_session or resume_id is not None
     explicit_resume = resume_id is not None
-    if force_provider and not resuming:
-        raise SessionError("--force-provider requires --continue or --resume")
-    if force_provider and getattr(args, "model", None) is None:
-        raise SessionError("--force-provider requires --model")
     if resuming:
         if resume_id == "":
+            if guide is None:
+                raise SessionError("--resume requires a session ID without a terminal")
             previews = manager.list_session_previews(limit=RECENT_SESSION_LIMIT)
             if not previews:
                 raise SessionError("no prior zeta session found")
@@ -335,30 +361,16 @@ def _create_app_with_root(
         metadata = opened.metadata
         if metadata.provider == "fake":
             raise SessionError(REMOVED_PROVIDER_ERROR)
-    effective_cwd = (
-        Path(metadata.cwd) if resuming and explicit_resume else invocation_cwd
-    )
-    discovery = discover_project(effective_cwd, user_home=manager.user_home)
+        ready = _ready(replace(launch, resume=Resume(
+            cwd=Path(metadata.cwd), provider=metadata.provider, model=metadata.model,
+            explicit=explicit_resume, selected_accounts=metadata.selected_accounts,
+        )), guide)
+    assert ready is not None
+    discovery, loaded_settings, config = ready.discovery, ready.loaded_settings, ready.config
+    effective_cwd = discovery.cwd
     repo_root = discovery.primary_root or discovery.cwd
-    settings_root = invocation_cwd if explicit_resume else repo_root
-    project_dir = settings_root / ".zeta"
-    cli_yolo = getattr(args, "yolo", None)
-    try:
-        loaded_settings = load_settings(home=home, project_dir=project_dir)
-        config: ResolvedConfig = resolve_settings(
-            loaded_settings.settings,
-            cli_provider=getattr(args, "provider", None),
-            cli_model=getattr(args, "model", None),
-            cli_yolo=cli_yolo,
-            cli_token_budget=getattr(args, "token_budget", None),
-            cli_tools=getattr(args, "tools", None),
-            cli_disallowed_tools=getattr(args, "disallowed_tools", None),
-            cli_allow_hooks=getattr(args, "allow_hooks", None),
-            cli_auto_memory=getattr(args, "auto_memory", None),
-            default_provider=metadata.provider if resuming else None,
-        )
-    except SettingsError as exc:
-        raise SessionError(str(exc)) from exc
+    project_dir = (invocation_cwd if explicit_resume else repo_root) / ".zeta"
+    cli_yolo = launch.cli_yolo
     try:
         telemetry = Telemetry.configure(config, home)
     except TelemetryError as exc:
@@ -395,32 +407,8 @@ def _create_app_with_root(
     if not resuming and session_project is None and cwd_project is not None:
         session_project = cwd_project
         discovery = replace(discovery, project=cwd_project)
-    override_on_resume = False
+    provider, model = config.provider, config.model
     if resuming:
-        cli_provider = getattr(args, "provider", None)
-        cli_model = getattr(args, "model", None)
-        provider_override = cli_provider or loaded_settings.settings.provider
-        model_override = cli_model or loaded_settings.settings.model
-        mismatches = []
-        if provider_override is not None and provider_override != metadata.provider:
-            source = "--provider" if cli_provider else "settings.toml"
-            mismatches.append(
-                f"provider {provider_override!r} (from {source}) does not match {metadata.provider!r}"
-            )
-        if model_override is not None and model_override != metadata.model:
-            source = "--model" if cli_model else "settings.toml"
-            mismatches.append(
-                f"model {model_override!r} (from {source}) does not match {metadata.model!r}"
-            )
-        if mismatches and not force_provider:
-            # Matching flags win over settings.toml, so this works for both sources.
-            raise SessionError(
-                f"session override rejected: {'; '.join(mismatches)}; "
-                f"to resume as stored, pass --provider {metadata.provider} --model {metadata.model}; "
-                "to switch, pass --model <model> --force-provider"
-            )
-        provider = provider_override or metadata.provider
-        model = model_override or metadata.model
         # Explicit --system-prompt / --append-system-prompt on resume WINS
         # over the snapshot: rebuild the context from the flags, overwrite
         # the snapshot, and warn that the prompt cache will rebuild. The
@@ -451,8 +439,6 @@ def _create_app_with_root(
         if override_on_resume:
             manager.touch(metadata)
     else:
-        provider = config.provider
-        model = config.model
         skill_catalog = discover_session_skills(home=home, project_dir=repo_root)
         agent_catalog = discover_session_agents(home=home, project_dir=repo_root)
         project_context, projection = compose_with_stable_projection(
@@ -475,7 +461,7 @@ def _create_app_with_root(
         )
     recency: _SessionRecency | None = None
     pending_override = None
-    if resuming and mismatches:
+    if resuming and ready.provider_model_override:
         pending_override = (
             provider if provider != metadata.provider else None,
             model if model != metadata.model else None,

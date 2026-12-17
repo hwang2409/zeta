@@ -42,6 +42,7 @@ from ..core.slash import (
     effective_budget_for_model,
     resolve_session_budget,
 )
+from ..first_run import LaunchInput
 from ..models.catalog import REMOVED_PROVIDER_ERROR
 from ..project_context.projection import compose_with_stable_projection
 from ..project_registry import ProjectRegistryError
@@ -234,7 +235,7 @@ class ServerRuntime:
         max_turns: int | None = None,
         backend_factory: BackendFactory | None = None,
     ) -> None:
-        self.home = Path(home).expanduser().resolve()
+        self.home = Path(home).expanduser()
         self.account_homes = AccountHomes()
         self.cwd = Path(cwd or Path.cwd()).expanduser().resolve()
         self._server_provider = provider
@@ -248,8 +249,6 @@ class ServerRuntime:
         self._max_turns = max_turns
         # Keep the hello guarantee true for sessions created after an on-disk edit.
         self.enforce_approvals = load_settings(home=self.home).settings.enforce_approvals
-        config = self._config(None, None)
-        self._server_provider = config.provider
         self._test_scripted_provider = os.environ.get(TEST_SCRIPTED_PROVIDER_ENV) == "1"
         self.backend_factory = backend_factory
         self.manager = SessionManager(self.home, owner_surface="serve")
@@ -327,7 +326,7 @@ class ServerRuntime:
         cli_yolo: bool | None = None,
     ) -> ServerRuntime:
         runtime = cls.__new__(cls)
-        runtime.home = Path(home).expanduser().resolve()
+        runtime.home = Path(home).expanduser()
         runtime.account_homes = AccountHomes()
         runtime.cwd = Path.cwd().resolve()
         runtime._server_provider = opened.metadata.provider
@@ -484,6 +483,20 @@ class ServerRuntime:
         self._background_wake_sink = sink
         if self._state is not None:
             self._bind_background_event_sink(self._state)
+
+    @property
+    def requires_account(self) -> bool:
+        return self.backend_factory is None and not self._test_scripted_provider
+
+    def new_session_input(self, cwd: Path | None, provider: str | None, model: str | None) -> LaunchInput:
+        return LaunchInput(
+            home=self.home, account_home=account_home(self.home), cwd=cwd if cwd is not None else self.cwd,
+            user_home=login_home(), cli_provider=provider if provider is not None else self._server_provider,
+            cli_model=model if model is not None else self._server_model, cli_yolo=self.cli_yolo,
+            cli_tools=self._server_tools, cli_disallowed_tools=self._server_disallowed_tools,
+            cli_allow_hooks=self._allow_hooks, cli_auto_memory=self._auto_memory,
+            enforce_approvals=self.enforce_approvals, require_account=self.requires_account,
+        )
 
     async def create_session(
         self,
@@ -970,9 +983,7 @@ class ServerRuntime:
             project_id=project_id,
             on_plan_mode_change=persist_plan_mode,
             telemetry=self.telemetry,
-            require_selected_account=(
-                self.backend_factory is None and not self._test_scripted_provider
-            ),
+            require_selected_account=self.requires_account,
             **kwargs,
         )
         metadata = composition.opened.metadata

@@ -28,6 +28,7 @@ from .config.settings import (
 )
 from .core.project_context import ProjectDiscovery, discover_project
 from .core.session_files import SessionError
+from .models.catalog import validate_provider
 
 SetupReason = Literal[
     "provider_missing", "login_required", "account_default_missing", "account_unavailable",
@@ -57,6 +58,8 @@ class LaunchInput:
     cli_provider: str | None = None
     cli_model: str | None = None
     cli_yolo: bool | None = None
+    enforce_approvals: bool | None = None
+    require_account: bool = True
     cli_token_budget: int | None = None
     cli_tools: str | None = None
     cli_disallowed_tools: str | None = None
@@ -108,6 +111,14 @@ class NeedsSetup:
     registry: RegistryEvidence | None = None
 
 
+class SetupRequired(Exception):
+    """Stop a launch without discarding its typed readiness outcome."""
+
+    def __init__(self, outcome: NeedsSetup) -> None:
+        super().__init__(outcome.reason)
+        self.outcome = outcome
+
+
 def check(launch: LaunchInput) -> Ready | NeedsSetup:
     """Check homes, discover geometry, resolve configuration and inspect account readiness.
 
@@ -144,9 +155,12 @@ def check(launch: LaunchInput) -> Ready | NeedsSetup:
     except SettingsError:
         return NeedsSetup("settings_malformed", action="inspect and repair settings.toml manually")
 
+    settings = loaded.settings if launch.enforce_approvals is None else replace(
+        loaded.settings, enforce_approvals=launch.enforce_approvals,
+    )
     try:
         config = resolve(
-            loaded.settings,
+            settings,
             cli_provider=launch.cli_provider, cli_model=launch.cli_model,
             cli_yolo=launch.cli_yolo, cli_token_budget=launch.cli_token_budget,
             cli_tools=launch.cli_tools, cli_disallowed_tools=launch.cli_disallowed_tools,
@@ -157,11 +171,12 @@ def check(launch: LaunchInput) -> Ready | NeedsSetup:
         setup = _check_accounts(launch.account_home, None)
         assert setup is not None
         return setup
+    validate_provider(config.provider)
     override = False
     if resume is not None:
         config, override = _resolve_resume(launch, resume, loaded, config)
     provider = config.provider
-    if provider in ("claude", "codex") and not api_key_mode(provider) and not (
+    if launch.require_account and provider in ("claude", "codex") and not api_key_mode(provider) and not (
         resume is not None and account_provider(provider) in resume.selected_accounts
     ):
         setup = _check_accounts(launch.account_home, "claude" if provider == "claude" else "codex")
@@ -187,7 +202,7 @@ def _resolve_resume(
             f"to resume as stored, pass --provider {resume.provider} --model {resume.model}; "
             "to switch, pass --model <model> --force-provider"
         )
-    return replace(config, model=config.model or resume.model), bool(mismatches)
+    return replace(config, model=launch.cli_model or loaded.settings.model or resume.model), bool(mismatches)
 
 
 def _unsafe(role: HomeRole, exc: UnsafeDirectory) -> NeedsSetup:

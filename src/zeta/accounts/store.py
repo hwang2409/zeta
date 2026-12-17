@@ -456,6 +456,15 @@ class AccountStore(_AccountRegistry):
             return resolved
         raise AccountError(f"account {reference} does not exist")
 
+    def registered_reference(self, account: AccountId) -> AccountId | None:
+        """Find an account by id or label without creating locks or storage."""
+        try:
+            with self._read_home() as home_fd:
+                registry = self._read_registry(home_fd, refuse_orphans=True)
+                return _registry_reference_index(registry).get((account.provider, account.name))
+        except FileNotFoundError:
+            return None
+
     @staticmethod
     def _check_reference_available(
         value: dict[str, Any], account: AccountId, label: str

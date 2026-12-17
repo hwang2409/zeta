@@ -73,7 +73,7 @@ async def _client(contract: ServeContract, role: str = "controller", features: l
 @pytest.mark.asyncio
 async def test_observers_read_but_never_update_home_settings(tmp_path: Path) -> None:
     settings = tmp_path / "home" / "settings.toml"
-    settings.parent.mkdir(parents=True)
+    settings.parent.mkdir(mode=0o700, parents=True)
     settings.write_bytes(b'model = "gpt-5.6-luna"\n')
     contract = await ServeContract.start(tmp_path, "websocket")
     try:
@@ -220,6 +220,7 @@ async def test_a_filesystem_failure_names_no_path(tmp_path: Path, monkeypatch: p
         controller, _ = await _client(contract)
         got = await controller.request("get", "home_settings_get")
         home.rename(tmp_path / "moved")
+        home.symlink_to(tmp_path / "moved", target_is_directory=True)
         try:
             replies = [
                 await controller.request("get", "home_settings_get"),
@@ -228,6 +229,7 @@ async def test_a_filesystem_failure_names_no_path(tmp_path: Path, monkeypatch: p
                 ),
             ]
         finally:
+            home.unlink()
             (tmp_path / "moved").rename(home)
     finally:
         await contract.close()
@@ -318,7 +320,7 @@ def approval_change(mode):
 ])
 async def test_approval_default_over_real_serve_wire(tmp_path, flags, enforce, before, after):
     home = tmp_path / "home"
-    home.mkdir()
+    home.mkdir(mode=0o700)
     settings = home / "settings.toml"
     raw = b"enforce_approvals = true\n" if enforce else b"# durable default is absent\r\n"
     settings.write_bytes(raw)

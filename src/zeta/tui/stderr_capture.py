@@ -220,18 +220,14 @@ def run_tui_session(
         storage_format.NOTICE_SINK = sink
 
 
-def run_tui_lifecycle(args: Any, lifecycle: Any) -> tuple[int, str | None]:
-    if sys_isatty():
-        try:
-            _setup()
-        except CaptureInstallError as exc:
-            print(
-                f"zeta: could not start TUI; stderr log unavailable: {exc.path}",
-                file=sys.stderr,
-            )
-            return 1, None
-        return lifecycle(args)
-    return lifecycle(args)
+def start_capture(home: Path) -> None:
+    """Install capture only after bootstrap has cleared launch readiness."""
+    from .._unix_permissions import Absent, private_dir
+
+    directory = private_dir(home, create=True)
+    assert not isinstance(directory, Absent)
+    with directory:
+        _setup()
 
 
 def sys_isatty() -> bool:

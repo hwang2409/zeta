@@ -216,12 +216,15 @@ class ServeContract:
         self._clients: list[ServeClient] = []
 
     @classmethod
-    async def start(cls, root: Path, transport: Transport, *flags: str) -> ServeContract:
+    async def start(cls, root: Path, transport: Transport, *flags: str, scripted_provider: bool = True, provider: str | None = "codex") -> ServeContract:
         socket_path = short_socket_path(root)
         home = root / "home"
         environment = os.environ.copy()
         environment["ZETA_HOME"] = str(home)
-        environment["ZETA_TEST_SCRIPTED_PROVIDER"] = "1"
+        if scripted_provider:
+            environment["ZETA_TEST_SCRIPTED_PROVIDER"] = "1"
+        else:
+            environment.pop("ZETA_TEST_SCRIPTED_PROVIDER", None)
         # a readiness abort (SIGABRT) then dumps where serve was stuck to its stderr
         environment["PYTHONFAULTHANDLER"] = "1"
         entrypoint = Path(sys.executable).with_name("zeta")
@@ -238,8 +241,7 @@ class ServeContract:
             str(socket_path),
             "--ws",
             "0",
-            "--provider",
-            "codex",
+            *(["--provider", provider] if provider else []),
             "--cwd",
             str(root),
             "--no-auto-memory",

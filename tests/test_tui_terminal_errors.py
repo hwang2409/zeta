@@ -565,12 +565,14 @@ def test_capture_fails_cleanly_when_home_and_temp_logs_are_unavailable(
     fallback = tmp_path / "fallback"
     fallback.mkdir()
     (fallback / "zeta-tui-stderr").write_text("not a directory")
-    sentinel = tmp_path / "lifecycle-called"
+    sentinel = tmp_path / "writers-called"
+    home.chmod(0o700)
     code = f"""
 from pathlib import Path
 from zeta.cli import main
-main._run_tui_lifecycle_captured = lambda *args: Path({str(sentinel)!r}).write_text('called')
-raise SystemExit(main._main([]))
+from zeta.tui import bootstrap
+bootstrap.AccountStore.migrate = lambda *args: Path({str(sentinel)!r}).write_text('called')
+raise SystemExit(main._main(['--provider', 'ollama']))
 """
     terminal, stderr, returncode = _run_pty_python_with_stderr_pipe(
         code, _capture_env(home) | {"TMPDIR": str(fallback)}

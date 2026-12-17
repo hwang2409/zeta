@@ -149,7 +149,7 @@ class ZetaServer:
             ws_discovery = Path(ws_discovery).expanduser()
             if not ws_discovery.is_absolute():
                 raise ValueError("ws_discovery must be an absolute path")
-        self.home = Path(home).expanduser().resolve() if home is not None else _home()
+        self.home = Path(home).expanduser() if home is not None else _home()
         self.socket_path = (
             Path(socket_path).expanduser().resolve()
             if socket_path is not None
@@ -436,7 +436,7 @@ class ZetaServer:
 
     async def start(self) -> None:
         if self.port is None and self._prebound_socket is None:
-            # Account migration can chmod ZETA_HOME; prove privacy before that side effect.
+            # Prove the socket directory before starting any serve owners.
             await asyncio.to_thread(prepare_socket_directory, self.socket_path.parent)
         if not self._borrowed and not self.telemetry.enabled():
             try:
@@ -1478,7 +1478,7 @@ class _Client:
 def _home() -> Path:
     from ..core.session import env_home
 
-    return env_home().expanduser().resolve()
+    return env_home().expanduser()
 
 
 __all__ = ["ZetaServer"]

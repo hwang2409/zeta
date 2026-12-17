@@ -19,6 +19,8 @@ from ...core.session_tree_budget import (
     BudgetError,
     BudgetLimits,
 )
+from ...first_run import NeedsSetup, check
+from ...first_run_output import data as setup_data
 from ...mcp.config import (
     MCPServerConfig,
     home_config_path,
@@ -245,20 +247,29 @@ async def _new_session(
                 initial_model = validation.required_string(params, "model")
             model_selection.validate(initial_model, initial_mode)
         candidate = host_commands(self, params)
+        provider = validation.optional_string(params, "provider")
+        preflight = await asyncio.to_thread(
+            lambda: check(controller.runtime.new_session_input(cwd, provider, initial_model))
+        )
+        if isinstance(preflight, NeedsSetup):
+            descriptor = {
+                "home_unsafe": ErrorDescriptor.HOME_UNSAFE,
+                "settings_malformed": ErrorDescriptor.SETTINGS_MALFORMED,
+                "settings_unsafe": ErrorDescriptor.SETTINGS_UNSAFE,
+            }.get(preflight.reason, ErrorDescriptor.SETUP_REQUIRED)
+            raise ProtocolError(descriptor, descriptor.meaning, setup_data(preflight, serve=True))
         async with _session_swap(self, "session_park" in self.features, controller) as (incoming, leaving):
             try:
                 home_settings = await self.server.refresh_home_settings()
-                if home_settings["settings_malformed"]:
-                    raise HomeSettingsError("settings_malformed")
             except HomeSettingsError as exc:
                 raise home_settings_error(exc) from None
             if incoming is None:
                 await controller.control._terminate_pending_approvals()
             await (incoming.control if incoming is not None else controller.control).runtime.create_session(
-                provider=validation.optional_string(params, "provider"),
+                provider=provider,
                 model=initial_model,
                 cwd=cwd,
-                home_yolo=home_settings["home_yolo"],
+                home_yolo=home_settings.get("home_yolo"),
                 **({"budget_limits": limits} if limits is not None else {}),
             )
             if incoming is not None:

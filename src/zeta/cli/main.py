@@ -972,6 +972,10 @@ def _attach_retention_owner(app: object, owner: object | None) -> None:
 def _run_tui_lifecycle_captured(
     args: argparse.Namespace,
 ) -> tuple[int, str | None]:
+    from ..first_run import SetupRequired
+    from ..runtime.headless import report_setup
+    from ..tui.first_run import SetupCancelled
+
     retained_drafts: list[_UnsavedDraft] = []
     current_session_id = ""
     restart_session_id: str | None = None
@@ -980,7 +984,14 @@ def _run_tui_lifecycle_captured(
     retention_owner: object | None = None
     try:
         while True:
-            app = _create_tui_app(args)
+            try:
+                app = _create_tui_app(args)
+            except SetupRequired as exc:
+                exit_status = report_setup(exc)
+                break
+            except SetupCancelled:
+                _tui_print("zeta: setup cancelled")
+                break
             if app is None:
                 exit_status = 1
                 break
@@ -1098,11 +1109,7 @@ def _run_tui_command(
     entrypoint: str,
     original_argv: list[str],
 ) -> int:
-    from ..tui.stderr_capture import run_tui_lifecycle
-
-    exit_status, restart_session_id = run_tui_lifecycle(
-        args, _run_tui_lifecycle_captured
-    )
+    exit_status, restart_session_id = _run_tui_lifecycle_captured(args)
     if restart_session_id is not None:
         return _exec_restart(entrypoint, original_argv, restart_session_id)
     return exit_status

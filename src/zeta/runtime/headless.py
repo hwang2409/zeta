@@ -53,6 +53,8 @@ from typing import IO, Any
 
 from ..core.session import SessionError
 from ..core.store import TranscriptLoadError
+from ..first_run import SetupRequired
+from ..first_run_output import data, exit_status, message, text_lines
 from ..protocol.types import MessageOrigin
 from .driver import (
     DENIAL_MARKER,
@@ -67,6 +69,20 @@ def _emit_jsonl(stream: IO[str], event: dict[str, Any]) -> None:
     stream.flush()
 
 
+def report_setup(error: SetupRequired, *, json_output: bool = False) -> int:
+    outcome = error.outcome
+    if json_output:
+        payload = data(outcome, serve=True)
+        _emit_jsonl(sys.stdout, {"type": "error", "code": payload["code"],
+                                "message": message(outcome), "data": payload})
+    else:
+        heading, *details = text_lines(outcome)
+        print(f"zeta: {heading}", file=sys.stderr)
+        for line in details:
+            print(f"  {line}", file=sys.stderr)
+    return exit_status(outcome)
+
+
 def run_headless(args: argparse.Namespace, prompt: str) -> int:
     """Build the loop from CLI args, then drive one headless turn."""
 
@@ -78,8 +94,13 @@ def run_headless(args: argparse.Namespace, prompt: str) -> int:
 
     try:
         app = create_app(args)
+    except SetupRequired as exc:
+        return report_setup(exc, json_output=args.format == "json")
     except (SessionError, TranscriptLoadError) as exc:
-        print(f"zeta: {exc}", file=sys.stderr)
+        if args.format == "json":
+            _emit_jsonl(sys.stdout, {"type": "error", "code": "startup_failed", "message": str(exc)})
+        else:
+            print(f"zeta: {exc}", file=sys.stderr)
         return 1
 
     async def _run() -> int:

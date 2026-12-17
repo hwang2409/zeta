@@ -850,10 +850,11 @@ def block_real_http_connections(monkeypatch: pytest.MonkeyPatch) -> None:
 def _inject_scripted_completion_backend(monkeypatch: pytest.MonkeyPatch) -> None:
     """Keep provider-backed tests offline through the production backend seam."""
     try:
-        from tests.support.tui_backend import FakeInteractiveBackend
+        from tests.support.tui_backend import FakeInteractiveBackend, scripted_readiness
     except ModuleNotFoundError:
         return
     from zeta.tui import app as tui_app
+    from zeta.tui import bootstrap
 
     def build_backend(provider: str, model: str | None, **_kwargs: object):
         selected = (
@@ -867,6 +868,7 @@ def _inject_scripted_completion_backend(monkeypatch: pytest.MonkeyPatch) -> None
         return FakeInteractiveBackend(delay=0, model=selected), selected
 
     monkeypatch.setattr(tui_app, "build_backend", build_backend)
+    monkeypatch.setattr(bootstrap, "check", scripted_readiness)
 
 
 _STORE_HOME_MARKERS = (
