@@ -12,6 +12,7 @@ import tarfile
 import threading
 import tomllib
 import zipfile
+from contextlib import contextmanager
 from http.server import SimpleHTTPRequestHandler
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
@@ -107,14 +108,14 @@ class _QuietHTTP(SimpleHTTPRequestHandler):
         pass
 
 
-@pytest.fixture
-def fixture_release(tmp_path, monkeypatch):
+@contextmanager
+def generated_inputs(tmp_path, monkeypatch, *, template=TEMPLATE, engine=ENGINE, uv_program=None):
     """A synthetic source repo, real archive bytes/digests, and loopback assets."""
     root = (tmp_path / "fixture-repo").resolve()
     (root / "release").mkdir(parents=True)
     (root / "install").mkdir()
-    (root / "install/install.sh.in").write_text(TEMPLATE)
-    (root / "install/zeta_install.py").write_bytes(ENGINE)
+    (root / "install/install.sh.in").write_text(template)
+    (root / "install/zeta_install.py").write_bytes(engine)
     (root / "pyproject.toml").write_text('[project]\nname="zeta"\nversion="0.1.0"\n')
     config_text = (release.ROOT / release.CHECKED_CONFIG).read_text()
     original = tomllib.loads(config_text)
@@ -208,6 +209,16 @@ sdist = {{url = "https://unreachable.invalid/{sdist.name}", hash = "sha256:{sdis
         monkeypatch.setattr(release, "_download", upstream)
         # test-contract: seam external uv/pip adapter; no public index or host build toolchain in this test.
         monkeypatch.setattr(release, "_run", run)
+        if uv_program is not None:
+            # test-contract: stand-in executable only after the fixture native inputs pass validation.
+            # test-contract: seam preserve native validation before choosing the runnable adapter.
+            validate_bundle = release._bundle
+
+            def bundle(path, component, **kwargs):
+                texts, program = validate_bundle(path, component, **kwargs)
+                return texts, uv_program if component == "uv" else program
+
+            monkeypatch.setattr(release, "_bundle", bundle)
         thread = threading.Thread(target=server.serve_forever)
         thread.start()
         try:
@@ -216,6 +227,12 @@ sdist = {{url = "https://unreachable.invalid/{sdist.name}", hash = "sha256:{sdis
             server.shutdown()
             thread.join(timeout=hang_guard(10))
             assert not thread.is_alive()
+
+
+@pytest.fixture
+def fixture_release(tmp_path, monkeypatch):
+    with generated_inputs(tmp_path, monkeypatch) as inputs:
+        yield inputs
 
 
 def test_complete_authentication_graph_and_report(fixture_release, tmp_path):
