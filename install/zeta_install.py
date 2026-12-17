@@ -134,8 +134,11 @@ def directory(parent, name, *, policy='private', create=False):
     before = lookup(parent, name)
     created = False
     if before is None and create:
-        os.mkdir(name, 0o700, dir_fd=parent)
-        created = True
+        try:
+            os.mkdir(name, 0o700, dir_fd=parent)
+            created = True
+        except FileExistsError:
+            pass  # Accept only after the same checks as any other existing entry.
         before = lookup(parent, name)
         require(before is not None, f'created directory disappeared: {name}')
     if before is None:
@@ -156,6 +159,8 @@ def directory(parent, name, *, policy='private', create=False):
             safe = safe and no_grants(fd)
         require(safe, f'unsafe directory ownership, mode or ACL: {name}')
         if created:
+            if policy == 'shared':
+                os.fchmod(fd, 0o700)  # exact permissions only on our new fd
             os.fsync(fd)
             os.fsync(parent)
         yield fd
@@ -637,11 +642,17 @@ class Payload:
                     tail = stream.read(10241)
                     require(512 <= len(tail) <= 10240 and not any(tail), 'invalid archive end', 5)
                     break
-                # Inspect raw headers, not TarFile iteration (which interprets PAX,
-                # long-name, and sparse extension headers before yielding entries).
+                # Inspect raw USTAR names before TarInfo can normalize them.
+                # TarFile iteration would also interpret extension headers.
+                require(header[257:265] == tarfile.POSIX_MAGIC, 'non-USTAR header', 5)
                 info = tarfile.TarInfo.frombuf(header, 'utf-8', 'strict')
-                name = info.name
+                leaf = header[:100].split(b'\0', 1)[0].decode('utf-8')
+                prefix = header[345:500].split(b'\0', 1)[0].decode('utf-8')
+                if info.type == tarfile.DIRTYPE:
+                    leaf = leaf.removesuffix('/')
+                name = f'{prefix}/{leaf}' if prefix else leaf
                 member_path(name)
+                require(name == info.name, 'ambiguous archive member name', 5)
                 require(len(self.table) < 20000 and name not in self.table and
                         info.type in (tarfile.REGTYPE, tarfile.AREGTYPE, tarfile.DIRTYPE) and not info.linkname,
                         f'duplicate, extension or non-file archive member: {name}', 5)
@@ -957,7 +968,7 @@ def sweep(releases, cache_releases, current, cache_tuple, I, B):
                     if matches(pattern + NONCE, name):
                         st = lookup(fd, name)
                         # Shared bin temps are owned only if they point into the fixed namespace.
-                        if st is not None and st.st_uid == UID and (fd != B and stat.S_ISREG(st.st_mode)):
+                        if st is not None and st.st_uid == UID and fd != B and stat.S_ISREG(st.st_mode):
                             os.unlink(name, dir_fd=fd)
                 os.fsync(fd)
     except (OSError, Refusal) as exc:
@@ -1056,7 +1067,7 @@ def install(fds, paths, release, source, scratch):
             except (Refusal, OSError, ValueError, tarfile.TarError, EOFError, subprocess.SubprocessError) as exc:
                 if lookup(releases, release.id) is not None:
                     cleanup_release(releases, release.id)
-                if isinstance(exc, (tarfile.TarError, EOFError, gzip.BadGzipFile)):
+                if isinstance(exc, (tarfile.TarError, EOFError, UnicodeError, gzip.BadGzipFile)):
                     raise Refusal(5, f'invalid archive: {exc}') from exc
                 raise
             # Broken L has no prior complete release; restoring it would republish

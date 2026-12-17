@@ -8,8 +8,10 @@ import hashlib
 import io
 import json
 import os
+import select
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tarfile
@@ -832,7 +834,8 @@ def _qualify_tmux(host, tmux, zeta_home):
     # Long-running process so tmux can observe the kernel command name. No
     # session is created and no provider is invoked.
     log = zeta_home / 'serve.log'
-    command = 'exec ' + shlex.join([str(host.L), 'serve', '--socket', str(zeta_home / 'listen.sock')])
+    command = 'exec ' + shlex.join([str(host.L), 'serve', '--provider', 'ollama', '--model', 'installer-smoke',
+                                    '--socket', str(zeta_home / 'listen.sock')])
     command += ' >' + shlex.quote(str(log)) + ' 2>&1'
     try:
         subprocess.run([*server, 'new-session', '-d', '-c', str(host.home), command], env=env, check=True, timeout=hang_guard(10))
@@ -848,3 +851,72 @@ def _qualify_tmux(host, tmux, zeta_home):
         assert observed.strip() == 'zeta'
     finally:
         subprocess.run([*server, 'kill-server'], env=env, check=False, timeout=hang_guard(10))
+
+
+@pytest.mark.parametrize('sig', [signal.SIGTERM, signal.SIGKILL])
+def test_I34_I35_bootstrap_interruption(host, loopback, sig):
+    release, _ = loopback('first')
+    script = release / 'install.sh'
+    # Stop at a controlled pre-network bootstrap point with an already verified E.
+    script.write_text(script.read_text().replace('archive=$E/archive.tar.gz', 'printf "%s\\n" "$E"\nkill -STOP $$'))
+    bootstrap = None
+    with subprocess.Popen(['/bin/sh', script], env=host.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          text=True, start_new_session=True) as process:
+        try:
+            ready, _, _ = select.select([process.stdout], [], [], hang_guard(10))
+            assert ready, 'bootstrap did not report E'
+            bootstrap = Path(process.stdout.readline().strip())
+            assert bootstrap.parent == Path('/private/tmp' if sys.platform == 'darwin' else '/tmp')
+            assert bootstrap.name.startswith('zeta-install.') and bootstrap.is_dir()
+            before = bootstrap.stat()
+            os.kill(process.pid, sig)
+            if sig == signal.SIGTERM:
+                os.kill(process.pid, signal.SIGCONT)
+                assert process.wait(timeout=hang_guard(10)) == 7
+                assert not bootstrap.exists()
+            else:
+                assert process.wait(timeout=hang_guard(10)) == -signal.SIGKILL
+                assert bootstrap.stat().st_ino == before.st_ino and bootstrap.stat().st_mode & 0o777 == 0o700
+                assert (bootstrap / 'release-index.json').is_file()
+            assert not host.Q.exists()
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait(timeout=hang_guard(10))
+            if bootstrap is not None and bootstrap.name.startswith('zeta-install.') and bootstrap.is_dir():
+                shutil.rmtree(bootstrap)
+
+
+@pytest.mark.parametrize(('before', 'after'), [
+    ('arch=$(/usr/bin/uname -m)', 'arch=riscv64'),
+    ('case $(/usr/bin/uname -s) in', 'case FreeBSD in'),
+    ('at_least "$(/usr/bin/sw_vers -productVersion)" 11 0', 'at_least 10.15.7 11 0'),
+    ('at_least "${libc#glibc }" 2 28', 'at_least 2.27 2 28'),
+    ('libc=$(/usr/bin/getconf GNU_LIBC_VERSION 2>/dev/null)', 'libc=musl'),
+    ('/usr/bin/uname /usr/bin/curl', '/usr/bin/installer-test-missing /usr/bin/curl'),
+])
+def test_I5_unsupported_host(host, loopback, before, after):
+    if sys.platform != 'darwin' and 'sw_vers' in before or sys.platform == 'darwin' and ('libc' in before):
+        pytest.skip('requires the other host OS')
+    release, _ = loopback('first')
+    script = release / 'install.sh'
+    script.write_text(script.read_text().replace(before, after, 1))
+    host.shell(script, code=3)
+    assert not host.Q.exists()
+
+
+@pytest.mark.skipif(sys.platform != 'darwin', reason='Darwin extended ACL')
+def test_I37_I38_I65_darwin_acl(host, request_release):
+    _, _, digest = request_release
+    init_q(host)
+    private(host.B)
+    subprocess.run(['/bin/chmod', '+a', 'everyone allow list,search', host.B], check=True)
+    q = host.Q.read_bytes()
+    host.engine(digest, code=6)
+    assert not host.I.exists() and host.Q.read_bytes() == q
+    subprocess.run(['/bin/chmod', '-N', host.B], check=True)
+    crash(host, digest, 'I', 'created')
+    subprocess.run(['/bin/chmod', '+a', 'everyone allow list,search', host.I], check=True)
+    q = host.Q.read_bytes()
+    host.engine(digest, code=6)
+    assert sorted(host.I.iterdir()) == [] and host.Q.read_bytes() == q

@@ -61,8 +61,25 @@ cleanup() {
         printf 'zeta installer: bootstrap directory changed; left %s untouched\n' "$E" >&2
     fi
 }
+worker=
+interrupt() {
+    trap '' HUP INT TERM
+    if [ -n "$worker" ]; then
+        kill -TERM "$worker" 2>/dev/null || :
+        wait "$worker" 2>/dev/null || :
+    fi
+    exit 7
+}
+run_wait() {
+    "$@" &
+    worker=$!
+    result=0
+    wait "$worker" || result=$?
+    worker=
+    return "$result"
+}
 trap cleanup EXIT
-trap 'exit 7' HUP INT TERM
+trap interrupt HUP INT TERM
 set -C
 file_ok() {
     [ ! -L "$1" ] && [ -f "$1" ] && [ "$(metadata "$file_format" "$1")" = "$uid:$regular:1" ]
@@ -76,8 +93,11 @@ write_release_index > "$index" && file_ok "$index" && [ "$(count "$index")" -le 
 archive=$E/archive.tar.gz
 # Disable curl configuration files. Production never downgrades HTTPS; the
 # alternate builder config is restricted to a literal loopback HTTP origin.
-case $public_base_url in https://*) protocol='=https' ;; *) protocol='=http' ;; esac
-/usr/bin/curl -q --fail --silent --show-error --proto "$protocol" \
+case $public_base_url in
+    https://*) set -- --proto '=https' ;;
+    *) set -- --proto '=http' --noproxy '*' ;;
+esac
+run_wait /usr/bin/curl -q --fail --silent --show-error "$@" \
     "$public_base_url/releases/$release_id/$archive_path" > "$archive" || fail 4 'release download failed'
 file_ok "$archive" && [ "$(count "$archive")" = "$archive_size" ] &&
     hash_ok "$archive" "$archive_sha256" || fail 5 'release archive verification failed'
@@ -98,11 +118,11 @@ member "$engine_path" "$engine_type" "$engine_size" "$engine_sha256" 1048576 boo
 member "$pbs_path" "$pbs_type" "$pbs_size" "$pbs_sha256" 536870912 "bootstrap/$pbs_release/$pbs_name" "$E/pbs-mirror/$pbs_release/$pbs_name"
 /bin/chmod 500 "$E/uv" && /bin/chmod 400 "$E/zeta_install.py" "$E/pbs-mirror/$pbs_release/$pbs_name" ||
     fail 7 'bootstrap chmod failed'
-/usr/bin/env -i HOME="$E/home" PATH=/usr/bin:/bin LANG=C \
+run_wait /usr/bin/env -i HOME="$E/home" PATH=/usr/bin:/bin LANG=C \
     HTTP_PROXY=http://127.0.0.1:1 HTTPS_PROXY=http://127.0.0.1:1 ALL_PROXY=http://127.0.0.1:1 \
     UV_PYTHON_INSTALL_DIR="$E/python" UV_CACHE_DIR="$E/cache" \
     "$E/uv" python install --no-config --no-bin --mirror "file://$E/pbs-mirror" "$python_version" ||
     fail 7 'bootstrap Python installation failed'
 python=$E/python/cpython-$python_version-$python_key/bin/python3.14
 [ -x "$python" ] || fail 7 'expected bootstrap Python not found'
-"$python" -I -S "$E/zeta_install.py" --archive "$archive" --index "$index" --index-sha256 "$index_sha256" "$operation"
+run_wait "$python" -I -S "$E/zeta_install.py" --archive "$archive" --index "$index" --index-sha256 "$index_sha256" "$operation"
