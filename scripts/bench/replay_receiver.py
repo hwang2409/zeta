@@ -13,6 +13,7 @@ import contextlib
 import http.client
 import json
 import os
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -34,7 +35,7 @@ def install_child_report() -> None:
     atexit.register(report)
 
 
-def launch_tui() -> None:
+def launch_tui(receiver_address: tuple[str, int] | None = None) -> None:
     """Run the real TUI with benchmark-only readiness and exporter reports."""
     import fcntl
     import termios
@@ -43,7 +44,8 @@ def launch_tui() -> None:
 
     from zeta.cli.main import main
     from zeta.telemetry import Telemetry
-    from zeta.telemetry.receiver import autostart
+    from zeta.telemetry import runtime as otel_runtime
+    from zeta.telemetry.receiver import autostart, process
     from zeta.tui.app import TUIApp
 
     composer = ComposerReadiness(Path(os.environ["ZETA_BENCH_REPORT_DIR"]), os.environ["ZETA_BENCH_COMPOSER_TOKEN"])
@@ -53,6 +55,18 @@ def launch_tui() -> None:
         raise OSError("the replay owns its receiver")
 
     autostart._launch = no_launch
+    if receiver_address is not None:
+        host, port = receiver_address
+        url = f"http://{host}:{port}/v1/traces"
+        configure = otel_runtime.configure
+
+        def configure_owned(endpoint, receiver=None):
+            # Keep the built-in supervisor, home identity and capture semantics.
+            require(endpoint == process.OTLP_URL and receiver is not None, "expected the built-in receiver")
+            return configure(url, receiver)
+
+        autostart._health = lambda: process.running_health(*receiver_address)
+        otel_runtime.configure = configure_owned
     shutdown = Telemetry.shutdown
 
     def report_shutdown(telemetry):
@@ -182,13 +196,14 @@ def _bench_app(factory: Any, *args: Any, **kwargs: Any) -> Any:
     return app
 
 
-def launch_receiver() -> None:
-    """Use the real receiver lock, bind, lifespan, and protocol."""
+def launch_receiver(fd: int) -> None:
+    """Serve the inherited listener with the real receiver lock, lifespan and protocol."""
     from zeta.telemetry.receiver import app, process
 
     factory = app.create_app
     app.create_app = lambda *args, **kwargs: _bench_app(factory, *args, **kwargs)
-    code = process.run_receiver(Path(os.environ["ZETA_HOME"]))
+    with socket.socket(fileno=fd) as listener:
+        code = process.run_receiver(Path(os.environ["ZETA_HOME"]), listener=listener)
     sys.exit(code)
 
 
@@ -223,13 +238,19 @@ class Receiver:
     def __init__(self, home: Path, runtime: Any, sid: str) -> None:
         self.home, self.runtime, self.sid = home, runtime, sid
         self.process: subprocess.Popen | None = None
+        self.listener: socket.socket | None = None
+        self.address: tuple[str, int]
 
     def __enter__(self):
-        from zeta.telemetry.receiver.process import _read_home_id
+        from zeta.telemetry.receiver.process import HOST, _read_home_id
 
         try:
+            self.listener = socket.create_server((HOST, 0))
+            self.address = self.listener.getsockname()
+            fd = self.listener.fileno()
             self.process = self.runtime.spawn(
-                [sys.executable, "-c", "from replay_receiver import launch_receiver; launch_receiver()"],
+                [sys.executable, "-c", f"from replay_receiver import launch_receiver; launch_receiver({fd})"],
+                pass_fds=(fd,),
                 cwd=self.home, env=self.runtime.env(self.home), stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             )
@@ -242,21 +263,25 @@ class Receiver:
         return self
 
     def __exit__(self, *_exc):
-        if self.process is not None and self.process.poll() is None:
-            self.runtime.stop(self.process)
+        try:
+            if self.process is not None and self.process.poll() is None:
+                self.runtime.stop(self.process)
+        finally:
+            if self.listener is not None:
+                self.listener.close()
 
     def _wait(self) -> tuple[dict, dict]:
-        from zeta.telemetry.receiver.process import HOST, PORT, running_health
+        from zeta.telemetry.receiver.process import running_health
 
         deadline = time.monotonic() + 25
         while time.monotonic() < deadline:
             require(self.process is not None and self.process.poll() is None, "receiver exited")
-            health = running_health(HOST, PORT)
+            health = running_health(*self.address)
             if health is not None and health.get("ready"):
                 from zeta.telemetry.receiver.process import _read_home_id
 
                 require(health["home_id"] == _read_home_id(self.home / "telemetry/home-id"), "foreign receiver")
-                conn = http.client.HTTPConnection(HOST, PORT, timeout=2)
+                conn = http.client.HTTPConnection(*self.address, timeout=2)
                 try:
                     conn.request("GET", "/bench-replay-state")
                     response = conn.getresponse()
