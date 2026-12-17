@@ -105,7 +105,7 @@ def prepare_socket_directory(parent: Path) -> None:
     # The ancestor walk is lexical: `private/../public` would borrow `private`'s 0700.
     if ".." in parent.parts:
         raise ValueError(f"socket directory {parent} must not contain '..'; {advice}")
-    parent = _follow_trusted_links(parent)
+    parent, _ = _follow_trusted_links(parent)
     private = False
     try:
         _make_socket_directory(parent)
@@ -150,13 +150,28 @@ class UnsafeDirectory(ValueError):
         )
 
 
-def _follow_trusted_links(path: Path) -> Path:
+def _read_trusted_link(directory: Path, link: Path) -> Path | str:
+    """Return the target of a root-owned link, or why it cannot be followed safely."""
+    try:
+        info = os.lstat(directory)
+    except OSError as exc:
+        return f"root-owned symlink whose directory cannot be inspected ({exc.strerror})"
+    if (refusal := _refusal(directory, info, False)) is not None:
+        return f"root-owned symlink whose directory {refusal}"
+    try:
+        return Path(os.readlink(link))
+    except OSError as exc:
+        return f"root-owned symlink cannot be read ({exc.strerror})"
+
+
+def _follow_trusted_links(path: Path) -> tuple[Path, tuple[int, str] | None]:
     """Spell an absolute path through its root-owned ancestor links, and nothing else.
 
     A link is followed only when root owns it, its directory passes `_refusal`, and the
     chain stays within `_LINK_HOPS`; a relative target resolves against the link's
     directory. The leaf is never followed. At the first component that does not
     qualify, the rest is kept as written so the caller's no-follow walk refuses it.
+    When that component is a root-owned link, also return its index and why it was not followed.
     """
     pending = list(reversed(path.parts[1:-1]))
     physical = Path("/")
@@ -169,24 +184,26 @@ def _follow_trusted_links(path: Path) -> Path:
         candidate = physical / name
         try:
             info = os.lstat(candidate)
-            if (
-                stat.S_ISLNK(info.st_mode) and info.st_uid == _TRUSTED_LINK_OWNER and hops < _LINK_HOPS
-                and _refusal(physical, os.lstat(physical), False) is None
-            ):
-                target = Path(os.readlink(candidate))
+        except OSError:
+            info = None
+        if info is not None and stat.S_ISDIR(info.st_mode):
+            physical = candidate
+            continue
+        stop = None
+        if info is not None and stat.S_ISLNK(info.st_mode) and info.st_uid == _TRUSTED_LINK_OWNER:
+            target = (
+                _read_trusted_link(physical, candidate) if hops < _LINK_HOPS
+                else f"root-owned symlink chain is longer than {_LINK_HOPS} links"
+            )
+            if isinstance(target, Path):
                 hops += 1
                 if target.is_absolute():
                     physical = Path("/")
                 pending.extend(reversed(target.parts[1:] if target.is_absolute() else target.parts))
                 continue
-        except OSError:
-            pass
-        else:
-            if stat.S_ISDIR(info.st_mode):
-                physical = candidate
-                continue
-        return physical.joinpath(name, *reversed(pending), path.name)
-    return physical / path.name
+            stop = (len(physical.parts), target)
+        return physical.joinpath(name, *reversed(pending), path.name), stop
+    return physical / path.name, None
 
 
 @dataclass(frozen=True, slots=True)
@@ -232,7 +249,9 @@ def _leaf_refusal(fd: int, info: os.stat_result) -> tuple[UnsafeKind, str] | Non
     return None
 
 
-def _unopenable(parent_fd: int, name: str, leaf: bool, error: OSError) -> tuple[UnsafeKind, str]:
+def _unopenable(
+    parent_fd: int, name: str, leaf: bool, error: OSError, not_followed: str | None,
+) -> tuple[UnsafeKind, str]:
     """Classify a component that exists but cannot be opened as a no-follow directory."""
     try:
         info = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
@@ -243,7 +262,8 @@ def _unopenable(parent_fd: int, name: str, leaf: bool, error: OSError) -> tuple[
             return "symlink", "is a symlink; zeta never follows the home itself"
         if info.st_uid != _TRUSTED_LINK_OWNER:
             return "symlink", f"symlink owned by uid {info.st_uid}, not root"
-        return "symlink", f"root-owned symlink chain is longer than {_LINK_HOPS} links"
+        # None when the link changed after the follow step looked at it.
+        return "symlink", not_followed or "root-owned symlink could not be followed safely"
     if not stat.S_ISDIR(info.st_mode):
         return "not_directory" if leaf else "parent_unsafe", "is not a directory"
     return "unsafe_mode" if leaf else "parent_unsafe", f"cannot be opened ({error.strerror})"
@@ -256,7 +276,7 @@ def private_dir(path: Path, *, create: bool) -> PrivateDir | Absent:
     if len(path.parts) == 1:
         # The filesystem root is not a product-owned home, even for root.
         raise UnsafeDirectory("parent_unsafe", 0, path, "the filesystem root cannot be a home")
-    path = _follow_trusted_links(path)
+    path, stop = _follow_trusted_links(path)
     parent_fd = os.open("/", _DIR_FLAGS)
     current = Path("/")
     try:
@@ -276,7 +296,9 @@ def private_dir(path: Path, *, create: bool) -> PrivateDir | Absent:
             except OSError as exc:
                 if exc.errno not in (errno.ELOOP, errno.ENOTDIR, errno.EACCES, errno.EPERM):
                     raise
-                kind, reason = _unopenable(parent_fd, name, leaf, exc)
+                kind, reason = _unopenable(
+                    parent_fd, name, leaf, exc, stop[1] if stop is not None and stop[0] == index else None,
+                )
                 raise UnsafeDirectory(kind, index, current, reason) from None
             try:
                 info = os.fstat(fd)

@@ -23,8 +23,7 @@ class DescriptorError(ValueError):
 
 
 def create_observer_socket(path: Path) -> tuple[socket.socket, tuple[int, int]]:
-    # Canonicalize the /tmp alias on macOS without following a socket-directory symlink.
-    prepare_socket_directory(path.parent.parent.resolve() / path.parent.name)
+    prepare_socket_directory(path.parent)
     try:
         path_stat = path.lstat()
     except FileNotFoundError:

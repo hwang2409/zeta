@@ -125,15 +125,24 @@ def _root_link(path: Path) -> bool:
 
 def _home_link_case(
     case: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest,
-) -> tuple[Path, Path | None, str]:
-    """Return the home to check, the refused component (None when accepted), and its reason."""
+) -> tuple[Path, Path | None, str, str]:
+    """Return the home to check, the refused component (None when accepted), its kind, and its reason."""
+    if case in ("silverblue_home", "trusted_link_in_shared_dir", "trusted_leaf_link"):
+        # test-contract: seam creating a root-owned link needs root, so the test trusts its own uid as the link owner.
+        monkeypatch.setattr(_unix_permissions, "_TRUSTED_LINK_OWNER", os.geteuid(), raising=False)
     if case == "silverblue_home":
         root = tmp_path / "sysroot"
         (root / "var" / "home" / "u").mkdir(parents=True, mode=0o700)
         (root / "home").symlink_to("var/home", target_is_directory=True)
-        # test-contract: seam creating a root-owned link needs root, so the test trusts its own uid as the link owner.
-        monkeypatch.setattr(_unix_permissions, "_TRUSTED_LINK_OWNER", os.geteuid(), raising=False)
-        return root / "home" / "u" / ".zeta", None, ""
+        return root / "home" / "u" / ".zeta", None, "", ""
+    if case == "trusted_link_in_shared_dir":
+        real = tmp_path / "real"
+        real.mkdir(mode=0o700)
+        shared = tmp_path / "shared"
+        shared.mkdir()
+        shared.chmod(0o775)  # group writable, not sticky: another user could swap the link
+        (shared / "link").symlink_to(real, target_is_directory=True)
+        return shared / "link" / ".zeta", shared, "parent_unsafe", "is group or other writable (mode 0775)"
     if case in ("darwin_tmp", "darwin_var"):
         link = Path("/tmp" if case == "darwin_tmp" else "/var")
         if not _root_link(link):
@@ -141,27 +150,29 @@ def _home_link_case(
         parent = (link if case == "darwin_tmp" else link / "tmp") / f"zeta-524-{os.getpid()}-{case}"
         parent.mkdir(mode=0o700)
         request.addfinalizer(lambda: shutil.rmtree(parent, ignore_errors=True))
-        return parent / ".zeta", None, ""
+        return parent / ".zeta", None, "", ""
     if case == "user_link":
         real = tmp_path / "real"
         real.mkdir(mode=0o700)
         link = tmp_path / "link"
         link.symlink_to(real, target_is_directory=True)
-        return link / ".zeta", link, f"symlink owned by uid {os.geteuid()}, not root"
-    assert case == "leaf_link"
+        return link / ".zeta", link, "symlink", f"symlink owned by uid {os.geteuid()}, not root"
+    assert case in ("leaf_link", "trusted_leaf_link")
     target = tmp_path / "target"
     target.mkdir(mode=0o700)
     home = tmp_path / "linked-home"
     home.symlink_to(target, target_is_directory=True)
-    return home, home, "is a symlink; zeta never follows the home itself"
+    return home, home, "symlink", "is a symlink; zeta never follows the home itself"
 
 
 @pytest.mark.platform
-@pytest.mark.parametrize("case", ["silverblue_home", "darwin_tmp", "darwin_var", "user_link", "leaf_link"])
+@pytest.mark.parametrize("case", [
+    "silverblue_home", "darwin_tmp", "darwin_var", "user_link", "leaf_link", "trusted_link_in_shared_dir", "trusted_leaf_link",
+])
 def test_home_ancestor_link_followed_only_when_root_owned(
     launch: LaunchInput, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest, case: str,
 ) -> None:
-    home, refused, reason = _home_link_case(case, tmp_path, monkeypatch, request)
+    home, refused, kind, reason = _home_link_case(case, tmp_path, monkeypatch, request)
     monkeypatch.setenv("ZETA_HOME", str(home))
     monkeypatch.delenv("TMUX_TMPDIR", raising=False)
     result = check(replace(launch, home=home))
@@ -173,7 +184,7 @@ def test_home_ancestor_link_followed_only_when_root_owned(
             assert os.fstat(directory.fd).st_ino == home.stat().st_ino
         return
     assert isinstance(result, NeedsSetup) and result.reason == "home_unsafe" and result.home is not None
-    assert result.home.kind == "symlink"
+    assert result.home.kind == kind
     assert f"{refused}: {reason}" in presentation.message(result)
     assert presentation.data(result, serve=True)["evidence"] == {
         "home_role": "zeta", "component_index": len(refused.parts) - 1, "reason": reason,
