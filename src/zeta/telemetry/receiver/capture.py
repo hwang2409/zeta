@@ -310,7 +310,6 @@ class CaptureServer:
         self._generation_bytes = secrets.token_bytes(16)
         self._generation_hex = self._generation_bytes.hex()
         self._lock = threading.Lock()
-        self._idle_cond = threading.Condition(self._lock)
         self._attempts: dict[tuple[str, str, str], _AttemptRecord] = {}
         # Each connection submits at most one job. Body admission is bounded
         # separately from the pre-admission handshake limit.
@@ -545,12 +544,12 @@ class CaptureServer:
                 self._connections.pop(threading.current_thread(), None)
                 self._publish_health_locked()
                 if not self._connections:
-                    self._idle_cond.notify_all()
+                    self._ingress.notify_all()
 
     def wait_idle(self, *, timeout: float = 5.0) -> bool:
-        """Wait until all active connection handlers have finished and purged spools."""
-        with self._idle_cond:
-            return self._idle_cond.wait_for(lambda: not self._connections, timeout=timeout)
+        """Wait until every connection handler and every admitted capture has finished and purged spools."""
+        with self._ingress:
+            return self._ingress.wait_for(lambda: not self._connections and not self._admission.admitted, timeout=timeout)
 
     def _send_error(self, conn: socket.socket, reason: str, *, frame_type: FrameType = FrameType.ERROR) -> None:
         try:

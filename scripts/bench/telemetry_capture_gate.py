@@ -475,7 +475,7 @@ def content_receipt(home, owner, name, handle, lease, size, timeout, *, capacity
         # After UPLOADED the receiver owns the capture; its durable terminal is the outcome.
         status, terminal_ns, redacted, canonical = durable_outcome(home, owner, name, timeout)
     receipt = {"attempt": name, "status": status, "reads": lease.read_passes, "read_bytes": lease.total_bytes_read,
-               "generation": result.receiver_generation, "released": lease.released, "outcome_attempt": result.attempt_id,
+               "generation": None, "released": lease.released, "outcome_attempt": result.attempt_id,
                "read_calls": lease.read_calls, "redacted_sha256": redacted, "terminal_ns": terminal_ns}
     if status == "available":
         status, manifest = reader.attempt_manifest(home, owner, name)
@@ -716,6 +716,7 @@ async def block(port, pids, home, home_id, recorder, owner, probe_recorder, prob
     for attempt, size, handle, lease, before in contention.result() or ():
         receipt = await asyncio.to_thread(content_receipt, home, owner, attempt, handle, lease, size, 0, smoke=smoke)
         frames = wire.pop(f"zeta-capture-{attempt[:16]}", {})
+        receipt["generation"] = frames.get("ADMIT_receiver_generation")
         # Admission is acceptance into the spool: from start_capture to UPLOADED (binding 2d gate).
         admitted, terminal = frames.get("UPLOADED"), receipt["terminal_ns"]
         receipt.update(begin_ns=before, frames_ns=frames, admission_ns=admitted, terminal_ns=terminal,
@@ -825,6 +826,7 @@ async def standalone(home, pids, port, recorder, owner, wire, name, body, smoke,
             if isinstance(outcome, Exception):
                 raise outcome
     frames = wire.pop(f"zeta-capture-{name[:16]}", {})
+    receipt["generation"] = frames.get("ADMIT_receiver_generation")
     admitted = frames.get("UPLOADED")
     terminal = receipt["terminal_ns"] or frames.get("REFUSE") or frames.get("ERROR")
     available = receipt["status"] == "available"

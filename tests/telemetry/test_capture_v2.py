@@ -258,39 +258,6 @@ def _assert_zero_spools(env: _CaptureEnv) -> None:
     assert leftovers == [], leftovers
 
 
-class _MutatingPass2BodyRef:
-    """Test-only body lease that changes bytes or generation on pass 2."""
-
-    def __init__(self, pass1_body: bytes, pass2_body: bytes, *, bump_generation: bool = False) -> None:
-        self._p1 = pass1_body
-        self._p2 = pass2_body
-        self._bump_gen = bump_generation
-        self._gen = 1
-        self.read_passes = 0
-        self.released = False
-
-    @property
-    def total_bytes(self) -> int:
-        return len(self._p1) if self.read_passes <= 1 else len(self._p2)
-
-    @property
-    def generation(self) -> int:
-        if self._bump_gen and self.read_passes >= 1:
-            return 2
-        return self._gen
-
-    def read_at(self, offset: int, max_bytes: int) -> bytes:
-        if self.released:
-            raise RuntimeError("released")
-        if offset == 0:
-            self.read_passes += 1
-        buf = self._p1 if self.read_passes == 1 else self._p2
-        return buf[offset : offset + max_bytes]
-
-    def release(self) -> None:
-        self.released = True
-
-
 # -- Public table-driven test rows -----------------------------------------------------
 
 
@@ -730,8 +697,6 @@ _LIFECYCLE_SCENARIOS = (
     "tamper-pass1-metadata-assignment",
     "tamper-pass1-metadata-url",
     "tamper-pass1-metadata-embedded-json",
-    "tamper-pass2-changed-bytes",
-    "tamper-pass2-changed-generation",
     "tamper-ciphertext-bitflip",
     "tamper-ciphertext-reorder",
     "tamper-ciphertext-duplicate",
@@ -790,7 +755,7 @@ def _run_body_case(tmp_path: Path, case: _BodyCase) -> None:
             assert outcome.status == case.expected_status, (case.name, variant, outcome)
             assert lease.released, "body lease must be released on every terminal path"
             if case.expected_status == "available":
-                assert lease.read_passes == 2, f"expected exactly 2 reads of body lease, got {lease.read_passes}"
+                assert lease.read_passes == 1, f"expected exactly 1 read of body lease (one upload), got {lease.read_passes}"
                 assert outcome.representation_version == 2
                 assert outcome.redacted_hash is not None
                 read_res = reader.observation_content(env.home, env.owner, f"g-{idx}", "provider_attempt", idx)
@@ -941,7 +906,7 @@ threading.Event().wait()
             server2 = CaptureServer(telemetry_dir, writer2, home=home, socket_path=sock_path)
             try:
                 removed = server2.start()
-                assert sum(removed.values()) >= len(retained_spools)
+                assert removed >= len(retained_spools)
                 # The restarted receiver counts what its predecessor lost (an upper bound).
                 assert server2.health_snapshot["receiver_down_unrecorded_attempts"] in (1, 2)
                 assert server2.generation != first_gen
@@ -1087,35 +1052,6 @@ def _run_lifecycle_scenario(tmp_path: Path, scenario: str, monkeypatch: pytest.M
             assert _row_counts(env.home) == (0, 0, 0, 0)
         return
 
-    if scenario in ("tamper-pass2-changed-bytes", "tamper-pass2-changed-generation"):
-        secret = b"SECRET-PASS2-CHANGED-999"
-        p1 = b'{"safe":"hello world"}'
-        p2 = b'{"safe":"password=' + secret + b'"}' if scenario.endswith("bytes") else p1
-        paused = threading.Event()
-        resume = threading.Event()
-        check_pause = scenario.endswith("bytes")
-
-        def hook(cut: str, info: dict[str, object]) -> None:
-            if check_pause and cut == "pass2_scalar_staged" and not paused.is_set():
-                paused.set()
-                assert resume.wait(timeout=hang_guard(20))
-
-        with _capture_env(tmp_path, fault_hook=hook, force_tx_spill=True) as env:
-            lease = _MutatingPass2BodyRef(p1, p2, bump_generation=scenario.endswith("generation"))
-            handle = env.recorder.begin_final_body(
-                env.owner, "att-mut", lease, _facts(len(p1)), socket_path=env.socket_path,
-            )
-            if check_pause:
-                assert paused.wait(timeout=hang_guard(20))
-                _inspect_no_secret_leak(env.telemetry_dir, env.server.ledger, (secret,), forbid_redacted_file=True)
-                resume.set()
-            outcome = handle.wait(timeout=hang_guard(20))
-            assert outcome.status == "body_changed"
-            assert lease.released
-            _assert_zero_spools(env)
-            assert _row_counts(env.home) == (0, 0, 0, 0)
-        return
-
     if scenario.startswith("tamper-ciphertext-"):
         # Use >130 KiB payload so canonical staging has >= 3 records (needed for reorder/duplicate).
         raw = (b'{"safe":"' + b"A" * 140_000 + b'"}')
@@ -1242,10 +1178,16 @@ def _run_lifecycle_scenario(tmp_path: Path, scenario: str, monkeypatch: pytest.M
             handle.cancel()
             release.set()
             outcome = handle.wait(timeout=hang_guard(20))
-            assert outcome.status in ("cancelled", "connection_lost")
             assert lease.released
-            _assert_zero_spools(env)
-            assert _row_counts(env.home) == (0, 0, 0, 0)
+            if target_cut == "after_hello":
+                assert outcome.status in ("cancelled", "connection_lost")
+                _assert_zero_spools(env)
+                assert _row_counts(env.home) == (0, 0, 0, 0)
+            else:
+                # The receiver owns an uploaded capture: a client cancel no longer stops it.
+                assert outcome.status == "available"
+                _assert_zero_spools(env)
+                assert _row_counts(env.home) == (1, 1, 1, 1)
         return
 
     if scenario == "purge-resumes-large-blob":
@@ -1297,11 +1239,14 @@ def _run_lifecycle_scenario(tmp_path: Path, scenario: str, monkeypatch: pytest.M
             lease = BytesBodyRef(raw)
             outcome = env.recorder.begin_final_body(
                 env.owner, "att-owner-loss", lease, _facts(len(raw)), socket_path=env.socket_path, chunk_size=16_384,
-            ).wait(timeout=hang_guard(20))
-            assert outcome.status == expected_err
+            ).handle.wait(timeout=hang_guard(20))
+            assert outcome.status == "uploaded"
             assert lease.released
+            # The content leaves with its session: no terminal row, no content, no spool.
             _assert_zero_spools(env)
             assert _row_counts(env.home) == (0, 0, 0, 0)
+            with closing(sqlite3.connect(database_path(env.home))) as db:
+                assert db.execute("SELECT COUNT(*) FROM capture_terminals").fetchone()[0] == 0, expected_err
         return
 
     if scenario == "duplicate-before-commit":
@@ -1319,9 +1264,9 @@ def _run_lifecycle_scenario(tmp_path: Path, scenario: str, monkeypatch: pytest.M
             # test-contract: seam exact duplicates have no interim protocol reply
             reply_to_duplicate = env.server._reply_to_duplicate
 
-            def observe_duplicate(conn, owner, record, facts_json):
+            def observe_duplicate(conn, record, facts_json):
                 coalesced.set()
-                return reply_to_duplicate(conn, owner, record, facts_json)
+                return reply_to_duplicate(conn, record, facts_json)
 
             # test-contract: seam observe coalescing before delegating to the real reply
             monkeypatch.setattr(env.server, "_reply_to_duplicate", observe_duplicate)
@@ -1338,7 +1283,7 @@ def _run_lifecycle_scenario(tmp_path: Path, scenario: str, monkeypatch: pytest.M
             o2 = h2.wait(timeout=hang_guard(20))
             assert o1.status == "available" and o2.status == "available"
             assert o1.redacted_hash == o2.redacted_hash
-            assert lease1.read_passes == 2
+            assert lease1.read_passes == 1
             assert lease2.read_passes == 0, "coalesced duplicate must not re-read raw body"
             assert lease1.released and lease2.released
             assert _row_counts(env.home) == (1, 1, 1, 1)
@@ -1393,13 +1338,15 @@ def _run_lifecycle_scenario(tmp_path: Path, scenario: str, monkeypatch: pytest.M
             o1 = recorder.begin_final_body(owner, "dup-restart-att", BytesBodyRef(raw), _facts(len(raw)), socket_path=sock_path).wait(timeout=hang_guard(20))
             assert o1.status == "available"
             assert s1.wait_idle(timeout=hang_guard(10))
-            # The active entry has retired. Same-size different content must
-            # not be answered using the first attempt's in-memory receipt.
+            # One attempt has one outcome: the same facts replay the committed
+            # content, and a changed body is never read or stored.
             changed = raw.replace(b"dup-restart", b"new-content")
-            conflicted = recorder.begin_final_body(
-                owner, "dup-restart-att", BytesBodyRef(changed), _facts(len(raw)), socket_path=sock_path,
+            changed_lease = BytesBodyRef(changed)
+            replayed = recorder.begin_final_body(
+                owner, "dup-restart-att", changed_lease, _facts(len(raw)), socket_path=sock_path,
             ).wait(timeout=hang_guard(20))
-            assert conflicted.status == "redacted_conflict"
+            assert replayed.status == "available" and replayed.redacted_hash == o1.redacted_hash
+            assert changed_lease.read_passes == 0
         finally:
             s1.close()
             w1.close()
@@ -1416,7 +1363,7 @@ def _run_lifecycle_scenario(tmp_path: Path, scenario: str, monkeypatch: pytest.M
             o2 = recorder.begin_final_body(owner, "dup-restart-att", lease2, _facts(len(raw)), socket_path=sock_path).wait(timeout=hang_guard(20))
             assert o2.status == "available"
             assert o2.redacted_hash == o1.redacted_hash
-            assert lease2.read_passes == 2
+            assert lease2.read_passes == 0, "a committed attempt replays without an upload"
             assert _row_counts(home) == (1, 1, 1, 1)
 
             # Different content for same attempt_id -> redacted_conflict, original preserved!
@@ -1638,7 +1585,7 @@ def test_giant_scalar_and_deep_nesting_fixed_rss_and_two_reads(tmp_path: Path) -
             tracemalloc.stop()
 
         assert outcome.status == "available"
-        assert lease.read_passes == 2
+        assert lease.read_passes == 1
         assert lease.released
         # Incremental traced Python heap stays well below the 16 MiB worker + 8 MiB client cap.
         assert (peak_after - peak_before) < 16 * 1024 * 1024
@@ -1658,7 +1605,7 @@ def test_giant_scalar_and_deep_nesting_fixed_rss_and_two_reads(tmp_path: Path) -
             socket_path=env.socket_path,
         ).wait(timeout=hang_guard(60))
         assert out_deep.status == "available"
-        assert lease_deep.read_passes == 2
+        assert lease_deep.read_passes == 1
         assert lease_deep.released
         res_deep = reader.observation_content(env.home, env.owner, "deep", "provider_attempt", 1)
         assert res_deep.status == "available"
@@ -1812,7 +1759,7 @@ def test_parser_scratch_compares_exact_keys_on_tag_collision(tmp_path: Path, mon
                 env.owner, label, lease, _facts(len(body), group_id=label), socket_path=env.socket_path,
             ).wait(timeout=hang_guard(30))
             assert outcome.status == expected, "comparison tags are not decoded-key equality"
-            assert lease.read_passes == (2 if label == "distinct" else 1)
+            assert lease.read_passes == 1
             _assert_zero_spools(env)
 
 
@@ -1989,7 +1936,7 @@ def test_cancelled_stopped_transform_is_reaped_and_generation_is_replaced(tmp_pa
             owner, 'new-worker', BytesBodyRef(raw), _facts(len(raw)), socket_path=env.socket_path,
         ).wait(timeout=hang_guard(10))
         assert result.status == 'available'
-        assert result.receiver_generation != old_generation
+        assert env.server.generation != old_generation
 
 
 def test_lost_content_receipt_does_not_store_a_failed_terminal(tmp_path: Path) -> None:
