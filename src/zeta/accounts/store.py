@@ -29,6 +29,7 @@ from typing import Any, NewType, Protocol
 
 import httpx
 
+from .._unix_permissions import Absent, private_dir
 from ..core.session_files import (
     child_directory,
     open_session_file,
@@ -48,6 +49,7 @@ from ..oauth import (
 )
 from ..storage_format import (
     DeleteValue,
+    ReplacedHome,
     SetValue,
     open_writer,
 )
@@ -132,7 +134,7 @@ class AccountStore(_AccountRegistry):
     """Own the durable account catalog, credentials, and process locks."""
 
     def __init__(self, home: str | Path, *, refreshes: _RefreshTasks | None = None) -> None:
-        self.home = Path(home)
+        self.home = Path(home).expanduser().absolute()
         self.registry = self.home / "accounts.json"
         self.accounts = self.home / "accounts"
         self._expected_identity: tuple[int, int] | None = None
@@ -140,15 +142,22 @@ class AccountStore(_AccountRegistry):
 
     @contextmanager
     def _home(self) -> Iterator[int]:
-        with open_writer(self.home):
-            fd = os.open(self.home, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-            try:
-                if self._expected_identity is not None and home_identity(fd) != self._expected_identity:
-                    raise AccountError("account home directory was replaced")
-                os.fchmod(fd, 0o700)
-                yield fd
-            finally:
-                os.close(fd)
+        try:
+            lease = open_writer(self.home, expected_identity=self._expected_identity)
+        except ReplacedHome as exc:
+            raise AccountError("account home directory was replaced") from exc
+        with lease:
+            yield lease.directory_fd
+
+    @contextmanager
+    def _read_home(self) -> Iterator[int]:
+        directory = private_dir(self.home, create=False)
+        if isinstance(directory, Absent):
+            raise FileNotFoundError(self.home)
+        with directory:
+            if self._expected_identity is not None and home_identity(directory.fd) != self._expected_identity:
+                raise AccountError("account home directory was replaced")
+            yield directory.fd
 
     @contextmanager
     def _lock_at(
@@ -212,7 +221,7 @@ class AccountStore(_AccountRegistry):
     def _read_usage_bytes(self, account: AccountId) -> bytes | None:
         try:
             with (
-                _owned_fd(os.open(self.home, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)) as home_fd,
+                self._read_home() as home_fd,
                 _open_account_directory(home_fd, account) as account_fd,
             ):
                 return _read_optional_bytes(account_fd, "usage.json")
@@ -255,15 +264,15 @@ class AccountStore(_AccountRegistry):
 
     def is_registered(self, account: AccountId) -> bool:
         """Read the atomic registry snapshot without a credential or registry lock."""
-        with self._home() as home_fd:
-            return str(account) in self._read_registry(home_fd)["accounts"]
+        try:
+            with self._read_home() as home_fd:
+                return str(account) in self._read_registry(home_fd)["accounts"]
+        except FileNotFoundError:
+            return False
 
     def public_identity(self, account: AccountId) -> dict[str, str]:
         """Name an already selected account without credentials or a writer lease."""
-        with (
-            _owned_fd(os.open(self.home, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)) as home_fd,
-            self._registry_guard(home_fd),
-        ):
+        with self._read_home() as home_fd:
             label = self._read_registry(home_fd)["labels"].get(str(account), account.name)
         return {
             "account": str(account),
@@ -283,7 +292,7 @@ class AccountStore(_AccountRegistry):
         rows: list[dict[str, Any]] = []
         warnings: list[str] = []
         now = time.time()
-        with _owned_fd(os.open(self.home, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)) as home_fd:
+        with self._read_home() as home_fd:
             try:
                 registry = self._read_registry(home_fd)
             except AccountRegistryBrokenError:
@@ -318,7 +327,7 @@ class AccountStore(_AccountRegistry):
 
         displays = []
         with (
-            _owned_fd(os.open(self.home, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)) as home_fd,
+            self._read_home() as home_fd,
             self._registry_guard(home_fd),
         ):
             registry = self._read_registry(home_fd)
@@ -447,6 +456,15 @@ class AccountStore(_AccountRegistry):
             return resolved
         raise AccountError(f"account {reference} does not exist")
 
+    def registered_reference(self, account: AccountId) -> AccountId | None:
+        """Find an account by id or label without creating locks or storage."""
+        try:
+            with self._read_home() as home_fd:
+                registry = self._read_registry(home_fd, refuse_orphans=True)
+                return _registry_reference_index(registry).get((account.provider, account.name))
+        except FileNotFoundError:
+            return None
+
     @staticmethod
     def _check_reference_available(
         value: dict[str, Any], account: AccountId, label: str
@@ -468,7 +486,17 @@ class AccountStore(_AccountRegistry):
             raise ValueError("invalid account provider")
         if account is not None and account.provider != provider:
             raise ValueError("account provider does not match")
-        resolved = account or self.default(provider) or AccountId(provider, "default")
+        if account is None:
+            with self._home() as home_fd:
+                registry = self._read_registry(home_fd, refuse_orphans=True)
+            default = registry["defaults"].get(provider)
+            if default is not None:
+                account = AccountId(*default.split(":", 1))
+            elif any(key.startswith(f"{provider}:") for key in registry["accounts"]):
+                raise AccountError(f"no default account for {provider}; use zeta accounts default")
+            else:
+                account = AccountId(provider, "default")
+        resolved = account
         with self.credential_guard(
             resolved, timeout=credential_wait_timeout_seconds()
         ) as home_fd:

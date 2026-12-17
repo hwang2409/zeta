@@ -27,6 +27,7 @@ from zeta.protocol.types import MessageOrigin, with_message_origin
 from zeta.session_display import _ANSI_SEQUENCE, preview_text
 from zeta.skills import SkillCatalog
 from zeta.tui.app import create_app, format_picker_row
+from zeta.tui.first_run import guide
 
 
 def _args(*values: str) -> argparse.Namespace:
@@ -409,9 +410,10 @@ def test_resume_picker_shows_names(
         "zeta.tui.bootstrap.get_terminal_size",
         lambda fallback: SimpleNamespace(columns=200, lines=24),
     )
-    monkeypatch.setattr("builtins.input", lambda prompt: "1")
+    monkeypatch.setattr("builtins.input", lambda prompt: "0")
 
-    create_app(build_parser().parse_args(["--resume", "--provider", "codex"]))
+    with pytest.raises(SessionError, match="invalid resume session selection"):
+        create_app(build_parser().parse_args(["--resume", "--provider", "codex"]), guide=guide)
     output = capsys.readouterr().out
 
     assert "[planning]" in output
@@ -437,7 +439,7 @@ def test_tui_never_opens_legacy_history_file(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     home = tmp_path / "zeta-home"
-    home.mkdir()
+    home.mkdir(mode=0o700)
     history = home / "history"
     history.write_text("persisted-line\n", encoding="utf-8")
     monkeypatch.setenv("ZETA_HOME", str(home))
@@ -603,7 +605,7 @@ def test_ephemeral_cleanup_when_create_app_raises(
 
     home = tmp_path / "zeta-home"
     fake_tmp = tmp_path / "tmp"
-    fake_tmp.mkdir()
+    fake_tmp.mkdir(mode=0o700)
     monkeypatch.setenv("ZETA_HOME", str(home))
     monkeypatch.setenv("TMPDIR", str(fake_tmp))
     monkeypatch.chdir(tmp_path)
@@ -612,7 +614,8 @@ def test_ephemeral_cleanup_when_create_app_raises(
     def _boom(*args_, **kwargs_):
         raise RuntimeError("simulated create_app failure")
 
-    monkeypatch.setattr("zeta.tui.bootstrap.load_settings", _boom)
+    # test-contract: seam fail after the ephemeral root is allocated, before session composition.
+    monkeypatch.setattr("zeta.tui.bootstrap._create_app_with_root", _boom)
 
     with pytest.raises(RuntimeError, match="simulated create_app failure"):
         create_app(build_parser().parse_args(["--provider", "codex", "--no-session"]))

@@ -126,7 +126,7 @@ async def _login_required_composition(
 ) -> tuple[RuntimeComposition, _LoginRequiredBackend]:
     home = tmp_path / "home"
     workspace = tmp_path / "workspace"
-    home.mkdir()
+    home.mkdir(mode=0o700)
     workspace.mkdir()
     (home / "settings.toml").write_text(
         '[memory]\nmodel = "gpt-5.6-luna"\n', encoding="utf-8"
@@ -209,7 +209,7 @@ async def test_memory_reconciliation_builds_backend_off_event_loop(
     home = tmp_path / "home"
     workspace = tmp_path / "workspace"
     workspace.mkdir()
-    home.mkdir()
+    home.mkdir(mode=0o700)
     named_account_credentials(home, "codex").save(
         OAuthTokens("access", "refresh", 9_999_999_999.0)
     )
@@ -259,7 +259,7 @@ async def test_composed_runtime_reconciles_real_persisted_trigger_and_notices(
     home = tmp_path / "home"
     workspace = tmp_path / "workspace"
     workspace.mkdir()
-    home.mkdir()
+    home.mkdir(mode=0o700)
     (home / "settings.toml").write_text(
         '[memory]\nmodel = "gpt-5.6-luna"\ntoken_threshold = 1\n',
         encoding="utf-8",
@@ -486,7 +486,7 @@ async def test_attention_fork_composition_cannot_write_project_memory(
 
     home = tmp_path / "home"
     workspace = tmp_path / "workspace"
-    home.mkdir()
+    home.mkdir(mode=0o700)
     workspace.mkdir()
     config = _resolve(home)
     manager = SessionManager(home)
@@ -574,7 +574,7 @@ async def test_attention_fork_runtime_does_not_enter_project_transcript_index(
 
     home = tmp_path / "home"
     workspace = tmp_path / "workspace"
-    home.mkdir()
+    home.mkdir(mode=0o700)
     workspace.mkdir()
     config = _resolve(home)
     manager = SessionManager(home)

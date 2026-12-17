@@ -5457,6 +5457,164 @@
       "data_code": "stale_history_snapshot",
       "meaning": "session history snapshot is stale"
     },
+    "home_unsafe": {
+      "code": -32000,
+      "data": {
+        "properties": {
+          "accounts": {
+            "items": {
+              "properties": {
+                "account": {
+                  "maxLength": 74,
+                  "type": "string"
+                },
+                "available": {
+                  "type": "boolean"
+                },
+                "label": {
+                  "maxLength": 64,
+                  "type": "string"
+                },
+                "provider": {
+                  "enum": [
+                    "claude",
+                    "codex"
+                  ]
+                }
+              },
+              "required": [
+                "account",
+                "available",
+                "label",
+                "provider"
+              ],
+              "type": "object"
+            },
+            "maxItems": 20,
+            "type": "array"
+          },
+          "accounts_truncated": {
+            "type": "boolean"
+          },
+          "action": {
+            "maxLength": 512,
+            "type": "string"
+          },
+          "code": {
+            "const": "home_unsafe"
+          },
+          "evidence": {
+            "properties": {
+              "component_index": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "home_role": {
+                "enum": [
+                  "zeta",
+                  "account"
+                ]
+              },
+              "reason": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "component_index",
+              "home_role",
+              "reason"
+            ],
+            "type": "object"
+          },
+          "kind": {
+            "enum": [
+              "symlink",
+              "not_directory",
+              "wrong_owner",
+              "unsafe_mode",
+              "darwin_acl",
+              "missing_parent",
+              "parent_unsafe"
+            ]
+          },
+          "provider": {
+            "anyOf": [
+              {
+                "enum": [
+                  "claude",
+                  "codex",
+                  "ollama"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "reason": {
+            "const": "home_unsafe"
+          },
+          "recoveries": {
+            "items": {
+              "items": {
+                "properties": {
+                  "command": {
+                    "maxLength": 512,
+                    "type": "string"
+                  },
+                  "surface": {
+                    "enum": [
+                      "cli",
+                      "serve"
+                    ]
+                  }
+                },
+                "required": [
+                  "command",
+                  "surface"
+                ],
+                "type": "object"
+              },
+              "maxItems": 3,
+              "type": "array"
+            },
+            "maxItems": 20,
+            "type": "array"
+          },
+          "recoveries_truncated": {
+            "type": "boolean"
+          },
+          "recovery_commands": {
+            "items": {
+              "maxLength": 512,
+              "type": "string"
+            },
+            "maxItems": 1,
+            "type": "array"
+          },
+          "retryable": {
+            "const": false
+          }
+        },
+        "required": [
+          "accounts",
+          "accounts_truncated",
+          "action",
+          "code",
+          "evidence",
+          "kind",
+          "provider",
+          "reason",
+          "recoveries",
+          "recoveries_truncated",
+          "recovery_commands",
+          "retryable"
+        ],
+        "type": "object"
+      },
+      "data_code": "home_unsafe",
+      "meaning": "the zeta or account home is unsafe"
+    },
     "host_binding_required": {
       "code": -32003,
       "data": {
@@ -6372,8 +6530,97 @@
       "code": -32000,
       "data": {
         "properties": {
+          "accounts": {
+            "items": {
+              "properties": {
+                "account": {
+                  "maxLength": 74,
+                  "type": "string"
+                },
+                "available": {
+                  "type": "boolean"
+                },
+                "label": {
+                  "maxLength": 64,
+                  "type": "string"
+                },
+                "provider": {
+                  "enum": [
+                    "claude",
+                    "codex"
+                  ]
+                }
+              },
+              "required": [
+                "account",
+                "available",
+                "label",
+                "provider"
+              ],
+              "type": "object"
+            },
+            "maxItems": 20,
+            "type": "array"
+          },
+          "accounts_truncated": {
+            "type": "boolean"
+          },
+          "action": {
+            "maxLength": 512,
+            "type": "string"
+          },
           "code": {
             "const": "settings_malformed"
+          },
+          "provider": {
+            "anyOf": [
+              {
+                "enum": [
+                  "claude",
+                  "codex",
+                  "ollama"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "reason": {
+            "const": "settings_malformed"
+          },
+          "recoveries": {
+            "items": {
+              "items": {
+                "properties": {
+                  "command": {
+                    "maxLength": 512,
+                    "type": "string"
+                  },
+                  "surface": {
+                    "enum": [
+                      "cli",
+                      "serve"
+                    ]
+                  }
+                },
+                "required": [
+                  "command",
+                  "surface"
+                ],
+                "type": "object"
+              },
+              "maxItems": 3,
+              "type": "array"
+            },
+            "maxItems": 20,
+            "type": "array"
+          },
+          "recoveries_truncated": {
+            "type": "boolean"
+          },
+          "retryable": {
+            "const": false
           }
         },
         "required": [
@@ -6388,8 +6635,97 @@
       "code": -32000,
       "data": {
         "properties": {
+          "accounts": {
+            "items": {
+              "properties": {
+                "account": {
+                  "maxLength": 74,
+                  "type": "string"
+                },
+                "available": {
+                  "type": "boolean"
+                },
+                "label": {
+                  "maxLength": 64,
+                  "type": "string"
+                },
+                "provider": {
+                  "enum": [
+                    "claude",
+                    "codex"
+                  ]
+                }
+              },
+              "required": [
+                "account",
+                "available",
+                "label",
+                "provider"
+              ],
+              "type": "object"
+            },
+            "maxItems": 20,
+            "type": "array"
+          },
+          "accounts_truncated": {
+            "type": "boolean"
+          },
+          "action": {
+            "maxLength": 512,
+            "type": "string"
+          },
           "code": {
             "const": "settings_unsafe"
+          },
+          "provider": {
+            "anyOf": [
+              {
+                "enum": [
+                  "claude",
+                  "codex",
+                  "ollama"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "reason": {
+            "const": "settings_unsafe"
+          },
+          "recoveries": {
+            "items": {
+              "items": {
+                "properties": {
+                  "command": {
+                    "maxLength": 512,
+                    "type": "string"
+                  },
+                  "surface": {
+                    "enum": [
+                      "cli",
+                      "serve"
+                    ]
+                  }
+                },
+                "required": [
+                  "command",
+                  "surface"
+                ],
+                "type": "object"
+              },
+              "maxItems": 3,
+              "type": "array"
+            },
+            "maxItems": 20,
+            "type": "array"
+          },
+          "recoveries_truncated": {
+            "type": "boolean"
+          },
+          "retryable": {
+            "const": false
           }
         },
         "required": [
@@ -6399,6 +6735,142 @@
       },
       "data_code": "settings_unsafe",
       "meaning": "settings.toml is a link or not a regular, unshared file"
+    },
+    "setup_required": {
+      "code": -32005,
+      "data": {
+        "properties": {
+          "accounts": {
+            "items": {
+              "properties": {
+                "account": {
+                  "maxLength": 74,
+                  "type": "string"
+                },
+                "available": {
+                  "type": "boolean"
+                },
+                "label": {
+                  "maxLength": 64,
+                  "type": "string"
+                },
+                "provider": {
+                  "enum": [
+                    "claude",
+                    "codex"
+                  ]
+                }
+              },
+              "required": [
+                "account",
+                "available",
+                "label",
+                "provider"
+              ],
+              "type": "object"
+            },
+            "maxItems": 20,
+            "type": "array"
+          },
+          "accounts_truncated": {
+            "type": "boolean"
+          },
+          "action": {
+            "maxLength": 512,
+            "type": "string"
+          },
+          "code": {
+            "const": "setup_required"
+          },
+          "evidence": {
+            "items": {
+              "maxLength": 74,
+              "type": "string"
+            },
+            "maxItems": 5,
+            "type": "array"
+          },
+          "evidence_truncated": {
+            "type": "boolean"
+          },
+          "provider": {
+            "anyOf": [
+              {
+                "enum": [
+                  "claude",
+                  "codex",
+                  "ollama"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "reason": {
+            "enum": [
+              "provider_missing",
+              "login_required",
+              "account_default_missing",
+              "account_unavailable",
+              "account_registry_conflict",
+              "account_registry_corrupt"
+            ]
+          },
+          "recoveries": {
+            "items": {
+              "items": {
+                "properties": {
+                  "command": {
+                    "maxLength": 512,
+                    "type": "string"
+                  },
+                  "surface": {
+                    "enum": [
+                      "cli",
+                      "serve"
+                    ]
+                  }
+                },
+                "required": [
+                  "command",
+                  "surface"
+                ],
+                "type": "object"
+              },
+              "maxItems": 3,
+              "type": "array"
+            },
+            "maxItems": 20,
+            "type": "array"
+          },
+          "recoveries_truncated": {
+            "type": "boolean"
+          },
+          "registry_state": {
+            "enum": [
+              "missing_with_account_dirs",
+              "corrupt_or_conflicting"
+            ]
+          },
+          "retryable": {
+            "const": false
+          }
+        },
+        "required": [
+          "accounts",
+          "accounts_truncated",
+          "code",
+          "provider",
+          "reason",
+          "recoveries",
+          "recoveries_truncated",
+          "retryable"
+        ],
+        "type": "object"
+      },
+      "data_code": "setup_required",
+      "meaning": "session setup is required before a session can be created"
     },
     "stale_event_sequence": {
       "code": -32009,
@@ -10303,6 +10775,32 @@
         },
         "server": {
           "const": "zeta"
+        },
+        "storage_upgrade": {
+          "properties": {
+            "command": {
+              "type": "string"
+            },
+            "home_epoch": {
+              "type": "integer"
+            },
+            "target_epoch": {
+              "type": "integer"
+            },
+            "unavailable_features": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "command",
+            "home_epoch",
+            "target_epoch",
+            "unavailable_features"
+          ],
+          "type": "object"
         }
       },
       "required": [

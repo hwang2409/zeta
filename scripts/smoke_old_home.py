@@ -160,7 +160,7 @@ def smoke_fresh_homes(binary: Path, python: Path, root: Path) -> None:
     """A new user's home must start with no manual storage-format step."""
     empty = root / "empty"
     (empty / "user").mkdir(parents=True)
-    (empty / "zeta").mkdir()
+    (empty / "zeta").mkdir(mode=0o700)
     start_fresh(binary, empty, "empty home")
 
     missing = root / "missing"
@@ -219,9 +219,12 @@ def main() -> int:
     root = Path(__file__).resolve().parents[1]
     fixture = root / "tests" / "fixtures" / "fresh_old_home"
     with tempfile.TemporaryDirectory(prefix="zeta-old-home-") as temp:
-        temp_root = Path(temp)
+        # The fixture owns this scratch directory. Pass its canonical spelling
+        # rather than macOS's /var alias to the no-follow home check.
+        temp_root = Path(temp).resolve()
         home = temp_root / "home"
         shutil.copytree(fixture, home / "zeta")
+        (home / "zeta").chmod(0o700)
         (home / "user").mkdir()
         venv = temp_root / "venv"
         wheel_argument = Path(sys.argv[1]) if len(sys.argv) == 2 else None

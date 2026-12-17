@@ -81,6 +81,7 @@ mkdir -p "$(dirname "$record")"
 
 isolated() (
     scratch=$(mktemp -d /tmp/zeta-test-pr.XXXXXXXX) || exit $?
+    scratch=$(cd "$scratch" && pwd -P) || exit $?
     trap 'rm -rf -- "$scratch"' EXIT
     trap 'exit 1' HUP INT TERM
     # TMPDIR here makes pytest's basetemp die with the trap; /tmp keeps AF_UNIX paths short.

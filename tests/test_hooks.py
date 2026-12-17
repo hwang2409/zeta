@@ -33,7 +33,7 @@ def _python_command(source: str) -> str:
 
 
 def _write_config(home: Path, entries: str) -> None:
-    home.mkdir(exist_ok=True)
+    home.mkdir(mode=0o700, exist_ok=True)
     (home / "hooks.toml").write_text(entries, encoding="utf-8")
 
 

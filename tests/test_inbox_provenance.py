@@ -160,7 +160,7 @@ async def _create_fixtures(
     tmp_path: Path, epoch: int
 ) -> tuple[Path, ProjectRegistry, object, object, SessionManager, object, ProjectInbox]:
     home = tmp_path / "home"
-    home.mkdir()
+    home.mkdir(mode=0o700)
     (home / "storage-format.json").write_text(json.dumps({"writer_epoch": epoch}) + "\n")
     registry = ProjectRegistry(home / "projects")
     sender, recipient = await asyncio.to_thread(
@@ -312,7 +312,7 @@ async def test_epoch_five_refuses_delegation_through_tui_and_serve_slash_paths(
     tmp_path: Path,
 ) -> None:
     home = tmp_path / ".zeta"
-    home.mkdir()
+    home.mkdir(mode=0o700)
     (home / "storage-format.json").write_text('{"writer_epoch":5}\n')
     def create_projects() -> tuple[ProjectRegistry, object, object]:
         registry = ProjectRegistry(home / "projects")

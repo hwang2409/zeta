@@ -59,7 +59,7 @@ def _retain_async_test_writer(
         # Pin the home below the durable-intent epoch before the writer caches
         # it, so the inbox tool exercises the schema-v1 ledger path these tests
         # gate.
-        home.mkdir(parents=True, exist_ok=True)
+        home.mkdir(mode=0o700, exist_ok=True)
         (home / "storage-format.json").write_text(f'{{"writer_epoch": {home_epoch}}}\n')
     with open_writer(home):
         yield

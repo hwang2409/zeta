@@ -68,7 +68,8 @@ def _update_prompt(assembler: ContextAssembler, prompt: Message) -> None:
 @pytest.fixture(scope="module")
 def context_root() -> Path:
     with TemporaryDirectory(prefix="zeta-context-") as directory:
-        yield Path(directory) / "home" / "sessions"
+        # resolve: macOS temp dirs sit under the /var symlink, which private homes refuse
+        yield Path(directory).resolve() / "home" / "sessions"
 
 
 @pytest.fixture

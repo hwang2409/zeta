@@ -168,6 +168,28 @@ warnings. Account cleanup warnings name the affected paths and advise checking
 their mode or ownership, then deleting or fixing them; paths are bounded and the
 array never contains file contents. These notices are included in every successful
 handshake while the warning remains current.
+
+When the home's stored-format epoch is below the epoch this server writes, and
+the older epoch keeps stored features off, the result also has
+`storage_upgrade`:
+
+```json
+{"home_epoch": 16, "target_epoch": 17,
+ "unavailable_features": ["idempotent_new_session_v1",
+   "notification_context_terminal_association_v1",
+   "session_tree_budget_windows_v1"],
+ "command": "zeta storage-format advance --expected-epoch 16 --target-epoch 17"}
+```
+
+`home_epoch` is the epoch the server observed when it opened the home and
+`target_epoch` is the epoch it writes. `unavailable_features` lists, in sorted
+order, every optional feature that the server cannot negotiate on this home
+because of its epoch, whether or not the client requested it. `command` is the
+offline advance that turns them on (see "Storage and rollout" under [`new_session`](#new_session)).
+`notices` then also contains one line with the same facts and command, for a
+client that shows notices but does not read `storage_upgrade`. The key is absent
+on a home at the server's epoch. The TUI shows the same line as a startup
+warning. Neither serve nor the TUI advances the home.
 The frontend client gates all extensions on the returned version; it never sends extension
 requests to a 1.0 server. A mismatch returns `-32002` with `requested` and `supported` fields, then closes
 the connection. Clients must not send other requests before `hello`.
@@ -866,6 +888,33 @@ Without `session_park`, a swap (`new_session`, or `resume` of another session)
 closes the attached session when no turn is busy: its background children and
 background tasks stop, and a pending approval of a child is terminated.
 
+After validation and before the swap, `new_session` checks home privacy,
+settings, provider resolution, and account readiness. It never prompts or opens
+a browser. A refusal leaves the existing attachment, approvals, bindings, and
+parked sessions unchanged. This check does not replace resume or in-turn
+`auth_error` handling.
+
+- `-32005` / `setup_required` means configuration or account setup is needed.
+  `data.reason` is `provider_missing`, `login_required`, `account_default_missing`,
+  `account_unavailable`, `account_registry_conflict`, or `account_registry_corrupt`.
+- `-32000` / `home_unsafe` reports `kind`, `evidence` (`home_role`,
+  `component_index`, and a path-free `reason` such as `mode 0755, must be 0700`),
+  `action`, and at most one non-mutating inspection command, which is the only
+  place the refused path appears. A root-owned ancestor symlink, such as `/tmp` on macOS or
+  `/home` on Fedora Silverblue, is followed; the home itself and any other symlink
+  are refused with `kind: "symlink"`.
+  `settings_malformed` and `settings_unsafe` keep their existing descriptors.
+
+The error data includes `provider` (nullable), `retryable: false`, `accounts`
+(up to 20 `{account,label,provider,available}` rows), `accounts_truncated`,
+`recoveries`, and `recoveries_truncated`. An account row's `provider` is the
+runtime name (`claude` or `codex`), even when its account ID starts with
+`anthropic:`. A recovery is an ordered list of up to three `{surface,command}`
+steps, each command at most 512 characters. `cli` steps run outside serve;
+`serve` steps describe the `provider` parameter to use on a new request after
+setup. Registry errors include only bounded evidence and manual repair guidance,
+not account rows or repair commands.
+
 With the `session_cwd` feature, optional `cwd` selects the session working
 directory. It must be an absolute path to an existing directory; the server
 stores the resolved path. Other values return `-32602`. A `cwd` without the
@@ -981,7 +1030,9 @@ copy does not delete another copy on a different home. The private
 `.session-publication/` coordination files do not travel with sessions.
 
 Restarting on compatible code alone does not activate the feature on a
-previously initialized home. For an existing main home at epoch 16:
+previously initialized home: `hello` then returns `storage_upgrade` (see
+[handshake](#handshake)) with the exact advance command, and the TUI shows it as
+a startup warning. For an existing main home at epoch 16:
 
 1. Stop serve and all other writers of the home, including TUIs, headless
    sessions and children, retention workers, and remote installers.
@@ -4117,6 +4168,8 @@ Error descriptors are:
 | `settings_busy` | `-32009` | `settings_busy` | another zeta process is writing settings.toml |
 | `stale_resource_revision` | `-32009` | none | resource revision is stale |
 | `resource_busy` | `-32004` | `operation_busy` | another process is writing this resource |
+| `setup_required` | `-32005` | `setup_required` | session setup is required before a session can be created |
+| `home_unsafe` | `-32000` | `home_unsafe` | the zeta or account home is unsafe |
 | `settings_malformed` | `-32000` | `settings_malformed` | settings.toml does not parse or validate |
 | `settings_unsafe` | `-32000` | `settings_unsafe` | settings.toml is a link or not a regular, unshared file |
 | `telemetry_unavailable` | `-32602` | `telemetry_unavailable` | telemetry cannot start in this zeta install or environment |

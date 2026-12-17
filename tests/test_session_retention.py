@@ -2198,7 +2198,7 @@ def _finish_fault_recovery(home, details):
 
 def test_quarantine_every_durable_fault_recovers_monotonically(tmp_path, monkeypatch):
     fixture = tmp_path / "fixture"
-    fixture.mkdir()
+    fixture.mkdir(mode=0o700)
     details = _arm_fault_fixture(fixture)
     observation_owner = seed_observation(fixture, details["root"])
     assert _external_reference_state(fixture, details) == (True,) * 5

@@ -15,7 +15,7 @@ async def test_serve_mounts_mcp_server_tool_filter(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     home = tmp_path / "home"
-    home.mkdir()
+    home.mkdir(mode=0o700)
     (home / "mcp.json").write_text(
         json.dumps(
             {
@@ -58,7 +58,7 @@ async def test_serve_mounts_already_authorized_oauth_server(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     home = tmp_path / "home"
-    home.mkdir()
+    home.mkdir(mode=0o700)
     (home / "mcp.json").write_text(
         json.dumps(
             {

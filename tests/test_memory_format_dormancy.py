@@ -187,7 +187,7 @@ def test_format_two_views_are_available_after_per_project_activation(
     )
 
     remote = tmp_path / "remote"
-    remote.mkdir()
+    remote.mkdir(mode=0o700)
     synced = push_project_memory(home, LocalTransport(remote), project_id=project_id)
     assert synced.conflicts == ()
     before = _snapshot(project_root)

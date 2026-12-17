@@ -450,7 +450,7 @@ async def test_attention_fork_preserves_prompt_composition_on_resume(
     home = tmp_path / "home"
     workspace = tmp_path / "workspace"
     workspace.mkdir()
-    home.mkdir()
+    home.mkdir(mode=0o700)
     (home / "AGENTS.md").write_text("identity before", encoding="utf-8")
     skills = SkillCatalog.empty()
     agents = AgentCatalog.empty()

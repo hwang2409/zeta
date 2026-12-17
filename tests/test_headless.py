@@ -165,7 +165,7 @@ def test_print_mode_runs_session_hook_inside_async_activation(
     tmp_path: Path,
 ) -> None:
     home = tmp_path / "isolated-home"
-    home.mkdir()
+    home.mkdir(mode=0o700)
     artifact = home / "session-hook-ran"
     hook_code = f"from pathlib import Path; Path({str(artifact)!r}).write_text('ran')"
     hook = f"{shlex.quote(sys.executable)} -c {shlex.quote(hook_code)}"
@@ -207,7 +207,7 @@ def test_restricted_session_disables_command_hooks_by_default(
     tmp_path: Path, policy_args: list[str]
 ) -> None:
     home = tmp_path / "isolated-home"
-    home.mkdir()
+    home.mkdir(mode=0o700)
     artifact = home / "session-hook-ran"
     (home / "hooks.toml").write_text(
         f'[[hook]]\nevent = "session_start"\ncommand = "touch {artifact}"\n',
@@ -244,7 +244,7 @@ def test_allow_hooks_explicitly_enables_hooks_in_restricted_session(
     tmp_path: Path,
 ) -> None:
     home = tmp_path / "isolated-home"
-    home.mkdir()
+    home.mkdir(mode=0o700)
     artifact = home / "session-hook-ran"
     (home / "hooks.toml").write_text(
         f'[[hook]]\nevent = "session_start"\ncommand = "touch {artifact}"\n',
@@ -283,7 +283,7 @@ def test_headless_json_reports_mcp_mount_failure(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     home = tmp_path / "home"
-    home.mkdir()
+    home.mkdir(mode=0o700)
     monkeypatch.setenv("ZETA_HOME", str(home))
     monkeypatch.chdir(tmp_path)
     (home / "mcp.json").write_text(
@@ -310,7 +310,7 @@ def test_headless_json_excludes_background_notices(
     from zeta.runtime import headless
 
     home = tmp_path / "home"
-    home.mkdir()
+    home.mkdir(mode=0o700)
     monkeypatch.setenv("ZETA_HOME", str(home))
     monkeypatch.chdir(tmp_path)
     args = build_parser().parse_args(["--provider", "codex", "--format", "json", "-p", "hi"])
@@ -604,7 +604,7 @@ def test_headless_respects_settings_yolo_without_cli_flag(
     from zeta.runtime.headless import run_headless
 
     home = tmp_path / "zeta-home"
-    home.mkdir()
+    home.mkdir(mode=0o700)
     monkeypatch.setenv("ZETA_HOME", str(home))
     (home / "settings.toml").write_text("yolo = true\n")
 
@@ -646,7 +646,7 @@ def test_headless_no_yolo_flag_beats_settings_yolo(
     from zeta.runtime.headless import run_headless
 
     home = tmp_path / "zeta-home"
-    home.mkdir()
+    home.mkdir(mode=0o700)
     monkeypatch.setenv("ZETA_HOME", str(home))
     (home / "settings.toml").write_text("yolo = true\n")
 
@@ -690,7 +690,7 @@ def test_headless_denies_exactly_the_calls_the_tui_would_prompt_for(
     """
 
     home = tmp_path / "home"
-    home.mkdir()
+    home.mkdir(mode=0o700)
     (home / "settings.toml").write_text(
         f'yolo = {str(yolo).lower()}\n[approval]\nask = ["bash(git push*)", "todo"]\n',
         encoding="utf-8",
@@ -755,7 +755,7 @@ def test_headless_reports_dropped_scoped_rules_on_stderr(
     from zeta.runtime.headless import run_headless
 
     home = tmp_path / "home"
-    home.mkdir()
+    home.mkdir(mode=0o700)
     (home / "settings.toml").write_text('[approval]\nallow = ["todo(*)"]\n', encoding="utf-8")
     monkeypatch.setenv("ZETA_HOME", str(home))
     monkeypatch.chdir(tmp_path)

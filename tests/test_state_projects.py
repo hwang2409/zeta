@@ -27,7 +27,7 @@ ATTENTION_KEYS = "attention_id project_id session_id kind requires_action status
 
 
 def seed(home):
-    home.mkdir(exist_ok=True)
+    home.mkdir(mode=0o700, exist_ok=True)
     if not (home / "storage-format.json").exists():
         advance(home, expected_epoch=0)
     registry = project_registry.ProjectRegistry(home / "projects")

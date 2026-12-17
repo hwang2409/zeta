@@ -127,9 +127,9 @@ def create_incarnation(staging):
             raise FileExistsError("staged session already has an incarnation")
 
 
-def migrate_incarnations(home: Path) -> None:
+def migrate_incarnations(home_fd: int) -> None:
     """Called under the exclusive home writer lock, before enabling the feature."""
-    with _directory(home) as home_fd, _migrating_sessions(home_fd) as parent:
+    with _migrating_sessions(home_fd) as parent:
         if parent is None:
             return
         for name in sorted(os.listdir(parent)):
