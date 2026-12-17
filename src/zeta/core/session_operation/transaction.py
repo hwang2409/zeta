@@ -155,6 +155,29 @@ def finalize(manager, opened, expected):
     return OpenedSession(metadata, store), generation
 
 
+def _recover_published(manager, session_id, fd, authority, generation, artifact, resident):
+    """Recover a matching artifact, borrowing only a resident of the proved generation."""
+    borrowed = (
+        resident is not None and resident.store.directory_fd >= 0
+        and resident.store.directory_identity == generation.directory
+    )
+    if borrowed and artifact.state == "complete":
+        # Use the transaction's own descriptor for proof: the
+        # resident may finish retiring during this worker call.
+        with session_root(manager.sessions_dir) as root_fd:
+            os.fsync(root_fd)
+        os.fsync(fd)
+        prove(manager, session_id, fd, generation)
+        if resident.store.directory_fd >= 0:
+            return OpenedOperationSession(resident, generation, True, False)
+    if borrowed and artifact.state == "pending":
+        opened, generation = finalize(manager, resident, generation)
+    else:
+        borrowed = False
+        opened, generation = manager._open_published(session_id, fd, authority, generation)
+    return OpenedOperationSession(opened, generation, True, not borrowed)
+
+
 async def create_or_recover(manager, identity, prepare, resident):
     check_epoch(manager)
     session_id = identity.session_id
@@ -178,25 +201,7 @@ async def create_or_recover(manager, identity, prepare, resident):
                         raise SessionOperationCollisionError("session ID belongs to another generation")
                     if artifact.identity != identity:
                         raise SessionOperationConflictError("session operation request differs")
-                    borrowed = (
-                        resident is not None and resident.store.directory_fd >= 0
-                        and resident.store.directory_identity == generation.directory
-                    )
-                    if borrowed and artifact.state == "complete":
-                        # Use the transaction's own descriptor for proof: the
-                        # resident may finish retiring during this worker call.
-                        with session_root(manager.sessions_dir) as root_fd:
-                            os.fsync(root_fd)
-                        os.fsync(fd)
-                        prove(manager, session_id, fd, generation)
-                        if resident.store.directory_fd >= 0:
-                            return OpenedOperationSession(resident, generation, True, False)
-                    if borrowed and artifact.state == "pending":
-                        opened, generation = finalize(manager, resident, generation)
-                    else:
-                        borrowed = False
-                        opened, generation = manager._open_published(session_id, fd, authority, generation)
-                    return OpenedOperationSession(opened, generation, True, not borrowed)
+                    return _recover_published(manager, session_id, fd, authority, generation, artifact, resident)
         if prepared is None:
             return None
         creation, artifact, pending = prepared

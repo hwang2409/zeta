@@ -5,9 +5,10 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
-from collections.abc import AsyncIterator, Callable, Sequence
+from collections.abc import AsyncIterator, Callable, Coroutine, Sequence
 from dataclasses import dataclass, field, replace
 from enum import Enum, auto
+from functools import partial
 from pathlib import Path
 from typing import Any, Literal
 
@@ -696,8 +697,9 @@ class ServerRuntime:
             if not force:
                 return
         opened = operation.take_opened()
-        composition = await self._run_setup(
-            Path(opened.metadata.cwd), pinned=opened, prepared_config=prepared_config,
+        composition = await self._await_setup(
+            self._compose_opened(opened, Path(opened.metadata.cwd), prepared_config=prepared_config),
+            owned_opened=opened,
         )
         await self._replace(composition)
 
@@ -731,86 +733,84 @@ class ServerRuntime:
         provider: str | None = None,
         model: str | None = None,
         home_yolo: bool | None | Literal["reload"] = "reload",
-        pinned: OpenedSession | None = None,
-        prepared_config: ResolvedConfig | None = None,
     ) -> RuntimeComposition:
-        async def setup() -> RuntimeComposition:
-            opened = pinned
-            try:
-                if session_id is not None or opened is not None:
-                    if opened is None:
-                        opened = await asyncio.to_thread(self.manager.open, session_id)
-                    if budget_limits is not None:
-                        # Check the original child markers before composition repairs
-                        # interrupted children or schedules any recovery.
-                        store = opened.store
-                        candidate = SessionTreeBudget(self.home, session_id, store.execution_lease.epoch)
-                        current = await candidate.snapshot()
-                        if current is None:
-                            if await asyncio.to_thread(self._budget_recovery_busy, store):
-                                raise BudgetEnableBusy("session tree is not idle")
-                        elif (stored := BudgetLimits.from_counters(current.limits)) != budget_limits:
-                            raise BudgetConflict(stored)
-                    prepared = await asyncio.to_thread(
-                        self._prepare_resumed_session, opened, session_cwd,
-                        *((prepared_config,) if prepared_config is not None else ()),
-                    )
-                    config, resumed_prompt, discovery = prepared
-                    kwargs = {
-                        "config": config,
-                        "provider": opened.metadata.provider,
-                        "model": opened.metadata.model,
-                        "project_context": resumed_prompt.context,
-                        "skill_catalog": resumed_prompt.skill_catalog,
-                        "agent_catalog": resumed_prompt.agent_catalog,
-                        "opened": opened,
-                        "project_id": opened.metadata.project_id,
-                        "project_discovery": discovery,
-                    }
-                else:
-                    prepared = await asyncio.to_thread(
-                        self._prepare_new_session, session_cwd, provider, model, home_yolo
-                    )
-                    (
-                        config,
-                        skill_catalog,
-                        agent_catalog,
-                        context,
-                        session_project,
-                        discovery,
-                    ) = prepared
-                    kwargs = {
-                        "config": config,
-                        "provider": config.provider,
-                        "model": config.model,
-                        "project_context": context,
-                        "skill_catalog": skill_catalog,
-                        "agent_catalog": agent_catalog,
-                        "project_id": (
-                            session_project.project_id
-                            if session_project is not None
-                            else None
-                        ),
-                        "project_discovery": discovery,
-                    }
-                return await asyncio.to_thread(
-                    self._compose,
-                    cwd=session_cwd,
-                    max_turns=self._max_turns,
-                    **kwargs,
-                )
-            except BaseException:
-                if opened is not None:
-                    await asyncio.to_thread(opened.store.close)
-                raise
+        if session_id is not None:
+            return await self._await_setup(self._open_and_compose(session_id, session_cwd, budget_limits))
+        return await self._await_setup(self._compose_new(session_cwd, provider, model, home_yolo))
 
-        call = setup()
+    async def _compose_new(self, session_cwd, provider, model, home_yolo) -> RuntimeComposition:
+        config, skill_catalog, agent_catalog, context, project, discovery = await asyncio.to_thread(
+            self._prepare_new_session, session_cwd, provider, model, home_yolo,
+        )
+        return await asyncio.to_thread(
+            self._compose,
+            cwd=session_cwd,
+            max_turns=self._max_turns,
+            config=config,
+            provider=config.provider,
+            model=config.model,
+            project_context=context,
+            skill_catalog=skill_catalog,
+            agent_catalog=agent_catalog,
+            project_id=project.project_id if project is not None else None,
+            project_discovery=discovery,
+        )
+
+    async def _open_and_compose(
+        self, session_id: str, session_cwd: Path, budget_limits: BudgetLimits | None,
+    ) -> RuntimeComposition:
+        opened = await asyncio.to_thread(self.manager.open, session_id)
+        try:
+            if budget_limits is not None:
+                # Check before composition repairs interrupted children or schedules recovery.
+                store = opened.store
+                candidate = SessionTreeBudget(self.home, session_id, store.execution_lease.epoch)
+                current = await candidate.snapshot()
+                if current is None:
+                    if await asyncio.to_thread(self._budget_recovery_busy, store):
+                        raise BudgetEnableBusy("session tree is not idle")
+                elif (stored := BudgetLimits.from_counters(current.limits)) != budget_limits:
+                    raise BudgetConflict(stored)
+        except BaseException:
+            await asyncio.to_thread(opened.store.close)
+            raise
+        return await self._compose_opened(opened, session_cwd)
+
+    async def _compose_opened(
+        self, opened: OpenedSession, session_cwd: Path, *, prepared_config: ResolvedConfig | None = None,
+    ) -> RuntimeComposition:
+        try:
+            prepare = self._prepare_resumed_session
+            if prepared_config is not None:
+                prepare = partial(prepare, prepared_config=prepared_config)
+            config, resumed_prompt, discovery = await asyncio.to_thread(prepare, opened, session_cwd)
+            return await asyncio.to_thread(
+                self._compose,
+                cwd=session_cwd,
+                max_turns=self._max_turns,
+                config=config,
+                provider=opened.metadata.provider,
+                model=opened.metadata.model,
+                project_context=resumed_prompt.context,
+                skill_catalog=resumed_prompt.skill_catalog,
+                agent_catalog=resumed_prompt.agent_catalog,
+                opened=opened,
+                project_id=opened.metadata.project_id,
+                project_discovery=discovery,
+            )
+        except BaseException:
+            await asyncio.to_thread(opened.store.close)
+            raise
+
+    async def _await_setup(
+        self, call: Coroutine[Any, Any, RuntimeComposition], *, owned_opened: OpenedSession | None = None,
+    ) -> RuntimeComposition:
         try:
             setup_task = asyncio.create_task(call)
         except BaseException:
             call.close()
-            if pinned is not None:
-                await run_must_complete_thread_call(pinned.store.close)
+            if owned_opened is not None:
+                await run_must_complete_thread_call(owned_opened.store.close)
             raise
         try:
             return await asyncio.shield(setup_task)
