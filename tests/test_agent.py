@@ -3926,7 +3926,6 @@ async def test_close_cancels_adopted_grandchild_after_child_publication(
 ) -> None:
     backend = FinishGateBackend("handoff", background_child=True)
     # This test exercises cancel-on-close before the recovery epoch.
-    tmp_path.mkdir(exist_ok=True)
     (tmp_path / "storage-format.json").write_text('{"writer_epoch":12}\n')
     store = ConversationStore(tmp_path / "sessions")
     loop = AgentLoop(backend, store, max_turns=1, skill_catalog=SkillCatalog.empty())

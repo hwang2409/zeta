@@ -230,7 +230,9 @@ async def refresh_after_stop(home: Home) -> dict[str, object]:
 async def aliased_adapters(home: Home) -> dict[str, object]:
     alias = home.path.parent.parent / "alias"
     alias.symlink_to(home.path.parent, target_is_directory=True)
-    other = await asyncio.to_thread(home.homes.open, alias / home.path.name)
+    with pytest.raises(ValueError, match="parent_unsafe"):
+        await asyncio.to_thread(home.homes.open, alias / home.path.name)
+    other = await asyncio.to_thread(home.homes.open, home.path)
     first = asyncio.create_task(own_client(home, home.adapter(), force=True))
     await home.next_exchange()
     second = asyncio.create_task(own_client(home, home.adapter(other), force=True))

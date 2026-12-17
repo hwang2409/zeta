@@ -567,6 +567,9 @@ def test_tui_real_render_refuses_owned_session(tmp_path: Path) -> None:
     session_id = _created_session(home, tmp_path)
     script = (
         "from zeta.cli.main import main; "
+        "from zeta.tui import stderr_capture; "
+        "stderr_capture.sys_isatty = lambda: True; "
+        "stderr_capture.start_capture = lambda _home: None; "
         f"raise SystemExit(main(['--provider', 'codex', '--resume', '{session_id}']))"
     )
     env = os.environ | {"ZETA_HOME": str(home)}

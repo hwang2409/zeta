@@ -185,6 +185,7 @@ def test_agent_snapshot_restores_the_same_set() -> None:
 
 def test_session_metadata_restores_agent_snapshot(tmp_path: Path) -> None:
     home = tmp_path / "home"
+    home.mkdir(mode=0o700)
     _write_agent(home / "agents" / "custom.md", "custom", "custom", "body", "requires_cwd: true\n")
     catalog = discover_session_agents(home=home)
     opened = SessionManager(home).create(
@@ -280,7 +281,8 @@ async def test_model_selected_child_resolves_ollama_endpoint_centrally(
     (home / "settings.toml").write_text(
         'ollama_base_url = "http://settings.example"\n', encoding="utf-8"
     )
-    (project / ".zeta").mkdir(parents=True)
+    project.mkdir(mode=0o700)
+    (project / ".zeta").mkdir()
     (project / ".zeta" / "settings.toml").write_text(
         'ollama_base_url = "http://project.example"\n', encoding="utf-8"
     )

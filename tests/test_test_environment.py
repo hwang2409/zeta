@@ -657,6 +657,7 @@ def test_teardown_guard_rejects_stripped_home_child(
     tmp_path: Path, watch_home
 ) -> None:
     live_home = tmp_path / "home" / ".zeta"
+    live_home.parent.mkdir(mode=0o700, exist_ok=True)
     live_home_write_guard = watch_home(live_home)
     child_env = os.environ.copy()
     child_env.pop("ZETA_HOME")

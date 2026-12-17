@@ -603,7 +603,7 @@ def test_ephemeral_cleanup_when_create_app_raises(
 
     home = tmp_path / "zeta-home"
     fake_tmp = tmp_path / "tmp"
-    fake_tmp.mkdir()
+    fake_tmp.mkdir(mode=0o700)
     monkeypatch.setenv("ZETA_HOME", str(home))
     monkeypatch.setenv("TMPDIR", str(fake_tmp))
     monkeypatch.chdir(tmp_path)

@@ -149,7 +149,7 @@ async def test_permissions_shows_effective_policy_without_changing_it(
 async def test_permissions_tracks_always_scope_and_session_lifetime(
     tmp_path: Path,
 ) -> None:
-    (tmp_path / "home").mkdir()
+    (tmp_path / "home").mkdir(mode=0o700)
     store = ConversationStore(tmp_path / "sessions", cwd=tmp_path)
     policy = ApprovalPolicy(store=store, always_ask={"bash(git push*)"})
     backend = FakeBackend([])

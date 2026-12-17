@@ -118,6 +118,8 @@ async def _resume_tui(tmp_path, monkeypatch, session_id) -> tuple[bool, str]:
     """Open the session the way `zeta --resume <id>` builds its app; return whether it opened and what it printed."""
     printed = []
     monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("zeta.tui.stderr_capture.sys_isatty", lambda: True)
+    monkeypatch.setattr("zeta.tui.stderr_capture.start_capture", lambda _home: None)
     args = build_parser().parse_args(["--provider", "codex", "--resume", session_id])
     app = await asyncio.to_thread(create_tui_app, args, printed.append, lambda exc: False)
     if app is not None:

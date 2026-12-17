@@ -126,6 +126,7 @@ def _install_ssh_shim(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def _session(home: Path, repo: Path):
+    home.mkdir(mode=0o700, exist_ok=True)
     projects = ProjectRegistry(home / "projects")
     project = projects.create_project("test", "test", str(repo))
     projects.update_memory(project.project_id, {"brief.md": "shared\n"})
@@ -674,7 +675,7 @@ def test_ssh_transport_uses_configured_alias_and_atomic_remote_home(
     )
     shim.chmod(0o755)
     monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ['PATH']}")
-    local.mkdir()
+    local.mkdir(mode=0o700)
     (local / "settings.toml").write_text(
         f'[remotes]\ncloud = "ssh://fake{remote}"\n', encoding="utf-8"
     )
@@ -942,7 +943,7 @@ def _ssh_session(home: Path, *, parent: str | None = None) -> str:
 
 
 def _set_remote_epoch(remote: Path, epoch: int) -> None:
-    remote.mkdir(parents=True, exist_ok=True)
+    remote.mkdir(mode=0o700, exist_ok=True)
     (remote / "storage-format.json").write_text(
         f'{{"writer_epoch":{epoch}}}\n', encoding="utf-8"
     )
@@ -2350,7 +2351,9 @@ def test_remote_first_open_ships_the_local_bootstrap_owner() -> None:
         assert rest.count(repr(storage_format._LOCK)) == 1, f"{name} opens the lock twice"
         for line in rest.splitlines():
             if "_MANIFEST" in line or storage_format._MANIFEST in line:
-                assert line.startswith("_MANIFEST = ") or "read_text()" in line, (
+                assert line.startswith("_MANIFEST = ") or line.strip() == (
+                    "with os.fdopen(os.open(_MANIFEST, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=home_fd)) as stream:"
+                ), (
                     f"{name} touches the manifest outside the owner: {line.strip()}"
                 )
     rest = ssh_module._REMOTE_WRITER_EPOCH
@@ -3268,7 +3271,7 @@ def test_ssh_machine_id_script_concurrent_agree(
 ) -> None:
     _install_ssh_shim(tmp_path, monkeypatch)
     remote = tmp_path / "remote"
-    remote.mkdir()
+    remote.mkdir(mode=0o700)
     (remote / ".machine-id").write_text("corrupt\n", encoding="ascii")
     identity_script = ssh_module._IDENTITY_SCRIPT
     invalid_check = next(
@@ -3337,7 +3340,7 @@ def test_machine_id_existing_file_permissions_repaired(
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
 
     remote = tmp_path / "remote"
-    remote.mkdir()
+    remote.mkdir(mode=0o700)
     remote_id = remote / ".machine-id"
     remote_id.write_text(path.read_text(encoding="ascii"), encoding="ascii")
     remote_id.chmod(0o644)
@@ -3462,8 +3465,8 @@ def test_remote_sync_import_creates_versioned_entry(tmp_path: Path) -> None:
 def test_sync_refuses_equal_local_and_remote_machine_id(tmp_path: Path) -> None:
     local = tmp_path / "local"
     remote = tmp_path / "remote"
-    local.mkdir()
-    remote.mkdir()
+    local.mkdir(mode=0o700)
+    remote.mkdir(mode=0o700)
     machine_id = "0123456789abcdef0123456789abcdef\n"
     (local / ".machine-id").write_text(machine_id, encoding="ascii")
     (remote / ".machine-id").write_text(machine_id, encoding="ascii")

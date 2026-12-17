@@ -153,6 +153,7 @@ def test_registry_lock_timeout_closes_its_descriptor(
 
 
 def _make_registry(home: Path) -> tuple[Path, Path]:
+    home.mkdir(mode=0o700, exist_ok=True)
     linked = home / "linked-project"
     linked.mkdir(parents=True)
     project = ProjectRegistry(home / "projects").create_project("linked", "git", linked)
@@ -930,12 +931,13 @@ def test_session_manager_construction_does_not_open_registry(
 ) -> None:
     home = initialize_storage_home(tmp_path / "home")
     registry_root = home / "projects"
-    registry_root.mkdir(parents=True)
+    home.mkdir(mode=0o700)
+    registry_root.mkdir()
     opened: list[object] = []
     original_open = os.open
 
     def count_open(path: object, *args: object, **kwargs: object) -> int:
-        if path == registry_root or kwargs.get("dir_fd") is not None:
+        if path == registry_root or path == registry_root.name:
             opened.append(path)
         return original_open(path, *args, **kwargs)
 

@@ -252,12 +252,14 @@ async def _new_session(
             controller.runtime.prepare_session, cwd, provider, initial_model
         )
         if isinstance(preflight, NeedsSetup):
-            descriptor = {
-                "home_unsafe": ErrorDescriptor.HOME_UNSAFE,
-                "settings_malformed": ErrorDescriptor.SETTINGS_MALFORMED,
-                "settings_unsafe": ErrorDescriptor.SETTINGS_UNSAFE,
-            }.get(preflight.reason, ErrorDescriptor.SETUP_REQUIRED)
-            raise ProtocolError(descriptor, descriptor.meaning, setup_data(preflight, serve=True))
+            recovery = setup_data(preflight, serve=True)
+            if preflight.reason == "home_unsafe":
+                raise ProtocolError(ErrorDescriptor.HOME_UNSAFE, ErrorDescriptor.HOME_UNSAFE.meaning, recovery)
+            if preflight.reason == "settings_malformed":
+                raise ProtocolError(ErrorDescriptor.SETTINGS_MALFORMED, ErrorDescriptor.SETTINGS_MALFORMED.meaning, recovery)
+            if preflight.reason == "settings_unsafe":
+                raise ProtocolError(ErrorDescriptor.SETTINGS_UNSAFE, ErrorDescriptor.SETTINGS_UNSAFE.meaning, recovery)
+            raise ProtocolError(ErrorDescriptor.SETUP_REQUIRED, ErrorDescriptor.SETUP_REQUIRED.meaning, recovery)
         async with _session_swap(self, "session_park" in self.features, controller) as (incoming, leaving):
             try:
                 home_settings = await self.server.refresh_home_settings()

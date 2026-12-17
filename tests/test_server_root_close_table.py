@@ -187,6 +187,7 @@ async def refresh_publish(root: Root, monkeypatch: pytest.MonkeyPatch) -> dict[s
     homes = root.server._account_homes
     assert isinstance(homes, AccountHomes)
     path = root.server.home / "account" / "home"
+    path.parent.mkdir(mode=0o700)
     await asyncio.to_thread(initialize_storage_home, path)
     home = Home(path, homes, await asyncio.to_thread(homes.open, path), asyncio.get_running_loop())
     await asyncio.to_thread(home.adapter().save, OAuthTokens("old-access", "old-refresh", 1))

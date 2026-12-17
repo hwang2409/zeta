@@ -1548,6 +1548,18 @@ STRUCTURED_ERROR_FIXTURES = (
         b'{"jsonrpc":"2.0","id":7,"error":{"code":-32009,"message":"another zeta process is writing settings.toml","data":{"code":"settings_busy","retryable":true}}}\n',
     ),
     (
+        ErrorDescriptor.SETUP_REQUIRED,
+        "session setup is required before a session can be created",
+        None,
+        b'{"jsonrpc":"2.0","id":7,"error":{"code":-32005,"message":"session setup is required before a session can be created","data":{"code":"setup_required"}}}\n',
+    ),
+    (
+        ErrorDescriptor.HOME_UNSAFE,
+        "the zeta or account home is unsafe",
+        None,
+        b'{"jsonrpc":"2.0","id":7,"error":{"code":-32000,"message":"the zeta or account home is unsafe","data":{"code":"home_unsafe"}}}\n',
+    ),
+    (
         ErrorDescriptor.SETTINGS_MALFORMED,
         "settings.toml does not parse or validate",
         None,
@@ -1668,7 +1680,7 @@ async def test_session_settings_telemetry_is_negotiated_on_every_reply(
     tmp_path: Path, configured: bool, negotiated: bool, telemetry: dict | None
 ) -> None:
     if configured:
-        (tmp_path / "home").mkdir()
+        (tmp_path / "home").mkdir(mode=0o700)
         # nothing listens here, and slice 1 records no span, so the exporter stays healthy
         (tmp_path / "home" / "settings.toml").write_text(
             '[otel]\nendpoint = "http://127.0.0.1:9/v1/traces"\n'

@@ -13,7 +13,7 @@ from typing import Any, Literal
 
 from ..accounts import AccountId, account_provider, api_key_mode
 from ..accounts.home import AccountHome, AccountHomes
-from ..config.settings import load_settings, resolve_approval_default
+from ..config.settings import SettingsError, load_settings, resolve_approval_default
 from ..config.settings import resolve as resolve_settings
 from ..core.approval import ApprovalPolicy
 from ..core.project_context import (
@@ -249,6 +249,8 @@ class ServerRuntime:
         self._max_turns = max_turns
         # Keep the hello guarantee true for sessions created after an on-disk edit.
         self.enforce_approvals = load_settings(home=self.home).settings.enforce_approvals
+        if self.enforce_approvals and cli_yolo is not None:
+            raise SettingsError("--yolo and --no-yolo cannot override enforce_approvals")
         self._test_scripted_provider = os.environ.get(TEST_SCRIPTED_PROVIDER_ENV) == "1"
         self.backend_factory = backend_factory
         self.manager = SessionManager(self.home, owner_surface="serve")
