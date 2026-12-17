@@ -3,6 +3,7 @@ busy session instead of refusing, and the parked session closes once idle."""
 from __future__ import annotations
 
 import asyncio
+import shlex
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -236,6 +237,11 @@ async def test_parked_approval_is_read_from_join_after_resume(tmp_path: Path, mo
             setup.setenv("ZETA_ACCOUNT_HOME", str(unsafe))
             refused = await client.error("new_session", {"provider": "codex"})
         assert refused["data"]["code"] == "home_unsafe"
+        # The reason reaches serve without the path, which stays in the bounded inspection command.
+        assert refused["data"]["evidence"] == {
+            "home_role": "account", "component_index": len(unsafe.parts) - 1, "reason": "mode 0755, must be 0700",
+        }
+        assert refused["data"]["recovery_commands"] == [f"ls -ldn -- {shlex.quote(str(unsafe))}"]
         assert (await client.call("status"))["session"]["session_id"] == a
         assert (await server.controllers.attached().control.pending_approvals())[0]["request_id"] == request_id
         assert server.parking.get(a) is None

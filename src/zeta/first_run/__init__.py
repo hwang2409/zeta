@@ -82,6 +82,8 @@ class HomeEvidence:
     home_role: HomeRole
     kind: UnsafeKind
     component_index: int
+    component: Path
+    reason: str
     command: str | None
 
 
@@ -211,11 +213,13 @@ def _unsafe(role: HomeRole, exc: UnsafeDirectory) -> NeedsSetup:
     path = str(exc.component)
     command = f"ls {flag} -- {shlex.quote(path)}" if path.isprintable() and path.startswith("/") else None
     if command is not None and len(json.dumps({
-        "home_role": role, "kind": exc.kind, "component_index": exc.component_index,
+        "home_role": role, "kind": exc.kind, "component_index": exc.component_index, "reason": exc.reason,
         "action": action, "recovery_commands": [command],
     })) > 512:
         command = None
-    return NeedsSetup("home_unsafe", action=action, home=HomeEvidence(role, exc.kind, exc.component_index, command))
+    return NeedsSetup("home_unsafe", action=action, home=HomeEvidence(
+        role, exc.kind, exc.component_index, exc.component, exc.reason, command,
+    ))
 
 
 def _check_accounts(home: Path, provider: AccountProvider | None) -> NeedsSetup | None:

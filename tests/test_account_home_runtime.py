@@ -53,7 +53,7 @@ async def test_account_home_identity(
     )
     try:
         if alias == "ancestor":
-            with pytest.raises(UnsafeDirectory, match="parent_unsafe"):
+            with pytest.raises(UnsafeDirectory, match=r"\(symlink\): .*/link: symlink owned by uid"):
                 await asyncio.to_thread(runtime.sibling()._build_backend, "codex", None, alternate, account=account)
             return
         second, _ = await asyncio.to_thread(

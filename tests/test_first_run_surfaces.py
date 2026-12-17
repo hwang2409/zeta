@@ -6,6 +6,7 @@ import asyncio
 import fcntl
 import json
 import os
+import shlex
 import signal
 import struct
 import subprocess
@@ -367,6 +368,10 @@ async def test_integrity_refusals_render_across_surfaces(tmp_path, monkeypatch, 
             assert payload["evidence"]["home_role"] == "account"
             flag = "-lde" if kind == "darwin_acl" else "-ldn"
             assert payload["recovery_commands"][0].startswith(f"ls {flag} -- ")
+            # Local text names the refused component and why; serve carries only the reason.
+            component = shlex.split(payload["recovery_commands"][0])[-1]
+            assert f"{component}: {payload['evidence']['reason']}" in text.stderr
+            assert f"{component}: {payload['evidence']['reason']}" in json.loads(wire.stdout)["message"]
         assert not list((tmp_path / "home" / "sessions").glob("*/meta.json"))
     finally:
         await contract.close()
