@@ -429,7 +429,7 @@ ERROR_DATA_FIELDS: dict[str, tuple[dict[str, object], dict[str, object]]] = {
     }),
     "HOME_UNSAFE": ({**_SETUP_COMMON, "reason": {"const": "home_unsafe"},
         "kind": _enum("symlink", "not_directory", "wrong_owner", "unsafe_mode", "darwin_acl", "missing_parent", "parent_unsafe"),
-        "evidence": _object({"home_role": _enum("zeta", "account"), "component_index": _NONNEGATIVE}),
+        "evidence": _object({"home_role": _enum("zeta", "account"), "component_index": _NONNEGATIVE, "reason": STRING}),
         "action": _COMMAND, "recovery_commands": {"type": "array", "maxItems": 1, "items": _COMMAND},
     }, {}),
     "SETTINGS_MALFORMED": ({}, {**_SETUP_COMMON, "reason": {"const": "settings_malformed"}, "action": _COMMAND}),

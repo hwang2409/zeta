@@ -2685,11 +2685,15 @@
                   "zeta",
                   "account"
                 ]
+              },
+              "reason": {
+                "type": "string"
               }
             },
             "required": [
               "component_index",
-              "home_role"
+              "home_role",
+              "reason"
             ],
             "type": "object"
           },

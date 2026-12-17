@@ -33,7 +33,7 @@ class SetupData(TypedDict):
     recoveries_truncated: bool
     retryable: Literal[False]
     kind: NotRequired[UnsafeKind]
-    evidence: NotRequired[list[str] | dict[str, HomeRole | int]]
+    evidence: NotRequired[list[str] | dict[str, HomeRole | int | str]]
     action: NotRequired[str]
     recovery_commands: NotRequired[list[str]]
     registry_state: NotRequired[RegistryState]
@@ -56,8 +56,9 @@ _DESCRIPTIONS: dict[SetupReason, str] = {
 
 def message(outcome: NeedsSetup) -> str:
     text = _DESCRIPTIONS[outcome.reason]
-    if outcome.home is not None:
-        text += f" ({outcome.home.home_role}: {outcome.home.kind})"
+    if (home := outcome.home) is not None:
+        # The path itself stays local; serve carries it only inside the bounded inspection command.
+        text += f" ({home.home_role}: {home.kind}): {home.component}: {home.reason}"
     return text
 
 
@@ -89,8 +90,9 @@ def data(outcome: NeedsSetup, *, serve: bool = False) -> SetupData:
     if outcome.action is not None:
         result["action"] = outcome.action
     if (home := outcome.home) is not None:
-        result.update(kind=home.kind, evidence={"home_role": home.home_role, "component_index": home.component_index},
-                      recovery_commands=[home.command] if home.command is not None else [])
+        result.update(kind=home.kind, evidence={
+            "home_role": home.home_role, "component_index": home.component_index, "reason": home.reason,
+        }, recovery_commands=[home.command] if home.command is not None else [])
     if (registry := outcome.registry) is not None:
         result.update(registry_state=registry.registry_state, evidence=list(registry.directories),
                       evidence_truncated=registry.evidence_truncated)

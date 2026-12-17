@@ -1587,8 +1587,8 @@ STRUCTURED_ERROR_FIXTURES = (
     (
         ErrorDescriptor.HOME_UNSAFE,
         "the zeta or account home is unsafe",
-        {'reason': 'home_unsafe', 'action': 'relocate the home', 'kind': 'symlink', 'evidence': {'home_role': 'zeta', 'component_index': 1}, 'recovery_commands': [], 'provider': None, 'accounts': [], 'accounts_truncated': False, 'recoveries': [], 'recoveries_truncated': False, 'retryable': False},
-        b'{"jsonrpc":"2.0","id":7,"error":{"code":-32000,"message":"the zeta or account home is unsafe","data":{"code":"home_unsafe","reason":"home_unsafe","action":"relocate the home","kind":"symlink","evidence":{"home_role":"zeta","component_index":1},"recovery_commands":[],"provider":null,"accounts":[],"accounts_truncated":false,"recoveries":[],"recoveries_truncated":false,"retryable":false}}}\n',
+        {'reason': 'home_unsafe', 'action': 'relocate the home', 'kind': 'symlink', 'evidence': {'home_role': 'zeta', 'component_index': 1, 'reason': 'is a symlink; zeta never follows the home itself'}, 'recovery_commands': [], 'provider': None, 'accounts': [], 'accounts_truncated': False, 'recoveries': [], 'recoveries_truncated': False, 'retryable': False},
+        b'{"jsonrpc":"2.0","id":7,"error":{"code":-32000,"message":"the zeta or account home is unsafe","data":{"code":"home_unsafe","reason":"home_unsafe","action":"relocate the home","kind":"symlink","evidence":{"home_role":"zeta","component_index":1,"reason":"is a symlink; zeta never follows the home itself"},"recovery_commands":[],"provider":null,"accounts":[],"accounts_truncated":false,"recoveries":[],"recoveries_truncated":false,"retryable":false}}}\n',
     ),
     (
         ErrorDescriptor.SETTINGS_MALFORMED,

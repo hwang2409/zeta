@@ -874,8 +874,12 @@ parked sessions unchanged. This check does not replace resume or in-turn
 - `-32005` / `setup_required` means configuration or account setup is needed.
   `data.reason` is `provider_missing`, `login_required`, `account_default_missing`,
   `account_unavailable`, `account_registry_conflict`, or `account_registry_corrupt`.
-- `-32000` / `home_unsafe` reports `kind`, `evidence` (`home_role` and
-  `component_index`), `action`, and at most one non-mutating inspection command.
+- `-32000` / `home_unsafe` reports `kind`, `evidence` (`home_role`,
+  `component_index`, and a path-free `reason` such as `mode 0755, must be 0700`),
+  `action`, and at most one non-mutating inspection command, which is the only
+  place the refused path appears. A root-owned ancestor symlink, such as `/tmp` on macOS or
+  `/home` on Fedora Silverblue, is followed; the home itself and any other symlink
+  are refused with `kind: "symlink"`.
   `settings_malformed` and `settings_unsafe` keep their existing descriptors.
 
 The error data includes `provider` (nullable), `retryable: false`, `accounts`
