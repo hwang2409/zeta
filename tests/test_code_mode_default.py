@@ -33,7 +33,7 @@ def _tool_names(registry) -> tuple[set[str], set[str]]:
 async def _serve(tmp_path, settings: str):
     from zeta.server import ZetaServer
 
-    tmp_path.mkdir(exist_ok=True)
+    tmp_path.mkdir(mode=0o700, exist_ok=True)
     (tmp_path / "settings.toml").write_text("[memory]\nenabled = false\n" + settings)
     server = ZetaServer(home=tmp_path, port=0, provider="codex",
                         backend_factory=lambda provider, model, home: (FakeBackend([]), model or "offline"))
