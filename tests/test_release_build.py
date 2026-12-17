@@ -217,6 +217,7 @@ sdist = {{url = "https://unreachable.invalid/{sdist.name}", hash = "sha256:{sdis
                 texts, program = validate_bundle(path, component, **kwargs)
                 return texts, uv_program if component == "uv" else program
 
+            # test-contract: seam replace only the authenticated uv executable at the runtime seam.
             monkeypatch.setattr(release, "_bundle", bundle)
         thread = threading.Thread(target=server.serve_forever)
         thread.start()

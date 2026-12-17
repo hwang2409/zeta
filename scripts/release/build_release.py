@@ -412,6 +412,22 @@ def _sdist_wheels(config, source, work, env):
     return built
 
 
+def _ustar_wheel_name(filename, target):
+    """Keep the pinned wheel bytes, narrowing an overlong compressed tag if necessary."""
+    if len(filename.encode()) <= 100:
+        return filename
+    _, _, _, tags = parse_wheel_filename(filename)
+    prefix, *_ = filename[:-4].rsplit("-", 3)
+    allowed = set(cpython_tags((3, 14), ["cp314"], target.platforms()))
+    allowed.update(compatible_tags((3, 14), "cp314", target.platforms()))
+    # This tag was already required to be in the wheel's verified WHEEL metadata.
+    for tag in sorted(tags & allowed, key=lambda tag: (len(str(tag)), str(tag))):
+        name = f"{prefix}-{tag}.whl"
+        if len(name.encode()) <= 100:
+            return name
+    raise BuildError(f"no USTAR-compatible wheel basename: {filename}")
+
+
 def _locked_wheels(config, target, source, payload, zeta, sdists, licenses, env):
     text = _run(env, source, "uv", "--no-config", "export", "--frozen", "--no-dev", "--no-emit-project",
                 "--no-header", "--no-annotate", "--python", config.python_version)
@@ -440,6 +456,11 @@ def _locked_wheels(config, target, source, payload, zeta, sdists, licenses, env)
                                                        or _digest(path) not in binary_pins[name][1]):
             raise BuildError(f"unexpected, duplicate or unpinned wheel: {path.name}")
         found[name] = version
+        shortened = wheels / _ustar_wheel_name(path.name, target)
+        if shortened != path:
+            if shortened.exists():
+                raise BuildError(f"wheel basename collision: {shortened.name}")
+            path.rename(shortened)
     if missing := binary_pins.keys() - found.keys():
         raise BuildError(f"missing wheels for {target.name}: {', '.join(sorted(missing))}")
     source_licenses = {f"source/{path.name}": path.read_bytes() for path in source.iterdir()
@@ -512,7 +533,10 @@ def _archive(out, payload, release_id, commit, target, bootstraps):
     archive_path = out / f"zeta-{release_id}-{target.name}.tar.gz"
     with tarfile.open(archive_path, "x:gz", format=tarfile.USTAR_FORMAT) as archive:
         for name in [*sorted(dirs), MANIFEST, *files]:
-            archive.add(payload / name, arcname=name, recursive=False)
+            try:
+                archive.add(payload / name, arcname=name, recursive=False)
+            except ValueError as exc:
+                raise BuildError(f"{target.name}: cannot encode USTAR member {name}: {exc}") from exc
     return {
         "tuple": target.name, "manifest_path": MANIFEST,
         "manifest_sha256": hashlib.sha256(manifest_bytes).hexdigest(),
