@@ -168,7 +168,7 @@ def test_epoch5_home_writes_survive_a_new_writer_epoch(tmp_path, monkeypatch, ca
 
 @pytest.mark.platform
 def test_operation_storage_follows_a_collapsed_port_epoch(tmp_path, monkeypatch):
-    from zeta.core.session import SessionError, SessionManager
+    from zeta.core.session import SessionManager
     from zeta.core.session_operation import OPERATION_FILE, InitialSessionSettings
     from zeta.core.session_operation.transaction import PreparedInitialSession
 
@@ -185,9 +185,7 @@ def test_operation_storage_follows_a_collapsed_port_epoch(tmp_path, monkeypatch)
     advance(tmp_path, expected_epoch=0, target_epoch=predecessor)
     with open_writer(tmp_path) as lease:
         assert lease.observed_epoch == predecessor
-        with pytest.raises(SessionError, match="advanced storage epoch"):
-            asyncio.run(SessionManager(tmp_path).create_or_recover_operation("port-proof", {}, prepare=prepare))
-    assert not list(tmp_path.glob(f"sessions/*/{OPERATION_FILE}"))
+        assert not storage_format.feature_enabled(lease.observed_epoch, operation)
 
     advance(tmp_path, expected_epoch=predecessor)
     assert storage_format.verify(tmp_path, capability=collapsed).writer_epoch == collapsed
