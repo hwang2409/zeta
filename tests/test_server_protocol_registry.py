@@ -1550,14 +1550,14 @@ STRUCTURED_ERROR_FIXTURES = (
     (
         ErrorDescriptor.SETUP_REQUIRED,
         "session setup is required before a session can be created",
-        None,
-        b'{"jsonrpc":"2.0","id":7,"error":{"code":-32005,"message":"session setup is required before a session can be created","data":{"code":"setup_required"}}}\n',
+        {'reason': 'provider_missing', 'provider': None, 'accounts': [], 'accounts_truncated': False, 'recoveries': [], 'recoveries_truncated': False, 'retryable': False},
+        b'{"jsonrpc":"2.0","id":7,"error":{"code":-32005,"message":"session setup is required before a session can be created","data":{"code":"setup_required","reason":"provider_missing","provider":null,"accounts":[],"accounts_truncated":false,"recoveries":[],"recoveries_truncated":false,"retryable":false}}}\n',
     ),
     (
         ErrorDescriptor.HOME_UNSAFE,
         "the zeta or account home is unsafe",
-        None,
-        b'{"jsonrpc":"2.0","id":7,"error":{"code":-32000,"message":"the zeta or account home is unsafe","data":{"code":"home_unsafe"}}}\n',
+        {'reason': 'home_unsafe', 'action': 'relocate the home', 'kind': 'symlink', 'evidence': {'home_role': 'zeta', 'component_index': 1}, 'recovery_commands': [], 'provider': None, 'accounts': [], 'accounts_truncated': False, 'recoveries': [], 'recoveries_truncated': False, 'retryable': False},
+        b'{"jsonrpc":"2.0","id":7,"error":{"code":-32000,"message":"the zeta or account home is unsafe","data":{"code":"home_unsafe","reason":"home_unsafe","action":"relocate the home","kind":"symlink","evidence":{"home_role":"zeta","component_index":1},"recovery_commands":[],"provider":null,"accounts":[],"accounts_truncated":false,"recoveries":[],"recoveries_truncated":false,"retryable":false}}}\n',
     ),
     (
         ErrorDescriptor.SETTINGS_MALFORMED,
