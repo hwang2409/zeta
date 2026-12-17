@@ -285,6 +285,7 @@ def _wait_tui(tui: Any, predicate: Any, timeout: float = 60) -> None:
 def drive_tui(tui: Any, stub: Any, prompts: tuple[str, ...]) -> dict:
     samples: dict[str, list] = {key: [] for key in SAMPLE_COUNTS}
     tui.box.composer.wait(tui, _wait_tui)
+    tui.clear_composer()  # A resumed session can restore a saved draft.
     for index, text in enumerate(prompts):
         os.write(tui.master, text.encode())
         require(tui.quiet(0.1, timeout=10) is not None, "composer not ready")
@@ -303,8 +304,7 @@ def drive_tui(tui: Any, stub: Any, prompts: tuple[str, ...]) -> dict:
         if index:
             samples["turn"].append([(stub.completions[index] - sent) / 1e6, load])
         require(tui.quiet(0.15, timeout=15) is not None, "turn did not settle")
-    # Ctrl-U clears the probe characters, Ctrl-D closes the real TUI and drains its exporter.
-    tui.clear_composer()
+    # Ctrl-D closes the real TUI and drains its exporter even with probe text in the buffer.
     os.write(tui.master, b"\x04")
     deadline = time.monotonic() + 30
     while tui.exit_code is None:
