@@ -20,7 +20,7 @@ from prompt_toolkit.output import DummyOutput
 from rich.cells import cell_len
 
 from tests.support.fake_backend import FakeBackend
-from tests.support.owned import await_or_fail
+from tests.support.owned import await_or_fail, hang_guard
 from tests.support.tui_render import render_full_screen
 from zeta.core.commands.slash_registry import SlashSurface
 from zeta.core.slash import create_slash_registry
@@ -447,14 +447,14 @@ async def test_telemetry_rejects_stale_result_across_view_change_and_round_trip(
     def blocking_detail(self, params, fits):
         if params.get("operation_id") == OP_2:
             entered.set()
-            assert release.wait(5), "test did not release blocked telemetry worker"
+            assert release.wait(hang_guard(10)), "test did not release blocked telemetry worker"
         return real_detail(self, params, fits)
 
     monkeypatch.setattr(reader.TelemetryDetailReader, "session_detail", blocking_detail)
     try:
         # Case A: root -> child while blocked; panel stays closed
         task = asyncio.create_task(app._slash_commands.dispatch_async(app, f"/telemetry {OP_2}"))
-        assert await asyncio.to_thread(entered.wait, 5)
+        assert await asyncio.to_thread(entered.wait, hang_guard(10))
         _enter_child_view(app, "child-a")
         release.set()
         result = await await_or_fail(task, what="stale child switch")
@@ -474,7 +474,7 @@ async def test_telemetry_rejects_stale_result_across_view_change_and_round_trip(
         release.clear()
         gen_before = app._telemetry_view_generation
         task2 = asyncio.create_task(app._slash_commands.dispatch_async(app, f"/telemetry {OP_2}"))
-        assert await asyncio.to_thread(entered.wait, 5)
+        assert await asyncio.to_thread(entered.wait, hang_guard(10))
         _enter_child_view(app, "child-b")
         _return_to_root(app)
         assert app._viewed_session_path() == app.loop.store.session_dir

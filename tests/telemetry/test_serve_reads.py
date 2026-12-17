@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from tests.support.owned import await_or_fail
+from tests.support.owned import await_or_fail, hang_guard
 from tests.support.serve_close import close_serve
 from tests.support.serve_contract import ServeContract
 from tests.support.server_client import read, request, send
@@ -339,7 +339,7 @@ async def test_a_slow_session_detail_read_does_not_block_the_event_loop(
 
     def slow_detail(self, params, fits):
         entered.set()
-        released.append(release.wait(5))
+        released.append(release.wait(hang_guard(10)))
         return real_detail(self, params, fits)
 
     monkeypatch.setattr(reader.TelemetryDetailReader, "session_detail", slow_detail)
@@ -353,7 +353,7 @@ async def test_a_slow_session_detail_read_does_not_block_the_event_loop(
         await request(observer_stream, observer, "hello", "hello",
                       {"protocol_version": "1.2", "role": "observer", "features": ["serve_observers", "ping"]})
         await send(reader_stream, writer, "slow-detail", "telemetry_session_detail", {"session_id": "a" * 32})
-        assert await asyncio.to_thread(entered.wait, 5), "slow session_detail read did not start"
+        assert await asyncio.to_thread(entered.wait, hang_guard(10)), "slow session_detail read did not start"
         await send(observer_stream, observer, "ping", "ping")
 
         pong = await read(observer_stream)
