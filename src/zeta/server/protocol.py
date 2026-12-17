@@ -295,6 +295,9 @@ class FeatureDescriptor(StrEnum):
     PROJECTS_MEMORY_V2 = "projects-memory-v2", ("projects",)
     ABORT_SCOPE = "abort_scope"
     NOTIFICATION_CONTEXT_V1 = "notification_context_v1"
+    NOTIFICATION_CONTEXT_TERMINAL_ASSOCIATION_V1 = (
+        "notification_context_terminal_association_v1", ("notification_context_v1",),
+    )
     SEND_HOST_CONTEXT = "send_host_context"
     DELIVERY_TOOL_POLICY_V1 = "delivery_tool_policy_v1"
     DELIVERY_ID = "delivery_id"
@@ -374,6 +377,7 @@ class _EventRoute:
     access: Access = Access.READ
     destination: Literal["session", "connection", "global"] = "session"
     legacy_observers: bool = False
+    excluded_features: tuple[str, ...] = ()
     # an optional field dropped unless the connection negotiated every named feature
     field_features: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
 
@@ -417,7 +421,12 @@ class EventDescriptor(StrEnum):
     TURN_END = "turn_end"
     SERVED_TURN_END = "served_turn_end"
     AGENT_END = "agent_end"
-    NOTIFICATION_CONTEXT_CLAIMED = "notification_context_claimed", _EventRoute(("notification_context_v1",))
+    NOTIFICATION_CONTEXT_CLAIMED = "notification_context_claimed", _EventRoute(
+        ("notification_context_v1",), excluded_features=("notification_context_terminal_association_v1",),
+    )
+    NOTIFICATION_CONTEXT_ASSOCIATED = "notification_context_associated", _EventRoute(
+        ("notification_context_terminal_association_v1",),
+    )
     DELIVERY_TOOL_POLICY_CHANGED = "delivery_tool_policy_changed", _EventRoute(("delivery_tool_policy_v1",))
     SESSION_TREE_BUDGET_CHANGED = "session_tree_budget_changed", _EventRoute(("session_tree_budget_v1",))
     ERROR = "error"
@@ -451,6 +460,7 @@ class EventDescriptor(StrEnum):
         member = str.__new__(cls, wire)
         member._value_ = wire
         member.features = frozenset(route.features)
+        member.excluded_features = frozenset(route.excluded_features)
         member.access = route.access
         member.destination = route.destination
         member.legacy_observers = route.legacy_observers
@@ -461,7 +471,7 @@ class EventDescriptor(StrEnum):
 
 
 if any(
-    not item.features.union(*item.field_features.values()) <= set(FEATURES)
+    not item.features.union(item.excluded_features, *item.field_features.values()) <= set(FEATURES)
     for item in EventDescriptor
 ):
     raise RuntimeError("event gates must name declared features")

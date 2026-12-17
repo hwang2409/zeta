@@ -50,7 +50,7 @@ from ..core.store._step_delivery import (
     TerminalSettlement,
     validate_delivery_input,
 )
-from ..core.store.notification_context import claimed_event
+from ..core.store.notification_context import association_event
 from ..protocol.types import (
     ErrorInfo,
     Message,
@@ -434,11 +434,11 @@ class StepDeliveryFlow:
         row_id, seq = staged.notification_source
         if row_id in self._announced_context_rows:
             return None
-        data = claimed_event(staged.notification_message)
+        data = association_event(staged.notification_message)
         if data is None:
             return None
         self._announced_context_rows.add(row_id)
-        return StreamEvent(StreamEventType.NOTIFICATION_CONTEXT_CLAIMED, data=data, row_seq=seq)
+        return StreamEvent(StreamEventType.NOTIFICATION_CONTEXT_ASSOCIATED, data=data, row_seq=seq)
 
     async def reserved_claim_tokens(self, claim: DeliveryClaim, schemas: Sequence[Mapping[str, Any]]) -> int:
         assembler = self._context_assembler

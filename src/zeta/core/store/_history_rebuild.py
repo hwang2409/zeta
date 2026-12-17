@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING
 
 from ...agent.receipt import encode_json
 from ...protocol.types import ToolCall
+from ...storage_format import StorageFeature, feature_enabled
 from ..checkpoints import ConversationEntry
 from ..transcript_recovery import recovery_status
 from . import _row_history
@@ -163,7 +164,7 @@ def _read_stable_page(
     attempts = _HISTORY_PAGE_ATTEMPTS if "end" in request else 1
     for attempt in range(attempts):
         try:
-            if not ready(store):
+            if not store._read_only and not ready(store):
                 return None
             facts = store._history_index_facts()
             page = read(request, facts)
@@ -536,12 +537,15 @@ class HistoryPageStoreMixin:
         index = self._history_index
         if self._closed:
             return None
-        if index is None or (self._read_only and not index.available):
+        if index is None:
             return None
+        association = feature_enabled(
+            self._storage_lease.observed_epoch, StorageFeature.NOTIFICATION_CONTEXT_TERMINAL_ASSOCIATION,
+        ) and any(ref.type == "notification_context_registered" for ref in self._resident_rows.rows)
         page = _read_stable_page(
-            self, index, request, index.tui_page, history_index_ready
+            self, index, request, index.tui_page, join_history_index if association else history_index_ready,
         )
-        if page is None and not self._read_only:
+        if page is None and not self._read_only and not association:
             page = self._resident_tui_page(request)
         return (
             _row_history.overlay_resident_entries(self, page)
@@ -560,7 +564,7 @@ class HistoryPageStoreMixin:
         index = self._history_index
         if self._closed:
             return None
-        if index is None or (self._read_only and not index.available):
+        if index is None:
             return None
         page = _read_stable_page(
             self, index, request, index.page, join_history_index

@@ -608,6 +608,14 @@ class ConversationStore(
     def _validate_entry_payload(self, entry: ConversationEntry) -> object | None:
         try:
             payload = validate_conversation_entry(self, entry)
+            if entry.type == "notification_context_registered":
+                from .notification_context import NotificationContextRegistry
+
+                if entry.data["version"] == 2 and not feature_enabled(
+                    self._storage_lease.observed_epoch, StorageFeature.NOTIFICATION_CONTEXT_TERMINAL_ASSOCIATION,
+                ):
+                    raise ValueError("notification context v2 requires epoch 23")
+                NotificationContextRegistry(self).validate_registration_entry(entry)
             if isinstance(payload, Message):
                 from .notification_context import (
                     STAGED_CONTEXT,
