@@ -15,7 +15,7 @@ import sys
 import threading
 from collections.abc import Callable
 from concurrent.futures import Future
-from contextlib import ExitStack, closing
+from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass, field
 
 import pytest
@@ -57,6 +57,7 @@ class _Run:
     handles: dict[str, OperationHandle] = field(default_factory=dict)
     faults: list[tuple[FrameType, tuple[bytes, ...], object]] = field(default_factory=list)
     writer_tasks: list[Future[None]] = field(default_factory=list)
+    checks: list[Callable[[], None]] = field(default_factory=list)
 
     def operation(self, name: str) -> OperationHandle:
         handle = self.env.recorder.begin_operation(Operation(Kind.MODEL), socket_path=self.env.socket_path)
@@ -280,6 +281,105 @@ def _repeated_link(run: _Run) -> None:
     output.link_transcript(_entry(100))
 
 
+def _linked(run: _Run, attempts: list[str]) -> list[str]:
+    with closing(sqlite3.connect(database_path(run.env.home))) as db:
+        rows = db.execute("SELECT group_id FROM output_attempts WHERE transcript_ref IS NOT NULL").fetchall()
+    return sorted({group for group, in rows} & set(attempts))
+
+
+@contextmanager
+def _full_budget():
+    """Shrink the byte budget to exactly what is queued now, so it is really full."""
+    budget = attempt_output._QUEUED
+    capacity = budget._capacity
+    # test-contract: seam a full budget without queueing megabytes behind the gate.
+    budget._capacity = budget.queued
+    try:
+        yield
+    finally:
+        budget._capacity = capacity
+
+
+def _back_to_back_operations(run: _Run) -> None:
+    # More operations than the old 16-operation fact lane queue behind the writer.
+    for index in range(17):
+        handle = run.operation(f"burst-{index}")
+        handle.decision(_retry())
+        handle.finish(_success())
+
+
+def _back_to_back_outputs(run: _Run) -> None:
+    # A finished output waiting for the writer holds no live-output slot.
+    for index in range(17):
+        output = run.output(f"burst-{index}")
+        output.observe("accepted", f"reply {index}")
+        output.finish("success")
+
+
+def _back_to_back_links(run: _Run) -> None:
+    attempts = [f"linked-{index}" for index in range(5)]
+    for index, attempt in enumerate(attempts):
+        output = run.output(attempt)
+        output.observe("accepted", "reply")
+        output.finish("success")
+        output.link_transcript(_entry(200 + index))
+    run.checks.append(lambda: _assert_equal(_linked(run, attempts), attempts))
+
+
+def _back_to_back_receipts(run: _Run) -> None:
+    held = [run.output(f"held-{index}") for index in range(attempt_output.MAX_ACTIVE_OUTPUTS)]
+    for index in range(33):
+        refused = run.env.recorder.begin_attempt_output(f"refused-{index}", _facts(0), socket_path=run.env.socket_path)
+        assert not refused.admitted
+        refused.finish("success")
+    for output in held:
+        output.finish("success")
+
+
+def _budget_full_opening(run: _Run) -> None:
+    with _full_budget():
+        handle = run.operation("row")
+        handle.decision(_retry())  # disabled: never offered, never counted again
+        handle.finish(_success())
+
+
+def _budget_full_fact(run: _Run) -> None:
+    handle = run.operation("row")
+    with _full_budget():
+        handle.decision(_retry())
+    handle.finish(_success())
+
+
+def _budget_full_output(run: _Run) -> None:
+    with _full_budget():
+        output = run.output("row")
+        output.observe("accepted", "never queued")
+    output.finish("success")
+
+
+def _budget_full_link(run: _Run) -> None:
+    output = run.output("row")
+    output.observe("accepted", "reply")
+    output.finish("success")
+    with _full_budget():
+        output.link_transcript(_entry(100))
+    run.checks.append(lambda: _assert_equal(_linked(run, ["row"]), []))
+
+
+def _budget_full_receipt(run: _Run) -> None:
+    held = [run.output(f"held-{index}") for index in range(attempt_output.MAX_ACTIVE_OUTPUTS)]
+    with _full_budget():
+        refused = run.env.recorder.begin_attempt_output("refused", _facts(0), socket_path=run.env.socket_path)
+        assert not refused.admitted
+        refused.finish("success")
+    for output in held:
+        output.finish("success")
+
+
+def _assert_equal(actual: object, expected: object) -> None:
+    assert actual == expected, actual
+
+
 _OPEN, _DECISION, _TERMINAL, _LOSS = "open", "decision", "terminal", "loss"
 _BYSTANDER = [_OPEN, _DECISION, _TERMINAL]
 
@@ -318,6 +418,21 @@ _ROWS = [
                  id="duplicate-finish"),
     pytest.param([_double_discard], _expected(), {"row": [_OPEN, _DECISION]}, id="duplicate-discard"),
     pytest.param([_repeated_link], _expected([("success", None, 1)]), {}, id="duplicate-link-transcript"),
+    pytest.param([_back_to_back_operations], _expected(), {}, id="busy-writer-facts-no-loss"),
+    pytest.param([_back_to_back_outputs], _expected([("success", None, 17)]), {}, id="busy-writer-outputs-no-loss"),
+    pytest.param([_back_to_back_links], _expected([("success", None, 5)]), {}, id="busy-writer-links-no-loss"),
+    pytest.param([_back_to_back_receipts], _expected([("success", None, 16), ("success", "output_active_limit", 33)]),
+                 {}, id="busy-writer-receipts-no-loss"),
+    pytest.param([_budget_full_opening], _expected(counts={"queue_full": 1}), {"row": []},
+                 id="budget-full-refuses-opening-and-disables-operation"),
+    pytest.param([_budget_full_fact], _expected(counts={"queue_full": 1}), {"row": [_OPEN, _LOSS, _TERMINAL]},
+                 id="budget-full-refuses-one-fact"),
+    pytest.param([_budget_full_output], _expected([("success", "telemetry_queue_budget", 1)], {"queue_full": 1}), {},
+                 id="budget-full-refuses-output-record"),
+    pytest.param([_budget_full_link], _expected([("success", None, 1)], {"queue_full": 1}), {},
+                 id="budget-full-refuses-link"),
+    pytest.param([_budget_full_receipt], _expected([("success", None, 16)], {"queue_full": 1}), {},
+                 id="budget-full-refuses-receipt"),
 ]
 
 
@@ -376,9 +491,37 @@ def test_capture_admission_table(tmp_path, monkeypatch, steps, expected, operati
         loss = _capture_loss(env)
         assert loss == expected, repr(loss)
         assert drain_capture(0) is True
+        assert attempt_output._QUEUED.queued == 0, "every reserved byte was sent or dropped"
+        for check in run.checks:
+            check()
         for name, operation_id in run.operations.items():
             want = operations.get(name, _BYSTANDER)
             assert _fact_kinds(env.home, operation_id) == want, (name, _fact_kinds(env.home, operation_id))
+
+
+def test_back_to_back_operations_queue_behind_a_busy_writer_without_loss(tmp_path) -> None:
+    with _capture_env(tmp_path) as env:
+        (env.telemetry_dir / "home-id").write_text("a" * 32 + "\n")
+        # The ordered writer is still sending earlier work while seventeen short
+        # operations open and finish back to back (one turn offers about six).
+        gate = threading.Event()
+        busy = _WRITER.submit(gate.wait, hang_guard())
+        ids = []
+        try:
+            for _ in range(17):
+                handle = env.recorder.begin_operation(Operation(Kind.MODEL), socket_path=env.socket_path)
+                handle.decision(_retry())
+                handle.finish(_success())
+                ids.append(handle.operation_id)
+        finally:
+            gate.set()
+            busy.result(hang_guard())
+        assert drain_capture(hang_guard())
+        loss = _capture_loss(env)
+        with closing(sqlite3.connect(database_path(env.home))) as db:
+            stored = dict(db.execute("SELECT operation_id, COUNT(*) FROM fact_records GROUP BY operation_id"))
+        assert loss["capture_control_counts"] == {}, repr(loss)
+        assert [stored.get(op) for op in ids] == [3] * 17, stored
 
 
 def test_receiver_frees_link_admission_before_it_acknowledges(tmp_path, monkeypatch) -> None:

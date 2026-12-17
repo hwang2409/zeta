@@ -14,10 +14,11 @@ from pathlib import Path
 from uuid import uuid4
 
 from ..storage_format import release_later
-from .attempt_output import _FACTS, _birth, _dispatch_fact, _exchange
+from .attempt_output import _FACTS, _QUEUED, _birth, _dispatch_fact, _exchange
 from .capture_client import FrameType, encode_frame
 from .capture_sender import sender_for
 from .facts import (
+    MAX_RECORD_BYTES,
     MAX_RECORDS,
     Anchor,
     Batch,
@@ -40,8 +41,6 @@ from .facts import (
 from .owner import HomeOwner
 
 MAX_OPEN_FACT_HANDLES = 1024
-# Records one operation may have waiting for the writer; one fact-lane lease covers them.
-MAX_PENDING_FACTS = 16
 _OPEN = threading.BoundedSemaphore(MAX_OPEN_FACT_HANDLES)
 
 
@@ -163,16 +162,19 @@ class OperationHandle:
                     self._release()
 
     def _enqueue(self, item: Record | tuple[int, int, Callable[[], VersionFact]]) -> bool:
-        """Queue behind this operation's one writer task; called with the producer lock."""
-        if self._scheduled:
-            if len(self._pending) == MAX_PENDING_FACTS:
-                return False
-            self._pending.append(item)
-            return True
+        """Queue behind this operation's one writer task; called with the producer lock.
+
+        Each queued record reserves the record bound in the shared byte budget
+        until the writer has sent or dropped it; only a full budget refuses.
+        """
+        if not _QUEUED.reserve(MAX_RECORD_BYTES):
+            return False
         self._pending.append(item)
-        self._scheduled = _dispatch_fact(self._drain)
         if not self._scheduled:
-            self._pending.pop()
+            self._scheduled = _dispatch_fact(self._drain)
+            if not self._scheduled:
+                self._pending.pop()
+                _QUEUED.release(MAX_RECORD_BYTES)
         return self._scheduled
 
     def _drain(self) -> None:
@@ -194,12 +196,14 @@ class OperationHandle:
                 with self._lock:
                     dropped = 1 + len(self._pending)
                     self._pending.clear()
+                    _QUEUED.release(dropped * MAX_RECORD_BYTES)
                     self._end_drain()
                 sender_for(self._home).count('content_invalid', dropped)
                 raise
+            _QUEUED.release(MAX_RECORD_BYTES)
 
     def _end_drain(self) -> None:
-        """Called with the producer lock: no offer can see the flag and the lease disagree."""
+        """Called with the producer lock: no offer can see the flag and the lane hold disagree."""
         self._scheduled = False
         _FACTS.release()
 

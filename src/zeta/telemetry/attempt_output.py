@@ -27,6 +27,7 @@ from .capture_client import (
 )
 from .capture_path import capture_address
 from .capture_sender import sender_for
+from .facts import MAX_RECORD_BYTES
 from .owner import CaptureOwner, SessionOwner, owner_to_wire
 from .redaction import canonicalize
 from .spool import CAPTURE_SOCKET_NAME
@@ -37,37 +38,41 @@ if TYPE_CHECKING:
 
 TELEMETRY_RECORD_PREFIX_BYTES = 64 * 1024
 _BATCH_BYTES = 2 * TELEMETRY_RECORD_PREFIX_BYTES
-_PENDING_BYTES = 2 * _BATCH_BYTES
 MAX_ACTIVE_OUTPUTS = 16
-MAX_FACT_OPERATIONS = 16
 CAPTURE_DRAIN_SECONDS = 5.0
+# A queued link or refused-output receipt is one header frame; the receiver refuses larger.
+_FRAME_HEADER_BYTES = 4096
+# One process-wide budget of queued, unsent capture bytes. It has the same worst-case
+# memory that the earlier count bounds allowed; only the unit changed:
+#   facts:    16 operations x 16 records x MAX_RECORD_BYTES (16 KiB)  = 4 MiB
+#   outputs:  16 outputs x 256 KiB pending (2 x _BATCH_BYTES)         = 4 MiB
+#   links:    4 x _FRAME_HEADER_BYTES                                 = 16 KiB
+#   receipts: 32 x _FRAME_HEADER_BYTES                                = 128 KiB
+#   total                                                             = 8,536,064 bytes
+QUEUED_CAPTURE_BYTES = 16 * 16 * MAX_RECORD_BYTES + 16 * 2 * _BATCH_BYTES + (4 + 32) * _FRAME_HEADER_BYTES
 
 
 class _Lane:
-    """One bounded admission lane on the ordered capture writer.
+    """Drain accounting for one kind of work on the ordered capture writer.
 
-    Admission never blocks a producer. An output's lease covers its whole
-    lifetime, from open until the writer has sent its terminal. A receipt,
-    fact, or link lease lasts until the writer has sent that work. An idle
-    lane has nothing left in this process.
+    It never refuses: the byte budget is the only capture admission. An output
+    is held from open until the writer has sent its terminal; a receipt, fact
+    drain, or link until the writer has sent that work. An idle lane has
+    nothing left in this process.
     """
 
-    def __init__(self, capacity: int) -> None:
-        self._capacity = capacity
+    def __init__(self) -> None:
         self._held = 0
         self._idle = threading.Condition()
 
-    def admit(self) -> bool:
+    def hold(self) -> None:
         with self._idle:
-            if self._held == self._capacity:
-                return False
             self._held += 1
-            return True
 
     def release(self) -> None:
         with self._idle:
             if not self._held:
-                raise ValueError("lane released more times than admitted")
+                raise ValueError("lane released more times than held")
             self._held -= 1
             if not self._held:
                 self._idle.notify_all()
@@ -77,12 +82,44 @@ class _Lane:
             return self._idle.wait_for(lambda: not self._held, max(0.0, deadline - time.monotonic()))
 
 
+class _QueuedBytes:
+    """The one owner of client capture admission: bytes offered but not yet sent.
+
+    A record, batch, link, or receipt reserves its size when it is offered and
+    releases it once the writer has sent or dropped it. Only a full budget
+    refuses; a busy writer never does. Reservation never blocks a producer.
+    """
+
+    def __init__(self, capacity: int) -> None:
+        self._capacity = capacity
+        self.queued = 0
+        self._lock = threading.Lock()
+
+    def reserve(self, size: int) -> bool:
+        with self._lock:
+            if self.queued + size > self._capacity:
+                return False
+            self.queued += size
+            return True
+
+    def release(self, size: int) -> None:
+        with self._lock:
+            if size > self.queued:
+                raise ValueError("capture bytes released more than reserved")
+            self.queued -= size
+
+
+_QUEUED = _QueuedBytes(QUEUED_CAPTURE_BYTES)
+# Live attempt outputs, from open until the producer finishes or discards one.
+# Each holds parser-side scalar buffers, so this bounds a resource the writer
+# never frees; a finished output that waits for the writer holds no slot.
+_LIVE_OUTPUTS = threading.BoundedSemaphore(MAX_ACTIVE_OUTPUTS)
 # Each lane has one owner: output lifetimes, refused-output receipts, operations
-# with queued facts, and transcript links. They never take each other's capacity.
-_OUTPUTS = _Lane(MAX_ACTIVE_OUTPUTS)
-_RECEIPTS = _Lane(32)
-_FACTS = _Lane(MAX_FACT_OPERATIONS)
-_LINKS = _Lane(4)
+# with queued facts, and transcript links.
+_OUTPUTS = _Lane()
+_RECEIPTS = _Lane()
+_FACTS = _Lane()
+_LINKS = _Lane()
 # A finished output offers its outcome fact and receipt, and a link follows its
 # output, so drain in that order. One FIFO writer keeps each owner's sends ordered.
 _DRAIN_ORDER = (_OUTPUTS, _RECEIPTS, _FACTS, _LINKS)
@@ -114,13 +151,12 @@ def _exchange(home: Path, socket_path: Path | None, frame: bytes, *, tries: int)
     return None if kind is FrameType.COMPLETE else json.loads(result)["reason"]
 
 def _dispatch_fact(drain: Callable[[], None]) -> bool:
-    """Run one operation's queued facts on the writer under one fact-lane lease.
+    """Run one operation's queued facts on the writer under one fact-lane hold.
 
-    The drain releases the lease in the same critical section that ends it, so a
-    later offer never sees a held lease without a drain.
+    The drain releases the hold in the same critical section that ends it, so a
+    later offer never sees a held lane without a drain.
     """
-    if not _FACTS.admit():
-        return False
+    _FACTS.hold()
     try:
         _WRITER.submit(drain)
     except RuntimeError:
@@ -204,7 +240,9 @@ class AttemptOutput:
                  activity: bool = False) -> None:
         self._activity = activity
         self._operation: OperationHandle | None = None
-        self._admitted = _OUTPUTS.admit()
+        self._admitted = self._live = _LIVE_OUTPUTS.acquire(blocking=False)
+        if self._admitted:
+            _OUTPUTS.hold()
         self._on_unavailable = on_unavailable or outage_counter(home)
         self._home = home
         self._owner = owner
@@ -240,10 +278,22 @@ class AttemptOutput:
         """Release the lane without inventing a producer terminal."""
         with self._lock:
             self._discarded = True
-            self._pending.clear()
-            self._pending_bytes = 0
+            self._drop_pending()
+            self._end_live()
             if self._admitted:
                 self._schedule()
+
+    def _drop_pending(self) -> None:
+        """Called with the lock: queued rows that will never be sent free their bytes."""
+        self._pending.clear()
+        _QUEUED.release(self._pending_bytes)
+        self._pending_bytes = 0
+
+    def _end_live(self) -> None:
+        """Called with the lock: the producer is done; the writer may still be sending."""
+        if self._live:
+            self._live = False
+            _LIVE_OUTPUTS.release()
 
     def observe(self, disposition: str, value: object, *, incomplete: str | None = None) -> None:
         if self._loss is not None:
@@ -288,7 +338,7 @@ class AttemptOutput:
         with self._lock:
             if self._terminal is not None or self._loss is not None:
                 return
-            if self._pending_bytes + len(body) + 1 > _PENDING_BYTES:
+            if not _QUEUED.reserve(len(body) + 1):
                 sender_for(self._home).count("queue_full")
                 self._loss = "telemetry_queue_budget"
                 return
@@ -421,9 +471,11 @@ class AttemptOutput:
         self.close_scalar()
         with self._lock:
             self._terminal = terminal
+            self._end_live()
             if self._admitted:
                 self._schedule()
-            elif _RECEIPTS.admit():
+            elif _QUEUED.reserve(_FRAME_HEADER_BYTES):
+                _RECEIPTS.hold()
                 _WRITER.submit(self._finish_refused, terminal)
             else:
                 sender_for(self._home).count("queue_full")
@@ -432,6 +484,7 @@ class AttemptOutput:
         try:
             self._send_receipt(terminal, "output_active_limit")
         finally:
+            _QUEUED.release(_FRAME_HEADER_BYTES)
             _RECEIPTS.release()
 
     def _schedule(self) -> None:
@@ -443,9 +496,10 @@ class AttemptOutput:
         """Offer the exact durable append result; keep the output blob regardless."""
         if self._loss is not None or not isinstance(self._owner, SessionOwner) or self._terminal != "success" or entry.type != "message":
             return
-        if not _LINKS.admit():
+        if not _QUEUED.reserve(_FRAME_HEADER_BYTES):
             sender_for(self._home).count("queue_full")
             return
+        _LINKS.hold()
         _WRITER.submit(self._write_link, entry, child_run_id)
 
     def _write_link(self, entry: ConversationEntry, child_run_id: str | None) -> None:
@@ -460,6 +514,7 @@ class AttemptOutput:
         except Exception:  # noqa: BLE001 - a link never blocks or changes the transcript append
             sender_for(self._home).count("content_invalid")
         finally:
+            _QUEUED.release(_FRAME_HEADER_BYTES)
             _LINKS.release()
 
     def _header(self, terminal: str | None, **detail: int | str) -> bytes:
@@ -493,7 +548,7 @@ class AttemptOutput:
     def _exchange(self, frame: bytes) -> str | None:
         return _exchange(self._home, self._socket_path, frame, tries=2)
 
-    def _take_batch(self) -> tuple[list[bytes | _Digest], str | None, str | None] | None:
+    def _take_batch(self) -> tuple[list[bytes | _Digest], int, str | None, str | None] | None:
         with self._lock:
             if self._discarded:
                 _OUTPUTS.release()
@@ -508,23 +563,24 @@ class AttemptOutput:
                 size += len(row) + 1
                 self._pending_bytes -= len(row) + 1
                 rows.append(row)
-            return rows, None if self._pending else self._terminal, self._loss
+            return rows, size - 2, None if self._pending else self._terminal, self._loss
 
     def _flush(self) -> None:
         while (batch := self._take_batch()) is not None:
-            rows, terminal, loss = batch
+            rows, reserved, terminal, loss = batch
             if loss is None or rows:
                 try:
                     reason = self._send(rows, terminal if loss is None else None)
                 except Exception:  # noqa: BLE001 - capture fails closed off-loop
                     reason = "content_invalid"
+                finally:
+                    _QUEUED.release(reserved)
                 if reason is not None:
                     self._report_refusal(reason)
                     loss = reason if reason in OUTPUT_RECEIPT_REASONS else "connection_lost"
                     with self._lock:
                         self._loss = loss
-                        self._pending.clear()
-                        self._pending_bytes = 0
+                        self._drop_pending()
             if terminal is not None:
                 if loss is not None:
                     self._send_receipt(terminal, loss)
