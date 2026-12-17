@@ -489,9 +489,10 @@ class CaptureServer:
                 raise ControlRefused(str(exc)) from None
             if self._fault_hook is not None:
                 self._fault_hook("after_commit_before_ack", {"attempt_id": f"{attempt}-link"})
-            send_json_frame(conn, FrameType.COMPLETE, {})
         finally:
             self._output_admission.release()
+        # Release before the ack: the ordered writer sends its next frame at once.
+        send_json_frame(conn, FrameType.COMPLETE, {})
 
     def _parse_hello(self, conn: socket.socket, packet: bytes, generation: str) -> tuple[CaptureOwner, str, CaptureFacts, str] | None:
         hello = decode_json_payload(packet)

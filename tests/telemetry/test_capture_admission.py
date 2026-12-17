@@ -379,3 +379,53 @@ def test_capture_admission_table(tmp_path, monkeypatch, steps, expected, operati
         for name, operation_id in run.operations.items():
             want = operations.get(name, _BYSTANDER)
             assert _fact_kinds(env.home, operation_id) == want, (name, _fact_kinds(env.home, operation_id))
+
+
+def test_receiver_frees_link_admission_before_it_acknowledges(tmp_path, monkeypatch) -> None:
+    from zeta.telemetry.receiver import capture
+
+    # The ordered writer sends its next frame as soon as a link is acknowledged.
+    # Hold the link's handler right after its ack until that next frame was served.
+    linked, served, local = threading.Event(), threading.Event(), threading.local()
+    serve_link, serve_output, ack = CaptureServer._serve_output_link, CaptureServer._serve_output, capture.send_json_frame
+
+    def link(self, conn, packet) -> None:
+        local.link = True
+        try:
+            serve_link(self, conn, packet)
+        finally:
+            local.link = False
+
+    def output(self, conn, packet) -> None:
+        try:
+            serve_output(self, conn, packet)
+        finally:
+            if linked.is_set():
+                served.set()
+
+    def acknowledge(conn, frame_type, obj) -> None:
+        ack(conn, frame_type, obj)
+        if getattr(local, "link", False) and frame_type is FrameType.COMPLETE:
+            linked.set()
+            assert served.wait(hang_guard())
+
+    # test-contract: seam widen the window between a link's ack and the end of its handler.
+    monkeypatch.setattr(CaptureServer, "_serve_output_link", link)
+    # test-contract: seam observe when the frame after the link has been served.
+    monkeypatch.setattr(CaptureServer, "_serve_output", output)
+    # test-contract: seam the receiver's ack call.
+    monkeypatch.setattr(capture, "send_json_frame", acknowledge)
+    with _capture_env(tmp_path) as env, ExitStack() as stack:
+        (env.telemetry_dir / "home-id").write_text("a" * 32 + "\n")
+        run = _Run(env, stack)
+        first = run.output("first")
+        first.observe("accepted", "reply")
+        first.finish("success")
+        first.link_transcript(_entry(1))
+        second = run.output("second")
+        second.observe("accepted", "next reply")
+        second.finish("success")
+        assert drain_capture(hang_guard())
+        loss = _capture_loss(env)
+        assert loss == {"output_terminal_reason": [("success", None, 2)], "capture_control_counts": {},
+                        "capture_terminals": {}}, repr(loss)
