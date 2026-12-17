@@ -18,6 +18,7 @@ from rich.text import Text
 from ..accounts import AccountId, AccountStore, account_provider
 from ..accounts.home import AccountHome, AccountHomes
 from ..config.settings import SettingsError
+from ..core import session as session_paths
 from ..core.project_context import (
     PromptArgumentError,
     associate_project_discovery,
@@ -34,7 +35,6 @@ from ..core.session import (
     account_home,
     env_home,
     format_relative_age,
-    login_home,
     persist_metadata_change,
 )
 from ..core.slash import resolve_session_budget
@@ -244,7 +244,7 @@ def create_app(
 ) -> TUIApp:
     home = env_home()
     launch = LaunchInput(
-        home=home, account_home=account_home(home), cwd=Path.cwd(), user_home=login_home(),
+        home=home, account_home=account_home(home), cwd=Path.cwd(), user_home=session_paths.login_home(),
         cli_provider=getattr(args, "provider", None), cli_model=getattr(args, "model", None),
         cli_yolo=getattr(args, "yolo", None), cli_token_budget=getattr(args, "token_budget", None),
         cli_tools=getattr(args, "tools", None), cli_disallowed_tools=getattr(args, "disallowed_tools", None),
@@ -310,6 +310,7 @@ def _create_app_with_root(
     registry_state = load_project_registry(runtime_home / "projects")
     manager = SessionManager(
         runtime_home,
+        user_home=launch.user_home,
         project_registry_state=registry_state,
         owner_surface="headless"
         if getattr(args, "prompt", None) is not None
