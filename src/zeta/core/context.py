@@ -1323,12 +1323,12 @@ class ContextAssembler(ContextMarkerMixin):
         self, system_append: str = "", system_prompt: Message | None = None
     ) -> Message | None:
         prompt = self.system_prompt if system_prompt is None else system_prompt
-        if not _text_from_message(prompt).strip():
-            return None
-        if not system_append:
-            return prompt
         base = _text_from_message(prompt)
-        return Message(MessageRole.SYSTEM, [TextContent(f"{base}\n\n{system_append}")])
+        has_base = bool(base.strip())
+        if not system_append:
+            return prompt if has_base else None
+        combined = f"{base}\n\n{system_append}" if has_base else system_append
+        return Message(MessageRole.SYSTEM, [TextContent(combined)])
 
     def _total_tokens(self, messages: Sequence[Message]) -> int:
         return self._request_budget.calibrated_tokens(self._count(messages))
