@@ -12,7 +12,7 @@ import zlib
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal, NamedTuple
+from typing import TYPE_CHECKING, Literal, NamedTuple
 
 from ...tools._shared._external_identity import identity
 from ..encrypted_stage import FaultCallback, TransformIntegrityError
@@ -31,6 +31,9 @@ from ..redaction import (
 )
 from ..spool import read_exact
 from ..transform import validate_canonical_v2_bytes
+
+if TYPE_CHECKING:
+    from ..capture_client import SeriesJoin
 
 # One discriminated table keeps liveness queries and deletion in one index.
 # Each ordered part/output is its own observation; each may have one payload.
@@ -536,6 +539,12 @@ class OutputBatch:
     birth: tuple[int, ...]
     canonical: CanonicalContent
     compressed: bytes
+    series: SeriesJoin
+
+
+def _projection(series: SeriesJoin) -> tuple[str, str | None, str | None]:
+    """The join columns a series row carries; a pre-v12 row (all NULL) never matches a header."""
+    return series.kind, series.child_run_id, series.tool_activity_id
 
 
 def insert_output(
@@ -556,9 +565,10 @@ def insert_output(
     with connection:
         connection.execute("BEGIN IMMEDIATE")
         series = connection.execute(
-            f"SELECT next_ordinal,terminal,incomplete_reason,pid,birth FROM output_attempts WHERE ({_OWNER},group_id)=(?,?,?)", key,
+            f"SELECT next_ordinal,terminal,incomplete_reason,pid,birth,series_kind,child_run_id,tool_activity_id "
+            f"FROM output_attempts WHERE ({_OWNER},group_id)=(?,?,?)", key,
         ).fetchone()
-        actor = (item.pid, json.dumps(item.birth))
+        actor = (item.pid, json.dumps(item.birth), *_projection(item.series))
         if series is not None and series[3:] != actor:
             raise RedactedConflictError()
         if series is not None and item.ordinal < series[0]:
@@ -575,7 +585,8 @@ def insert_output(
         connection.execute("INSERT INTO output_refs VALUES(?,?,?,?,?,?)", (*observation, blob_key))
         if series is None:
             connection.execute(
-                f"INSERT INTO output_attempts ({_OWNER},group_id,next_ordinal,terminal,pid,birth) VALUES(?,?,?,1,?,?,?)",
+                f"INSERT INTO output_attempts ({_OWNER},group_id,next_ordinal,terminal,pid,birth,"
+                "series_kind,child_run_id,tool_activity_id) VALUES(?,?,?,1,?,?,?,?,?,?)",
                 (*key, item.terminal, *actor),
             )
         else:
@@ -607,6 +618,7 @@ class OutputReceipt:
     pid: int
     birth: tuple[int, ...]
     reason: str
+    series: SeriesJoin
 
 
 def _insert_output_receipt(
@@ -619,14 +631,15 @@ def _insert_output_receipt(
 ) -> InsertAccounting:
     """Seal without a blob, including when no earlier content batch was admitted."""
     key = (*owner_storage_key(item.owner), item.attempt)
-    receipt = (item.terminal, item.reason, item.pid, json.dumps(item.birth))
+    receipt = (item.terminal, item.reason, item.pid, json.dumps(item.birth), *_projection(item.series))
     with connection:
         connection.execute("BEGIN IMMEDIATE")
         state = owner_liveness(item.owner, home)
         if state != "live":
             raise ContentRefused(state)
         existing = connection.execute(
-            f"SELECT terminal,incomplete_reason,pid,birth FROM output_attempts WHERE ({_OWNER},group_id)=(?,?,?)", key,
+            f"SELECT terminal,incomplete_reason,pid,birth,series_kind,child_run_id,tool_activity_id "
+            f"FROM output_attempts WHERE ({_OWNER},group_id)=(?,?,?)", key,
         ).fetchone()
         if existing == receipt:
             return InsertAccounting(accepted=False, kind="attempt_output")
@@ -634,8 +647,8 @@ def _insert_output_receipt(
             # Share the content owner/lifecycle index, but create no payload reference.
             connection.execute("INSERT INTO content_observations VALUES(?,?,?,?,0,?)", (*key, "attempt_output", now_ns))
             connection.execute(
-                f"INSERT INTO output_attempts ({_OWNER},group_id,next_ordinal,terminal,incomplete_reason,pid,birth) "
-                "VALUES(?,?,?,0,?,?,?,?)", (*key, *receipt),
+                f"INSERT INTO output_attempts ({_OWNER},group_id,next_ordinal,terminal,incomplete_reason,pid,birth,"
+                "series_kind,child_run_id,tool_activity_id) VALUES(?,?,?,0,?,?,?,?,?,?,?)", (*key, *receipt),
             )
             accounting = InsertAccounting(accepted=True, kind="attempt_output")
         elif existing == (None, None, *receipt[2:]):
@@ -1153,6 +1166,11 @@ def delete_oldest_chunk(connection: sqlite3.Connection, *, limit: int = 128) -> 
         batch = list(_budget(rows))
         if not batch:
             return 0, []
+        # Rows are oldest first, so the last one is the newest content this chunk deletes.
+        newest = connection.execute(f"SELECT created_ns FROM content_observations WHERE {_MATCH}", batch[-1][0]).fetchone()[0]
+        connection.execute(
+            "UPDATE viewer_meta SET content_reclaimed_through_ns=max(content_reclaimed_through_ns,?)", (newest,),
+        )
         connection.executemany(f"DELETE FROM content_observations WHERE {_MATCH}", (key for key, _ in batch))
     blobs = list(dict.fromkeys(digest for _, digest in batch if digest is not None))
     return len(batch), blobs

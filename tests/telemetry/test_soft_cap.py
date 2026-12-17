@@ -1153,3 +1153,33 @@ def test_reclaim_quantities_at_receiver(tmp_path, deny_checkpoint):
             assert reclaim['terminal_kind'] == 'success'
             assert detail['after'] == measured_after[0] < before
             assert detail['reclaimed_pages'] == page_counts[0] - page_counts[1] > 0
+
+
+def test_reclaim_records_the_newest_deleted_content_and_spares_receipt_only_series(tmp_path):
+    from zeta.telemetry.receiver import content
+
+    path = tmp_path / "telemetry.sqlite3"
+    store.open_database(path)
+    with closing(store._connect(path)) as db:
+        owner = ("session", "i" * 32)
+        for group, kind, created in (("old", "tool", 100), ("new", "tool", 300), ("receipt", "attempt_output", 50)):
+            db.execute("INSERT INTO content_observations VALUES (?, ?, ?, ?, 0, ?)", (*owner, group, kind, created))
+        db.execute("INSERT INTO output_attempts (source_session_id, source_incarnation_id, group_id, next_ordinal, "
+                   "terminal, incomplete_reason, pid, birth, series_kind, child_run_id) "
+                   "VALUES (?, ?, 'receipt', 0, 'refused', 'output_active_limit', 1, '[]', 'acp_prompt', 'session:1')", owner)
+        db.commit()
+
+        def floor() -> int:
+            return db.execute("SELECT content_reclaimed_through_ns FROM viewer_meta").fetchone()[0]
+
+        assert floor() == 0
+        assert content.delete_oldest_chunk(db, limit=1)[0] == 1
+        assert floor() == 100
+        db.execute("UPDATE viewer_meta SET content_reclaimed_through_ns = 500")
+        db.commit()
+        assert content.delete_oldest_chunk(db, limit=1)[0] == 1
+        assert floor() == 500  # never lowered
+        assert content.delete_oldest_chunk(db)[0] == 0
+        assert db.execute("SELECT group_id, series_kind, child_run_id FROM output_attempts").fetchall() == [
+            ("receipt", "acp_prompt", "session:1"),
+        ]

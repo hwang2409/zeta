@@ -230,6 +230,81 @@ def _schema_1_database(path: Path) -> None:
         connection.close()
 
 
+_V11_SERIES = ("provider", "native", "effect_" + "0" * 24, "acp")
+
+
+def _v11_database(path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A database exactly as the v11 receiver left it, with one output series of each producer kind."""
+    # test-contract: seam stop the real migration ladder at v11 to build the previous schema
+    with monkeypatch.context() as patch:
+        patch.setattr(store_module, "SCHEMA_VERSION", 11)
+        patch.setattr(store_module, "V12_SCHEMA", ())
+        store_module.open_database(path)
+    connection = sqlite3.connect(path)
+    try:
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 11
+        for created, group in enumerate(_V11_SERIES):
+            connection.execute("INSERT INTO content_observations VALUES (?, ?, ?, 'attempt_output', 0, ?)",
+                               (ROOT, "i" * 32, group, created))
+            connection.execute("INSERT INTO output_attempts (source_session_id, source_incarnation_id, group_id, "
+                               "next_ordinal, terminal, pid, birth) VALUES (?, ?, ?, 1, 'success', 1, '[]')",
+                               (ROOT, "i" * 32, group))
+        connection.execute("UPDATE viewer_meta SET committed_sequence = 41")
+        connection.commit()
+    finally:
+        connection.close()
+
+
+def test_v12_migration_keeps_legacy_series_and_checks_the_join_projection(tmp_path, monkeypatch):
+    database = tmp_path / "telemetry.sqlite3"
+    _v11_database(database, monkeypatch)
+    store_module.open_database(database)
+    fresh = tmp_path / "fresh.sqlite3"
+    store_module.open_database(fresh)
+    connection = sqlite3.connect(database)
+    try:
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == store_module.SCHEMA_VERSION == 12
+        assert connection.execute(
+            "SELECT group_id, series_kind, child_run_id, tool_activity_id FROM output_attempts ORDER BY group_id"
+        ).fetchall() == sorted((group, None, None, None) for group in _V11_SERIES)
+        # Operations committed before v12 have no join identity; the viewer says so instead of "no activity".
+        assert connection.execute(
+            "SELECT committed_sequence, join_identity_since_sequence, content_reclaimed_through_ns FROM viewer_meta"
+        ).fetchone() == (41, 41, 0)
+        assert {row[0] for row in connection.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'output_attempts'"
+        )} >= {"output_child_run", "output_tool_activity"}
+        accepted = [
+            ("provider", "provider_attempt", None, None), ("native", "native_tool", None, None),
+            ("effect_" + "0" * 24, "effect", None, "activity"), ("acp", "acp_prompt", "root:1:2", None),
+            ("acp", "acp_process", "root:1", None),
+        ]
+        rejected = [
+            ("acp", "acp_prompt", None, None), ("acp", "acp_process", "root:1", "activity"),
+            ("native", "native_tool", "root:1", None), ("provider", "provider_attempt", None, "activity"),
+            ("effect_" + "0" * 24, "effect", None, None), ("acp", None, "root:1", None), ("native", None, None, "activity"),
+            ("native", "unknown", None, None),
+        ]
+        for group, kind, run, activity in accepted + rejected:
+            update = ("UPDATE output_attempts SET series_kind = ?, child_run_id = ?, tool_activity_id = ? WHERE group_id = ?",
+                      (kind, run, activity, group))
+            if (group, kind, run, activity) in accepted:
+                connection.execute(*update)
+            else:
+                with pytest.raises(sqlite3.IntegrityError):
+                    connection.execute(*update)
+        connection.rollback()
+    finally:
+        connection.close()
+    connection = sqlite3.connect(fresh)
+    try:
+        assert connection.execute(
+            "SELECT join_identity_since_sequence, content_reclaimed_through_ns FROM viewer_meta"
+        ).fetchone() == (0, 0)
+    finally:
+        connection.close()
+
+
 def test_receiver_start_migrates_a_schema_1_database_and_keeps_its_rows(tmp_path):
     directory = tmp_path / "telemetry"
     directory.mkdir()

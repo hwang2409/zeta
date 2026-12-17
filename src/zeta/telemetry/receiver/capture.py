@@ -30,6 +30,7 @@ from ..capture_client import (
     CaptureFacts,
     FrameType,
     ProtocolFrameError,
+    SeriesJoin,
     _unique_fields,
     decode_json_payload,
     encode_frame,
@@ -277,7 +278,7 @@ class _ReplayPump:
 def _output_header(packet: bytes, extra: str) -> tuple:
     try:
         raw = fields(decode_json_payload(packet), "owner_scope", "source_session_id", "source_incarnation_id",
-                     "attempt_id", "terminal", "pid", "birth", extra)
+                     "attempt_id", "terminal", "pid", "birth", extra, "series")
         owner = owner_from_wire(raw)
         attempt, terminal = raw["attempt_id"], raw["terminal"]
         if not isinstance(attempt, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", attempt):
@@ -294,7 +295,10 @@ def _output_header(packet: bytes, extra: str) -> tuple:
             detail = integer(detail, 2**63 - 2)
         elif detail not in OUTPUT_RECEIPT_REASONS:
             raise ValueError("invalid incomplete reason")
-        return owner, attempt, terminal, pid, birth, detail
+        series = SeriesJoin.from_wire(raw["series"])
+        if (series.kind == "effect") != is_effect_group(attempt):
+            raise ValueError("series kind does not match the attempt id")
+        return owner, attempt, terminal, pid, birth, detail, series
     except (ValueError, TypeError, KeyError):
         raise ControlRefused("content_invalid") from None
 
@@ -602,7 +606,7 @@ class CaptureServer:
             if not sep or len(header) > 4096 or not 0 < len(body) <= 2 * MAX_CHUNK_BYTES + 256:
                 raise ControlRefused("content_invalid")
             raw = _output_header(header, "ordinal")
-            owner, attempt, terminal, pid, birth, ordinal = raw
+            owner, attempt, terminal, pid, birth, ordinal, series = raw
             state = owner_liveness(owner, self._home)
             if state != "live":
                 raise ControlRefused(state)
@@ -616,6 +620,7 @@ class CaptureServer:
                     validate_redacted_effect_batch(json.loads(canonical.data))
                 self._writer.commit_output(content.OutputBatch(
                     owner, attempt, ordinal, terminal, pid, birth, canonical, content._stream_compress_bytes(canonical.data),
+                    series,
                 ))
             except content.ContentRefused as exc:
                 raise ControlRefused(str(exc)) from None
@@ -632,11 +637,11 @@ class CaptureServer:
         if not self._output_receipts.acquire(blocking=False):
             raise ControlRefused("queue_full")
         try:
-            owner, attempt, terminal, pid, birth, reason = _output_header(packet, "reason")
+            owner, attempt, terminal, pid, birth, reason, series = _output_header(packet, "reason")
             if terminal is None:
                 raise ControlRefused("content_invalid")
             try:
-                self._writer.commit_output(content.OutputReceipt(owner, attempt, terminal, pid, birth, reason))
+                self._writer.commit_output(content.OutputReceipt(owner, attempt, terminal, pid, birth, reason, series))
             except content.ContentRefused as exc:
                 raise ControlRefused(str(exc)) from None
             if self._fault_hook is not None:

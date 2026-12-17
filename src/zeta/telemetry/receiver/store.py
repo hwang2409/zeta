@@ -35,7 +35,7 @@ from ..health import (
 from ..owner import CaptureOwner, owner_storage_key
 from ..spool import CapacityRefused, SpoolFile, SpoolLedger
 from . import content, control, facts, volume
-from ._schema import _V5_SCHEMA, MIGRATIONS_2, SCHEMA, V3_SCHEMA, V11_SCHEMA
+from ._schema import _V5_SCHEMA, MIGRATIONS_2, SCHEMA, V3_SCHEMA, V11_SCHEMA, V12_SCHEMA
 from .capacity import (
     SAMPLE_INTERVAL_SECONDS,
     CapacityMonitor,
@@ -47,7 +47,7 @@ from .projector import EVENT_COLUMNS, SPAN_COLUMNS, root_session_id
 
 log = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 11
+SCHEMA_VERSION = 12
 SCALAR_PROJECTION_VERSION = 10
 PRUNE_CHUNK = 1_000
 VACUUM_MAX_BYTES = 64 << 20  # the one-time VACUUM of a larger pre-v3 file could outlast the auto-start deadline
@@ -371,6 +371,7 @@ def open_database(path: Path, clock_ns: Callable[[], int] = time.time_ns) -> Non
                 for statement in V11_SCHEMA:
                     connection.execute(statement)
                 volume.init_v11_coverage(connection, clock_ns())
+            if version < 12: [connection.execute(statement) for statement in V12_SCHEMA]
             connection.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
             connection.commit()
         except BaseException:

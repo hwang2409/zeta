@@ -22,6 +22,7 @@ from .capture_client import (
     ATTEMPT_TERMINALS,
     OUTPUT_RECEIPT_REASONS,
     FrameType,
+    SeriesJoin,
     encode_frame,
     recv_frame,
 )
@@ -237,8 +238,9 @@ class AttemptOutput:
 
     def __init__(self, home: Path, owner: CaptureOwner, attempt_id: str, opening: object,
                  socket_path: Path | None, on_unavailable: Callable[[], None] | None, *,
-                 activity: bool = False) -> None:
-        self._activity = activity
+                 series: SeriesJoin) -> None:
+        self._series = series
+        self._activity = series.kind != "provider_attempt"
         self._operation: OperationHandle | None = None
         self._admitted = self._live = _LIVE_OUTPUTS.acquire(blocking=False)
         if self._admitted:
@@ -522,6 +524,7 @@ class AttemptOutput:
         return json.dumps({
             **owner_to_wire(self._owner), "attempt_id": self.attempt_id,
             "terminal": terminal, "pid": pid, "birth": _birth(pid), **detail,
+            "series": self._series.to_wire(),
         }, separators=(",", ":")).encode()
 
     def _send(self, rows: list[bytes | _Digest], terminal: str | None) -> str | None:

@@ -2974,8 +2974,8 @@ def output_attempt_ids(monkeypatch: pytest.MonkeyPatch) -> list[str]:
         attempts.append(output.attempt_id)
         return output
 
-    def observe_activity(recorder, kind, identity):
-        output = begin_activity(recorder, kind, identity)
+    def observe_activity(recorder, series, identity):
+        output = begin_activity(recorder, series, identity)
         attempts.append(output.attempt_id)
         return output
 
@@ -3518,6 +3518,139 @@ async def test_acp_activity_refusal_keeps_terminal_receipts(tmp_path, refusal, r
             for output in outputs.values():
                 assert output.records == ()
                 assert output.incomplete_reason == reason
+            # A receipt-only ACP series is still found from its child run.
+            with closing(sqlite3.connect(database_path(env.home))) as db:
+                rows = db.execute(
+                    "SELECT series_kind,child_run_id,tool_activity_id,next_ordinal,incomplete_reason FROM output_attempts "
+                    "WHERE group_id IN (?,?)", attempts,
+                ).fetchall()
+            assert sorted(rows) == [("acp_process", "session:1", None, 0, reason), ("acp_prompt", "session:1", None, 0, reason)]
+
+
+_LONG_RUN_ID = "r" * 64 + ":1234567890" * 7  # grammar-valid, but 141 bytes
+
+
+@pytest.mark.parametrize(("wire", "valid"), [
+    ({"kind": "provider_attempt"}, True),
+    ({"kind": "native_tool"}, True),
+    ({"kind": "effect", "tool_activity_id": "a" * 32}, True),
+    ({"kind": "acp_process", "child_run_id": "root:1"}, True),
+    ({"kind": "acp_prompt", "child_run_id": "root:1:2"}, True),
+    ({"kind": "acp_prompt", "child_run_id": "r" * 64 + ":1" * 16}, True),
+    ({"kind": "acp_prompt"}, False),
+    ({"kind": "acp_process", "child_run_id": None}, False),
+    ({"kind": "effect"}, False),
+    ({"kind": "effect", "tool_activity_id": None}, False),
+    ({"kind": "native_tool", "child_run_id": "root:1"}, False),
+    ({"kind": "effect", "tool_activity_id": "a", "child_run_id": "root:1"}, False),
+    ({"kind": "provider_attempt", "extra": 1}, False),
+    ({"kind": "acp_prompt", "child_run_id": "root"}, False),
+    ({"kind": "acp_prompt", "child_run_id": "root" + ":1" * 17}, False),
+    ({"kind": "acp_prompt", "child_run_id": _LONG_RUN_ID}, False),
+    ({"kind": "acp_prompt", "child_run_id": 7}, False),
+    ({"kind": "effect", "tool_activity_id": "a" * 129}, False),
+    ({"kind": "bogus"}, False),
+    ({}, False),
+    (["provider_attempt"], False),
+])
+def test_series_join_wire_is_closed_and_shared(wire, valid):
+    from zeta.telemetry.capture_client import SeriesJoin
+
+    if valid:
+        series = SeriesJoin.from_wire(wire)
+        series.validate()
+        assert series.to_wire() == wire
+    else:
+        with pytest.raises(ValueError):
+            SeriesJoin.from_wire(wire)
+    # Construction never raises; only validate() does.
+    assert SeriesJoin("acp_prompt").to_wire() == {"kind": "acp_prompt"}
+    with pytest.raises(ValueError):
+        SeriesJoin("acp_prompt").validate()
+
+
+def _send_output_frame(env: _CaptureEnv, frame_type: FrameType, header: dict[str, object], rows: list | None) -> str | None:
+    import socket
+
+    from zeta.telemetry.capture_client import recv_frame
+
+    payload = json.dumps(header).encode() + (b"" if rows is None else b"\n" + json.dumps(rows).encode())
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+        conn.settimeout(hang_guard())
+        conn.connect(str(env.socket_path))
+        conn.sendall(encode_frame(frame_type, payload))
+        kind, body = recv_frame(conn)
+    return None if kind is FrameType.COMPLETE else json.loads(body)["reason"]
+
+
+# kind -> (its series, a different series for the same attempt)
+_SERIES_CASES = {
+    "provider_attempt": ({"kind": "provider_attempt"}, {"kind": "native_tool"}),
+    "native_tool": ({"kind": "native_tool"}, {"kind": "provider_attempt"}),
+    "effect": ({"kind": "effect", "tool_activity_id": "activity_1"}, {"kind": "effect", "tool_activity_id": "activity_2"}),
+    "acp_process": ({"kind": "acp_process", "child_run_id": "session:1"}, {"kind": "acp_process", "child_run_id": "session:2"}),
+    "acp_prompt": ({"kind": "acp_prompt", "child_run_id": "session:1:2"}, {"kind": "acp_process", "child_run_id": "session:1:2"}),
+}
+
+
+@pytest.mark.parametrize("route", ["batch", "receipt", "batch_then_receipt"])
+@pytest.mark.parametrize("kind", list(_SERIES_CASES))
+def test_series_header_projection_is_identical_on_every_route(tmp_path, kind, route):
+    """A series row is created by a first batch, by a receipt alone, or by a batch then a receipt."""
+
+    from zeta.telemetry import effects
+    from zeta.telemetry.owner import owner_to_wire
+
+    series, other = _SERIES_CASES[kind]
+    attempt = "effect_" + "0" * 24 if kind == "effect" else "series-1"
+    if kind == "effect":
+        link = effects.EffectLink("activity_1", "call_1")
+        spec = effects.FileEffectSpec("file", "edit", effects.NormalizedPath("home", ("f.txt",)), "atomic_replace", 1, 2, 4)
+        opened = {"disposition": "open", "record_ordinal": 0, "observed_ns": 1, "value": effects._record(spec, link, spec)}
+        sealed = {"disposition": "terminal_facts", "record_ordinal": 1, "observed_ns": 2,
+                  "value": effects._record(spec, link, effects.FileSuccess("success", "durable"))}
+        rows_open, rows_full = [opened], [opened, sealed]
+    else:
+        rows_open = [{"disposition": "open", "record_ordinal": 0, "value": "opened"}]
+        rows_full = [*rows_open, {"disposition": "accepted", "record_ordinal": 1, "value": "done"}]
+    steps = {
+        "batch": [(FrameType.OUTPUT_BATCH, "success", {"ordinal": 0}, rows_full)],
+        "receipt": [(FrameType.OUTPUT_RECEIPT, "refused", {"reason": "output_active_limit"}, None)],
+        "batch_then_receipt": [(FrameType.OUTPUT_BATCH, None, {"ordinal": 0}, rows_open),
+                               (FrameType.OUTPUT_RECEIPT, "partial", {"reason": "telemetry_queue_budget"}, None)],
+    }[route]
+    terminal, reason = steps[-1][1], steps[-1][2].get("reason")
+
+    with _capture_env(tmp_path) as env:
+        def send(step, join, group=attempt):
+            frame_type, step_terminal, detail, rows = step
+            header = {**owner_to_wire(env.owner), "attempt_id": group, "terminal": step_terminal,
+                      "pid": os.getpid(), "birth": [], **detail}
+            if join is not None:
+                header["series"] = join
+            return _send_output_frame(env, frame_type, header, rows)
+
+        def stored():
+            with closing(sqlite3.connect(database_path(env.home))) as db:
+                return db.execute(
+                    "SELECT series_kind,child_run_id,tool_activity_id,terminal,incomplete_reason,next_ordinal "
+                    "FROM output_attempts WHERE group_id=?", (attempt,),
+                ).fetchall()
+
+        # An effect kind needs an effect attempt id, and only an effect attempt id carries it.
+        mismatched = "plain-1" if kind == "effect" else "effect_" + "1" * 24
+        assert send(steps[0], series, mismatched) == "content_invalid"
+        assert send(steps[0], None) == "content_invalid"
+        for step in steps:
+            assert send(step, series) is None
+        expected = [(kind, series.get("child_run_id"), series.get("tool_activity_id"), terminal, reason,
+                     0 if route == "receipt" else 1)]
+        assert stored() == expected
+        for step in steps:  # an exact replay is idempotent
+            assert send(step, series) is None
+        assert send(steps[-1], other) not in (None, "content_invalid")
+        assert send(steps[-1], None) == "content_invalid"
+        assert stored() == expected
 
 
 

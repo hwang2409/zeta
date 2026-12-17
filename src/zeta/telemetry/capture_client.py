@@ -5,6 +5,7 @@ from __future__ import annotations
 import errno
 import json
 import os
+import re
 import selectors
 import socket
 import struct
@@ -14,7 +15,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from enum import IntEnum
 from pathlib import Path
-from typing import Protocol
+from typing import Literal, Protocol, get_args
 
 from .capture_control import CONTROL_FRAME_BYTES, TERMINALS, ControlRefused, Terminal
 from .capture_path import capture_address
@@ -44,6 +45,55 @@ OUTPUT_RECEIPT_REASONS = frozenset({
     "output_active_limit", "capacity_refused", "telemetry_queue_budget", "content_invalid",
     "receiver_unavailable", "queue_full", "connection_lost",
 })
+
+# One grammar per join identity, shared by facts, effects, and the series header.
+# A child run id is "<root>:<n>" with one ":<n>" step per nesting level.
+CHILD_RUN_ID = re.compile(r"[A-Za-z0-9_-]{1,64}(:[1-9][0-9]{0,9}){1,16}")
+ACTIVITY_ID = re.compile(r"[A-Za-z0-9_-]{1,128}")
+
+SeriesKind = Literal["provider_attempt", "native_tool", "effect", "acp_process", "acp_prompt"]
+SERIES_KINDS: tuple[SeriesKind, ...] = get_args(SeriesKind)
+_ACP_SERIES = ("acp_process", "acp_prompt")
+
+
+@dataclass(frozen=True, slots=True)
+class SeriesJoin:
+    """The closed join identity of one output series, sent in every output header.
+
+    Construction never raises; the producer helpers that open a series call
+    ``validate`` once and count ``content_invalid`` instead of opening it.
+    """
+
+    kind: SeriesKind
+    child_run_id: str | None = None
+    tool_activity_id: str | None = None
+
+    def validate(self) -> None:
+        if self.kind not in SERIES_KINDS:
+            raise ValueError("unknown series kind")
+        run, activity = self.child_run_id, self.tool_activity_id
+        if (self.kind in _ACP_SERIES) != (run is not None) or (self.kind == "effect") != (activity is not None):
+            raise ValueError("series identity does not match its kind")
+        if run is not None and (type(run) is not str or len(run.encode()) > 128 or not CHILD_RUN_ID.fullmatch(run)):
+            raise ValueError("invalid child run id")
+        if activity is not None and (type(activity) is not str or not ACTIVITY_ID.fullmatch(activity)):
+            raise ValueError("invalid tool activity id")
+
+    def to_wire(self) -> dict[str, str]:
+        wire = {"kind": self.kind, "child_run_id": self.child_run_id, "tool_activity_id": self.tool_activity_id}
+        return {key: value for key, value in wire.items() if value is not None}
+
+    @classmethod
+    def from_wire(cls, value: object) -> SeriesJoin:
+        if type(value) is not dict:
+            raise ValueError("series is not an object")
+        kind = value.get("kind")
+        required = "child_run_id" if kind in _ACP_SERIES else "tool_activity_id" if kind == "effect" else None
+        if value.keys() != {"kind", required} - {None}:
+            raise ValueError("series keys do not match its kind")
+        series = cls(kind, value.get("child_run_id"), value.get("tool_activity_id"))  # type: ignore[arg-type]
+        series.validate()
+        return series
 
 
 class FrameType(IntEnum):
