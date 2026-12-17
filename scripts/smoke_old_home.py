@@ -219,7 +219,9 @@ def main() -> int:
     root = Path(__file__).resolve().parents[1]
     fixture = root / "tests" / "fixtures" / "fresh_old_home"
     with tempfile.TemporaryDirectory(prefix="zeta-old-home-") as temp:
-        temp_root = Path(temp)
+        # The fixture owns this scratch directory. Pass its canonical spelling
+        # rather than macOS's /var alias to the no-follow home check.
+        temp_root = Path(temp).resolve()
         home = temp_root / "home"
         shutil.copytree(fixture, home / "zeta")
         (home / "zeta").chmod(0o700)
