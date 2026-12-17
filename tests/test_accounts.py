@@ -15,7 +15,7 @@ import subprocess
 import sys
 import threading
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import ExitStack, asynccontextmanager, contextmanager
 from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryFile
@@ -43,7 +43,7 @@ from tests.support.account_processes import (
 from tests.support.credentials import named_account_credentials
 from tests.support.fake_backend import FakeBackend, ScriptedTurn
 from tests.support.login import isolated_logins, reject_provider_token_exchange
-from tests.support.owned import await_or_fail
+from tests.support.owned import await_or_fail, hang_guard
 from tests.support.processes import (
     child_handshake,
     join_spawned,
@@ -55,6 +55,7 @@ from zeta.accounts import (
     AccountCredentialLockTimeoutError,
     AccountError,
     AccountId,
+    AccountLockBusyError,
     AccountLoopThreadLockError,
     AccountStore,
     SessionAccountContext,
@@ -914,14 +915,31 @@ async def test_credential_store_while_async_guard_holds_lifecycle_lock_does_not_
     await asyncio.to_thread(credential.save, tokens())
     monkeypatch.setattr(account_store, "OAUTH_REFRESH_TIMEOUT_SECONDS", 0.05)
     lock_waiting = threading.Event()
+    lock_wait_checked = threading.Event()
     original_bounded_guard = account_store._bounded_guard
 
     observe_waiting = False
 
     def observe_lock_wait(guard, timeout):
-        if observe_waiting:
-            lock_waiting.set()
-        return original_bounded_guard(guard, timeout)
+        if not observe_waiting:
+            return original_bounded_guard(guard, timeout)
+
+        @contextmanager
+        def busy_attempt():
+            with ExitStack() as stack:
+                try:
+                    home_fd = stack.enter_context(guard())
+                except AccountLockBusyError:
+                    # park the worker inside the real bounded wait, after a
+                    # real busy attempt, until the loop-side checks ran, so the
+                    # bounded timeout cannot end the operation first on a slow
+                    # runner. hang guard only.
+                    lock_waiting.set()
+                    lock_wait_checked.wait(hang_guard(10))
+                    raise
+                yield home_fd
+
+        return original_bounded_guard(busy_attempt, timeout)
 
     # test-contract: seam observes the existing worker-thread lock boundary.
     monkeypatch.setattr(account_store, "_bounded_guard", observe_lock_wait)
@@ -963,9 +981,11 @@ async def test_credential_store_while_async_guard_holds_lifecycle_lock_does_not_
                 "credential store lock wait completed without event-loop progress"
             )
             assert not operation.done()
+            lock_wait_checked.set()
             with pytest.raises(AccountError):
                 await await_or_fail(operation, what="credential store")
     finally:
+        lock_wait_checked.set()
         if progress_future is not None and not progress_future.done():
             progress_future.cancel()
         if operation is not None and not operation.done():
