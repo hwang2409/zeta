@@ -176,6 +176,18 @@ def _open_file_descriptors() -> dict[int, str]:
     return {}
 
 
+def _collect_and_release() -> None:
+    """Collect garbage, then run the releases its finalizers only queue.
+
+    A finalizer queues its lease close for the next storage call (or exit), so
+    without the drain a collected owner's descriptors still count as retained.
+    """
+    from zeta.storage_format import drain_releases
+
+    gc.collect()
+    drain_releases()
+
+
 def _update_fd_owners(after: dict[int, str], nodeid: str) -> None:
     for descriptor in tuple(_FD_OWNERS):
         if descriptor not in after:
@@ -206,7 +218,7 @@ def pytest_runtest_protocol(item: pytest.Item, nextitem: pytest.Item | None):
     after = _open_file_descriptors()
     previous_count = _FD_RETAINED_COUNTS[-1] if _FD_RETAINED_COUNTS else _FD_START_COUNT
     if previous_count is not None and len(after) > previous_count:
-        gc.collect()
+        _collect_and_release()
         after = _open_file_descriptors()
     _update_fd_owners(after, item.nodeid)
     added = tuple(after[fd] for fd in sorted(after.keys() - before.keys()))
@@ -299,7 +311,7 @@ def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
     if _IS_REPOSITORY_TESTS:
         _finish_owner_counts(session)
 
-    gc.collect()
+    _collect_and_release()
     end = _open_file_descriptors()
     _update_fd_owners(end, "session-finish")
     _FD_RETAINED_COUNTS.append(len(end))
