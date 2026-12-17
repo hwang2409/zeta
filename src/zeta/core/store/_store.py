@@ -631,7 +631,7 @@ class ConversationStore(
 
                 if STAGED_CONTEXT in payload.metadata:
                     if not feature_enabled(self._storage_lease.observed_epoch, StorageFeature.STAGED_NOTIFICATION_CONTEXT):
-                        raise ValueError("notification context claim requires epoch 22")
+                        raise ValueError("notification context claim requires an advanced storage epoch")
                     NotificationContextRegistry(self).validate_staged(entry, payload)
             return payload
         except (KeyError, TypeError, ValueError) as exc:
