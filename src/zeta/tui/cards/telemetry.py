@@ -4,18 +4,18 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
+
+from prompt_toolkit.utils import get_cwidth
 
 from ...read_page import InvalidParams
 from ...telemetry.viewer import FactDetail, OperationDetail, SessionDetailPage, _parse
 from .. import overlay, theme
 from ..overlay import FragmentLine
-from .shared import wrap_by_cells
 
-CONTENT_WIDTH = 68
 MAX_FACT_VALUE_CHARS = 240
 TELEMETRY_USAGE = (
     "usage: /telemetry [<operation_id> | --turn <turn_id> | --parent <operation_id>] "
@@ -54,16 +54,6 @@ class TelemetryViewScope:
 
 
 @dataclass(frozen=True, slots=True)
-class TelemetryCommandInput:
-    """Frozen input passed from prepare to the off-loop slash worker."""
-
-    home: Path
-    scope: TelemetryViewScope
-    full_screen: bool
-    usage_error: str | None = None
-
-
-@dataclass(frozen=True, slots=True)
 class TelemetryCommandOutput:
     """Worker-computed overlay lines and plain fallback tagged with the captured scope."""
 
@@ -83,35 +73,34 @@ def parse_telemetry_args(
 ) -> tuple[MappingProxyType[str, str | int] | None, str | None]:
     """Parse ``/telemetry`` arguments into canonical ``telemetry_session_detail`` params."""
 
-    tokens = args.split()
     parsed: dict[str, str | int] = {"session_id": root_session_id}
-    index = 0
-    seen_positional = False
-    while index < len(tokens):
-        token = tokens[index]
-        if token in _OPTION_KEYS:
-            key = _OPTION_KEYS[token]
-            if seen_positional or key in parsed or index + 1 >= len(tokens):
-                return None, TELEMETRY_USAGE
-            raw = tokens[index + 1]
-            if key == "limit":
-                if not _DIGITS.fullmatch(raw):
-                    return None, TELEMETRY_USAGE
-                parsed[key] = int(raw)
-            else:
-                parsed[key] = raw
-            index += 2
-            continue
-        if token.startswith("-") or seen_positional or len(parsed) > 1:
-            return None, TELEMETRY_USAGE
-        parsed["operation_id"] = token
-        seen_positional = True
-        index += 1
+    tokens = args.split()
     try:
+        if len(tokens) == 1 and not tokens[0].startswith("-"):
+            parsed["operation_id"] = tokens[0]
+        else:
+            parsed.update(_parse_option_pairs(tokens))
         _parse(parsed)
     except InvalidParams:
         return None, TELEMETRY_USAGE
     return MappingProxyType(parsed), None
+
+
+def _parse_option_pairs(tokens: Sequence[str]) -> dict[str, str | int]:
+    parsed: dict[str, str | int] = {}
+    if len(tokens) % 2:
+        raise InvalidParams("missing telemetry option value")
+    for option, raw in zip(tokens[::2], tokens[1::2], strict=True):
+        key = _OPTION_KEYS.get(option)
+        if key is None or key in parsed:
+            raise InvalidParams("unknown or repeated telemetry option")
+        if key == "limit":
+            if not _DIGITS.fullmatch(raw):
+                raise InvalidParams("invalid telemetry limit")
+            parsed[key] = int(raw)
+        else:
+            parsed[key] = raw
+    return parsed
 
 
 def continuation_command(params: Mapping[str, object], next_cursor: str) -> str:
@@ -146,23 +135,33 @@ def _completeness_style(completeness: str) -> str:
     }.get(completeness, theme.BODY)
 
 
-def _wrapped_value_lines(
-    text: str, *, style: str | None = None, indent: str = "", width: int = CONTENT_WIDTH
-) -> list[FragmentLine]:
-    limit = max(1, width - len(indent))
-    return [
-        [overlay.value(f"{indent}{chunk}", style)]
-        for chunk in wrap_by_cells(text, limit)
-    ]
+def _wrap_line(line: FragmentLine, width: int) -> Iterator[FragmentLine]:
+    """Wrap one styled row by terminal cells without changing its text."""
+
+    if not line or line == overlay.rule():
+        yield line
+        return
+    row: FragmentLine = []
+    cells = 0
+    for style, text, *_ in line:
+        start = 0
+        for index, char in enumerate(text):
+            size = max(0, get_cwidth(char))
+            if cells and cells + size > width:
+                if start < index:
+                    row.append((style, text[start:index]))
+                yield row
+                row = []
+                start = index
+                cells = 0
+            cells += size
+        if start < len(text):
+            row.append((style, text[start:]))
+    yield row
 
 
-def _field_lines(name: str, text: str, *, label_width: int = 8) -> list[FragmentLine]:
-    wrapped = wrap_by_cells(text, max(1, CONTENT_WIDTH - label_width))
-    rows: list[FragmentLine] = [overlay.field(name, wrapped[0], width=label_width)]
-    indent = " " * label_width
-    for chunk in wrapped[1:]:
-        rows.append([overlay.value(f"{indent}{chunk}")])
-    return rows
+def _wrap_lines(lines: list[FragmentLine], width: int) -> tuple[FragmentLine, ...]:
+    return tuple(row for line in lines for row in _wrap_line(line, width))
 
 
 def _turn_label(operation: OperationDetail) -> str:
@@ -183,7 +182,7 @@ def _header_lines(scope: TelemetryViewScope) -> list[FragmentLine]:
         overlay.rule(),
     ]
     if scope.child_view_active:
-        lines.extend(_wrapped_value_lines(CHILD_SCOPE_WARNING, style=theme.WARNING))
+        lines.append([overlay.value(CHILD_SCOPE_WARNING, theme.WARNING)])
     return lines
 
 
@@ -201,7 +200,7 @@ def _fact_section_lines(
             f"#{fact['ordinal']} {label} (+{fact['offset_ns']}ns) "
             f"{format_fact_value(fact['value'])}"
         )
-        lines.extend(_wrapped_value_lines(entry, indent="    "))
+        lines.append([overlay.value(f"    {entry}")])
     return lines
 
 
@@ -219,14 +218,15 @@ def _operation_lines(operation: OperationDetail) -> list[FragmentLine]:
             overlay.value(completeness, _completeness_style(completeness)),
         ],
     ]
-    lines.extend(_field_lines("start", f"{operation['started_ns']} ns"))
-    lines.extend(_field_lines("turn", _turn_label(operation)))
-    lines.extend(_field_lines("parent", operation["parent_operation_id"] or "none"))
-    lines.extend(
-        _field_lines(
-            "order", f"{operation['order_state']} (seq {operation['operation_sequence']})"
-        )
-    )
+    lines.extend([
+        overlay.field("start", f"{operation['started_ns']} ns", width=8),
+        overlay.field("turn", _turn_label(operation), width=8),
+        overlay.field("parent", operation["parent_operation_id"] or "none", width=8),
+        overlay.field(
+            "order", f"{operation['order_state']} (seq {operation['operation_sequence']})",
+            width=8,
+        ),
+    ])
     facts = operation["facts"]
     emitted_section = False
     for heading, kind in _NAMED_FACT_SECTIONS:
@@ -266,41 +266,30 @@ def _wrap_continuation(command: str, width: int) -> list[str]:
 
 
 def render_telemetry_page(
-    page: SessionDetailPage, scope: TelemetryViewScope
+    page: SessionDetailPage, scope: TelemetryViewScope, *, width: int,
 ) -> tuple[FragmentLine, ...]:
     """Render one canonical ``SessionDetailPage`` into precomputed overlay lines."""
 
     lines = _header_lines(scope)
     if page["owner_state"] == "deleted":
-        lines.append([overlay.value("owner: deleted", theme.WARNING)])
-        lines.extend(
-            _wrapped_value_lines(
-                "source session is no longer live; retained operations are unavailable",
-                style=theme.DIM,
-            )
-        )
-        lines.extend(
-            _wrapped_value_lines(
-                "switch to a live session or start a new session to inspect telemetry",
-                style=theme.DIM,
-            )
-        )
-        lines.extend(_footer_hint())
-        return tuple(lines)
+        lines.extend([
+            [overlay.value("owner: deleted", theme.WARNING)],
+            [overlay.value("source session is no longer live; retained operations are unavailable", theme.DIM)],
+            [overlay.value("switch to a live session or start a new session to inspect telemetry", theme.DIM)],
+            *_footer_hint(),
+        ])
+        return _wrap_lines(lines, width)
 
     items = page["items"]
     lines.append(
         [overlay.value(f"as of {page['as_of_sequence']} · {len(items)} operations", theme.DIM)]
     )
     if not items:
-        lines.append(overlay.blank())
-        lines.append([overlay.value("no retained operations match this query", theme.DIM)])
-        lines.extend(
-            _wrapped_value_lines(
-                "run a turn or broaden /telemetry filters to inspect operations",
-                style=theme.DIM,
-            )
-        )
+        lines.extend([
+            overlay.blank(),
+            [overlay.value("no retained operations match this query", theme.DIM)],
+            [overlay.value("run a turn or broaden /telemetry filters to inspect operations", theme.DIM)],
+        ])
     else:
         for operation in items:
             lines.extend(_operation_lines(operation))
@@ -310,11 +299,12 @@ def render_telemetry_page(
         lines.append(overlay.blank())
         lines.append([overlay.label("next page:")])
         command = continuation_command(scope.params, next_cursor)
-        for chunk in _wrap_continuation(command, CONTENT_WIDTH - 2):
-            lines.append([overlay.value(f"  {chunk}")])
+        indent = "  " if width > 2 else ""
+        for chunk in _wrap_continuation(command, width - len(indent)):
+            lines.append([overlay.value(f"{indent}{chunk}")])
 
     lines.extend(_footer_hint())
-    return tuple(lines)
+    return _wrap_lines(lines, width)
 
 
 def render_telemetry_error(
@@ -322,17 +312,17 @@ def render_telemetry_error(
     recovery: str,
     scope: TelemetryViewScope,
     *,
+    width: int,
     warning: bool = False,
 ) -> tuple[FragmentLine, ...]:
     """Render one typed telemetry read failure with concise recovery text."""
 
-    lines = _header_lines(scope)
-    lines.extend(
-        _wrapped_value_lines(headline, style=theme.WARNING if warning else theme.ERROR)
-    )
-    lines.extend(_wrapped_value_lines(recovery, style=theme.DIM))
-    lines.extend(_footer_hint())
-    return tuple(lines)
+    return _wrap_lines([
+        *_header_lines(scope),
+        [overlay.value(headline, theme.WARNING if warning else theme.ERROR)],
+        [overlay.value(recovery, theme.DIM)],
+        *_footer_hint(),
+    ], width)
 
 
 def plain_lines_text(lines: Sequence[FragmentLine]) -> str:
@@ -348,11 +338,9 @@ def plain_lines_text(lines: Sequence[FragmentLine]) -> str:
 
 __all__ = [
     "CHILD_SCOPE_WARNING",
-    "CONTENT_WIDTH",
     "KEY_HINT",
     "MAX_FACT_VALUE_CHARS",
     "TELEMETRY_USAGE",
-    "TelemetryCommandInput",
     "TelemetryCommandOutput",
     "TelemetryViewScope",
     "continuation_command",

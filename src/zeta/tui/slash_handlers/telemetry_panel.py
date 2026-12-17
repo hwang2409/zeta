@@ -3,16 +3,17 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
 
 from prompt_toolkit.document import Document
 
 from ...core.session import env_home
+from ...protocol import MAX_FRAME_BYTES
+from ...protocol.framing import result_fits
 from ...read_page import InvalidParams, TooLarge
-from ...server.protocol import FrameCodec
 from ..cards.telemetry import (
-    TelemetryCommandInput,
     TelemetryCommandOutput,
     TelemetryViewScope,
     parse_telemetry_args,
@@ -21,17 +22,29 @@ from ..cards.telemetry import (
     render_telemetry_page,
 )
 from ..composer import FullScreenPromptSession
+from ..layout import STATUS_CARD_MAX_WIDTH, status_card_frame_limit
 from ..overlay import FragmentLine, OverlayControl
 
 STALE_RESULT_MESSAGE = "telemetry result discarded: viewed session changed"
-_FRAME_CODEC = FrameCodec()
 
 
-def run_telemetry_worker(inputs: object) -> TelemetryCommandOutput:
+@dataclass(frozen=True, slots=True)
+class TelemetryCommandInput:
+    """Frozen input passed from prepare to the off-loop slash worker."""
+
+    home: Path
+    scope: TelemetryViewScope
+    full_screen: bool
+    width: int
+    usage_error: str | None = None
+
+    def run(self) -> TelemetryCommandOutput:
+        return _run_telemetry_worker(self)
+
+
+def _run_telemetry_worker(inputs: TelemetryCommandInput) -> TelemetryCommandOutput:
     """Read scalar session detail and format overlay lines off the TUI event loop."""
 
-    if not isinstance(inputs, TelemetryCommandInput):
-        raise TypeError("expected TelemetryCommandInput")
     if inputs.usage_error is not None:
         return TelemetryCommandOutput(
             inputs.scope, inputs.full_screen, usage_error=inputs.usage_error
@@ -40,7 +53,7 @@ def run_telemetry_worker(inputs: object) -> TelemetryCommandOutput:
     from ...telemetry.receiver import reader
 
     def fits(result: object) -> bool:
-        return _FRAME_CODEC.response_fits("tui", result)
+        return result_fits("tui", result, MAX_FRAME_BYTES)
 
     try:
         page = reader.TelemetryDetailReader(inputs.home).session_detail(
@@ -51,12 +64,14 @@ def run_telemetry_worker(inputs: object) -> TelemetryCommandOutput:
             f"operation not found: {exc.operation_id[:8]}",
             "run /telemetry to list retained operations for this source root",
             inputs.scope,
+            width=inputs.width,
         )
     except reader.Unavailable:
         lines = render_telemetry_error(
             "telemetry off: no telemetry database exists",
             "enable telemetry and run a turn before inspecting /telemetry",
             inputs.scope,
+            width=inputs.width,
             warning=True,
         )
     except reader.SchemaMismatch:
@@ -64,21 +79,24 @@ def run_telemetry_worker(inputs: object) -> TelemetryCommandOutput:
             "telemetry schema mismatch: database schema is unsupported",
             "restart zeta so the built-in receiver migrates the database",
             inputs.scope,
+            width=inputs.width,
         )
     except TooLarge:
         lines = render_telemetry_error(
             "result too large: one operation exceeds the frame budget",
             "retry with a narrower filter or inspect /status",
             inputs.scope,
+            width=inputs.width,
         )
     except InvalidParams:
         lines = render_telemetry_error(
             "invalid telemetry query or stale cursor",
             "run /telemetry without --cursor to start a fresh page",
             inputs.scope,
+            width=inputs.width,
         )
     else:
-        lines = render_telemetry_page(page, inputs.scope)
+        lines = render_telemetry_page(page, inputs.scope, width=inputs.width)
 
     plain = "" if inputs.full_screen else plain_lines_text(lines)
     return TelemetryCommandOutput(
@@ -113,7 +131,12 @@ class TelemetryPanelMixin:
             self._telemetry_scope_tuple()
         )
         params, usage_error = parse_telemetry_args(args, root_session_id)
-        full_screen = self._full_screen_active()
+        session = self._active_session
+        full_screen = isinstance(session, FullScreenPromptSession)
+        frame_width = (
+            status_card_frame_limit(session.app.output.get_size().columns)
+            if full_screen else STATUS_CARD_MAX_WIDTH
+        )
         if usage_error is None and full_screen:
             self._consume_overlay_submission()
         scope = TelemetryViewScope(
@@ -125,7 +148,8 @@ class TelemetryPanelMixin:
         )
         home = Path(self._zeta_home or env_home())
         return TelemetryCommandInput(
-            home=home, scope=scope, full_screen=full_screen, usage_error=usage_error
+            home=home, scope=scope, full_screen=full_screen,
+            width=max(1, frame_width - 2), usage_error=usage_error,
         )
 
     def publish_slash_telemetry(self, output: object) -> str:
@@ -194,5 +218,4 @@ class TelemetryPanelMixin:
 __all__ = [
     "STALE_RESULT_MESSAGE",
     "TelemetryPanelMixin",
-    "run_telemetry_worker",
 ]

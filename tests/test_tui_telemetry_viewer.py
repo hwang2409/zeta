@@ -207,9 +207,9 @@ async def test_telemetry_runs_reader_and_formatting_off_event_loop(
         observed_threads["reader"] = threading.get_ident()
         return real_detail(self, params, fits)
 
-    def tracked_render(page, scope):
+    def tracked_render(page, scope, *, width):
         observed_threads["render"] = threading.get_ident()
-        return real_render(page, scope)
+        return real_render(page, scope, width=width)
 
     monkeypatch.setattr(reader.TelemetryDetailReader, "session_detail", tracked_detail)
     monkeypatch.setattr(telemetry_card, "render_telemetry_page", tracked_render)
@@ -356,27 +356,28 @@ async def test_telemetry_normal_narrow_scroll_and_continuation(tmp_path: Path) -
     app, home = _make_app(tmp_path)
     db_path = _init_db(home)
     session_id = app.loop.store.session_id
+    parent = "parent-" + "0123456789" * 8
     for idx, op_id in enumerate((OP_1, OP_2, OP_3, OP_4, OP_5, OP_6), 1):
         _seed_op(
             home, db_path, session_id, op_id,
-            facts.Operation(facts.Kind.MODEL, parent_id="parent-shared", turn_id="turn-shared", turn_number=idx),
+            facts.Operation(facts.Kind.MODEL, parent_id=parent, turn_id="turn-shared", turn_number=idx),
             facts.DecisionFact(facts.Decision.RETRY),
             facts.PhaseFact("dispatch", 0, 2),
             facts.OperationOutcome(facts.Kind.MODEL, facts.Result.SUCCESS),
         )
 
     try:
+        _paint_rows(app, 44, 16)  # Set the terminal size before opening the overlay.
         assert await await_or_fail(
             app._slash_commands.dispatch_async(app, "/telemetry --turn turn-shared --limit 3"),
             what="first page",
         ) == ""
         assert app.telemetry_panel_active
 
-        for width in (80, 44):
-            rows = _paint_rows(app, width, 16)
-            assert all(cell_len(row) <= width for row in rows)
-            assert any("┌" in row and "┐" in row for row in rows)
-            assert any("└" in row and "┘" in row for row in rows)
+        rows = _paint_rows(app, 44, 16)
+        assert all(cell_len(row) <= 44 for row in rows)
+        assert any("┌" in row and "┐" in row for row in rows)
+        assert any("└" in row and "┘" in row for row in rows)
 
         # Scroll through the long overlay with real key bindings
         control = app._telemetry_panel_control
@@ -394,7 +395,7 @@ async def test_telemetry_normal_narrow_scroll_and_continuation(tmp_path: Path) -
         end_offset = control.offset
         assert end_offset > 0
 
-        bottom_rows = _paint_rows(app, 80, 16)
+        bottom_rows = _paint_rows(app, 44, 32)
         box_lines = [
             row.split("│", 1)[1].rsplit("│", 1)[0].rstrip()
             for row in bottom_rows
@@ -408,8 +409,12 @@ async def test_telemetry_normal_narrow_scroll_and_continuation(tmp_path: Path) -
             else:
                 break
         continuation = "".join(continuation_parts).strip()
-        assert continuation.startswith("/telemetry --turn turn-shared --cursor ")
-        assert continuation.endswith(" --limit 3")
+        page = reader.TelemetryDetailReader(home).session_detail(
+            {"session_id": session_id, "turn_id": "turn-shared", "limit": 3}, lambda _: True,
+        )
+        cursor = page["next_cursor"]
+        assert cursor is not None and len(cursor) > 120
+        assert continuation == f"/telemetry --turn turn-shared --cursor {cursor} --limit 3"
 
         _press_key(app, "home")
         assert control.offset == 0
@@ -422,10 +427,15 @@ async def test_telemetry_normal_narrow_scroll_and_continuation(tmp_path: Path) -
         assert await await_or_fail(
             app._slash_commands.dispatch_async(app, continuation), what="second page",
         ) == ""
-        page2_screen = "\n".join(_paint_rows(app, 80, 60))
+        page2_screen = "\n".join(_paint_rows(app, 44, 100))
         assert f"logical_call {OP_4[:8]}" in page2_screen
         assert f"logical_call {OP_6[:8]}" in page2_screen
         assert "next page:" not in page2_screen
+        visible_text = "".join(
+            row.split("│", 1)[1].rsplit("│", 1)[0].strip()
+            for row in page2_screen.splitlines() if "│" in row
+        )
+        assert f"parent  {parent}" in visible_text
     finally:
         await app.close()
 
