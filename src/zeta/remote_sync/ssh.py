@@ -17,11 +17,13 @@ from typing import BinaryIO
 from urllib.parse import unquote, urlparse
 
 from .. import memory_migration_plan, project_schema, storage_format
+from ..core import session_operation, session_publication, session_tree_budget
 from ..core.process_env import subprocess_env
 from ..core.session_files import (
     GENERATION_DOMAIN,
     REFERENCES_DOMAIN,
     SESSION_REFERENCE_GENERATION,
+    SessionError,
     quarantine_path,
     reservation_path,
 )
@@ -49,44 +51,17 @@ from . import (
     _rewrite_cwd,
     _safe_component,
     _snapshot_reference_ids,
+    _transfer_paths,
     _tree_state,
     _write_json,
     project_publish,
 )
+from .errors import RemoteSessionPendingError
 from .project_publish import PreparedTransfer, prepare_project_transfer
 
 _HOST = re.compile(r"[A-Za-z0-9_.@-]+\Z")
 DEFAULT_MAX_ARCHIVE_BYTES = 1 << 30
 DEFAULT_MAX_ARCHIVE_MEMBERS = 200_000
-
-_SESSION_FETCH_SCRIPT = r'''
-import fcntl, pathlib, sys, tarfile
-home = pathlib.Path(sys.argv[1]).expanduser().resolve()
-ident = sys.argv[2]
-if pathlib.Path(ident).parts != (ident,): sys.exit(45)
-def _reject(reason): print(f"zeta-remote: {reason}", file=sys.stderr); sys.exit(46)
-parent = home / "sessions"
-if not parent.is_dir(): sys.exit(44)
-root = parent / ident
-if not root.is_dir() or root.is_symlink(): sys.exit(44)
-locks = []
-try:
-    for path in [root / ".lock", *(path for path in sorted(root.rglob(".lock")) if path.parent != root)]:
-        if path.is_file() and not path.is_symlink():
-            handle = path.open("rb"); fcntl.flock(handle.fileno(), fcntl.LOCK_EX); locks.append(handle)
-    with tarfile.open(fileobj=sys.stdout.buffer, mode="w|gz") as archive:
-        for path in [root, *sorted(root.rglob("*"))]:
-            relative = path.relative_to(root)
-            if path.name == ".retention-pin.json": continue
-            if path.is_symlink(): _reject(f"{path.relative_to(home)}: symlink in session")
-            if path.name in {".lock", ".spill.lock", "runtime.lease"}: continue
-            if path.is_dir() or path.is_file():
-                archive.add(path, arcname=str(pathlib.Path("payload") / relative), recursive=False)
-            else: _reject(f"{path.relative_to(home)}: not a file or directory")
-finally:
-    for handle in reversed(locks): handle.close()
-'''
-
 
 # Remote Python need not have zeta installed: ship the local first-open owner itself.
 # Shipped to remote hosts: Python 3.8 stdlib only (Ubuntu 20.04 /usr/bin/python3).
@@ -298,7 +273,7 @@ print(value, end="")
 # "{ident}" placeholder is filled at remote runtime by str.format).
 _RESERVATION_RELATIVE = reservation_path(Path(), "{ident}").as_posix()
 _QUARANTINE_RELATIVE = quarantine_path(Path(), "{ident}").as_posix()
-_SESSION_REFERENCE_GATE = _REMOTE_WRITER_EPOCH + _REMOTE_OPEN_CREATED + rf'''
+_SESSION_REFERENCE_GATE = "from __future__ import annotations\n" + _REMOTE_WRITER_EPOCH + _REMOTE_OPEN_CREATED + rf'''
 _SESSION_RETENTION_EPOCH = {FEATURE_EPOCHS[StorageFeature.SESSION_RETENTION]}
 _GENERATION_NAME = {SESSION_REFERENCE_GENERATION!r}
 _REFERENCE_LOCK_NAME = {domain_lock_name(RETENTION_HOME_ID, REFERENCES_DOMAIN)!r}
@@ -365,9 +340,9 @@ def _bump_generation_locked(home):
         os.close(directory_fd)
 
 @contextlib.contextmanager
-def _reference_gate(home, installed_ids, referenced_ids):
+def _reference_gate(home, ids, *, nonblocking=False):
     if _writer_epoch(home) < _SESSION_RETENTION_EPOCH:
-        yield
+        yield lambda: None
         return
     home.mkdir(mode=0o700, parents=True, exist_ok=True)
     home_fd = os.open(home, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -382,12 +357,13 @@ def _reference_gate(home, installed_ids, referenced_ids):
                 info = os.fstat(fd)
                 if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
                     _reject("session reference authority is unsafe")
-                fcntl.flock(fd, fcntl.LOCK_SH)
                 try:
-                    _validate_reference_ids(home, (*installed_ids, *referenced_ids))
-                    if installed_ids:
-                        _bump_generation(home, lock_dir_fd)
-                    yield
+                    fcntl.flock(fd, fcntl.LOCK_SH | (fcntl.LOCK_NB if nonblocking else 0))
+                except BlockingIOError:
+                    sys.exit(56)
+                try:
+                    _validate_reference_ids(home, ids)
+                    yield lambda: _bump_generation(home, lock_dir_fd)
                 finally:
                     fcntl.flock(fd, fcntl.LOCK_UN)
             finally:
@@ -399,6 +375,118 @@ def _reference_gate(home, installed_ids, referenced_ids):
 '''
 
 
+_REMOTE_PUBLICATION = (
+    f"\nSESSION_PUBLICATION_ROOT = {session_publication.SESSION_PUBLICATION_ROOT!r}\n"
+    f"SESSION_PUBLICATION_STRIPES = {session_publication.SESSION_PUBLICATION_STRIPES}\n"
+    "import hashlib, re\nfrom contextlib import ExitStack\n"
+    + "\n".join(inspect.getsource(fn) for fn in (
+        session_publication.stripe_index, session_publication._check_entry, session_publication.lock_stripes,
+    ))
+    + r'''
+@contextlib.contextmanager
+def _publication(home, ident, referenced=(), *, exporting=False):
+    try: index = stripe_index(ident)
+    except ValueError: sys.exit(45)
+    with _reference_gate(home, (ident, *referenced), nonblocking=exporting) as mark_installed:
+        with ExitStack() as owner:
+            try: lock_stripes(home, (index,), owner)
+            except BlockingIOError: sys.exit(56)
+            except OSError: _reject("session publication authority is unsafe or unavailable")
+            yield mark_installed
+
+
+def _session_paths(root):
+    for path in sorted(root.rglob("*")):
+        if SESSION_PUBLICATION_ROOT not in path.relative_to(root).parts:
+            yield path
+'''
+)
+
+_REMOTE_OPERATION = (
+    f"\nOPERATION_FILE = {session_operation.OPERATION_FILE!r}\n"
+    f"MAX_NEW_SESSION_OPERATION_ARTIFACT_BYTES = {session_operation.MAX_NEW_SESSION_OPERATION_ARTIFACT_BYTES}\n"
+    f"_OPERATION_EPOCH = {FEATURE_EPOCHS[StorageFeature.IDEMPOTENT_NEW_SESSION]}\n"
+    f"_WINDOW = {session_operation._WINDOW!r}\n"
+    + "_ARTIFACT_KEYS = {" + ", ".join(
+        f"{version}: frozenset({sorted(keys)!r})" for version, keys in session_operation._ARTIFACT_KEYS.items()
+    ) + "}\n"
+    + "".join(f"{name} = frozenset({sorted(getattr(session_operation, name))!r})\n"
+              for name in ("_SETTINGS_KEYS", "_SETTINGS_V2", "_BUDGET_KEYS"))
+    + "\n".join(inspect.getsource(fn) for fn in (
+        SessionError, session_tree_budget.BudgetError, session_tree_budget._count,
+        session_tree_budget._invalid, session_tree_budget._object,
+        session_tree_budget._window_policy_parts, session_tree_budget._validate_window_policy,
+        session_operation._canonical, session_operation._decode_operation, session_operation._read_operation,
+    ))
+    + r'''
+def _check_operation(home, ident, fd, *, exporting=False):
+    try:
+        observed = _read_operation(fd)
+    except (OSError, ValueError, RecursionError):
+        _reject("invalid or unsafe session operation record")
+    if observed is None:
+        return None
+    artifact, info, data = observed
+    if _writer_epoch(home) < _OPERATION_EPOCH or artifact["operation_digest"][:32] != ident:
+        _reject("incompatible session operation record")
+    if artifact["initial_settings_state"] != "complete":
+        if exporting:
+            sys.exit(55)
+        _reject("cannot install a pending session operation")
+    return info.st_dev, info.st_ino, hashlib.sha256(data).digest()
+'''
+)
+
+_SESSION_FETCH_SCRIPT = _SESSION_REFERENCE_GATE + _REMOTE_PUBLICATION + _REMOTE_OPERATION + r'''
+import tarfile
+home = pathlib.Path(sys.argv[1]).expanduser().resolve()
+ident = sys.argv[2]
+
+
+with _publication(home, ident, exporting=True), ExitStack() as held:
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    try:
+        parent = os.open(home / "sessions", flags)
+        held.callback(os.close, parent)
+        fd = os.open(ident, flags, dir_fd=parent)
+        held.callback(os.close, fd)
+    except FileNotFoundError:
+        sys.exit(44)
+    try: fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except BlockingIOError: sys.exit(56)
+    def prove_generation():
+        info = os.fstat(fd)
+        entry = os.stat(ident, dir_fd=parent, follow_symlinks=False)
+        if (info.st_nlink == 0 or not os.path.samestat(info, entry)
+                or not os.path.samestat(info, root.lstat())): sys.exit(56)
+    root = home / "sessions" / ident
+    prove_generation()
+    operation = _check_operation(home, ident, fd, exporting=True)
+    if operation is not None: os.fsync(fd)
+    locks = [root / ".lock", *(path for path in _session_paths(root) if path.name == ".lock" and path.parent != root)]
+    for path in locks:
+        try: lock = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except FileNotFoundError: continue
+        held.callback(os.close, lock)
+        info = os.fstat(lock)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1: _reject("unsafe session append lock")
+        fcntl.flock(lock, fcntl.LOCK_EX)
+    prove_generation()
+    with tarfile.open(fileobj=sys.stdout.buffer, mode="w|gz") as archive:
+        for path in [root, *_session_paths(root)]:
+            relative = path.relative_to(root)
+            if path == root / _RETENTION_PIN_FILENAME: continue
+            if path.is_symlink(): _reject(f"{path.relative_to(home)}: symlink in session")
+            if path.name in {".lock", ".spill.lock", "runtime.lease"}: continue
+            if path.is_dir() or path.is_file():
+                archive.add(path, arcname=str(pathlib.Path("payload") / relative), recursive=False)
+            else: _reject(f"{path.relative_to(home)}: not a file or directory")
+        prove_generation()
+        if _check_operation(home, ident, fd, exporting=True) != operation: sys.exit(56)
+    sys.stdout.buffer.flush()
+'''
+
+
 _SESSION_INSTALL_BODY = r'''
 import hashlib, shutil, tarfile, tempfile
 home = pathlib.Path(sys.argv[1]).expanduser().resolve()
@@ -406,12 +494,15 @@ ident, expected = sys.argv[2], sys.argv[3]
 max_members, max_bytes = int(sys.argv[4]), int(sys.argv[5])
 referenced = tuple(json.loads(sys.argv[6]))
 if pathlib.Path(ident).parts != (ident,): sys.exit(45)
+try: stripe_index(ident)
+except ValueError: sys.exit(45)
+_writer_epoch(home)
 parent = home / "sessions"; parent.mkdir(parents=True, exist_ok=True, mode=0o700)
 destination = parent / ident
 def digest(root):
     value = hashlib.sha256()
     if not root.exists(): return "missing"
-    for path in sorted(root.rglob("*")):
+    for path in _session_paths(root):
         if path == root / _RETENTION_PIN_FILENAME:
             continue
         if path.is_symlink(): _reject(f"{path.relative_to(home)}: symlink in session")
@@ -420,51 +511,56 @@ def digest(root):
             with path.open("rb") as stream:
                 while chunk := stream.read(1024 * 1024): value.update(chunk)
     return value.hexdigest()
-with _reference_gate(home, (ident,), referenced):
-    lease = None
-    if destination.exists():
-        lease = os.open(destination, os.O_RDONLY | os.O_DIRECTORY)
-        try: fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError: sys.exit(48)
-    if expected != digest(destination): sys.exit(47)
-    staging = pathlib.Path(tempfile.mkdtemp(prefix=f".{ident}.incoming-", dir=parent))
-    try:
-        members = declared = extracted = 0
-        with tarfile.open(fileobj=sys.stdin.buffer, mode="r|gz") as archive:
-            for member in archive:
-                members += 1
-                if members > max_members: sys.exit(49)
-                if member.size < 0: _reject(f"archive member {member.name}: negative size")
-                declared += member.size
-                if declared > max_bytes: sys.exit(50)
-                if shutil.disk_usage(parent).free < declared - extracted: sys.exit(51)
-                parts = pathlib.PurePosixPath(member.name).parts
-                if not parts or parts[0] != "payload" or any(p in {"", ".", ".."} for p in parts) or member.issym() or member.islnk(): _reject(f"archive member {member.name}: unsafe path or link")
-                target = staging.joinpath(*parts[1:])
-                if target.name == "runtime.lease": _reject(f"archive member {member.name}: runtime lease")
-                if member.isdir(): target.mkdir(parents=True, exist_ok=True, mode=0o700)
-                elif member.isfile():
-                    target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-                    source = archive.extractfile(member)
-                    if source is None: _reject(f"archive member {member.name}: unreadable")
-                    with target.open("wb") as output:
-                        remaining = member.size
-                        while remaining:
-                            chunk = source.read(min(1024 * 1024, remaining))
-                            if not chunk: _reject(f"archive member {member.name}: truncated")
-                            extracted += len(chunk); remaining -= len(chunk)
-                            if extracted > max_bytes: sys.exit(50)
-                            output.write(chunk)
-                        if source.read(1): sys.exit(50)
-                    target.chmod(0o600)
-                    # Retention age is transcript mtime; a copy must not reset it.
-                    try: os.utime(target, (member.mtime, member.mtime))
-                    except (OverflowError, ValueError): _reject(f"archive member {member.name}: invalid mtime")
-                else: _reject(f"archive member {member.name}: not a file or directory")
-        manifest = json.loads((staging / "transfer.json").read_text())
-        resume_cwd = pathlib.Path(manifest.get("resume_cwd", ""))
-        expected_cwd = home / "remote-workspaces" / ident
-        if resume_cwd != expected_cwd: _reject("transfer.json: resume_cwd does not match the remote workspace")
+with tempfile.TemporaryDirectory(prefix=f".{ident}.incoming-", dir=parent) as temporary:
+    staging = pathlib.Path(temporary) / ident
+    staging.mkdir(mode=0o700)
+    members = declared = extracted = 0
+    with tarfile.open(fileobj=sys.stdin.buffer, mode="r|gz") as archive:
+        for member in archive:
+            members += 1
+            if members > max_members: sys.exit(49)
+            if member.size < 0: _reject(f"archive member {member.name}: negative size")
+            declared += member.size
+            if declared > max_bytes: sys.exit(50)
+            if shutil.disk_usage(parent).free < declared - extracted: sys.exit(51)
+            parts = pathlib.PurePosixPath(member.name).parts
+            if not parts or parts[0] != "payload" or any(p in {"", ".", ".."} for p in parts) or member.issym() or member.islnk(): _reject(f"archive member {member.name}: unsafe path or link")
+            target = staging.joinpath(*parts[1:])
+            if target.name == "runtime.lease" or SESSION_PUBLICATION_ROOT in parts: _reject(f"archive member {member.name}: runtime lease")
+            if member.isdir(): target.mkdir(parents=True, exist_ok=True, mode=0o700)
+            elif member.isfile():
+                target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+                source = archive.extractfile(member)
+                if source is None: _reject(f"archive member {member.name}: unreadable")
+                with target.open("wb") as output:
+                    remaining = member.size
+                    while remaining:
+                        chunk = source.read(min(1024 * 1024, remaining))
+                        if not chunk: _reject(f"archive member {member.name}: truncated")
+                        extracted += len(chunk); remaining -= len(chunk)
+                        if extracted > max_bytes: sys.exit(50)
+                        output.write(chunk)
+                    if source.read(1): sys.exit(50)
+                target.chmod(0o600)
+                # Retention age is transcript mtime; a copy must not reset it.
+                try: os.utime(target, (member.mtime, member.mtime))
+                except (OverflowError, ValueError): _reject(f"archive member {member.name}: invalid mtime")
+            else: _reject(f"archive member {member.name}: not a file or directory")
+    staged_fd = os.open(staging, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try: _check_operation(home, ident, staged_fd)
+    finally: os.close(staged_fd)
+    manifest = json.loads((staging / "transfer.json").read_text())
+    resume_cwd = pathlib.Path(manifest.get("resume_cwd", ""))
+    expected_cwd = home / "remote-workspaces" / ident
+    if resume_cwd != expected_cwd: _reject("transfer.json: resume_cwd does not match the remote workspace")
+    with _publication(home, ident, referenced) as mark_installed, ExitStack() as held:
+        if os.path.lexists(destination):
+            lease = os.open(destination, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            held.callback(os.close, lease)
+            try: fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError: sys.exit(48)
+            if not os.path.samestat(os.fstat(lease), destination.lstat()): sys.exit(56)
+        if expected != digest(destination): sys.exit(47)
         expected_cwd.mkdir(parents=True, exist_ok=True, mode=0o700)
         pin = destination / _RETENTION_PIN_FILENAME
         # Keep this fail-closed rule identical to _preserve_retention_pin():
@@ -485,24 +581,27 @@ with _reference_gate(home, (ident,), referenced):
             finally: os.close(directory_fd)
         backup = parent / f".{ident}.replaced-{os.getpid()}"
         if backup.exists(): shutil.rmtree(backup)
+        mark_installed()
+        installed = False
         try:
             if destination.exists():
                 destination.rename(backup)
                 _fsync_directory(parent)
             staging.rename(destination)
+            installed = True
             _fsync_directory(parent)
         except BaseException:
-            if backup.exists() and not destination.exists():
+            if installed:
+                destination.rename(staging)
+            if backup.exists():
                 backup.rename(destination)
-                _fsync_directory(parent)
+            _fsync_directory(parent)
             raise
         if backup.exists(): shutil.rmtree(backup)
-    finally:
-        if staging.exists(): shutil.rmtree(staging)
 '''
 
 
-_SESSION_INSTALL_SCRIPT = _SESSION_REFERENCE_GATE + _SESSION_INSTALL_BODY
+_SESSION_INSTALL_SCRIPT = _SESSION_REFERENCE_GATE + _REMOTE_PUBLICATION + _REMOTE_OPERATION + _SESSION_INSTALL_BODY
 
 
 _PROJECT_INSTALL_WRAPPER = r"""
@@ -741,6 +840,23 @@ class SshTransport:
             _PROJECT_FETCH_SCRIPT, "project", ident, destination
         )
 
+    def _fetch_error(
+        self, result: subprocess.CompletedProcess[bytes], kind: str, ident: str,
+    ) -> RemoteSyncError:
+        stderr = result.stderr.decode(errors="replace").strip()
+        status = result.returncode
+        if (kind, status) == ("session", 55):
+            return RemoteSessionPendingError()
+        messages = {
+            (kind, 44): f"remote {kind} {ident} was not found",
+            (kind, 52): f"project registry busy on {self.name}; retry",
+            ("session", 54): stderr or "session reference unavailable",
+            ("session", 56): "remote session is changing; retry",
+        }
+        return RemoteSyncError(messages.get(
+            (kind, status), f"SSH snapshot failed on {self.host} (exit {status}): {stderr}",
+        ))
+
     def _fetch_archive(
         self, script: str, kind: str, ident: str, destination: Path
     ) -> None:
@@ -751,15 +867,8 @@ class SshTransport:
                 [self._home(), ident],
                 archive,
             )
-            if result.returncode == 44:
-                raise RemoteSyncError(f"remote {kind} {ident} was not found")
-            if result.returncode == 52:
-                raise RemoteSyncError(f"project registry busy on {self.name}; retry")
             if result.returncode:
-                raise RemoteSyncError(
-                    f"SSH snapshot failed on {self.host} (exit {result.returncode}): "
-                    f"{result.stderr.decode(errors='replace').strip()}"
-                )
+                raise self._fetch_error(result, kind, ident)
             _unpack(
                 archive,
                 destination,
@@ -812,6 +921,8 @@ class SshTransport:
     def _raise_install_error(
         self, result: subprocess.CompletedProcess[bytes], *, project: bool
     ) -> None:
+        if result.returncode == 56:
+            raise RemoteSyncError("remote session is changing; retry")
         if result.returncode == 47:
             raise RemoteSyncError(
                 "remote changed during transfer; retry after inspection"
@@ -913,7 +1024,7 @@ class SshTransport:
 
 def _pack(source: Path, destination: Path) -> None:
     with tarfile.open(destination, mode="w:gz") as archive:
-        for path in [source, *sorted(source.rglob("*"))]:
+        for path in [source, *_transfer_paths(source)]:
             if path.is_symlink():
                 raise RemoteSyncError("cannot upload a symlink")
             relative = path.relative_to(source)
@@ -1005,7 +1116,7 @@ def _validate_member(member: tarfile.TarInfo) -> None:
     if (
         not parts
         or parts[0] != "payload"
-        or any(part in {"", ".", ".."} for part in parts)
+        or any(part in {"", ".", "..", session_publication.SESSION_PUBLICATION_ROOT} for part in parts)
         or member.issym()
         or member.islnk()
     ):

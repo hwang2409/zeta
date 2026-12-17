@@ -3595,7 +3595,7 @@ async def test_resume_replays_historical_agent_wait_call_with_scripted_backend(
 
     session_id = opened.store.session_id
     opened.store.close()
-    resumed = manager.open(session_id)
+    resumed = (await asyncio.to_thread(manager.open, session_id))
     backend = FakeBackend([ScriptedTurn(content=[TextContent("resumed")])])
     loop = AgentLoop(backend, resumed.store, skill_catalog=SkillCatalog.empty())
     [event async for event in loop.run_turn("continue", origin=MessageOrigin.USER)]
@@ -3617,7 +3617,7 @@ async def test_resume_replays_the_same_context_branch(tmp_path: Path) -> None:
     expected = await ContextAssembler(opened.store).assemble()
     session_id = opened.store.session_id
     opened.store.close()
-    resumed = manager.open(session_id)
+    resumed = (await asyncio.to_thread(manager.open, session_id))
     actual = await ContextAssembler(resumed.store).assemble()
 
     assert actual == expected
@@ -3915,6 +3915,7 @@ def test_session_rename_cli_persists_and_clears(tmp_path, monkeypatch):
     assert main(["session", "rename", "missing", "name"]) == 1
 
 
+@pytest.mark.platform
 @pytest.mark.parametrize("link_location", ["session", "lock", "nested", "root"])
 def test_session_delete_does_not_follow_links(tmp_path, link_location):
     manager = SessionManager(tmp_path / "home")
@@ -3924,11 +3925,12 @@ def test_session_delete_does_not_follow_links(tmp_path, link_location):
     outside.mkdir()
     sentinel = outside / "keep"
     sentinel.write_text("keep")
-    session = root / "session"
+    session_id = "ab" * 16
+    session = root / session_id
     if link_location == "root":
         root.rmdir()
         root.symlink_to(outside, target_is_directory=True)
-        (outside / "session").mkdir()
+        (outside / session_id).mkdir()
     elif link_location == "session":
         session.symlink_to(outside, target_is_directory=True)
     else:
@@ -3937,11 +3939,11 @@ def test_session_delete_does_not_follow_links(tmp_path, link_location):
             sentinel if link_location == "lock" else outside
         )
     if link_location == "nested":
-        manager.delete("session")
+        manager.delete(session_id)
         assert not session.exists()
     else:
         with pytest.raises(SessionError, match="could not be deleted"):
-            manager.delete("session")
+            manager.delete(session_id)
     assert sentinel.read_text() == "keep"
 
 

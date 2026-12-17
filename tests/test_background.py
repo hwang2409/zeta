@@ -3083,7 +3083,7 @@ async def test_archive_private_and_session_scoped(tmp_path: Path) -> None:
 
     await tasks.close()
     store.close()
-    manager.delete(opened.metadata.session_id)
+    await manager.delete_async(opened.metadata.session_id)
     assert not archive_path.exists()
 
 

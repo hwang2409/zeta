@@ -7,6 +7,7 @@ import subprocess
 import sys
 import threading
 from dataclasses import asdict, replace
+from datetime import UTC, datetime
 
 import pytest
 
@@ -30,6 +31,7 @@ from zeta.core.session_tree_budget import (
     BudgetRefusal,
     BudgetSource,
     BudgetUsageError,
+    BudgetWindowPolicy,
     SessionTreeBudget,
 )
 from zeta.core.store import ConversationStore
@@ -51,7 +53,7 @@ _OTHER = "b" * 32
 _USAGE = {"input_tokens": 3, "output_tokens": 2}
 
 
-def _root(home, epoch=None):
+def _root(home, epoch=16):
     root = home / "sessions" / _ROOT.session_id
     advance(home, expected_epoch=0, target_epoch=epoch)
     root.mkdir(parents=True)
@@ -95,6 +97,11 @@ async def test_create_atomic_idempotent_and_immutable(ledger, tmp_path):
     assert a.root_session_id == _ROOT.session_id
     assert sidecar.stat().st_mode & 0o777 == 0o600
     before = sidecar.read_bytes()
+    assert before == (
+        '{"version":1,"root_session_id":"root","limits":{"requests":4,"tokens":100,"provider_turns":2},'
+        '"used":{"requests":0,"tokens":0,"provider_turns":0},"in_flight_attempts":[],'
+        f'"crossed":{{"warning":[],"exhausted":[]}},"updated_at":"{a.updated_at}"}}\n'
+    ).encode()
     with pytest.raises(BudgetConflict) as exc:
         await other.create(BudgetLimits(5, 100, 2))
     assert exc.value.limits == limits
@@ -349,14 +356,29 @@ async def test_failed_attempt_clears_marker_without_fabricating_usage(ledger, us
 
 
 @pytest.mark.parametrize("operation", ["admission", "settlement"])
+@pytest.mark.parametrize("windowed", [False, True], ids=["v1", "v2"])
 @pytest.mark.platform
 @pytest.mark.asyncio
-async def test_cancellation_during_io_finishes_transaction_off_loop(ledger, monkeypatch, operation):
-    owner, _ = ledger
-    await owner.create(BudgetLimits(3, 100, 2))
+async def test_cancellation_during_io_finishes_transaction_off_loop(tmp_path, monkeypatch, operation, windowed):
+    class Clock:
+        now = datetime(2026, 12, 17, 23, 59, 59, tzinfo=UTC)
+
+        def utc_now(self):
+            return self.now
+
+    clock = Clock()
+    sidecar = _root(tmp_path, epoch=17 if windowed else 16) / "session_tree_budget.json"
+    owner = SessionTreeBudget(tmp_path, _ROOT.session_id, _OWNER, clock=clock)
+    limits = BudgetLimits(3, 5, 2)
+    if windowed:
+        await asyncio.to_thread(owner._initialize, limits, window_policy=BudgetWindowPolicy((70, 90)))
+    else:
+        await owner.create(limits)
     turn = await owner.admit_turn(_ROOT)
     if operation == "settlement":
         attempt = await owner.admit_attempt(turn)
+    if windowed:
+        clock.now = datetime(2026, 12, 18, tzinfo=UTC)
     loop = asyncio.get_running_loop()
     loop_thread = threading.get_ident()
     entered = asyncio.Event()
@@ -383,7 +405,19 @@ async def test_cancellation_during_io_finishes_transaction_off_loop(ledger, monk
             await asyncio.wait_for(task, hang_guard())
     snapshot = await owner.snapshot()
     assert snapshot.in_flight == 0
-    assert snapshot.used == BudgetCounters(1, 5 if operation == "settlement" else 0, 1)
+    if windowed:
+        settled = operation == "settlement"
+        assert snapshot.used == BudgetCounters(0 if settled else 1, 0, 0)
+        raw = json.loads(sidecar.read_bytes())
+        assert raw["in_flight_attempts"] == []
+        events = await owner._pending_window_events()
+        assert [e["transition"] for e in events] == (
+            ["renewal", "warning", "warning", "exhausted"] if settled else ["renewal"]
+        )
+        if settled:
+            assert raw["windows"]["2026-12-17"]["used"]["tokens"] == 5
+    else:
+        assert snapshot.used == BudgetCounters(1, 5 if operation == "settlement" else 0, 1)
 
 
 @pytest.mark.platform
@@ -473,7 +507,7 @@ with ConversationStore(sys.argv[1], session_id=sys.argv[2]) as store:
     with pytest.raises(BudgetError, match="requires an advanced storage epoch"):
         await owner.create(BudgetLimits(2, 1, 3))
     assert not (root / "session_tree_budget.json").exists()
-    await asyncio.to_thread(advance, tmp_path, expected_epoch=main_epoch)
+    await asyncio.to_thread(advance, tmp_path, expected_epoch=main_epoch, target_epoch=port_epoch)
     await asyncio.to_thread(assert_features, port_epoch, True)
     await asyncio.to_thread(assert_existing_session_is_readable)
     assert await owner.snapshot() is None  # No historical counters are inferred.
@@ -580,3 +614,27 @@ _write_legacy_staged_notification(*sys.argv[1:])
             await client.close()
     finally:
         await server.close()
+
+
+@pytest.mark.platform
+@pytest.mark.asyncio
+async def test_feature_home_refuses_epoch_15_and_old_root_stays_unlimited(tmp_path):
+    root = _root(tmp_path, epoch=15)
+    owner = SessionTreeBudget(tmp_path, _ROOT.session_id, _OWNER)
+    assert await owner.snapshot() is None
+    turn = await owner.admit_turn(_ROOT)
+    assert (await owner.admit_attempt(turn)).update.snapshot is None
+    with pytest.raises(BudgetError, match="requires an advanced storage epoch"):
+        await owner.create(BudgetLimits(2, 1, 3))
+    assert not list(root.iterdir())
+    await asyncio.to_thread(advance, tmp_path, expected_epoch=15, target_epoch=16)
+    assert await owner.snapshot() is None  # No historical counters are inferred.
+    await owner.create(BudgetLimits(2, 1, 3))
+    with pytest.raises(StorageFormatError, match="newer than writer capability 15"):
+        verify(tmp_path, capability=15)
+    with pytest.raises(StorageFormatError, match="newer than writer capability 15"):
+        await asyncio.to_thread(open_writer, tmp_path, capability=15)
+    assert verify(tmp_path).writer_epoch == 16
+    assert (await owner.snapshot()).used == BudgetCounters(0, 0, 0)
+    with pytest.raises(BudgetError, match="changed after turn admission"):
+        await owner.admit_attempt(turn)

@@ -48,7 +48,12 @@ from ...core.context_parts.code_audit import branch_nested_approval_anchors
 from ...core.delivery_tool_policy import DeliveryPolicyBinding
 from ...core.hooks import HookManager
 from ...core.session_links import ChildLineagePublisher
-from ...core.session_tree_budget import BudgetRefusal, BudgetSnapshot, SessionTreeBudget
+from ...core.session_tree_budget import (
+    BudgetRefusal,
+    BudgetSnapshot,
+    BudgetWindowSnapshot,
+    SessionTreeBudget,
+)
 from ...core.store import ConversationStore
 from ...core.store._approval_display import ApprovalAuditRequest
 from ...core.tool_dispatch import (
@@ -338,7 +343,7 @@ class AgentLoop(
             usage_sink=usage_sink,
         )
         self._viewed_delivery_binding: DeliveryPolicyBinding | None = None
-        self.session_tree_budget_snapshot: BudgetSnapshot | None = None
+        self.session_tree_budget_snapshot: BudgetSnapshot | BudgetWindowSnapshot | None = None
         self._budget_home = budget_home
         self._budget_startup = asyncio.Lock() if budget_home is not None else None
         self.context_assembler.request_admission.source_session_id = self.conversation_id
@@ -1153,8 +1158,10 @@ class AgentLoop(
                     self._persist_partial_with_cancelled_tools(
                         partial_blocks, assistant_message, failure=provider_error,
                     )
+                    field = ("session_tree_budget_window" if isinstance(source.snapshot, BudgetWindowSnapshot)
+                             else "session_tree_budget")
                     yield StreamEvent(StreamEventType.ERROR, error=provider_error,
-                                      data={"session_tree_budget": source.snapshot.to_wire()})
+                                      data={field: source.snapshot.to_wire()})
                     if self.agent_instance_id is None:
                         await step_delivery.admit_terminal("foreground_end")
                     yield StreamEvent(StreamEventType.AGENT_END)

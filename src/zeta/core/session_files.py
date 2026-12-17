@@ -19,7 +19,6 @@ from typing import BinaryIO
 from ..locking import (
     RETENTION_HOME_ID,
     domain_authority,
-    execution_lock,
     open_created,
     shape_lock,
 )
@@ -70,7 +69,7 @@ class SessionReferenceUnavailable(SessionError):
 _READ_RETRIES = 3
 SESSION_REFERENCE_GENERATION = "session-reference-generation"
 REFERENCES_DOMAIN = "references"
-# sorts after REFERENCES_DOMAIN: it nests inside the references authority.
+# A leaf lock: writes can nest this under the destination directory lease.
 GENERATION_DOMAIN = "references-generation"
 
 
@@ -93,6 +92,13 @@ class SessionReferenceAuthority:
     def validate(self, session_ids: tuple[str, ...] | list[str]) -> None:
         self.gate.validate(session_ids)
 
+    def mark_installed(self, session_ids: tuple[str, ...]) -> None:
+        if not self.session_ids.issuperset(session_ids):
+            raise SessionError("install is outside the owned reference authority")
+        self.validate(session_ids)
+        if session_ids:
+            self.gate.bump_generation()
+
 
 class SessionReferenceGate:
     """Coordinate all durable session references with retention."""
@@ -107,7 +113,7 @@ class SessionReferenceGate:
     @contextmanager
     def _locked(
         self, *, exclusive: bool, unavailable_id: str | None = None,
-        timeout: float | None = None,
+        timeout: float | None = None, transferable: bool = False,
     ):
         if not self._enabled():
             yield self
@@ -131,7 +137,8 @@ class SessionReferenceGate:
                         RETENTION_HOME_ID,
                         REFERENCES_DOMAIN,
                         exclusive=exclusive,
-                        nonblocking=on_loop or timeout is not None,
+                        nonblocking=on_loop or timeout is not None or transferable,
+                        transferable=transferable,
                     )
                 )
                 if exclusive:
@@ -168,11 +175,17 @@ class SessionReferenceGate:
         installed_ids: tuple[str, ...],
         referenced_ids: tuple[str, ...],
     ):
-        ids = (*installed_ids, *referenced_ids)
-        with self._locked(exclusive=False, unavailable_id=ids[0] if ids else None):
+        with self._admit((*installed_ids, *referenced_ids)) as authority:
+            authority.mark_installed(installed_ids)
+            yield authority
+
+    @contextmanager
+    def _admit(self, ids: tuple[str, ...], *, transferable: bool = False):
+        with self._locked(
+            exclusive=False, unavailable_id=ids[0] if ids else None,
+            transferable=transferable,
+        ):
             self.validate(ids)
-            if installed_ids:
-                self.bump_generation()
             yield SessionReferenceAuthority(self, frozenset(ids))
 
     def exclusive(self, *, session_id: str | None = None, timeout: float | None = None):
@@ -196,7 +209,7 @@ class SessionReferenceGate:
         # writers hold the references gate only shared: serialize the
         # read-modify-write so two bumps never write back the same value.
         with domain_authority(
-            self.home, RETENTION_HOME_ID, GENERATION_DOMAIN, exclusive=True
+            self.home, RETENTION_HOME_ID, GENERATION_DOMAIN, exclusive=True, leaf=True
         ):
             value = read_reference_generation(self.home)
             if value > 2**63 - 2:
@@ -273,25 +286,6 @@ def reference_publication(
         referenced_ids=referenced_ids,
     ) as authority:
         yield authority
-
-
-def retained_reference_publication(
-    home: Path,
-    lease: WriterLease,
-    stack: ExitStack | None,
-    authorities: list[SessionReferenceAuthority] | None,
-    **publication_ids,
-):
-    """Keep execution and reference admission alive for a larger transaction."""
-    if stack is None:
-        return execution_lock(), reference_publication(home, lease, **publication_ids)
-    stack.enter_context(execution_lock())
-    authority = stack.enter_context(
-        reference_publication(home, lease, **publication_ids)
-    )
-    if authorities is not None:
-        authorities.append(authority)
-    return nullcontext(), nullcontext(authority)
 
 
 def copy_session_metadata(target, source) -> None:

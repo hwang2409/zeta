@@ -2754,6 +2754,28 @@ async def test_ephemeral_host_instruction_counts_toward_context_budget_without_p
     assert all(instruction not in json.dumps(entry.data) for entry in branch_entries(store))
 
 
+@pytest.mark.asyncio
+async def test_ephemeral_system_append_with_empty_base_is_used(tmp_path: Path) -> None:
+    store = ConversationStore(tmp_path)
+    try:
+        store.append_message(text(MessageRole.USER, "request"))
+        assembler = ContextAssembler(store, system_prompt="")
+        instruction = "request-local host instruction"
+
+        without_append = await assembler.assemble_context()
+        assembled = await assembler.assemble_context(system_append=instruction)
+        system_messages = [msg for msg in assembled.messages if msg.role is MessageRole.SYSTEM]
+
+        assert system_messages == [text(MessageRole.SYSTEM, instruction)], (
+            "the system append must be the system message when the base is empty"
+        )
+        assert assembled.messages[0] == system_messages[0]
+        assert assembled.token_count > without_append.token_count
+        assert all(instruction not in json.dumps(entry.data) for entry in branch_entries(store))
+    finally:
+        store.close()
+
+
 TOOL_SCHEMAS = ({"name": "probe", "description": "d", "input_schema": {}},)
 
 
