@@ -50,7 +50,7 @@ def record(home, path, owner, operation, *payloads):
                 owner, operation, facts.Anchor('c' * 32, 1, (), 100, 50), 0,
                 facts.Record(index, index, payload),
             )
-            assert projection.commit(db, home, facts.decode(facts.encode(batch)), 0, admits_raw=lambda: True) is None
+            assert projection.commit(db, home, facts.decode(facts.encode(batch)), 0, admits_raw=lambda: True) == (None, 1)
 
 
 def test_direct_detail_projects_typed_facts_and_never_returns_physical_owner(database):

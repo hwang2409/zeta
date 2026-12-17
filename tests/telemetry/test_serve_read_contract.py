@@ -336,7 +336,7 @@ def _seed_detail_facts(home: Path, owner, operation: str, *payloads: facts.Scala
                 owner, operation, facts.Anchor("c" * 32, 1, (), 100, 50), 0,
                 facts.Record(index, index, payload),
             )
-            assert fact_projection.commit(db, home, facts.decode(facts.encode(batch)), 0, admits_raw=lambda: True) is None
+            assert fact_projection.commit(db, home, facts.decode(facts.encode(batch)), 0, admits_raw=lambda: True) == (None, 1)
 
 
 @pytest.fixture(scope="module")
