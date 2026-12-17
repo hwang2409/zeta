@@ -155,13 +155,15 @@ def validate_health(row: dict) -> None:
     start, end, peak = (integers(health[key], SIGNALS) for key in ("start", "end", "peak"))
     require(all(max(start[k], end[k]) <= peak[k] <= bounds[k] for k in SIGNALS), "queue bound exceeded")
     require(not any(end.values()), "receiver not idle")
-    retained = record(row["retained"], ("start", "end", "peak", "net", "volume_7d", "retained_window_ns"))
+    retained = record(row["retained"], ("start", "end", "peak", "net", "schema_version", "volume_7d", "retained_window_ns"))
     a, b, c = (integers(retained[k], COMPONENTS) for k in ("start", "end", "peak"))
     net = integers(retained["net"], COMPONENTS, nonnegative=False)
     require(all(net[k] == b[k] - a[k] and c[k] >= max(a[k], b[k]) for k in COMPONENTS), "invalid retained measurements")
     if row["state"] == "off":
-        require(not any(peak.values()) and not any(c.values()) and retained["volume_7d"] is None and retained["retained_window_ns"] is None, "off run has receiver evidence")
+        require(not any(peak.values()) and not any(c.values()) and retained["schema_version"] is None
+                and retained["volume_7d"] is None and retained["retained_window_ns"] is None, "off run has receiver evidence")
     else:
+        require(type(retained["schema_version"]) is int and retained["schema_version"] == 11, "receiver schema is not v11")
         _validate_volume(retained["volume_7d"])
         require(retained["retained_window_ns"] is None or type(retained["retained_window_ns"]) is int and retained["retained_window_ns"] >= 0, "invalid retained window")
 
@@ -186,20 +188,20 @@ _VOLUME_KEYS = (
 
 def _validate_volume(volume: Any) -> None:
     require(type(volume) is dict and volume.keys() == set(_VOLUME_KEYS), "wrong v11 volume fields")
-    require(volume["state"] == "complete", "incomplete v11 volume coverage")
+    require(volume["state"] == "collecting", "expected fresh v11 volume state")
     coverage = integers({key: volume[key] for key in _VOLUME_COVERAGE}, _VOLUME_COVERAGE)
-    require(tuple(coverage.values()) == (_VOLUME_DAYS, 0, _VOLUME_DAYS * 24, 0), "incomplete v11 volume coverage")
+    require(tuple(coverage.values()) == (0, _VOLUME_DAYS, 0, _VOLUME_DAYS * 24), "invalid fresh v11 volume coverage")
     times = integers({key: volume[key] for key in _VOLUME_TIMES}, _VOLUME_TIMES)
     start, end, segment, sample = times.values()
-    first = volume["first_fully_covered_hour_ns"]
     require(start % _DAY_NS == 0 and end == start + _VOLUME_DAYS * _DAY_NS
             and end <= sample < end + _DAY_NS and segment <= sample
-            and (first is None or type(first) is int and 0 <= first <= start and first % (_DAY_NS // 24) == 0),
+            and volume["first_fully_covered_hour_ns"] is None,
             "invalid v11 volume window")
     days = volume["days"]
     require(type(days) is list and len(days) == _VOLUME_DAYS, "expected seven v11 volume days")
-    daily = [_volume_day(value, start + index * _DAY_NS) for index, value in enumerate(days)]
-    _volume_summary(volume["summary"], daily)
+    for index, value in enumerate(days):
+        _volume_day(value, start + index * _DAY_NS)
+    _volume_summary(volume["summary"])
     _volume_retained(volume["retained"])
     if (raw_partial := volume["current_partial"]) is not None:
         partial = record(raw_partial, ("day_start_ns", "covered_through_ns", "covered_ns", "covered_hours", "content", "retained"))
@@ -211,13 +213,11 @@ def _validate_volume(volume: Any) -> None:
         _volume_retained(partial["retained"])
 
 
-def _volume_day(value: Any, expected_start: int) -> dict:
+def _volume_day(value: Any, expected_start: int) -> None:
     day = record(value, ("day_start_ns", "covered", "covered_hours", "uncovered_hours", "content", "retained"))
     keys = ("day_start_ns", "covered_hours", "uncovered_hours")
-    require(day["covered"] is True and tuple(integers({k: day[k] for k in keys}, keys).values()) == (expected_start, 24, 0),
-            "incomplete v11 volume day coverage")
-    _volume_retained(day["retained"])
-    return integers(day["content"], _VOLUME_CONTENT)
+    require(day["covered"] is False and tuple(integers({k: day[k] for k in keys}, keys).values()) == (expected_start, 0, 24)
+            and day["content"] is None and day["retained"] is None, "invalid fresh v11 volume day")
 
 
 def _volume_retained(value: Any) -> None:
@@ -225,25 +225,21 @@ def _volume_retained(value: Any) -> None:
         stats = record(component, ("start", "end", "peak", "net_change", "peak_excursion"))
         require(all(n is None or type(n) is int and (k == "net_change" or n >= 0) for k, n in stats.items()),
                 "invalid v11 retained size")
+        start, end, peak, net, excursion = (stats[k] for k in ("start", "end", "peak", "net_change", "peak_excursion"))
+        require(all(n is None or peak is not None and peak >= n for n in (start, end))
+                and net == (end - start if end is not None and start is not None else None)
+                and excursion == (peak - start if peak is not None and start is not None else None),
+                "invalid v11 retained statistics")
 
 
-def _volume_summary(value: Any, daily: list[dict]) -> None:
+def _volume_summary(value: Any) -> None:
     summary = record(value, (*_VOLUME_COUNTS, *_BYTE_FAMILIES))
-    for key in _VOLUME_COUNTS:
-        _volume_distribution(summary[key], {"total": sum(d[key] for d in daily)}, sorted(d[key] for d in daily), True)
-    for key, (size, known, unknown) in _BYTE_FAMILIES.items():
-        counts = dict(zip(("known_bytes", "known_observations", "unknown_observations"),
-                          (sum(d[k] for d in daily) for k in (size, known, unknown)), strict=True))
-        _volume_distribution(summary[key], counts, sorted(d[size] for d in daily), counts["unknown_observations"] == 0)
-
-
-def _volume_distribution(value: Any, counts: dict, ordered: list[int], available: bool) -> None:
-    ranks = ("low", "p50", "p95")
-    row = record(value, ("available", *counts, *ranks))
-    require(row["available"] is available, "invalid v11 volume availability")
-    expected = (*counts.values(), *((ordered[0], ordered[3], ordered[6]) if available else (None,) * 3))
-    require(all(type(row[k]) is type(n) and row[k] == n for k, n in zip((*counts, *ranks), expected, strict=True)),
-            "invalid v11 volume distribution")
+    for key, distribution in summary.items():
+        counts = ("total",) if key in _VOLUME_COUNTS else ("known_bytes", "known_observations", "unknown_observations")
+        ranks = ("low", "p50", "p95")
+        row = record(distribution, ("available", *counts, *ranks))
+        require(row["available"] is False and all(row[k] is None for k in ranks), "invalid v11 volume distribution")
+        integers({k: row[k] for k in counts}, counts)
 
 
 def _quantiles(samples: list) -> dict:

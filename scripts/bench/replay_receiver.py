@@ -80,7 +80,7 @@ def empty_evidence() -> tuple[dict, dict]:
     return (
         {"limits": _limits(MAX_BYTES), "loss": dict.fromkeys(LOSS, 0),
          **{k: dict.fromkeys(SIGNALS, 0) for k in ("start", "end", "peak")}},
-        {"volume_7d": None, "retained_window_ns": None,
+        {"schema_version": None, "volume_7d": None, "retained_window_ns": None,
          **{k: dict.fromkeys(COMPONENTS, 0) for k in ("start", "end", "peak", "net")}},
     )
 
@@ -291,5 +291,5 @@ class Receiver:
             {"limits": limits, "start": self.start["now"], "end": bench["now"], "peak": peak, "loss": dict(loss)},
             {"start": start, "end": end, "peak": bench["peaks"]["retained"],
              "net": {k: end[k] - start[k] for k in COMPONENTS}, "volume_7d": storage.get("volume_7d"),
-             "retained_window_ns": storage.get("raw_retained_ns")},
+             "schema_version": health["schema_version"], "retained_window_ns": storage.get("raw_retained_ns")},
         )

@@ -31,7 +31,7 @@ def modules(monkeypatch):
                            receiver=replay_receiver, workload=replay_workload)
 
 
-def complete_volume():
+def collecting_volume():
     day_ns = 86_400 * 10**9
     content = dict.fromkeys((
         "accepted_observations", "new_unique_blob_bytes",
@@ -41,19 +41,28 @@ def complete_volume():
     ), 0)
     retained = {component: dict.fromkeys(("start", "end", "peak", "net_change", "peak_excursion"))
                 for component in ("db_bytes", "wal_bytes", "shm_bytes", "journal_bytes", "spool_bytes", "used_bytes")}
-    ranks = {"available": True, "low": 0, "p50": 0, "p95": 0}
+    end = 7 * day_ns
+    segment = end + 10**9
+    sample = segment + 2 * 10**9
+    ranks = {"available": False, "low": None, "p50": None, "p95": None}
     return {
-        "state": "complete", "window_start_ns": 0, "window_end_ns": 7 * day_ns,
-        "segment_started_ns": 0, "last_sample_ns": 7 * day_ns, "first_fully_covered_hour_ns": 0,
-        "covered_days": 7, "uncovered_days": 0, "covered_hours": 168, "uncovered_hours": 0,
-        "days": [{"day_start_ns": index * day_ns, "covered": True, "covered_hours": 24, "uncovered_hours": 0,
-                  "content": content.copy(), "retained": retained} for index in range(7)],
+        "state": "collecting", "window_start_ns": 0, "window_end_ns": end,
+        "segment_started_ns": segment, "last_sample_ns": sample, "first_fully_covered_hour_ns": None,
+        "covered_days": 0, "uncovered_days": 7, "covered_hours": 0, "uncovered_hours": 168,
+        "days": [{"day_start_ns": index * day_ns, "covered": False, "covered_hours": 0, "uncovered_hours": 24,
+                  "content": None, "retained": None} for index in range(7)],
         "summary": {
             **{key: {**ranks, "total": 0} for key in ("accepted_observations", "new_unique_blob_bytes")},
             **{key: {**ranks, "known_bytes": 0, "known_observations": 0, "unknown_observations": 0}
                for key in ("canonical_bytes", "logical_compressed_bytes", "wire_bytes")},
         },
-        "retained": retained, "current_partial": None,
+        "retained": retained,
+        "current_partial": {
+            "day_start_ns": end, "covered_through_ns": sample, "covered_ns": sample - segment, "covered_hours": 0,
+            "content": content,
+            "retained": {key: {"start": 2, "end": 1, "peak": 3, "net_change": -1, "peak_excursion": 1}
+                         for key in retained},
+        },
     }
 
 
@@ -80,7 +89,7 @@ def evidence(modules, tmp_path):
             start = dict.fromkeys(r.SCALE, sid_index + 1)
             health, retained = modules.receiver.empty_evidence()
             if state == "on":
-                retained["volume_7d"] = complete_volume()
+                retained.update(schema_version=11, volume_7d=collecting_volume())
                 retained["end"]["db_bytes"] = retained["peak"]["db_bytes"] = retained["net"]["db_bytes"] = 1
                 health["peak"]["queue_depth"] = 1
             row.update(
@@ -150,26 +159,73 @@ def test_invalid_evidence_cannot_qualify(modules, evidence, field, change, messa
         modules.receipts.evaluate(evidence, HEAD)
 
 
-def test_collecting_zero_day_projection_cannot_qualify(modules, evidence):
-    evidence[1]["retained"]["volume_7d"] = {"state": "collecting", "covered_days": 0}
-    with pytest.raises(ValueError, match="volume"):
-        modules.receipts.evaluate(evidence, HEAD)
+def test_exact_20_fresh_receipts_can_qualify(modules, evidence, tmp_path):
+    paths = [Path(row["paths"]["terminal"]) for row in evidence]
+    for path, row in zip(paths, evidence, strict=True):
+        path.write_text(json.dumps(row))
+    output = tmp_path / "summary.json"
+    modules.receipts.score(paths, output, HEAD)
+    summary = json.loads(output.read_text())
+    assert summary["verdict"] == "passed", summary["reason"]
+    assert sum(len(pair["runs"]) for pair in summary["pairs"]) == 20
+    assert {state: summary["timings"][state]["provider_send"]["n"] for state in ("off", "on")} == {"off": 100, "on": 100}
 
 
 @pytest.mark.parametrize(("field", "value", "error"), [
-    (("state",), "collecting", "incomplete v11 volume coverage"),
-    (("covered_days",), 6, "incomplete v11 volume coverage"),
-    (("days", 0, "covered_hours"), 23, "incomplete v11 volume day coverage"),
-    (("days", 1, "day_start_ns"), 0, "incomplete v11 volume day coverage"),
-    (("days", 0, "content", "extra"), 0, "wrong receipt fields"),
-    (("summary", "wire_bytes", "p95"), True, "invalid v11 volume distribution"),
+    (("state",), "complete", "expected fresh v11 volume state"),
+    (("covered_days",), 1, "invalid fresh v11 volume coverage"),
+    (("covered_hours",), 1, "invalid fresh v11 volume coverage"),
+    (("days", 0, "covered"), True, "invalid fresh v11 volume day"),
+    (("days", 0, "covered_hours"), 1, "invalid fresh v11 volume day"),
+    (("days", 1, "day_start_ns"), 0, "invalid fresh v11 volume day"),
+    (("days", 0, "content"), {}, "invalid fresh v11 volume day"),
+    (("days", 0, "retained"), {}, "invalid fresh v11 volume day"),
+    (("summary", "accepted_observations", "available"), True, "invalid v11 volume distribution"),
+    (("summary", "wire_bytes", "p95"), 0, "invalid v11 volume distribution"),
+    (("summary", "new_unique_blob_bytes", "total"), -1, "invalid counters"),
+    (("summary", "wire_bytes", "known_bytes"), 0.5, "invalid counters"),
+    (("summary", "canonical_bytes", "known_observations"), True, "invalid counters"),
+    (("summary", "logical_compressed_bytes", "unknown_observations"), "0", "invalid counters"),
+    (("retained", "db_bytes", "net_change"), 0, "invalid v11 retained statistics"),
+    (("current_partial", "retained", "db_bytes", "peak"), 1, "invalid v11 retained statistics"),
+    (("current_partial", "retained", "db_bytes", "peak_excursion"), 0, "invalid v11 retained statistics"),
+    (("first_fully_covered_hour_ns",), 0, "invalid v11 volume window"),
+    (("window_start_ns",), 1, "invalid v11 volume window"),
+    (("last_sample_ns",), 0, "invalid v11 volume window"),
+    (("segment_started_ns",), 10**18, "invalid v11 volume window"),
+    (("current_partial", "day_start_ns"), 0, "invalid v11 volume partial"),
+    (("current_partial", "covered_through_ns"), 0, "invalid v11 volume partial"),
+    (("current_partial", "covered_ns"), 4 * 10**9, "invalid v11 volume partial"),
+    (("current_partial", "covered_hours"), 1, "invalid v11 volume partial"),
+    (("current_partial", "content", "accepted_observations"), -1, "invalid counters"),
+    (("current_partial", "content", "extra"), 0, "wrong receipt fields"),
 ])
-def test_complete_projection_cannot_forge_coverage_or_schema(modules, evidence, field, value, error):
+def test_fresh_projection_cannot_forge_coverage_or_schema(modules, evidence, field, value, error):
     projection = evidence[1]["retained"]["volume_7d"]
     *parents, key = field
     for parent in parents:
         projection = projection[parent]
     projection[key] = value
+    with pytest.raises(ValueError, match=error):
+        modules.receipts.evaluate(evidence, HEAD)
+
+
+def test_missing_on_schema_cannot_qualify(modules, evidence):
+    del evidence[1]["retained"]["schema_version"]
+    with pytest.raises(ValueError, match="wrong receipt fields"):
+        modules.receipts.evaluate(evidence, HEAD)
+
+
+@pytest.mark.parametrize(("index", "field", "value", "error"), [
+    (1, "schema_version", None, "receiver schema is not v11"),
+    (1, "schema_version", 10, "receiver schema is not v11"),
+    (1, "schema_version", 11.0, "receiver schema is not v11"),
+    (1, "volume_7d", {"state": "collecting", "covered_days": 0}, "wrong v11 volume fields"),
+    (0, "schema_version", 11, "off run has receiver evidence"),
+    (0, "volume_7d", {}, "off run has receiver evidence"),
+])
+def test_wrong_off_or_on_evidence_cannot_qualify(modules, evidence, index, field, value, error):
+    evidence[index]["retained"][field] = value
     with pytest.raises(ValueError, match=error):
         modules.receipts.evaluate(evidence, HEAD)
 
