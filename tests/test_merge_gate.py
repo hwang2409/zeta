@@ -956,6 +956,71 @@ def test_macos_shard_not_acquired_by_a_runner_is_rerun(
         assert reruns() == [], reruns()
 
 
+NOT_TAKEN_MAC = runs_reply(*[(name, "completed", "success") for name in REQUIRED],
+                           ("pytest (macos-latest, shard 2/2)", "completed", "cancelled"), (MAC, "completed", "failure"))
+REQUIRED_MAC_GREEN = runs_reply(*[(name, "completed", "success") for name in REQUIRED], *MAC_GREEN)
+
+
+@pytest.mark.parametrize("route", ["update-branch", "gate train", "parked for fresh macOS"])
+def test_pr_macos_reruns_reach_the_merge_receipt(gate: Harness, route: str) -> None:
+    """A PR head's rerun of a shard no runner took is listed in the merge receipt, whichever head merges."""
+    labeled = ("macos",)
+    old = gate.repo.pull(12, {"b.txt": "b"})
+    go = gate.tmp / "macos-green"
+    gate.set("GET actions/runs/*/jobs", {"body": {"jobs": [
+        {"id": 901, "name": "pytest (macos-latest, shard 1/2)", "conclusion": "success"},
+        {"id": 902, "name": "pytest (macos-latest, shard 2/2)", "conclusion": "cancelled"},
+    ]}})
+    gate.set("GET actions/runs/*", {"body": {"status": "completed", "run_attempt": 1, "conclusion": "failure"}})
+    gate.set("GET check-runs/*/annotations", {"body": [{"message": NO_RUNNER}]})
+    gate.set("rerun *", {})
+    if route == "update-branch":  # rerun before the queue on old; main moves; the gate merges the updated head
+        gate.repo.advance_main({"c.txt": "c"})
+        merged = gate.repo.merge_main_into(12, old)
+        gate.set("GET pulls/12", {**pr_reply(old, labeled), "until": str(go)}, *[pr_reply(old, labeled)] * 3,
+                 pr_reply(merged, labeled))
+        gate.set("PUT pulls/12/update-branch", {"status": 202, "body": {"message": "Updating"}})
+        gate.set(f"GET commits/{old}/check-runs", {**NOT_TAKEN_MAC, "until": str(go)}, REQUIRED_MAC_GREEN)
+        code, output = gate.run("run", "12", "--lane", "a")
+        assert code == 3 and "macOS not green" in output, output
+        go.touch()
+        code, output = gate.run("run", "12", "--lane", "a")
+        assert code == 0, output
+        listed = gate.receipt(merge_sha(12))
+    elif route == "gate train":  # rerun before the queue on #12's head; #12 then rides a train with #13
+        heads = {11: gate.repo.pull(11, {"11.txt": "11"}), 12: old, 13: gate.repo.pull(13, {"13.txt": "13"})}
+        train_scenario(gate, heads)
+        gate.set("GET pulls/12", pr_reply(old, labeled))
+        gate.set(f"GET commits/{old}/check-runs", {**NOT_TAKEN_MAC, "until": str(go)}, TRAIN_GREEN)
+        code, output = gate.run("run", "12", "--lane", "l12")
+        assert code == 3 and "macOS not green" in output, output
+        go.touch()
+        first, go11, (a, b) = queue_behind_11(gate, heads)
+        go11.touch()
+        assert first.finish() == 0, first.output
+        assert a.finish() == 0, a.output
+        assert b.finish() == 0, b.output
+        assert [argv[2] for argv in gate.merges()] == ["11", str(TRAIN)]
+        listed = next(m for m in gate.receipt(merge_sha(TRAIN))["members"] if m["pr"] == 12)
+    else:  # main changed a macOS environment file: the updated head waits for fresh macOS outside the lock
+        gate.repo.advance_main({"pyproject.toml": "x"})
+        fresh = gate.repo.merge_main_into(12, old)
+        gate.set("GET pulls/12", *[pr_reply(old, labeled)] * 3, pr_reply(fresh, labeled))
+        gate.set("PUT pulls/12/update-branch", {"status": 202})
+        gate.set(f"GET commits/{old}/check-runs", REQUIRED_MAC_GREEN)
+        # GitHub lists the not-acquired red until the rerun's checks appear
+        gate.set(f"GET commits/{fresh}/check-runs", *[NOT_TAKEN_MAC] * 3, REQUIRED_MAC_GREEN)
+        code, output = gate.run("run", "12", "--head", old, "--lane", "a", macos_wait_seconds=10)
+        assert code == 0, output
+        assert f"waiting for macOS on {fresh[:12]}" in output, output
+        listed = gate.receipt(merge_sha(12))
+    assert [call["argv"] for call in gate.calls() if call["key"].startswith("rerun")] == [
+        ["run", "rerun", "504", "--failed"]]
+    assert [(r["run"], r["attempt"], r["jobs"]) for r in listed.get("macos_reruns", [])] == [(504, 1, [902])], listed
+    # the merge receipt replaces the PR head receipts that listed the rerun
+    assert not [key for key in os.listdir(gate.state / "receipts") if key.startswith("12-")]
+
+
 @pytest.mark.parametrize("overlap", [False, True])
 def test_macos_green_on_an_earlier_head_covers_main_only_merges_without_overlap(
     gate: Harness, overlap: bool
@@ -1895,6 +1960,8 @@ AGAIN, LATE = (REAL_NOT_ACQUIRED_NOTES, "success", WAITS), "0.3"  # LATE: below 
     # each attempt of run 777 on the main tip: shard 1's annotations, shard 2's conclusion, verify --deadline-min
     ("not acquired at attempts 1, 2, 3", [AGAIN, AGAIN, AGAIN], [1, 2, 3], False),
     ("deadline reached", [AGAIN, (REAL_NOT_ACQUIRED_NOTES, "success", LATE)], [1], True),
+    ("a rerun after a deadline stop clears the stop", [AGAIN, (REAL_NOT_ACQUIRED_NOTES, "success", LATE), AGAIN],
+     [1, 3], False),
     ("a test failure beside a shard no runner took", [AGAIN, (REAL_NOT_ACQUIRED_NOTES, "failure", SETTLES)], [1],
      False),
     ("a concurrency cancel", [AGAIN, (CONCURRENCY, "success", SETTLES)], [1], False),
