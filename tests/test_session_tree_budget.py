@@ -14,7 +14,12 @@ from tests.support.fake_backend import FakeBackend, ScriptedTurn
 from tests.support.notification_fixtures import notification_payloads
 from tests.support.owned import await_or_fail, hang_guard
 from tests.support.replay_transport import connect_replay, negotiate, replay_server
-from zeta.agent._delivery_notifications import _select_notification_delivery
+from zeta.agent._delivery_notifications import (
+    _NOTIFICATION_NOTICE_PREFIX,
+    _notification_message,
+    _reproject_legacy_turn_context,
+    _select_notification_delivery,
+)
 from zeta.core import session_tree_budget as budget_module
 from zeta.core.session import SessionManager
 from zeta.core.session_tree_budget import (
@@ -481,6 +486,24 @@ with ConversationStore(sys.argv[1], session_id=sys.argv[2]) as store:
     assert (await owner.snapshot()).used == BudgetCounters(0, 0, 0)
     with pytest.raises(BudgetError, match="changed after turn admission"):
         await owner.admit_attempt(turn)
+
+
+@pytest.mark.parametrize("persisted_text", [
+    pytest.param("stale context without a notice marker", id="missing-marker"),
+    pytest.param(_NOTIFICATION_NOTICE_PREFIX + "stale notice", id="empty-prefix"),
+])
+def test_malformed_legacy_turn_context_leaves_notification_unchanged(persisted_text):
+    projected = _notification_message([])
+    persisted = replace(
+        projected,
+        content=[TextContent(persisted_text)],
+        metadata={**projected.metadata, "turn_context": True, "opaque": "stale"},
+        tool_result=ToolResult("legacy-context", "stale result"),
+    )
+
+    restored = _reproject_legacy_turn_context(projected, persisted)
+
+    assert restored == projected, "malformed legacy state must not restore prefix, metadata, or tool result"
 
 
 def _write_legacy_staged_notification(home, prefix):

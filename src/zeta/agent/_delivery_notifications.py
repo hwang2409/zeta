@@ -434,10 +434,11 @@ def _reproject_legacy_turn_context(projected: Message, persisted: Message) -> Me
         return projected
     text = "\n".join(block.text for block in persisted.content if isinstance(block, TextContent))
     prefix, separator, _ = text.partition(_NOTIFICATION_NOTICE_PREFIX)
-    if separator and prefix:
-        projected = replace(projected, content=[TextContent(prefix + projected.content[0].text)])
+    if not separator or not prefix:
+        return projected
     return replace(
         projected,
+        content=[TextContent(prefix + projected.content[0].text)],
         metadata={**persisted.metadata, **projected.metadata},
         tool_result=persisted.tool_result,
     )
