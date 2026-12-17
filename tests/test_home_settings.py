@@ -36,7 +36,7 @@ def _revision(raw: bytes) -> str:
 
 def _home(tmp_path: Path, body: bytes | None = None) -> Path:
     home = tmp_path / "home"
-    home.mkdir()
+    home.mkdir(mode=0o700)
     if body is not None:
         (home / "settings.toml").write_bytes(body)
     return home
@@ -491,3 +491,26 @@ def test_approval_cas_refuses_custom_layout(tmp_path, raw):
         home, _revision(raw), [{"key": "approval.default", "value": "allow"}],
     ))
     assert (home / "settings.toml").read_bytes() == raw
+
+
+def test_provider_cas_fills_once_and_preserves_the_file(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    initial = home_settings.get(home)
+    assert not home.exists()
+    assert initial["revision"] == _revision(b"")
+    home.mkdir(mode=0o700)
+    settings = home / "settings.toml"
+    raw = b'# retain this comment\r\n[otel]\r\n'
+    settings.write_bytes(raw)
+    changes = [{"key": "provider", "value": "claude"}]
+    _refused("stale_revision", lambda: home_settings.update(home, initial["revision"], changes))
+    assert settings.read_bytes() == raw
+    result = home_settings.update(home, _revision(raw), changes)
+    assert result["changed"] is True and result["provider"] == "claude"
+    candidate = b'provider = "claude"\r\n' + raw
+    assert settings.read_bytes() == candidate
+    for value in ("claude", "codex"):
+        result = home_settings.update(home, _revision(candidate), [{"key": "provider", "value": value}])
+        assert result["changed"] is False and result["provider"] == "claude"
+        assert settings.read_bytes() == candidate
+    _refused("invalid_params", lambda: home_settings.parse_changes(_revision(candidate), changes))

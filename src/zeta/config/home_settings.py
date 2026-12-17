@@ -4,7 +4,7 @@ A client sees an allowlisted projection plus ``revision``, the SHA-256 of the ex
 (an absent file hashes as empty bytes). An update names that revision; it takes the sibling
 ``settings.toml.lock``, rereads the bytes under the lock, and refuses a stale revision, so an edit
 finished before the reread is never lost. The lock serializes zeta writers only; an editor that
-writes after the reread is not stopped. The edit touches only top-level ``yolo`` or the built-in telemetry endpoint,
+writes after the reread is not stopped. The edit touches only top-level ``provider``, ``yolo``, or the built-in telemetry endpoint,
 checked against a ``tomlkit`` parse, and a
 candidate is published only after ``load_settings``'s own validation accepts it. An update that
 turns telemetry on first runs the telemetry start preflight, so it never writes a setting that
@@ -28,6 +28,7 @@ from typing import Any
 import tomlkit
 from tomlkit.exceptions import ParseError, TOMLKitError
 
+from .._unix_permissions import Absent, private_dir
 from ..core.session_files import (
     SessionError,
     flock_with_deadline,
@@ -40,7 +41,9 @@ from ..telemetry.receiver.process import OTLP_URL
 from .settings import (
     CODEX_PROXY_VERSION,
     SETTINGS_FILENAME,
+    LoadedSettings,
     Settings,
+    load_settings,
     validate_home_settings,
 )
 
@@ -83,12 +86,14 @@ def get(home: Path) -> dict[str, Any]:
 
 def update(home: Path, expected_revision: object, changes: object) -> dict[str, Any]:
     """Apply ``changes`` if the file still has ``expected_revision``."""
-    key, value = parse_changes(expected_revision, changes)
+    key, value = _parse_changes(expected_revision, changes, allow_provider=True)
     if key == "telemetry.enabled" and value:
         _require_telemetry_can_start()
     require_off_loop_lock("home settings")
-    home_fd = os.open(home, os.O_RDONLY | os.O_DIRECTORY)
-    try:
+    directory = private_dir(home, create=True)
+    assert not isinstance(directory, Absent)
+    with directory:
+        home_fd = directory.fd
         with _unsafe_file_errors():
             lock_fd = open_session_file(home_fd, LOCK_NAME, os.O_RDWR | os.O_CREAT)
         try:
@@ -105,6 +110,9 @@ def update(home: Path, expected_revision: object, changes: object) -> dict[str, 
                 raise
             if key == "approval.default":
                 candidate = raw if current["approval"]["default"] == value else _with_yolo(raw, value == "allow")
+            elif key == "provider":
+                assert isinstance(value, str)
+                candidate = _with_provider(raw, value)
             else:
                 telemetry = current["telemetry"]
                 if telemetry["source"] == "custom":
@@ -121,9 +129,8 @@ def update(home: Path, expected_revision: object, changes: object) -> dict[str, 
         return {
             "revision": _revision(candidate), "settings": current, "home_yolo": home_yolo,
             "applied_key": key, "changed": changed,
+            **({"provider": _known_provider(candidate, home)} if key == "provider" else {}),
         }
-    finally:
-        os.close(home_fd)
 
 
 def _require_telemetry_can_start() -> None:
@@ -138,6 +145,11 @@ def _require_telemetry_can_start() -> None:
 
 
 def parse_changes(expected_revision: object, changes: object) -> tuple[str, bool | str]:
+    """Validate the home-settings v1 wire allowlist (not onboarding's CAS)."""
+    return _parse_changes(expected_revision, changes, allow_provider=False)
+
+
+def _parse_changes(expected_revision: object, changes: object, *, allow_provider: bool) -> tuple[str, bool | str]:
     if type(expected_revision) is not str or _REVISION.fullmatch(expected_revision) is None:
         raise HomeSettingsError("invalid_params")
     if type(changes) is not list or len(changes) != 1:
@@ -149,6 +161,8 @@ def parse_changes(expected_revision: object, changes: object) -> tuple[str, bool
     if key == "telemetry.enabled" and type(value) is bool:
         return key, value
     if key == "approval.default" and type(value) is str and value in ("ask", "allow"):
+        return key, value
+    if allow_provider and key == "provider" and type(value) is str and value in ("claude", "codex", "ollama"):
         return key, value
     raise HomeSettingsError("invalid_params")
 
@@ -181,16 +195,21 @@ def _read(home_fd: int) -> bytes:
 
 
 def _read_home(home: Path) -> bytes:
-    home_fd = os.open(home, os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        return _read(home_fd)
-    finally:
-        os.close(home_fd)
+    directory = private_dir(home, create=False)
+    if isinstance(directory, Absent):
+        return b""
+    with directory:
+        return _read(directory.fd)
 
 
 def read_settings(home: Path) -> Settings:
     """Read validated home settings without taking a write lock."""
     return validate_home_settings(_read_home(home), home)
+
+
+def load_launch_settings(home: Path, project_dir: Path) -> LoadedSettings:
+    """Layer settings using the exact bytes from the checked global-file open."""
+    return load_settings(home=home, project_dir=project_dir, home_bytes=_read_home(home))
 
 
 def _project(raw: bytes, home: Path) -> tuple[dict[str, Any], bool | None]:
@@ -202,6 +221,19 @@ def _project(raw: bytes, home: Path) -> tuple[dict[str, Any], bool | None]:
         "telemetry": telemetry_projection(settings),
         "approval": {"default": "allow" if settings.yolo else "ask"},
     }, settings.yolo
+
+
+def _known_provider(raw: bytes, home: Path) -> str | None:
+    return validate_home_settings(raw, home).provider
+
+
+def _with_provider(raw: bytes, provider: str) -> bytes:
+    # The global provider is a fill-once default, never a replacement. Check
+    # key presence in the original document, even if settings ignored its value.
+    if "provider" in _document(raw):
+        return raw
+    newline = b"\r\n" if b"\r\n" in raw else b"\n"
+    return f'provider = "{provider}"'.encode() + newline + raw
 
 
 def _duplicate_yolo(raw: bytes) -> bool:

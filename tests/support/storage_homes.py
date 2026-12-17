@@ -60,7 +60,7 @@ def initialize_storage_home(home: Path) -> Path:
 
 @contextmanager
 def prepared_storage_home(home: Path, shape: StorageHomeShape) -> Iterator[None]:
-    home.mkdir(parents=True)
+    home.mkdir(mode=0o700, parents=True)
     lock_path = home / ".storage-format.lock"
     lock_fd: int | None = None
 

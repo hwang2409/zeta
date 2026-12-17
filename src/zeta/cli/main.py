@@ -837,7 +837,15 @@ def _run_accounts_action(store: AccountStore, args: argparse.Namespace) -> int:
     if args.action == "default":
         if not args.account:
             raise AccountError("default requires provider:name")
-        store.set_default(store.resolve_qualified_reference(args.account))
+        from ..accounts.selection import select_account
+        from ..config.home_settings import HomeSettingsError
+
+        try:
+            result = select_account(store, env_home(), store.resolve_qualified_reference(args.account))
+        except HomeSettingsError as exc:
+            raise AccountError(f"account default set; could not set global provider ({exc.code})") from exc
+        if result.notice:
+            print(result.notice, file=sys.stderr)
         return 0
     if args.action == "logout":
         if not args.account:

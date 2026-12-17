@@ -128,15 +128,19 @@ def _writer_epoch(home):
     if _LEASE is not None: return _LEASE[1]
     home.mkdir(parents=True, exist_ok=True, mode=0o700)
     try:
-        lock_fd = os.open(home / {storage_format._LOCK!r}, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        home_fd = os.open(home, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        lock_fd = os.open({storage_format._LOCK!r}, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600, dir_fd=home_fd)
     except OSError: _epoch_fail("cannot open the remote stored-format lock")
     try:
-        reason = _lease_home(lock_fd, home)
+        reason = _lease_home(lock_fd, home, home_fd)
         if reason == "busy": _epoch_fail("another process is initializing the remote home")
         if reason: _epoch_fail(f"{{_missing_manifest_text(home)}} on the remote host, with ZETA_HOME set to that path")
-        manifest = json.loads((home / _MANIFEST).read_text())
+        with os.fdopen(os.open(_MANIFEST, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=home_fd)) as stream:
+            manifest = json.load(stream)
     except (OSError, ValueError):
         os.close(lock_fd); _epoch_fail("remote stored-format manifest is unreadable")
+    finally:
+        os.close(home_fd)
     if type(manifest) is not dict or set(manifest) != {{"writer_epoch"}}: _epoch_fail("remote stored-format manifest is invalid")
     epoch = manifest.get("writer_epoch")
     if type(epoch) is not int or epoch < 1 or epoch > _WRITER_EPOCH: _epoch_fail(f"remote stored-format epoch {{epoch!r}} is unsupported (this zeta writes epoch {{_WRITER_EPOCH}})")

@@ -171,8 +171,9 @@ def _read_publication_pending(directory_fd: int) -> dict[str, str] | None:
 class _AccountRegistry:
     """Read accounts.json and guard account directories against orphan sweeps."""
 
+    @staticmethod
     def _list_orphan_directories(
-        self, home_fd: int, registered: set[str]
+        home_fd: int, registered: set[str]
     ) -> list[tuple[str, str, str, set[str]]]:
         orphans: list[tuple[str, str, str, set[str]]] = []
         for root, allowed in (
@@ -300,7 +301,8 @@ class _AccountRegistry:
             raise AccountRegistryMissingError
         return value
 
-    def _load_registry(self, home_fd: int) -> tuple[_Registry, dict[str, Any]]:
+    @staticmethod
+    def _load_registry(home_fd: int) -> tuple[_Registry, dict[str, Any]]:
         """Read accounts.json; the value is an empty registry unless LOADED."""
 
         empty: dict[str, Any] = {
@@ -347,7 +349,7 @@ class _AccountRegistry:
                 if key not in accounts or not key.startswith(f"{provider}:"):
                     raise ValueError
             return _Registry.LOADED, normalized
-        except (OSError, ValueError, TypeError, json.JSONDecodeError) as exc:
+        except (OSError, ValueError, TypeError, RecursionError) as exc:
             # any other failed read is BROKEN: startup warns and keeps the file
             raise_if_out_of_files(exc, "account registry")
             return _Registry.BROKEN, empty
