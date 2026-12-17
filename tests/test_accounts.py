@@ -770,6 +770,43 @@ def test_turn_behind_production_refresh_holder_shows_lock_notice(
             queue.join_thread()
 
 
+def _park_lock_wait_after_busy_attempt(
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[threading.Event, threading.Event]:
+    """Park the worker inside the real ``_bounded_guard`` after a real busy attempt.
+
+    Returns ``(waiting, checked)``. ``waiting`` is set when a real lock attempt
+    raised ``AccountLockBusyError``; the worker then stays parked inside the
+    bounded wait until the test sets ``checked``, so the bounded timeout cannot
+    end the operation before the loop-side checks ran on a slow runner. The
+    test sets ``checked`` after those checks and again in ``finally``. The park
+    is bounded by a hang guard only.
+    """
+
+    waiting = threading.Event()
+    checked = threading.Event()
+    original_bounded_guard = account_store._bounded_guard
+
+    def observe_lock_wait(guard, timeout):
+        @contextmanager
+        def busy_attempt():
+            with ExitStack() as stack:
+                try:
+                    home_fd = stack.enter_context(guard())
+                except AccountLockBusyError:
+                    waiting.set()
+                    checked.wait(hang_guard(10))
+                    raise
+                yield home_fd
+
+        return original_bounded_guard(busy_attempt, timeout)
+
+    # test-contract: seam parks the existing worker-thread lock boundary after
+    # a real busy attempt; the real bounded guard then times out.
+    monkeypatch.setattr(account_store, "_bounded_guard", observe_lock_wait)
+    return waiting, checked
+
+
 @pytest.mark.asyncio
 async def test_access_token_times_out_when_another_process_holds_registry_lock(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -779,26 +816,7 @@ async def test_access_token_times_out_when_another_process_holds_registry_lock(
     await asyncio.to_thread(credential.save, tokens())
     monkeypatch.setattr(account_store, "OAUTH_REFRESH_TIMEOUT_SECONDS", 0.05)
     monkeypatch.setattr(account_store, "ACCOUNT_LOCK_TURN_WAIT_SECONDS", 0.05)
-    lock_waiting = threading.Event()
-    progress_seen = threading.Event()
-    original_bounded_guard = account_store._bounded_guard
-
-    def observe_lock_wait(guard, timeout):
-        def first_attempt_waits_for_loop():
-            if not lock_waiting.is_set():
-                lock_waiting.set()
-                # park the worker thread inside the real bounded wait until the
-                # loop has run mark_progress, so the operation cannot finish
-                # before the loop has demonstrably progressed while the other
-                # process holds the registry lock. hang guard only.
-                progress_seen.wait(10)
-            return guard()
-
-        return original_bounded_guard(first_attempt_waits_for_loop, timeout)
-
-    # test-contract: seam parks the worker-thread registry lock boundary until
-    # the loop runs, then lets the real bounded guard time out.
-    monkeypatch.setattr(account_store, "_bounded_guard", observe_lock_wait)
+    lock_waiting, lock_wait_checked = _park_lock_wait_after_busy_attempt(monkeypatch)
     async with _registry_lock_holder(tmp_path):
         operation: asyncio.Task[str] | None = None
         progress_future: asyncio.Future[None] | None = None
@@ -819,9 +837,6 @@ async def test_access_token_times_out_when_another_process_holds_registry_lock(
                         and not progress_future.done()
                     ):
                         progress_future.set_result(None)
-                    # release the parked worker thread even if the operation has
-                    # already finished, so no thread stays blocked.
-                    progress_seen.set()
 
                 loop.call_soon(mark_progress)
                 done, _ = await await_or_fail(
@@ -836,11 +851,12 @@ async def test_access_token_times_out_when_another_process_holds_registry_lock(
                     "registry lock wait completed without event-loop progress"
                 )
                 assert not operation.done()
+                lock_wait_checked.set()
                 with pytest.raises(AccountCredentialLockTimeoutError):
                     await await_or_fail(operation, what="access token")
         finally:
             # unpark the worker thread before draining, so cancel/drain cannot hang.
-            progress_seen.set()
+            lock_wait_checked.set()
             if progress_future is not None and not progress_future.done():
                 progress_future.cancel()
             if operation is not None and not operation.done():
@@ -914,41 +930,12 @@ async def test_credential_store_while_async_guard_holds_lifecycle_lock_does_not_
     credential = named_account_credentials(tmp_path, "codex")
     await asyncio.to_thread(credential.save, tokens())
     monkeypatch.setattr(account_store, "OAUTH_REFRESH_TIMEOUT_SECONDS", 0.05)
-    lock_waiting = threading.Event()
-    lock_wait_checked = threading.Event()
-    original_bounded_guard = account_store._bounded_guard
-
-    observe_waiting = False
-
-    def observe_lock_wait(guard, timeout):
-        if not observe_waiting:
-            return original_bounded_guard(guard, timeout)
-
-        @contextmanager
-        def busy_attempt():
-            with ExitStack() as stack:
-                try:
-                    home_fd = stack.enter_context(guard())
-                except AccountLockBusyError:
-                    # park the worker inside the real bounded wait, after a
-                    # real busy attempt, until the loop-side checks ran, so the
-                    # bounded timeout cannot end the operation first on a slow
-                    # runner. hang guard only.
-                    lock_waiting.set()
-                    lock_wait_checked.wait(hang_guard(10))
-                    raise
-                yield home_fd
-
-        return original_bounded_guard(busy_attempt, timeout)
-
-    # test-contract: seam observes the existing worker-thread lock boundary.
-    monkeypatch.setattr(account_store, "_bounded_guard", observe_lock_wait)
+    lock_waiting, lock_wait_checked = _park_lock_wait_after_busy_attempt(monkeypatch)
 
     operation: asyncio.Task[object] | None = None
     progress_future: asyncio.Future[None] | None = None
     try:
         async with credential._async_guard(registry=False, timeout=30):
-            observe_waiting = True
             operation = asyncio.create_task(
                 asyncio.to_thread(credential_store, "codex", home=tmp_path)
             )
