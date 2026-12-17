@@ -6,15 +6,76 @@ import pty
 import shutil
 import subprocess
 import sys
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
 
 import zeta.cli.main as cli_main
-from tests.support.processes import read_pty_until, reap_process
+from tests.support.owned import hang_guard
+from tests.support.processes import read_pty_until, reap_process, wait_path
+from tests.support.sockets import short_socket_path
 from zeta.cli.main import build_parser, main
 from zeta.core.commands.completion import completion_script
 from zeta.project_registry import ProjectRegistry
+
+
+@contextmanager
+def _running_zeta(tmp_path: Path, **env: str) -> Iterator[int]:
+    socket_path = short_socket_path(tmp_path)
+    with subprocess.Popen(
+        [
+            str(Path(sys.executable).with_name("zeta")),
+            "serve", "--provider", "ollama", "--model", "test", "--socket", str(socket_path),
+        ],
+        env={**os.environ, "ZETA_HOME": str(tmp_path / "home"), "TMPDIR": str(tmp_path), **env},
+    ) as process:
+        try:
+            wait_path(socket_path, what="zeta serve startup")
+            yield process.pid
+        finally:
+            process.terminate()
+            reap_process(process, timeout=10)
+
+
+def _darwin_process_name(pid: int) -> str:
+    return subprocess.check_output(
+        ["ps", "-o", "ucomm=", "-p", str(pid)], text=True, timeout=hang_guard(10),
+    ).strip()
+
+
+@pytest.mark.platform
+@pytest.mark.skipif(sys.platform not in {"darwin", "linux"}, reason="tmux process lookup")
+def test_cli_has_zeta_foreground_command(tmp_path: Path) -> None:
+    if sys.platform == "darwin":
+        version = f"python{sys.version_info.major}.{sys.version_info.minor}"
+        marker = Path(sys.base_prefix) / "lib" / version / "EXTERNALLY-MANAGED"
+        if not marker.is_file() or b"managed by uv" not in marker.read_bytes():
+            pytest.skip("macOS process naming requires uv-managed CPython")
+
+    with _running_zeta(tmp_path) as pid:
+        # Observe the same process fields tmux reads in the foreground lookup.
+        if sys.platform == "darwin":
+            command = _darwin_process_name(pid)
+        else:
+            command = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0", 1)[0].decode()
+        assert Path(command).name == "zeta"
+        # Startup reached the CLI again after exec without a loop or a leftover alias.
+        assert not list(tmp_path.glob(f"zeta-exec-{pid}-*"))
+
+
+@pytest.mark.platform
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS interpreter eligibility")
+def test_cli_keeps_original_name_for_unmanaged_darwin_python(tmp_path: Path) -> None:
+    # Override the base path before the installed entry point runs, without
+    # requiring a second Python installation or changing the actual runtime.
+    (tmp_path / "sitecustomize.py").write_text(
+        f"import sys\nsys.base_prefix = {str(tmp_path)!r}\n", encoding="utf-8",
+    )
+    with _running_zeta(tmp_path, PYTHONPATH=str(tmp_path)) as pid:
+        assert _darwin_process_name(pid) == _darwin_process_name(os.getpid())
+        assert not list(tmp_path.glob(f"zeta-exec-{pid}-*"))
 
 
 def test_cli_import_does_not_import_command_only_modules() -> None:

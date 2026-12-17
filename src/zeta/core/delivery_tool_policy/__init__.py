@@ -161,7 +161,7 @@ class PolicyOverlay:
             raise PolicyError
 
     def stored_outcome_summary(self) -> dict[str, object]:
-        """The epoch-18 acceptance outcome encoding; never sent on the wire."""
+        """The stored acceptance outcome encoding; never sent on the wire."""
         return {
             "active": True,
             "tools": "base" if self._tools is None else "narrowed",

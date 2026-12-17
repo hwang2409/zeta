@@ -175,8 +175,9 @@ async def test_registration_bounds_and_exact_id_grammar(tmp_path):
 @pytest.mark.platform
 @pytest.mark.asyncio
 @pytest.mark.parametrize("state", ["no_identity", "terminal_task_only", "notice_pending", "staged", "acked", "registered_then_staged"])
-async def test_terminal_timing_uses_root_receipts_not_task_status(tmp_path, state):
-    store = await _new_store(tmp_path)
+@pytest.mark.parametrize("epoch", [21, 22])
+async def test_terminal_timing_uses_root_receipts_not_task_status(tmp_path, state, epoch):
+    store = await _new_store(tmp_path, epoch=epoch)
     try:
         if state != "no_identity":
             await asyncio.to_thread(_task_catalog, store, [TASK])
@@ -188,7 +189,12 @@ async def test_terminal_timing_uses_root_receipts_not_task_status(tmp_path, stat
             if state in {"staged", "registered_then_staged"}:
                 staged = await store.stage_delivery_request(None, None, _select_notification_delivery)
                 assert staged.notification_ids == (notice.id,)
-                assert "host-event" not in str(staged.notification_message.to_dict())
+                claim = registry.claimed_event(staged.notification_message)
+                if state == "registered_then_staged" and epoch == 22:
+                    assert claim == {"items": [{"correlation_key": "host-event", "work": _params()["work"]}]}
+                else:
+                    assert claim is None
+                    assert "host-event" not in str(staged.notification_message.to_dict())
             if state == "acked":
                 await store.acknowledge_staged_delivery(None, (notice.id,))
         result = await _register(store)
