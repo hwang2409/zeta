@@ -36,7 +36,14 @@ class ErrorDescriptor(Enum):
     DELIVERY_TOOL_POLICY_INVALID = (
         -32602, None, "invalid delivery_tool_policy",
     )
+    NEW_SESSION_OPERATION_CONFLICT = (-32005, "new_session_operation_conflict", "session operation request differs")
+    NEW_SESSION_OPERATION_COLLISION = (-32005, "new_session_operation_collision", "session ID belongs to another generation")
+    NEW_SESSION_OPERATION_IN_PROGRESS = (-32004, "new_session_operation_in_progress", "session operation in progress; retry")
+    NEW_SESSION_OPERATION_SETTINGS_TOO_LARGE = (-32602, "new_session_operation_settings_too_large", "initial session settings exceed the artifact limit")
     SESSION_TREE_BUDGET_CONFLICT = (-32005, "session_tree_budget_conflict", "session tree budget limits are immutable")
+    SESSION_TREE_BUDGET_WINDOW_CONFLICT = (
+        -32005, "session_tree_budget_window_conflict", "session tree budget configuration is immutable",
+    )
     SESSION_TREE_BUDGET_EXTERNAL_HARNESS = (
         -32004, "session_tree_budget_external_harness",
         "external harness child refused: session tree usage budget is configured",
@@ -286,7 +293,9 @@ class FeatureDescriptor(StrEnum):
     MCP_ACTION_REVISION_V1 = "mcp_action_revision_v1"
     OTEL = "otel"
     SESSION_CWD = "session_cwd"
+    IDEMPOTENT_NEW_SESSION_V1 = "idempotent_new_session_v1"
     SESSION_TREE_BUDGET_V1 = "session_tree_budget_v1"
+    SESSION_TREE_BUDGET_WINDOWS_V1 = "session_tree_budget_windows_v1", ("session_tree_budget_v1",)
     NEW_SESSION_SETTINGS = "new_session_settings"
     USER_MESSAGE_EVENT = "user_message_event"
     USER_MESSAGE_DELIVERY_ID = "user_message_delivery_id"
@@ -301,9 +310,13 @@ class FeatureDescriptor(StrEnum):
     PROJECTS_MEMORY_V2 = "projects-memory-v2", ("projects",)
     ABORT_SCOPE = "abort_scope"
     NOTIFICATION_CONTEXT_V1 = "notification_context_v1"
+    NOTIFICATION_CONTEXT_TERMINAL_ASSOCIATION_V1 = (
+        "notification_context_terminal_association_v1", ("notification_context_v1",),
+    )
     SEND_HOST_CONTEXT = "send_host_context"
     DELIVERY_TOOL_POLICY_V1 = "delivery_tool_policy_v1"
     DELIVERY_ID = "delivery_id"
+    ABORT_EXPECTED_DELIVERY = "abort_expected_delivery", ("delivery_id",)
     SERVE_OBSERVERS = "serve_observers"
     APPROVAL_HISTORY = "approval_history"
     APPROVAL_RECONNECT = "approval_reconnect"
@@ -380,6 +393,7 @@ class _EventRoute:
     access: Access = Access.READ
     destination: Literal["session", "connection", "global"] = "session"
     legacy_observers: bool = False
+    excluded_features: tuple[str, ...] = ()
     # an optional field dropped unless the connection negotiated every named feature
     field_features: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
 
@@ -423,8 +437,16 @@ class EventDescriptor(StrEnum):
     TURN_END = "turn_end"
     SERVED_TURN_END = "served_turn_end"
     AGENT_END = "agent_end"
-    NOTIFICATION_CONTEXT_CLAIMED = "notification_context_claimed", _EventRoute(("notification_context_v1",))
+    NOTIFICATION_CONTEXT_CLAIMED = "notification_context_claimed", _EventRoute(
+        ("notification_context_v1",), excluded_features=("notification_context_terminal_association_v1",),
+    )
+    NOTIFICATION_CONTEXT_ASSOCIATED = "notification_context_associated", _EventRoute(
+        ("notification_context_terminal_association_v1",),
+    )
     DELIVERY_TOOL_POLICY_CHANGED = "delivery_tool_policy_changed", _EventRoute(("delivery_tool_policy_v1",))
+    SESSION_TREE_BUDGET_WINDOW_CHANGED = (
+        "session_tree_budget_window_changed", _EventRoute(("session_tree_budget_windows_v1",)),
+    )
     SESSION_TREE_BUDGET_CHANGED = "session_tree_budget_changed", _EventRoute(("session_tree_budget_v1",))
     ERROR = "error"
     DELIVERY_STATUS = "delivery_status", _EventRoute(("session_history_fidelity", "delivery_id"))
@@ -457,6 +479,7 @@ class EventDescriptor(StrEnum):
         member = str.__new__(cls, wire)
         member._value_ = wire
         member.features = frozenset(route.features)
+        member.excluded_features = frozenset(route.excluded_features)
         member.access = route.access
         member.destination = route.destination
         member.legacy_observers = route.legacy_observers
@@ -467,7 +490,7 @@ class EventDescriptor(StrEnum):
 
 
 if any(
-    not item.features.union(*item.field_features.values()) <= set(FEATURES)
+    not item.features.union(item.excluded_features, *item.field_features.values()) <= set(FEATURES)
     for item in EventDescriptor
 ):
     raise RuntimeError("event gates must name declared features")

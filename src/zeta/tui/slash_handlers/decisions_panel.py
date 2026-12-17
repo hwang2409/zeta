@@ -640,11 +640,10 @@ class DecisionsMixin:
         self.close_decisions_panel()
 
         async def run() -> None:
-            from ...attention_forks import create_discussion_fork
+            from ...attention_forks import create_discussion_fork_async
 
             try:
-                fork_id = await asyncio.to_thread(
-                    create_discussion_fork,
+                fork_id = await create_discussion_fork_async(
                     self._home,
                     source_id,
                     attention_id,

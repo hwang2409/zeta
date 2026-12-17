@@ -16,7 +16,7 @@ from rich.syntax import Syntax
 from rich.text import Text
 
 from ..core.delivery_tool_policy import parse_policy_summary
-from ..core.session_tree_budget import BudgetError, parse_crossing
+from ..core.session_tree_budget import BudgetError, parse_crossing, parse_window_event
 from ..memory.safety import redact_secrets
 from ..protocol.types import (
     ErrorInfo,
@@ -514,16 +514,18 @@ def _compact_notification_text(value: str, limit: int) -> str:
 # Every stream event is owned by scrollback, another TUI component, or is hidden
 # by design. Keep this exhaustive when adding a StreamEventType member.
 BACKGROUND_EVENTS_RENDERED_IMMEDIATELY = frozenset({
-    StreamEventType.NOTIFICATION_CONTEXT_CLAIMED,
+    StreamEventType.NOTIFICATION_CONTEXT_ASSOCIATED,
     StreamEventType.SESSION_TREE_BUDGET_CHANGED,
+    StreamEventType.SESSION_TREE_BUDGET_WINDOW_CHANGED,
     StreamEventType.ERROR,
     StreamEventType.CONFIG_CHANGED,
     StreamEventType.CHILD_MESSAGE_DELIVERED,
 })
 STREAM_EVENTS_RENDERED = frozenset({
-    StreamEventType.NOTIFICATION_CONTEXT_CLAIMED,
+    StreamEventType.NOTIFICATION_CONTEXT_ASSOCIATED,
     StreamEventType.DELIVERY_TOOL_POLICY_CHANGED,
     StreamEventType.SESSION_TREE_BUDGET_CHANGED,
+    StreamEventType.SESSION_TREE_BUDGET_WINDOW_CHANGED,
     StreamEventType.SESSION_SETTINGS_CHANGED,
     StreamEventType.MESSAGE_END,
     StreamEventType.RETRY,
@@ -593,9 +595,10 @@ EVENT_ROWS: dict[StreamEventType, EventRow | Callable[[StreamEvent, bool], Event
     StreamEventType.MESSAGE_END: _message_end_row,
     StreamEventType.TURN_END: _turn_end_row,
     StreamEventType.ERROR: _error_row,
-    StreamEventType.NOTIFICATION_CONTEXT_CLAIMED: EventRow.ECHO,
+    StreamEventType.NOTIFICATION_CONTEXT_ASSOCIATED: EventRow.ECHO,
     StreamEventType.DELIVERY_TOOL_POLICY_CHANGED: EventRow.NOTICE,
     StreamEventType.SESSION_TREE_BUDGET_CHANGED: EventRow.NOTICE,
+    StreamEventType.SESSION_TREE_BUDGET_WINDOW_CHANGED: EventRow.NOTICE,
     StreamEventType.RETRY: _retry_row,
     StreamEventType.AGENT_NOTIFICATION: _notification_row,
     # the deferred `[zeta] skill refresh` harness row
@@ -833,6 +836,17 @@ def fold_tool_result(
     return Fold(("tool", event.tool_result.tool_call_id), tool_summary(event, scan), card, default_open=False)
 
 
+def render_notification_context(data: dict, *, action: str) -> Text:
+    first, *rest = data["items"]
+    work = first["work"]
+    kind = "child" if work["kind"] == "child_run" else "task"
+    suffix = f" · {len(rest)} more" if rest else ""
+    return Text(
+        f"notification context {action} · {kind} {work['id'][:48]} · {first['correlation_key'][:48]}{suffix}",
+        style=theme.DIM,
+    )
+
+
 def render_event(
     event: StreamEvent,
     identity_index: AgentIdentityIndex | None = None,
@@ -842,18 +856,26 @@ def render_event(
     Text deltas return None. The app owns their newline buffer and status bar.
     """
 
-    if event.type is StreamEventType.NOTIFICATION_CONTEXT_CLAIMED:
-        first, *rest = event.data["items"]
-        work = first["work"]
-        kind = "child" if work["kind"] == "child_run" else "task"
-        suffix = f" · {len(rest)} more" if rest else ""
-        return Text(
-            f"notification context claimed · {kind} {work['id'][:48]} · {first['correlation_key'][:48]}{suffix}",
-            style=theme.DIM,
-        )
+    if event.type is StreamEventType.NOTIFICATION_CONTEXT_ASSOCIATED:
+        return render_notification_context(event.data, action="associated")
     if event.type is StreamEventType.DELIVERY_TOOL_POLICY_CHANGED:
         label = delivery_policy_label(event.data)
         return Text(label, style=theme.WARNING) if label else None
+    if event.type is StreamEventType.SESSION_TREE_BUDGET_WINDOW_CHANGED:
+        try:
+            snapshot = parse_window_event(event.data)
+        except BudgetError:
+            return None
+        label = f"root budget {snapshot.window_id}"
+        transition = event.data["transition"]
+        if transition == "renewal":
+            return Text(f"{label} renewed")
+        metric = event.data["metric"]
+        used, limit = getattr(snapshot.used, metric), getattr(snapshot.limits, metric)
+        if transition == "warning":
+            threshold = event.data["threshold_percent"]
+            return Text(f"{label} warning: {metric} reached {threshold}% ({used:,}/{limit:,})", style=theme.WARNING)
+        return Text(f"{label} exhausted: {metric} ({used:,}/{limit:,})", style=theme.ERROR)
     if event.type is StreamEventType.SESSION_TREE_BUDGET_CHANGED:
         try:
             crossing, snapshot = parse_crossing(event.data)

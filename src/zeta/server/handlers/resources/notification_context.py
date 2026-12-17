@@ -33,7 +33,11 @@ async def register(client, request_id, params, controller):
                 ErrorDescriptor.SESSION_MISMATCH, "session is not active",
                 {"attached_session_id": runtime.session_id, "session_id": session_id},
             )
-        result = await NotificationContextRegistry(opened.store).register(params)
+        terminal_association = "notification_context_terminal_association_v1" in client.features
+        result = await NotificationContextRegistry(opened.store).register(
+            params, terminal_association=terminal_association,
+            publish=lambda data, seq: controller.control.publish_terminal_association(session_id, data, seq),
+        )
     except InvalidRegistration as exc:
         if exc.byte_count is not None:
             error = ErrorDescriptor.NOTIFICATION_CONTEXT_TOO_LARGE

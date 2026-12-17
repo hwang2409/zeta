@@ -901,6 +901,104 @@ not know it cannot silently ignore it. When enforcement is on, the presence
 of `approval_mode` is rejected with `-32602` even when negotiated; callers
 can still send `model` alone.
 
+#### Recovering an uncertain `new_session` reply
+
+Request `idempotent_new_session_v1` in `hello.features` on protocol 1.1 or
+1.2. The server echoes it only when the home enables the operation format
+(writer epoch 17 or later). A call without `operation_id` has the legacy
+behavior and result, even when the feature is negotiated.
+
+With the feature, `new_session.params.operation_id` accepts an opaque,
+client-generated string of 1–128 strict UTF-8 bytes. Use a fresh non-secret
+key for each intended session, and reuse it after cancellation, disconnect,
+or an unknown outcome. An exact retry, including after a server restart,
+returns the same session ID. The result adds only `duplicate`: `false`
+when this call created the durable session, `true` when it recovered an
+existing one. The existing optional `attached: "live_turn"` means the call
+joined a still-live turn; `attached` is never a boolean.
+
+The server compares the original wire values of `provider`, `model`, `cwd`,
+`approval_mode`, and `session_tree_budget`. Omission and explicit `null`
+are distinct on fields that accept `null`. A retry does not resolve initial
+defaults again or reset later session settings. The first create publishes a
+session-owned `new-session-operation.json` containing digests, not the raw
+key, and finalizes the initial approval and budget settings before a reply.
+A compatible open or exact retry can finish interrupted initialization. A
+retry verifies and pins that exact generation. There is no separate lookup
+or expiry timer: the binding lasts as long as the session. Deletion removes
+it (including when retention removes the session). A later request with the
+same key can create a fresh session at the same deterministic ID; that is
+not recovery of the deleted session. The canonical record is limited to
+1,064,960 bytes in both pending and complete form, inclusive.
+
+`mcp_bindings` and `host_commands` are neither persisted nor hashed. Send
+current values on each retry: supplied fields replace rather than merge,
+subject to the same busy and ownership checks as `resume`. An omitted field
+follows ordinary `resume` omission semantics; it never replays values from
+the original create. For example, omitting MCP bindings does not clear an
+existing required-binding guard or re-supply headers to a disconnected
+attachment. Omitting host commands adds no commands to the returning
+attachment. For a live attached or parked turn, a retry uses the same
+admission and attachment checks as `resume`; it cannot take ownership from
+another controller. If the turn ends before attachment, `attached` is
+omitted. An attachment failure does not delete the durable session.
+
+| JSON-RPC code | `data.code` | Condition |
+| --- | --- | --- |
+| `-32602` | — | Invalid request, including `operation_id` without negotiation or outside its UTF-8 bound. |
+| `-32005` | `new_session_operation_conflict` | The same key was used with different persisted wire values. |
+| `-32005` | `new_session_operation_collision` | The deterministic ID is occupied by another generation. |
+| `-32004` | `new_session_operation_in_progress` | Publication remains contended after 30 seconds, or generation proof cannot settle. Includes `data.retryable: true`. |
+| `-32602` | `new_session_operation_settings_too_large` | Initial settings cannot fit the canonical record. |
+
+Corrupt storage and refused attachments keep their existing errors. For
+`new_session_operation_in_progress`, retry the same key and persisted values
+with backoff. Do not generate a new key to resolve an uncertain outcome.
+This is a serve-only extension; TUI session state and rendering do not
+expose operation details.
+
+**Feature qualification.** After [PR #2394](https://github.com/hwang2409/zeta/pull/2394)
+fixed the missing host command in next-turn provider input, the full journey
+passed (`driver_exit=0`) on feature head
+`09a131966534d8e9baaa02c774faf7cdbfedd403`. The retained report is
+`zeta-514-first-run.md`, with raw output in `zeta-514-rerun-final.log`.
+Real serve processes over WebSocket verified exact retry after disconnect,
+next-turn Ollama input and MCP headers for resupplied and replaced bindings,
+no command or header replay on omission, restart, persisted-input conflict,
+and deletion and same-key recreation. Privacy checks covered WebSocket
+frames, stored files, and a real TUI replay from a copied home.
+
+The run used loopback Ollama and MCP fixtures on macOS, not external
+providers. It did not simulate packet loss or power loss, establish
+mixed-version safety, or test a later MCP tool call after omission.
+
+**Storage and rollout.** A complete operation record travels with a session
+snapshot. Use a compatible destination home; installation rejects pending,
+invalid, or unsupported operation records before replacing the destination.
+SSH fetch does not finalize a pending source: open the session or retry the
+operation on the compatible source, then retry the transfer. Deleting one
+copy does not delete another copy on a different home. The private
+`.session-publication/` coordination files do not travel with sessions.
+
+Restarting on compatible code alone does not activate the feature on a
+previously initialized home. For an existing main home at epoch 16:
+
+1. Stop serve and all other writers of the home, including TUIs, headless
+   sessions and children, retention workers, and remote installers.
+2. With the compatible binary and `ZETA_HOME` set to that home, run
+   `zeta storage-format advance --expected-epoch 16 --target-epoch 17`.
+   If a writer is active or the observed epoch is different, stop and
+   verify the home and its writers. Do not edit the manifest by hand.
+3. Restart writers on compatible code only. Older writers refuse an
+   advanced home. Mixed old and new writers must not be used for this
+   rollout: older binaries may not take the same publication locks.
+4. Reconnect clients and negotiate a new `hello`. Only send `operation_id`
+   when the server echoes `idempotent_new_session_v1` for that connection.
+
+This advance also enables terminal notification association and UTC-day
+session-tree budget windows. Development homes above epoch 17 are not a main
+upgrade path. Do not edit a home manifest to downgrade it.
+
 With the `session_host_commands` feature, `new_session` and `resume` accept an
 optional `host_commands` array that binds host commands to this attachment.
 Each item has exactly the keys `name`, `executable`, `summary`, and
@@ -2028,9 +2126,8 @@ invalid order, and widening revisions fail closed.
 The root log is the sole authority. Loss of a complete tail row also loses
 that row's steer and actions; a surviving valid prefix is indistinguishable
 from a log that ended there and is treated as the apparent head. A reference
-to an absent row still fails closed. Storage epoch 16 includes the delivery policy acceptance
-rows and the private causal-bound keys used by child resume and deferred work.
-There is no independent policy-head artifact.
+to an absent row still fails closed. Storage epoch 16 includes the delivery policy acceptance and private causal-bound
+keys used by child resume and deferred work. There is no independent policy-head artifact.
 
 ### delivery session guard (`delivery_session_guard` feature)
 
@@ -2071,6 +2168,8 @@ or digit, and otherwise contains
 only letters, digits, `.`, `_`, `:`, or `-`. A client should derive a stable ID
 from the inbound item that caused the request and reuse it after an uncertain
 transport outcome.
+With `abort_expected_delivery`, `abort` can name the ID to stop only the turn
+that delivery started (see [conditional abort](#conditional-abort)).
 
 The append-only session log retains every accepted ID. In memory, the server
 retains full details for the 1,000 most recent accepted IDs and a compact
@@ -2243,6 +2342,34 @@ may contain the escaped model frame; the event has no context payload.
 | `-32005` work retired | `{"code":"notification_context_work_retired"}` |
 | `-32005` at either capacity limit | `{"code":"notification_context_capacity","limit":256}` |
 | `-32000` corrupt transcript | existing storage error; no context echoed |
+
+#### terminal associations (`notification_context_terminal_association_v1`)
+
+Offer this feature with `notification_context_v1` on protocol 1.2. The existing
+method adds `status: "registered"` for a pending receipt, or
+`status: "terminal_associated"` and `source: {"notification_id": "..."}` when
+an eligible terminal completion was already staged or acknowledged on the
+active branch. An exact retry changes only `duplicate`. A changed retry is
+`notification_context_conflict`, even after consumption or expiry. Without the
+extension the original source-free result and `notification_context_work_retired`
+behavior still apply.
+
+The extension receives `notification_context_associated` instead of
+`notification_context_claimed`. `data.items` contains 1–256 objects with only
+`correlation_key`, `work: {"kind", "id"}`, and `source: {"notification_id"}`.
+Deduplicate the live event and the receipt by session ID and source notification
+ID. History IDs are `<owner-row-id>:notification_context_associated`. The owner
+is the late registration row or the first consuming staged message or direct
+acknowledgement after registration. A later branch switch cannot transfer
+ownership. Direct acknowledgements add no live signal; consult history.
+
+Extension history requires a current derived history index. A writable store
+can rebuild it; a read-only observer cannot. If no indexed page is available,
+both forward and backward reads return JSON-RPC `-32005`, message
+`state unavailable`, and data `{"code":"state_unavailable","retryable":true}`.
+Appending a suffix does not invalidate a pinned backward continuation; a changed
+boundary or transcript repair does.
+
 
 ### `approve` and `deny`
 
@@ -2545,6 +2672,68 @@ event is emitted.
 
 ```json
 {"jsonrpc":"2.0","id":8,"result":{"aborted":true}}
+```
+
+#### Conditional abort
+
+Available only with the negotiated `abort_expected_delivery` feature, which
+requires `delivery_id`. Params: optional `expected_delivery_id`, a string with
+the [client delivery ID](#client-delivery-ids-delivery_id-feature) grammar. It names the client delivery whose turn the host means to stop. Sending
+the field without the negotiated feature, or with a value that is not a valid
+delivery id, returns `-32602`. It composes with either `scope`. An abort
+without the field keeps the behavior above.
+
+A turn belongs to the delivery ids whose input started it:
+
+| turn source | owners |
+| --- | --- |
+| `send` or `send_images` with `delivery_id` | that id |
+| `send` or `send_images` without `delivery_id` | none |
+| steering continuation after a completed turn | every queued steer id at its start |
+| notification wake | none |
+| approval resume of a pending tool | none |
+
+The continuation owner set can include server-generated ids of steers sent
+without a `delivery_id`; a host never names those, so they never match. A steer
+accepted into a running turn does not change that turn's owners. Ownership by
+steer ids applies only to a continuation that starts after a completed turn:
+after a foreground abort, kept steering joins the next started turn and does
+not own it. To drop queued steering, use `clear_steering`. A host that stops a
+turn after an approval resume uses an abort without the condition.
+
+The ownership check and the cancel are one step with respect to turn start and
+turn end: no other turn can start or replace the current one between them. A
+matching conditional abort and a concurrent abort of the same turn share one
+result and one `turn_aborted` event. Ownership lives in memory only; after a
+server restart no turn runs.
+
+When the condition matches, the result is the same as an unconditioned abort.
+When it does not match, nothing is canceled, no `turn_aborted` event is
+emitted, and the result is `{"aborted": false, "skipped": <reason>}`. The
+closed reason set:
+
+- `no_turn`: no foreground turn runs (idle, or the turn already ended).
+- `other_turn`: a turn runs, but the named delivery did not start it (for
+  example a notification wake, an approval resume, a later `send`, or a turn the
+  named steer did not start).
+
+A skipped abort needs no retry: the named input is not in the current turn.
+Use `delivery_status` for the delivery's own state. A `send` starts its turn
+before it returns, so wait for its acknowledgement before a conditional abort
+meant for that turn; an earlier abort returns `no_turn` or `other_turn`.
+Participants of a shared session send `abort` to one session controller, so
+they see the same owners; each connection negotiates the feature itself.
+
+```json
+{"jsonrpc":"2.0","id":9,"method":"abort","params":{"scope":"foreground","expected_delivery_id":"chat-42"}}
+```
+
+```json
+{"jsonrpc":"2.0","id":9,"result":{"aborted":false,"skipped":"other_turn"}}
+```
+
+```json
+{"jsonrpc":"2.0","id":10,"result":{"aborted":false,"skipped":"no_turn"}}
 ```
 
 ### `clear_steering`
@@ -3857,7 +4046,12 @@ Error descriptors are:
 | `method_not_found` | `-32601` | none | method or negotiated feature is not supported |
 | `invalid_params` | `-32602` | none | params have the wrong shape, value, or negotiated capability |
 | `delivery_tool_policy_invalid` | `-32602` | none | invalid delivery_tool_policy |
+| `new_session_operation_conflict` | `-32005` | `new_session_operation_conflict` | session operation request differs |
+| `new_session_operation_collision` | `-32005` | `new_session_operation_collision` | session ID belongs to another generation |
+| `new_session_operation_in_progress` | `-32004` | `new_session_operation_in_progress` | session operation in progress; retry |
+| `new_session_operation_settings_too_large` | `-32602` | `new_session_operation_settings_too_large` | initial session settings exceed the artifact limit |
 | `session_tree_budget_conflict` | `-32005` | `session_tree_budget_conflict` | session tree budget limits are immutable |
+| `session_tree_budget_window_conflict` | `-32005` | `session_tree_budget_window_conflict` | session tree budget configuration is immutable |
 | `session_tree_budget_external_harness` | `-32004` | `session_tree_budget_external_harness` | external harness child refused: session tree usage budget is configured |
 | `session_tree_budget_enable_busy` | `-32004` | `session_tree_budget_enable_busy` | session tree is not idle |
 | `notification_context_invalid` | `-32602` | `notification_context_invalid` | invalid notification context registration |
@@ -3994,61 +4188,63 @@ Every event frame is `{"jsonrpc": "2.0", "method": "event", "params": {...}}`;
 Event routing is:
 
 <!-- generated:events -->
-| event | features | access | destination | legacy observers | gated fields |
-| --- | --- | --- | --- | --- | --- |
-| `agent_start` | none | `read` | session | no | none |
-| `turn_start` | none | `read` | session | no | none |
-| `compaction_start` | none | `read` | session | no | none |
-| `compaction_end` | none | `read` | session | no | none |
-| `message_start` | none | `read` | session | no | none |
-| `assistant_delta` | none | `read` | session | no | none |
-| `assistant_message` | none | `read` | session | no | none |
-| `retry` | none | `read` | session | no | none |
-| `assistant_reset` | `assistant_reset` | `read` | session | no | none |
-| `approval_request` | none | `read` | session | no | none |
-| `approval_end` | none | `read` | session | no | none |
-| `tool_start` | none | `read` | session | no | none |
-| `tool_output` | none | `read` | session | no | none |
-| `tool_end` | none | `read` | session | no | none |
-| `sub_agent_receipt` | none | `read` | session | no | none |
-| `child_idle` | none | `read` | session | no | none |
-| `child_recovered` | `child_recovery` | `read` | session | no | none |
-| `child_suspended` | `child_recovery` | `read` | session | no | none |
-| `child_hold` | none | `read` | session | no | none |
-| `child_stall` | none | `read` | session | no | none |
-| `task_exit_notification` | none | `read` | session | no | none |
-| `project_inbox_notification` | none | `read` | session | no | none |
-| `project_inbox_health` | none | `read` | session | no | none |
-| `child_question` | none | `read` | session | no | none |
-| `child_question_withdrawn` | none | `read` | session | no | none |
-| `child_message_delivered` | none | `read` | session | no | none |
-| `account_limit` | none | `read` | session | no | none |
-| `account_state_unknown` | none | `read` | session | no | none |
-| `turn_end` | none | `read` | session | no | none |
-| `served_turn_end` | none | `read` | session | no | none |
-| `agent_end` | none | `read` | session | no | none |
-| `notification_context_claimed` | `notification_context_v1` | `read` | session | no | none |
-| `delivery_tool_policy_changed` | `delivery_tool_policy_v1` | `read` | session | no | none |
-| `session_tree_budget_changed` | `session_tree_budget_v1` | `read` | session | no | none |
-| `error` | none | `read` | session | no | none |
-| `delivery_status` | `delivery_id`, `session_history_fidelity` | `read` | session | no | none |
-| `memory_updated` | `memory_updated` | `read` | session | no | none |
-| `turn_aborted` | none | `read` | session | no | none |
-| `usage` | none | `read` | session | no | none |
-| `user_message` | `user_message_event` | `read` | session | no | `delivery_id` needs `delivery_id`, `user_message_delivery_id` |
-| `session_grants_changed` | `session_grants` | `read` | session | yes | none |
-| `session_settings_changed` | none | `read` | session | yes | none |
-| `replay_stream_ended` | none | `read` | connection | no | none |
-| `config_changed` | `live_config_changed` | `read` | session | no | none |
-| `child_started` | `child_run_events` | `read` | session | no | none |
-| `child_progress` | `child_run_events` | `read` | session | no | none |
-| `child_ended` | `child_run_events` | `read` | session | no | none |
-| `background_task_updated` | `run_work` | `controller_read` | session | no | none |
-| `session_retention` | `session_retention` | `controller_read` | session | yes | none |
-| `todo_updated` | `run_work` | `controller_read` | session | no | none |
-| `zeta_updated` | `zeta_updated` | `read` | global | no | none |
-| `server_closing` | none | `read` | global | no | none |
-| `parked_session_changed` | `session_park` | `controller_read` | connection | no | none |
+| event | features | access | destination | legacy observers | gated fields | excluded features |
+| --- | --- | --- | --- | --- | --- | --- |
+| `agent_start` | none | `read` | session | no | none | none |
+| `turn_start` | none | `read` | session | no | none | none |
+| `compaction_start` | none | `read` | session | no | none | none |
+| `compaction_end` | none | `read` | session | no | none | none |
+| `message_start` | none | `read` | session | no | none | none |
+| `assistant_delta` | none | `read` | session | no | none | none |
+| `assistant_message` | none | `read` | session | no | none | none |
+| `retry` | none | `read` | session | no | none | none |
+| `assistant_reset` | `assistant_reset` | `read` | session | no | none | none |
+| `approval_request` | none | `read` | session | no | none | none |
+| `approval_end` | none | `read` | session | no | none | none |
+| `tool_start` | none | `read` | session | no | none | none |
+| `tool_output` | none | `read` | session | no | none | none |
+| `tool_end` | none | `read` | session | no | none | none |
+| `sub_agent_receipt` | none | `read` | session | no | none | none |
+| `child_idle` | none | `read` | session | no | none | none |
+| `child_recovered` | `child_recovery` | `read` | session | no | none | none |
+| `child_suspended` | `child_recovery` | `read` | session | no | none | none |
+| `child_hold` | none | `read` | session | no | none | none |
+| `child_stall` | none | `read` | session | no | none | none |
+| `task_exit_notification` | none | `read` | session | no | none | none |
+| `project_inbox_notification` | none | `read` | session | no | none | none |
+| `project_inbox_health` | none | `read` | session | no | none | none |
+| `child_question` | none | `read` | session | no | none | none |
+| `child_question_withdrawn` | none | `read` | session | no | none | none |
+| `child_message_delivered` | none | `read` | session | no | none | none |
+| `account_limit` | none | `read` | session | no | none | none |
+| `account_state_unknown` | none | `read` | session | no | none | none |
+| `turn_end` | none | `read` | session | no | none | none |
+| `served_turn_end` | none | `read` | session | no | none | none |
+| `agent_end` | none | `read` | session | no | none | none |
+| `notification_context_claimed` | `notification_context_v1` | `read` | session | no | none | `notification_context_terminal_association_v1` |
+| `notification_context_associated` | `notification_context_terminal_association_v1` | `read` | session | no | none | none |
+| `delivery_tool_policy_changed` | `delivery_tool_policy_v1` | `read` | session | no | none | none |
+| `session_tree_budget_window_changed` | `session_tree_budget_windows_v1` | `read` | session | no | none | none |
+| `session_tree_budget_changed` | `session_tree_budget_v1` | `read` | session | no | none | none |
+| `error` | none | `read` | session | no | none | none |
+| `delivery_status` | `delivery_id`, `session_history_fidelity` | `read` | session | no | none | none |
+| `memory_updated` | `memory_updated` | `read` | session | no | none | none |
+| `turn_aborted` | none | `read` | session | no | none | none |
+| `usage` | none | `read` | session | no | none | none |
+| `user_message` | `user_message_event` | `read` | session | no | `delivery_id` needs `delivery_id`, `user_message_delivery_id` | none |
+| `session_grants_changed` | `session_grants` | `read` | session | yes | none | none |
+| `session_settings_changed` | none | `read` | session | yes | none | none |
+| `replay_stream_ended` | none | `read` | connection | no | none | none |
+| `config_changed` | `live_config_changed` | `read` | session | no | none | none |
+| `child_started` | `child_run_events` | `read` | session | no | none | none |
+| `child_progress` | `child_run_events` | `read` | session | no | none | none |
+| `child_ended` | `child_run_events` | `read` | session | no | none | none |
+| `background_task_updated` | `run_work` | `controller_read` | session | no | none | none |
+| `session_retention` | `session_retention` | `controller_read` | session | yes | none | none |
+| `todo_updated` | `run_work` | `controller_read` | session | no | none | none |
+| `zeta_updated` | `zeta_updated` | `read` | global | no | none | none |
+| `server_closing` | none | `read` | global | no | none | none |
+| `parked_session_changed` | `session_park` | `controller_read` | connection | no | none | none |
 <!-- /generated:events -->
 
 A connection receives an event only if it negotiated every feature in
@@ -4748,7 +4944,9 @@ negotiate a feature sees the behavior from before the feature existed.
 | `mcp_action_revision_v1` | none | none | `mcp_server_test`, `mcp_auth_start`, and `mcp_auth_logout` accept the revision from `mcp_server_list` and reject stale revisions before acting |
 | `otel` | none | none | `session_settings` adds `telemetry` with enabled, state, and reason; requests accept top-level `traceparent` and `tracestate` |
 | `session_cwd` | none | none | `new_session` accepts `cwd` |
+| `idempotent_new_session_v1` | none | none | protocol 1.1 or later: recover the exact session created by `new_session(operation_id)` on an enabled home |
 | `session_tree_budget_v1` | none | none | Configure and observe an immutable root session-tree usage budget. |
+| `session_tree_budget_windows_v1` | `session_tree_budget_v1` | none | Configure UTC-day windows and observe committed budget changes (protocol 1.2). |
 | `new_session_settings` | none | none | `new_session` accepts `approval_mode` (with `model`) as an initial setting |
 | `user_message_event` | none | none | `send`, `steer`, and `send_images` emit `user_message` |
 | `user_message_delivery_id` | none | none | with `user_message_event` and `delivery_id`, adds `delivery_id` to matching `user_message` events and `session_history` user rows |
@@ -4763,9 +4961,11 @@ negotiate a feature sees the behavior from before the feature existed.
 | `projects-memory-v2` | `projects` | none | `project_show` and `project_memory_log` return the entry-memory views |
 | `abort_scope` | none | none | `abort` accepts `scope: "session" \| "foreground"`; adds `clear_steering` |
 | `notification_context_v1` | none | none | adds `notification_context_register` and `notification_context_claimed` |
+| `notification_context_terminal_association_v1` | `notification_context_v1` | none | protocol 1.2; adds terminal association receipts and `notification_context_associated` |
 | `send_host_context` | none | none | `send` accepts `host_context`, bounded host data stored with that user message and framed for the model as data; `steer` and `send_images` reject it |
 | `delivery_tool_policy_v1` | none | none | enforces [delivery-scoped tool narrowing](#delivery-scoped-tool-policy) and enables its bounded result, status, event, and history projections |
 | `delivery_id` | none | none | `send` and `steer` accept durable idempotency IDs; with `send_images_delivery_id`, `send_images` does too; adds `delivery_status`; with `session_history_fidelity`, also the `delivery_status` event |
+| `abort_expected_delivery` | `delivery_id` | none | `abort` accepts `expected_delivery_id` and stops only a turn that delivery started; otherwise it returns `skipped: "no_turn" \| "other_turn"` (see [conditional abort](#conditional-abort)) |
 | `serve_observers` | none | none | `hello` accepts `role: "observer"` for a read-only connection (see "read-only observers"); observers use the same `list_sessions` catalog projection as controllers |
 | `approval_history` | none | none | advertises that `session_history` includes durable `approval_request` and `approval_end` rows; no rows then means the session had no approvals, and a failed decision or history write marks approval persistence unhealthy. it changes no output |
 | `approval_reconnect` | none | none | keeps pending approvals for the configured grace after controller loss, replays them after a reclaiming controller's `hello`, and adds the bounded live status fields described above |
@@ -4885,7 +5085,88 @@ provider, account, prompt, or retry data.
 A restart retains limits and charges, retiring stale in-flight markers without
 inventing usage. Reconnecting without the feature omits budget projections and
 events but cannot reset or bypass enforcement; the terminal error stays bounded.
-Unbudgeted sessions and old-client projections are unchanged. The budget ledger requires storage epoch 16 or later.
+Unbudgeted sessions and old-client projections are unchanged. The cumulative
+budget ledger requires storage epoch 16 or later.
+
+### UTC-day session-tree budgets (`session_tree_budget_windows_v1`)
+
+Protocol 1.2 at writer epoch 17 or later negotiates this feature only with
+`session_tree_budget_v1`. Offer both names and check the echoed features. A
+request with only `session_tree_budget` still configures a cumulative budget;
+negotiation alone never chooses a policy. To configure a renewing budget, pass
+both fields on `new_session` or idle-root `resume`:
+
+```json
+{
+  "session_tree_budget": {"request_limit":1000,"token_limit":5000000,"provider_turn_limit":500},
+  "session_tree_budget_window": {"kind":"utc_day","warning_percents":[70,90]}
+}
+```
+
+`utc_day` is the only kind. The warning array has one to eight strictly
+increasing integers in 1–99. Invalid, partial (policy without limits), and
+unnegotiated configurations return `-32602` before lookup or mutation. Without
+either field, `new_session` creates an unbudgeted root and `resume` attaches
+without configuring or comparing. An existing configuration is immutable:
+exact input attaches, but changing limits or thresholds or converting budget
+kinds requires a new root. When both features are negotiated, a mismatch
+involving a window returns `-32005` with closed data `{code:
+"session_tree_budget_window_conflict", session_tree_budget,
+session_tree_budget_window}` containing the stored limits and policy (`null`
+for a cumulative root). A cumulative-only client attempting to configure a
+windowed root receives the legacy limits-only `session_tree_budget_conflict`;
+a conflicting cumulative-to-cumulative configuration also keeps that error.
+
+On a windowed root, `new_session`, `resume`, and `status` project only
+`session_tree_budget_window`, and only to clients with both features. The
+snapshot has `root_session_id`, `state`, `kind`, `window_id`, `starts_at`,
+`ends_at`, `warning_percents`, `limits`, `used`, `remaining`, `exhausted`,
+`in_flight`, `updated_at`, and `next_warning_percent` (an integer or `null`).
+The accounting maps have the same keys as cumulative budgets. The end is
+exclusive and timestamps are UTC. A refused call still emits
+`session_tree_budget_exhausted`; window-aware clients also receive
+`data.session_tree_budget_window`. A client without window support can attach
+and remains subject to enforcement; it gets no window events or snapshots,
+not even a cumulative substitute. Cumulative roots always use the v1 projection.
+
+All three limits renew together. The first accounting operation to observe a
+later UTC date opens that date and emits one renewal, even if several days
+were skipped. Clock rollback never reopens an older window. Requests and
+their observed tokens belong to the day assigned at attempt admission (under
+the root ledger lock), even if settlement happens after midnight. Provider
+turns belong to their own admission day. Unobserved tokens are not invented
+on cancellation or recovery. Old windows are kept until their last in-flight
+attempt and pending event are cleared. There is no midnight timer or polling.
+
+`session_tree_budget_window_changed` is a root live event and a system row in
+`session_history` and history/replay joins. The closed `data` always has
+`transition`, `event_id`, `window_id`, and `session_tree_budget_window` (the
+exact usage at the crossing). `warning` adds `metric`, `threshold_percent`,
+`source_session_id`, and `source_kind`; `exhausted` omits `threshold_percent`;
+`renewal` adds only `previous_window_id` and `skipped_windows`. Equality counts
+as crossing; a charge can emit several ordered warnings before exhaustion.
+A late settlement can emit an old-window event but cannot replace the current
+window in status or the TUI footer.
+
+The root sidecar commits accounting and a pending event together. A deterministic
+conversation append is authoritative; only a new committed row may be published
+live, and both a new and a duplicate append may clear the pending event. A crash
+or cancellation after append can omit the live frame, but history recovers it.
+Live delivery is at most once and best effort, not exactly once. A failed append
+leaves the event pending for a later budget operation or recovery. No provider
+content, credentials, or tool payloads are stored in the sidecar or event row.
+Both follow normal session deletion and retention.
+
+Writer epoch 17 enables the strict version 2 window sidecar
+(`zeta.session_tree_budget_windows_v1`), durable window event rows
+(`zeta.session_tree_budget_window_event_v1`), and version 2 operation artifacts. With `idempotent_new_session_v1`, a
+window request uses request identity v2 and `zeta.new_session_operation_v2` with
+`zeta.new_session_operation_initial_settings_v2`. Pending recovery initializes
+stored limits and policy together before completing the operation. Exact
+retries (including reordered object keys) recover the same root. Changed valid
+limits or thresholds, or omission of a stored policy, conflict; an invalid
+kind or warning order is invalid before identity classification. Cumulative
+v1 ledger and operation bytes are unchanged and are not migrated.
 
 ## read-only observers
 

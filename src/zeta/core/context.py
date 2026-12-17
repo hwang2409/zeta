@@ -1338,11 +1338,11 @@ class ContextAssembler(ContextMarkerMixin):
     ) -> Message | None:
         prompt = self.system_prompt if system_prompt is None else system_prompt
         base = "".join(block.text for block in prompt.content if isinstance(block, TextContent))
-        if not base.strip():
-            return None
+        has_base = bool(base.strip())
         if not system_append:
-            return prompt
-        return Message(MessageRole.SYSTEM, [TextContent(f"{base}\n\n{system_append}")])
+            return prompt if has_base else None
+        combined = f"{base}\n\n{system_append}" if has_base else system_append
+        return Message(MessageRole.SYSTEM, [TextContent(combined)])
 
     def _total_tokens(self, messages: Sequence[Message]) -> int:
         return self._request_budget.calibrated_tokens(self._count(messages))

@@ -80,7 +80,7 @@ class _StoreMutationCommand:
     def apply(self, store: Any) -> Any:
         raise NotImplementedError
 
-    def after_persisted(self) -> None:
+    def after_persisted(self, result: object) -> None:
         pass
 
 
@@ -116,7 +116,7 @@ class _AppendMessageCommand(_StoreMutationCommand):
     def apply(self, store: Any) -> Any:
         return store.append_message(self.message, parent_id=self.parent_id)
 
-    def after_persisted(self) -> None:
+    def after_persisted(self, result: object) -> None:
         if self.callback is not None:
             self.callback()
 
@@ -146,7 +146,7 @@ class _AppendChildRunStartedCommand(_StoreMutationCommand):
             self.run_id, self.parent_run_id, self.name, self.task, self.started_at
         )
 
-    def after_persisted(self) -> None:
+    def after_persisted(self, result: object) -> None:
         if self.callback is not None:
             self.callback()
 
@@ -183,7 +183,7 @@ class _AppendClientDeliveryCommand(_StoreMutationCommand):
             delivery_tool_policy=self.delivery_tool_policy,
         )
 
-    def after_persisted(self) -> None:
+    def after_persisted(self, result: object) -> None:
         if self.callback is not None:
             self.callback()
 
@@ -197,7 +197,7 @@ class _DeliverClientSteeringCommand(_StoreMutationCommand):
     def apply(self, store: Any) -> None:
         store._deliver_client_steering(self.claim, self.require_active)
 
-    def after_persisted(self) -> None:
+    def after_persisted(self, result: object) -> None:
         self.consume()
 
 
@@ -211,7 +211,7 @@ class _DropClientSteeringCommand(_StoreMutationCommand):
         with store._append_lock():
             return store._drop_client_steering_unlocked(self.queued, self.reason)
 
-    def after_persisted(self) -> None:
+    def after_persisted(self, result: object) -> None:
         self.consume()
 
 
@@ -999,7 +999,7 @@ class AsyncDurableWritesMixin:
         with self._mutation_lock:
             delta = execute_mutation(self, command, expected_generation)
         if isinstance(command, _StoreMutationCommand):
-            command.after_persisted()
+            command.after_persisted(delta.result)
         return delta
 
     def _before_committed_mutation(self: ConversationStore) -> None:
@@ -1167,6 +1167,19 @@ class AsyncDurableWritesMixin:
         async with self._async_write_lock:
             return await self._commit_async_unlocked(command, expected_generation)
 
+    async def append_budget_window_event_async(self: ConversationStore, data: dict[str, Any]) -> CommittedDelta[Any]:
+        from ..checkpoints.mutation import (
+            AppendConversationRows,
+            ConversationDedupeKey,
+            ConversationRow,
+        )
+        from ..session_tree_budget import WINDOW_EVENT_KEY, WINDOW_EVENT_ROW
+
+        key = ConversationDedupeKey(namespace=WINDOW_EVENT_KEY, id=data["event_id"])
+        command = AppendConversationRows((ConversationRow(WINDOW_EVENT_ROW, data),), key)
+        async with self._async_write_lock:
+            return await self._commit_async_unlocked(command, self.conversation_generation)
+
     async def _before_committed_install(self: ConversationStore) -> None:
         """Test seam after durability and before resident installation."""
 
@@ -1193,7 +1206,7 @@ class AsyncDurableWritesMixin:
             raise outcome.error
         assert outcome.delta is not None
         if isinstance(command, _StoreMutationCommand):
-            command.after_persisted()
+            command.after_persisted(outcome.delta.result)
         return outcome.delta
 
     async def _commit_async_unlocked(
@@ -1239,22 +1252,16 @@ class AsyncDurableWritesMixin:
     def _address_commit_queued(self: ConversationStore) -> None:
         """Test seam after an address commit joins the resident lock queue."""
 
-    async def _commit_address_async(
-        self: ConversationStore, command: ConversationMutation[Any]
-    ) -> CommittedDelta[Any]:
+    async def _commit_address_async(self: ConversationStore, command: ConversationMutation[Any]) -> CommittedDelta[Any]:
         self._address_commit_waiters += 1
         self._address_commit_queued()
         try:
             async with self._async_write_lock:
-                return await self._commit_async_unlocked(
-                    command, self.conversation_generation
-                )
+                return await self._commit_async_unlocked(command, self.conversation_generation)
         finally:
             self._address_commit_waiters -= 1
 
-    async def _commit_storage_command(
-        self: ConversationStore, command: _StoreMutationCommand
-    ) -> Any:
+    async def _commit_storage_command(self: ConversationStore, command: _StoreMutationCommand) -> Any:
         # Telemetry reaches the tool registry; keep it out of store initialization.
         from ._mutation_effect import observe_storage_command
 
@@ -1282,21 +1289,15 @@ class AsyncDurableWritesMixin:
                     command,
                     baseline_count=len(self._resident_rows.rows),
                     baseline_digest=self._entry_prefix_digest,
-                    baseline_patch=_snapshot_patch_fields(
-                        self, command.patch_fields
-                    ),
+                    baseline_patch=_snapshot_patch_fields(self, command.patch_fields),
                 )
             delta = await self._commit_async_unlocked(
-                replace(command, accept_external_generation=True),
-                self.conversation_generation,
-                effect,
+                replace(command, accept_external_generation=True), self.conversation_generation, effect
             )
         return delta.result
 
     async def _refresh_off_loop(self: ConversationStore) -> None:
-        await self._commit_storage_command(
-            _RefreshCommand(accept_external_generation=True)
-        )
+        await self._commit_storage_command(_RefreshCommand(accept_external_generation=True))
 
     async def warm_step_delivery_writer(self: ConversationStore) -> None:
         await self._commit_storage_command(_WarmStepDeliveryCommand())

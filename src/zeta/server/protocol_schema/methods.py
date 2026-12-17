@@ -130,7 +130,19 @@ _MEMORY_MUTATION = _params(
     },
 )
 
+_NOTIFICATION_SOURCE = _params({"notification_id": _TEXT})
+_NOTIFICATION_RESULT = {
+    "accepted": {"const": True}, "duplicate": BOOLEAN, "session_id": STRING,
+    "work": _NOTIFICATION_WORK, "correlation_key": _NOTIFICATION_CORRELATION,
+    "expires_at": {"type": "string", "format": "date-time"},
+}
+
 DEFS: dict[str, dict[str, object]] = {
+    "NotificationContextAssociation": _params({"items": {
+        "type": "array", "minItems": 1, "maxItems": 256,
+        "items": _params({"work": _NOTIFICATION_WORK, "correlation_key": _NOTIFICATION_CORRELATION,
+                          "source": _NOTIFICATION_SOURCE}),
+    }}),
     "HomeSettings": _object({
         "telemetry": _object({"source": STRING, "editable": BOOLEAN}, {"enabled": BOOLEAN}),
         "approval": _object({"default": _enum("ask", "allow", "unknown")}, {"effective_default": STRING}),
@@ -154,8 +166,14 @@ DEFS: dict[str, dict[str, object]] = {
         _params({"id": STRING, "role": {"const": "system"},
                  "event": {"const": "notification_context_claimed"},
                  "data": _ref("NotificationContextClaim")}),
+        _params({"id": STRING, "role": {"const": "system"},
+                 "event": {"const": "notification_context_associated"},
+                 "data": _ref("NotificationContextAssociation")}),
+        _object({"id": STRING, "role": {"const": "system"},
+                 "event": {"const": "session_tree_budget_window_changed"},
+                 "data": _ref("SessionTreeBudgetWindowEvent")}, closed=True),
         # a durable event row: approval, turn, delivery, served_turn_end, or a child lifecycle row
-        _object({"id": STRING, "role": {"const": "system"}, "event": STRING}),
+        _object({"id": STRING, "role": {"const": "system"}, "event": {**STRING, "not": {"const": "session_tree_budget_window_changed"}}}),
         # a child lifecycle row interleaved by the child-run feeds; it has no message id
         _object({"event": STRING, "session_id": STRING, "run_id": STRING, "sequence": INTEGER, "child": _ref("ChildRun")}),
     ]},
@@ -495,11 +513,23 @@ _ACCOUNTS = _object({"accounts": _array(_ACCOUNT)})
 _SESSION_RESULT = _object({"session": _ref("SessionMetadata")}, {"attached": {"const": "live_turn"}})
 _BUDGET_RESULT = _object({"session": _ref("SessionMetadata")}, {
     "attached": {"const": "live_turn"}, "session_tree_budget": _ref("SessionTreeBudget"),
+    "session_tree_budget_window": _ref("SessionTreeBudgetWindow"),
 })
-_SESSION_START = _object(optional={
-    "session_tree_budget": _ref("SessionTreeBudgetLimits"),
-    "mcp_bindings": _array(OBJECT), "host_commands": _array(OBJECT),
-})
+_OPERATION_RESULT = {
+    **_BUDGET_RESULT,
+    "required": [*_BUDGET_RESULT["required"], "duplicate"],
+    "properties": {**_BUDGET_RESULT["properties"], "duplicate": BOOLEAN},
+    "additionalProperties": False,
+}
+_OPERATION_ID = {**_TEXT, "maxLength": 128, "description": "At most 128 strict UTF-8 bytes."}
+_SESSION_START = {
+    **_object(optional={
+        "session_tree_budget": _ref("SessionTreeBudgetLimits"),
+        "session_tree_budget_window": _ref("SessionTreeBudgetWindowPolicy"),
+        "mcp_bindings": _array(OBJECT), "host_commands": _array(OBJECT),
+    }),
+    "dependentRequired": {"session_tree_budget_window": ["session_tree_budget"]},
+}
 _DECISION = {"accepted": BOOLEAN, "request_id": STRING}
 _TASK = _object(
     {"id": STRING, "status": STRING, "command": STRING, "elapsed_seconds": {"type": "number"}, "cancelable": BOOLEAN},
@@ -528,9 +558,9 @@ _SESSION = {
     "new_session": (
         {**_SESSION_START, "properties": {
             **_SESSION_START["properties"], "provider": _nullable(_TEXT), "model": _nullable(_TEXT), "cwd": _TEXT,
-            "approval_mode": _nullable(_TEXT),
+            "approval_mode": _nullable(_TEXT), "operation_id": _OPERATION_ID,
         }},
-        _BUDGET_RESULT,
+        {"oneOf": [{**_BUDGET_RESULT, "not": {"required": ["duplicate"]}}, _OPERATION_RESULT]},
     ),
     "resume": ({**_SESSION_START, "required": ["session_id"], "properties": {
         **_SESSION_START["properties"], **_SESSION_ID,
@@ -555,6 +585,7 @@ _SESSION = {
             },
             {"max_agent_depth": INTEGER, "pending_approvals_truncated": BOOLEAN, "parked_sessions": _array(OBJECT),
              "telemetry": _object(_TELEMETRY_LIVE), "session_tree_budget": _ref("SessionTreeBudget"),
+             "session_tree_budget_window": _ref("SessionTreeBudgetWindow"),
              "delivery_tool_policy": _ref("DeliveryToolPolicySummary")},
         ),
     ),
@@ -584,7 +615,13 @@ _SESSION = {
         _object({**_DECISION, "decision": {"const": "approve"}}, {"scope": STRING}),
     ),
     "deny": (_object({"request_id": STRING}), _object({**_DECISION, "decision": {"const": "deny"}})),
-    "abort": (_object(optional={"scope": _enum("session", "foreground")}), _object({"aborted": BOOLEAN})),
+    "abort": (
+        _object(optional={
+            "scope": _enum("session", "foreground"),
+            "expected_delivery_id": {"type": "string", "pattern": "^[A-Za-z0-9_.:-]{1,128}$"},
+        }),
+        _object({"aborted": BOOLEAN}, {"skipped": _enum("no_turn", "other_turn")}),
+    ),
     "clear_steering": (OBJECT, _object({"cleared": INTEGER})),
     "delivery_status": (
         _object({"delivery_id": {"type": "string", "pattern": "^[A-Za-z0-9_.:-]{1,128}$"}}),
@@ -596,11 +633,12 @@ _SESSION = {
             "correlation_key": _NOTIFICATION_CORRELATION,
             "context": _params({"data": {}}, {"label": {"type": "string", "minLength": 1, "maxLength": 80}}),
         }, {"ttl_seconds": {"type": "integer", "minimum": MIN_TTL, "maximum": MAX_TTL, "default": DEFAULT_TTL}}),
-        _params({
-            "accepted": {"const": True}, "duplicate": BOOLEAN, "session_id": STRING,
-            "work": _NOTIFICATION_WORK, "correlation_key": _NOTIFICATION_CORRELATION,
-            "expires_at": {"type": "string", "format": "date-time"},
-        }),
+        {"oneOf": [
+            _params(_NOTIFICATION_RESULT),
+            _params({**_NOTIFICATION_RESULT, "status": {"const": "registered"}}),
+            _params({**_NOTIFICATION_RESULT, "status": {"const": "terminal_associated"},
+                     "source": _NOTIFICATION_SOURCE}),
+        ]},
     ),
     "session_tree": (_object(_SESSION_ID), _BRANCHES),
     "switch_branch": (_object({**_SESSION_ID, "head_id": _TEXT}), _BRANCHES),

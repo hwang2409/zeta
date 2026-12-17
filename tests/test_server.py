@@ -215,6 +215,10 @@ def test_every_durable_notification_kind_has_an_explicit_wire_event() -> None:
 def test_every_stream_event_has_a_wire_mapping() -> None:
     assert set(STREAM_EVENT_WIRE_EVENTS) == set(StreamEventType)
     assert all(STREAM_EVENT_WIRE_EVENTS.values())
+    assert STREAM_EVENT_WIRE_EVENTS[StreamEventType.NOTIFICATION_CONTEXT_ASSOCIATED] is (
+        EventDescriptor.NOTIFICATION_CONTEXT_ASSOCIATED
+    )
+    assert EventDescriptor.NOTIFICATION_CONTEXT_CLAIMED not in STREAM_EVENT_WIRE_EVENTS.values()
 
 
 @pytest.mark.asyncio
@@ -8972,7 +8976,7 @@ async def test_runtime_failure_releases_all_session_leases(
         sessions = runtime.manager.list_sessions()
         assert len(sessions) == (2 if failure in {"replace-close", "activate"} else 1)
         for metadata in sessions:
-            runtime.manager.delete(metadata.session_id)
+            await runtime.manager.delete_async(metadata.session_id)
         assert runtime.manager.list_sessions() == []
     finally:
         await runtime.close()

@@ -16,6 +16,7 @@ from tests.support.replay_transport import (
 from tests.test_server_replay_table import _backend_factory
 from zeta.protocol.types import StreamEvent, StreamEventType
 from zeta.server.protocol import EventDescriptor
+from zeta.storage_format import advance
 
 
 @pytest.mark.parametrize(("transport", "case"), [
@@ -24,13 +25,17 @@ from zeta.server.protocol import EventDescriptor
     ("unix", "owner-and-subscriber"), ("unix", "global"),
     ("unix", "settings"), ("websocket", "settings"),
     ("unix", "parked"), ("unix", "replay-terminal"), ("unix", "legacy-precommit"),
+    ("unix", "notification-context"), ("websocket", "notification-context"),
 ])
 @pytest.mark.asyncio
 async def test_event_routing_table(tmp_path: Path, transport: Transport, case: str, monkeypatch: pytest.MonkeyPatch) -> None:
-    assert len(EventDescriptor) == 53
+    assert len(EventDescriptor) == 55
     assert Counter(event.destination for event in EventDescriptor) == {
-        "session": 49, "connection": 2, "global": 2,
+        "session": 51, "connection": 2, "global": 2,
     }
+    assert EventDescriptor.SESSION_TREE_BUDGET_WINDOW_CHANGED.features == {"session_tree_budget_windows_v1"}
+    if case == "notification-context":
+        await asyncio.to_thread(advance, tmp_path, expected_epoch=0, target_epoch=17)
     server = replay_server(tmp_path, transport, _backend_factory)
     await server.start()
     clients = [await connect_replay(server, transport) for _ in range(2)]
@@ -52,6 +57,33 @@ async def test_event_routing_table(tmp_path: Path, transport: Transport, case: s
                 "jsonrpc": "2.0", "method": "event",
                 "params": {"event": "assistant_delta", "delta": "precommit"},
             }
+            return
+        if case == "notification-context":
+            v1 = ("notification_context_v1",)
+            extension = (*v1, "notification_context_terminal_association_v1")
+            assert "result" in await negotiate(first, extra=v1, protocol_version="1.2")
+            assert "result" in await negotiate(second, observer=True, extra=extension, protocol_version="1.2")
+            created = await first.request(2, "new_session", {})
+            session_id = created["result"]["session"]["session_id"]
+            joined = await second.request(2, "session_history_and_subscribe", {"session_id": session_id})
+            assert "result" in joined, joined
+            claim = {"correlation_key": "request", "work": {"kind": "child_run", "id": "root:1"}}
+            item = {**claim, "source": {"notification_id": "completion"}}
+            control = server.controllers.attached().control
+            await control._event(
+                StreamEvent(StreamEventType.NOTIFICATION_CONTEXT_ASSOCIATED, data={"items": [item]}),
+                session_id=session_id,
+            )
+            claimed = EventDescriptor.NOTIFICATION_CONTEXT_CLAIMED.value
+            associated = EventDescriptor.NOTIFICATION_CONTEXT_ASSOCIATED.value
+            for client, name, expected_item in ((first, claimed, claim), (second, associated, item)):
+                await client.request(99, "status", {})
+                received = [
+                    (params["event"], params["session_id"], params["data"])
+                    for frame in client.wire_received
+                    if (params := frame.get("params", {})).get("event") in {claimed, associated}
+                ]
+                assert received == [(name, session_id, {"items": [expected_item]})]
             return
         if case in {"parked", "replay-terminal"}:
             for client in clients:

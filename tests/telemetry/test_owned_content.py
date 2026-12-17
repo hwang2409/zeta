@@ -316,9 +316,9 @@ def test_slice_1_uses_incarnation_not_deletion_coordination():
     from zeta.core.session_metadata import META_VERSION
     from zeta.storage_format import FEATURE_EPOCHS, StorageFeature, writer_epoch
 
-    assert writer_epoch() == 17
+    assert writer_epoch() == 18
     assert META_VERSION == 1
-    assert {feature for feature, epoch in FEATURE_EPOCHS.items() if epoch == 17} == {
+    assert {feature for feature, epoch in FEATURE_EPOCHS.items() if epoch == 18} == {
         StorageFeature.SESSION_INCARNATION,
     }
     product = Path(__file__).resolve().parents[2] / "src" / "zeta"
