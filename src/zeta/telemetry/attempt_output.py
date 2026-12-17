@@ -38,10 +38,59 @@ if TYPE_CHECKING:
 TELEMETRY_RECORD_PREFIX_BYTES = 64 * 1024
 _BATCH_BYTES = 2 * TELEMETRY_RECORD_PREFIX_BYTES
 _PENDING_BYTES = 2 * _BATCH_BYTES
-_ACTIVE = threading.BoundedSemaphore(16)
-_RECEIPTS = threading.BoundedSemaphore(32)
-_LINKS = threading.BoundedSemaphore(4)
+MAX_ACTIVE_OUTPUTS = 16
+MAX_FACT_OPERATIONS = 16
+CAPTURE_DRAIN_SECONDS = 5.0
+
+
+class _Lane:
+    """One bounded admission lane on the ordered capture writer.
+
+    Admission never blocks a producer. A lease lasts until the writer has sent
+    the lane's work, so an idle lane has nothing left in this process.
+    """
+
+    def __init__(self, capacity: int) -> None:
+        self._capacity = capacity
+        self._held = 0
+        self._idle = threading.Condition()
+
+    def admit(self) -> bool:
+        with self._idle:
+            if self._held == self._capacity:
+                return False
+            self._held += 1
+            return True
+
+    def release(self) -> None:
+        with self._idle:
+            if not self._held:
+                raise ValueError("lane released more times than admitted")
+            self._held -= 1
+            if not self._held:
+                self._idle.notify_all()
+
+    def wait_idle(self, deadline: float) -> bool:
+        with self._idle:
+            return self._idle.wait_for(lambda: not self._held, max(0.0, deadline - time.monotonic()))
+
+
+# Each lane has one owner: output lifetimes, refused-output receipts, operations
+# with queued facts, and transcript links. They never take each other's capacity.
+_OUTPUTS = _Lane(MAX_ACTIVE_OUTPUTS)
+_RECEIPTS = _Lane(32)
+_FACTS = _Lane(MAX_FACT_OPERATIONS)
+_LINKS = _Lane(4)
+# A finished output offers its outcome fact and receipt, and a link follows its
+# output, so drain in that order. One FIFO writer keeps each owner's sends ordered.
+_DRAIN_ORDER = (_OUTPUTS, _RECEIPTS, _FACTS, _LINKS)
 _WRITER = ThreadPoolExecutor(max_workers=1, thread_name_prefix="zeta-attempt-output")
+
+
+def drain_capture(timeout: float = CAPTURE_DRAIN_SECONDS) -> bool:
+    """Wait until every admitted output, receipt, fact, and link has been sent."""
+    deadline = time.monotonic() + timeout
+    return all(lane.wait_idle(deadline) for lane in _DRAIN_ORDER)
 
 
 def _exchange(home: Path, socket_path: Path | None, frame: bytes, *, tries: int) -> str | None:
@@ -63,19 +112,20 @@ def _exchange(home: Path, socket_path: Path | None, frame: bytes, *, tries: int)
     return None if kind is FrameType.COMPLETE else json.loads(result)["reason"]
 
 def _dispatch_fact(run: Callable[..., None], *args: object) -> bool:
-    if not _ACTIVE.acquire(blocking=False):
+    """Run one operation's queued facts on the writer under one fact-lane lease."""
+    if not _FACTS.admit():
         return False
 
     def write() -> None:
         try:
             run(*args)
         finally:
-            _ACTIVE.release()
+            _FACTS.release()
 
     try:
         _WRITER.submit(write)
     except RuntimeError:
-        _ACTIVE.release()
+        _FACTS.release()
         return False
     return True
 
@@ -155,7 +205,7 @@ class AttemptOutput:
                  activity: bool = False) -> None:
         self._activity = activity
         self._operation: OperationHandle | None = None
-        self._admitted = _ACTIVE.acquire(blocking=False)
+        self._admitted = _OUTPUTS.admit()
         self._on_unavailable = on_unavailable or outage_counter(home)
         self._home = home
         self._owner = owner
@@ -374,7 +424,7 @@ class AttemptOutput:
             self._terminal = terminal
             if self._admitted:
                 self._schedule()
-            elif _RECEIPTS.acquire(blocking=False):
+            elif _RECEIPTS.admit():
                 _WRITER.submit(self._finish_refused, terminal)
             else:
                 sender_for(self._home).count("queue_full")
@@ -394,7 +444,7 @@ class AttemptOutput:
         """Offer the exact durable append result; keep the output blob regardless."""
         if self._loss is not None or not isinstance(self._owner, SessionOwner) or self._terminal != "success" or entry.type != "message":
             return
-        if not _LINKS.acquire(blocking=False):
+        if not _LINKS.admit():
             sender_for(self._home).count("queue_full")
             return
         _WRITER.submit(self._write_link, entry, child_run_id)
@@ -447,7 +497,7 @@ class AttemptOutput:
     def _take_batch(self) -> tuple[list[bytes | _Digest], str | None, str | None] | None:
         with self._lock:
             if self._discarded:
-                _ACTIVE.release()
+                _OUTPUTS.release()
                 return None
             if not self._pending and self._terminal is None:
                 self._worker = False
@@ -479,7 +529,7 @@ class AttemptOutput:
             if terminal is not None:
                 if loss is not None:
                     self._send_receipt(terminal, loss)
-                _ACTIVE.release()
+                _OUTPUTS.release()
                 return
 
 

@@ -39,7 +39,7 @@ from zeta.protocol.types import Message, MessageRole, TextContent
 from zeta.providers import anthropic, codex, ollama
 from zeta.session_incarnation import SessionOwner, create_incarnation, current_owner
 from zeta.subscription_proxy.responses import InvalidResponses, validated_sse
-from zeta.telemetry.attempt_output import _WRITER, AttemptOutput
+from zeta.telemetry.attempt_output import _WRITER, AttemptOutput, drain_capture
 from zeta.telemetry.capture_client import (
     BytesBodyRef,
     CaptureFacts,
@@ -3602,6 +3602,10 @@ def _capture_loss(env: _CaptureEnv) -> dict[str, object]:
         }
 
 
+# One provider attempt: opening, call and attempt links, seven versions, terminal outcome.
+_ATTEMPT_FACTS = ["open", "link", "link", *["version"] * 7, "terminal"]
+
+
 def _attempt_facts(home: Path, attempts: list[str]) -> dict[str, list[str]]:
     """Each attempt's durable fact kinds in ordinal order, joined through its attempt link."""
     with closing(sqlite3.connect(database_path(home))) as db:
@@ -3657,7 +3661,7 @@ async def test_twelve_sequential_provider_attempts_preserve_complete_outputs_and
                 # As in the replay, the model reply takes longer than the request capture.
                 assert (await asyncio.to_thread(captures[-1].wait, hang_guard())).status == "available"
         assert len(output_attempt_ids) == len(set(output_attempt_ids)) == len(captures) == 12
-        await _fence_output_writer()
+        assert await asyncio.to_thread(drain_capture, hang_guard())
 
         loss = await asyncio.to_thread(_capture_loss, env)
         assert loss == {
@@ -3667,8 +3671,7 @@ async def test_twelve_sequential_provider_attempts_preserve_complete_outputs_and
         }, repr(loss)
         facts = await asyncio.to_thread(_attempt_facts, env.home, output_attempt_ids)
         for attempt, parts in zip(output_attempt_ids, frames, strict=True):
-            assert facts[attempt][0] == "operation" and facts[attempt][-1] == "outcome", facts[attempt]
-            assert facts[attempt].count("version") == 7, facts[attempt]
+            assert facts[attempt] == _ATTEMPT_FACTS, facts[attempt]
             result = await asyncio.to_thread(reader.completed_attempt_output, env.home, env.owner, attempt)
             assert result.status == "available" and result.content.terminal == "success", result
             assert result.content.incomplete_reason is None, result
@@ -3704,9 +3707,36 @@ def test_output_leases_do_not_consume_fact_dispatch_capacity(tmp_path: Path) -> 
                 lease.finish("success")
             gate.set()
             busy.result(hang_guard())
-        _WRITER.submit(lambda: None).result(hang_guard())
+        assert drain_capture(hang_guard())
         loss = _capture_loss(env)
         assert loss["capture_control_counts"] == {}, repr(loss)
         assert loss["output_terminal_reason"] == [("success", None, 16)], repr(loss)
         kinds = _attempt_facts(env.home, [attempt])[attempt]
-        assert kinds[0] == "operation" and kinds[-1] == "outcome" and kinds.count("version") == 7, kinds
+        assert kinds == _ATTEMPT_FACTS, kinds
+
+
+def test_shutdown_sends_admitted_capture_before_the_exporter_stops(tmp_path: Path) -> None:
+    from zeta.telemetry import Telemetry
+
+    exported = []
+
+    class Exporter:
+        def shutdown(self) -> None:
+            exported.append(reader.completed_attempt_output(env.home, env.owner, "last").status)
+
+    with _capture_env(tmp_path) as env:
+        gate = threading.Event()
+        busy = _WRITER.submit(gate.wait, hang_guard())
+        try:
+            output = env.recorder.begin_attempt_output("last", _facts(0), socket_path=env.socket_path)
+            output.observe("accepted", "last reply")
+            output.finish("success")
+            assert not drain_capture(0), "the admitted output waits behind the busy writer"
+            shutdown = threading.Thread(target=Telemetry(Exporter()).shutdown)
+            shutdown.start()
+        finally:
+            gate.set()
+        busy.result(hang_guard())
+        shutdown.join(hang_guard())
+        assert not shutdown.is_alive()
+        assert exported == ["available"]

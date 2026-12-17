@@ -188,6 +188,10 @@ class Telemetry:
         return None if self._receiver is None else self._receiver.snapshot()
 
     def shutdown(self) -> None:
+        from .attempt_output import drain_capture
+
+        # Mandatory capture is sent before the exporter and receiver supervision stop.
+        drain_capture()
         if self._receiver is not None:
             self._receiver.stop()  # the receiver itself keeps running for the home's other processes
         if self._implementation is not None:

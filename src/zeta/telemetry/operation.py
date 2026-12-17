@@ -6,6 +6,7 @@ import os
 import threading
 import time
 import weakref
+from collections import deque
 from collections.abc import Callable
 from dataclasses import replace
 from functools import lru_cache
@@ -39,6 +40,8 @@ from .facts import (
 from .owner import HomeOwner
 
 MAX_OPEN_FACT_HANDLES = 1024
+# Records one operation may have waiting for the writer; one fact-lane lease covers them.
+MAX_PENDING_FACTS = 16
 _OPEN = threading.BoundedSemaphore(MAX_OPEN_FACT_HANDLES)
 
 
@@ -69,7 +72,9 @@ class OperationHandle:
         '_next',
         '_on_unavailable',
         '_owner',
+        '_pending',
         '_received',
+        '_scheduled',
         '_socket',
         '_started',
         'operation_id',
@@ -84,6 +89,8 @@ class OperationHandle:
         self._lease: weakref.finalize | None = None
         self._disabled = self._closed = False
         self._next, self._received = 0, -1
+        self._pending: deque[Record | tuple[int, int, Callable[[], VersionFact]]] = deque()
+        self._scheduled = False
         try:
             validate(spec)
             self._kind = spec.kind
@@ -136,11 +143,12 @@ class OperationHandle:
                 offset = self._started if not self._next else self.offset_ns()
                 ordinal = self._next
                 if callable(fact):
-                    admitted = _dispatch_fact(self._write_version, ordinal, offset, fact)
+                    item = (ordinal, offset, fact)
                 else:
                     validate(fact)
                     validate_member(self._kind, fact, offset, self._started)
-                    admitted = _dispatch_fact(self._write, Record(ordinal, offset, fact))
+                    item = Record(ordinal, offset, fact)
+                admitted = self._enqueue(item)
                 self._next += 1
                 if not admitted:
                     sender_for(self._home).count('queue_full')
@@ -153,6 +161,32 @@ class OperationHandle:
                 if finish:
                     self._closed = True
                     self._release()
+
+    def _enqueue(self, item: Record | tuple[int, int, Callable[[], VersionFact]]) -> bool:
+        """Queue behind this operation's one writer task; called with the producer lock."""
+        if self._scheduled:
+            if len(self._pending) == MAX_PENDING_FACTS:
+                return False
+            self._pending.append(item)
+            return True
+        self._pending.append(item)
+        self._scheduled = _dispatch_fact(self._drain)
+        if not self._scheduled:
+            self._pending.pop()
+        return self._scheduled
+
+    def _drain(self) -> None:
+        # Records leave in ordinal order. Never hold the producer lock during I/O.
+        while True:
+            with self._lock:
+                if not self._pending:
+                    self._scheduled = False
+                    return
+                item = self._pending.popleft()
+            if isinstance(item, Record):
+                self._write(item)
+            else:
+                self._write_version(*item)
 
     def _write_version(self, ordinal: int, offset: int, build: Callable[[], VersionFact]) -> None:
         if self._disabled:
