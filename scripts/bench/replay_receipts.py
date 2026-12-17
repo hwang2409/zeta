@@ -12,10 +12,9 @@ from itertools import pairwise
 from pathlib import Path
 from typing import Any
 
-from replay_attestation import validate_session_id
 from replay_primitives import publish_json_exclusive
 
-VERSION = 1
+VERSION = 2
 WORKLOAD = "telemetry-v1"
 STUB = {"provider": "ollama", "model": "bench-stub", "script": "telemetry-v1", "rows": 50, "cols": 200}
 FRAMES = [1] * 11 + [40]
@@ -29,12 +28,39 @@ LIMITS = ("queue_capacity", "max_body_bytes", "raw_credit_window", "max_chunk_by
 FIELDS = (
     "version", "workload", "run_id", "sample_id", "pair_id", "session_id", "order", "state",
     "attestation", "argv", "clock", "head", "scale", "settings", "stub", "transport",
-    "samples", "watchdog", "parity", "health", "retained", "paths", "processes", "verdict", "reason",
+    "samples", "watchdog", "parity", "health", "retained", "paths", "processes", "verdict",
+    "fixture", "fixture_proof_digest", "failure_step", "failure_code",
 )
-REASONS = frozenset({
-    "attestation", "output-path", "settings", "eviction", "receiver", "transport", "health",
-    "cleanup", "head", "interrupted", "timeout", "workload", "watchdog", "loss", "queue-limit",
-})
+PREFLIGHT_FIELDS = (
+    "version", "workload", "session_id", "head", "attestation", "fixture", "fixture_proof_digest",
+    "verdict", "failure_step", "failure_code",
+)
+FIXTURE_FIELDS = (
+    "pressure_pairs", "pressure_messages", "fixed_floor_tokens", "pressured_context_tokens",
+    "target_budget_tokens", "pinned_provider_budget", "assembly_budget_tokens",
+)
+FAILURES = {
+    "attestation": ("attestation_refused",),
+    "fixture_measure": ("fixture_measure_failed", "fixture_changed"),
+    "fixture_select": ("fixture_incompatible",),
+    "settings": ("settings_failed", "settings_mismatch"),
+    "provider_pin": ("provider_pin_failed",),
+    "session_open": ("session_open_failed",),
+    "budget_write": ("budget_write_failed",),
+    "budget_readback": ("budget_readback_mismatch",),
+    "pressure_append": ("pressure_append_failed",),
+    "forced_compaction": ("compaction_failed", "budget_exceeded"),
+    "marker_check": ("marker_missing",),
+    "parity_build": ("parity_build_failed",),
+    "receiver_start": ("receiver_failed",),
+    "tui_drive": ("tui_failed",),
+    "health_readback": ("health_failed",),
+    "watchdog_read": ("watchdog_failed",),
+    "cleanup": ("cleanup_failed",),
+    "final_attestation": ("head_or_import_changed",),
+    "evidence_validation": ("evidence_invalid",),
+    "publication": ("publication_failed",),
+}
 MAX_RECEIPT = 256 * 1024
 
 
@@ -75,37 +101,92 @@ def endpoint(state: str) -> dict:
     return {"enabled": state == "on", "source": "builtin" if state == "on" else "off", "editable": True}
 
 
+def validate_terminal(row: dict) -> None:
+    step, code = row["failure_step"], row["failure_code"]
+    require(row["verdict"] in ("passed", "failed"), "nonterminal evidence")
+    if row["verdict"] == "passed":
+        require(step is None and code is None, "unexpected failure pair")
+    else:
+        require(isinstance(step, str) and step in FAILURES
+                and code in (*FAILURES[step], "timeout", "interrupted"), "invalid failure pair")
+
+
+def fixture_proof_digest(fixture: dict, session_id: str, head: str) -> str:
+    f = integers(fixture, FIXTURE_FIELDS)
+    require((f["pressure_pairs"], f["pressure_messages"]) == (20, 40), "wrong pressure size")
+    floor, full, target, provider, assembly = (f[key] for key in FIXTURE_FIELDS[2:])
+    require(floor < target <= assembly < full and target == (floor + full) // 2
+            and assembly <= provider <= 2 * target + 2, "invalid fixture interval")
+    require(hex_id(session_id, 32) and hex_id(head, 40), "invalid fixture identity")
+    return "fixture-v1:" + digest({
+        "proof_schema": "telemetry-v1-fixture-proof-v1", "receipt_schema": VERSION,
+        "workload": WORKLOAD, "session_id": session_id, "head": head, "fixture": f,
+    })
+
+
+def validate_fixture(row: dict, head: str) -> None:
+    require(row["fixture_proof_digest"] == fixture_proof_digest(row["fixture"], row["session_id"], head),
+            "wrong fixture proof digest")
+
+
+def _validate_attestation(value: Any) -> None:
+    attestation = record(value, ("version", "run_id", "allowed_digest", "isolated"))
+    require(type(attestation["version"]) is int and attestation["version"] == 1 and attestation["isolated"] is True,
+            "not an attested replay copy")
+    require(hex_id(attestation["run_id"], 32) and hex_id(attestation["allowed_digest"], 64), "invalid attestation identity")
+
+
+def _validate_clean_head(git: dict, head: str) -> None:
+    require(git["requested"] == git["start"] == git["end"] == head, "mixed head")
+    require(git["start_clean"] is True and git["end_clean"] is True, "dirty head")
+
+
+def validate_preflight(row: dict, head: str) -> None:
+    record(row, PREFLIGHT_FIELDS)
+    require(type(row["version"]) is int and row["version"] == VERSION and row["workload"] == WORKLOAD,
+            "wrong preflight schema")
+    validate_terminal(row)
+    require(row["verdict"] == "passed", "failed preflight")
+    _validate_clean_head(record(row["head"], ("requested", "start", "end", "start_clean", "end_clean")), head)
+    _validate_attestation(row["attestation"])
+    validate_fixture(row, head)
+
+
+def require_same_fixture(row: dict, preflight: dict) -> None:
+    require(all(row[key] == preflight[key] for key in ("session_id", "fixture", "fixture_proof_digest")),
+            "preflight fixture mismatch")
+
+
 def validate_header(row: dict, head: str) -> None:
     record(row, FIELDS)
     require(type(row["version"]) is int and row["version"] == VERSION, "wrong receipt version")
     require(row["workload"] == WORKLOAD, "wrong workload")
     for key in ("run_id", "sample_id", "pair_id"):
         require(hex_id(row[key], 32), f"invalid {key}")
-    validate_session_id(row["session_id"])
+    require(hex_id(row["session_id"], 32), "invalid session id")
     require(type(row["order"]) is int and 1 <= row["order"] <= 10, "invalid order")
     require(row["state"] in ("off", "on"), "invalid state")
-    require(row["verdict"] in ("passed", "failed"), "nonterminal receipt")
-    require((row["reason"] is None if row["verdict"] == "passed" else row["reason"] in REASONS), "invalid reason")
+    validate_terminal(row)
     git = record(row["head"], ("requested", "start", "end", "start_clean", "end_clean", "worktree", "imports"))
     require(git["requested"] == head, "wrong requested head")
 
 
 def validate_evidence(row: dict, head: str) -> None:
     git = row["head"]
-    require(git["start"] == git["end"] == head, "mixed head")
-    require(git["start_clean"] is True and git["end_clean"] is True, "dirty head")
+    _validate_clean_head(git, head)
+    validate_fixture(row, head)
     require(absolute(git["worktree"]) and isinstance(git["imports"], list) and git["imports"], "missing import proof")
     prefix = Path(git["worktree"]) / "src/zeta"
     require(all(absolute(p) and ".." not in Path(p).parts and Path(p).is_relative_to(prefix) for p in git["imports"]), "foreign import")
-    attestation = record(row["attestation"], ("version", "run_id", "allowed_digest", "isolated"))
-    require(type(attestation["version"]) is int and attestation["version"] == 1 and attestation["isolated"] is True, "not an attested replay copy")
-    require(hex_id(attestation["run_id"], 32) and hex_id(attestation["allowed_digest"], 64), "invalid attestation identity")
+    _validate_attestation(row["attestation"])
     require(isinstance(row["argv"], list) and all(isinstance(v, str) for v in row["argv"]), "invalid argv")
     clock = integers(row["clock"], ("utc_start_ns", "utc_end_ns", "mono_start_ns", "mono_end_ns"))
     require(clock["mono_start_ns"] <= clock["mono_end_ns"] and clock["utc_start_ns"] <= clock["utc_end_ns"], "reversed run clock")
     scales = record(row["scale"], ("start", "end", "pinned_budget"))
     before, after = (integers(scales[key], SCALE) for key in ("start", "end"))
-    require(scales["pinned_budget"] == after["budget"] == 8192 and after["markers"] > before["markers"], "wrong eviction fixture")
+    require(type(scales["pinned_budget"]) is int
+            and scales["pinned_budget"] == after["budget"] == row["fixture"]["pinned_provider_budget"]
+            and after["markers"] > before["markers"], "wrong eviction fixture")
     settings = record(row["settings"], ("home", "production"))
     expected = endpoint(row["state"])
     for readback in settings.values():
@@ -268,15 +349,22 @@ def _pair(rows: list[dict], index: int) -> dict:
     ]}
 
 
-def evaluate(rows: list[dict], head: str) -> dict:
+def evaluate(rows: list[dict], preflights: list[dict], head: str) -> dict:
     require(len(rows) == 20, "expected exactly 20 terminal receipts")
+    require(len(preflights) == 2, "expected exactly two preflights")
+    for preflight in preflights:
+        validate_preflight(preflight, head)
+    intended = {p["session_id"]: p for p in preflights}
+    require(len(intended) == 2, "duplicate preflight session")
     for row in rows:
         validate_header(row, head)
         require(row["verdict"] == "passed", "failed run")
+        require(row["session_id"] in intended, "unexpected session")
         validate_evidence(row, head)
+        require_same_fixture(row, intended[row["session_id"]])
     for key in ("sample_id", "run_id"):
         require(len({r[key] for r in rows}) == 20, f"duplicate {key}")
-    require(len({r["attestation"]["run_id"] for r in rows}) == 20, "reused replay home")
+    require(len({r["attestation"]["run_id"] for r in [*preflights, *rows]}) == 22, "reused replay home")
     require(len({digest(r["health"]["limits"]) for r in rows}) == 1, "mixed queue constants")
     sessions = sorted({r["session_id"] for r in rows})
     require(len(sessions) == 2, "expected two sessions")
@@ -292,7 +380,8 @@ def evaluate(rows: list[dict], head: str) -> dict:
         v for row in rows if row["state"] == state for v in row["samples"][key]
     ]) for key in SAMPLE_COUNTS} for state in ("off", "on")}
     ok = all(timings["on"]["provider_send"][k] <= 1.01 * timings["off"]["provider_send"][k] for k in ("p50_ms", "p95_ms"))
-    return {"pairs": pairs, "timings": timings, "verdict": "passed" if ok else "failed", "reason": None if ok else "provider-send regression"}
+    return {"pairs": pairs, "timings": timings, "verdict": "passed" if ok else "failed", "failure_step": None if ok else "evidence_validation",
+            "failure_code": None if ok else "evidence_invalid"}
 
 
 def _unique_object(pairs: list[tuple[str, Any]]) -> dict:
@@ -301,7 +390,7 @@ def _unique_object(pairs: list[tuple[str, Any]]) -> dict:
     return result
 
 
-def _read_receipt(path: Path) -> dict:
+def read_artifact(path: Path) -> dict:
     require(path.suffix == ".json", "not a terminal JSON path")
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(fd, "rb") as handle:
@@ -312,23 +401,24 @@ def _read_receipt(path: Path) -> dict:
     return json.loads(data, object_pairs_hook=_unique_object)
 
 
-def score(paths: list[Path], output: Path, head: str) -> int:
+def score(paths: list[Path], preflights: list[Path], output: Path, head: str) -> int:
     require(hex_id(head, 40), "expected a full commit SHA")
-    return int(not publish_json_exclusive(output, lambda: _score_payload(paths, output, head)))
+    return int(not publish_json_exclusive(output, lambda: _score_payload(paths, preflights, output, head)))
 
 
-def _score_payload(paths: list[Path], output: Path, head: str) -> dict:
+def _score_payload(paths: list[Path], preflights: list[Path], output: Path, head: str) -> dict:
     rows = []
     try:
         require(len(paths) == 20, "expected exactly 20 terminal receipts")
+        require(len(preflights) == 2, "expected exactly two preflights")
         for path in paths:
-            row = _read_receipt(path)
+            row = read_artifact(path)
             validate_header(row, head)
             locations = record(row["paths"], ("raw", "terminal", "summary"))
             require(Path(locations["terminal"]) == path.absolute() and Path(locations["summary"]) == output.absolute(), "receipt path mismatch")
             rows.append(row)
-        result = evaluate(rows, head)
+        result = evaluate(rows, [read_artifact(path) for path in preflights], head)
     except (OSError, ValueError, TypeError, RecursionError):
         # Do not copy untrusted receipt data or file errors into terminal evidence.
-        result = {"verdict": "failed", "reason": "invalid or incomplete evidence", "pairs": [], "timings": {}}
+        result = {"verdict": "failed", "failure_step": "evidence_validation", "failure_code": "evidence_invalid", "pairs": [], "timings": {}}
     return {"version": VERSION, "workload": WORKLOAD, "head": head, **result}
