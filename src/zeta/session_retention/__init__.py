@@ -1040,7 +1040,7 @@ class RetentionPlanner:
         )
 
     @contextmanager
-    def _verify_candidate(self, root_id: str, days: int):
+    def _verify_candidate(self, root_id: str, days: int, *, reserved: bool = False):
         """Repeat the full closure proof while the transaction owns authority."""
         budget = _Budget(
             self.bounds, self._now_ns, self._now_ns() + self.bounds.worker_ns,
@@ -1057,7 +1057,7 @@ class RetentionPlanner:
                     flight = self._hold(sessions_fd, root_id, scan)
                     if not self._walk(flight, budget):
                         raise CandidateRejected("final candidate walk exceeded its bound")
-                    reason = self._closure_reason(home_fd, sessions_fd, flight, sweep, scan)
+                    reason = self._closure_reason(home_fd, sessions_fd, flight, sweep, scan, reserved=reserved)
                 except (OSError, SessionError, RetentionPlannerError) as exc:
                     reason = _failure_reason(exc)
                 except _UserYield as exc:
@@ -1213,8 +1213,8 @@ class RetentionPlanner:
         flight.walk, flight.rewalked = _Walk(), True
         return False
 
-    def _closure_reason(self, home_fd, sessions_fd, flight, sweep, scan) -> str | None:
-        return _ClosureAuthority(self, home_fd, sessions_fd, flight, sweep, scan).classify()
+    def _closure_reason(self, home_fd, sessions_fd, flight, sweep, scan, *, reserved=False) -> str | None:
+        return _ClosureAuthority(self, home_fd, sessions_fd, flight, sweep, scan).classify(reserved=reserved)
 
     def _authority_sent_reason(self, flight, scan) -> str | None:
         for comps in flight.store_dirs:
@@ -1291,7 +1291,7 @@ class _ClosureAuthority:
         self.scan = scan
         self._store_names = None
 
-    def classify(self) -> str | None:
+    def classify(self, *, reserved: bool = False) -> str | None:
         root_id = self.flight.root_id
         generation = _generation_value(self.planner.home, self.scan)
         ids = {root_id}
@@ -1300,7 +1300,7 @@ class _ClosureAuthority:
                 child_parts = [part for part in comps if part != _AGENTS_DIRNAME]
                 ids.add(root_id + ":" + ":".join(child_parts))
         checks = (
-            lambda: "session is being deleted" if _reservation_present(self.home_fd, root_id, self.scan) else None,
+            lambda: "session is being deleted" if not reserved and _reservation_present(self.home_fd, root_id, self.scan) else None,
             lambda: _authority_store_reason(self.flight, self.scan),
             lambda: _authority_transcript_recovery_reason(
                 self.flight, self._names_by_store()

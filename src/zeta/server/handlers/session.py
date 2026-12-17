@@ -97,7 +97,7 @@ async def delete_session(
             ErrorDescriptor.ACTIVE_SESSION,
             "select another session before deleting this session",
         )
-    index_repair = await asyncio.to_thread(runtime.manager.delete, session_id)
+    index_repair = await runtime.manager.delete_async(session_id)
     return {"session_id": session_id, "index_repair": index_repair}
 
 

@@ -1014,7 +1014,7 @@ async def test_p06_8_tui_workspace_lifetime_closes_and_deletes_session(
             assert "skipped" not in result, result
     finally:
         await app.close()
-    SessionManager(home).delete(session_id)
+    await SessionManager(home).delete_async(session_id)
 
 
 def _held_authority(registry: ProjectRegistry, project_id: str, domain: str):
