@@ -2449,6 +2449,7 @@ def test_completed_attempt_output(tmp_path: Path, case: str, monkeypatch: pytest
            "lose-open-ack": "o0", "lose-content-ack": "o1", "lose-terminal-ack": "o2", "process-loss": "o1"}.get(case)
     drop_ordinal = {"fail-before-open": 0, "fail-after-open-ack": 1, "fail-after-content-ack": 2}.get(case)
     reached, release = threading.Event(), threading.Event()
+    terminal_reached, terminal_release = threading.Event(), threading.Event()
     child_open = threading.Event()
     exchanges, acks = Queue(), Queue()
     send, exchange, commit = AttemptOutput._send, AttemptOutput._exchange, store.Writer.commit_output
@@ -2469,8 +2470,13 @@ def test_completed_attempt_output(tmp_path: Path, case: str, monkeypatch: pytest
                 raise OSError("drop committed acknowledgement")
 
     def send_at_cut(output, rows, terminal):
-        if cut == "send" and output._ordinal == 0:
-            hold()
+        if cut == "send":
+            if output._ordinal == 0:
+                hold()
+            elif terminal == "cancelled":
+                terminal_reached.set()
+                if not terminal_release.wait(hang_guard()):
+                    raise TimeoutError("terminal send not released")
         result = send(output, rows, terminal)
         acks.put(result)
         return result
@@ -2513,6 +2519,7 @@ def test_completed_attempt_output(tmp_path: Path, case: str, monkeypatch: pytest
 
     with _capture_env(tmp_path, fault_hook=fault, max_bytes=1 if case == "receipt-only" else MAX_BYTES) as env, ExitStack() as stack:
         stack.callback(release.set)
+        stack.callback(terminal_release.set)
 
         def read():
             return reader.completed_attempt_output(env.home, env.owner, "series")
@@ -2597,7 +2604,12 @@ threading.Event().wait(30)
         if case == "duplicate":
             assert exchanges.get(timeout=hang_guard()) is None
             release.set()
+        if cut == "send":
+            # The open ACK does not stop the writer from sending the queued cancellation.
+            assert terminal_reached.wait(hang_guard()), "queued cancellation did not reach the send gate"
         open_only()
+        if cut == "send":
+            terminal_release.set()
         if case not in {"cancel-before-open", "cancel-open-commit", "cancel-open-ack"}:
             output.observe("accepted", f"one {secret}")
             if cut == "o1":
