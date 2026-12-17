@@ -768,18 +768,13 @@ class Writer:
         return self._request_control(batch, timeout=4)
 
     def commit_capture_terminals(self, entries: list[tuple[CaptureOwner, str, str]], *, timeout: float = 1.0) -> None:
-        """Queue receiver-decided capture terminals on the control lane; one transaction for the list.
-
-        A timeout only stops the wait: the queued list still commits unless the writer stops.
-        A writer error loses the list: it is logged and counted here, and never reaches the caller.
-        """
-        if not entries:
-            return
+        """Queue receiver-decided capture terminals on the control lane as one transaction. A timeout only stops
+        the wait (the queued list still commits); a writer error loses the list, logged and counted here."""
+        if not entries: return
         rows = tuple((*owner_storage_key(owner), attempt, status) for owner, attempt, status in entries)
         try:
             self._request_control(_ReceiverTerminals(rows), timeout=timeout)
-        except (control.ControlRefused, TimeoutError):
-            pass
+        except (control.ControlRefused, TimeoutError): pass
         except (sqlite3.Error, OSError):
             logging.getLogger(__name__).exception("capture terminal commit failed; %d terminals lost", len(rows))
             self._counts.add(Kind.FACT, Outcome.FAILED, Reason.FACTS_INTERNAL_COMMIT_FAILED, len(rows))
