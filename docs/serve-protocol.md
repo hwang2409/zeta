@@ -956,6 +956,18 @@ with backoff. Do not generate a new key to resolve an uncertain outcome.
 This is a serve-only extension; TUI session state and rendering do not
 expose operation details.
 
+**Feature readiness.** In the first WebSocket/Ollama run, an exact retry
+returned the same session after disconnect, but the next provider request
+omitted the resupplied host command. The retry binding was correct;
+`ContextAssembler` discarded the request-local system append when the base
+system prompt was empty. [PR #2394](https://github.com/hwang2409/zeta/pull/2394)
+fixes this and covers the next provider request through a real serve socket
+with a test backend. Before marking the feature ready, rerun the full journey
+on the combined head with real serve processes, WebSocket, and the Ollama
+and MCP protocol paths. Record evidence for exact retry and next-turn
+provider input, replaced and omitted bindings, restart, deletion and same-key
+recreation, and TUI replay. The socket regression does not replace this run.
+
 **Storage and rollout.** A complete operation record travels with a session
 snapshot. Use a compatible destination home; installation rejects pending,
 invalid, or unsupported operation records before replacing the destination.
