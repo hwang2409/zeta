@@ -32,6 +32,8 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from replay_attestation import ReplayAttestationError, validate_replay_home
+
 HERE = Path(__file__).resolve().parents[2]
 PROFILE_DIR = Path.home() / ".zeta/scratch/perf/profiles"
 SOURCE_HOME = Path.home() / ".zeta"
@@ -65,8 +67,21 @@ if _prefix:
 """
 
 
-def parse_args() -> argparse.Namespace:
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser()
+    parser.add_argument(
+        "--replay-home",
+        action="store_true",
+        help="validate a wrapper-attested replay ZETA_HOME without copying",
+    )
+    parser.add_argument(
+        "--session-id",
+        help="attested session ID to open in --replay-home mode",
+    )
+    parser.add_argument(
+        "--head",
+        help="exact 40-char git HEAD commit SHA required in --replay-home mode",
+    )
     parser.add_argument("--session", action="append", choices=[*DEFAULTS, "fresh"])
     parser.add_argument(
         "--probe",
@@ -82,35 +97,105 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="serve probe: one lifetime per session and no timed samples",
     )
-    return parser.parse_args()
+    args = parser.parse_args(argv)
+    if args.replay_home:
+        if not args.session_id:
+            parser.error("--replay-home requires --session-id")
+        if not args.head:
+            parser.error("--replay-home requires --head")
+        if args.session or args.probe:
+            parser.error("--replay-home cannot be combined with exploratory --session or --probe")
+    return args
 
 
-ARGS = parse_args()
-TREE_SRC = ARGS.tree.resolve() / "src"
-if os.environ.get("ZETA_BENCH_TREE") != str(TREE_SRC):
-    # Re-exec so the in-process probes import the measured tree, not an editable install.
-    env = {**os.environ, "ZETA_BENCH_TREE": str(TREE_SRC), "PYTHONPATH": str(TREE_SRC)}
-    os.execve(sys.executable, [sys.executable, *sys.argv], env)
+# Populated only by exploratory mode; --replay-home never imports sandbox/copy helpers.
+ARGS: Any = None
+TREE_SRC: Path = HERE / "src"
+STUB_MODEL: Any = None
+STUB_PROVIDER: Any = None
+Sandbox: Any = None
+StubOllama: Any = None
+copy_replay_home: Any = None
+load1: Any = None
+pin_stub_provider: Any = None
+summary: Any = None
+timed: Any = None
+zeta: Any = None
+ContextAssembler: Any = None
+SessionManager: Any = None
+ZetaServer: Any = None
+advance: Any = None
 
-from sandbox import (
-    STUB_MODEL,
-    STUB_PROVIDER,
-    Sandbox,
-    StubOllama,
-    copy_replay_home,
-    load1,
-    pin_stub_provider,
-    summary,
-    timed,
-)
 
-import zeta
-from zeta.core.context import ContextAssembler
-from zeta.core.session import SessionManager
-from zeta.server import ZetaServer
-from zeta.storage_format import advance
+def _init_exploratory(args: argparse.Namespace) -> None:
+    global ARGS, TREE_SRC, STUB_MODEL, STUB_PROVIDER, Sandbox, StubOllama
+    global copy_replay_home, load1, pin_stub_provider, summary, timed
+    global zeta, ContextAssembler, SessionManager, ZetaServer, advance
 
-assert Path(zeta.__file__).resolve().is_relative_to(TREE_SRC), zeta.__file__
+    ARGS = args
+    TREE_SRC = args.tree.resolve() / "src"
+    if os.environ.get("ZETA_BENCH_TREE") != str(TREE_SRC):
+        # Re-exec so the in-process probes import the measured tree, not an editable install.
+        env = {**os.environ, "ZETA_BENCH_TREE": str(TREE_SRC), "PYTHONPATH": str(TREE_SRC)}
+        os.execve(sys.executable, [sys.executable, *sys.argv], env)
+
+    import sandbox as _sandbox_mod
+
+    import zeta as _zeta
+    from zeta.core.context import ContextAssembler as _context_assembler
+    from zeta.core.session import SessionManager as _session_manager
+    from zeta.server import ZetaServer as _zeta_server
+    from zeta.storage_format import advance as _advance
+
+    assert Path(_zeta.__file__).resolve().is_relative_to(TREE_SRC), _zeta.__file__
+    STUB_MODEL = _sandbox_mod.STUB_MODEL
+    STUB_PROVIDER = _sandbox_mod.STUB_PROVIDER
+    Sandbox = _sandbox_mod.Sandbox
+    StubOllama = _sandbox_mod.StubOllama
+    copy_replay_home = _sandbox_mod.copy_replay_home
+    load1 = _sandbox_mod.load1
+    pin_stub_provider = _sandbox_mod.pin_stub_provider
+    summary = _sandbox_mod.summary
+    timed = _sandbox_mod.timed
+    zeta = _zeta
+    ContextAssembler = _context_assembler
+    SessionManager = _session_manager
+    ZetaServer = _zeta_server
+    advance = _advance
+
+
+def run_replay_home(args: argparse.Namespace) -> int:
+    """Validate wrapper-issued replay attestation before any production open."""
+    try:
+        attestation = validate_replay_home(
+            session_id=args.session_id,
+            requested_head=args.head,
+            worktree=args.tree,
+        )
+    except ReplayAttestationError as exc:
+        print(f"replay-home refused: {exc}", file=sys.stderr)
+        return 1
+
+    from zeta.core.session import SessionManager as ReplaySessionManager
+
+    opened = ReplaySessionManager(attestation.home).open(
+        attestation.session_id, _read_only=True
+    )
+    opened.store.close()
+    print(
+        json.dumps(
+            {
+                "status": "attested",
+                "run_id": attestation.run_id,
+                "session_id": attestation.session_id,
+                "head": attestation.head,
+                "zeta_file": str(attestation.zeta_file),
+            },
+            separators=(",", ":"),
+        ),
+        flush=True,
+    )
+    return 0
 
 
 def load() -> tuple[float, float, float]:
@@ -807,7 +892,11 @@ def sandbox_sessions(box: Sandbox, names: list[str]) -> tuple[Path, dict[str, An
     return home, sessions
 
 
-def main() -> None:
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    if args.replay_home:
+        return run_replay_home(args)
+    _init_exploratory(args)
     names = ARGS.session or ["fresh", "phoebe", "orchestrator"]
     selected = set(ARGS.probe or PROBES)
     PROFILE_DIR.mkdir(parents=True, exist_ok=True)
@@ -847,7 +936,8 @@ def main() -> None:
             print(json.dumps({name: result}, indent=2), flush=True)
         meta = {k: results[k] for k in ("generated_at", "zeta_file", "child_zeta_file")}
         print(json.dumps({"meta": meta}), flush=True)
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
