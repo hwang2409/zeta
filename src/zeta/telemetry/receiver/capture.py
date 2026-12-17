@@ -767,13 +767,15 @@ class CaptureServer:
             reason = "stopping" if self._stopping.is_set() else "connection_lost"
         # Admitted but not owned: the receiver writes this attempt's terminal.
         record.status = reason
-        if raw is not None:
-            raw.purge()
-        self._ledger.purge_attempt(owner_storage_key(record.owner), attempt_id)
-        self._writer.commit_capture_terminals([(record.owner, attempt_id, reason)])
-        self._admission.release(grant)
-        with self._lock:
-            self._publish_health_locked()
+        try:
+            if raw is not None:
+                raw.purge()
+            self._ledger.purge_attempt(owner_storage_key(record.owner), attempt_id)
+            self._writer.commit_capture_terminals([(record.owner, attempt_id, reason)])
+        finally:
+            self._admission.release(grant)
+            with self._lock:
+                self._publish_health_locked()
         self._send_error(conn, reason, frame_type=FrameType.REFUSE)
 
     def _upload(self, conn: socket.socket, raw: RawSpool, facts: CaptureFacts) -> str:
@@ -871,18 +873,20 @@ class CaptureServer:
     def _finish_job(self, job: _QueuedCapture, status: str | None) -> None:
         """Release a receiver-owned job. ``status`` is written unless already durable (None)."""
         record = job.record
-        job.raw.purge()
-        self._ledger.purge_attempt(owner_storage_key(record.owner), job.attempt_id)
-        if status is not None and status != "available":
-            self._writer.commit_capture_terminals([(record.owner, job.attempt_id, status)])
-        self._admission.release(job.grant)
-        with self._lock:
-            record.status = status or "connection_lost"
-            record.done.set()
-            key = (*owner_storage_key(record.owner), job.attempt_id)
-            if self._attempts.get(key) is record:
-                self._attempts.pop(key)
-            self._publish_health_locked()
+        try:
+            job.raw.purge()
+            self._ledger.purge_attempt(owner_storage_key(record.owner), job.attempt_id)
+            if status is not None and status != "available":
+                self._writer.commit_capture_terminals([(record.owner, job.attempt_id, status)])
+        finally:
+            self._admission.release(job.grant)
+            with self._lock:
+                record.status = status or "connection_lost"
+                record.done.set()
+                key = (*owner_storage_key(record.owner), job.attempt_id)
+                if self._attempts.get(key) is record:
+                    self._attempts.pop(key)
+                self._publish_health_locked()
 
     def _record_worker_death(self, *, restart_delay: float | None = None) -> None:
         """Close a dead/broken worker and count its crash once on the transform owner."""

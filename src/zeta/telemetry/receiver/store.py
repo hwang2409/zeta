@@ -771,6 +771,7 @@ class Writer:
         """Queue receiver-decided capture terminals on the control lane; one transaction for the list.
 
         A timeout only stops the wait: the queued list still commits unless the writer stops.
+        A writer error loses the list: it is logged and counted here, and never reaches the caller.
         """
         if not entries:
             return
@@ -779,6 +780,9 @@ class Writer:
             self._request_control(_ReceiverTerminals(rows), timeout=timeout)
         except (control.ControlRefused, TimeoutError):
             pass
+        except (sqlite3.Error, OSError):
+            logging.getLogger(__name__).exception("capture terminal commit failed; %d terminals lost", len(rows))
+            self._counts.add(Kind.FACT, Outcome.FAILED, Reason.FACTS_INTERNAL_COMMIT_FAILED, len(rows))
 
     def capture_control(self, request: control.Request) -> dict:
         """Execute a safe control operation through the same SQLite writer mailbox."""

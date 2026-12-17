@@ -136,3 +136,46 @@ def test_shutdown_sends_the_last_client_terminal(tmp_path: Path) -> None:
         assert handle.handle.wait(hang_guard()).status == "capacity_refused"
         Telemetry(capture_home=env.home).shutdown()
         assert _terminals(env.home) == [("last", "capacity_refused")]
+
+
+@pytest.mark.platform
+def test_a_writer_error_on_receiver_terminals_keeps_the_transform_owner_and_releases_admissions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from zeta.telemetry.encrypted_stage import TransformIntegrityError
+    from zeta.telemetry.receiver import control
+
+    def fault(point: str, data: dict[str, object]) -> None:
+        if point == "after_finalize_before_commit" and data["attempt_id"] == "a-bad":
+            raise TransformIntegrityError()
+
+    def disk_error(*_args: object) -> None:
+        raise sqlite3.OperationalError("disk I/O error")
+
+    # test-contract: seam every receiver-written terminal list into a writer error.
+    monkeypatch.setattr(control, "apply_receiver_terminals", disk_error)
+    with _capture_env(tmp_path, fault_hook=fault) as env:
+        bad = env.recorder.begin_final_body(
+            env.owner, "a-bad", BytesBodyRef(_BODY), _facts(len(_BODY)), socket_path=env.socket_path,
+        )
+        assert bad.handle.wait(hang_guard()).status == "uploaded"
+        # The lost terminal does not stop the transform owner: the next capture commits.
+        later = env.recorder.begin_final_body(
+            env.owner, "b-ok", BytesBodyRef(_BODY), _facts(len(_BODY), group_id="call-2"),
+            socket_path=env.socket_path,
+        )
+        assert later.wait(hang_guard()).status == "available"
+        assert durable_terminal(env.home, env.owner, "a-bad") is None
+        assert _admission_idle(env.server)
+        body = _HeldBody(_BODY)
+        held = env.recorder.begin_final_body(
+            env.owner, "c-held", body, _facts(len(_BODY), group_id="call-3"), socket_path=env.socket_path,
+        )
+        try:
+            assert body.reached.wait(hang_guard())
+            # The shutdown list fails too; close still shuts the sockets and joins the threads.
+            env.server.close()
+        finally:
+            body.resume.set()
+        assert held.handle.wait(hang_guard()).status in {"stopping", "connection_lost"}
+        assert _admission_idle(env.server)
