@@ -1084,10 +1084,30 @@ def test_production_eviction_parity_on_independent_synthetic_sessions(modules, t
     assert runs[0] == runs[1]
 
 
+_GUARD_CHILD = "REPLAY_GUARD_CHILD_PYTEST"  # no ZETA_ prefix: pytest isolation removes those
+
+
+def _ran_in_child_pytest(request) -> bool:
+    # A full replay installs the bench network guard, a permanent audit hook. Run such a
+    # test in its own pytest process so the guard stays real there and never outlives it.
+    if os.environ.get(_GUARD_CHILD):
+        return False
+    env = {key: value for key, value in os.environ.items() if not key.startswith("PYTEST_")}
+    result = subprocess.run(
+        [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", request.node.nodeid],
+        cwd=request.config.rootpath, env={**env, _GUARD_CHILD: "1"},
+        capture_output=True, text=True, timeout=hang_guard(300), check=False,
+    )
+    assert result.returncode == 0, result.stdout[-6000:] + result.stderr[-4000:]
+    return True
+
+
 @pytest.mark.platform
 def test_telemetry_on_replay_owns_a_private_receiver_endpoint_when_builtin_port_is_in_use(
-    modules, tmp_path, monkeypatch,
+    modules, tmp_path, monkeypatch, request,
 ):
+    if _ran_in_child_pytest(request):
+        return
     from bench import Tui
     from sandbox import copy_replay_home
 
