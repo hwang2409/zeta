@@ -35,11 +35,9 @@ from typing import Any
 from replay_attestation import ReplayAttestationError, validate_replay_home
 
 HERE = Path(__file__).resolve().parents[2]
-PROFILE_DIR = Path.home() / ".zeta/scratch/perf/profiles"
-SOURCE_HOME = Path.home() / ".zeta"
 DEFAULTS = {
-    "phoebe": SOURCE_HOME / "sessions/7897c1aed2e5444caba907f462306b10",
-    "orchestrator": SOURCE_HOME / "sessions/86e3d775a40b42ceaa76ca571e27ff1b",
+    "phoebe": "7897c1aed2e5444caba907f462306b10",
+    "orchestrator": "86e3d775a40b42ceaa76ca571e27ff1b",
 }
 PROMPT = " \u203a ".encode()  # the composer prompt the TUI tests wait for
 ANSI = re.compile(
@@ -68,12 +66,25 @@ if _prefix:
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser()
+    parser = argparse.ArgumentParser(epilog=(
+        "telemetry-v1 runs only through replay_session.py. Prepare one new receipt "
+        "per run, and give all runs the same intended summary path. For each of "
+        "two sessions use orders 1–10: off/on, on/off, off/on, on/off, off/on. "
+        "Score all 20 terminal JSON receipts together; no warmups or exclusions."
+    ))
     parser.add_argument(
         "--replay-home",
         action="store_true",
         help="validate a wrapper-attested replay ZETA_HOME without copying",
     )
+    parser.add_argument("--score-telemetry-pairs", action="store_true")
+    parser.add_argument("--workload", choices=["telemetry-v1"])
+    parser.add_argument("--telemetry", choices=["off", "on"])
+    for name in ("run-id", "pair-id", "sample-id"):
+        parser.add_argument(f"--{name}")
+    parser.add_argument("--order", type=int, help="execution position 1–10 within a session")
+    parser.add_argument("--receipt", type=Path, action="append")
+    parser.add_argument("--output", type=Path, help="new paired-summary path")
     parser.add_argument(
         "--session-id",
         help="attested session ID to open in --replay-home mode",
@@ -105,11 +116,26 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             parser.error("--replay-home requires --head")
         if args.session or args.probe:
             parser.error("--replay-home cannot be combined with exploratory --session or --probe")
+    workload_options = (args.telemetry, args.run_id, args.pair_id, args.sample_id, args.order)
+    if args.score_telemetry_pairs:
+        if args.replay_home or args.workload or args.session or args.probe or any(v is not None for v in workload_options):
+            parser.error("scoring reads receipts only")
+        if not args.head or not args.receipt or not args.output:
+            parser.error("scoring requires --head, --receipt and --output")
+    elif args.workload:
+        if not args.replay_home or any(v is None for v in workload_options):
+            parser.error("workload requires attested replay, telemetry, run/pair/sample ids and order")
+        if not args.receipt or len(args.receipt) != 1 or not args.output:
+            parser.error("workload requires one --receipt and the intended --output")
+    elif args.receipt or args.output or any(v is not None for v in workload_options):
+        parser.error("evidence flags require workload or scoring mode")
     return args
 
 
 # Populated only by exploratory mode; --replay-home never imports sandbox/copy helpers.
 ARGS: Any = None
+SOURCE_HOME: Path
+PROFILE_DIR: Path
 TREE_SRC: Path = HERE / "src"
 STUB_MODEL: Any = None
 STUB_PROVIDER: Any = None
@@ -128,11 +154,13 @@ advance: Any = None
 
 
 def _init_exploratory(args: argparse.Namespace) -> None:
-    global ARGS, TREE_SRC, STUB_MODEL, STUB_PROVIDER, Sandbox, StubOllama
+    global ARGS, PROFILE_DIR, SOURCE_HOME, TREE_SRC, STUB_MODEL, STUB_PROVIDER, Sandbox, StubOllama
     global copy_replay_home, load1, pin_stub_provider, summary, timed
     global zeta, ContextAssembler, SessionManager, ZetaServer, advance
 
     ARGS = args
+    SOURCE_HOME = Path.home() / ".zeta"
+    PROFILE_DIR = SOURCE_HOME / "scratch/perf/profiles"
     TREE_SRC = args.tree.resolve() / "src"
     if os.environ.get("ZETA_BENCH_TREE") != str(TREE_SRC):
         # Re-exec so the in-process probes import the measured tree, not an editable install.
@@ -426,7 +454,7 @@ class Tui:
                 home,
                 TERM="xterm-256color",
                 COLORTERM="truecolor",
-                PYTHONPATH=f"{box.site}{os.pathsep}{TREE_SRC}",
+                PYTHONPATH=f"{box.site}{os.pathsep}{box.tree_src if hasattr(box, 'tree_src') else TREE_SRC}",
             ).items()
             if k
             not in {
@@ -444,6 +472,7 @@ class Tui:
         # zeta has no __main__, so run the console-script entry point. spawn's setsid plus
         # TIOCSCTTY makes the pty the controlling tty; macOS does not do that on open.
         launcher = "import fcntl, sys, termios; fcntl.ioctl(0, termios.TIOCSCTTY, 0); from zeta.cli.main import main; sys.exit(main())"
+        launcher = getattr(box, "tui_launcher", launcher)
         argv = [
             sys.executable,
             "-c",
@@ -459,10 +488,15 @@ class Tui:
         self.master, slave = os.openpty()
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", ROWS, COLS, 0, 0))
         self.started = time.perf_counter_ns()
-        self.process = box.spawn(
-            argv, stdin=slave, stdout=slave, stderr=slave, env=env, cwd=cwd
-        )
-        os.close(slave)
+        try:
+            self.process = box.spawn(
+                argv, stdin=slave, stdout=slave, stderr=slave, env=env, cwd=cwd
+            )
+        except BaseException:
+            os.close(self.master)
+            raise
+        finally:
+            os.close(slave)
         self.selector = selectors.DefaultSelector()
         self.selector.register(self.master, selectors.EVENT_READ)
         self.last_byte = self.started
@@ -572,16 +606,24 @@ class Tui:
             "first_byte_ms": (self.chunks[start][0] - sent) / 1e6,
             "render_ms": (shown - sent) / 1e6,
             "bytes": len(self.output) - offset,
-            "load": load1(),
+            "load": self.box.load1() if hasattr(self.box, "load1") else load1(),
         }
 
-    def keys(self, count: int, gap: float = 0.05) -> dict[str, Any]:
+    def keys(self, count: int, gap: float = 0.05, *, raw: bool = False) -> dict[str, Any]:
         samples = []
-        for _ in range(count):
+        origin = time.monotonic()
+        for index in range(count):
+            if raw:
+                while (remaining := origin + index * gap - time.monotonic()) > 0:
+                    if self.read(remaining) < 0:
+                        return {"raw": samples}
             sample = self.key()
             if sample is not None:
                 samples.append(sample)
-            self.quiet(gap, timeout=gap * 20)
+            if not raw:
+                self.quiet(gap, timeout=gap * 20)
+        if raw:
+            return {"raw": samples}
         return {
             "render": summary([(s["render_ms"], s["load"]) for s in samples]),
             "first_byte": summary([(s["first_byte_ms"], s["load"]) for s in samples]),
@@ -866,7 +908,7 @@ PROBES: dict[str, Callable[..., dict[str, Any]]] = {
 def sandbox_sessions(box: Sandbox, names: list[str]) -> tuple[Path, dict[str, Any]]:
     """Copy the named sessions (and create `fresh`) in the sandbox; return sid and cwd."""
     home = box.root / "home"
-    retained = [DEFAULTS[n].name for n in names if n != "fresh"]
+    retained = [DEFAULTS[n] for n in names if n != "fresh"]
     if retained:
         copy_replay_home(SOURCE_HOME, home, retained)
         for sid in retained:
@@ -886,7 +928,7 @@ def sandbox_sessions(box: Sandbox, names: list[str]) -> tuple[Path, dict[str, An
             sessions[name] = (opened.metadata.session_id, HERE)
             opened.store.close()
         else:
-            sid = DEFAULTS[name].name
+            sid = DEFAULTS[name]
             meta = json.loads((home / "sessions" / sid / "meta.json").read_text())
             sessions[name] = (sid, Path(meta["cwd"]))
     return home, sessions
@@ -894,6 +936,18 @@ def sandbox_sessions(box: Sandbox, names: list[str]) -> tuple[Path, dict[str, An
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    if args.score_telemetry_pairs:
+        from replay_receipts import score
+
+        try:
+            return score(args.receipt, args.output, args.head)
+        except (OSError, ValueError) as exc:
+            print(f"scorer refused: {exc}", file=sys.stderr)
+            return 1
+    if args.workload:
+        from replay_workload import run
+
+        return run(args, list(sys.argv if argv is None else [str(Path(__file__)), *argv]), Tui)
     if args.replay_home:
         return run_replay_home(args)
     _init_exploratory(args)

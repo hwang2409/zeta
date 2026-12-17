@@ -11,31 +11,36 @@ from __future__ import annotations
 
 import contextlib
 import fcntl
-import http.server
 import json
-import math
 import os
 import re
 import shutil
 import signal
-import socketserver
 import stat
-import statistics
 import subprocess
 import sys
 import tempfile
-import threading
-import time
-from collections.abc import Callable, Iterator
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any, Self
 from urllib.parse import urlsplit
 
+import replay_primitives as _primitives
+from replay_primitives import (
+    GUARD_SOURCE,
+    StubOllama,
+    is_credential_name,
+    stop_process_group,
+)
+
 PERF = Path.home() / ".zeta/scratch/perf"
-STUB_PROVIDER = "ollama"
-STUB_MODEL = "bench-stub"
-CREDENTIAL_MARKERS = ("ANTHROPIC", "OPENAI", "CLAUDE", "CODEX")
-CREDENTIAL_SUFFIXES = ("API_KEY", "_TOKEN", "_SECRET", "PASSWORD")
+STUB_MODEL = _primitives.STUB_MODEL
+STUB_PROVIDER = _primitives.STUB_PROVIDER
+_LoopbackHTTPServer = _primitives._LoopbackHTTPServer
+load1 = _primitives.load1
+pin_stub_provider = _primitives.pin_stub_provider
+summary = _primitives.summary
+timed = _primitives.timed
 REPLAY_MIN_FREE = 20 * 1024**3
 _RUNTIME_LEASE = "runtime.lease"
 _SESSION_EXCLUDED = {
@@ -43,47 +48,6 @@ _SESSION_EXCLUDED = {
     "credentials.json", "oauth.json", "tokens.json", "anthropic-oauth.json",
     "codex-oauth.json", ".env",
 }
-
-# Runs in-process (exec) and in every child (as sitecustomize). Any connect or name
-# lookup to a non-local host, or a keychain read, is logged and refused, so no
-# provider credential or endpoint can be reached even through a fallback path.
-GUARD_SOURCE = """
-import os as _os, sys as _sys
-_guard_log = _os.environ.get("ZETA_BENCH_GUARD_LOG")
-if _guard_log:
-    _guard_local = {"127.0.0.1", "localhost", "::1"}
-    def _guard_deny(what):
-        with open(_guard_log, "a") as handle:
-            handle.write(f"pid {_os.getpid()}: {what}\\n")
-        raise PermissionError(f"zeta bench network guard refused {what}")
-    def _guard_hook(event, args):
-        if event == "socket.connect":
-            address = args[1]
-            if isinstance(address, tuple) and address[0] not in _guard_local:
-                _guard_deny(f"connect {address!r}")
-        elif event == "socket.getaddrinfo":
-            host = args[0]
-            if isinstance(host, bytes):
-                host = host.decode(errors="replace")
-            if host and host not in _guard_local:
-                _guard_deny(f"resolve {host!r}")
-        elif event == "subprocess.Popen":
-            argv = args[1]
-            first = args[0] or (argv[0] if isinstance(argv, (list, tuple)) and argv else argv)
-            if first and _os.path.basename(_os.fsdecode(first)) == "security":
-                _guard_deny("keychain read")
-    _sys.addaudithook(_guard_hook)
-"""
-
-
-def is_credential_name(name: str) -> bool:
-    upper = name.upper()
-    return (
-        any(marker in upper for marker in CREDENTIAL_MARKERS)
-        or upper.endswith(CREDENTIAL_SUFFIXES)
-        or upper == "ZETA_ALLOW_API_KEY"
-    )
-
 
 
 @contextlib.contextmanager
@@ -250,117 +214,6 @@ def copy_replay_home(
         ):
             raise ValueError(f"unsafe replay destination {path}: expected one regular link")
 
-def load1() -> float:
-    return round(os.getloadavg()[0], 2)
-
-
-def timed(fn: Callable[[], Any]) -> tuple[Any, tuple[float, float]]:
-    """Run fn once; return its value and one (elapsed ms, 1-minute load) sample."""
-    started = time.perf_counter_ns()
-    value = fn()
-    return value, ((time.perf_counter_ns() - started) / 1e6, load1())
-
-
-def summary(samples: list[tuple[float, float]]) -> dict[str, Any]:
-    """p50/p95 from the elapsed values; every sample keeps its own load reading."""
-    if not samples:
-        return {"n": 0}
-    ordered = sorted(ms for ms, _ in samples)
-    loads = [load for _, load in samples]
-    return {
-        "n": len(ordered),
-        "p50_ms": round(statistics.median(ordered), 3),
-        "p95_ms": round(ordered[max(0, math.ceil(len(ordered) * 0.95) - 1)], 3),
-        "min_ms": round(ordered[0], 3),
-        "max_ms": round(ordered[-1], 3),
-        "load_range": [min(loads), max(loads)],
-        "samples": [[round(ms, 3), load] for ms, load in samples],
-    }
-
-
-def pin_stub_provider(session: Path) -> dict[str, Any]:
-    """Point a copied session at the local stub; return the copy's metadata."""
-    meta_path = session / "meta.json"
-    meta = json.loads(meta_path.read_text())
-    # Resume uses the provider stored here, not the CLI or constructor provider.
-    meta.update(provider=STUB_PROVIDER, model=STUB_MODEL, selected_accounts={})
-    meta_path.write_text(json.dumps(meta))
-    return meta
-
-
-class _LoopbackHTTPServer(http.server.ThreadingHTTPServer):
-    """Skip `server_bind`'s `socket.getfqdn`, which blocks ~35 s on macOS CI
-    runners (ZETA-91); same class as tests/support/http_servers.py."""
-
-    def server_bind(self) -> None:
-        socketserver.TCPServer.server_bind(self)
-        self.server_name = "localhost"
-        self.server_port = self.server_address[1]
-
-
-class StubOllama:
-    """A local Ollama-compatible server, so the production client streams over HTTP."""
-
-    def __init__(self) -> None:
-        self.requests: list[int] = []  # perf_counter_ns at request-line arrival
-        self.lookups = 0  # model lookups (/api/show), e.g. one per resume
-        self.stream_seconds: list[float] = []  # per-request stream length; default 0
-        self.finished = threading.Event()
-        self.on_request: Callable[[], None] | None = None
-        stub = self
-
-        class Handler(http.server.BaseHTTPRequestHandler):
-            def log_message(self, *args: Any) -> None:
-                pass
-
-            def _line(self, content: str, done: bool) -> None:
-                frame: dict[str, Any] = {
-                    "message": {"role": "assistant", "content": content},
-                    "done": done,
-                }
-                if done:
-                    frame.update(done_reason="stop", prompt_eval_count=1, eval_count=1)
-                self.wfile.write(json.dumps(frame).encode() + b"\n")
-                self.wfile.flush()
-
-            def do_POST(self) -> None:
-                arrived = time.perf_counter_ns()
-                self.rfile.read(int(self.headers.get("Content-Length", 0)))
-                if self.path == "/api/show":
-                    stub.lookups += 1
-                    reply = json.dumps(
-                        {"model_info": {"stub.context_length": 400000}}
-                    ).encode()
-                    self.send_response(200)
-                    self.send_header("Content-Length", str(len(reply)))
-                    self.end_headers()
-                    self.wfile.write(reply)
-                    return
-                stub.requests.append(arrived)
-                if stub.on_request is not None:
-                    stub.on_request()
-                seconds = stub.stream_seconds.pop(0) if stub.stream_seconds else 0.0
-                self.send_response(200)
-                self.send_header("Content-Type", "application/x-ndjson")
-                self.end_headers()
-                deadline = time.monotonic() + seconds
-                while True:
-                    self._line(". ", False)  # dots keep typed letters distinguishable
-                    if time.monotonic() >= deadline:
-                        break
-                    time.sleep(0.05)
-                self._line("", True)
-                stub.finished.set()
-
-        self.server = _LoopbackHTTPServer(("127.0.0.1", 0), Handler)
-        self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
-
-    def close(self) -> None:
-        self.server.shutdown()
-        self.server.server_close()
-
-
 class Sandbox:
     def __init__(self, prefix: str) -> None:
         self.prefix = prefix
@@ -454,14 +307,4 @@ class Sandbox:
     @staticmethod
     def stop(process: subprocess.Popen[Any]) -> None:
         """SIGTERM the group, wait, then SIGKILL what is left of it and wait again."""
-        with contextlib.suppress(ProcessLookupError):
-            os.killpg(process.pid, signal.SIGTERM)
-        try:
-            process.wait(timeout=10)
-        except subprocess.TimeoutExpired:
-            pass
-        finally:
-            # Also reaches descendants that outlived the group leader.
-            with contextlib.suppress(ProcessLookupError):
-                os.killpg(process.pid, signal.SIGKILL)
-            process.wait(timeout=10)
+        stop_process_group(process)
