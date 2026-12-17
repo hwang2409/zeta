@@ -16,6 +16,7 @@ from typing import Any, BinaryIO, TypedDict
 
 from ...core.abort import AbortSignal
 from ...core.approval import ApprovedCwdExecution
+from ...core.delivery_tool_policy import current_policy_bounds
 from ...core.process.shell import ToolProcess, create_tool_subprocess_shell
 from ...protocol.types import StructuredToolResult
 from .._results import _spill_preview
@@ -319,6 +320,7 @@ async def _bash(
             notify_on_exit=False,
             owner="background_macro",
             environment=_shell_env_overrides(execution_context, start_cwd),
+            policy_bounds=current_policy_bounds(registry.delivery_policy),
         )
         message = f"background task {task_id} started (pid {pid})"
         return _success_result(

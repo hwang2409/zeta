@@ -366,7 +366,7 @@ def _build_append_entries(
             type=row.entry_type,
             data=copy.deepcopy(dict(row.data)),
         )
-        store._validate_notification_write(entry.type, entry.data)
+        store._validate_row_write(entry.type, entry.data)
         store._validate_entry_payload(entry)
         entries.append(entry)
         batch_ids.add(entry_id)

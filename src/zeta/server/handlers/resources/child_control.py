@@ -25,10 +25,17 @@ def _string(params: dict[str, Any], key: str, max_bytes: int) -> str:
 
 
 def _owner_error(code: str, *, detail: str | None = None):
-    from ...protocol import ErrorDescriptor, invalid_resource_params, resource_error
+    from ...protocol import (
+        ErrorDescriptor,
+        closed_error,
+        invalid_resource_params,
+        resource_error,
+    )
 
     if code == "invalid_params":
         return invalid_resource_params(detail=detail)
+    if code == "session_tree_budget_external_harness":
+        return closed_error(ErrorDescriptor.SESSION_TREE_BUDGET_EXTERNAL_HARNESS)
     return resource_error({
         "child_run_not_found": ErrorDescriptor.CHILD_RUN_NOT_FOUND,
         "operation_busy": ErrorDescriptor.OPERATION_BUSY,

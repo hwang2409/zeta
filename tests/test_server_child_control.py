@@ -24,6 +24,7 @@ from zeta.agent import runner
 from zeta.agent.child_run_owner import ChildRunTransitionOwner
 from zeta.core import session_files
 from zeta.core.approval import ApprovalDecision, BashApprovalBatch
+from zeta.core.session_tree_budget import BudgetLimits, SessionTreeBudget
 from zeta.protocol.types import (
     MessageOrigin,
     StreamEvent,
@@ -32,6 +33,7 @@ from zeta.protocol.types import (
     ToolCall,
 )
 from zeta.providers.completion import owned_completion
+from zeta.storage_format import advance
 from zeta.tools._action_metadata import ApprovalBinding, ResolvedCapability
 from zeta.tui.app import TUIApp
 from zeta.tui.fork_session import OwnedApproval, _approval_card
@@ -1339,7 +1341,12 @@ async def test_external_pending_controls_settle(tmp_path, stop, pending):
 
 
 @pytest.mark.asyncio
-async def test_external_repeated_resume(tmp_path, monkeypatch):
+@pytest.mark.platform
+@pytest.mark.parametrize("restriction", ["unrestricted", "budget", "policy"])
+async def test_external_repeated_resume(tmp_path, monkeypatch, restriction):
+    budgeted = restriction == "budget"
+    if budgeted:
+        advance(tmp_path, expected_epoch=0)
     def forbidden(*args, **kwargs):
         pytest.fail('native backend selected for external recovery')
 
@@ -1377,11 +1384,48 @@ async def test_external_repeated_resume(tmp_path, monkeypatch):
         async with asyncio.timeout(10):
             while not log.exists() or len(log.read_bytes().splitlines()) < 3:
                 await asyncio.sleep(0.01)  # test-contract: latency poll the durable fake response
+        if restriction == "policy":
+            from zeta.core.delivery_tool_policy import PolicyRequest, PolicyRevision
+
+            # Test a corrupt but structurally valid marker. Live spawn cannot make one.
+            revision = PolicyRevision("0" * 32, sid, 1, 0, PolicyRequest.from_wire({"tools": []}).admit_send(), "0" * 64)
+            loop.store.checkpoint_external_child(run_id, {"delivery_tool_policy": revision.to_stored()})
     source = log.read_bytes()
     assert not (folder / 'external-process.lock').exists()
     config('recover-load')
     journal = tmp_path / 'wire.jsonl'
-    for attempt in range(3):
+    if budgeted:
+        probe = replay_server(tmp_path, "unix", lambda *_: (fake, "offline"))
+        async with AsyncExitStack() as cleanup:
+            await probe.start()
+            cleanup.push_async_callback(probe.close)
+            client = await connect_replay(probe, "unix")
+            cleanup.push_async_callback(client.close)
+            await negotiate(client, extra=[*_FEATURES, "session_tree_budget_v1"], protocol_version="1.2")
+            refused = await client.request(2, "resume", {**scope, "session_tree_budget": {
+                "request_limit": 5, "token_limit": 500, "provider_turn_limit": 5,
+            }})
+            assert refused["error"]["code"] == -32004
+            assert refused["error"]["data"] == {"code": "session_tree_budget_enable_busy"}
+            assert log.read_bytes() == source
+            assert not (folder.parent.parent / "session_tree_budget.json").exists()
+        # Direct sidecar construction intentionally bypasses future enable rules.
+        owner = SessionTreeBudget(tmp_path, sid, "a" * 32)
+        await owner.create(BudgetLimits(5, 500, 5))
+        def no_external_work(*args, **kwargs):
+            pytest.fail("external selection or recorded-process inspection after refusal")
+        from zeta.agent import resume_child
+        monkeypatch.setattr(runner._ExternalChild, "select", no_external_work)
+        monkeypatch.setattr(resume_child.tool_process_record, "check_interrupted_external_process", no_external_work)
+    if restriction == "policy":
+        from zeta.agent import resume_child
+
+        def no_external_work(*args, **kwargs):
+            pytest.fail("policy-marked recovery reached the external process seam")
+
+        monkeypatch.setattr(runner._ExternalChild, "select", no_external_work)
+        monkeypatch.setattr(resume_child.tool_process_record, "check_interrupted_external_process", no_external_work)
+    for attempt in range(3 if restriction == "unrestricted" else 1):
         journal.unlink(missing_ok=True)
         server = replay_server(tmp_path, 'unix', lambda *_: (fake, 'offline'))
         await server.start()
@@ -1390,6 +1434,33 @@ async def test_external_repeated_resume(tmp_path, monkeypatch):
             await negotiate(client, extra=_FEATURES, protocol_version='1.2')
             result = await client.request(2, 'resume', scope)
             assert 'result' in result
+            loop = server.controllers.attached().runtime.loop
+            if restriction == "policy":
+                notices = loop.store.agent_completion_notifications_by_child()
+                assert run_id in notices, "refusal must durably notify without a launch"
+                completion = notices[run_id]
+                assert completion.data["status"] == "error"
+                assert completion.data["text"] == (
+                    "delivery_tool_policy_external_harness: the external harness cannot be governed by delivery tool policy"
+                )
+                assert run_id not in loop.store.agent_children()
+                assert not journal.exists()
+                return
+            if budgeted:
+                code = "session_tree_budget_external_harness"
+                message = "external harness child refused: session tree usage budget is configured"
+                completion = loop.store.agent_completion_notifications_by_child()[run_id]
+                assert completion.data["text"] == f"{code}: {message}"
+                assert not journal.exists()
+                receipt = await runner.run_agent_tool(
+                    loop, ToolCall("refused-start", "agent", args), args,
+                    runner.ToolAbortSignal(), None, runner.validated_tool_result, str,
+                )
+                assert receipt["structuredContent"]["error_code"] == code
+                assert receipt["content"][0]["text"] == message
+                assert not journal.exists()
+                assert (await owner.snapshot()).used.requests == 0
+                return
             listed = await client.request(3, 'child_run_list', scope)
             row, = listed['result']['runs']
             assert row['run_id'] == run_id and row['accepts_send']

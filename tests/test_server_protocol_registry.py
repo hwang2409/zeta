@@ -69,6 +69,7 @@ def _documented_slash_error_codes(document: str) -> set[str]:
 # Each key is either a legacy method or feature:method for a resource method.
 _EXPECTED_OWNERSHIP = {
     Resolve.OWNED: """
+        notification_context_v1:notification_context_register
         new_session resume send steer delete_session send_images slash_list account_list
         account_logout account_refresh account_switch login_start login_cancel run_work_list
         child_run_send
@@ -97,7 +98,7 @@ _EXPECTED_OWNERSHIP = {
     """,
     Resolve.OWNED_FIRST: """
         approve deny abort rename_session repair_transcript switch_branch
-        fork_message set_settings set_compaction slash_run set_turn_context
+        fork_message set_settings set_compaction slash_run
         clear_steering revoke_session_grants background_task_cancel
         mcp_refresh_tools
     """,
@@ -190,6 +191,11 @@ _REVISION = "0" * 64
 _MCP_OWNER = "zeta.mcp.management.MCPManagementService"
 # Valid inputs and the owner entry point each registered method must reach.
 _OWNER_FAILURE_CASES = {
+    "notification_context_register": (
+        "zeta.core.store.notification_context.NotificationContextRegistry.register",
+        {"session_id": "test-session", "work": {"kind": "child_run", "id": "test-session:1"},
+         "context": {"data": None}, "correlation_key": "test"},
+    ),
     "session_interaction_join": ("zeta.server.session_replay.join_interaction", {"session_id": "session"}),
     "home_settings_get": ("zeta.config.home_settings.get", {}),
     "home_settings_update": ("zeta.config.home_settings.update", {
@@ -284,7 +290,7 @@ async def test_collected_resource_handler_closes_unexpected_errors(method: str, 
     )
     controller = SimpleNamespace(
         runtime=SimpleNamespace(
-            opened=SimpleNamespace(metadata=SimpleNamespace(project_id="test-project", cwd=tmp_path)),
+            opened=SimpleNamespace(store=object(), metadata=SimpleNamespace(project_id="test-project", cwd=tmp_path)),
             project_dir=tmp_path, session_id="test-session", attachment_generation=0,
             manager=manager, launch_scope=ReadScope("test-project"),
             loop=SimpleNamespace(_mcp_project_dir_value=tmp_path, tool_registry=None),
@@ -1147,7 +1153,7 @@ def test_one_table_is_the_only_serve_method_dispatch_authority() -> None:
         CHILD_RUN_HISTORY CHILD_RUN_EVENTS CONTENT_READ SWITCH_BRANCH FORK_MESSAGE MODEL_CATALOG
         SESSION_SETTINGS SET_SETTINGS SET_COMPACTION SEND_IMAGES PATH_COMPLETE SLASH_LIST SLASH_RUN
         ACCOUNT_LIST ACCOUNT_LOGOUT ACCOUNT_REFRESH ACCOUNT_SWITCH LOGIN_START LOGIN_STATUS
-        LOGIN_CANCEL LOGIN_PROVIDERS PING SET_TURN_CONTEXT LIST_PROJECTS PROJECT_SHOW
+        LOGIN_CANCEL LOGIN_PROVIDERS PING LIST_PROJECTS PROJECT_SHOW
         PROJECT_MEMORY_LOG PROJECT_INBOX CLEAR_STEERING DELIVERY_STATUS SESSION_GRANTS
         REVOKE_SESSION_GRANTS RUN_WORK_LIST BACKGROUND_TASK_CANCEL CHILD_RUN_LIST CHILD_RUN_SEND
         MCP_REFRESH_TOOLS STATE_SESSIONS STATE_SESSION STATE_AGENTS STATE_BACKGROUND_TASKS
@@ -1220,6 +1226,60 @@ def test_static_gate_rejects_committed_bypass_mutations(source: str) -> None:
 
 
 STRUCTURED_ERROR_FIXTURES = (
+    (
+        ErrorDescriptor.NOTIFICATION_CONTEXT_INVALID,
+        "invalid notification context registration",
+        {"reason": "depth"},
+        b'{"jsonrpc":"2.0","id":7,"error":{"code":-32602,"message":"invalid notification context registration","data":{"code":"notification_context_invalid","reason":"depth"}}}\n',
+    ),
+    (
+        ErrorDescriptor.NOTIFICATION_CONTEXT_TOO_LARGE,
+        "notification context is too large",
+        {"limit_bytes": 16384, "bytes": 16385},
+        b'{"jsonrpc":"2.0","id":7,"error":{"code":-32602,"message":"notification context is too large","data":{"code":"notification_context_too_large","limit_bytes":16384,"bytes":16385}}}\n',
+    ),
+    (
+        ErrorDescriptor.NOTIFICATION_CONTEXT_WORK_NOT_FOUND,
+        "notification context work was not found",
+        {"work": {"kind": "child_run", "id": "root:1"}},
+        b'{"jsonrpc":"2.0","id":7,"error":{"code":-32012,"message":"notification context work was not found","data":{"code":"notification_context_work_not_found","work":{"kind":"child_run","id":"root:1"}}}}\n',
+    ),
+    (
+        ErrorDescriptor.NOTIFICATION_CONTEXT_CONFLICT,
+        "work already has a different registration",
+        None,
+        b'{"jsonrpc":"2.0","id":7,"error":{"code":-32005,"message":"work already has a different registration","data":{"code":"notification_context_conflict"}}}\n',
+    ),
+    (
+        ErrorDescriptor.NOTIFICATION_CONTEXT_WORK_RETIRED,
+        "notification context work is retired",
+        None,
+        b'{"jsonrpc":"2.0","id":7,"error":{"code":-32005,"message":"notification context work is retired","data":{"code":"notification_context_work_retired"}}}\n',
+    ),
+    (
+        ErrorDescriptor.NOTIFICATION_CONTEXT_CAPACITY,
+        "notification context capacity reached",
+        {"limit": 256},
+        b'{"jsonrpc":"2.0","id":7,"error":{"code":-32005,"message":"notification context capacity reached","data":{"code":"notification_context_capacity","limit":256}}}\n',
+    ),
+    (
+        ErrorDescriptor.SESSION_TREE_BUDGET_EXTERNAL_HARNESS,
+        "external harness child refused: session tree usage budget is configured",
+        None,
+        b'{"jsonrpc":"2.0","id":7,"error":{"code":-32004,"message":"external harness child refused: session tree usage budget is configured","data":{"code":"session_tree_budget_external_harness"}}}\n',
+    ),
+    (
+        ErrorDescriptor.SESSION_TREE_BUDGET_CONFLICT,
+        "session tree budget limits are immutable",
+        {"request_limit": 10, "token_limit": 20, "provider_turn_limit": 30},
+        b'{"jsonrpc":"2.0","id":7,"error":{"code":-32005,"message":"session tree budget limits are immutable","data":{"code":"session_tree_budget_conflict","request_limit":10,"token_limit":20,"provider_turn_limit":30}}}\n',
+    ),
+    (
+        ErrorDescriptor.SESSION_TREE_BUDGET_ENABLE_BUSY,
+        "session tree is not idle",
+        None,
+        b'{"jsonrpc":"2.0","id":7,"error":{"code":-32004,"message":"session tree is not idle","data":{"code":"session_tree_budget_enable_busy"}}}\n',
+    ),
     (
         ErrorDescriptor.APPROVAL_MODE_ENFORCED,
         "approval_mode is fixed by enforce_approvals",

@@ -438,9 +438,9 @@ async def test_shared_delivery_and_abort_run_on_one_turn(tmp_path, monkeypatch):
         record = server.controllers.session_of(owner_peer)
         control = record.control
         echo_held, echo_released, steer_entered = asyncio.Event(), asyncio.Event(), asyncio.Event()
-        admission_released = asyncio.Event()
+        claim_entered, admission_released = asyncio.Event(), asyncio.Event()
         flow = record.runtime.loop.step_delivery
-        prepare_request = flow.prepare_request
+        claim_request = flow.claim_request
         publish_echo, steer = control.user_message, control.deliveries.steer
 
         async def hold_send_echo(text, *args, **kwargs):
@@ -453,14 +453,15 @@ async def test_shared_delivery_and_abort_run_on_one_turn(tmp_path, monkeypatch):
             steer_entered.set()
             return await steer(*args, **kwargs)
 
-        async def hold_request_admission(*args, **kwargs):
+        async def hold_request_claim(*args, **kwargs):
+            claim_entered.set()
             await await_or_fail(admission_released.wait(), what="owner steer is durably queued")
-            return await prepare_request(*args, **kwargs)
+            return await claim_request(*args, **kwargs)
 
         monkeypatch.setattr(control, "user_message", hold_send_echo)
         monkeypatch.setattr(control.deliveries, "steer", observe_steer)
-        # test-contract: seam hold the steering snapshot until the owner steer is accepted.
-        monkeypatch.setattr(flow, "prepare_request", hold_request_admission)
+        # test-contract: seam hold the exact claim before it takes the steering snapshot.
+        monkeypatch.setattr(flow, "claim_request", hold_request_claim)
         try:
             await client.send(3, "send", {"text": "participant", "session_id": sid})
             await await_or_fail(echo_held.wait(), what="send holds the shared turn guard")
@@ -469,6 +470,7 @@ async def test_shared_delivery_and_abort_run_on_one_turn(tmp_path, monkeypatch):
             echo_released.set()
             assert (await client.response(3))["result"] == {"accepted": True, "session_id": sid}
             assert (await owner.response(2))["result"] == {"accepted": True}
+            await await_or_fail(claim_entered.wait(), what="turn reaches the held exact claim")
         finally:
             echo_released.set()
             admission_released.set()

@@ -138,27 +138,6 @@ def test_token_count_of_a_framed_message_matches_its_sent_text() -> None:
     )
 
 
-TURN_CONTEXT = Message(
-    MessageRole.SYSTEM,
-    [TextContent(host_context.framed_text({"text": "ticket NM-174 is open"}))],
-    metadata={"turn_context": True},
-)
-
-
-@pytest.mark.parametrize("provider", ["anthropic", "codex", "ollama"])
-def test_turn_context_is_a_marked_user_row_on_every_provider(provider: str) -> None:
-    turns, system = wire(
-        provider,
-        [SYSTEM, user("start"), Message(MessageRole.ASSISTANT, [TextContent("ok")]), TURN_CONTEXT],
-    )
-    assert system == "you are zeta"
-    assert turns[-1]["role"] == "user"
-    assert _texts(turns[-1]) == [
-        "[harness-injected system message; not written by the user]\n"
-        + TURN_CONTEXT.content[0].text
-    ]
-
-
 @pytest.mark.parametrize(
     "stored",
     [
@@ -168,9 +147,8 @@ def test_turn_context_is_a_marked_user_row_on_every_provider(provider: str) -> N
             metadata={"zeta_event": "agent_notifications"},
         ),
         harness_notice("nudge", "reply or call a tool", event="empty_turn_nudge"),
-        TURN_CONTEXT,
     ],
-    ids=["notification", "nudge", "turn_context"],
+    ids=["notification", "nudge"],
 )
 def test_token_count_of_stored_harness_data_matches_its_sent_text(stored: Message) -> None:
     turns, _ = wire("anthropic", [SYSTEM, user("start"), Message(MessageRole.ASSISTANT, [TextContent("ok")]), stored])

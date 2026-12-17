@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any, TypedDict
 
 from ...core.approval import ApprovedCwdExecution
+from ...core.delivery_tool_policy import current_policy_bounds
 from ...protocol.types import StructuredToolResult
 from .._shared.shell_cwd import bind_shell_cwd_async
 from ..code import output_budget
@@ -51,6 +52,7 @@ async def _run_background(
         start_cwd,
         cwd_fd=cwd_fd,
         environment=environment,
+        policy_bounds=current_policy_bounds(registry.delivery_policy),
     )
     return _result(
         f"started background task {task_id} (pid {pid})\n{_COMPLETION_GUIDANCE}",

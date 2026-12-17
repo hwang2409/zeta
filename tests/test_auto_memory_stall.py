@@ -277,9 +277,16 @@ async def test_provider_hold_is_visible_and_clears_without_restart(tmp_path: Pat
     runner, _registry, _project_id, _ = await asyncio.to_thread(_runner, tmp_path, minimum_interval=0)
     finished = asyncio.Event()
 
+    from zeta.core.context_parts.admission import SessionRequestAdmission
+
+    admission = SessionRequestAdmission(
+        estimate=lambda *_: 0, budget=lambda: 1, begin_attempt=lambda *_: None,
+        backend=backend, inference_span=lambda *_: None,
+    )
+
     async def invoke(prompt: str, budget):
         try:
-            return await complete_reconciliation(backend, prompt, budget)
+            return await complete_reconciliation(backend, prompt, budget, admission=admission)
         finally:
             finished.set()
 

@@ -14,6 +14,7 @@ from ..core.child_runs import (
     read_child_run_metadata,
     run_row_identity,
 )
+from ..core.process.background_catalog import read_background_task_records
 from ..core.session import (
     list_session_metadata_read_only,
     read_session_metadata,
@@ -27,7 +28,6 @@ from ..core.session_files import (
     session_root,
 )
 from ..read_page import InvalidParams, Key, page_result, page_room, resume
-from ..tools._shared.process import read_background_task_records
 from .protocol import ErrorDescriptor, ProtocolError
 from .read_catalog import validated_state_read
 from .session_visibility import ListedSessions, require_visible

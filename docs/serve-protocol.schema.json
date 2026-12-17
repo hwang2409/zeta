@@ -77,6 +77,9 @@
         "current_step": {
           "type": "string"
         },
+        "delivery_tool_policy": {
+          "$ref": "#/$defs/DeliveryToolPolicySummary"
+        },
         "description": {
           "type": "string"
         },
@@ -284,6 +287,69 @@
         }
       ]
     },
+    "DeliveryToolPolicySummary": {
+      "additionalProperties": false,
+      "else": {
+        "not": {
+          "required": [
+            "tool_count"
+          ]
+        }
+      },
+      "if": {
+        "properties": {
+          "tools": {
+            "const": "restricted"
+          }
+        }
+      },
+      "not": {
+        "properties": {
+          "approval_mode": {
+            "const": "base"
+          },
+          "tools": {
+            "const": "base"
+          }
+        }
+      },
+      "properties": {
+        "approval_mode": {
+          "enum": [
+            "base",
+            "ask",
+            "deny"
+          ]
+        },
+        "revision": {
+          "maximum": 9223372036854775807,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "tool_count": {
+          "maximum": 256,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "tools": {
+          "enum": [
+            "base",
+            "restricted"
+          ]
+        }
+      },
+      "required": [
+        "approval_mode",
+        "revision",
+        "tools"
+      ],
+      "then": {
+        "required": [
+          "tool_count"
+        ]
+      },
+      "type": "object"
+    },
     "EventParams": {
       "properties": {
         "event": {
@@ -438,6 +504,54 @@
             "id",
             "role",
             "tool_result"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/DeliveryToolPolicySummary"
+            },
+            "event": {
+              "const": "delivery_tool_policy_changed"
+            },
+            "id": {
+              "type": "string"
+            },
+            "role": {
+              "const": "system"
+            }
+          },
+          "required": [
+            "data",
+            "event",
+            "id",
+            "role"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/NotificationContextClaim"
+            },
+            "event": {
+              "const": "notification_context_claimed"
+            },
+            "id": {
+              "type": "string"
+            },
+            "role": {
+              "const": "system"
+            }
+          },
+          "required": [
+            "data",
+            "event",
+            "id",
+            "role"
           ],
           "type": "object"
         },
@@ -750,6 +864,74 @@
       ],
       "type": "object"
     },
+    "NotificationContextClaim": {
+      "additionalProperties": false,
+      "properties": {
+        "items": {
+          "items": {
+            "additionalProperties": false,
+            "properties": {
+              "correlation_key": {
+                "maxLength": 256,
+                "minLength": 1,
+                "type": "string"
+              },
+              "work": {
+                "oneOf": [
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "id": {
+                        "maxLength": 256,
+                        "pattern": "^[^:]+(?::[1-9][0-9]*){1,64}$",
+                        "type": "string"
+                      },
+                      "kind": {
+                        "const": "child_run"
+                      }
+                    },
+                    "required": [
+                      "id",
+                      "kind"
+                    ],
+                    "type": "object"
+                  },
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "id": {
+                        "pattern": "^task-[0-9a-f]{12}$",
+                        "type": "string"
+                      },
+                      "kind": {
+                        "const": "background_task"
+                      }
+                    },
+                    "required": [
+                      "id",
+                      "kind"
+                    ],
+                    "type": "object"
+                  }
+                ]
+              }
+            },
+            "required": [
+              "correlation_key",
+              "work"
+            ],
+            "type": "object"
+          },
+          "maxItems": 256,
+          "minItems": 1,
+          "type": "array"
+        }
+      },
+      "required": [
+        "items"
+      ],
+      "type": "object"
+    },
     "RestartReport": {
       "properties": {
         "complete": {
@@ -1042,6 +1224,154 @@
         "updated_at",
         "version",
         "vim_mode"
+      ],
+      "type": "object"
+    },
+    "SessionTreeBudget": {
+      "additionalProperties": false,
+      "properties": {
+        "exhausted": {
+          "items": {
+            "enum": [
+              "requests",
+              "tokens",
+              "provider_turns"
+            ]
+          },
+          "type": "array",
+          "uniqueItems": true
+        },
+        "in_flight": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "limits": {
+          "additionalProperties": false,
+          "properties": {
+            "provider_turns": {
+              "maximum": 9223372036854775807,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "requests": {
+              "maximum": 9223372036854775807,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "tokens": {
+              "maximum": 9223372036854775807,
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "provider_turns",
+            "requests",
+            "tokens"
+          ],
+          "type": "object"
+        },
+        "remaining": {
+          "additionalProperties": false,
+          "properties": {
+            "provider_turns": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "requests": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "tokens": {
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "provider_turns",
+            "requests",
+            "tokens"
+          ],
+          "type": "object"
+        },
+        "root_session_id": {
+          "pattern": "^[A-Za-z0-9_:-]{1,128}$",
+          "type": "string"
+        },
+        "state": {
+          "enum": [
+            "active",
+            "warning",
+            "exhausted"
+          ]
+        },
+        "updated_at": {
+          "format": "date-time",
+          "type": "string"
+        },
+        "used": {
+          "additionalProperties": false,
+          "properties": {
+            "provider_turns": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "requests": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "tokens": {
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "provider_turns",
+            "requests",
+            "tokens"
+          ],
+          "type": "object"
+        },
+        "warning_percent": {
+          "const": 80
+        }
+      },
+      "required": [
+        "exhausted",
+        "in_flight",
+        "limits",
+        "remaining",
+        "root_session_id",
+        "state",
+        "updated_at",
+        "used",
+        "warning_percent"
+      ],
+      "type": "object"
+    },
+    "SessionTreeBudgetLimits": {
+      "additionalProperties": false,
+      "properties": {
+        "provider_turn_limit": {
+          "maximum": 9223372036854775807,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "request_limit": {
+          "maximum": 9223372036854775807,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "token_limit": {
+          "maximum": 9223372036854775807,
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "provider_turn_limit",
+        "request_limit",
+        "token_limit"
       ],
       "type": "object"
     },
@@ -1793,6 +2123,14 @@
       "data_code": null,
       "meaning": "delivery ID details were evicted"
     },
+    "delivery_tool_policy_invalid": {
+      "code": -32602,
+      "data": {
+        "type": "object"
+      },
+      "data_code": null,
+      "meaning": "invalid delivery_tool_policy"
+    },
     "frame_too_large": {
       "code": -32007,
       "data": {
@@ -2075,6 +2413,145 @@
       },
       "data_code": null,
       "meaning": "no active session, or the active session requires a host binding"
+    },
+    "notification_context_capacity": {
+      "code": -32005,
+      "data": {
+        "properties": {
+          "code": {
+            "const": "notification_context_capacity"
+          },
+          "limit": {
+            "const": 256
+          }
+        },
+        "required": [
+          "code",
+          "limit"
+        ],
+        "type": "object"
+      },
+      "data_code": "notification_context_capacity",
+      "meaning": "notification context capacity reached"
+    },
+    "notification_context_conflict": {
+      "code": -32005,
+      "data": {
+        "properties": {
+          "code": {
+            "const": "notification_context_conflict"
+          }
+        },
+        "required": [
+          "code"
+        ],
+        "type": "object"
+      },
+      "data_code": "notification_context_conflict",
+      "meaning": "work already has a different registration"
+    },
+    "notification_context_invalid": {
+      "code": -32602,
+      "data": {
+        "properties": {
+          "code": {
+            "const": "notification_context_invalid"
+          },
+          "reason": {
+            "enum": [
+              "keys",
+              "work",
+              "correlation_key",
+              "context",
+              "depth",
+              "count",
+              "ttl"
+            ]
+          }
+        },
+        "required": [
+          "code",
+          "reason"
+        ],
+        "type": "object"
+      },
+      "data_code": "notification_context_invalid",
+      "meaning": "invalid notification context registration"
+    },
+    "notification_context_too_large": {
+      "code": -32602,
+      "data": {
+        "properties": {
+          "bytes": {
+            "type": "integer"
+          },
+          "code": {
+            "const": "notification_context_too_large"
+          },
+          "limit_bytes": {
+            "const": 16384
+          }
+        },
+        "required": [
+          "bytes",
+          "code",
+          "limit_bytes"
+        ],
+        "type": "object"
+      },
+      "data_code": "notification_context_too_large",
+      "meaning": "notification context is too large"
+    },
+    "notification_context_work_not_found": {
+      "code": -32012,
+      "data": {
+        "properties": {
+          "code": {
+            "const": "notification_context_work_not_found"
+          },
+          "work": {
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "kind": {
+                "enum": [
+                  "child_run",
+                  "background_task"
+                ]
+              }
+            },
+            "required": [
+              "id",
+              "kind"
+            ],
+            "type": "object"
+          }
+        },
+        "required": [
+          "code",
+          "work"
+        ],
+        "type": "object"
+      },
+      "data_code": "notification_context_work_not_found",
+      "meaning": "notification context work was not found"
+    },
+    "notification_context_work_retired": {
+      "code": -32005,
+      "data": {
+        "properties": {
+          "code": {
+            "const": "notification_context_work_retired"
+          }
+        },
+        "required": [
+          "code"
+        ],
+        "type": "object"
+      },
+      "data_code": "notification_context_work_retired",
+      "meaning": "notification context work is retired"
     },
     "observer_output_overflow": {
       "code": -32011,
@@ -2399,6 +2876,72 @@
       },
       "data_code": "session_out_of_scope",
       "meaning": "the session belongs to a project outside this connection's read scope"
+    },
+    "session_tree_budget_conflict": {
+      "code": -32005,
+      "data": {
+        "properties": {
+          "code": {
+            "const": "session_tree_budget_conflict"
+          },
+          "provider_turn_limit": {
+            "maximum": 9223372036854775807,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "request_limit": {
+            "maximum": 9223372036854775807,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "token_limit": {
+            "maximum": 9223372036854775807,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "code",
+          "provider_turn_limit",
+          "request_limit",
+          "token_limit"
+        ],
+        "type": "object"
+      },
+      "data_code": "session_tree_budget_conflict",
+      "meaning": "session tree budget limits are immutable"
+    },
+    "session_tree_budget_enable_busy": {
+      "code": -32004,
+      "data": {
+        "properties": {
+          "code": {
+            "const": "session_tree_budget_enable_busy"
+          }
+        },
+        "required": [
+          "code"
+        ],
+        "type": "object"
+      },
+      "data_code": "session_tree_budget_enable_busy",
+      "meaning": "session tree is not idle"
+    },
+    "session_tree_budget_external_harness": {
+      "code": -32004,
+      "data": {
+        "properties": {
+          "code": {
+            "const": "session_tree_budget_external_harness"
+          }
+        },
+        "required": [
+          "code"
+        ],
+        "type": "object"
+      },
+      "data_code": "session_tree_budget_external_harness",
+      "meaning": "external harness child refused: session tree usage budget is configured"
     },
     "settings_busy": {
       "code": -32009,
@@ -3954,6 +4497,35 @@
         "type": "object"
       }
     },
+    "delivery_tool_policy_changed": {
+      "access": "read",
+      "destination": "session",
+      "features": [
+        "delivery_tool_policy_v1"
+      ],
+      "field_features": {},
+      "legacy_observers": false,
+      "params": {
+        "allOf": [
+          {
+            "$ref": "#/$defs/EventParams"
+          }
+        ],
+        "properties": {
+          "data": {
+            "$ref": "#/$defs/DeliveryToolPolicySummary"
+          },
+          "event": {
+            "const": "delivery_tool_policy_changed"
+          }
+        },
+        "required": [
+          "data",
+          "event"
+        ],
+        "type": "object"
+      }
+    },
     "error": {
       "access": "read",
       "destination": "session",
@@ -3968,6 +4540,11 @@
         ],
         "properties": {
           "data": {
+            "properties": {
+              "session_tree_budget": {
+                "$ref": "#/$defs/SessionTreeBudget"
+              }
+            },
             "type": "object"
           },
           "error": {
@@ -4047,6 +4624,35 @@
           },
           "event": {
             "const": "message_start"
+          }
+        },
+        "required": [
+          "data",
+          "event"
+        ],
+        "type": "object"
+      }
+    },
+    "notification_context_claimed": {
+      "access": "read",
+      "destination": "session",
+      "features": [
+        "notification_context_v1"
+      ],
+      "field_features": {},
+      "legacy_observers": false,
+      "params": {
+        "allOf": [
+          {
+            "$ref": "#/$defs/EventParams"
+          }
+        ],
+        "properties": {
+          "data": {
+            "$ref": "#/$defs/NotificationContextClaim"
+          },
+          "event": {
+            "const": "notification_context_claimed"
           }
         },
         "required": [
@@ -4608,6 +5214,74 @@
           },
           "event": {
             "const": "session_settings_changed"
+          }
+        },
+        "required": [
+          "data",
+          "event"
+        ],
+        "type": "object"
+      }
+    },
+    "session_tree_budget_changed": {
+      "access": "read",
+      "destination": "session",
+      "features": [
+        "session_tree_budget_v1"
+      ],
+      "field_features": {},
+      "legacy_observers": false,
+      "params": {
+        "allOf": [
+          {
+            "$ref": "#/$defs/EventParams"
+          }
+        ],
+        "properties": {
+          "data": {
+            "additionalProperties": false,
+            "properties": {
+              "metric": {
+                "enum": [
+                  "requests",
+                  "tokens",
+                  "provider_turns"
+                ]
+              },
+              "session_tree_budget": {
+                "$ref": "#/$defs/SessionTreeBudget"
+              },
+              "source_kind": {
+                "enum": [
+                  "foreground",
+                  "background",
+                  "notification",
+                  "compaction",
+                  "memory"
+                ]
+              },
+              "source_session_id": {
+                "pattern": "^[A-Za-z0-9_:-]{1,128}$",
+                "type": "string"
+              },
+              "transition": {
+                "enum": [
+                  "warning",
+                  "exhausted"
+                ]
+              }
+            },
+            "required": [
+              "metric",
+              "session_tree_budget",
+              "source_kind",
+              "source_session_id",
+              "transition"
+            ],
+            "type": "object"
+          },
+          "event": {
+            "const": "session_tree_budget_changed"
           }
         },
         "required": [
@@ -5810,6 +6484,10 @@
       "implies": [],
       "requires": []
     },
+    "delivery_tool_policy_v1": {
+      "implies": [],
+      "requires": []
+    },
     "home_settings_v1": {
       "implies": [],
       "requires": []
@@ -5865,6 +6543,10 @@
       "requires": []
     },
     "new_session_settings": {
+      "implies": [],
+      "requires": []
+    },
+    "notification_context_v1": {
       "implies": [],
       "requires": []
     },
@@ -5976,6 +6658,10 @@
       "implies": [],
       "requires": []
     },
+    "session_tree_budget_v1": {
+      "implies": [],
+      "requires": []
+    },
     "shared_session_interaction": {
       "implies": [],
       "requires": [
@@ -5992,10 +6678,6 @@
       "requires": []
     },
     "tool_approval_origin": {
-      "implies": [],
-      "requires": []
-    },
-    "turn_context": {
       "implies": [],
       "requires": []
     },
@@ -8897,6 +9579,9 @@
                 "type": "null"
               }
             ]
+          },
+          "session_tree_budget": {
+            "$ref": "#/$defs/SessionTreeBudgetLimits"
           }
         },
         "type": "object"
@@ -8908,6 +9593,9 @@
           },
           "session": {
             "$ref": "#/$defs/SessionMetadata"
+          },
+          "session_tree_budget": {
+            "$ref": "#/$defs/SessionTreeBudget"
           }
         },
         "required": [
@@ -8916,6 +9604,164 @@
         "type": "object"
       },
       "since": "1.0"
+    },
+    "notification_context_register": {
+      "access": "session_mutation",
+      "control_lane": false,
+      "feature": "notification_context_v1",
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "context": {
+            "additionalProperties": false,
+            "properties": {
+              "data": {},
+              "label": {
+                "maxLength": 80,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "data"
+            ],
+            "type": "object"
+          },
+          "correlation_key": {
+            "maxLength": 256,
+            "minLength": 1,
+            "type": "string"
+          },
+          "session_id": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "ttl_seconds": {
+            "default": 604800,
+            "maximum": 2592000,
+            "minimum": 60,
+            "type": "integer"
+          },
+          "work": {
+            "oneOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "id": {
+                    "maxLength": 256,
+                    "pattern": "^[^:]+(?::[1-9][0-9]*){1,64}$",
+                    "type": "string"
+                  },
+                  "kind": {
+                    "const": "child_run"
+                  }
+                },
+                "required": [
+                  "id",
+                  "kind"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "id": {
+                    "pattern": "^task-[0-9a-f]{12}$",
+                    "type": "string"
+                  },
+                  "kind": {
+                    "const": "background_task"
+                  }
+                },
+                "required": [
+                  "id",
+                  "kind"
+                ],
+                "type": "object"
+              }
+            ]
+          }
+        },
+        "required": [
+          "context",
+          "correlation_key",
+          "session_id",
+          "work"
+        ],
+        "type": "object"
+      },
+      "result": {
+        "additionalProperties": false,
+        "properties": {
+          "accepted": {
+            "const": true
+          },
+          "correlation_key": {
+            "maxLength": 256,
+            "minLength": 1,
+            "type": "string"
+          },
+          "duplicate": {
+            "type": "boolean"
+          },
+          "expires_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "session_id": {
+            "type": "string"
+          },
+          "work": {
+            "oneOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "id": {
+                    "maxLength": 256,
+                    "pattern": "^[^:]+(?::[1-9][0-9]*){1,64}$",
+                    "type": "string"
+                  },
+                  "kind": {
+                    "const": "child_run"
+                  }
+                },
+                "required": [
+                  "id",
+                  "kind"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "id": {
+                    "pattern": "^task-[0-9a-f]{12}$",
+                    "type": "string"
+                  },
+                  "kind": {
+                    "const": "background_task"
+                  }
+                },
+                "required": [
+                  "id",
+                  "kind"
+                ],
+                "type": "object"
+              }
+            ]
+          }
+        },
+        "required": [
+          "accepted",
+          "correlation_key",
+          "duplicate",
+          "expires_at",
+          "session_id",
+          "work"
+        ],
+        "type": "object"
+      },
+      "since": "1.2"
     },
     "path_complete": {
       "access": "controller_read",
@@ -9594,6 +10440,9 @@
           "session_id": {
             "minLength": 1,
             "type": "string"
+          },
+          "session_tree_budget": {
+            "$ref": "#/$defs/SessionTreeBudgetLimits"
           }
         },
         "required": [
@@ -9608,6 +10457,9 @@
           },
           "session": {
             "$ref": "#/$defs/SessionMetadata"
+          },
+          "session_tree_budget": {
+            "$ref": "#/$defs/SessionTreeBudget"
           }
         },
         "required": [
@@ -9819,6 +10671,28 @@
           "delivery_id": {
             "type": "string"
           },
+          "delivery_tool_policy": {
+            "additionalProperties": false,
+            "minProperties": 1,
+            "properties": {
+              "approval_mode": {
+                "enum": [
+                  "ask",
+                  "deny"
+                ]
+              },
+              "tools": {
+                "items": {
+                  "maxLength": 128,
+                  "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.:-]*(\\([A-Za-z0-9_][A-Za-z0-9_.:-]*\\))?$",
+                  "type": "string"
+                },
+                "maxItems": 256,
+                "type": "array"
+              }
+            },
+            "type": "object"
+          },
           "host_context": {
             "$ref": "#/$defs/HostContext"
           },
@@ -9839,6 +10713,9 @@
         "properties": {
           "accepted": {
             "type": "boolean"
+          },
+          "delivery_tool_policy": {
+            "$ref": "#/$defs/DeliveryToolPolicySummary"
           },
           "duplicate": {
             "type": "boolean"
@@ -10391,49 +11268,6 @@
         "required": [
           "approval_mode",
           "model"
-        ],
-        "type": "object"
-      },
-      "since": "1.1"
-    },
-    "set_turn_context": {
-      "access": "session_mutation",
-      "control_lane": false,
-      "feature": "turn_context",
-      "params": {
-        "properties": {
-          "text": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          }
-        },
-        "required": [
-          "text"
-        ],
-        "type": "object"
-      },
-      "result": {
-        "properties": {
-          "accepted": {
-            "type": "boolean"
-          },
-          "pending": {
-            "type": "boolean"
-          },
-          "session_id": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "accepted",
-          "pending",
-          "session_id"
         ],
         "type": "object"
       },
@@ -11866,6 +12700,9 @@
           "compaction_markers": {
             "type": "integer"
           },
+          "delivery_tool_policy": {
+            "$ref": "#/$defs/DeliveryToolPolicySummary"
+          },
           "explicit_finish": {
             "type": "boolean"
           },
@@ -11896,6 +12733,9 @@
                 "type": "null"
               }
             ]
+          },
+          "session_tree_budget": {
+            "$ref": "#/$defs/SessionTreeBudget"
           },
           "state": {
             "type": "string"
@@ -11978,6 +12818,28 @@
           "delivery_id": {
             "type": "string"
           },
+          "delivery_tool_policy": {
+            "additionalProperties": false,
+            "minProperties": 1,
+            "properties": {
+              "approval_mode": {
+                "enum": [
+                  "ask",
+                  "deny"
+                ]
+              },
+              "tools": {
+                "items": {
+                  "maxLength": 128,
+                  "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.:-]*(\\([A-Za-z0-9_][A-Za-z0-9_.:-]*\\))?$",
+                  "type": "string"
+                },
+                "maxItems": 256,
+                "type": "array"
+              }
+            },
+            "type": "object"
+          },
           "session_id": {
             "type": "string"
           },
@@ -11994,6 +12856,9 @@
         "properties": {
           "accepted": {
             "type": "boolean"
+          },
+          "delivery_tool_policy": {
+            "$ref": "#/$defs/DeliveryToolPolicySummary"
           },
           "duplicate": {
             "type": "boolean"

@@ -6,6 +6,7 @@ from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 
+from ..core.context_parts.admission import SessionRequestAdmission
 from ..protocol.types import (
     CompletionBackend,
     Message,
@@ -59,6 +60,8 @@ async def complete_reconciliation(
     backend: CompletionBackend,
     prompt: str,
     budget: CompletionRetryBudget,
+    *,
+    admission: SessionRequestAdmission,
 ) -> ReconciliationResponse:
     """Return one accepted response under an explicit shared retry budget."""
     request = [Message(MessageRole.USER, [TextContent(prompt)])]
@@ -69,9 +72,10 @@ async def complete_reconciliation(
     response_limit = _RESPONSE_BYTE_LIMIT.get()
     hold_listener = _HOLD_LISTENER.get()
     held = False
-    completion = backend.complete(
-        request,
+    completion = await admission.dispatch(
+        backend, request,
         _NO_TOOLS,
+        purpose="memory",
         control=CompletionControl(
             abort=None,
             reset=ResetPolicy.ALLOW_ASSISTANT_RESET,

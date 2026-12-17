@@ -15,6 +15,7 @@ from ...core.store import ConversationStore, ObserverSnapshotChanged
 from ...core.store._history_index import StaleHistorySnapshot
 from ...core.store._row_history import searchable_units
 from ...core.store._rows import MessageFacts
+from ...core.store.notification_context import STAGED_CONTEXT
 from ...protocol.types import (
     FAILED_TURN_MARKER,
     MESSAGE_ORIGIN_METADATA,
@@ -179,8 +180,9 @@ class ChildLogHistorySource:
         projected: list[tuple[str, Any]] = []
         if entry.type == "message":
             raw_message = entry.data["message"]
-            if is_passive_harness_message(raw_message) and not is_visible_harness_notice(
-                raw_message
+            if (
+                is_passive_harness_message(raw_message) and not is_visible_harness_notice(raw_message)
+                and STAGED_CONTEXT not in raw_message.get("metadata", {})
             ):
                 return [], 0
             # The per-line bound main's child replay used; the message stays whole.

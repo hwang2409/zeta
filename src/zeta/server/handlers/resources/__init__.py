@@ -10,6 +10,7 @@ from . import (
     library_writes,
     login_callback,
     mcp_management,
+    notification_context,
     process_status,
     project_init,
     project_writes,
@@ -30,4 +31,5 @@ FAMILIES = (
     interaction,
     process_status,
     login_callback,
+    notification_context,
 )

@@ -8,6 +8,7 @@ fields stay valid. Legacy methods read only the params they know, so their param
 from __future__ import annotations
 
 from ...core.child_runs import NONTERMINAL_AGENT_STATES, TERMINAL_AGENT_STATES
+from ...core.store.notification_context import DEFAULT_TTL, MAX_TTL, MIN_TTL
 from ...project_inbox import KINDS
 from ...telemetry.health import (
     STORAGE_NUMBERS,
@@ -47,6 +48,14 @@ def _params(required: dict[str, object] | None = None, optional: dict[str, objec
     return {**_object(required, optional), "additionalProperties": False}
 
 
+_NOTIFICATION_WORK = {"oneOf": [
+    _params({"kind": {"const": "child_run"}, "id": {"type": "string", "maxLength": 256,
+             "pattern": "^[^:]+(?::[1-9][0-9]*){1,64}$"}}),
+    _params({"kind": {"const": "background_task"}, "id": {"type": "string", "pattern": "^task-[0-9a-f]{12}$"}}),
+]}
+_NOTIFICATION_CORRELATION = {"type": "string", "minLength": 1, "maxLength": 256}
+
+
 def _array(items: dict[str, object]) -> dict[str, object]:
     return {"type": "array", "items": items}
 
@@ -57,6 +66,20 @@ def _data(required: dict[str, object], optional: dict[str, object] | None = None
 
 def _revisioned(data: dict[str, object], **extra: object) -> dict[str, object]:
     return _object({"revision": STRING, "data": data, **extra})
+
+
+_CAPABILITY_TOKEN = r"[A-Za-z0-9_][A-Za-z0-9_.:-]*"
+_DELIVERY_POLICY = {
+    **_params(optional={
+        "tools": {
+            "type": "array", "maxItems": 256,
+            "items": {"type": "string", "maxLength": 128,
+                      "pattern": rf"^{_CAPABILITY_TOKEN}(\({_CAPABILITY_TOKEN}\))?$"},
+        },
+        "approval_mode": _enum("ask", "deny"),
+    }),
+    "minProperties": 1,
+}
 
 
 _RESTART = _ref("RestartReport")
@@ -104,6 +127,10 @@ DEFS: dict[str, dict[str, object]] = {
         "telemetry": _object({"source": STRING, "editable": BOOLEAN}, {"enabled": BOOLEAN}),
         "approval": _object({"default": _enum("ask", "allow", "unknown")}, {"effective_default": STRING}),
     }),
+    "NotificationContextClaim": _params({"items": {
+        "type": "array", "minItems": 1, "maxItems": 256,
+        "items": _params({"work": _NOTIFICATION_WORK, "correlation_key": _NOTIFICATION_CORRELATION}),
+    }}),
     "HistoryRow": {"anyOf": [
         _object({
             "id": STRING, "role": STRING,
@@ -113,6 +140,12 @@ DEFS: dict[str, dict[str, object]] = {
             )]}),
             "tool_result": _nullable(_ref("ToolResult")),
         }, {"host_context": _ref("HostContextRow")}),
+        _object({"id": STRING, "role": {"const": "system"},
+                 "event": {"const": "delivery_tool_policy_changed"},
+                 "data": _ref("DeliveryToolPolicySummary")}, closed=True),
+        _params({"id": STRING, "role": {"const": "system"},
+                 "event": {"const": "notification_context_claimed"},
+                 "data": _ref("NotificationContextClaim")}),
         # a durable event row: approval, turn, delivery, served_turn_end, or a child lifecycle row
         _object({"id": STRING, "role": {"const": "system"}, "event": STRING}),
         # a child lifecycle row interleaved by the child-run feeds; it has no message id
@@ -138,7 +171,8 @@ DEFS: dict[str, dict[str, object]] = {
             "current_step": STRING, "started_at": STRING, "finished_at": _nullable(STRING),
             "elapsed_seconds": {"type": "number"},
         },
-        {"account_status": OBJECT, "terminal_error": True, "final_result": STRING, "latest_update": STRING},
+        {"account_status": OBJECT, "terminal_error": True, "final_result": STRING, "latest_update": STRING,
+         "delivery_tool_policy": _ref("DeliveryToolPolicySummary")},
     ),
     "McpServer": _object({
         "name": STRING, "scope": _MCP_SCOPE, "enabled": BOOLEAN, "trusted": BOOLEAN, "status": STRING,
@@ -337,7 +371,11 @@ _ACCOUNT = _object({
 })
 _ACCOUNTS = _object({"accounts": _array(_ACCOUNT)})
 _SESSION_RESULT = _object({"session": _ref("SessionMetadata")}, {"attached": {"const": "live_turn"}})
+_BUDGET_RESULT = _object({"session": _ref("SessionMetadata")}, {
+    "attached": {"const": "live_turn"}, "session_tree_budget": _ref("SessionTreeBudget"),
+})
 _SESSION_START = _object(optional={
+    "session_tree_budget": _ref("SessionTreeBudgetLimits"),
     "mcp_bindings": _array(OBJECT), "host_commands": _array(OBJECT),
 })
 _DECISION = {"accepted": BOOLEAN, "request_id": STRING}
@@ -370,11 +408,11 @@ _SESSION = {
             **_SESSION_START["properties"], "provider": _nullable(_TEXT), "model": _nullable(_TEXT), "cwd": _TEXT,
             "approval_mode": _nullable(_TEXT),
         }},
-        _SESSION_RESULT,
+        _BUDGET_RESULT,
     ),
     "resume": ({**_SESSION_START, "required": ["session_id"], "properties": {
         **_SESSION_START["properties"], **_SESSION_ID,
-    }}, _SESSION_RESULT),
+    }}, _BUDGET_RESULT),
     "rename_session": (_object({**_SESSION_ID, "name": STRING}), _SESSION_RESULT),
     "delete_session": (_object(_SESSION_ID), _object({"session_id": STRING, "index_repair": _nullable(STRING)})),
     "repair_transcript": (
@@ -394,20 +432,24 @@ _SESSION = {
                 "compaction_markers": INTEGER,
             },
             {"max_agent_depth": INTEGER, "pending_approvals_truncated": BOOLEAN, "parked_sessions": _array(OBJECT),
-             "telemetry": _object(_TELEMETRY_LIVE)},
+             "telemetry": _object(_TELEMETRY_LIVE), "session_tree_budget": _ref("SessionTreeBudget"),
+             "delivery_tool_policy": _ref("DeliveryToolPolicySummary")},
         ),
     ),
     "send": (
         {**_object(optional={
             "session_id": STRING, "text": STRING, "input_id": _TEXT, "delivery_id": STRING,
-            "host_context": _ref("HostContext"),
+            "host_context": _ref("HostContext"), "delivery_tool_policy": _DELIVERY_POLICY,
         }), "oneOf": [{"required": ["text"]}, {"required": ["input_id"]}]},
         # a duplicate delivery returns the stored outcome, which may lack session_id
-        _object({"accepted": BOOLEAN}, {"session_id": STRING, "duplicate": BOOLEAN, "status": STRING}),
+        _object({"accepted": BOOLEAN}, {"session_id": STRING, "duplicate": BOOLEAN, "status": STRING,
+                                        "delivery_tool_policy": _ref("DeliveryToolPolicySummary")}),
     ),
     "steer": (
-        _object({"text": STRING}, {"session_id": STRING, "delivery_id": STRING}),
-        _object({"accepted": BOOLEAN}, {"duplicate": BOOLEAN, "status": STRING}),
+        _object({"text": STRING}, {"session_id": STRING, "delivery_id": STRING,
+                                   "delivery_tool_policy": _DELIVERY_POLICY}),
+        _object({"accepted": BOOLEAN}, {"duplicate": BOOLEAN, "status": STRING,
+                                        "delivery_tool_policy": _ref("DeliveryToolPolicySummary")}),
     ),
     "send_images": (
         _object({**_SESSION_ID, "images": {"type": "array", "minItems": 1, "maxItems": 4, "items": _object(
@@ -426,7 +468,18 @@ _SESSION = {
         _object({"delivery_id": {"type": "string", "pattern": "^[A-Za-z0-9_.:-]{1,128}$"}}),
         _object({"delivery_id": STRING, "status": STRING}, {"outcome": STRING}),
     ),
-    "set_turn_context": (_object({"text": _nullable(STRING)}), _object({"accepted": BOOLEAN, "session_id": STRING, "pending": BOOLEAN})),
+    "notification_context_register": (
+        _params({
+            "session_id": _TEXT, "work": _NOTIFICATION_WORK,
+            "correlation_key": _NOTIFICATION_CORRELATION,
+            "context": _params({"data": {}}, {"label": {"type": "string", "minLength": 1, "maxLength": 80}}),
+        }, {"ttl_seconds": {"type": "integer", "minimum": MIN_TTL, "maximum": MAX_TTL, "default": DEFAULT_TTL}}),
+        _params({
+            "accepted": {"const": True}, "duplicate": BOOLEAN, "session_id": STRING,
+            "work": _NOTIFICATION_WORK, "correlation_key": _NOTIFICATION_CORRELATION,
+            "expires_at": {"type": "string", "format": "date-time"},
+        }),
+    ),
     "session_tree": (_object(_SESSION_ID), _BRANCHES),
     "switch_branch": (_object({**_SESSION_ID, "head_id": _TEXT}), _BRANCHES),
     "fork_message": (_object({**_SESSION_ID, "message_id": _TEXT}), _BRANCHES),

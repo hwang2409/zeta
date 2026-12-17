@@ -22,7 +22,11 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
 from ..agent.receipt import MIN_AGENT_RECEIPT_BYTES
-from ..config.tool_policy import MCP_TOOL_SEPARATOR, ToolPolicy, parse_tool_selector
+from ..config.tool_policy import (
+    MCP_TOOL_SEPARATOR,
+    ToolPolicy,
+    parse_tool_selector,
+)
 from ..core.abort import AbortGenerationRegistry
 from ..core.abort import AbortSignal as ToolAbortSignal
 from ..core.approval import (
@@ -36,6 +40,7 @@ from ..core.approval import (
     parse_approval_rule,
 )
 from ..core.approval import canceled_result as _canceled_result
+from ..core.delivery_tool_policy import DeliveryPolicyBinding
 from ..core.store import ConversationStore
 from ..media.image_policy import ANTHROPIC_IMAGE_POLICY, ImagePolicy
 from ..protocol.types import StructuredToolResult, ToolCall, ToolResult, ToolSchema
@@ -72,6 +77,7 @@ from ._action_metadata import (
 )
 from ._call_preparation import _CallPreparationMixin
 from ._live_config import _LiveConfigRegistryMixin
+from ._registry_policy import _RegistryPolicyMixin
 from ._results import (
     _apply_error_governance,
     _BoundedText,  # noqa: F401 - preserve the registry import
@@ -217,7 +223,7 @@ def _open_directory_fd(path: Path) -> tuple[int, tuple[int, int]]:
     return cwd_fd, (cwd_stat.st_dev, cwd_stat.st_ino)
 
 
-class ToolRegistry(_CallPreparationMixin, _LiveConfigRegistryMixin):
+class ToolRegistry(_RegistryPolicyMixin, _CallPreparationMixin, _LiveConfigRegistryMixin):
     """One provider-neutral registry for built-in and custom tools."""
     def __init__(
         self,
@@ -257,6 +263,7 @@ class ToolRegistry(_CallPreparationMixin, _LiveConfigRegistryMixin):
         self.image_policy = image_policy
         self.account_context = account_context
         self.mcp_limits = mcp_limits
+        self._delivery_policy: DeliveryPolicyBinding | None = None
         self.tool_policy = ToolPolicy.create(
             tool_allow, tool_deny, allow_layers=tool_allow_layers
         )
@@ -366,19 +373,6 @@ class ToolRegistry(_CallPreparationMixin, _LiveConfigRegistryMixin):
     @property
     def tool_deny(self) -> tuple[str, ...]:
         return self.tool_policy.deny
-    def tool_is_allowed_by_policy(self, name: str) -> bool:
-        definition = self._tools.get(name)
-        actions = (
-            tuple(definition.actions) if definition and definition.actions else None
-        )
-        return self.tool_policy.allows_tool(name, actions)
-    def tool_is_allowed(self, name: str) -> bool:
-        if (
-            self._profile_tool_allow is not None
-            and name not in self._profile_tool_allow
-        ):
-            return False
-        return self.tool_is_allowed_by_policy(name)
     @property
     def missing_required_tools(self) -> tuple[str, ...]:
         registered = self.registered_names
@@ -406,44 +400,6 @@ class ToolRegistry(_CallPreparationMixin, _LiveConfigRegistryMixin):
             ):
                 missing.append(selector_text)
         return tuple(missing)
-    @property
-    def schemas(self) -> list[ToolSchema]:
-        schemas: list[ToolSchema] = []
-        for name, definition in self._tools.items():
-            if name in self._mcp_hidden or definition.code_only or not self.tool_is_allowed(name):
-                continue
-            schema = definition.schema()
-            if definition.actions is not None:
-                filtered = self.tool_policy.filter_schema(schema)
-                if filtered is None:
-                    continue
-                schema = filtered
-            schemas.append(schema)
-        if self.is_code_mode_call():
-            from ..runtime.loop.nested_tools import describe_code
-
-            schemas = describe_code(self, schemas)
-        return schemas
-    @property
-    def tool_schemas(self) -> list[ToolSchema]:
-        return self.schemas
-    def allowed_schemas(
-        self, schemas: Sequence[ToolSchema]
-    ) -> list[ToolSchema]:
-        """Filter an external schema snapshot through this registry's policy."""
-        allowed: list[ToolSchema] = []
-        for schema in schemas:
-            name = schema.get("name")
-            if not isinstance(name, str) or not self.tool_is_allowed(name):
-                continue
-            definition = self._tools.get(name)
-            if definition is not None and definition.actions is not None:
-                filtered = self.tool_policy.filter_schema(schema)
-                if filtered is not None:
-                    allowed.append(filtered)
-            else:
-                allowed.append(copy.deepcopy(schema))
-        return allowed
     @property
     def definitions(self) -> tuple[ToolDefinition, ...]:
         return tuple(
@@ -743,6 +699,7 @@ class ToolRegistry(_CallPreparationMixin, _LiveConfigRegistryMixin):
         if self._closed or self._cwd_fd is None:
             raise RuntimeError("cannot clone a closed tool registry")
         clone = copy.copy(self)
+        clone._delivery_policy = self.delivery_policy
         clone._owns_approval_policy = False
         # Descendant sessions charge the root session's spill budget.
         clone._owns_spill_budget = False
@@ -1002,6 +959,13 @@ class ToolRegistry(_CallPreparationMixin, _LiveConfigRegistryMixin):
         except (KeyError, UnknownToolAction, InvalidActionArguments, TypeError, ValueError):
             await self.abort_approval(tool_call)
             return None
+        if not self._allows_call(capability):
+            await self.abort_approval(tool_call)
+            return None
+        # Bound approvals publish from dispatch, where the revision is checked
+        # after the durable request write and before notifying any approver.
+        if self.delivery_policy is not None:
+            return None
         if definition.validate_arguments:
             try:
                 _validate_arguments(tool_call.arguments, definition.parameters)
@@ -1033,7 +997,7 @@ class ToolRegistry(_CallPreparationMixin, _LiveConfigRegistryMixin):
             return _error_result(str(exc), kind="invalid_arguments")
         except (KeyError, TypeError, ValueError) as exc:
             return _error_result(str(exc), kind="invalid_arguments")
-        if not self.tool_policy.allows_call(capability):
+        if not self._allows_call(capability):
             capability_name = (
                 tool_call.name
                 if capability.action is None
@@ -1052,6 +1016,22 @@ class ToolRegistry(_CallPreparationMixin, _LiveConfigRegistryMixin):
         except (AttributeError, KeyError, TypeError, ValueError) as exc:
             return _error_result(f"invalid arguments: {exc}", kind="invalid_arguments")
         return definition, capability, arguments
+
+    def _delivery_execution(self, call: ToolCall, definition: ToolDefinition, capability: ResolvedCapability):
+        binding = self.delivery_policy
+        if binding is None:
+            return "allow", None
+        revision = binding.current
+
+        def check() -> bool:
+            if self.delivery_policy is not binding or (
+                capability.requires_approval and binding.current is not revision
+            ) or not self.tool_is_allowed(call.name):
+                return False
+            current = self._current_execution(call)
+            return not isinstance(current, dict) and current[0] is definition
+
+        return revision.overlay.approval_mode if capability.requires_approval else "allow", check
 
     async def prepare_inline_shell_batch(
         self,
@@ -1091,6 +1071,7 @@ class ToolRegistry(_CallPreparationMixin, _LiveConfigRegistryMixin):
                 for _, resolved in spans
             )), arguments=batch.arguments,
         )
+        floor, check = self._delivery_execution(batch, definition, capability)
         policy = self.approval_policy
         token = uuid.uuid4().hex
         try:
@@ -1098,7 +1079,7 @@ class ToolRegistry(_CallPreparationMixin, _LiveConfigRegistryMixin):
                 batch, abort_signal, lambda _: abort_signal,
                 lambda kind: lifecycle(kind, batch),
                 skip_approval=not self.enforce_approvals and not capability.requires_approval,
-                persist_request=False, execution_token=token, capability=capability,
+                persist_request=False, execution_token=token, capability=capability, floor=floor, check=check,
             )
             if outcome.result is not None:
                 return _legacy_result(outcome.result)
@@ -1129,11 +1110,12 @@ class ToolRegistry(_CallPreparationMixin, _LiveConfigRegistryMixin):
 
             def still_authorized() -> bool:
                 return (
-                    self._tools.get(call.name) is current_definition is definition
+                    (check is None or check())
+                    and self._tools.get(call.name) is current_definition is definition
                     and self.approval_policy is policy
                     and resolved.subject_value == approved.subject_value
                     and self.tool_is_allowed(call.name)
-                    and self.tool_policy.allows_call(resolved)
+                    and self._allows_call(resolved)
                 )
 
             if not still_authorized():
@@ -1147,6 +1129,7 @@ class ToolRegistry(_CallPreparationMixin, _LiveConfigRegistryMixin):
             result = await self._run_tool_handler(
                 call, definition, arguments, abort_signal, binding,
                 _host_environment=host_environment, _capture_output=True,
+                start_check=still_authorized if check is not None else None,
             )
             return await self._finalize_result(call, result)
 
@@ -1234,6 +1217,7 @@ class ToolRegistry(_CallPreparationMixin, _LiveConfigRegistryMixin):
         nested_code = _nested_tool_executor is not None and self.is_code_mode_call(tool_call.name)
         if not nested_code:
             _nested_tool_executor = None
+        floor, check = self._delivery_execution(tool_call, definition, capability)
         store = self._session_store
         identity = self.approval_definition_identity(tool_call.name)
         remember_definition = (
@@ -1267,7 +1251,7 @@ class ToolRegistry(_CallPreparationMixin, _LiveConfigRegistryMixin):
                 ),
                 persist_request=_persist_approval,
                 capability=capability,
-                span=_span,
+                span=_span, floor=floor, check=check,
             )
             gate_result = gate_outcome.result
             execution_signal = gate_outcome.signal
@@ -1282,6 +1266,8 @@ class ToolRegistry(_CallPreparationMixin, _LiveConfigRegistryMixin):
         finally:
             if cleanup_binding is not None:
                 cleanup_binding(execution_token)
+        if check is not None and not check():
+            return await finalize(self._delivery_execution_denied())
         check_expected()
         claim_error = self.approval_execution_error(
             tool_call,
@@ -1315,7 +1301,7 @@ class ToolRegistry(_CallPreparationMixin, _LiveConfigRegistryMixin):
         result = await self._run_tool_handler(
             tool_call, definition, arguments, execution_signal, approved_execution,
             _stream_sink, _lifecycle_sink, _host_environment, _nested_tool_executor,
-            _log_path, _background, _capture_output, _code_frame,
+            _log_path, _background, _capture_output, _code_frame, start_check=check,
         )
         return await finalize(result)
 
@@ -1337,6 +1323,10 @@ class ToolRegistry(_CallPreparationMixin, _LiveConfigRegistryMixin):
             self.spills.awrite_text_group(tool_call.name, tool_call.id, texts)))
         return _apply_error_governance(normalized, tool_call.name)
 
+    @staticmethod
+    def _delivery_execution_denied() -> StructuredToolResult:
+        return _error_result("tool execution denied: delivery tool policy changed", kind="denied")
+
     async def _run_tool_handler(
         self,
         tool_call: ToolCall,
@@ -1352,6 +1342,7 @@ class ToolRegistry(_CallPreparationMixin, _LiveConfigRegistryMixin):
         _background: bool = False,
         _capture_output: bool = False,
         _code_frame: bool = False,
+        start_check: Callable[[], bool] | None = None,
     ) -> StructuredToolResult:
         stream_publisher = (
             _ToolCallStreamPublisher(tool_call, execution_signal, _stream_sink)
@@ -1379,6 +1370,8 @@ class ToolRegistry(_CallPreparationMixin, _LiveConfigRegistryMixin):
             execution_signal,
             stream_publisher,
             tool_call.id,
+            before_start=(lambda: None if start_check() else self._delivery_execution_denied())
+            if start_check is not None else None,
         )
         if (
             isinstance(approved_execution, ApprovedPathExecution)

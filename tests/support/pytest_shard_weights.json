@@ -319,7 +319,6 @@
     "tests/test_server_stuck_holder_log.py": 816,
     "tests/test_server_tcp_auth.py": 369,
     "tests/test_server_turn_cause.py": 2050,
-    "tests/test_server_turn_context.py": 3308,
     "tests/test_server_turn_reconnect.py": 1788,
     "tests/test_server_websocket.py": 3341,
     "tests/test_server_wire_pin.py": 18001,

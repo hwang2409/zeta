@@ -3260,14 +3260,15 @@ async def test_notification_during_wake_setup_waits_for_next_delivery(
         for event in events
         if event.type is StreamEventType.AGENT_NOTIFICATION
     ]
-    assert notification_events_seen == ["child-1", "child-2"]
+    assert notification_events_seen == ["child-1"]
     assert len(backend.calls) == 1
     wake_batches = [
         [entry["child_instance_id"] for entry in message.metadata["notifications"]]
         for message in backend.calls[0][0]
         if message.metadata.get("zeta_event") == "agent_notifications"
     ]
-    assert wake_batches == [["child-1", "child-2"]]
+    assert wake_batches == [["child-1"]]
+    assert [row.data["child_instance_id"] for row in store.agent_notifications()] == ["child-2"]
     await loop.close()
 
 
@@ -8906,12 +8907,20 @@ async def test_child_context_runtime_error_keeps_harness_message(
 
 
 @pytest.mark.asyncio
+@pytest.mark.platform
 async def test_resumed_native_lead_readies_bundle_after_nested_recovery(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from tests.test_notification_lanes import deliver
     from zeta.agent import resume_child
     from zeta.context_eviction.notification_lanes import is_notification_receipt
+    from zeta.core.session_tree_budget import (
+        BudgetLimits,
+        BudgetSource,
+        SessionTreeBudget,
+    )
+
+    usage = {"input_tokens": 1, "output_tokens": 1}
 
     class ActiveTreeBackend(OfflineBackend):
         provider, model = "codex", "gpt-5.6-sol"
@@ -8939,25 +8948,36 @@ async def test_resumed_native_lead_readies_bundle_after_nested_recovery(
                 return
             yield StreamEvent(StreamEventType.MESSAGE_END, message=Message(
                 MessageRole.ASSISTANT, [ToolUseContent(call)],
-            ))
+            ), data={"usage": usage})
 
     backend = ActiveTreeBackend()
     monkeypatch.setattr(agent_runner_module, "resolve_child_backend", lambda *a, **kw: (backend, None))
     sessions = tmp_path / "sessions"
     with ConversationStore(sessions, cwd=tmp_path) as store:
-        loop = AgentLoop(backend, store, max_turns=1, skill_catalog=SkillCatalog.empty())
+        owner = SessionTreeBudget(tmp_path, store.session_id, store.execution_lease.epoch)
+        await owner.create(BudgetLimits(25, 1000, 25))
+        loop = AgentLoop(backend, store, max_turns=1, skill_catalog=SkillCatalog.empty(), session_tree_budget=owner)
         try:
             await _collect(loop.run_turn("start", origin=MessageOrigin.USER))
             await await_or_fail(backend.descendant_running.wait(), what="grandchild runs before restart")
             await await_or_fail(backend.lead_waiting.wait(), what="lead resumes after spawning grandchild")
             (lead_id, lead_marker), = store.agent_children().items()
             lead_path = Path(lead_marker["child_session_path"])
+            child = loop._background_owner.project_context_loops[lead_path.name]
+            assert child.root_session_dir == loop.root_session_dir
+            assert await child.prepare_session_tree_budget() is owner
             sid = store.session_id
         finally:
             try:
                 await loop.close()
             finally:
                 backend.release.set()
+
+    # Simulate an unsettled charged attempt left by the old exclusive runtime.
+    stale = await owner.admit_turn(BudgetSource(lead_id, "background"))
+    await owner.admit_attempt(stale)
+    before = await owner.snapshot()
+    assert before.in_flight == 1
 
     # Create a genuine eviction marker from an earlier completed sibling's
     # receipt on the suspended lead's store, before acquiring the recovery lease.
@@ -8979,7 +8999,7 @@ async def test_resumed_native_lead_readies_bundle_after_nested_recovery(
             self.calls.append(list(messages))
             yield StreamEvent(StreamEventType.MESSAGE_END, message=Message(
                 MessageRole.ASSISTANT, [TextContent(self.reply)],
-            ))
+            ), data={"usage": usage})
 
     lead_backend = ResumedBackend("lead resumed")
     descendant_backend = ResumedBackend("descendant resumed")
@@ -8988,14 +9008,21 @@ async def test_resumed_native_lead_readies_bundle_after_nested_recovery(
         return (lead_backend if parent.agent_instance_id is None else descendant_backend), None
 
     monkeypatch.setattr(resume_child, "resolve_child_backend", resolve)
+    budget_before_restart = owner
+    requests_before_restart = before.used.requests
     with ConversationStore(sessions, session_id=sid, cwd=tmp_path) as reopened:
-        loop = AgentLoop(backend, reopened, skill_catalog=SkillCatalog.empty())
+        loop = AgentLoop(backend, reopened, skill_catalog=SkillCatalog.empty(), budget_home=tmp_path)
         tree = loop._background_owner
         reconcile = ChildRunTransitionOwner.reconcile_questions
         recovery_order: list[tuple[str, bool, bool]] = []
 
         async def observe_reconcile(owner):
             lead = tree._child_stores[lead_id]
+            recovered = await loop.prepare_session_tree_budget()
+            assert recovered is not None and recovered is not budget_before_restart
+            if not recovery_order:
+                after = await recovered.snapshot()
+                assert after.in_flight == 0 and after.used.requests == requests_before_restart
             before = tree.pending_for_view(lead, False).recovery_ready
             await reconcile(owner)
             recovery_order.append((owner.run_id, before, tree.pending_for_view(lead, False).recovery_ready))
@@ -9006,6 +9033,10 @@ async def test_resumed_native_lead_readies_bundle_after_nested_recovery(
             await await_or_fail(loop.activate(), what="recover the native child tree")
             await wait_background_owner(loop)
             assert recovery_order[:2] == [(descendant_id, False, False), (lead_id, False, False)]
+            recovered = await loop.prepare_session_tree_budget()
+            after = await recovered.snapshot()
+            assert after.used.requests >= requests_before_restart + 2
+            assert after.in_flight == 0
             assert descendant_backend.calls, "the descendant did not resume"
             with ConversationStore(lead_path.parent, session_id=lead_path.name, _read_only=True) as lead:
                 final = branch_messages(lead)[-1]
@@ -23894,7 +23925,7 @@ async def test_real_loop_prompt_priority_survives_every_pre_evidence_outcome(
     )
     dispatch_admitted_request = assembler.dispatch_admitted_request
 
-    def capture_dispatch(backend, request, *, control):
+    async def capture_dispatch(backend, request, *, control, purpose):
         admitted_requests.append(request)
         request_texts = _user_texts(request.messages)
         steering = store.pending_client_steering()
@@ -23904,7 +23935,7 @@ async def test_real_loop_prompt_priority_survives_every_pre_evidence_outcome(
                 for text in _user_texts(steering)
                 if text.startswith("steer-") and text in request_texts
             )
-        return dispatch_admitted_request(backend, request, control=control)
+        return await dispatch_admitted_request(backend, request, control=control, purpose=purpose)
 
     assembler.dispatch_admitted_request = capture_dispatch
 

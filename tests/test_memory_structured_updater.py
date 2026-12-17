@@ -396,7 +396,6 @@ def test_incremental_request_matches_rendering_oracle(
     registry, project_id = _registry(tmp_path)
     state = _large_index_state(registry, project_id, count=entry_count)
     rows = [_row(index, f"ordinary row {index}") for index in range(1, 81)]
-    rows[20]["data"]["message"]["metadata"]["turn_context"] = True
 
     _assert_matches_prepare_oracle(_transcript(*rows), state)
 
@@ -550,23 +549,10 @@ def test_chained_relevance_reranks_until_rows_fit(tmp_path: Path) -> None:
     assert len(request.transcript.rows) == 5
 
 
-@pytest.mark.parametrize("turn_context", (False, True))
-def test_incremental_request_matches_oracle_errors(
-    tmp_path: Path, turn_context: bool
-) -> None:
+def test_incremental_request_matches_oracle_errors(tmp_path: Path) -> None:
     registry, project_id = _registry(tmp_path)
     state = _large_index_state(registry, project_id, count=300)
-    if turn_context:
-        row = _row(45, "x" * 15_000, origin="harness", role="system")
-        row["data"]["message"]["metadata"].update(
-            {
-                "zeta_event": "agent_notifications",
-                "notifications": [{"notification_id": "child-1"}],
-                "turn_context": True,
-            }
-        )
-    else:
-        row = _row(45, "x" * 15_000)
+    row = _row(45, "x" * 15_000)
     with pytest.raises(ReconciliationError) as expected:
         _prepare_request_oracle(_transcript(row), state, as_of=date(2026, 10, 9))
     with pytest.raises(ReconciliationError, match=str(expected.value)):
@@ -661,37 +647,6 @@ def test_oversized_harness_notification_is_bounded_with_large_index(
     assert len(request.prompt.encode()) <= 28 * 1024
     text = request.transcript.rows[0]["data"]["message"]["content"][0]["text"]
     assert len(text.encode()) < 15_000
-
-
-def test_oversized_harness_notification_with_turn_context_requires_lossless_handling(
-    tmp_path: Path,
-) -> None:
-    registry, project_id = _registry(tmp_path)
-    state = _large_index_state(registry, project_id)
-    notification = {
-        "seq": 71,
-        "type": "message",
-        "data": {
-            "message": {
-                "role": "system",
-                "content": [{"type": "text", "text": "x" * 15_000}],
-                "metadata": {
-                    "zeta_event": "agent_notifications",
-                    "notifications": [{"notification_id": "child-1"}],
-                    "turn_context": True,
-                },
-            }
-        },
-    }
-
-    with pytest.raises(
-        ReconciliationError,
-        match="oversized non-generated transcript row requires lossless handling",
-    ):
-        _prepare_request_with_digest(
-            _transcript(notification), state, as_of=date(2026, 10, 9)
-        )
-    assert notification["data"]["message"]["content"][0]["text"] == "x" * 15_000
 
 
 def test_oversized_user_row_still_requires_lossless_handling(

@@ -5,14 +5,13 @@ from __future__ import annotations
 import asyncio
 import uuid
 from collections.abc import AsyncIterator, Callable, Iterator, Mapping
-from contextlib import AbstractContextManager, contextmanager, nullcontext
+from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
 from dataclasses import replace
 from typing import Literal
 
 from ..core.abort import AbortSignal as ToolAbortSignal
 from ..core.store import ConversationStore
 from ..core.store._child_runs import run_row_identity
-from ..protocol import host_context
 from ..protocol.types import (
     Message,
     MessageOrigin,
@@ -30,14 +29,6 @@ from .pending_delivery import (
 from .turn_limit import project_notification_data
 
 WakeState = Literal["idle", "scheduled", "running"]
-
-
-def _turn_context_message(text: str) -> Message:
-    return Message(
-        MessageRole.SYSTEM,
-        [TextContent(host_context.framed_text({"text": text}))],
-        metadata={"turn_context": True},
-    )
 
 
 class AgentNotificationMixin:
@@ -58,6 +49,7 @@ class AgentNotificationMixin:
             wake_sink=self._on_step_delivery_edge,
             context_assembler=self.context_assembler,
             causal_episodes=self._background_owner.causal_episodes,
+            deferred_policies=self._background_owner.deferred_policies,
         )
         flow.initialize_resident_edges()
         self._background_owner.conversation_channel.register_delivery_flow(
@@ -130,6 +122,7 @@ class AgentNotificationMixin:
             wake_sink=self._on_step_delivery_edge,
             context_assembler=self.context_assembler,
             causal_episodes=self._background_owner.causal_episodes,
+            deferred_policies=self._background_owner.deferred_policies,
         )
         await flow.initialize()
         self._background_owner.conversation_channel.register_delivery_flow(
@@ -205,19 +198,13 @@ class AgentNotificationMixin:
         persist_user_message: bool = True,
         abort_signal: ToolAbortSignal | None = None,
         notification_turn: bool = False,
-        turn_context: str | None = None,
         system_message: Message | None = None,
-        on_turn_context_persisted: Callable[[], None] | None = None,
         host_environment: Mapping[str, str] | None = None,
         host_instruction: str = "",
         allow_assistant_reset: bool = True,
         task_deadline: float | None = None,
         inbox_delivery: set[str] | None = None,
     ) -> AsyncIterator[StreamEvent]:
-        if turn_context is not None:
-            if system_message is not None:
-                raise ValueError("pass only one system message")
-            system_message = _turn_context_message(turn_context)
         self._notification_turn_scheduled = False
         self._turn_active = True
         turn_id = None
@@ -247,7 +234,7 @@ class AgentNotificationMixin:
             background=self.agent_background,
             run_id=run_id,
             parent_run_id=None if run_id is None else run_row_identity(run_id)[1],
-        ) as agent_span:
+        ) as agent_span, ExitStack() as delivery_scope:
             stream = self._run_turn_impl(
                 user_text,
                 origin=origin,
@@ -255,13 +242,13 @@ class AgentNotificationMixin:
                 persist_user_message=persist_user_message,
                 abort_signal=abort_signal,
                 system_message=system_message,
-                on_persisted=on_turn_context_persisted,
                 notification_turn=notification_turn,
                 host_environment=host_environment,
                 host_instruction=host_instruction,
                 allow_assistant_reset=allow_assistant_reset,
                 task_deadline=task_deadline,
                 inbox_delivery=receipt,
+                delivery_scope=delivery_scope,
             )
             try:
                 try:
@@ -298,6 +285,7 @@ class AgentNotificationMixin:
                     if self.child_turn_control is not None:
                         self.child_turn_control.abandon_completion()
                     self.store.retire_terminal_approval_executions()
+                    self._viewed_delivery_binding = None
                     self._turn_active = False
                     self._delivering_prompt_id = None
                     flow = self.step_delivery
@@ -406,8 +394,6 @@ class AgentNotificationMixin:
         self,
         *,
         abort_signal: ToolAbortSignal | None = None,
-        turn_context: str | None = None,
-        on_turn_context_persisted: Callable[[], None] | None = None,
         host_environment: Mapping[str, str] | None = None,
         host_instruction: str = "",
         task_deadline: float | None = None,
@@ -426,8 +412,6 @@ class AgentNotificationMixin:
             abort_signal=abort_signal,
             notification_turn=True,
             inbox_delivery=inbox_delivery,
-            turn_context=turn_context,
-            on_turn_context_persisted=on_turn_context_persisted,
             host_environment=host_environment,
             host_instruction=host_instruction,
             task_deadline=task_deadline,

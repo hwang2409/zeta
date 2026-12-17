@@ -2416,6 +2416,28 @@ def test_scrollback_stream_events_render() -> None:
             StreamEventType.AGENT_NOTIFICATION,
             data=_notification_payloads()["agent_completion"],
         ),
+        StreamEventType.SESSION_TREE_BUDGET_CHANGED: StreamEvent(
+            StreamEventType.SESSION_TREE_BUDGET_CHANGED,
+            data={
+                "transition": "warning", "metric": "tokens",
+                "source_session_id": "root", "source_kind": "foreground",
+                "session_tree_budget": {
+                    "root_session_id": "root", "state": "warning", "warning_percent": 80,
+                    "limits": {"requests": 10, "tokens": 10, "provider_turns": 10},
+                    "used": {"requests": 1, "tokens": 8, "provider_turns": 1},
+                    "remaining": {"requests": 9, "tokens": 2, "provider_turns": 9},
+                    "in_flight": 0, "exhausted": [], "updated_at": "2026-12-14T00:00:00.000000Z",
+                },
+            },
+        ),
+        StreamEventType.NOTIFICATION_CONTEXT_CLAIMED: StreamEvent(
+            StreamEventType.NOTIFICATION_CONTEXT_CLAIMED,
+            data={"items": [{"correlation_key": "request", "work": {"kind": "child_run", "id": "root:1"}}]},
+        ),
+        StreamEventType.DELIVERY_TOOL_POLICY_CHANGED: StreamEvent(
+            StreamEventType.DELIVERY_TOOL_POLICY_CHANGED,
+            data={"tools": "base", "approval_mode": "ask", "revision": 1},
+        ),
         StreamEventType.SESSION_SETTINGS_CHANGED: StreamEvent(
             StreamEventType.SESSION_SETTINGS_CHANGED, data={"approval_mode": "allow"}
         ),
@@ -10777,8 +10799,9 @@ async def test_exit_during_committed_recovery_persists_child_completion_once(
                     time.sleep(0.01)
             return bool(should_stop and should_stop())
 
-        recover_agent_children(loop, home_epoch, should_stop=observed_stop)
+        bounds = recover_agent_children(loop, home_epoch, should_stop=observed_stop)
         recovery_steps += children_before - len(loop.store.agent_children())
+        return bounds
 
     # test-contract: seam recovery must stop while the TUI is shutting down.
     monkeypatch.setattr(zeta.agent.background_lifecycle, "_recover_agent_children", gated_recovery)

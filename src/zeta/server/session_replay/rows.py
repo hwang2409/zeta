@@ -220,6 +220,7 @@ _LIVE_KINDS = (
     EventDescriptor.USAGE,
     EventDescriptor.SESSION_GRANTS_CHANGED,
     EventDescriptor.SESSION_SETTINGS_CHANGED,
+    EventDescriptor.SESSION_TREE_BUDGET_CHANGED,
     EventDescriptor.CONFIG_CHANGED,
     EventDescriptor.BACKGROUND_TASK_UPDATED,
     EventDescriptor.TODO_UPDATED,
@@ -272,6 +273,8 @@ ROUTES: dict[tuple[EventDescriptor, str], Source] = {
     **{(event, "durable"): CARRIED for event in _NOTIFICATION_EVENTS},
     **{(event, "display"): LIVE for event in _NOTIFICATION_EVENTS},
     (EventDescriptor.DELIVERY_STATUS, ""): CARRIED,
+    (EventDescriptor.NOTIFICATION_CONTEXT_CLAIMED, ""): CARRIED,
+    (EventDescriptor.DELIVERY_TOOL_POLICY_CHANGED, ""): CARRIED,
 }
 
 

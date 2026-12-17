@@ -29,6 +29,7 @@ WRITE_COMMAND = "uv run python -m zeta.server.protocol_schema --write"
 
 # one line per feature for the feature table; requirements and implications come from FeatureDescriptor
 FEATURE_EFFECTS: dict[FeatureDescriptor, str] = {
+    FeatureDescriptor.SESSION_TREE_BUDGET_V1: "Configure and observe an immutable root session-tree usage budget.",
     FeatureDescriptor.MCP_ACTION_REVISION_V1: (
         '`mcp_server_test`, `mcp_auth_start`, and `mcp_auth_logout` accept the revision from '
         '`mcp_server_list` and reject stale revisions before acting'
@@ -66,10 +67,14 @@ FEATURE_EFFECTS: dict[FeatureDescriptor, str] = {
     ),
     FeatureDescriptor.PROJECTS_MEMORY_V2: '`project_show` and `project_memory_log` return the entry-memory views',
     FeatureDescriptor.ABORT_SCOPE: '`abort` accepts `scope: "session" \\| "foreground"`; adds `clear_steering`',
-    FeatureDescriptor.TURN_CONTEXT: 'adds `set_turn_context` for one-shot context on the next server-started turn',
+    FeatureDescriptor.NOTIFICATION_CONTEXT_V1: 'adds `notification_context_register` and `notification_context_claimed`',
     FeatureDescriptor.SEND_HOST_CONTEXT: (
         '`send` accepts `host_context`, bounded host data stored with that user message and framed for the '
         'model as data; `steer` and `send_images` reject it'
+    ),
+    FeatureDescriptor.DELIVERY_TOOL_POLICY_V1: (
+        "enforces [delivery-scoped tool narrowing](#delivery-scoped-tool-policy) and enables its bounded result, "
+        "status, event, and history projections"
     ),
     FeatureDescriptor.DELIVERY_ID: (
         '`send` and `steer` accept durable idempotency IDs; with `send_images_delivery_id`, `send_images` '

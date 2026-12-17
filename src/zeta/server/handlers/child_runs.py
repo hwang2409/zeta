@@ -57,11 +57,21 @@ async def list_runs(client: Any, params: dict[str, Any], controller) -> dict[str
         }
         for row in rows[offset : offset + limit]
     ]
+    page = [project_policy(client, loop, row) for row in page]
     result: dict[str, object] = {"runs": page}
     next_offset = offset + len(page)
     if next_offset < len(rows):
         result["next_offset"] = next_offset
     return result
+
+
+def project_policy(client: Any, loop: Any, row: dict[str, Any]) -> dict[str, Any]:
+    if "delivery_tool_policy_v1" in client.features:
+        from ...runtime.status import viewed_delivery_policy
+
+        if (summary := viewed_delivery_policy(loop, row["run_id"])) is not None:
+            return {**row, "delivery_tool_policy": summary}
+    return row
 
 
 async def send(params: dict[str, Any], controller) -> dict[str, object]:

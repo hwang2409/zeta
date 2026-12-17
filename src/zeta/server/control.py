@@ -13,16 +13,10 @@ from typing import TYPE_CHECKING, Any
 from ..core.approval import (
     ApprovalPolicy,
     ApprovalRequest,
-    PermissionSnapshot,
     SessionGrantChange,
-    SessionGrantNotFound,
 )
 from ..core.commands.slash_registry import SlashLock
-from ..core.permission_grants import (
-    permission_snapshot,
-    revoke_session_grants,
-    session_grant_change,
-)
+from ..core.permission_grants import session_grant_change
 from ..core.store import ConversationStore
 from ..protocol.types import (
     ErrorInfo,
@@ -52,6 +46,7 @@ from .approval_lifecycle import (
     Terminate,
 )
 from .delivery import DeliveryRequests, PendingModelInputs, TurnOutcome
+from .handlers.resources.session_grants import event_data
 from .host_commands import SessionHostCommands
 from .protocol import (
     ApprovalDecision,
@@ -67,6 +62,7 @@ from .session_replay.rows import RowFacts, notification_row_facts
 if TYPE_CHECKING:
     from ..core.tool_dispatch import ToolBatchOutcome
     from ..mcp import MCPServerConfig
+    from .connections import Admission
     from .runtime import ServerRuntime
     from .server import ZetaServer
     from .session_controllers import SessionUse
@@ -100,6 +96,9 @@ class ServeControl:
         self._turn_handoff_task: asyncio.Task[None] | None = None
         self._turn_end_published = False
         self._notification_turn_started = False
+        self._wake_start: tuple[StreamEvent, str, str] | None = None
+        self._wake_start_peer: object | None = None
+        self._wake_attach_done: asyncio.Event | None = None
         # a wake past this gate may be in setup before its turn_start; state
         # changes then count it as busy, and a running state change holds the gate.
         self._wake_admitted = False
@@ -966,6 +965,28 @@ class ServeControl:
         )
         self._turn_task.add_done_callback(self._turn_done)
 
+    @contextmanager
+    def hold_wake_attach(self, peer: object) -> Iterator[None]:
+        """Keep an attaching peer's wake boundary ahead of subsequent live events."""
+        if not self._wake_admitted or self._wake_start_peer is peer:
+            yield
+            return
+        done = asyncio.Event()
+        self._wake_attach_done = done
+        try:
+            yield
+        finally:
+            self._wake_attach_done = None
+            done.set()
+
+    def replay_wake_start(self, peer: object) -> None:
+        """Offer the current durable start only to the owner that just attached."""
+        if self._wake_start is None or self._wake_start_peer is peer:
+            return
+        event, session_id, turn_id = self._wake_start
+        if self.server.controllers.event_owner(self.event_source(session_id)) is peer:
+            self._publish_turn_start(event, session_id, turn_id, attach_replay=True)
+
     async def _run_notification_turn(
         self,
         session_id: str,
@@ -994,6 +1015,10 @@ class ServeControl:
             if event.type in {StreamEventType.TURN_END, StreamEventType.ERROR}:
                 terminal_events.append(event)
             else:
+                while (attach_done := self._wake_attach_done) is not None:
+                    await attach_done.wait()
+                if event.type is StreamEventType.TURN_START and event.row_seq is not None:
+                    self._wake_start = (event, state.session_id, turn_id)
                 await self._event(
                     event,
                     session_id=session_id,
@@ -1015,10 +1040,8 @@ class ServeControl:
                     return  # a session change ran while this wake waited
                 self._wake_admitted = True
                 inbox_delivery = turn_scope.enter_context(loop.inbox_turn_delivery())
-                success, agent_end = await self.server.turn_contexts.run_notification_turn(
-                    session_id,
-                    loop,
-                    publish,
+                success = True
+                async with aclosing(loop.run_notification_turn(
                     inbox_delivery=inbox_delivery,
                     host_environment=None
                     if host_commands is None
@@ -1026,7 +1049,14 @@ class ServeControl:
                     host_instruction=""
                     if host_commands is None
                     else host_commands.instruction,
-                )
+                )) as events:
+                    async for event in events:
+                        if event.type is StreamEventType.ERROR:
+                            success = False
+                        if event.type is StreamEventType.AGENT_END:
+                            agent_end = event
+                        else:
+                            await publish(event, session_id=session_id)
                 outcome = TurnOutcome.COMPLETED if success else TurnOutcome.FAILED
             except asyncio.CancelledError:
                 outcome = self._turn_cancel_outcome or TurnOutcome.SESSION_CANCELED
@@ -1048,6 +1078,8 @@ class ServeControl:
                 ):
                     self._schedule_background_wake(session_id)
                 self._notification_turn_started = False
+                self._wake_start = None
+                self._wake_start_peer = None
                 self._wake_admitted = False
                 if started:
                     self._close_deferred_replay(session_id)
@@ -1153,6 +1185,16 @@ class ServeControl:
             and state.session_id == session_id
         )
         kind = event.type
+        if kind is StreamEventType.NOTIFICATION_CONTEXT_CLAIMED:
+            await self._notify(
+                EventDescriptor.NOTIFICATION_CONTEXT_CLAIMED, session_id,
+                data=event.data, replay_row=RowFacts(seq=event.row_seq),
+            )
+            return
+        if kind is StreamEventType.DELIVERY_TOOL_POLICY_CHANGED:
+            return  # Delivery admission owns publication with the committed row sequence.
+        if await event_contract.publish_budget_event(event, session_id, state.session_id if state else None, self._notify):
+            return
         if kind is StreamEventType.CONFIG_CHANGED:
             await self._publish_config_changed(event, session_id)
             return
@@ -1214,14 +1256,7 @@ class ServeControl:
                 )
             return
         if kind is StreamEventType.TURN_START:
-            data = dict(event.data)
-            data.pop("turn_id", None)
-            data.setdefault("cause", None)
-            overrides = {"served_turn_end": {"data": {**data, "turn_id": turn_id}}} if turn_id is not None else None
-            await self._notify(
-                wire_event, session_id, data=data, feature_fields=overrides,
-                replay_row=RowFacts(seq=event.row_seq),
-            )
+            await self._publish_turn_start(event, session_id, turn_id).delivered()
             return
         if kind is StreamEventType.TOOL_EXECUTION_UPDATE:
             fields = event_contract.tool_output(event)
@@ -1372,20 +1407,43 @@ class ServeControl:
             }, **fields,
         )
 
+    def _publish_turn_start(
+        self, event: StreamEvent, session_id: str | None, turn_id: str | None,
+        *, attach_replay: bool = False,
+    ) -> Admission:
+        data = dict(event.data)
+        data.pop("turn_id", None)
+        data.setdefault("cause", None)
+        overrides = {"served_turn_end": {"data": {**data, "turn_id": turn_id}}} if turn_id is not None else None
+        admission = self._admit_event(
+            EventDescriptor.TURN_START, session_id,
+            data=data, feature_fields=overrides, replay_row=RowFacts(seq=event.row_seq),
+            wait_for_write=not attach_replay, owner_only=attach_replay,
+        )
+        if self._wake_start is not None and self._wake_start[0] is event and admission.kind == "admitted":
+            self._wake_start_peer = admission.connection
+        return admission
+
     async def _notify(
         self, event: EventDescriptor, session_id: str | None = None, *, admitted: bool = False,
         feature_fields: event_contract.FeatureFields | None = None, **fields: object,
     ) -> bool:
         if admitted:
             return True
+        return await self._admit_event(event, session_id, feature_fields=feature_fields, **fields).delivered()
+
+    def _admit_event(
+        self, event: EventDescriptor, session_id: str | None, *, wait_for_write: bool = True,
+        feature_fields: event_contract.FeatureFields | None = None, **fields: object,
+    ) -> Admission:
         if session_id is None and self.runtime.opened is not None:
             session_id = self.runtime.session_id
         if not self.attached:
             self._maybe_idle()
-        return await self.server.publish_session_event(
-            self.event_source(session_id), event, wait_for_write=True, feature_fields=feature_fields,
+        return self.server.publish_session_event(
+            self.event_source(session_id), event, wait_for_write=wait_for_write, feature_fields=feature_fields,
             keep_admitted=self.server.controllers.is_publisher(self), **fields,
-        ).delivered()
+        )
 
     async def _end_approval(
         self,
@@ -1420,87 +1478,3 @@ def _approval_key(event: StreamEvent) -> ApprovalKey:
     if isinstance(child_id, str) and raw_request_id:
         return child_id, raw_request_id
     return raw_request_id
-
-
-FEATURE = "session_grants"
-READ = "session_grants"
-REVOKE = "revoke_session_grants"
-
-
-def require_feature(features: frozenset[str]) -> None:
-    if FEATURE not in features:
-        raise ProtocolError(
-            ErrorDescriptor.METHOD_NOT_FOUND,
-            "session grants require the negotiated session_grants feature",
-        )
-
-
-def read(
-    policy: ApprovalPolicy | None, session_id: str | None, params: dict[str, Any]
-) -> dict[str, object]:
-    if params:
-        raise ProtocolError(
-            ErrorDescriptor.INVALID_SESSION_GRANTS_PARAMS,
-            "session_grants takes no params",
-        )
-    if policy is None or session_id is None:
-        raise ProtocolError(ErrorDescriptor.NO_ACTIVE_SESSION, "no active session")
-    return snapshot_result(permission_snapshot(policy), session_id)
-
-
-def revoke(
-    policy: ApprovalPolicy | None,
-    session_id: str | None,
-    params: dict[str, Any],
-) -> tuple[dict[str, object], SessionGrantChange]:
-    if policy is None or session_id is None:
-        raise ProtocolError(ErrorDescriptor.NO_ACTIVE_SESSION, "no active session")
-    valid_grant = (
-        set(params) == {"grant"}
-        and isinstance(params.get("grant"), str)
-        and bool(params["grant"])
-    )
-    valid_clear = set(params) == {"clear"} and params.get("clear") is True
-    if not (valid_grant or valid_clear):
-        raise ProtocolError(
-            ErrorDescriptor.INVALID_SESSION_GRANTS_REVOKE,
-            "invalid revoke_session_grants params",
-        )
-    try:
-        change = (
-            revoke_session_grants(policy, exact=params["grant"])
-            if valid_grant
-            else revoke_session_grants(policy, clear=True)
-        )
-    except SessionGrantNotFound as exc:
-        raise ProtocolError(
-            ErrorDescriptor.SESSION_GRANT_NOT_FOUND,
-            "session grant not found",
-            {"grant": exc.grant},
-        ) from exc
-    return {
-        "removed": list(change.changed),
-        "grants": snapshot_result(change.snapshot, session_id),
-    }, change
-
-
-def event_data(change: SessionGrantChange, session_id: str) -> dict[str, object]:
-    return {
-        "change": change.change,
-        "changed": list(change.changed),
-        "grants": snapshot_result(change.snapshot, session_id),
-    }
-
-
-def snapshot_result(snapshot: PermissionSnapshot, session_id: str) -> dict[str, object]:
-    return {
-        "session_id": session_id,
-        "default": snapshot.default.value,
-        "precedence": list(snapshot.precedence),
-        "rules": {
-            "deny": list(snapshot.deny),
-            "ask": list(snapshot.ask),
-            "allow": list(snapshot.allow),
-        },
-        "session_grants": list(snapshot.session_grants),
-    }
