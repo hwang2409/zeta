@@ -811,38 +811,22 @@ class ServeControl:
         expected_delivery_id: str | None = None,
         use: SessionUse | None = None,
     ) -> dict[str, object]:
-        if expected_delivery_id is not None:
-            return await self._abort_expected(scope, expected_delivery_id, use)
         generation = self._turn_generation
         claim = self._abort_claim
+        if expected_delivery_id is not None:
+            # Decided in this synchronous block, so no turn starts or ends between.
+            owned = expected_delivery_id in self._turn_deliveries
+            if not (owned and claim is not None and claim[0] == generation):
+                turn_task = self._turn_task
+                if turn_task is None or turn_task.done():
+                    return {"aborted": False, "skipped": "no_turn"}
+                if not owned:
+                    return {"aborted": False, "skipped": "other_turn"}
         if claim is not None and claim[0] == generation:
             return await asyncio.shield(claim[1])
         turn_task = self._turn_task
         if turn_task is None or turn_task.done():
             return {"aborted": False}
-        completion = asyncio.create_task(self._abort_turn(turn_task, scope))
-        self._abort_claim = (generation, completion)
-        if use is not None:
-            use.transfer_to(completion)
-        return await asyncio.shield(completion)
-
-    async def _abort_expected(
-        self,
-        scope: abort_scope.AbortScope,
-        expected: str,
-        use: SessionUse | None,
-    ) -> dict[str, object]:
-        # One synchronous decision against turn start and end: no await before the claim.
-        generation = self._turn_generation
-        claim = self._abort_claim
-        owned = expected in self._turn_deliveries
-        if owned and claim is not None and claim[0] == generation:
-            return await asyncio.shield(claim[1])
-        turn_task = self._turn_task
-        if turn_task is None or turn_task.done():
-            return {"aborted": False, "skipped": "no_turn"}
-        if not owned:
-            return {"aborted": False, "skipped": "other_turn"}
         completion = asyncio.create_task(self._abort_turn(turn_task, scope))
         self._abort_claim = (generation, completion)
         if use is not None:
