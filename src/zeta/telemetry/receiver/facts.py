@@ -122,7 +122,7 @@ def _open(db: sqlite3.Connection, batch: Batch, spec: Operation | OwnerTransitio
     ))
 
 
-def _insert(db: sqlite3.Connection, batch: Batch, home: Path) -> str | None:
+def _insert(db: sqlite3.Connection, batch: Batch, home: Path) -> tuple[str | None, int]:
     record, uncertain = batch.record, batch.uncertain
     operation_id = batch.operation_id
     row = db.execute('''SELECT owner_scope,owner_id,incarnation,generation,start_offset,operation_kind,
@@ -131,7 +131,7 @@ def _insert(db: sqlite3.Connection, batch: Batch, home: Path) -> str | None:
     if row is None and (record is None or record.ordinal != 0):
         # Capacity can evict an opening before its age cutoff. Never resurrect it.
         if uncertain is not None:
-            return 'facts_expired_report'
+            return 'facts_expired_report', 0
         raise ValueError('opening not retained')
     _anchor(db, home, batch)
     identity = (*_key(batch.owner), batch.anchor.generation, batch.started_ns)
@@ -161,10 +161,11 @@ def _insert(db: sqlite3.Connection, batch: Batch, home: Path) -> str | None:
                                 (operation_id, record.ordinal)).fetchone()
             if stored is None or tuple(stored) != payload:
                 db.execute("UPDATE fact_operations SET completeness='telemetry_loss' WHERE operation_id=?", (operation_id,))
-                return 'facts_idempotence_conflict'
-            return None
+                return 'facts_idempotence_conflict', 0
+            return None, 0
     if record is None and uncertain.last <= committed:
-        return None
+        return None, 0
+    inserted = 0
     if uncertain is not None and uncertain.last > committed:
         if (uncertain.first > committed + 1 or committed < 0 or terminal is not None
                 or uncertain.offset_ns < offset or record is not None and uncertain.last >= record.ordinal):
@@ -173,6 +174,7 @@ def _insert(db: sqlite3.Connection, batch: Batch, home: Path) -> str | None:
             (operation_id, ordinal, 'loss', 'uncertain', uncertain.offset_ns, '{}')
             for ordinal in range(committed + 1, uncertain.last + 1)
         ))
+        inserted += uncertain.last - committed
         committed, offset, completeness = uncertain.last, uncertain.offset_ns, 'telemetry_loss'
     if record is not None:
         if record.ordinal != committed + 1 or record.offset_ns < offset or terminal is not None:
@@ -185,6 +187,7 @@ def _insert(db: sqlite3.Connection, batch: Batch, home: Path) -> str | None:
         if used + len(payload[-1]) > MAX_OPERATION_BYTES:
             raise ValueError('fact operation budget')
         db.execute('INSERT INTO fact_records VALUES (?,?,?,?,?,?)', (operation_id, record.ordinal, *payload))
+        inserted += 1
         committed = record.ordinal
         if isinstance(record.fact, OperationOutcome):
             terminal = record.fact.result
@@ -192,15 +195,15 @@ def _insert(db: sqlite3.Connection, batch: Batch, home: Path) -> str | None:
                 completeness = 'complete'
     db.execute('UPDATE fact_operations SET last_ordinal=?,completeness=?,terminal_kind=? WHERE operation_id=?',
                (committed, completeness, terminal, operation_id))
-    return None
+    return None, inserted
 
 
-def commit(db: sqlite3.Connection, home: Path, batch: Batch, cutoff: int, *, admits_raw: Callable[[], bool]) -> str | None:
+def commit(db: sqlite3.Connection, home: Path, batch: Batch, cutoff: int, *, admits_raw: Callable[[], bool]) -> tuple[str | None, int]:
     db.execute('BEGIN IMMEDIATE')
     try:
         if batch.anchor.wall_ns + batch.started_ns < cutoff:
             db.rollback()
-            return 'facts_expired_report' if batch.uncertain is not None else 'facts_expired_record'
+            return ('facts_expired_report' if batch.uncertain is not None else 'facts_expired_record'), 0
         state = liveness(batch.owner, home)
         if state != 'live':
             raise ControlRefused(state)

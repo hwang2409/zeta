@@ -41,9 +41,9 @@ def test_reconcile_only_missing_suffix(operation, committed_before_ack_loss):
     if committed_before_ack_loss:
         commit(db, home, decision)
     report = replace(opening, record=None, uncertain=facts.Uncertain(1, 1, 2))
-    commit(db, home, report)
+    assert commit(db, home, report) == (None, 0 if committed_before_ack_loss else 1)
     changes = db.total_changes
-    commit(db, home, report)
+    assert commit(db, home, report) == (None, 0)
     assert db.total_changes == changes
     terminal = replace(opening, record=facts.Record(2, 3, facts.OperationOutcome(facts.Kind.MODEL, facts.Result.SUCCESS)))
     commit(db, home, terminal)
@@ -63,7 +63,7 @@ def test_expired_report_does_not_recreate_pruned_operation(operation):
     assert projection.prune(db, 101) == 1
     report = replace(opening, record=None, uncertain=facts.Uncertain(1, 2, 3))
     for _ in range(2):
-        assert commit(db, home, report, cutoff=101) == 'facts_expired_report'
+        assert commit(db, home, report, cutoff=101) == ('facts_expired_report', 0)
     assert iter_operations(home, opening.owner) == []
     assert db.execute('SELECT count(*) FROM fact_generations').fetchone()[0] == 0
 
@@ -72,10 +72,10 @@ def test_typed_duplicate_conflict_leaves_committed_record_unchanged(operation):
     home, db, opening = operation
     commit(db, home, opening)
     decision = replace(opening, record=facts.Record(1, 1, facts.DecisionFact(facts.Decision.RETRY)))
-    commit(db, home, decision)
-    assert commit(db, home, decision) is None
+    assert commit(db, home, decision) == (None, 1)
+    assert commit(db, home, decision) == (None, 0)
     conflict = replace(decision, record=facts.Record(1, 1, facts.DecisionFact(facts.Decision.STALL)))
-    assert commit(db, home, conflict) == 'facts_idempotence_conflict'
+    assert commit(db, home, conflict) == ('facts_idempotence_conflict', 0)
     page, = iter_operations(home, opening.owner)
     assert page['records'][1]['scalar']['trigger'] == 'retry'
     assert page['completeness'] == 'telemetry_loss'
@@ -146,14 +146,17 @@ def test_lost_ack_orders_queued_facts_after_receiver_receipt(operation, fault_st
 def test_v9_migration_keeps_observation_sequence_and_starts_with_empty_facts(operation):
     home, db, _ = operation
     with db:
-        for table in ('fact_records', 'fact_operations', 'fact_generations'):
+        for table in (
+            'volume_coverage', 'hourly_content_volume', 'hourly_retained_size',
+            'fact_records', 'fact_operations', 'fact_generations',
+        ):
             db.execute(f'DROP TABLE {table}')
         db.execute('PRAGMA user_version=9')
         db.execute('UPDATE viewer_meta SET committed_sequence=37, schema_version=9')
     path = home / 'telemetry' / 'telemetry.sqlite3'
     for _ in range(2):
         store.open_database(path)
-        assert db.execute('PRAGMA user_version').fetchone()[0] == 10
+        assert db.execute('PRAGMA user_version').fetchone()[0] == store.SCHEMA_VERSION
         assert tuple(db.execute('SELECT schema_version, committed_sequence FROM viewer_meta').fetchone()) == (10, 37)
         for table in ('fact_records', 'fact_operations', 'fact_generations'):
             assert db.execute(f'SELECT count(*) FROM {table}').fetchone()[0] == 0

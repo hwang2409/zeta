@@ -123,7 +123,7 @@ def _pass(stream, spools, begin, chunk, end, expected_size, start, feed, *, gene
             declared = declaration.get('total_wire_bytes')
             if set(declaration) != {'total_wire_bytes'} or type(declared) is not int or declared != offset or declared != expected_size:
                 raise BodyChangedError()
-            return reported
+            return reported, offset
         if kind != chunk:
             raise BodyChangedError()
         actual_seq, actual_offset, data = unpack_chunk_payload(body)
@@ -145,21 +145,21 @@ def _transform(channel, stream, generation, args):
         session = TwoPassTransformSession(ledger=spools, owner_tag=tuple(owner), attempt_id=attempt,
                                           media_type=media_type, receiver_generation=generation,
                                           fault_hook=spools.hook, check_active=spools.check, force_tx_spill=spill)
-        gen = _pass(stream, spools, FrameType.PASS1_BEGIN, FrameType.PASS1_CHUNK, FrameType.PASS1_END,
+        gen, pass1_total = _pass(stream, spools, FrameType.PASS1_BEGIN, FrameType.PASS1_CHUNK, FrameType.PASS1_END,
                     wire_bytes, session.begin_pass1, session.feed_pass1)
         spools.finish_pass("pass1")
-        records = session.end_pass1(wire_bytes)
+        records = session.end_pass1(pass1_total)
         spools.check(force=True)
         spools.phase = None
-        send_json_frame(stream, FrameType.PASS1_READY, {'total_wire_bytes': wire_bytes, 'record_count': records})
+        send_json_frame(stream, FrameType.PASS1_READY, {'total_wire_bytes': pass1_total, 'record_count': records})
         if spools.hook:
             spools.hook('before_pass2_begin', {'attempt_id': attempt})
-        _pass(stream, spools, FrameType.PASS2_BEGIN, FrameType.PASS2_CHUNK, FrameType.PASS2_END,
+        _, pass2_total = _pass(stream, spools, FrameType.PASS2_BEGIN, FrameType.PASS2_CHUNK, FrameType.PASS2_END,
               wire_bytes, session.begin_pass2, session.feed_pass2, generation=gen)
         spools.finish_pass("pass2")
-        finalized = session.end_pass2(wire_bytes)
+        finalized = session.end_pass2(pass2_total)
         return ['complete', finalized.redacted_hash, finalized.canonical_bytes, finalized.compressed_bytes,
-                finalized.redacted_file.file_id, finalized.compressed_file.file_id]
+                finalized.redacted_file.file_id, finalized.compressed_file.file_id, pass2_total]
     except (CaptureCancelledError, EOFError, OSError) as exc:
         return ['failed', 'cancelled' if isinstance(exc, CaptureCancelledError) else 'connection_lost']
     except ProtocolFrameError:

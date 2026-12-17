@@ -50,7 +50,7 @@ def record(home, path, owner, operation, *payloads):
                 owner, operation, facts.Anchor('c' * 32, 1, (), 100, 50), 0,
                 facts.Record(index, index, payload),
             )
-            assert projection.commit(db, home, facts.decode(facts.encode(batch)), 0, admits_raw=lambda: True) is None
+            assert projection.commit(db, home, facts.decode(facts.encode(batch)), 0, admits_raw=lambda: True) == (None, 1)
 
 
 def test_direct_detail_projects_typed_facts_and_never_returns_physical_owner(database):
@@ -221,7 +221,7 @@ def test_detail_error_precedence(tmp_path):
     with closing(sqlite3.connect(path)) as db:
         with pytest.raises(reader.SchemaMismatch):
             read(PARAMS, fits)
-        db.execute('PRAGMA user_version=10')
+        db.execute(f'PRAGMA user_version={store.SCHEMA_VERSION}')
         with pytest.raises(reader.SchemaMismatch):
             read(PARAMS, fits)
         db.execute('CREATE TABLE viewer_meta(schema_version INTEGER)')

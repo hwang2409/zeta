@@ -595,6 +595,7 @@ def _storage(home: Path, live: Mapping[str, Any], connection: sqlite3.Connection
             "cap_state": sample.get("cap_state"),
             "capacity_state": sample.get("capacity_state"),
             "capacity_warning": sample.get("capacity_warning"),
+            "volume_7d": sample.get("volume_7d"),
         }
 
     path = database_path(home)
@@ -615,6 +616,7 @@ def _storage(home: Path, live: Mapping[str, Any], connection: sqlite3.Connection
             "cap_state": CapState.OVER_CAP,
             "capacity_state": None,
             "capacity_warning": CapacityWarning.MEASUREMENT_FAILED,
+            "volume_7d": None if sample is None else sample.get("volume_7d"),
         }
     if not measurement.used_bytes and connection is None and sample is None:
         return None
@@ -635,6 +637,7 @@ def _storage(home: Path, live: Mapping[str, Any], connection: sqlite3.Connection
         "cap_state": cap,
         "capacity_state": None if sample is None else sample.get("capacity_state"),
         "capacity_warning": None if sample is None else sample.get("capacity_warning"),
+        "volume_7d": None if sample is None else sample.get("volume_7d"),
     }
 
 
@@ -677,6 +680,7 @@ def _status(home: Path, endpoint: str | None, live: Mapping[str, Any], connectio
         "oldest_raw_ns": oldest_raw,
         "oldest_rollup_ns": oldest_rollup,
         "over_cap": over_cap,
+        "volume_7d": None if storage is None else storage.get("volume_7d"),
         "health": {**live["health"], "storage": storage},
     }
 

@@ -114,8 +114,8 @@ def running_health(host: str, port: int) -> dict[str, Any] | None:
         response = connection.getresponse()
         if response.status != 200:
             return None
-        body = response.read(16385)
-        value = json.loads(body) if len(body) <= 16384 else None
+        body = response.read(65537)
+        value = json.loads(body) if len(body) <= 65536 else None
     except (OSError, ValueError, AttributeError, http.client.HTTPException):
         return None
     finally:

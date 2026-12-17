@@ -112,19 +112,20 @@ class CaptureWorker:
             if type(op) is not str or (op != 'append' and data):
                 raise BadIPC()
             args = msg[1:]
-            if op == 'complete' and len(args) == 5:
+            if op == 'complete' and len(args) == 6:
                 if cancellation is not None:
                     raise cancellation
-                digest, plain, packed, redacted_key, compressed_key = args
+                digest, plain, packed, redacted_key, compressed_key, wire_total = args
                 redacted = _file(files, redacted_key, 'redacted')
                 compressed = _file(files, compressed_key, 'compressed')
                 if (type(digest) is not str or not re.fullmatch('[a-f0-9]{64}', digest)
+                        or _size(wire_total, MAX_BYTES) != facts.wire_bytes
                         or _size(plain, MAX_BYTES) != redacted.written
                         or _size(packed, MAX_BYTES) != compressed.written
                         or os.fstat(redacted.fd).st_size != plain or os.fstat(compressed.fd).st_size != packed
                         or len(files) != 2):
                     raise BadIPC()
-                return FinalizedContent(digest, plain, packed, redacted, compressed)
+                return FinalizedContent(digest, plain, packed, redacted, compressed), wire_total
             if op == 'failed' and len(args) == 1 and type(args[0]) is str and args[0] in _FAILURES:
                 if cancellation is not None:
                     raise cancellation
