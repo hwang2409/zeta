@@ -1092,9 +1092,10 @@ def _record_copyfile(source, target):
 shutil.copyfile = _record_copyfile
 _real_open = os.open
 _dir_fds = set()
+_sessions_path = pathlib.Path(sys.argv[1]).expanduser().resolve() / "sessions"
 def _record_open(path, flags, *args, **kwargs):
     fd = _real_open(path, flags, *args, **kwargs)
-    if isinstance(path, (str, bytes, pathlib.Path)) and pathlib.Path(path) == parent:
+    if isinstance(path, (str, bytes, pathlib.Path)) and pathlib.Path(path) == _sessions_path:
         _dir_fds.add(fd)
     return fd
 os.open = _record_open
