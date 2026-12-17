@@ -33,6 +33,7 @@ from ..core.session_files import (
     session_directory,
 )
 from ..core.session_metadata import SessionMetadata
+from ..core.session_operation import read_operation
 from ..core.session_publication import (
     SESSION_PUBLICATION_ROOT,
     SessionPublicationInProgressError,
@@ -42,7 +43,7 @@ from ..core.store import ConversationStore
 from ..core.transcript_recovery import RepairTarget, validate_recovery_records
 from ..locking import shape_lock
 from ..session_retention.pin import RETENTION_PIN_FILENAME
-from ..storage_format import WriterLease, open_writer
+from ..storage_format import StorageFeature, WriterLease, feature_enabled, open_writer
 from .errors import RemoteSyncError
 from .memory import (
     MemoryTransferResult,
@@ -115,6 +116,7 @@ class LocalTransport:
                 snapshot, str(manifest["session_id"])
             )
             try:
+                _validate_operation_snapshot(snapshot, installed_ids[0], lease.observed_epoch)
                 with owned_publication_attempt(
                     self.home, lease, installed_ids[0], referenced_ids=referenced_ids,
                 ) as attempt:
@@ -627,9 +629,23 @@ def _map_missing_cwd(snapshot: Path, placeholder: Path) -> None:
         _write_json(snapshot / "transfer.json", updated)
 
 
+def _validate_operation_snapshot(snapshot: Path, session_id: str, epoch: int) -> None:
+    fd = os.open(snapshot, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        _, artifact = read_operation(session_id, fd)
+    finally:
+        os.close(fd)
+    if artifact is not None and (
+        not feature_enabled(epoch, StorageFeature.IDEMPOTENT_NEW_SESSION)
+        or artifact.identity.session_id != session_id or artifact.state != "complete"
+    ):
+        raise RemoteSyncError("incompatible or pending session operation record")
+
+
 def _validate_snapshot(
     snapshot: Path, session_id: str, storage_lease: WriterLease
 ) -> None:
+    _validate_operation_snapshot(snapshot, session_id, storage_lease.observed_epoch)
     manifest = _read_manifest(snapshot)
     if manifest.get("session_id") != session_id:
         raise RemoteSyncError(

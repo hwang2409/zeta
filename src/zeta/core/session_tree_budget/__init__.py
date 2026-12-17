@@ -378,24 +378,30 @@ class SessionTreeBudget:
 
     @contextmanager
     def _locked(self, *, create: bool = False):
-        with open_writer(self._home) as writer, session_directory(
-            writer.home / "sessions", self._root, lifetime=True,
-        ) as (_, fd):
-            if not feature_enabled(writer.observed_epoch, StorageFeature.SESSION_TREE_BUDGET):
-                if self._read(fd) is not None or create:
-                    raise BudgetError("session tree budget requires an advanced storage epoch")
-                yield fd, None
-                return
-            lock_fd = open_session_file(fd, _LOCK, os.O_RDWR | os.O_CREAT)
-            try:
-                fcntl.flock(lock_fd, fcntl.LOCK_EX)
-                locked = os.fstat(lock_fd)
-                current = os.stat(_LOCK, dir_fd=fd, follow_symlinks=False)
-                if locked.st_nlink != 1 or not os.path.samestat(locked, current):
-                    raise BudgetError("session tree budget lock was replaced")
-                yield fd, self._read(fd)
-            finally:
-                os.close(lock_fd)
+        with (
+            open_writer(self._home) as writer,
+            session_directory(writer.home / "sessions", self._root, lifetime=True) as (_, fd),
+            self._locked_fd(writer.observed_epoch, fd, create=create) as ledger,
+        ):
+            yield fd, ledger
+
+    @contextmanager
+    def _locked_fd(self, epoch: int, fd: int, *, create: bool):
+        if not feature_enabled(epoch, StorageFeature.SESSION_TREE_BUDGET):
+            if self._read(fd) is not None or create:
+                raise BudgetError("session tree budget requires an advanced storage epoch")
+            yield None
+            return
+        lock_fd = open_session_file(fd, _LOCK, os.O_RDWR | os.O_CREAT)
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX)
+            locked = os.fstat(lock_fd)
+            current = os.stat(_LOCK, dir_fd=fd, follow_symlinks=False)
+            if locked.st_nlink != 1 or not os.path.samestat(locked, current):
+                raise BudgetError("session tree budget lock was replaced")
+            yield self._read(fd)
+        finally:
+            os.close(lock_fd)
 
     def _transact[T](
         self, operation: Callable[[int, _Ledger | None], T], *, create: bool = False,
@@ -428,8 +434,14 @@ class SessionTreeBudget:
                     self.on_update(projection(result[0]))
             return result[0]
 
-    async def create(self, limits: BudgetLimits) -> BudgetSnapshot:
-        def create(fd: int, ledger: _Ledger | None) -> BudgetSnapshot:
+    def _initialize(
+        self, limits: BudgetLimits | None, *, pinned: tuple[int, int] | None = None,
+    ) -> BudgetSnapshot | None:
+        def initialize(fd: int, ledger: _Ledger | None) -> BudgetSnapshot | None:
+            if limits is None:
+                if ledger is not None:
+                    raise BudgetConflict(BudgetLimits.from_counters(BudgetCounters(**ledger.limits)))
+                return None
             requested = asdict(limits._counters())
             if ledger is not None:
                 current = BudgetLimits.from_counters(BudgetCounters(**ledger.limits))
@@ -441,7 +453,16 @@ class SessionTreeBudget:
                 self._publish(fd, ledger)
             return ledger.snapshot()
 
-        return await run_must_complete_thread_call(lambda: self._transact(create, create=True))
+        if pinned is not None:
+            epoch, fd = pinned
+            with self._locked_fd(epoch, fd, create=limits is not None) as ledger:
+                return initialize(fd, ledger)
+        return self._transact(initialize, create=limits is not None)
+
+    async def create(self, limits: BudgetLimits) -> BudgetSnapshot:
+        snapshot = await run_must_complete_thread_call(lambda: self._initialize(limits))
+        assert snapshot is not None
+        return snapshot
 
     async def snapshot(self) -> BudgetSnapshot | None:
         return await run_must_complete_thread_call(lambda: self._transact(

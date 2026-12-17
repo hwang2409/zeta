@@ -262,7 +262,7 @@ async def test_decisions_tick_clears_after_resolve_attention(tmp_path: Path) -> 
     fork_id = await asyncio.to_thread(
         lambda: create_discussion_fork(tmp_path, current.store.session_id, record.id)
     )
-    fork = manager.open(fork_id)
+    fork = (await asyncio.to_thread(manager.open, fork_id))
     registry = ToolRegistry(
         tmp_path,
         session_store=fork.store,

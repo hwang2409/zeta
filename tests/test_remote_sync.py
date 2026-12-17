@@ -3535,10 +3535,23 @@ def test_ssh_pending_operation_is_typed_and_does_not_mutate_source(tmp_path, mon
 
     _install_ssh_shim(tmp_path, monkeypatch)
     source = tmp_path / "source"
-    ident = _ssh_session(source)
+    from zeta.core.session_operation import (
+        InitialSessionSettings,
+        OperationArtifact,
+        OperationIdentity,
+    )
+
+    identity = OperationIdentity.from_wire("test-pending", {})
+    ident = identity.session_id
+    manager = SessionManager(source)
+    opened = manager.create(provider="claude", model="haiku", cwd=tmp_path, _session_id=ident)
+    opened.store.close()
     payload = source / "sessions" / ident
     artifact = payload / "new-session-operation.json"
-    artifact.write_text(json.dumps({"version": 1, "initial_settings_state": "pending"}))
+    artifact.write_bytes(OperationArtifact(
+        identity, InitialSessionSettings("claude", "haiku", str(tmp_path), "ask"), "pending",
+    ).encode())
+    artifact.chmod(0o600)
     before = {path.name: path.read_bytes() for path in payload.iterdir() if path.is_file()}
     destination = tmp_path / "staged"
     with pytest.raises(RemoteSessionPendingError) as caught:
@@ -3616,3 +3629,62 @@ def test_source_holds_stripe_through_copy_or_stream(tmp_path, monkeypatch, kind)
     before = (manager.sessions_dir / ident / "meta.json").read_bytes()
     manager.delete(ident)
     assert (destination / "meta.json").read_bytes() == before
+
+
+@pytest.mark.platform
+@pytest.mark.parametrize("kind", ["local", "ssh"])
+def test_operation_remote_replacement_never_reuses_old_generation(tmp_path, monkeypatch, kind):
+    import asyncio
+
+    from zeta.core.session_operation import (
+        InitialSessionSettings,
+        SessionOperationCollisionError,
+    )
+
+    source, remote = tmp_path / "source", tmp_path / "remote"
+    manager = SessionManager(source)
+    target = SessionManager(remote)
+    if kind == "ssh":
+        _install_ssh_shim(tmp_path, monkeypatch)
+        transport = SshTransport("fake", str(remote))
+    else:
+        transport = LocalTransport(remote)
+
+    def prepare():
+        return InitialSessionSettings("claude", "haiku", str(tmp_path), "ask")
+
+    def fail():
+        pytest.fail("retry consulted preparation")
+
+    created = asyncio.run(manager.create_or_recover_operation("remote-aba", {}, prepare=prepare))
+    ident = created.generation.session_id
+    try:
+        push_session(source, transport, session_id=ident)
+    finally:
+        created.close()
+    opened = asyncio.run(target.create_or_recover_operation("remote-aba", {}, prepare=fail))
+    try:
+        old_token = opened.generation
+        assert opened.duplicate
+        exported = tmp_path / "exported"
+        transport.fetch_session(ident, exported)
+        assert (exported / "new-session-operation.json").is_file()
+        with pytest.raises(RemoteSyncError, match="active|in use"):
+            push_session(source, transport, session_id=ident, force=True)
+    finally:
+        opened.close()
+    push_session(source, transport, session_id=ident, force=True)
+    reopened = asyncio.run(target.create_or_recover_operation(
+        "remote-aba", {}, prepare=fail, resident=opened.opened,
+    ))
+    try:
+        assert reopened.generation.directory != old_token.directory
+        assert reopened.generation.artifact[:2] != old_token.artifact[:2]
+    finally:
+        reopened.close()
+    manager.delete(ident)
+    ordinary = manager.create(provider="claude", model="haiku", cwd=tmp_path, _session_id=ident)
+    ordinary.store.close()
+    push_session(source, transport, session_id=ident, force=True)
+    with pytest.raises(SessionOperationCollisionError):
+        asyncio.run(target.create_or_recover_operation("remote-aba", {}, prepare=fail))

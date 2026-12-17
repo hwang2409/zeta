@@ -3595,7 +3595,7 @@ async def test_resume_replays_historical_agent_wait_call_with_scripted_backend(
 
     session_id = opened.store.session_id
     opened.store.close()
-    resumed = manager.open(session_id)
+    resumed = (await asyncio.to_thread(manager.open, session_id))
     backend = FakeBackend([ScriptedTurn(content=[TextContent("resumed")])])
     loop = AgentLoop(backend, resumed.store, skill_catalog=SkillCatalog.empty())
     [event async for event in loop.run_turn("continue", origin=MessageOrigin.USER)]
@@ -3617,7 +3617,7 @@ async def test_resume_replays_the_same_context_branch(tmp_path: Path) -> None:
     expected = await ContextAssembler(opened.store).assemble()
     session_id = opened.store.session_id
     opened.store.close()
-    resumed = manager.open(session_id)
+    resumed = (await asyncio.to_thread(manager.open, session_id))
     actual = await ContextAssembler(resumed.store).assemble()
 
     assert actual == expected

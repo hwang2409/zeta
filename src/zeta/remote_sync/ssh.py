@@ -17,7 +17,7 @@ from typing import BinaryIO
 from urllib.parse import unquote, urlparse
 
 from .. import memory_migration_plan, project_schema, storage_format
-from ..core import session_publication
+from ..core import session_operation, session_publication
 from ..core.process_env import subprocess_env
 from ..core.session_files import (
     GENERATION_DOMAIN,
@@ -401,33 +401,38 @@ def _session_paths(root):
 '''
 )
 
-_SESSION_FETCH_SCRIPT = _SESSION_REFERENCE_GATE + _REMOTE_PUBLICATION + r'''
+_REMOTE_OPERATION = (
+    f"\nOPERATION_FILE = {session_operation.OPERATION_FILE!r}\n"
+    f"MAX_NEW_SESSION_OPERATION_ARTIFACT_BYTES = {session_operation.MAX_NEW_SESSION_OPERATION_ARTIFACT_BYTES}\n"
+    f"_OPERATION_EPOCH = {FEATURE_EPOCHS[StorageFeature.IDEMPOTENT_NEW_SESSION]}\n"
+    + "".join(f"{name} = frozenset({sorted(getattr(session_operation, name))!r})\n"
+              for name in ("_ARTIFACT_KEYS", "_SETTINGS_KEYS", "_BUDGET_KEYS"))
+    + "\n".join(inspect.getsource(fn) for fn in (
+        session_operation._canonical, session_operation._decode_operation, session_operation._read_operation,
+    ))
+    + r'''
+def _check_operation(home, ident, fd, *, exporting=False):
+    try:
+        observed = _read_operation(fd)
+    except (OSError, ValueError, RecursionError):
+        _reject("invalid or unsafe session operation record")
+    if observed is None:
+        return None
+    artifact, info, data = observed
+    if _writer_epoch(home) < _OPERATION_EPOCH or artifact["operation_digest"][:32] != ident:
+        _reject("incompatible session operation record")
+    if artifact["initial_settings_state"] != "complete":
+        if exporting:
+            sys.exit(55)
+        _reject("cannot install a pending session operation")
+    return info.st_dev, info.st_ino, hashlib.sha256(data).digest()
+'''
+)
+
+_SESSION_FETCH_SCRIPT = _SESSION_REFERENCE_GATE + _REMOTE_PUBLICATION + _REMOTE_OPERATION + r'''
 import tarfile
 home = pathlib.Path(sys.argv[1]).expanduser().resolve()
 ident = sys.argv[2]
-
-
-def _check_operation_export(fd):
-    # Recognize pending for the transfer error seam, not as exportable state.
-    # Full artifact validation and compatible-open finalization land later.
-    try:
-        artifact = os.open("new-session-operation.json", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
-    except FileNotFoundError:
-        return
-    with os.fdopen(artifact, "rb") as stream:
-        info = os.fstat(stream.fileno())
-        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > 1064960:
-            _reject("unsafe session operation state")
-        try:
-            data = stream.read(1064961)
-            if len(data) > 1064960: _reject("oversized session operation state")
-            artifact = json.loads(data)
-        except (ValueError, RecursionError):
-            _reject("invalid session operation state")
-    if (type(artifact) is dict and type(artifact.get("version")) is int
-            and artifact["version"] == 1 and artifact.get("initial_settings_state") == "pending"):
-        sys.exit(55)
-    _reject("session operation state is not exportable by this version")
 
 
 with _publication(home, ident, exporting=True), ExitStack() as held:
@@ -448,7 +453,8 @@ with _publication(home, ident, exporting=True), ExitStack() as held:
                 or not os.path.samestat(info, root.lstat())): sys.exit(56)
     root = home / "sessions" / ident
     prove_generation()
-    _check_operation_export(fd)
+    operation = _check_operation(home, ident, fd, exporting=True)
+    if operation is not None: os.fsync(fd)
     locks = [root / ".lock", *(path for path in _session_paths(root) if path.name == ".lock" and path.parent != root)]
     for path in locks:
         try: lock = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
@@ -468,6 +474,7 @@ with _publication(home, ident, exporting=True), ExitStack() as held:
                 archive.add(path, arcname=str(pathlib.Path("payload") / relative), recursive=False)
             else: _reject(f"{path.relative_to(home)}: not a file or directory")
         prove_generation()
+        if _check_operation(home, ident, fd, exporting=True) != operation: sys.exit(56)
     sys.stdout.buffer.flush()
 '''
 
@@ -531,6 +538,9 @@ with tempfile.TemporaryDirectory(prefix=f".{ident}.incoming-", dir=parent) as te
                 try: os.utime(target, (member.mtime, member.mtime))
                 except (OverflowError, ValueError): _reject(f"archive member {member.name}: invalid mtime")
             else: _reject(f"archive member {member.name}: not a file or directory")
+    staged_fd = os.open(staging, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try: _check_operation(home, ident, staged_fd)
+    finally: os.close(staged_fd)
     manifest = json.loads((staging / "transfer.json").read_text())
     resume_cwd = pathlib.Path(manifest.get("resume_cwd", ""))
     expected_cwd = home / "remote-workspaces" / ident
@@ -583,7 +593,7 @@ with tempfile.TemporaryDirectory(prefix=f".{ident}.incoming-", dir=parent) as te
 '''
 
 
-_SESSION_INSTALL_SCRIPT = _SESSION_REFERENCE_GATE + _REMOTE_PUBLICATION + _SESSION_INSTALL_BODY
+_SESSION_INSTALL_SCRIPT = _SESSION_REFERENCE_GATE + _REMOTE_PUBLICATION + _REMOTE_OPERATION + _SESSION_INSTALL_BODY
 
 
 _PROJECT_INSTALL_WRAPPER = r"""

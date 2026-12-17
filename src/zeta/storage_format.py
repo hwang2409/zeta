@@ -27,7 +27,7 @@ from ._unix_permissions import make_private_directory
 from .locking import format_lock, open_created, shape_lock
 
 # Additive development epoch on feature/serve-multichannel. Collapse at the main port.
-WRITER_EPOCH: Final = 23
+WRITER_EPOCH: Final = 24
 P06_FEATURE_EPOCH: Final = 6
 CHILD_QUESTION_STATES: Final = frozenset({"pending", "answered", "withdrawn"})
 
@@ -56,6 +56,7 @@ class StorageFeature(StrEnum):
     STAGED_NOTIFICATION_CONTEXT = "staged_notification_context"
     NOTIFICATION_CONTEXT_TERMINAL_ASSOCIATION = "notification_context_terminal_association"
     NOTIFICATION_CONTEXT = "notification_context"
+    IDEMPOTENT_NEW_SESSION = "idempotent_new_session"
     GOOGLE_ACCOUNT = "google_account"  # stored google entries stay readable; no writer
 
 
@@ -79,6 +80,7 @@ FEATURE_EPOCHS: Final[dict[StorageFeature, int]] = {
     StorageFeature.NOTIFICATION_CONTEXT: 21,
     StorageFeature.STAGED_NOTIFICATION_CONTEXT: 22,
     StorageFeature.NOTIFICATION_CONTEXT_TERMINAL_ASSOCIATION: 23,
+    StorageFeature.IDEMPOTENT_NEW_SESSION: 24,
     StorageFeature.DELIVERY_TOOL_POLICY_CHILD: 19,  # child resume lower bound and non-replayable approvals
     StorageFeature.CHILD_QUESTION_HOLD: 13,
     StorageFeature.PROVIDER_RECOVERY: 13,
@@ -185,6 +187,10 @@ ACCEPTED_KEY_SETS: Final[dict[str, frozenset[str]]] = {
     "hook_record": frozenset({"event", "command", "timeout_seconds", "tools", "on_error"}),
     "notification_context_registered": frozenset({
         "version", "work", "correlation_key", "context", "ttl_seconds", "registered_at", "expires_at", "terminal_source",
+    }),
+    "zeta.new_session_operation_v1": frozenset({
+        "version", "operation_digest", "request_identity_digest", "initial_settings",
+        "initial_settings_state",
     }),
     "zeta.notification_context_v1": frozenset({"version", "matches"}),
     "notification_context_match": frozenset({

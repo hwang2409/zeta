@@ -222,18 +222,27 @@ async def acquire_owned_publication_attempt(
 
 async def run_owned_publication_transaction[T](
     home: Path, lease: WriterLease, session_id: str, *,
-    body: Callable[[OwnedPublicationAttempt], T], **kwargs,
+    body: Callable[[OwnedPublicationAttempt], T],
+    close_on_cancel: Callable[[T], None] | None = None, **kwargs,
 ) -> T:
     owner = await acquire_owned_publication_attempt(home, lease, session_id, **kwargs)
 
+    results: list[T] = []
+
     def transaction() -> T:
         with owner:
-            return body(owner)
+            result = body(owner)
+            results.append(result)
+            return result
 
     # run_must_complete submits synchronously before its first suspension, then
     # reaps the worker even on repeated cancellation. If submission fails the
     # local finally still owns the close.
     try:
         return await run_must_complete_thread_call(transaction)
+    except asyncio.CancelledError:
+        if results and close_on_cancel is not None:
+            await run_must_complete_thread_call(lambda: close_on_cancel(results[0]))
+        raise
     finally:
         owner.close()

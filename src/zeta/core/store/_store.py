@@ -9,7 +9,7 @@ import threading
 import uuid
 import weakref
 from collections.abc import Callable, Iterable, Mapping
-from contextlib import AbstractContextManager, ExitStack
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Any
 
@@ -146,7 +146,7 @@ class ConversationStore(
         _resident: weakref.ref[ConversationStore] | None = None,
         _repair_explicit: bool = False,
         _repair_target: RepairTarget | None = None,
-        _initialization_authority: AbstractContextManager[object] | None = None,
+        _expected_directory: os.stat_result | None = None,
         _initialization_execution_ranked: bool = True,
         _on_initialized: Callable[[ConversationStore], None] | None = None,
         _history_index: HistoryIndex | None = None,
@@ -260,6 +260,12 @@ class ConversationStore(
                 _, self.directory_fd = lease.enter_context(
                     session_directory(self.root_dir, self.session_id, lifetime=True)
                 )
+                if _expected_directory is not None and not os.path.samestat(
+                    _expected_directory, os.fstat(self.directory_fd),
+                ):
+                    from ..session_operation import SessionGenerationChangedError
+
+                    raise SessionGenerationChangedError("session directory changed before open")
                 self._resident_rows.bind_source(
                     self.directory_fd,
                     None,
@@ -301,7 +307,6 @@ class ConversationStore(
                     with self._append_lock(
                         deadline=_lock_deadline,
                         rank_execution=_initialization_execution_ranked,
-                        nested_authority=_initialization_authority,
                         after_shape=(
                             None
                             if _on_initialized is None
