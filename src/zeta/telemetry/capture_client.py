@@ -90,13 +90,10 @@ class _ClientCancelled(RuntimeError):
 
 
 class FinalBodyLease(Protocol):
-    """Immutable, rewindable reference to the exact final transport body."""
+    """Immutable reference to the exact final transport body."""
 
     @property
     def total_bytes(self) -> int: ...
-
-    @property
-    def generation(self) -> int: ...
 
     @property
     def released(self) -> bool: ...
@@ -109,11 +106,10 @@ class FinalBodyLease(Protocol):
 class BytesBodyRef:
     """Zero-copy immutable body lease over an existing ``bytes``/``memoryview`` object."""
 
-    __slots__ = ("_generation", "_lock", "_released", "_view", "read_calls", "read_passes", "total_bytes_read")
+    __slots__ = ("_lock", "_released", "_view", "read_calls", "read_passes", "total_bytes_read")
 
-    def __init__(self, body: bytes | memoryview, *, generation: int = 1) -> None:
+    def __init__(self, body: bytes | memoryview) -> None:
         self._view: memoryview | None = memoryview(body)
-        self._generation = generation
         self._lock = threading.Lock()
         self._released = False
         self.read_passes = 0
@@ -124,10 +120,6 @@ class BytesBodyRef:
     def total_bytes(self) -> int:
         with self._lock:
             return 0 if (self._released or self._view is None) else len(self._view)
-
-    @property
-    def generation(self) -> int:
-        return self._generation
 
     @property
     def released(self) -> bool:
@@ -627,7 +619,7 @@ def start_capture(
     connect_timeout: float = 2.0,
     io_timeout: float = 30.0,
 ) -> CaptureHandle:
-    """Start a non-blocking two-pass capture over ``capture-v2.sock`` using ``body_ref``."""
+    """Start a non-blocking one-upload capture over ``capture-v2.sock`` using ``body_ref``."""
     if not attempt_id or len(attempt_id) > 128 or not attempt_id.isascii():
         body_ref.release()
         raise ValueError("invalid attempt_id")
