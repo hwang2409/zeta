@@ -406,7 +406,8 @@ def _project_ordinary_receipt(
     projected = _notification_message(priority)
     if updates and prepared_at is not None:
         projected = _append_update_digest(projected, updates, prepared_at)
-    return selected, _with_notification_receipt(projected, selected)
+    receipt = _with_notification_receipt(projected, selected)
+    return selected, _reproject_legacy_turn_context(receipt, batch.message)
 
 
 def _reuse_priority_delivery(
@@ -421,10 +422,25 @@ def _reuse_priority_delivery(
         selected = [pending_by_id[item] for item in batch.notification_ids if item in pending_by_id]
         if not selected:
             continue
-        projected = _notification_message(selected)
+        projected = _reproject_legacy_turn_context(_notification_message(selected), batch.message)
         if _notification_fits(projected, budget, token_counter):
             return selected, projected, True
     return None
+
+
+def _reproject_legacy_turn_context(projected: Message, persisted: Message) -> Message:
+    """Carry opaque epoch-15 turn context when rebuilding an unfinished receipt."""
+    if persisted.metadata.get("turn_context") is not True:
+        return projected
+    text = "\n".join(block.text for block in persisted.content if isinstance(block, TextContent))
+    prefix, separator, _ = text.partition(_NOTIFICATION_NOTICE_PREFIX)
+    if separator and prefix:
+        projected = replace(projected, content=[TextContent(prefix + projected.content[0].text)])
+    return replace(
+        projected,
+        metadata={**persisted.metadata, **projected.metadata},
+        tool_result=persisted.tool_result,
+    )
 
 
 def _select_with_context(
