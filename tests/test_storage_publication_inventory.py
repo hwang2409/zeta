@@ -8,6 +8,7 @@ from pathlib import Path
 _DURABILITY_CALLBACKS = {
     ("core/session.py", "create", "atomic_publish_file"),  # private operation staging
     ("core/session_operation/transaction.py", "finalize", "atomic_publish_file"),  # under stripe and generation pin
+    # Both ledger versions publish through this root-scoped, epoch-gated flock.
     ("core/session_tree_budget/__init__.py", "_publish", "atomic_publish_file"),
     ("core/transcript_recovery/__init__.py", "_abandon_recovery", "write_json_file"),
     ("core/transcript_recovery/__init__.py", "reconcile_pending", "write_json_file"),
