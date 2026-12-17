@@ -3536,12 +3536,21 @@ def _capture_loss(env: _CaptureEnv) -> dict[str, object]:
 
 
 def _wait_terminals(env: _CaptureEnv, count: int) -> None:
-    """Wait, bounded, until ``count`` request captures have a durable terminal; the caller asserts which."""
-    deadline = time.monotonic() + hang_guard()
-    while time.monotonic() < deadline:
+    """Wait until ``count`` request captures have a durable terminal; the caller asserts which.
+
+    The receiver transforms one job at a time, so the hang guard covers the
+    wait for the next terminal, not the whole queue.
+    """
+    seen, deadline = -1, 0.0
+    while True:
         with closing(sqlite3.connect(database_path(env.home))) as db:
-            if db.execute("SELECT COUNT(*) FROM capture_terminals").fetchone()[0] >= count:
-                return
+            done = db.execute("SELECT COUNT(*) FROM capture_terminals").fetchone()[0]
+        if done >= count:
+            return
+        if done != seen:
+            seen, deadline = done, time.monotonic() + hang_guard()
+        elif time.monotonic() >= deadline:
+            raise AssertionError(f"no new capture terminal after {done} of {count}: {_capture_loss(env)!r}")
         # test-contract: latency a durable row written by the receiver has no client readiness event, so poll
         time.sleep(0.02)
 
