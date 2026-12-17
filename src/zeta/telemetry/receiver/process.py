@@ -104,7 +104,7 @@ def _serve(listener: socket.socket, directory: Path, home_id: str, idle_seconds:
     idle = IdleTimer(idle_seconds)
     host, port = listener.getsockname()
     authority = f"{host}:{port}"
-    app = create_app(directory, home_id, idle, authority=authority, capture_factory=lambda writer: CaptureServer(directory, writer))
+    app = create_app(directory, home_id, idle, authority=authority, capture_factory=lambda writer: CaptureServer(directory, writer, touch_idle=idle.touch))
     print(f"zeta otel receiver: http://{authority}/v1/traces", flush=True)  # the listener already accepts into its backlog
     server = IdleExitServer(uvicorn.Config(app, log_level="warning", access_log=False, lifespan="on"), idle)
     server.run(sockets=[listener])

@@ -18,6 +18,7 @@ import stat
 import threading
 import time
 from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -109,11 +110,14 @@ class CaptureAdmission:
 
     A grant holds its upload credits from ADMIT until the cut (``own``), and its
     count and reservation until the job's terminal state (``release``).
+    While any grant is held, the receiver must not idle-exit: each admit and each
+    sweep tick with a held grant calls ``touch_idle``.
     """
 
-    def __init__(self, cond: threading.Condition, capacity: Any) -> None:
+    def __init__(self, cond: threading.Condition, capacity: Any, touch_idle: Callable[[], None]) -> None:
         self._cond = cond
         self._capacity = capacity
+        self._touch_idle = touch_idle
         self.credits = self.credits_high_water = 0
         self.admitted = 0
         self.reserved = self.reserved_high_water = 0
@@ -161,7 +165,13 @@ class CaptureAdmission:
             self.reserved_high_water = max(self.reserved_high_water, self.reserved)
             # Set under the lock, so a shutdown snapshot sees every admission.
             record.grant = _Grant(charge)
+            self._touch_idle()
             return record.grant
+
+    def touch_idle_if_held(self) -> None:
+        with self._cond:
+            if self.admitted:
+                self._touch_idle()
 
     def own_locked(self, grant: _Grant) -> None:
         """The cut: the upload is done, so its credits return. Caller holds the lock."""
@@ -303,6 +313,7 @@ class CaptureServer:
         force_tx_spill: bool = False,
         owner_sweep_interval: float = content.SWEEP_INTERVAL_SECONDS,
         worker_failed_after: float = WORKER_FAILED_SECONDS,
+        touch_idle: Callable[[], None] = lambda: None,
     ) -> None:
         self._directory = directory
         self._home = home or directory.parent
@@ -329,7 +340,7 @@ class CaptureServer:
         self._restart_at = 0.0
         self._output_receipts = threading.BoundedSemaphore(4)
         self._output_admission = threading.BoundedSemaphore(1)
-        self._admission = CaptureAdmission(self._ingress, writer.capacity)
+        self._admission = CaptureAdmission(self._ingress, writer.capacity, touch_idle)
         # ready | restarting | failed; queued jobs wait while a replacement starts.
         self._worker_state = "ready"
         self._worker_down_since = 0.0
@@ -474,6 +485,7 @@ class CaptureServer:
                 now = time.monotonic()
                 if now >= next_sweep:
                     self._sweep_active_owners()
+                    self._admission.touch_idle_if_held()
                     next_sweep = now + self._owner_sweep_interval
                 for key, _ in selector.select(min(0.25, max(0, next_sweep - now))):
                     if key.data == "wake":
