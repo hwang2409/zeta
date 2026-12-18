@@ -21,17 +21,20 @@ import zeta.tui.slash_handlers as tui_slash_handlers
 from tests.support.branch_reads import branch_entries, branch_messages
 from tests.support.credentials import named_account_credentials
 from tests.support.fake_backend import FakeBackend, ScriptedTurn
+from tests.support.owned import await_or_fail
 from zeta.accounts import (
     AccountId,
     AccountStore,
     AccountUsage,
     SessionAccountContext,
 )
+from zeta.accounts.availability import AccountDisplay
 from zeta.accounts.exhaustion import (
     SubscriptionLimit,
     classify_subscription_limit,
-    recovery_alternatives,
 )
+from zeta.accounts.home import AccountHome
+from zeta.accounts.status import recovery_alternatives
 from zeta.accounts.usage import (
     UsageSnapshot,
     UsageState,
@@ -184,28 +187,32 @@ def test_limit_marks_account_known_exhausted_until_reset(tmp_path: Path) -> None
     assert not persisted.known_exhausted(NOW + timedelta(hours=1, seconds=1))
 
 
+def _displays(*states: tuple[AccountId, UsageState]) -> list[AccountDisplay]:
+    return [AccountDisplay(account, account.name, usage=state) for account, state in states]
+
+
 def test_offers_switch_only_with_exactly_one_fresh_unexhausted_alternative() -> None:
     a, b, c = AccountId("codex", "a"), AccountId("codex", "b"), AccountId("codex", "c")
-    assert recovery_alternatives(a, {a: _state(100), b: _state(20)}, NOW) == (b,)
-    assert recovery_alternatives(a, {a: _state(100)}, NOW) == ()
+    assert recovery_alternatives(a, _displays((a, _state(100)), (b, _state(20))), NOW) == (b,)
+    assert recovery_alternatives(a, _displays((a, _state(100))), NOW) == ()
     assert (
-        recovery_alternatives(a, {a: _state(100), b: _state(20), c: _state(30)}, NOW)
+        recovery_alternatives(a, _displays((a, _state(100)), (b, _state(20)), (c, _state(30))), NOW)
         == ()
     )
     assert (
         recovery_alternatives(
-            a, {a: _state(100), b: _state(20, age=timedelta(minutes=16))}, NOW
+            a, _displays((a, _state(100)), (b, _state(20, age=timedelta(minutes=16)))), NOW
         )
         == ()
     )
-    assert recovery_alternatives(a, {a: _state(100), b: _state(100)}, NOW) == ()
+    assert recovery_alternatives(a, _displays((a, _state(100)), (b, _state(100))), NOW) == ()
 
 
 def test_switch_never_replays_failed_request() -> None:
     # Recovery returns a selection only; the caller must wait for new user input.
     other = AccountId("codex", "other")
     assert recovery_alternatives(
-        ACCOUNT, {ACCOUNT: _state(100), other: _state(1)}, NOW
+        ACCOUNT, _displays((ACCOUNT, _state(100)), (other, _state(1))), NOW
     ) == (other,)
 
 
@@ -1347,3 +1354,158 @@ def test_account_resolve_at_receiver(tmp_path, selection):
                 assert versions == {'provider': account.provider, 'account': canonicalize(str(account)).hash.removeprefix('v2:')}
         finally:
             manager._release_storage_lease()
+
+
+# ZETA-538: one provider login under two names shares one usage limit, and a
+# plan-window poll cannot show that spent extra usage is back.
+DUP_EMAIL = "same.person@example.test"
+DUP_WORKSPACE = "Same Org"
+
+
+def _identity_home(
+    tmp_path: Path, accounts: dict[str, tuple[str, str] | None]
+) -> tuple[Path, AccountHome]:
+    """Named anthropic logins with ``(email, workspace)`` in oauth.json, and one shared runtime."""
+    tmp_path.mkdir(mode=0o700, exist_ok=True)
+    home = tmp_path / "home"
+    advance(home, expected_epoch=0)
+    for name, identity in accounts.items():
+        email, workspace = identity or (None, None)
+        named_account_credentials(home, "anthropic", name).save(
+            OAuthTokens(f"token-{name}", "refresh", 4_000_000_000, email, workspace)
+        )
+    return home, AccountHome(AccountStore(home))
+
+
+def _seed_fresh(store: AccountStore, name: str, percent: float) -> None:
+    """A usage poll that just returned ``percent``: it replaces any earlier snapshot."""
+    now = datetime.now(UTC)
+    window = UsageWindow("five_hour", percent, 300, now + timedelta(hours=5))
+    record_usage_snapshot(
+        store, AccountId("anthropic", name), UsageSnapshot(now, "usage_endpoint", (window,)), now
+    )
+
+
+def _pinned(
+    home: Path, runtime: AccountHome, tmp_path: Path, name: str
+) -> tuple[SessionAccountContext, object]:
+    """A root session pinned to ``anthropic:<name>`` on the shared runtime store."""
+    runtime.store.set_default(AccountId("anthropic", name))
+    manager = SessionManager(home)
+    opened = manager.create(provider="anthropic", model="claude-opus-5-5", cwd=tmp_path)
+    context = SessionAccountContext.load(home, manager, opened.metadata, account_runtime=runtime)
+    assert context.resolve("claude") == AccountId("anthropic", name)
+    return context, opened
+
+
+def _reject_extra_usage(context: SessionAccountContext) -> dict[str, object]:
+    """The real limit path for an extra-usage 400 on the context's pinned account."""
+    from tests.test_anthropic_exhaustion import EXTRA_USAGE_400, _error
+
+    event = context._subscription_limit_event(_error(EXTRA_USAGE_400))
+    assert event is not None
+    return event
+
+
+def test_alternatives_exclude_same_identity_account(tmp_path: Path) -> None:
+    same = (DUP_EMAIL, DUP_WORKSPACE)
+    home, runtime = _identity_home(
+        tmp_path, {"default": same, "default2": same, "other": ("other@example.test", "Other Org")}
+    )
+    for name in ("default", "default2", "other"):
+        _seed_fresh(runtime.store, name, 10.0)
+    context, opened = _pinned(home, runtime, tmp_path, "default2")
+    try:
+        event = _reject_extra_usage(context)
+        assert event["alternative"] == "anthropic:other", (
+            "anthropic:default signs in to the same provider account, so it fails the same way"
+        )
+        assert event["action"] == "switch"
+    finally:
+        opened.store.close()
+
+
+def test_same_identity_account_alone_is_no_alternative(tmp_path: Path) -> None:
+    same = (DUP_EMAIL, DUP_WORKSPACE)
+    home, runtime = _identity_home(tmp_path / "alone", {"default": same, "default2": same})
+    for name in ("default", "default2"):
+        _seed_fresh(runtime.store, name, 10.0)
+    context, opened = _pinned(home, runtime, tmp_path, "default2")
+    try:
+        event = _reject_extra_usage(context)
+        assert (event["action"], event["alternative"]) == ("accounts", None)
+    finally:
+        opened.store.close()
+
+
+def test_extra_usage_rejected_account_is_not_suggested_until_a_success(tmp_path: Path) -> None:
+    home, runtime = _identity_home(
+        tmp_path, {"default": ("a@example.test", "A Org"), "x": ("x@example.test", "X Org")}
+    )
+    first, first_opened = _pinned(home, runtime, tmp_path, "default")
+    second, second_opened = _pinned(home, runtime, tmp_path, "x")
+    try:
+        _reject_extra_usage(first)
+        # the 5-minute probe snapshot is gone: a plan-window poll says 49%
+        _seed_fresh(runtime.store, "default", 49.0)
+        assert not read_usage(runtime.store, AccountId("anthropic", "default")).known_exhausted()
+        event = _reject_extra_usage(second)
+        assert (event["action"], event["alternative"]) == ("accounts", None), (
+            "a plan-window poll cannot show that extra usage is back"
+        )
+        first.clear_limit_hold(AccountId("anthropic", "default"))
+        _seed_fresh(runtime.store, "default", 49.0)
+        event = _reject_extra_usage(second)
+        assert (event["action"], event["alternative"]) == ("switch", "anthropic:default")
+    finally:
+        first_opened.store.close()
+        second_opened.store.close()
+
+
+@pytest.mark.asyncio
+async def test_successful_completion_clears_extra_usage_rejection(tmp_path: Path) -> None:
+    from tests.test_anthropic import SSE
+    from tests.test_rate_limit_hold import _collect
+    from zeta.providers.anthropic import AnthropicBackend
+
+    home, runtime = await asyncio.to_thread(
+        _identity_home, tmp_path, {"default": ("a@example.test", "A Org"), "x": ("x@example.test", "X Org")}
+    )
+    first, first_opened = await asyncio.to_thread(_pinned, home, runtime, tmp_path, "default")
+    second, second_opened = await asyncio.to_thread(_pinned, home, runtime, tmp_path, "x")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200, headers={"content-type": "text/event-stream"}, text=SSE, request=request
+        )
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    backend = AnthropicBackend(
+        client=client,
+        token_store=named_account_credentials(home, "anthropic", "default"),
+        base_url="https://test.invalid/v1/messages",
+    )
+    loop = AgentLoop(backend, first_opened.store, skill_catalog=SkillCatalog.empty())
+    loop.manager = first.manager
+    loop.session_metadata = first.metadata
+    loop.account_context = first
+    try:
+        await asyncio.to_thread(_reject_extra_usage, first)
+        await asyncio.to_thread(_seed_fresh, runtime.store, "default", 49.0)
+        event = await asyncio.to_thread(_reject_extra_usage, second)
+        assert event["alternative"] is None, "rejected for extra usage and no success since"
+
+        events = await await_or_fail(
+            _collect(loop.run_turn("hello", origin=MessageOrigin.USER)), what="turn on the rejected account"
+        )
+        assert StreamEventType.ERROR not in [item.type for item in events]
+        await asyncio.to_thread(_seed_fresh, runtime.store, "default", 49.0)
+        event = await asyncio.to_thread(_reject_extra_usage, second)
+        assert event["alternative"] == "anthropic:default", (
+            "a successful turn on the account clears its extra-usage rejection"
+        )
+    finally:
+        await loop.close()
+        await client.aclose()
+        first_opened.store.close()
+        second_opened.store.close()

@@ -1014,3 +1014,88 @@ def test_child_hold_cards_render_switch_outcomes() -> None:
             **base, "provider_switch": {"state": "not_switched", "reason": reason},
         }), AgentIdentityIndex())
         assert "hold ←" in _plain(card) and shown in _plain(card)
+
+
+# ZETA-538: one provider login under two names shares one usage limit.
+DUP_EMAIL = "same.person@example.test"
+DEFAULT = AccountId("anthropic", "default")
+DEFAULT2 = AccountId("anthropic", "default2")
+
+
+def _same_identity_logins(home: Path) -> None:
+    for account in (DEFAULT, DEFAULT2):
+        named_account_credentials(home, "anthropic", account.name).save(
+            OAuthTokens(f"token-{account.name}", "refresh", 4_000_000_000, DUP_EMAIL, "Same Org")
+        )
+    AccountStore(home).set_default(DEFAULT2)
+    _seed_usage(home, DEFAULT2, 10.0)
+    _seed_usage(home, DEFAULT, 10.0)
+
+
+@pytest.mark.asyncio
+async def test_held_child_never_moves_to_a_same_identity_account(
+    tmp_path: Path, monkeypatch, caplog,
+) -> None:
+    tree_ref: list[Tree] = []
+    status, headers, body = EXTRA_USAGE_400
+    child = ChildBackend(
+        "claude", OPUS, failures=[http_error(status, body, headers, account=DEFAULT2)], block_wait=0,
+    )
+    target = TargetBackend("codex", "gpt-6.2-sol", tree_ref)
+    tree = await asyncio.to_thread(
+        Tree, tmp_path, parent_provider="claude", parent_model=OPUS, call={"model": OPUS},
+    )
+    tree_ref.append(tree)
+    await asyncio.to_thread(_same_identity_logins, tree.home)
+    seen: list[tuple[str, dict[str, str]]] = []
+    _spawn_on(monkeypatch, child)
+    _switch_to(monkeypatch, target, seen)
+    caplog.set_level("DEBUG")
+    try:
+        events = await tree.start()
+        await tree.ended()
+        (hold,) = tree.holds()
+        assert hold["account"] == str(DEFAULT2)
+        assert hold["provider_switch"]["state"] != "moved", (
+            "anthropic:default signs in to the same provider account as the held anthropic:default2"
+        )
+        assert all(pins.get("anthropic") != str(DEFAULT) for _model, pins in seen), seen
+        frames = await _serve_frames(StreamEvent(StreamEventType.AGENT_NOTIFICATION, data=hold))
+        emitted = json.dumps([frames, [event.data for event in events]], default=str)
+        assert DUP_EMAIL not in emitted and "Same Org" not in emitted
+        assert DUP_EMAIL not in caplog.text and "Same Org" not in caplog.text
+    finally:
+        await tree.close()
+
+
+@pytest.mark.asyncio
+async def test_provider_switch_skips_extra_usage_rejected_parent_pin(tmp_path: Path, monkeypatch) -> None:
+    tree_ref: list[Tree] = []
+    # a short hold: the child that does not switch waits it out in 5-second steps
+    child = ChildBackend("codex", "gpt-6.2-sol", failures=[_codex_limit(60)], block_wait=0)
+    target = TargetBackend("claude", OPUS, tree_ref)
+    tree = await asyncio.to_thread(Tree, tmp_path, parent_provider="codex", parent_model="gpt-6.2-sol", call={})
+    tree_ref.append(tree)
+
+    def reject_claude_pin() -> None:
+        # the real limit path, on a context that shares the parent's account store
+        claude = tree.loop.account_context.child_snapshot("claude")
+        assert claude._subscription_limit_event(_claude_limit()) is not None
+        # the 5-minute probe snapshot is gone: a plan-window poll says 49%
+        _seed_usage(tree.home, CLAUDE_FIRST, 49.0)
+
+    await asyncio.to_thread(reject_claude_pin)
+    seen: list[tuple[str, dict[str, str]]] = []
+    _spawn_on(monkeypatch, child)
+    _switch_to(monkeypatch, target, seen)
+    try:
+        await tree.start()
+        await tree.ended()
+        (hold,) = tree.holds()
+        assert (hold["provider_switch"]["state"], hold["provider_switch"]["reason"]) == (
+            "not_switched", "target_account_held",
+        ), "a plan-window poll cannot show that extra usage is back"
+        assert seen == [], "no anthropic backend is built"
+        assert not target.calls
+    finally:
+        await tree.close()

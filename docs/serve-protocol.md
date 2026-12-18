@@ -2613,6 +2613,11 @@ cached limit windows; a known active exhaustion can still show 100 when the
 cache is stale. The server does not refresh usage to produce this row. A count
 of zero means no alternatives are known from the cache, not that the provider
 is exhausted. Rows without a snapshot and terminal rows omit `account_status`.
+This count, `account_limit.alternative`, and automatic child moves and provider
+switches skip an account that the provider rejected for spent extra usage
+until a request on that login succeeds, and an account that signs in to the
+same provider login as a spent or rejected account. The server keeps the
+rejection in memory only, so a restart forgets it.
 
 `accepts_send` is a boolean. It is `true` when `child_run_send` with valid
 `text` from a controller is accepted for this run now, and `false` when it
