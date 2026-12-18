@@ -87,6 +87,26 @@ _VERSION_ACTIONS = {
 }
 
 
+def _version_notes(version: dict[str, Any] | None) -> list[str]:
+    """What the operator must do about a receiver of another protocol and stale producers."""
+    if version is None:
+        return []
+    notes = []
+    theirs = version["receiver_protocol"]
+    if version["state"] not in ("compatible", "replacing"):
+        notes.append(_VERSION_ACTIONS[version["action"]] if not version["relaunched"] else (
+            f"the receiver this process launched ({sys.executable}) still speaks protocol {theirs}; restart this session"
+        ))
+    for producer in version["stale_producers"]:
+        notes.append(
+            f"at least {producer['unsent']} captures not recorded by {producer['kind']} pid {producer['pid']} "
+            f"(protocol {producer['producer_protocol']}); restart it"
+        )
+    if version["stale_producers_omitted"]:
+        notes.append(f"{version['stale_producers_omitted']} more stale producers")
+    return notes
+
+
 class SlashHandlerMixin(TelemetryPanelMixin):
     """Serve the session-state slash commands the registry dispatches."""
 
@@ -218,23 +238,13 @@ class SlashHandlerMixin(TelemetryPanelMixin):
             return None
         state = receiver.state if receiver.error is None else f"{receiver.state} ({receiver.error})"
         version = receiver.version
-        notes = []
         if version is not None and version["state"] != "compatible":
             theirs, ours = version["receiver_protocol"], version["producer_protocol"]
             if version["state"] == "replacing":
                 state = f"{receiver.state} (replacing receiver protocol {theirs})"
             else:
                 state = f"{receiver.state} ({receiver.error}: receiver protocol {theirs}, this build {ours})"
-                notes.append(_VERSION_ACTIONS[version["action"]] if not version["relaunched"] else (
-                    f"the receiver this process launched ({sys.executable}) still speaks protocol {theirs}; restart this session"
-                ))
-        for producer in () if version is None else version["stale_producers"]:
-            notes.append(
-                f"at least {producer['unsent']} captures not recorded by {producer['kind']} pid {producer['pid']} "
-                f"(protocol {producer['producer_protocol']}); restart it"
-            )
-        if version is not None and version["stale_producers_omitted"]:
-            notes.append(f"{version['stale_producers_omitted']} more stale producers")
+        notes = _version_notes(version)
         lost = (receiver.capture or {}).get("receiver_down_unrecorded_attempts")
         # An upper bound: the receiver that restarted counted what its predecessor left behind.
         if lost:

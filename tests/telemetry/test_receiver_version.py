@@ -583,6 +583,18 @@ def test_two_concurrent_retires_retire_once() -> None:
     assert retired == [1]
 
 
+def test_a_retire_whose_client_closed_before_the_reply_still_retires() -> None:
+    retired: list[int] = []
+    with _capture_server(lambda: retired.append(1)) as (home, server):
+        # test-contract: seam holds the decision until the client closed, so COMPLETE cannot be sent
+        with server._lock, closing(socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)) as conn:
+            conn.connect(str(home / "telemetry" / CAPTURE_SOCKET_NAME))
+            send_json_frame(conn, FrameType.RETIRE, {"capture_protocol": CAPTURE_PROTOCOL + 1})
+        _until(lambda: server.health_snapshot["state"] == "stopping", "the receiver decided the RETIRE")
+        assert server.wait_idle(timeout=hang_guard()), "the RETIRE handler did not finish"
+    assert retired == [1], "admission stopped but the receiver never retired"
+
+
 # 10. M2: a granted RETIRE is sticky
 def test_expire_now_survives_a_later_touch() -> None:
     timer = app.IdleTimer(3600)
@@ -722,7 +734,7 @@ _FRAME_CONTRACT = {
             "UPLOAD_BEGIN": 30, "UPLOAD_CHUNK": 31, "UPLOAD_END": 32, "UPLOADED": 33, "RETIRE": 34,
         },
         "limits": {"OUTPUT_RECEIPT": 4096, "OUTPUT_BATCH": 2 * 65_536 + 4096, "CONTROL_BATCH": CONTROL_FRAME_BYTES,
-                   "other": 65_536 + 4096},
+                   "other": {65_536 + 4096}},
         "chunk": 65_536,
         "facts": ["attempt_ordinal", "endpoint_class", "group_id", "kind", "logical_owner_class", "media_type",
                   "method", "serializer_version", "wire_bytes"],
@@ -760,7 +772,7 @@ def _contract() -> dict[str, Any]:
         "frames": {kind.name: int(kind) for kind in FrameType},
         "limits": {
             **{name: _frame_limit(FrameType[name]) for name in ("OUTPUT_RECEIPT", "OUTPUT_BATCH", "CONTROL_BATCH")},
-            "other": {_frame_limit(kind) for kind in other}.pop(),
+            "other": {_frame_limit(kind) for kind in other},
         },
         "chunk": MAX_CHUNK_BYTES,
         "facts": sorted(facts.to_safe_dict()),
@@ -1006,3 +1018,20 @@ def test_leftover_lock_and_temp_files_of_dead_producers_are_removed() -> None:
     assert listed == ([], 0)
     assert left == []
 
+
+
+def test_a_supervised_home_starts_no_version_check_and_writes_no_marker(monkeypatch: pytest.MonkeyPatch) -> None:
+    checked: list[Path] = []
+    # test-contract: seam isolates this process's registry of supervised and unsupervised homes
+    monkeypatch.setattr(process, "_supervised", set())
+    # test-contract: seam isolates this process's registry of supervised and unsupervised homes
+    monkeypatch.setattr(process, "_unsupervised", {})
+    # test-contract: seam records the off-thread version check instead of reading a receiver
+    monkeypatch.setattr(process, "_check_version", checked.append)
+    with _home() as home:
+        process.register_supervised(home)
+        process.note_unavailable(home)
+        producers = (home / "telemetry" / "producers").exists()
+    assert checked == [], "a supervised home started the unsupervised version check"
+    # test-contract: seam the unsupervised entry is set before the check thread starts, so this is not racy
+    assert process._unsupervised == {} and not producers

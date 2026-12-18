@@ -168,7 +168,7 @@ class ReceiverSupervisor:
                 show("restart_session", relaunched=True)
                 return False
             result = retire_receiver(self._home, protocol, ours)
-            if result == "busy":
+            if result in ("busy", "queue_full"):
                 show("wait_idle")
                 return False
             if result not in ("complete", "stopping", "unanswered"):
@@ -178,14 +178,19 @@ class ReceiverSupervisor:
             result = "stopping"
         self._state = ReceiverState("starting", health=health, storage=storage, capture=capture,
                                     version={**version, "state": "replacing", "action": None})
+        if self._replace():
+            return True
+        if not self._stopped.is_set():
+            # a receiver that agreed and did not exit needs a manual stop; any other one may
+            # still be serving a capture we did not see: wait and ask again
+            show("stop_receiver" if result == "complete" else "wait_idle")
+        return False
+
+    def _replace(self) -> bool:
+        """Launch ours once the stale receiver exited; False when it did not exit in time or on stop()."""
         deadline = time.monotonic() + RETIRE_EXIT_SECONDS
         while not self._receiver_exited():
-            if time.monotonic() >= deadline:
-                # a receiver that agreed and did not exit needs a manual stop; any other one may
-                # still be serving a capture we did not see: wait and ask again
-                show("stop_receiver" if result == "complete" else "wait_idle")
-                return False
-            if self._stopped.wait(STARTUP_POLL_SECONDS):
+            if time.monotonic() >= deadline or self._stopped.wait(STARTUP_POLL_SECONDS):
                 return False
         if self._stopped.is_set():
             return False

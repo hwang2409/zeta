@@ -3034,7 +3034,7 @@ With `telemetry_read_v1`, the result also has `telemetry`:
 `null` when its `[otel].endpoint` is not the built-in one. `last_export` is the
 result of this process's latest export batch and `last_export_ns` when it
 finished; both are `null` before the first batch. `receiver_version` and
-`health` have the shapes described under `telemetry_status`, but carries cached values only. `status`
+`health` have the shapes described under `telemetry_status`, but hold cached values only. `status`
 never reads the receiver or disk for telemetry; `telemetry_status` may also
 measure local storage and check an unsupervised receiver off-loop. Without the feature, the key is
 omitted.

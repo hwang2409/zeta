@@ -782,8 +782,10 @@ class CaptureServer:
             ):
                 raise ControlRefused("busy")
             self._stop_admission_locked()
-        send_json_frame(conn, FrameType.COMPLETE, {})
-        self._retire()
+        try:  # admission is stopped: exit even when the producer closed before this reply
+            send_json_frame(conn, FrameType.COMPLETE, {})
+        finally:
+            self._retire()
 
     def _stop_admission_locked(self) -> None:
         self._stopping.set()
