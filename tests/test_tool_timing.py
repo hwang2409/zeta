@@ -12,7 +12,7 @@ import pytest
 from tests.support.agent_lifecycle import wait_background_owner
 from tests.support.branch_reads import branch_messages
 from tests.support.fake_backend import FakeBackend, ScriptedTurn
-from tests.support.owned import await_or_fail
+from tests.support.owned import await_or_fail, hang_guard
 from tests.test_agent import BackgroundBackend, _background_agent_call
 from tests.test_code_mode import run_script
 from zeta.compaction import CompactionPolicy
@@ -85,7 +85,6 @@ async def _run(home: Path, calls: list[ToolCall], *, register, policy=None, on_e
 def _echo(registry: ToolRegistry, *, requires_approval: bool = False) -> None:
     async def echo(arguments, abort_signal):
         del arguments, abort_signal
-        await asyncio.sleep(0.01)
         return "echoed"
 
     registry.register("echo", echo, requires_approval=requires_approval)
@@ -121,7 +120,7 @@ async def test_a_call_canceled_while_running_is_timed_to_its_cancel(tmp_path: Pa
     async def block(arguments, abort_signal):
         del arguments, abort_signal
         started.set()
-        await asyncio.wait_for(asyncio.Event().wait(), 10)
+        await asyncio.wait_for(asyncio.Event().wait(), hang_guard(10))
 
     registry.register("block", block, requires_approval=False)
     loop = AgentLoop(
