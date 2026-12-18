@@ -46,6 +46,7 @@ class NotificationRetry:
         report_failure: Callable[[str], None],
         report_stopped: Callable[[str], None],
         report_held: Callable[[str], None],
+        gated: Callable[[], bool],
     ) -> None:
         self._wake = wake
         self._has_notification = has_notification
@@ -53,6 +54,7 @@ class NotificationRetry:
         self._report_failure = report_failure
         self._report_stopped = report_stopped
         self._report_held = report_held
+        self._gated = gated
         self._call_later = lambda delay, timer_callback: (
             asyncio.get_running_loop().call_later(delay, timer_callback)
         )
@@ -143,10 +145,10 @@ class NotificationRetry:
             self._report_failure(failure.message)
         return True
 
-    @staticmethod
-    def _account_held(failure: NotificationFailure) -> bool:
+    def _account_held(self, failure: NotificationFailure) -> bool:
+        # the code covers a subscription limit the session could not record, so no gate holds it
         error = failure.error
-        return isinstance(error, ErrorInfo) and error.code == "subscription_limit"
+        return (isinstance(error, ErrorInfo) and error.code == "subscription_limit") or self._gated()
 
     @staticmethod
     def _is_transient(failure: NotificationFailure) -> bool:

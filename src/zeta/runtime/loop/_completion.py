@@ -38,6 +38,7 @@ from ...protocol.types import (
     ToolUseContent,
 )
 from ...protocol.usage import provider_input_tokens
+from ...providers.rate_limit_hold import local_stamp
 
 if TYPE_CHECKING:
     from ...telemetry import SpanHandle
@@ -200,6 +201,18 @@ async def subscription_limit_failure(
     return error, event
 
 
+
+def rate_limit_failure(
+    account_context: Any, account: Any, source: BaseException | ErrorInfo, retry_after: float
+) -> ErrorInfo:
+    """Hold ``account`` for a refused rate-limit hold and report the refused error with its release time."""
+    until = account_context.record_rate_limit(account, retry_after)
+    error = (
+        replace(source, provider_error=True)
+        if isinstance(source, ErrorInfo)
+        else _error_info(source, provider_error=True)
+    )
+    return replace(error, message=f"{account} is rate-limited; retry after {local_stamp(until)}")
 
 
 def account_generation(loop: Any) -> Callable[[], object]:

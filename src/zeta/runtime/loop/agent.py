@@ -114,6 +114,7 @@ from ._completion import (
     account_safe_message,
     can_retry_context,
     provider_prompt_tokens,
+    rate_limit_failure,
     subscription_limit_failure,
     task_is_cancelling,
 )
@@ -855,6 +856,9 @@ class AgentLoop(
         iteration_consuming_notifications = False
         provider_retry_budget: CompletionRetryBudget | None = None
         provider_budget_prompt_id: str | None = None
+        # a root wake before its first output ends on a holdable limit; the notification gate releases it
+        root_wake = notification_turn and self.agent_instance_id is None
+        wake_acknowledged = False
         owner = getattr(self, "_child_run_owner", None)
         delivery_published = False
         delivery_announced = False
@@ -913,6 +917,7 @@ class AgentLoop(
             provider_error_source: BaseException | ErrorInfo | None = None
             provider_error_data: dict[str, Any] = {}
             attempt_credentials = None
+            rate_limit_account = None
             provider_retry_usage: dict[str, Any] | None = None
             incomplete_tool_name: str | None = None
             provider_started = False
@@ -977,10 +982,7 @@ class AgentLoop(
                         provider_retry_budget is None
                         or prepared_delivery.prompt_id != provider_budget_prompt_id
                     ):
-                        # a root notification turn on a held account ends; the notification gate releases it
-                        provider_retry_budget = CompletionRetryBudget(
-                            hold_subscription_limit=not (notification_turn and self.agent_instance_id is None)
-                        )
+                        provider_retry_budget = CompletionRetryBudget(hold_subscription_limit=not root_wake)
                         provider_budget_prompt_id = prepared_delivery.prompt_id
                         self._turn_provider_retry_records = provider_retry_budget.records
                     admitted_request = prepared_delivery.admitted_request
@@ -1006,6 +1008,11 @@ class AgentLoop(
                             headless=getattr(self, "one_shot", False),
                         )))
                     attempt_credentials = getattr(self.backend, "token_store", None)
+                    limit_account = getattr(getattr(self, "account_context", None), "rate_limit_account", None)
+                    rate_limit_account = None if limit_account is None else limit_account(attempt_credentials)
+                    provider_retry_budget.hold_rate_limit = not (
+                        root_wake and not wake_acknowledged and rate_limit_account is not None
+                    )
                     completion = await self.context_assembler.dispatch_admitted_request(
                         self.backend,
                         admitted_request,
@@ -1184,6 +1191,7 @@ class AgentLoop(
                     provider_retry_usage = dict(retry_usage)
                 if provider_started and has_active_delivery:
                     await self._acknowledge_step_delivery(step_delivery, inbox_delivery)
+                    wake_acknowledged = True
                 if provider_error.code != "harness_error" and self._can_recover_provider(owner, provider_retry_budget):
                     delivery_published |= provider_started and has_active_delivery
                     async for recovery_event in self._suspend_for_provider(
@@ -1208,6 +1216,10 @@ class AgentLoop(
                             original,
                             provider_error=getattr(original, "provider_error", True),
                         )
+                if provider_retry_budget is not None and provider_retry_budget.refused_retry_after is not None:
+                    provider_error = rate_limit_failure(
+                        self.account_context, rate_limit_account, source, provider_retry_budget.refused_retry_after
+                    )
                 self._dispatch_progress.reset()
                 self._persist_partial_with_cancelled_tools(
                     partial_blocks, assistant_message, failure=provider_error
@@ -1233,6 +1245,7 @@ class AgentLoop(
             redispatch = None
             if provider_started and has_active_delivery:
                 await self._acknowledge_step_delivery(step_delivery, inbox_delivery)
+                wake_acknowledged = True
             if completion_succeeded and isinstance(attempt_credentials, AccountCredentials):
                 self._account_succeeded(attempt_credentials.account)
             if completion_succeeded and self.on_completion_success is not None:

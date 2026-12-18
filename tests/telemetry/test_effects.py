@@ -212,15 +212,16 @@ def test_effect_receiver_rejects_bad_wire_and_projection(tmp_path):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("command", "terminal", "fact"), [
-    ("printf marker", "success", ("exit_code", 0)), ("exit 3", "failed", ("exit_code", 3)),
-    ("sleep 5", "failed", ("failure", "timeout")),
+# Only the timeout case sets a short timeout; a short timeout on the others races process startup.
+@pytest.mark.parametrize(("command", "timeout", "terminal", "fact"), [
+    ("printf marker", None, "success", ("exit_code", 0)), ("exit 3", None, "failed", ("exit_code", 3)),
+    ("sleep 5", 0.15, "failed", ("failure", "timeout")),
 ])
-async def test_real_bash_effect_preserves_tool_result(tmp_path, command, terminal, fact):
+async def test_real_bash_effect_preserves_tool_result(tmp_path, command, timeout, terminal, fact):
     with _capture_env(tmp_path, use_default_socket=True) as env:
         registry = ToolRegistry(tmp_path, skill_catalog=SkillCatalog.empty())
         try:
-            call = ToolCall("bash-check", "bash", {"command": command, "timeout": 0.15})
+            call = ToolCall("bash-check", "bash", {"command": command} | ({} if timeout is None else {"timeout": timeout}))
             expected = await registry.execute(call)
             with Activity(env.recorder, SeriesJoin("native_tool"), {"name": call.name}) as activity:
                 with tool_observation_scope(env.recorder, activity.id, call.id):

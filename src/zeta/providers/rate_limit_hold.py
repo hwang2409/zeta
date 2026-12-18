@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -62,12 +62,16 @@ def caller_outwaited(data: Mapping[str, Any]) -> bool:
     )
 
 
+def local_stamp(moment: datetime) -> str:
+    """Local wall time; the date too when it is not today."""
+    local = moment.astimezone()
+    return local.strftime("%H:%M" if local.date() == datetime.now().astimezone().date() else "%b %d %H:%M")
+
+
 def foreground_hold_text(data: Mapping[str, Any]) -> str:
     """Tell a blocked caller why a foreground child stopped rather than wait out a hold."""
 
-    until = datetime.fromtimestamp(data["until"]).astimezone()
-    today = datetime.now().astimezone().date()
-    stamp = until.strftime("%H:%M" if until.date() == today else "%b %d %H:%M")
+    stamp = local_stamp(datetime.fromtimestamp(data["until"], UTC))
     who = data.get("account") or data["provider"]
     kind = "subscription limit" if data.get("limit") == "subscription" else "rate limit"
     return (
