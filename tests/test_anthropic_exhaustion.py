@@ -17,7 +17,7 @@ from rich.text import Text
 
 from tests.support.branch_reads import branch_messages
 from tests.support.credentials import named_account_credentials
-from tests.support.owned import await_or_fail
+from tests.support.owned import await_or_fail, owned_app
 from tests.test_anthropic import SSE
 from tests.test_rate_limit_hold import _collect
 from zeta.accounts import AccountId, AccountStore, SessionAccountContext
@@ -508,7 +508,8 @@ async def test_cancelled_extra_usage_hold_records_status_request_id_and_account(
             held.loop, provider="anthropic", model="claude-opus-5-5",
             console=Console(file=output, force_terminal=False, width=1000),
         )
-        await app._rebuild_transcript_async()
+        async with owned_app(app):
+            await app._rebuild_transcript_async()
         rendered = Text.from_ansi(output.getvalue()).plain
     finally:
         turn.cancel()
