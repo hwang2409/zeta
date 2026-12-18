@@ -75,8 +75,13 @@ class PromptRuntimeMixin:
             while not self._exit_requested:
                 try:
                     await prompt_task
-                except (EOFError, asyncio.CancelledError):
+                except EOFError:
                     pass
+                except asyncio.CancelledError:
+                    # Absorb only the prompt's own cancel; a cancel of this run propagates.
+                    current = asyncio.current_task()
+                    if not prompt_task.cancelled() or (current is not None and current.cancelling()):
+                        raise
                 break
         finally:
             self._input_loop_active = False
