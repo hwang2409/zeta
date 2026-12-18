@@ -21,7 +21,12 @@ from zeta.protocol.types import ToolCall
 from zeta.skills import SkillCatalog
 from zeta.telemetry import effects as e
 from zeta.telemetry.attempt_output import _WRITER
-from zeta.telemetry.capture_client import FrameType, encode_frame, recv_frame
+from zeta.telemetry.capture_client import (
+    FrameType,
+    SeriesJoin,
+    encode_frame,
+    recv_frame,
+)
 from zeta.telemetry.final_body import (
     begin_current_effect,
     current_effect_link,
@@ -168,8 +173,9 @@ def test_effect_noops_and_invalid_transitions(tmp_path):
 def send_batch(env, group, terminal, rows, *, ordinal=0):
     import os
 
+    series = {"kind": "effect", "tool_activity_id": LINK.tool_activity_id} if group.startswith("effect_") else {"kind": "provider_attempt"}
     header = {**owner_to_wire(env.owner), "attempt_id": group, "terminal": terminal,
-              "pid": os.getpid(), "birth": [], "ordinal": ordinal}
+              "pid": os.getpid(), "birth": [], "ordinal": ordinal, "series": series}
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
         conn.settimeout(hang_guard())
         conn.connect(str(env.socket_path))
@@ -213,7 +219,7 @@ async def test_real_bash_effect_preserves_tool_result(tmp_path, command, termina
         try:
             call = ToolCall("bash-check", "bash", {"command": command, "timeout": 0.15})
             expected = await registry.execute(call)
-            with Activity(env.recorder, "native_tool", {"name": call.name}) as activity:
+            with Activity(env.recorder, SeriesJoin("native_tool"), {"name": call.name}) as activity:
                 with tool_observation_scope(env.recorder, activity.id, call.id):
                     result = await registry.execute(call)
                 activity.tool_result(result)
@@ -629,7 +635,7 @@ async def test_mounted_mcp_effect(tmp_path, monkeypatch, caplog, mode, terminal)
                 monkeypatch.setattr(actor, "call_tool", raise_from_call)
             arguments = {"secret": secret}
             with (
-                Activity(env.recorder, "native_tool", {"name": name}) as activity,
+                Activity(env.recorder, SeriesJoin("native_tool"), {"name": name}) as activity,
                 tool_observation_scope(env.recorder, activity.id, "mcp-call"),
             ):
                 if mode == "cancel":
@@ -1136,7 +1142,7 @@ async def test_cross_module_store_transcript_parity_and_cardinality(tmp_path, mo
             call = ToolCall("child", "agent", {"prompt": "work", "description": "work"})
             try:
                 with (
-                    Activity(env.recorder, "native_tool", {"name": call.name}) as activity,
+                    Activity(env.recorder, SeriesJoin("native_tool"), {"name": call.name}) as activity,
                     tool_observation_scope(env.recorder, activity.id, call.id),
                 ):
                     result = await runner.run_agent_tool(loop, call, call.arguments, AbortSignal(), None,
@@ -1172,7 +1178,7 @@ async def test_cross_module_store_transcript_parity_and_cardinality(tmp_path, mo
                         (mcp_name, {}),
                     ):
                         with (
-                            Activity(env.recorder, "native_tool", {"name": name}) as activity,
+                            Activity(env.recorder, SeriesJoin("native_tool"), {"name": name}) as activity,
                             tool_observation_scope(env.recorder, activity.id, name),
                         ):
                             result = await registry.execute(ToolCall(name, name, arguments), _skip_approval=True)

@@ -7,7 +7,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from types import TracebackType
-from typing import Literal, Self
+from typing import Self
 from uuid import uuid4
 
 from ..session_incarnation import current_owner
@@ -17,8 +17,10 @@ from .capture_client import (
     CaptureFacts,
     CaptureHandle,
     FinalBodyLease,
+    SeriesJoin,
     start_capture,
 )
+from .capture_sender import sender_for
 from .effects import EffectHandle, EffectLink, EffectSpec, _open_effect
 from .facts import OperationSpec
 from .operation import OperationHandle
@@ -81,19 +83,25 @@ class ObservationRecorder:
     def begin_attempt_output(
         self, attempt: str, facts: CaptureFacts, *, socket_path: Path | None = None,
         on_unavailable: Callable[[], None] | None = None,
-    ) -> AttemptOutput:
+    ) -> AttemptOutput | None:
         """Open an ordered output series owned by this recorder's exact source."""
-        return AttemptOutput(self._home, self._owner, attempt, {
+        return self._open_series(SeriesJoin("provider_attempt"), attempt, {
             "group_id": facts.group_id, "attempt_ordinal": facts.attempt_ordinal,
         }, socket_path, on_unavailable)
 
-    def begin_activity(
-        self, kind: Literal["native_tool", "acp_prompt", "acp_process"], identity: object,
-    ) -> AttemptOutput:
+    def begin_activity(self, series: SeriesJoin, identity: object) -> AttemptOutput | None:
         """Open a bounded series on the output lane, independent of input capture slots."""
-        return AttemptOutput(self._home, self._owner, uuid4().hex, {
-            "activity": kind, "identity": identity,
-        }, None, None, activity=True)
+        return self._open_series(series, uuid4().hex, {"activity": series.kind, "identity": identity}, None, None)
+
+    def _open_series(self, series: SeriesJoin, attempt: str, opening: object, socket_path: Path | None,
+                     on_unavailable: Callable[[], None] | None) -> AttemptOutput | None:
+        """An invalid join identity loses only this series' capture, never the caller's work."""
+        try:
+            series.validate()
+        except ValueError:
+            sender_for(self._home).count("content_invalid")
+            return None
+        return AttemptOutput(self._home, self._owner, attempt, opening, socket_path, on_unavailable, series=series)
 
     def begin_effect(self, spec: EffectSpec, *, link: EffectLink) -> EffectHandle:
         """Offer an effect linked to the native tool activity that owns it."""
@@ -134,11 +142,17 @@ class ObservationRecorder:
 class Activity:
     """Own one optional activity series and its terminal receipt."""
 
-    def __init__(self, recorder: ObservationRecorder | None,
-                 kind: Literal["native_tool", "acp_prompt", "acp_process"], identity: object) -> None:
-        self.output = recorder.begin_activity(kind, identity) if recorder is not None else None
+    def __init__(self, recorder: ObservationRecorder | None, series: SeriesJoin, identity: object) -> None:
+        self.output = recorder.begin_activity(series, identity) if recorder is not None else None
         self.id = self.output.attempt_id if self.output is not None else None
         self.outcome = "success"
+
+    @classmethod
+    def disabled(cls) -> Activity:
+        """A placeholder with no series, for a holder that has no join identity yet."""
+        activity = cls.__new__(cls)
+        activity.output, activity.id, activity.outcome = None, None, "success"
+        return activity
 
     def __enter__(self) -> Self:
         return self

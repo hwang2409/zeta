@@ -12,6 +12,7 @@ from typing import Literal, get_args, get_origin, get_type_hints
 from urllib.parse import unquote, urlsplit
 
 from .attempt_output import TELEMETRY_RECORD_PREFIX_BYTES, AttemptOutput
+from .capture_client import ACTIVITY_ID, SeriesJoin
 from .capture_sender import sender_for
 from .facts import ChildRefusalClass
 from .owner import CaptureOwner
@@ -318,7 +319,6 @@ _SCHEMA = {
         EffectLink, NormalizedPath, RedactedUrl,
     )
 }
-_ACTIVITY_ID = re.compile(r"[A-Za-z0-9_-]{1,128}")
 _EFFECT_ID = re.compile(r"effect_[0-9a-f]{24}")
 _LIMIT = TELEMETRY_RECORD_PREFIX_BYTES
 
@@ -373,7 +373,7 @@ def _facts(cls, value, *, wire: bool = False, redacted: bool = False, budget: li
     }
     result = cls(**data) if wire else value
     if cls is EffectLink:
-        if not _ACTIVITY_ID.fullmatch(result.tool_activity_id) or not result.tool_call_id:
+        if not ACTIVITY_ID.fullmatch(result.tool_activity_id) or not result.tool_call_id:
             raise ValueError
         if redacted and len(result.tool_call_id.encode("utf-8")) > 512:
             raise ValueError
@@ -462,10 +462,12 @@ def _open_effect(home: Path, owner: CaptureOwner, spec: EffectSpec, link: Effect
         budget = [_LIMIT - 1024]
         _facts(type(spec), spec, budget=budget)
         _facts(EffectLink, link, budget=budget)
+        series = SeriesJoin("effect", tool_activity_id=link.tool_activity_id)
+        series.validate()
     except (TypeError, ValueError, AttributeError):
         sender_for(home).count("content_invalid")
         return EffectHandle()
-    output = AttemptOutput(home, owner, f"effect_{token_hex(12)}", _record(spec, link, spec), None, None, activity=True)
+    output = AttemptOutput(home, owner, f"effect_{token_hex(12)}", _record(spec, link, spec), None, None, series=series)
     if not output.admitted:
         return EffectHandle()
     return EffectHandle(output, spec, link)
