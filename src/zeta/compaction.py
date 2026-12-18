@@ -119,6 +119,7 @@ from .protocol.types import (
     TextContent,
     ToolUseContent,
     flatten_tool_content,
+    message_prompt_dict,
 )
 from .telemetry.facts import (
     FallbackReason,
@@ -207,7 +208,7 @@ def _strip_thinking(message: Message) -> Message:
 
 def _summary_message(message: Message) -> dict[str, Any]:
     """Serialize a message without copying image base64 into a summary prompt."""
-    value = message.to_dict()
+    value = message_prompt_dict(message)
     value.pop("metadata", None)
     content = value.get("content")
     if isinstance(content, list):

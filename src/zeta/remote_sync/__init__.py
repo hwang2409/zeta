@@ -125,7 +125,9 @@ class LocalTransport:
                 with owned_publication_attempt(
                     self.home, lease, installed_ids[0], referenced_ids=referenced_ids,
                 ) as attempt:
-                    return self._publish_session(snapshot, force=force, attempt=attempt)
+                    return self._publish_session(
+                        snapshot, force=force, attempt=attempt, epoch=lease.observed_epoch,
+                    )
             except SessionPublicationInProgressError as exc:
                 raise RemoteSyncError("remote session is changing; retry") from exc
             except SessionReferenceUnavailable:
@@ -133,7 +135,7 @@ class LocalTransport:
             except SessionError as exc:
                 raise RemoteSyncError(str(exc)) from exc
 
-    def _publish_session(self, snapshot: Path, *, force: bool, attempt) -> Path:
+    def _publish_session(self, snapshot: Path, *, force: bool, attempt, epoch: int) -> Path:
         manifest = _read_manifest(snapshot)
         session_id = manifest["session_id"]
         sessions = self.home / "sessions"
@@ -164,7 +166,8 @@ class LocalTransport:
                     shutil.rmtree(staging)
                 shutil.copytree(snapshot, staging, ignore=shutil.ignore_patterns(*LOCAL_NAMES))
                 _map_missing_cwd(staging, self.home / "remote-workspaces" / session_id)
-                create_incarnation(staging)
+                if feature_enabled(epoch, StorageFeature.SESSION_INCARNATION):
+                    create_incarnation(staging)
                 try:
                     attempt.reference(self.home, session_id).mark_installed((session_id,))
                     _atomic_replace_directory(staging, destination)
@@ -378,7 +381,8 @@ def _pull_session(
                 _append_resume_hint(snapshot)
                 manifest = _make_manifest(snapshot, str(mapped), previous=previous)
                 _write_json(snapshot / "transfer.json", manifest)
-                create_incarnation(snapshot)
+                if feature_enabled(storage_lease.observed_epoch, StorageFeature.SESSION_INCARNATION):
+                    create_incarnation(snapshot)
                 attempt.reference(local_home, safe_id).mark_installed(installed_ids)
                 _atomic_replace_directory(snapshot, destination)
         except SessionPublicationInProgressError as exc:

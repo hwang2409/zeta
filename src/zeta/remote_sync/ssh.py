@@ -87,6 +87,7 @@ _REMOTE_WRITER_EPOCH = rf'''
 import contextlib, fcntl, json, os, pathlib, secrets, stat, sys, time
 from pathlib import Path
 _PROJECT_LOCKS_FEATURE_EPOCH = {FEATURE_EPOCHS[StorageFeature.PROJECT_LOCKS]}
+_SESSION_INCARNATION_EPOCH = {FEATURE_EPOCHS[StorageFeature.SESSION_INCARNATION]}
 _WRITER_EPOCH = WRITER_EPOCH = {writer_epoch()}
 GATED_HOME_PATHS = {GATED_HOME_PATHS!r}
 _MANIFEST = {storage_format._MANIFEST!r}
@@ -590,7 +591,7 @@ with tempfile.TemporaryDirectory(prefix=f".{ident}.incoming-", dir=parent) as te
             directory_fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
             try: os.fsync(directory_fd)
             finally: os.close(directory_fd)
-        create_incarnation(staging)
+        if _writer_epoch(home) >= _SESSION_INCARNATION_EPOCH: create_incarnation(staging)
         backup = parent / f".{ident}.replaced-{os.getpid()}"
         if backup.exists(): shutil.rmtree(backup)
         mark_installed()

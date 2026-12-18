@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import re
+from datetime import datetime
 from pathlib import PurePath
-from typing import NamedTuple
+from typing import TYPE_CHECKING, NamedTuple
 
 from prompt_toolkit.utils import get_cwidth
+
+if TYPE_CHECKING:
+    from ...protocol.types import ToolResult
 
 MAX_RESULT = 180
 MAX_CARD_LINES = 15
@@ -28,6 +32,15 @@ def format_elapsed(seconds: float) -> str:
         minutes, remainder = divmod(int(seconds), 60)
         return f"{minutes}m{remainder:02d}s"
     return f"{seconds:.1f}s"
+
+
+def tool_duration(result: ToolResult | None) -> str | None:
+    """A timed tool result's run time (dispatch to result), or None when it is untimed."""
+
+    if result is None or result.started_at is None or result.ended_at is None:
+        return None
+    elapsed = datetime.fromisoformat(result.ended_at) - datetime.fromisoformat(result.started_at)
+    return format_elapsed(max(elapsed.total_seconds(), 0.0))
 
 
 LANGUAGE_BY_EXTENSION = {

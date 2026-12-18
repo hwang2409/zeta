@@ -349,6 +349,7 @@ class FeatureDescriptor(StrEnum):
     IN_FLIGHT_REPLAY = "in_flight_replay", ("session_replay_seq",)
     SESSION_PARK = "session_park", ("resume_attach",)
     TOOL_APPROVAL_ORIGIN = "tool_approval_origin"
+    TOOL_TIMING_V1 = "tool_timing_v1"
     TELEMETRY_READ_V1 = "telemetry_read_v1"
     STATE_READ_V1 = "state_read_v1"
     # resource family features, in handlers.resources.FAMILIES order
@@ -390,6 +391,7 @@ STORAGE_GATED_FEATURES: Mapping[FeatureDescriptor, StorageFeature] = MappingProx
     ),
     FeatureDescriptor.IDEMPOTENT_NEW_SESSION_V1: StorageFeature.IDEMPOTENT_NEW_SESSION,
     FeatureDescriptor.SESSION_TREE_BUDGET_WINDOWS_V1: StorageFeature.SESSION_TREE_BUDGET_WINDOWS,
+    FeatureDescriptor.TOOL_TIMING_V1: StorageFeature.TOOL_TIMING,
 })
 
 
@@ -450,7 +452,7 @@ class EventDescriptor(StrEnum):
     ASSISTANT_RESET = "assistant_reset", _EventRoute(("assistant_reset",))
     APPROVAL_REQUEST = "approval_request"
     APPROVAL_END = "approval_end"
-    TOOL_START = "tool_start"
+    TOOL_START = "tool_start", _EventRoute(field_features={"started_at": ("tool_timing_v1",)})
     TOOL_OUTPUT = "tool_output"
     TOOL_END = "tool_end"
     SUB_AGENT_RECEIPT = "sub_agent_receipt"

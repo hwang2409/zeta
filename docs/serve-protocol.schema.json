@@ -1887,11 +1887,17 @@
         "content_blocks": {
           "type": "array"
         },
+        "ended_at": {
+          "type": "string"
+        },
         "is_canceled": {
           "type": "boolean"
         },
         "is_error": {
           "type": "boolean"
+        },
+        "started_at": {
+          "type": "string"
         },
         "structured_content": true,
         "structured_content_truncated": {
@@ -10120,7 +10126,11 @@
       "access": "read",
       "destination": "session",
       "features": [],
-      "field_features": {},
+      "field_features": {
+        "started_at": [
+          "tool_timing_v1"
+        ]
+      },
       "legacy_observers": false,
       "params": {
         "allOf": [
@@ -10134,6 +10144,9 @@
           },
           "event": {
             "const": "tool_start"
+          },
+          "started_at": {
+            "type": "string"
           },
           "tool_call": {
             "anyOf": [
@@ -10662,6 +10675,10 @@
       "requires": []
     },
     "tool_approval_origin": {
+      "implies": [],
+      "requires": []
+    },
+    "tool_timing_v1": {
       "implies": [],
       "requires": []
     },

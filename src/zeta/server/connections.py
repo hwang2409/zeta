@@ -22,6 +22,7 @@ from ..core.store._child_runs import (
     verify_child_run_directory,
 )
 from ..core.thread_call import ThreadCallWorkers
+from ..protocol.types import without_tool_timing
 from . import content, event_contract
 from .diagnostics import log_controller_refusal
 from .handlers import history, session, settings, validation
@@ -426,6 +427,8 @@ class ConnectionRegistry(ReplayOutput):
             tool_call = fields.get("tool_call")
             if isinstance(tool_call, dict) and "approval_origin" in tool_call:
                 fields["tool_call"] = {key: value for key, value in tool_call.items() if key != "approval_origin"}
+        if event is EventDescriptor.TOOL_END and "tool_timing_v1" not in features:
+            fields["tool_result"] = without_tool_timing(fields.get("tool_result"))
         if event is EventDescriptor.APPROVAL_END:
             return event_contract.approval_end_for_features(
                 fields, include_restart_reason="approval_restart_reason" in features,
