@@ -1747,6 +1747,43 @@ def test_named_login_registers_account(
     )
 
 
+@pytest.mark.parametrize("same", [True, False])
+def test_login_warns_on_same_identity_and_never_prints_identity(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    same: bool,
+) -> None:
+    email, workspace = "same.person@example.test", "Same Org"
+    named_account_credentials(tmp_path, "anthropic", "default").save(
+        OAuthTokens("token-default", "refresh", 9_999_999_999.0, email, workspace)
+    )
+    new_email = email if same else "other.person@example.test"
+
+    async def complete_login(provider, _pkce_values):
+        new = OAuthTokens("token-new", "refresh", 9_999_999_999.0, new_email, workspace)
+        await asyncio.to_thread(provider.credential_store.save, new)
+
+    monkeypatch.setattr(cli_main, "env_home", lambda: tmp_path)
+    monkeypatch.setattr(cli_main, "run_login", complete_login)
+    args = SimpleNamespace(provider="anthropic", account="default2", replace=False)
+
+    assert cli_main._handle_login(args) == 0
+
+    captured = capsys.readouterr()
+    if same:
+        assert captured.err == (
+            "warning: anthropic:default2 signs in to the same provider account as "
+            "anthropic:default; they share one usage limit, so switching between them "
+            "does not help\n"
+        )
+    else:
+        assert captured.err == ""
+    for secret in (email, new_email, workspace):
+        assert secret not in captured.out + captured.err
+    assert AccountId("anthropic", "default2") in AccountStore(tmp_path).list()
+
+
 def test_default_set_and_read_back(tmp_path: Path) -> None:
     store = AccountStore(tmp_path)
     personal = AccountId("anthropic", "personal")
