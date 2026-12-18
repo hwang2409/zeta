@@ -2994,6 +2994,7 @@ async def _fence_output_writer() -> None:
 
 @pytest.mark.parametrize(("provider", "reason"), (
     ("anthropic", None), ("anthropic", "decode_ambiguity"), ("anthropic", "eof_ambiguity"),
+    ("anthropic", "escaped_key"),
     ("codex", None), ("ollama", None), ("ollama", "product_record_limit"),
     ("raw", None), ("raw", "undecodable"),
 ))
@@ -3008,6 +3009,10 @@ async def test_malformed_provider_output_retains_only_redacted_record(
         payload += b" \xff"
     elif reason == "product_record_limit":
         payload = payload.ljust(ollama.OLLAMA_MAX_STREAM_LINE_BYTES, b"x") + b" beyond-limit"
+    elif reason == "escaped_key":
+        # A truncated frame whose sensitive key is \u-escaped: only the key marks the value secret.
+        secret = "hunter2hunter2"
+        payload = b'{"pass\\u0077ord":"' + secret.encode() + b'"'
     wire = payload + b"\n" if provider == "ollama" else b"data: " + payload + b"\n\n"
     if reason == "eof_ambiguity":
         wire = wire.removesuffix(b"\n\n")  # no line or event delimiter before EOF
@@ -3065,8 +3070,9 @@ async def test_malformed_provider_output_retains_only_redacted_record(
         assert len(value.encode()) <= 64 * 1024
         if reason == "product_record_limit":
             assert "beyond-limit" not in value
-        assert rejected.get("content_incomplete", False) is (reason is not None)
-        assert rejected.get("incomplete_reason") == reason
+        incomplete = None if reason == "escaped_key" else reason
+        assert rejected.get("content_incomplete", False) is (incomplete is not None)
+        assert rejected.get("incomplete_reason") == incomplete
 
 
 def test_attempt_output_links_durable_assistant_identity_without_omitting_blob(tmp_path: Path) -> None:

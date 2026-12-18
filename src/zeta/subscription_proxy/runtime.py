@@ -21,7 +21,6 @@ from .._unix_permissions import prepare_socket_directory
 from ..accounts.home import AccountHomes, RefreshStopSnapshot
 from ..accounts.publication import atomic_publish
 from ..accounts.registry import AccountId
-from ..config.settings import SettingsError, load_settings
 from ..core.http_privacy import private_http_io, response_from_error
 from ..core.session import account_home, env_home
 from ..protocol.types import (
@@ -32,9 +31,9 @@ from ..protocol.types import (
 from ..providers.completion import CompletionControl, CompletionRetryBudget, ResetPolicy
 from ..providers.factory import build_backend, load_anthropic_oauth_compat
 from ..runtime.offload import await_joined_offload
+from ..telemetry import builtin_capture_home
 from ..telemetry.final_body import logical_call_scope, process_generation
 from ..telemetry.owner import ProxyOwner
-from ..telemetry.receiver.process import OTLP_URL
 from ..telemetry.recorder import ObservationRecorder
 from . import anthropic, request, routing
 from .codex_child import CodexStartupError
@@ -201,10 +200,7 @@ class ProxyRuntime:
     def _detect_capture_enabled(self) -> bool:
         if self._capture_enabled is not None:
             return self._capture_enabled
-        try:
-            return load_settings(home=self._home).settings.otel_endpoint == OTLP_URL
-        except (OSError, SettingsError, ValueError):
-            return False
+        return builtin_capture_home(self._home) is not None
 
     async def _resolve_capture_home(self) -> None:
         if self._capture_enabled is not None:

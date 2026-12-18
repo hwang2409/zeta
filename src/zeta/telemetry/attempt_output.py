@@ -150,17 +150,19 @@ def _exchange(home: Path, socket_path: Path | None, frame: bytes, *, tries: int)
         return "receiver_unavailable"
     return None if kind is FrameType.COMPLETE else json.loads(result)["reason"]
 
-def _dispatch_fact(drain: Callable[[], None]) -> bool:
-    """Run one operation's queued facts on the writer under one fact-lane hold.
+def _dispatch(lane: _Lane, work: Callable[..., None], *args: object) -> bool:
+    """Run one unit of work on the writer under one hold of its lane.
 
-    The drain releases the hold in the same critical section that ends it, so a
-    later offer never sees a held lane without a drain.
+    The work releases the hold when it ends (a fact drain does so in the same
+    critical section that ends it, so a later offer never sees a held lane
+    without a drain). After the writer stops at interpreter exit, nothing is
+    held and the caller drops the work.
     """
-    _FACTS.hold()
+    lane.hold()
     try:
-        _WRITER.submit(drain)
+        _WRITER.submit(work, *args)
     except RuntimeError:
-        _FACTS.release()
+        lane.release()
         return False
     return True
 
@@ -474,11 +476,11 @@ class AttemptOutput:
             self._end_live()
             if self._admitted:
                 self._schedule()
-            elif _QUEUED.reserve(_FRAME_HEADER_BYTES):
-                _RECEIPTS.hold()
-                _WRITER.submit(self._finish_refused, terminal)
-            else:
+            elif not _QUEUED.reserve(_FRAME_HEADER_BYTES):
                 sender_for(self._home).count("queue_full")
+            elif not _dispatch(_RECEIPTS, self._finish_refused, terminal):
+                _QUEUED.release(_FRAME_HEADER_BYTES)
+                sender_for(self._home).count("stopping")
 
     def _finish_refused(self, terminal: str) -> None:
         try:
@@ -488,9 +490,20 @@ class AttemptOutput:
             _RECEIPTS.release()
 
     def _schedule(self) -> None:
-        if not self._worker:
-            self._worker = True
+        """Called with the lock. An admitted output has one flush on the writer at a time."""
+        if self._worker:
+            return
+        self._worker = True
+        try:
             _WRITER.submit(self._flush)
+        except RuntimeError:
+            # The writer stopped at interpreter exit: count and drop, never raise
+            # into the provider stream. _worker stays set, so no flush ever runs
+            # and this is the output's one release of its lane hold.
+            sender_for(self._home).count("stopping")
+            self._loss = self._loss or "stopping"
+            self._drop_pending()
+            _OUTPUTS.release()
 
     def link_transcript(self, entry: ConversationEntry, child_run_id: str | None = None) -> None:
         """Offer the exact durable append result; keep the output blob regardless."""
@@ -498,9 +511,9 @@ class AttemptOutput:
             return
         if not _QUEUED.reserve(_FRAME_HEADER_BYTES):
             sender_for(self._home).count("queue_full")
-            return
-        _LINKS.hold()
-        _WRITER.submit(self._write_link, entry, child_run_id)
+        elif not _dispatch(_LINKS, self._write_link, entry, child_run_id):
+            _QUEUED.release(_FRAME_HEADER_BYTES)
+            sender_for(self._home).count("stopping")
 
     def _write_link(self, entry: ConversationEntry, child_run_id: str | None) -> None:
         try:

@@ -14,7 +14,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from ..storage_format import release_later
-from .attempt_output import _FACTS, _QUEUED, _birth, _dispatch_fact, _exchange
+from .attempt_output import _FACTS, _QUEUED, _birth, _dispatch, _exchange
 from .capture_client import FrameType, encode_frame
 from .capture_sender import sender_for
 from .facts import (
@@ -171,7 +171,7 @@ class OperationHandle:
             return False
         self._pending.append(item)
         if not self._scheduled:
-            self._scheduled = _dispatch_fact(self._drain)
+            self._scheduled = _dispatch(_FACTS, self._drain)
             if not self._scheduled:
                 self._pending.pop()
                 _QUEUED.release(MAX_RECORD_BYTES)

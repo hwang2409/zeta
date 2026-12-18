@@ -20,6 +20,7 @@ from typing import Any
 
 from ...read_page import InvalidParams, Key, TooLarge, resume
 from ...session_incarnation import current_owner
+from .. import OTLP_URL
 from ..effects import is_effect_group, validate_effect_series
 from ..health import STORAGE_NUMBERS, CapacityState, CapacityWarning, CapState
 from ..owner import CaptureOwner, SessionOwner, owner_liveness
@@ -37,7 +38,7 @@ from . import content, facts
 from .capacity import low_water_bytes, measure_retained_files, normal_overshoot_bytes
 from .page import keyset_page
 from .paths import MAX_BYTES, RAW_DAYS, ROLLUP_DAYS, database_path
-from .process import OTLP_URL, home_health
+from .process import home_health
 from .store import (
     BUSY_TIMEOUT_MS,
     DAY_NS,
