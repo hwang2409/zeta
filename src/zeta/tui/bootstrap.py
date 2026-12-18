@@ -52,6 +52,7 @@ from ..skills import (
     discover_session_skills,
 )
 from ..skills.agent_catalog import discover_session_agents
+from ..storage_format import storage_upgrade
 from ..telemetry import Telemetry, TelemetryError
 from ..tools._shared.process import (
     BackgroundTaskNotice,
@@ -638,6 +639,9 @@ def _create_app_with_root(
     startup_warnings = (
         tuple(loaded_settings.warnings) + external_tools.warnings + account_warnings
     )
+    upgrade = storage_upgrade(manager.observed_storage_epoch)
+    if upgrade is not None:
+        startup_warnings = (upgrade.notice(), *startup_warnings)
     if manager.project_registry_unavailable is not None:
         startup_warnings = (
             manager.project_registry_unavailable.warning,
