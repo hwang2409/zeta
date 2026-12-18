@@ -30,7 +30,7 @@ from zeta.runtime.loop import AgentLoop
 from zeta.session_incarnation import create_incarnation, current_owner
 from zeta.skills import SkillCatalog
 from zeta.storage_format import advance
-from zeta.telemetry import facts
+from zeta.telemetry import ReceiverState, Telemetry, facts
 from zeta.telemetry.receiver import facts as fact_projection
 from zeta.telemetry.receiver import reader, store
 from zeta.tui.app import TUIApp
@@ -367,6 +367,35 @@ async def test_telemetry_below_incarnation_epoch_names_the_advance(tmp_path: Pat
         assert "telemetry content off: this zeta home is at storage epoch 18" in screen
         assert "--expected-epoch 18 --target-epoch 19" in screen
         assert "owner: deleted" not in screen
+    finally:
+        await app.close()
+
+
+class _FixedReceiver:
+    def __init__(self, state: ReceiverState) -> None:
+        self._state = state
+
+    def snapshot(self) -> ReceiverState:
+        return self._state
+
+
+@pytest.mark.asyncio
+async def test_telemetry_schema_mismatch_under_a_legacy_receiver_names_the_receiver_stop(tmp_path: Path) -> None:
+    app, home = _make_app(tmp_path)
+    version = {
+        "state": "receiver_version_mismatch", "producer_protocol": 1, "receiver_protocol": 0,
+        "action": "stop_receiver", "relaunched": False, "stale_producers": [], "stale_producers_omitted": 0,
+    }
+    app.telemetry = Telemetry(None, _FixedReceiver(ReceiverState("error", "receiver_version_mismatch", version=version)))
+    try:
+        with closing(sqlite3.connect(_init_db(home))) as db:
+            db.execute("PRAGMA user_version = 11")  # the legacy receiver keeps its own schema
+            db.commit()
+        assert await await_or_fail(app._slash_commands.dispatch_async(app, "/telemetry"), what="mismatch") == ""
+        screen = " ".join(" ".join(line.strip(" │") for line in _paint_rows(app, 80, 24)).split())
+        assert "telemetry schema mismatch" in screen
+        assert "restart zeta" not in screen, screen
+        assert "stop `zeta otel receiver` and a zeta session restarts it from the installed build" in screen, screen
     finally:
         await app.close()
 

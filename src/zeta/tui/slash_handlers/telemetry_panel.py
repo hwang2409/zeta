@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import sys
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
+from typing import Any
 
 from prompt_toolkit.document import Document
 
@@ -32,6 +34,38 @@ from ..overlay import FragmentLine, OverlayControl
 
 STALE_RESULT_MESSAGE = "telemetry result discarded: viewed session changed"
 
+_VERSION_ACTIONS = {
+    "stop_receiver": "captures are not recorded; stop `zeta otel receiver` and a zeta session restarts it from the installed build",
+    "wait_idle": "captures are not recorded; replaces it when older sessions are idle",
+    "restart_session": "captures from this session are not recorded; restart this session",
+}
+
+
+def version_action(version: dict[str, Any] | None) -> str | None:
+    """What fixes a receiver of another capture protocol, or None when there is no mismatch."""
+    if version is None or version["state"] in ("compatible", "replacing"):
+        return None
+    if version["relaunched"]:
+        theirs = version["receiver_protocol"]
+        return f"the receiver this process launched ({sys.executable}) still speaks protocol {theirs}; restart this session"
+    return _VERSION_ACTIONS[version["action"]]
+
+
+def version_notes(version: dict[str, Any] | None) -> list[str]:
+    """What the operator must do about a receiver of another protocol and stale producers."""
+    if version is None:
+        return []
+    action = version_action(version)
+    notes = [] if action is None else [action]
+    for producer in version["stale_producers"]:
+        notes.append(
+            f"at least {producer['unsent']} captures not recorded by {producer['kind']} pid {producer['pid']} "
+            f"(protocol {producer['producer_protocol']}); restart it"
+        )
+    if version["stale_producers_omitted"]:
+        notes.append(f"{version['stale_producers_omitted']} more stale producers")
+    return notes
+
 
 @dataclass(frozen=True, slots=True)
 class TelemetryCommandInput:
@@ -42,6 +76,7 @@ class TelemetryCommandInput:
     scope: TelemetryViewScope
     full_screen: bool
     width: int
+    receiver_version: dict[str, Any] | None = None
     usage_error: str | None = None
 
     def run(self) -> TelemetryCommandOutput:
@@ -95,9 +130,10 @@ def _run_telemetry_worker(inputs: TelemetryCommandInput) -> TelemetryCommandOutp
             warning=True,
         )
     except reader.SchemaMismatch:
+        # a receiver of another capture protocol keeps its own schema; restarting zeta does not migrate it
         lines = render_telemetry_error(
             "telemetry schema mismatch: database schema is unsupported",
-            "restart zeta so the built-in receiver migrates the database",
+            version_action(inputs.receiver_version) or "restart zeta so the built-in receiver migrates the database",
             inputs.scope,
             width=inputs.width,
         )
@@ -186,10 +222,13 @@ class TelemetryPanelMixin:
             params=params,
         )
         home = Path(self._zeta_home or env_home())
+        receiver = self.telemetry.receiver()
         return TelemetryCommandInput(
             home=home, home_epoch=self.loop.store.observed_storage_epoch,
             scope=scope, full_screen=full_screen,
-            width=max(1, frame_width - 2), usage_error=usage_error,
+            width=max(1, frame_width - 2),
+            receiver_version=None if receiver is None else receiver.version,
+            usage_error=usage_error,
         )
 
     def publish_slash_telemetry(self, output: object) -> str:
