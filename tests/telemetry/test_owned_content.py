@@ -19,9 +19,9 @@ from zeta.session_incarnation import (
     create_incarnation,
     current_owner,
 )
+from zeta.telemetry.lexical import REDACTED_SECRET
 from zeta.telemetry.receiver import content, reader, store
 from zeta.telemetry.receiver.paths import database_path
-from zeta.telemetry.lexical import REDACTED_SECRET
 from zeta.telemetry.redaction import ContentInvalidError, canonicalize
 
 

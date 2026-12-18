@@ -236,6 +236,95 @@ class SensitiveNameMatcher:
         return self.matched
 
 
+# Provider usage counters (Anthropic, OpenAI Responses/Codex, OpenAI Chat). Their names contain "token",
+# but they hold counts, not credentials. The set is closed and matched exactly (case-sensitive). A count
+# name keeps its value only when the value is a JSON number; a details name only when the value is an
+# object, whose own keys are classified again. Any other value under these names is suppressed.
+_USAGE_COUNT_KEYS = (
+    "input_tokens",
+    "output_tokens",
+    "total_tokens",
+    "cache_read_input_tokens",
+    "cache_creation_input_tokens",
+    "ephemeral_5m_input_tokens",
+    "ephemeral_1h_input_tokens",
+    "prompt_tokens",
+    "completion_tokens",
+    "cached_tokens",
+    "reasoning_tokens",
+    "audio_tokens",
+    "accepted_prediction_tokens",
+    "rejected_prediction_tokens",
+)
+_USAGE_DETAIL_KEYS = (
+    "input_tokens_details",
+    "output_tokens_details",
+    "prompt_tokens_details",
+    "completion_tokens_details",
+)
+_USAGE_TRIE, _USAGE_ACCEPT = _build_prefix_trie(_USAGE_COUNT_KEYS + _USAGE_DETAIL_KEYS)
+
+
+def _trie_end(word: str) -> int:
+    state = 0
+    for ch in word:
+        state = _USAGE_TRIE[state][ch]
+    return state
+
+
+_USAGE_DETAIL_ENDS = frozenset(_trie_end(word) for word in _USAGE_DETAIL_KEYS)
+
+
+class KeyDecision(StrEnum):
+    EMIT = "EMIT"
+    SUPPRESS = "SUPPRESS"
+    USAGE_COUNT = "USAGE_COUNT"
+
+
+class ObjectKeyMatcher:
+    """Classify one streamed JSON object key: plain, sensitive, or an exact provider usage counter.
+
+    A USAGE_COUNT key keeps its name; ``value_admitted`` then decides from the value's first JSON
+    character whether its value may be shown, so a credential string under a count name stays hidden.
+    """
+
+    __slots__ = ("_sens", "_usage")
+
+    def __init__(self) -> None:
+        self._sens = SensitiveNameMatcher()
+        self._usage = 0
+
+    def reset(self) -> None:
+        self._sens.reset()
+        self._usage = 0
+
+    @property
+    def suppressed(self) -> bool:
+        """True once the key is sensitive and can no longer be a usage counter."""
+        return self._sens.matched and self._usage < 0
+
+    def feed(self, chunk: str) -> None:
+        self._sens.feed(chunk)
+        state = self._usage
+        for ch in chunk:
+            if state < 0:
+                break
+            state = _USAGE_TRIE[state].get(ch, -1)
+        self._usage = state
+
+    def finish(self) -> KeyDecision:
+        if not self._sens.finish():
+            return KeyDecision.EMIT
+        if self._usage > 0 and _USAGE_ACCEPT[self._usage]:
+            return KeyDecision.USAGE_COUNT
+        return KeyDecision.SUPPRESS
+
+    def value_admitted(self, first: str) -> bool:
+        """For a USAGE_COUNT key: a details key admits an object, a count key admits a number."""
+        if self._usage in _USAGE_DETAIL_ENDS:
+            return first == "{"
+        return first == "-" or first in _ASCII_DIGITS
+
 class _PrivateKeyDetector:
     """Detect ``-----BEGIN [^-\r\n]*PRIVATE KEY`` (case-insensitive) in fixed state."""
 
