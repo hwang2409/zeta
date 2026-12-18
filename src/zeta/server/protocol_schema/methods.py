@@ -26,6 +26,7 @@ from ...telemetry.health import (
     VolumeState,
 )
 from ...telemetry.receiver import reader as telemetry
+from ...telemetry.receiver.process import MAX_STALE_PRODUCERS, PRODUCER_KINDS
 from ...telemetry.viewer import evidence as telemetry_evidence
 from ..handlers import project_state
 from ..handlers.history import HISTORY_FIRST_PAGE_ENTRIES
@@ -401,8 +402,22 @@ DEFS["telemetry_health"] = _object({
     })),
     "capture": _nullable(_CAPTURE_HEALTH),
 })
+_UNSIGNED = {"type": "integer", "minimum": 0}
+_STALE_PRODUCER = _object({
+    "pid": _UNSIGNED, "kind": _enum(*PRODUCER_KINDS), "producer_protocol": _UNSIGNED,
+    "first_seen_ns": _UNSIGNED, "unsent": _UNSIGNED,
+}, closed=True)
+DEFS["telemetry_receiver_version"] = _object({
+    "state": _enum("compatible", "replacing", "receiver_version_mismatch"),
+    "producer_protocol": _UNSIGNED, "receiver_protocol": _UNSIGNED,
+    "action": _nullable(_enum("wait_idle", "stop_receiver", "restart_session")),
+    "relaunched": BOOLEAN,
+    "stale_producers": {**_array(_STALE_PRODUCER), "maxItems": MAX_STALE_PRODUCERS},
+    "stale_producers_omitted": _UNSIGNED,
+}, closed=True)
 _TELEMETRY_LIVE = {
     "receiver": _nullable(_enum("starting", "ready", "stopped", "error")),
+    "receiver_version": _nullable(_ref("telemetry_receiver_version")),
     "last_export": _nullable(_enum("ok", "error")), "last_export_ns": _NS,
     "health": _ref("telemetry_health"),
 }

@@ -206,12 +206,13 @@ def drain_controls(home):
     )
     from zeta.telemetry.capture_path import capture_address
     from zeta.telemetry.capture_sender import sender_for
+    from zeta.telemetry.spool import CAPTURE_SOCKET_NAME
 
     sender = sender_for(home)
     committed = {}
     with closing(socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)) as peer:
         peer.settimeout(5)
-        with capture_address(home / "telemetry" / "capture-v2.sock") as address:
+        with capture_address(home / "telemetry" / CAPTURE_SOCKET_NAME) as address:
             peer.connect(address)
 
         def exchange(name, payload, reply):
@@ -232,7 +233,7 @@ def drain_controls(home):
                 committed["watermark"] = response["watermark"]
             return response
 
-        if not sender.recover(exchange, home / "telemetry" / "capture-v2.sock") or (
+        if not sender.recover(exchange, home / "telemetry" / CAPTURE_SOCKET_NAME) or (
                 "sequence" in committed and committed["sequence"] != committed["watermark"]):
             raise RuntimeError("capture control drain not proven")
     # Empty when no client terminal was pending: the receiver writes ``available`` with the content.
@@ -1181,12 +1182,13 @@ def control_recovery(home, raw, *, smoke):
     from zeta.telemetry.receiver import control
     from zeta.telemetry.receiver.capture import CaptureServer
     from zeta.telemetry.receiver.store import Writer
+    from zeta.telemetry.spool import CAPTURE_SOCKET_NAME
 
     session = "s" * 96
     _, owner = synthetic_owner(home, session)
     directory = home / "telemetry"
     directory.mkdir(mode=0o700)
-    path = directory / "capture-v2.sock"
+    path = directory / CAPTURE_SOCKET_NAME
     db_path = directory / "telemetry.sqlite3"
     clock = 10**18
     generations = set()

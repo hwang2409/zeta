@@ -9,11 +9,20 @@ supervisor stops, or stop it with a signal. Health checks and launches run on on
 only reads an attribute, so status never waits on the receiver. When another home's receiver
 holds the port, the supervisor starts nothing. Export sends only after a health check confirmed
 this home's receiver. Every launched child is reaped by a daemon thread, so none stays a zombie.
+
+Each health check also compares capture protocols (``process.receiver_version``). A receiver
+older than this build is asked to exit with a capture RETIRE; it agrees only when a supervisor
+started it and it is idle. Then the supervisor waits for its lock to free and launches this
+build's receiver. Any other mismatch shows in the state as ``receiver_version_mismatch`` with
+the action that fixes it; captures meanwhile find no socket of their protocol and are counted
+as ``receiver_unavailable``, never sent to a receiver that would refuse them.
 """
 
 from __future__ import annotations
 
+import fcntl
 import importlib.util
+import os
 import sys
 import threading
 import time
@@ -23,15 +32,18 @@ from typing import Any
 
 from ...core.process_env import subprocess_env
 from .. import HOST, OTLP_URL, PORT, ReceiverState, TelemetryError
+from ..capture_client import retire_receiver
 from ..health import receiver_health
 from . import process
-from .process import _home_id
+from .process import MISMATCH, _home_id, open_receiver_lock
 
 POLL_SECONDS = 10.0
 STARTUP_SECONDS = 15.0
 STARTUP_POLL_SECONDS = 0.2
 MAX_LAUNCHES = 5  # consecutive failed launches before the supervisor only watches
 MAX_BACKOFF_SECONDS = 30.0
+# A retired receiver drains its capture threads (5 s + 5 s) and closes its writer (2 x 5 s) before its lock frees.
+RETIRE_EXIT_SECONDS = 30.0
 _COMMAND = "import sys; from zeta.cli.main import main; sys.exit(main())"
 
 
@@ -66,6 +78,10 @@ def _launch(home: Path) -> Popen:
 
 
 FOREIGN_HOME = "port 4323 held by another zeta home"
+# Home ids this process already replaced a stale receiver for: a relaunch that still speaks
+# an older protocol is this process's own build, so a second RETIRE would only loop.
+_replaced_homes: set[str] = set()
+_replaced_lock = threading.Lock()
 
 
 class ReceiverSupervisor:
@@ -77,6 +93,7 @@ class ReceiverSupervisor:
         self._thread = threading.Thread(target=self._run, name="zeta-otel-receiver", daemon=True)
 
     def start(self) -> None:
+        process.register_supervised(self._home)
         self._thread.start()
 
     def snapshot(self) -> ReceiverState:
@@ -105,11 +122,10 @@ class ReceiverSupervisor:
             running = _health()
             if running is not None:
                 failures = 0
-                if running["home_id"] == self.home_id:
-                    health, storage, capture = receiver_health(running)
-                    self._state = ReceiverState("ready", health=health, storage=storage, capture=capture)
-                else:
+                if running["home_id"] != self.home_id:
                     self._state = ReceiverState("error", FOREIGN_HOME)
+                elif self._check_version(running):
+                    continue  # a replacement receiver was launched: check it at once
                 self._stopped.wait(POLL_SECONDS)
                 continue
             if failures >= MAX_LAUNCHES:
@@ -125,6 +141,72 @@ class ReceiverSupervisor:
             self._state = ReceiverState("starting")
             if not self._launch_once():
                 failures += 1
+
+    def _check_version(self, running: dict[str, Any]) -> bool:
+        """Publish this home's receiver state; True after it replaced a stale receiver."""
+        health, storage, capture = receiver_health(running)
+        version = process.receiver_version(running, self._home)
+
+        def show(action: str | None = None, **changes: Any) -> None:
+            if version["state"] == "compatible":
+                self._state = ReceiverState("ready", health=health, storage=storage, capture=capture, version=version)
+            else:
+                self._state = ReceiverState("error", MISMATCH, health=health, storage=storage, capture=capture,
+                                            version={**version, "action": action or version["action"], **changes})
+
+        protocol, ours = version["receiver_protocol"], version["producer_protocol"]
+        if not 1 <= protocol < ours:  # compatible, a newer receiver, or a legacy one nothing can retire
+            show()
+            return False
+        if capture is None or capture["receiver_generation"] is None or capture["state"] == "failed":
+            show("stop_receiver")  # no capture socket can answer a RETIRE
+            return False
+        if capture["state"] != "stopping":  # stopping: another producer's RETIRE won
+            with _replaced_lock:
+                relaunched = self.home_id in _replaced_homes
+            if relaunched:
+                show("restart_session", relaunched=True)
+                return False
+            result = retire_receiver(self._home, protocol, ours)
+            if result == "busy":
+                show("wait_idle")
+                return False
+            if result not in ("complete", "stopping", "unanswered"):
+                show("stop_receiver")  # not_owned, not_stale, or a reason this build does not know
+                return False
+        else:
+            result = "stopping"
+        self._state = ReceiverState("starting", health=health, storage=storage, capture=capture,
+                                    version={**version, "state": "replacing", "action": None})
+        deadline = time.monotonic() + RETIRE_EXIT_SECONDS
+        while not self._receiver_exited():
+            if time.monotonic() >= deadline:
+                # a receiver that agreed and did not exit needs a manual stop; any other one may
+                # still be serving a capture we did not see: wait and ask again
+                show("stop_receiver" if result == "complete" else "wait_idle")
+                return False
+            if self._stopped.wait(STARTUP_POLL_SECONDS):
+                return False
+        if self._stopped.is_set():
+            return False
+        self._launch_once()
+        with _replaced_lock:
+            _replaced_homes.add(self.home_id)
+        return True
+
+    def _receiver_exited(self) -> bool:
+        """The old receiver released the home's receiver lock (this probe frees it at once)."""
+        try:
+            lock = open_receiver_lock(self._home / "telemetry")
+        except (OSError, RuntimeError):
+            return False
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return False
+        finally:
+            os.close(lock)  # closing the descriptor releases the lock
+        return True
 
     def _launch_once(self) -> bool:
         """Launch one receiver and wait until some receiver of this home answers."""

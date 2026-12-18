@@ -1436,7 +1436,7 @@ integer Unix nanoseconds; ids are lowercase hex strings; absent values are
 `telemetry_status` takes `{}` and returns:
 
 ```json
-{"enabled":true,"receiver":"ready","endpoint":"builtin","last_export":null,"last_export_ns":null,"raw_days":14,"rollup_days":90,"max_bytes":1073741824,"used_bytes":0,"oldest_raw_ns":null,"oldest_rollup_ns":null,"over_cap":false,"volume_7d":null,"health":{"receiver":null,"exporter":null,"storage":null,"capture":null}}
+{"enabled":true,"receiver":"ready","receiver_version":null,"endpoint":"builtin","last_export":null,"last_export_ns":null,"raw_days":14,"rollup_days":90,"max_bytes":1073741824,"used_bytes":0,"oldest_raw_ns":null,"oldest_rollup_ns":null,"over_cap":false,"volume_7d":null,"health":{"receiver":null,"exporter":null,"storage":null,"capture":null}}
 ```
 
 - `enabled`: `[otel].endpoint` is configured and the database exists.
@@ -1444,8 +1444,25 @@ integer Unix nanoseconds; ids are lowercase hex strings; absent values are
   supervisor's latest state: `starting` while it launches a receiver, `ready`
   when the receiver on `127.0.0.1:4323` reports this home's id, `stopped`
   between failed launches, `error` after five failed launches in a row or
-  while another zeta home's receiver holds the port.
+  while another zeta home's receiver holds the port, or `error` while the
+  receiver's capture protocol differs from this build's (see `receiver_version`).
   Otherwise `ready` when that receiver reports this home's id, else `stopped`.
+- `receiver_version`: `null` until a receiver of this home answered, else
+  `{state, producer_protocol, receiver_protocol, action, relaunched,
+  stale_producers, stale_producers_omitted}`. `state` is `compatible`,
+  `replacing` (this process asked an older, idle, auto-started receiver to exit
+  and starts its own; `receiver` is `starting`), or `receiver_version_mismatch`
+  (`receiver` is `error`; captures of this build are not recorded). `action`
+  says what fixes a mismatch: `wait_idle` (it replaces the receiver when older
+  producers are idle), `stop_receiver` (stop the receiver; a session restarts it
+  from the installed build), or `restart_session` (this session is older than
+  the receiver; `relaunched` is true when this process already replaced the
+  receiver once). `stale_producers` lists, oldest first, at most 16 running
+  processes of this home without a supervisor (`kind` is `zeta`,
+  `subscription_proxy`, `subscription_proxy_codex`, or `session_sync`) whose
+  captures this receiver does not record: `{pid, kind, producer_protocol,
+  first_seen_ns, unsent}`, where `unsent` is a lower bound;
+  `stale_producers_omitted` counts the rest.
 - `endpoint`: `builtin` for exactly `http://127.0.0.1:4323/v1/traces`,
   `external` for another configured endpoint, or `null`.
 - `last_export`: `ok` or `error` for this serve process's latest export
@@ -1730,7 +1747,7 @@ Params: `{"start_ns":null,"end_ns":null,"bucket":"hour","limit":200,"cursor":nul
 `bucket` is `hour` or `day`; `limit` is 1 to 200. Result:
 
 ```json
-{"status":{"enabled":true,"receiver":"ready","endpoint":"builtin","last_export":null,"last_export_ns":null,"raw_days":14,"rollup_days":90,"max_bytes":1073741824,"used_bytes":0,"oldest_raw_ns":null,"oldest_rollup_ns":null,"over_cap":false},"totals":{"start_ns":0,"end_ns":0,"sessions":0,"traces":0,"spans":0,"errors":0,"model_calls":0,"tool_calls":0,"input_tokens":0,"output_tokens":0,"total_tokens":0,"duration_ns":0},"series":[{"start_ns":0,"end_ns":0,"sessions":0,"traces":0,"spans":0,"errors":0,"model_calls":0,"tool_calls":0,"input_tokens":0,"output_tokens":0,"total_tokens":0,"duration_ns":0}],"active_models":0,"active_tools":0,"next_cursor":null}
+{"status":{"enabled":true,"receiver":"ready","receiver_version":null,"endpoint":"builtin","last_export":null,"last_export_ns":null,"raw_days":14,"rollup_days":90,"max_bytes":1073741824,"used_bytes":0,"oldest_raw_ns":null,"oldest_rollup_ns":null,"over_cap":false},"totals":{"start_ns":0,"end_ns":0,"sessions":0,"traces":0,"spans":0,"errors":0,"model_calls":0,"tool_calls":0,"input_tokens":0,"output_tokens":0,"total_tokens":0,"duration_ns":0},"series":[{"start_ns":0,"end_ns":0,"sessions":0,"traces":0,"spans":0,"errors":0,"model_calls":0,"tool_calls":0,"input_tokens":0,"output_tokens":0,"total_tokens":0,"duration_ns":0}],"active_models":0,"active_tools":0,"next_cursor":null}
 ```
 
 `status` is `telemetry_status`. `totals` is one point for the whole range
@@ -3012,12 +3029,12 @@ first. `state` uses the same values as the top-level `state`, and
 is not listed. Without the feature, the key is omitted.
 
 With `telemetry_read_v1`, the result also has `telemetry`:
-`{"receiver": "ready" | "starting" | "stopped" | "error" | null, "last_export": "ok" | "error" | null, "last_export_ns": integer | null, "health": TelemetryHealth}`.
+`{"receiver": "ready" | "starting" | "stopped" | "error" | null, "receiver_version": object | null, "last_export": "ok" | "error" | null, "last_export_ns": integer | null, "health": TelemetryHealth}`.
 `receiver` is this serve process's latest view of the built-in receiver, or
 `null` when its `[otel].endpoint` is not the built-in one. `last_export` is the
 result of this process's latest export batch and `last_export_ns` when it
-finished; both are `null` before the first batch. `health` has the shape
-described under `telemetry_status`, but carries cached values only. `status`
+finished; both are `null` before the first batch. `receiver_version` and
+`health` have the shapes described under `telemetry_status`, but carries cached values only. `status`
 never reads the receiver or disk for telemetry; `telemetry_status` may also
 measure local storage and check an unsupervised receiver off-loop. Without the feature, the key is
 omitted.

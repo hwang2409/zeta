@@ -62,6 +62,7 @@ from ..owner import (
 )
 from ..redaction import canonicalize
 from ..spool import (
+    CAPTURE_PROTOCOL,
     CAPTURE_SOCKET_NAME,
     CapacityRefused,
     SpoolLedger,
@@ -96,6 +97,8 @@ UPLOAD_PROGRESS_SECONDS = 2.0
 WORKER_FAILED_SECONDS = 30.0
 # The pump replays the body to the child as one fixed body generation.
 _REPLAY_GENERATION = 1
+# A RETIRE is refused as ``busy`` until no capture connection closed for this long.
+RETIRE_QUIET_SECONDS = 5.0
 
 
 @dataclass(slots=True, eq=False)
@@ -318,6 +321,7 @@ class CaptureServer:
         owner_sweep_interval: float = content.SWEEP_INTERVAL_SECONDS,
         worker_failed_after: float = WORKER_FAILED_SECONDS,
         touch_idle: Callable[[], None] = lambda: None,
+        retire: Callable[[], None] | None = None,
     ) -> None:
         self._directory = directory
         self._home = home or directory.parent
@@ -328,6 +332,11 @@ class CaptureServer:
         self._force_tx_spill = force_tx_spill
         self._owner_sweep_interval = owner_sweep_interval
         self._worker_failed_after = worker_failed_after
+        # Only an idle-exit receiver (one a supervisor started) can be retired by a newer producer.
+        self._retire = retire
+        self._retire_handlers: set[threading.Thread] = set()
+        self._last_capture_close = float("-inf")
+        self._closed = False
 
         self._generation_bytes = secrets.token_bytes(16)
         self._generation_hex = self._generation_bytes.hex()
@@ -564,7 +573,12 @@ class CaptureServer:
             except OSError:
                 pass
             with self._lock:
-                self._connections.pop(threading.current_thread(), None)
+                handler = threading.current_thread()
+                if handler in self._retire_handlers:
+                    self._retire_handlers.discard(handler)
+                else:
+                    self._last_capture_close = time.monotonic()
+                self._connections.pop(handler, None)
                 self._publish_health_locked()
                 if not self._connections:
                     self._ingress.notify_all()
@@ -720,6 +734,9 @@ class CaptureServer:
         if kind is FrameType.OUTPUT_LINK:
             self._serve_output_link(conn, packet)
             return
+        if kind is FrameType.RETIRE:
+            self._serve_retire(conn, packet)
+            return
         parsed = self._parse_hello(conn, packet)
         if parsed is None:
             return
@@ -745,6 +762,34 @@ class CaptureServer:
                 if not record.owned:
                     record.done.set()
                     self._attempts.pop(key, None)
+
+    def _serve_retire(self, conn: socket.socket, packet: bytes) -> None:
+        """Exit for a newer producer only when owned (idle-exit), stale, and idle; decided under the lock."""
+        body = fields(decode_json_payload(packet), "capture_protocol")
+        protocol = integer(body["capture_protocol"], 1 << 31)
+        with self._lock:
+            # This connection is not capture work; a capture connection whose first frame
+            # is not read yet still counts as busy.
+            self._retire_handlers.add(threading.current_thread())
+            if self._retire is None:
+                raise ControlRefused("not_owned")
+            if protocol <= CAPTURE_PROTOCOL:
+                raise ControlRefused("not_stale")
+            if (
+                len(self._connections) > len(self._retire_handlers)
+                or self._admission.admitted
+                or time.monotonic() - self._last_capture_close < RETIRE_QUIET_SECONDS
+            ):
+                raise ControlRefused("busy")
+            self._stop_admission_locked()
+        send_json_frame(conn, FrameType.COMPLETE, {})
+        self._retire()
+
+    def _stop_admission_locked(self) -> None:
+        self._stopping.set()
+        self._admission.stopping = True
+        self._state = CaptureState.STOPPING
+        self._publish_health_locked()
 
     def _admit_capture(self, conn: socket.socket, record: _AttemptRecord, attempt_id: str, facts: CaptureFacts) -> None:
         # One attempt has one outcome: committed content replays, a durable terminal refuses.
@@ -1042,14 +1087,12 @@ class CaptureServer:
             child.close()
 
     def close(self) -> None:
-        first_close = not self._stopping.is_set()
         with self._ingress:
-            self._stopping.set()
-            self._admission.stopping = True
-            self._state = CaptureState.STOPPING
+            first_close = not self._closed
+            self._closed = True
             if first_close:
                 self._shutdown_count += 1
-            self._publish_health_locked()
+            self._stop_admission_locked()
             # Every admitted capture, uploading or owned, gets a durable terminal
             # before any socket closes. A refusal the client never reads is still recorded.
             admitted = [(record.owner, key[2]) for key, record in self._attempts.items()

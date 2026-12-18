@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import functools
 import inspect
+import sys
 import time
 from collections.abc import Awaitable, Callable
 from typing import Any
@@ -77,6 +78,13 @@ from .telemetry_panel import TelemetryPanelMixin
 
 def _validate_model_name(provider: str, model: str) -> None:
     validate_model_name(provider, model)
+
+
+_VERSION_ACTIONS = {
+    "stop_receiver": "captures are not recorded; stop `zeta otel receiver` and a zeta session restarts it from the installed build",
+    "wait_idle": "captures are not recorded; replaces it when older sessions are idle",
+    "restart_session": "captures from this session are not recorded; restart this session",
+}
 
 
 class SlashHandlerMixin(TelemetryPanelMixin):
@@ -209,9 +217,29 @@ class SlashHandlerMixin(TelemetryPanelMixin):
         if receiver is None:
             return None
         state = receiver.state if receiver.error is None else f"{receiver.state} ({receiver.error})"
+        version = receiver.version
+        notes = []
+        if version is not None and version["state"] != "compatible":
+            theirs, ours = version["receiver_protocol"], version["producer_protocol"]
+            if version["state"] == "replacing":
+                state = f"{receiver.state} (replacing receiver protocol {theirs})"
+            else:
+                state = f"{receiver.state} ({receiver.error}: receiver protocol {theirs}, this build {ours})"
+                notes.append(_VERSION_ACTIONS[version["action"]] if not version["relaunched"] else (
+                    f"the receiver this process launched ({sys.executable}) still speaks protocol {theirs}; restart this session"
+                ))
+        for producer in () if version is None else version["stale_producers"]:
+            notes.append(
+                f"at least {producer['unsent']} captures not recorded by {producer['kind']} pid {producer['pid']} "
+                f"(protocol {producer['producer_protocol']}); restart it"
+            )
+        if version is not None and version["stale_producers_omitted"]:
+            notes.append(f"{version['stale_producers_omitted']} more stale producers")
         lost = (receiver.capture or {}).get("receiver_down_unrecorded_attempts")
         # An upper bound: the receiver that restarted counted what its predecessor left behind.
-        lost_text = f" · up to {lost} captures lost at receiver restart" if lost else ""
+        if lost:
+            notes.append(f"up to {lost} captures lost at receiver restart")
+        lost_text = "".join(f" · {note}" for note in notes)
         if live["last_export_ns"] is None:
             return f"{OTLP_URL} {state}, no export yet{lost_text}"
         age = max(0, (time.time_ns() - live["last_export_ns"]) // 1_000_000_000)

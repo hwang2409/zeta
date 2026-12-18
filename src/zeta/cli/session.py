@@ -229,7 +229,9 @@ def _run_transfer(args: argparse.Namespace, out: IO[str], err: IO[str]) -> int:
         resolve_transport,
     )
     from ..telemetry import builtin_capture_home
+    from ..telemetry.receiver.process import set_producer_kind
 
+    set_producer_kind("session_sync")
     home = env_home()
     try:
         transport = resolve_transport(

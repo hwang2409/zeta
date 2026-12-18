@@ -25,9 +25,9 @@ from .capture_control import (
     Terminal,
 )
 from .capture_path import capture_address
-from .capture_sender import all_senders, sender_for
+from .capture_sender import all_senders, count_unavailable, sender_for
 from .owner import CaptureOwner, owner_liveness, owner_storage_key, owner_to_wire
-from .spool import CAPTURE_SOCKET_NAME
+from .spool import CAPTURE_SOCKET_NAME, capture_socket_name
 
 MAX_CHUNK_BYTES = 65_536
 # Control recovery may need a new connection per phase: a lease resume, closing a
@@ -138,6 +138,8 @@ class FrameType(IntEnum):
     UPLOAD_CHUNK = 31
     UPLOAD_END = 32
     UPLOADED = 33
+    # Frozen for every protocol >= 1, so a newer producer can retire any older receiver.
+    RETIRE = 34
 
 
 class ProtocolFrameError(RuntimeError):
@@ -658,6 +660,31 @@ def flush_controls(timeout: float) -> None:
                 break
 
 
+RETIRE_REPLY_SECONDS = 1.0
+
+
+def retire_receiver(home: Path, receiver_protocol: int, producer_protocol: int) -> str:
+    """Ask ``home``'s receiver of ``receiver_protocol`` to exit; it decides under its own lock.
+
+    Returns ``complete``, the receiver's refusal reason (``busy``, ``not_owned``, ``not_stale``,
+    ``stopping``, ...), or ``unanswered`` when it was not reachable, closed, or did not answer in
+    time: a receiver that already decided another RETIRE closes new connections unanswered.
+    """
+    target = home / "telemetry" / capture_socket_name(receiver_protocol)
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock, capture_address(target) as address:
+            sock.settimeout(RETIRE_REPLY_SECONDS)
+            sock.connect(address)
+            send_json_frame(sock, FrameType.RETIRE, {"capture_protocol": producer_protocol})
+            kind, payload = recv_frame(sock)
+            reason = decode_json_payload(payload).get("reason") if kind is FrameType.REFUSE else None
+    except (OSError, EOFError, ProtocolFrameError):
+        return "unanswered"
+    if kind is FrameType.COMPLETE:
+        return "complete"
+    return reason if isinstance(reason, str) else "invalid"
+
+
 def wait_uploads(timeout: float) -> bool:
     """Wait until no capture in this process is still uploading; False on timeout."""
     with _uploads:
@@ -678,7 +705,7 @@ def start_capture(
     connect_timeout: float = 2.0,
     io_timeout: float = 30.0,
 ) -> CaptureHandle:
-    """Start a non-blocking one-upload capture over ``capture-v2.sock`` using ``body_ref``."""
+    """Start a non-blocking one-upload capture over this protocol's capture socket using ``body_ref``."""
     if not attempt_id or len(attempt_id) > 128 or not attempt_id.isascii():
         body_ref.release()
         raise ValueError("invalid attempt_id")
@@ -691,7 +718,7 @@ def start_capture(
             return
         if outcome.status == "receiver_unavailable":
             if on_unavailable is None:
-                sender.count(outcome.status)
+                count_unavailable(home)
             else:
                 on_unavailable()
             return

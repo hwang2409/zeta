@@ -16,6 +16,9 @@ from ..capture_control import (
 )
 from .control import Request
 
+# First frames that need no control recovery; the caller serves them.
+_STANDALONE = (FrameType.OUTPUT_BATCH, FrameType.OUTPUT_LINK, FrameType.OUTPUT_RECEIPT, FrameType.FACT_BATCH, FrameType.RETIRE)
+
 
 def recover(conn: socket.socket, generation: str, write: Callable[[Request], dict], fault=None) -> tuple[FrameType, bytes]:
     """Return the raw HELLO bytes only after this stream drains its committed watermark."""
@@ -24,7 +27,7 @@ def recover(conn: socket.socket, generation: str, write: Callable[[Request], dic
     conn.settimeout(1)
     while True:
         kind, payload = recv_frame(conn)
-        if kind in (FrameType.OUTPUT_BATCH, FrameType.OUTPUT_LINK, FrameType.OUTPUT_RECEIPT, FrameType.FACT_BATCH) and incarnation is None:
+        if kind in _STANDALONE and incarnation is None:
             return kind, payload
         if kind == FrameType.HELLO:
             if incarnation is None or drained is None:

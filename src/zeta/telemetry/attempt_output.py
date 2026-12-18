@@ -27,7 +27,7 @@ from .capture_client import (
     recv_frame,
 )
 from .capture_path import capture_address
-from .capture_sender import sender_for
+from .capture_sender import count_unavailable, sender_for
 from .facts import MAX_RECORD_BYTES
 from .owner import CaptureOwner, SessionOwner, owner_to_wire
 from .redaction import canonicalize
@@ -613,7 +613,7 @@ def outage_counter(home: Path) -> Callable[[], None]:
         nonlocal counted
         with lock:
             if not counted:
-                sender_for(home).count("receiver_unavailable")
+                count_unavailable(home)
                 counted = True
 
     return count
