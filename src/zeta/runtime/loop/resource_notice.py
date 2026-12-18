@@ -46,7 +46,11 @@ def _usage_parts(state: UsageState | None, now: datetime) -> list[str]:
         for w in live
     ]
     binding = max(live, key=lambda w: w.used_percent)
-    parts.append(f"resets {binding.resets_at.astimezone().strftime('%m-%d %H:%M')}")
+    parts.append(
+        f"resets {binding.resets_at.astimezone().strftime('%m-%d %H:%M')}"
+        if binding.reset_known
+        else "no reset time from the provider"
+    )
     if state is not None and state.freshness != "now":
         parts.append(f"as of {snapshot.captured_at.astimezone().strftime('%H:%M')}")
     return parts

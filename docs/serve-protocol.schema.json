@@ -7577,6 +7577,9 @@
                   "subscription_limit"
                 ]
               },
+              "reset_known": {
+                "type": "boolean"
+              },
               "retry_after": {
                 "type": "number"
               },
@@ -9600,6 +9603,9 @@
                       "subscription_limit"
                     ]
                   },
+                  "reset_known": {
+                    "type": "boolean"
+                  },
                   "retry_after": {
                     "type": "number"
                   },
@@ -10921,7 +10927,117 @@
                     "label": {
                       "type": "string"
                     },
-                    "usage": true
+                    "usage": {
+                      "properties": {
+                        "error": {
+                          "anyOf": [
+                            {
+                              "type": "string"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        },
+                        "freshness": {
+                          "type": "string"
+                        },
+                        "snapshot": {
+                          "anyOf": [
+                            {
+                              "properties": {
+                                "captured_at": {
+                                  "type": "string"
+                                },
+                                "model_windows": {
+                                  "items": {
+                                    "properties": {
+                                      "kind": {
+                                        "type": "string"
+                                      },
+                                      "reset_known": {
+                                        "const": false,
+                                        "description": "only false: resets_at is the next check, not a reset"
+                                      },
+                                      "resets_at": {
+                                        "type": "string"
+                                      },
+                                      "used_percent": {
+                                        "type": "number"
+                                      },
+                                      "window_minutes": {
+                                        "type": "integer"
+                                      }
+                                    },
+                                    "required": [
+                                      "kind",
+                                      "resets_at",
+                                      "used_percent",
+                                      "window_minutes"
+                                    ],
+                                    "type": "object"
+                                  },
+                                  "type": "array"
+                                },
+                                "source": {
+                                  "type": "string"
+                                },
+                                "version": {
+                                  "type": "integer"
+                                },
+                                "windows": {
+                                  "items": {
+                                    "properties": {
+                                      "kind": {
+                                        "type": "string"
+                                      },
+                                      "reset_known": {
+                                        "const": false,
+                                        "description": "only false: resets_at is the next check, not a reset"
+                                      },
+                                      "resets_at": {
+                                        "type": "string"
+                                      },
+                                      "used_percent": {
+                                        "type": "number"
+                                      },
+                                      "window_minutes": {
+                                        "type": "integer"
+                                      }
+                                    },
+                                    "required": [
+                                      "kind",
+                                      "resets_at",
+                                      "used_percent",
+                                      "window_minutes"
+                                    ],
+                                    "type": "object"
+                                  },
+                                  "type": "array"
+                                }
+                              },
+                              "required": [
+                                "captured_at",
+                                "model_windows",
+                                "source",
+                                "version",
+                                "windows"
+                              ],
+                              "type": "object"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        }
+                      },
+                      "required": [
+                        "error",
+                        "freshness",
+                        "snapshot"
+                      ],
+                      "type": "object"
+                    }
                   },
                   "required": [
                     "account",
@@ -10974,7 +11090,117 @@
                         "label": {
                           "type": "string"
                         },
-                        "usage": true
+                        "usage": {
+                          "properties": {
+                            "error": {
+                              "anyOf": [
+                                {
+                                  "type": "string"
+                                },
+                                {
+                                  "type": "null"
+                                }
+                              ]
+                            },
+                            "freshness": {
+                              "type": "string"
+                            },
+                            "snapshot": {
+                              "anyOf": [
+                                {
+                                  "properties": {
+                                    "captured_at": {
+                                      "type": "string"
+                                    },
+                                    "model_windows": {
+                                      "items": {
+                                        "properties": {
+                                          "kind": {
+                                            "type": "string"
+                                          },
+                                          "reset_known": {
+                                            "const": false,
+                                            "description": "only false: resets_at is the next check, not a reset"
+                                          },
+                                          "resets_at": {
+                                            "type": "string"
+                                          },
+                                          "used_percent": {
+                                            "type": "number"
+                                          },
+                                          "window_minutes": {
+                                            "type": "integer"
+                                          }
+                                        },
+                                        "required": [
+                                          "kind",
+                                          "resets_at",
+                                          "used_percent",
+                                          "window_minutes"
+                                        ],
+                                        "type": "object"
+                                      },
+                                      "type": "array"
+                                    },
+                                    "source": {
+                                      "type": "string"
+                                    },
+                                    "version": {
+                                      "type": "integer"
+                                    },
+                                    "windows": {
+                                      "items": {
+                                        "properties": {
+                                          "kind": {
+                                            "type": "string"
+                                          },
+                                          "reset_known": {
+                                            "const": false,
+                                            "description": "only false: resets_at is the next check, not a reset"
+                                          },
+                                          "resets_at": {
+                                            "type": "string"
+                                          },
+                                          "used_percent": {
+                                            "type": "number"
+                                          },
+                                          "window_minutes": {
+                                            "type": "integer"
+                                          }
+                                        },
+                                        "required": [
+                                          "kind",
+                                          "resets_at",
+                                          "used_percent",
+                                          "window_minutes"
+                                        ],
+                                        "type": "object"
+                                      },
+                                      "type": "array"
+                                    }
+                                  },
+                                  "required": [
+                                    "captured_at",
+                                    "model_windows",
+                                    "source",
+                                    "version",
+                                    "windows"
+                                  ],
+                                  "type": "object"
+                                },
+                                {
+                                  "type": "null"
+                                }
+                              ]
+                            }
+                          },
+                          "required": [
+                            "error",
+                            "freshness",
+                            "snapshot"
+                          ],
+                          "type": "object"
+                        }
                       },
                       "required": [
                         "account",
@@ -11095,7 +11321,117 @@
                 "label": {
                   "type": "string"
                 },
-                "usage": true
+                "usage": {
+                  "properties": {
+                    "error": {
+                      "anyOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "freshness": {
+                      "type": "string"
+                    },
+                    "snapshot": {
+                      "anyOf": [
+                        {
+                          "properties": {
+                            "captured_at": {
+                              "type": "string"
+                            },
+                            "model_windows": {
+                              "items": {
+                                "properties": {
+                                  "kind": {
+                                    "type": "string"
+                                  },
+                                  "reset_known": {
+                                    "const": false,
+                                    "description": "only false: resets_at is the next check, not a reset"
+                                  },
+                                  "resets_at": {
+                                    "type": "string"
+                                  },
+                                  "used_percent": {
+                                    "type": "number"
+                                  },
+                                  "window_minutes": {
+                                    "type": "integer"
+                                  }
+                                },
+                                "required": [
+                                  "kind",
+                                  "resets_at",
+                                  "used_percent",
+                                  "window_minutes"
+                                ],
+                                "type": "object"
+                              },
+                              "type": "array"
+                            },
+                            "source": {
+                              "type": "string"
+                            },
+                            "version": {
+                              "type": "integer"
+                            },
+                            "windows": {
+                              "items": {
+                                "properties": {
+                                  "kind": {
+                                    "type": "string"
+                                  },
+                                  "reset_known": {
+                                    "const": false,
+                                    "description": "only false: resets_at is the next check, not a reset"
+                                  },
+                                  "resets_at": {
+                                    "type": "string"
+                                  },
+                                  "used_percent": {
+                                    "type": "number"
+                                  },
+                                  "window_minutes": {
+                                    "type": "integer"
+                                  }
+                                },
+                                "required": [
+                                  "kind",
+                                  "resets_at",
+                                  "used_percent",
+                                  "window_minutes"
+                                ],
+                                "type": "object"
+                              },
+                              "type": "array"
+                            }
+                          },
+                          "required": [
+                            "captured_at",
+                            "model_windows",
+                            "source",
+                            "version",
+                            "windows"
+                          ],
+                          "type": "object"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    }
+                  },
+                  "required": [
+                    "error",
+                    "freshness",
+                    "snapshot"
+                  ],
+                  "type": "object"
+                }
               },
               "required": [
                 "account",

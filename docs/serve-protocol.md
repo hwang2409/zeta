@@ -3247,7 +3247,10 @@ null), and `retry_after` (seconds). The child stays running. When the provider
 gave no reset time for a subscription limit (an Anthropic extra-usage
 rejection with no overage-reset header), `until` is only the next check time,
 not a reset, and the notice `text` says "no reset time from the provider"
-instead of "resets <time>".
+instead of "resets <time>". A subscription-limit hold also carries
+`reset_known` (boolean): false in that case, true when `until` is the
+provider's reset. A rate-limit hold has no `reset_known`. The field is
+additive; older clients can ignore it.
 A subscription hold of a native child also carries `provider_switch`, an object
 with `state` (`moved`, `switched`, or `not_switched`), `reason`, `from_model`,
 `from_account`, `to_model`, `to_account`, and `detail` (string or null, at most
@@ -4801,7 +4804,12 @@ error code and message. Provider status and origin remain internal.
   `windows` fields documented in `accounts.md`, plus `model_windows`: per-model
   weekly windows (`seven_day_opus`, `seven_day_sonnet`) with the same window
   fields, or `[]` when the provider reports none. A spent `model_windows` entry
-  does not mark the account exhausted. This request is lock-free and
+  does not mark the account exhausted. A window can also carry
+  `reset_known: false` (never `true`; absent means the reset is the
+  provider's): the provider rejected the account with no reset time (an
+  Anthropic extra-usage rejection with no overage-reset header), so
+  `resets_at` is only the next check time and clients must not present it as
+  a reset. The field is additive and optional. This request is lock-free and
   never calls a provider endpoint.
 - `account_logout`: takes `session_id` and `account` (`provider:name`) and
   requires an idle session. It removes only Zeta's local credentials and catalog

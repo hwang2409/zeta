@@ -44,6 +44,8 @@ class UsageWindow:
     used_percent: float
     window_minutes: int
     resets_at: datetime
+    # False when the provider gave no reset: resets_at is then only the next check
+    reset_known: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -550,29 +552,32 @@ def record_usage_snapshot(
 
 def format_usage_lines(state: UsageState) -> tuple[str, ...]:
     if state.known_exhausted() and state.snapshot is not None:
-        reset = max(window.resets_at for window in state.snapshot.windows if window.used_percent >= 100)
-        return (f"limit reached · resets {_format_reset(reset)}",)
+        spent = max(
+            (window for window in state.snapshot.windows if window.used_percent >= 100),
+            key=lambda window: window.resets_at,
+        )
+        return (f"limit reached · {_reset_text(spent)}",)
     if state.snapshot is None:
         lines = ["usage unknown"]
     else:
         now = datetime.now().astimezone()
         lines = []
         for window in (*state.snapshot.windows, *state.snapshot.model_windows):
-            reset_text = _format_reset(window.resets_at, now=now)
             percent = f"{window.used_percent:g}%"
-            lines.append(
-                f"{_window_label(window)} {percent} · resets {reset_text}"
-            )
+            lines.append(f"{_window_label(window)} {percent} · {_reset_text(window, now=now)}")
         lines.append(state.freshness)
     if state.error:
         lines.append(f"refresh failed: {state.error}")
     return tuple(lines)
 
 
-def _format_reset(value: datetime, *, now: datetime | None = None) -> str:
+def _reset_text(window: UsageWindow, *, now: datetime | None = None) -> str:
+    """Say "resets <time>", or that the provider gave none: a probe time is not a reset."""
+    if not window.reset_known:
+        return "no reset time from the provider"
     current = now or datetime.now().astimezone()
-    reset = value.astimezone()
-    return (
+    reset = window.resets_at.astimezone()
+    return "resets " + (
         reset.strftime("%H:%M")
         if reset.date() == current.date()
         else reset.strftime("%b %d %H:%M").lower()
@@ -608,12 +613,14 @@ def _snapshot_json(snapshot: UsageSnapshot) -> dict[str, object]:
 
 
 def _windows_json(windows: tuple[UsageWindow, ...]) -> list[dict[str, object]]:
+    # `reset_known` is written only as false; absent means the reset is the provider's
     return [
         {
             "kind": window.kind,
             "used_percent": window.used_percent,
             "window_minutes": window.window_minutes,
             "resets_at": _iso(window.resets_at),
+            **({} if window.reset_known else {"reset_known": False}),
         }
         for window in windows
     ]
@@ -650,6 +657,7 @@ def _windows_from_json(windows: list[object], kinds: set[str]) -> tuple[UsageWin
                 _percent(raw.get("used_percent")),
                 minutes,
                 _iso_datetime(raw.get("resets_at")),
+                raw.get("reset_known") is not False,
             )
         )
     return tuple(parsed)

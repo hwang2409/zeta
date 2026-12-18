@@ -505,9 +505,20 @@ _HISTORY_PAGE = _object(
     {"messages": _array(_ref("HistoryRow"))},
     {"next_offset": _nullable(INTEGER), "next_before": _nullable(INTEGER), "history_validator": OBJECT},
 )
+_USAGE_WINDOW = _object(
+    {"kind": STRING, "used_percent": {"type": "number"}, "window_minutes": INTEGER, "resets_at": STRING},
+    {"reset_known": {"const": False, "description": "only false: resets_at is the next check, not a reset"}},
+)
+_ACCOUNT_USAGE = _object({
+    "freshness": STRING, "error": _nullable(STRING),
+    "snapshot": _nullable(_object({
+        "version": INTEGER, "captured_at": STRING, "source": STRING,
+        "windows": _array(_USAGE_WINDOW), "model_windows": _array(_USAGE_WINDOW),
+    })),
+})
 _ACCOUNT = _object({
     "account": STRING, "label": STRING, "available": BOOLEAN, "current": BOOLEAN, "default": BOOLEAN,
-    "detail": _nullable(STRING), "usage": True,
+    "detail": _nullable(STRING), "usage": _ACCOUNT_USAGE,
 })
 _ACCOUNTS = _object({"accounts": _array(_ACCOUNT)})
 _SESSION_RESULT = _object({"session": _ref("SessionMetadata")}, {"attached": {"const": "live_turn"}})
