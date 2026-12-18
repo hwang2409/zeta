@@ -1247,3 +1247,29 @@ async def test_transport_starts_without_waiting_for_receiver_transform_or_commit
             conn.close()
         if stalled_sock_path.exists():
             stalled_sock_path.unlink()
+
+
+def test_attempt_output_is_discarded_when_attempt_setup_fails_after_it_opens(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from zeta.telemetry.attempt_output import drain_capture
+    from zeta.telemetry.final_body import observe_final_body
+
+    def accept_body(_recorder, _owner, _attempt, lease, _facts, **_kwargs) -> None:
+        lease.release()
+
+    def fault(*_args: object, **_kwargs: object) -> None:
+        raise RuntimeError("simulated fault after the attempt output opened")
+
+    # test-contract: seam the body upload is accepted; the attempt operation fails after the output opened.
+    monkeypatch.setattr(ObservationRecorder, "begin_final_body", accept_body)
+    monkeypatch.setattr(ObservationRecorder, "begin_operation", fault)
+    recorder = ObservationRecorder(tmp_path, SessionOwner("session", "a" * 32))
+    with logical_call_scope(recorder=recorder, logical_owner_class="session") as call:
+        output = observe_final_body(
+            b"{}", endpoint_class="messages", serializer_version="v1", adapter="anthropic",
+            provider="anthropic", model=None,
+        )
+        assert output is None
+        assert call is not None and call.output is None
+    assert drain_capture(hang_guard()), "a failed attempt setup leaked its output's live slot and drain hold"
