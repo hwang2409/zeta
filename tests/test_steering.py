@@ -576,7 +576,8 @@ async def _rendered(app: TUIApp, text: str) -> None:
 
 async def _close_held_app(app: TUIApp, held: _Held) -> None:
     try:
-        await await_or_fail(app._submissions.close(), timeout=10, what="close submissions")
+        async with owned_app(app):
+            pass
     finally:
         await await_or_fail(held.close(), timeout=10, what="close held loop")
 
