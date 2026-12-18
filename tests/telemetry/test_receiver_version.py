@@ -12,6 +12,7 @@ import json
 import os
 import signal
 import socket
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -876,6 +877,38 @@ def test_home_health_fills_the_version_without_a_supervisor(monkeypatch: pytest.
     assert seen["receiver"] == "error"
     assert seen["receiver_version"]["action"] == "stop_receiver"
     assert seen["receiver_version"]["receiver_protocol"] == 0
+
+
+async def test_serve_status_and_overview_show_the_mismatch_over_a_legacy_database(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The port rollout: main's receiver keeps the database at schema 11 and answers a /health without a protocol."""
+    from tests.support.serve_contract import validate_reply
+    from tests.telemetry.test_serve_read_contract import _serve
+
+    with TemporaryDirectory(prefix="zv-", dir="/tmp") as name:
+        home = Path(name)
+        (home / "telemetry").mkdir(mode=0o700)
+        path = database_path(home)
+        store.open_database(path)
+        with closing(sqlite3.connect(path)) as db:
+            db.execute("UPDATE viewer_meta SET schema_version = 11")
+            db.execute("PRAGMA user_version = 11")
+            db.commit()
+        legacy = LegacyReceiver(home)
+        try:
+            # test-contract: seam the fixed receiver port; serve reads the legacy /health over real HTTP
+            monkeypatch.setattr(process, "PORT", legacy.port)
+            async with _serve(home) as client:
+                replies = {method: await client.request(method, method) for method in ("telemetry_status", "telemetry_overview")}
+        finally:
+            legacy.close()
+    for method, reply in replies.items():
+        assert "error" not in reply, (method, reply)
+        validate_reply(method, {}, reply)
+        status = reply["result"] if method == "telemetry_status" else reply["result"]["status"]
+        assert status["receiver"] == "error" and status["enabled"] is False, (method, status)
+        assert status["receiver_version"]["state"] == "receiver_version_mismatch", (method, status)
+        assert status["receiver_version"]["action"] == "stop_receiver", (method, status)
+    assert legacy.connects == 0
 
 
 # 16. unsupervised producers of an older build: notice, marker, surfaces
