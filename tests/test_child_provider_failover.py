@@ -1066,7 +1066,8 @@ async def test_held_child_never_moves_to_a_same_identity_account(
 @pytest.mark.asyncio
 async def test_provider_switch_skips_extra_usage_rejected_parent_pin(tmp_path: Path, monkeypatch) -> None:
     tree_ref: list[Tree] = []
-    child = ChildBackend("codex", "gpt-6.2-sol", failures=[_codex_limit()], block_wait=0)
+    # a short hold: the child that does not switch waits it out in 5-second steps
+    child = ChildBackend("codex", "gpt-6.2-sol", failures=[_codex_limit(60)], block_wait=0)
     target = TargetBackend("claude", OPUS, tree_ref)
     tree = await asyncio.to_thread(Tree, tmp_path, parent_provider="codex", parent_model="gpt-6.2-sol", call={})
     tree_ref.append(tree)
