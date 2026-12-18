@@ -1162,7 +1162,9 @@ def _main(argv: list[str] | None = None) -> int:
         )
     if args.command == "subscription-proxy":
         from ..subscription_proxy.runtime import run_foreground
+        from ..telemetry.receiver.process import set_producer_kind
 
+        set_producer_kind("subscription_proxy")
         return asyncio.run(run_foreground(args.port))
     if args.command == "login":
         return _handle_login(args)

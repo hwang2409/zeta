@@ -69,6 +69,7 @@ from zeta.telemetry.receiver.paths import MAX_BYTES, database_path
 from zeta.telemetry.recorder import ObservationRecorder
 from zeta.telemetry.redaction import canonicalize
 from zeta.telemetry.spool import (
+    CAPTURE_SOCKET_NAME,
     SpoolLedger,
     UnsafeSpoolError,
     disable_core_dumps,
@@ -121,7 +122,7 @@ def _capture_env(
     worker_failed_after: float = capture.WORKER_FAILED_SECONDS,
 ):
     if use_default_socket:
-        # Short /tmp home ensures default home/telemetry/capture-v2.sock fits macOS 104-byte sun_path.
+        # Short /tmp home ensures default home/telemetry/<capture socket> fits macOS 104-byte sun_path.
         short_ctx = tempfile.TemporaryDirectory(prefix="zcap-")
         home = Path(short_ctx.name)
     else:
@@ -139,7 +140,7 @@ def _capture_env(
     owner = _make_owner(home, "session")
     recorder = SettlingRecorder(ObservationRecorder.capture(home, "session"))
     assert recorder is not None
-    sock_path = (telemetry_dir / "capture-v2.sock") if use_default_socket else short_socket_path(home, "cap")
+    sock_path = (telemetry_dir / CAPTURE_SOCKET_NAME) if use_default_socket else short_socket_path(home, "cap")
 
     writer = store.Writer(db_path, max_bytes=max_bytes)
     writer.start()
@@ -254,7 +255,7 @@ def _assert_zero_spools(env: _CaptureEnv) -> None:
     assert snap["file_count"] == 0, snap
     assert snap["tracked_fd_count"] == 0, snap
     assert snap["spool_bytes"] == 0, snap
-    leftovers = [p.name for p in env.telemetry_dir.iterdir() if p.name.startswith("capture-") and p.name != "capture-v2.sock"]
+    leftovers = [p.name for p in env.telemetry_dir.iterdir() if p.name.startswith("capture-")]
     assert leftovers == [], leftovers
 
 
@@ -830,7 +831,7 @@ def _run_crash_subprocess_scenario(tmp_path: Path) -> None:
         telemetry_dir.mkdir(mode=0o700)
         os.chmod(telemetry_dir, 0o700)
         owner = _make_owner(home, "session")
-        sock_path = telemetry_dir / "capture-v2.sock"
+        sock_path = telemetry_dir / CAPTURE_SOCKET_NAME
 
         # Real child process running CaptureServer + Writer; pauses mid-stage after writing ciphertext.
         child_code = f"""
@@ -850,7 +851,7 @@ def hook(cut, info):
 
 writer = Writer(tdir / "telemetry.sqlite3")
 writer.start()
-server = CaptureServer(tdir, writer, home=home, socket_path=tdir / "capture-v2.sock", fault_hook=hook, force_tx_spill=True)
+server = CaptureServer(tdir, writer, home=home, socket_path=tdir / {CAPTURE_SOCKET_NAME!r}, fault_hook=hook, force_tx_spill=True)
 server.start()
 print("READY:" + server.generation, flush=True)
 threading.Event().wait()
@@ -894,7 +895,7 @@ threading.Event().wait()
             # Inspect retained files BEFORE restart cleanup: ciphertext exists, ZERO plaintext, ZERO redacted spool!
             retained_spools = [
                 p for p in telemetry_dir.iterdir()
-                if p.name.startswith("capture-") and p.name != "capture-v2.sock"
+                if p.name.startswith("capture-")
             ]
             assert any(p.name.startswith("capture-stage-") for p in retained_spools), retained_spools
             _inspect_no_secret_leak(telemetry_dir, None, (secret,), forbid_redacted_file=True)
@@ -912,7 +913,7 @@ threading.Event().wait()
                 assert server2.generation != first_gen
                 leftovers = [
                     p.name for p in telemetry_dir.iterdir()
-                    if p.name.startswith("capture-") and p.name != "capture-v2.sock"
+                    if p.name.startswith("capture-")
                 ]
                 assert leftovers == []
                 # Subsequent capture works cleanly on restarted receiver.

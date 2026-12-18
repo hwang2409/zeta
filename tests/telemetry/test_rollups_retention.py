@@ -68,7 +68,7 @@ def test_rollups_survive_raw_age_pruning_and_duplicates_do_not_change_them(tmp_p
     with sqlite3.connect(path) as db:
         assert db.execute("SELECT count(*) FROM spans").fetchone()[0] == 1
         assert db.execute("SELECT sum(spans), sum(duration_ns) FROM hourly_series WHERE group_by='operation'").fetchone() == before
-    status = reader.status(home, None, {"receiver": None, "last_export": None, "last_export_ns": None, "health": health_view()})
+    status = reader.status(home, None, {"receiver": None, "receiver_version": None, "last_export": None, "last_export_ns": None, "health": health_view()})
     assert status["oldest_raw_ns"] == recent["start_ns"]
     assert status["oldest_rollup_ns"] is not None
 

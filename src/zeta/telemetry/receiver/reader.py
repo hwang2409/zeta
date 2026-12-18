@@ -577,7 +577,7 @@ def with_receiver_health(home: Path, live: Mapping[str, Any]) -> Mapping[str, An
     receiver = home_health(home)
     if receiver is None:
         return {**live, "receiver": "stopped"}
-    return {**live, "receiver": receiver.state, "health": {
+    return {**live, "receiver": receiver.state, "receiver_version": receiver.version, "health": {
         **live["health"], "receiver": receiver.health, "storage": receiver.storage, "capture": receiver.capture,
     }}
 
@@ -671,6 +671,7 @@ def _status(home: Path, endpoint: str | None, live: Mapping[str, Any], connectio
     return {
         "enabled": connection is not None and endpoint is not None,
         "receiver": live["receiver"],
+        "receiver_version": live["receiver_version"],
         "endpoint": None if endpoint is None else "builtin" if endpoint == OTLP_URL else "external",
         "last_export": live["last_export"],
         "last_export_ns": live["last_export_ns"],

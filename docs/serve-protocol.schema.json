@@ -3215,6 +3215,98 @@
       ],
       "type": "object"
     },
+    "telemetry_receiver_version": {
+      "additionalProperties": false,
+      "properties": {
+        "action": {
+          "anyOf": [
+            {
+              "enum": [
+                "wait_idle",
+                "stop_receiver",
+                "restart_session"
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "producer_protocol": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "receiver_protocol": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "relaunched": {
+          "type": "boolean"
+        },
+        "stale_producers": {
+          "items": {
+            "additionalProperties": false,
+            "properties": {
+              "first_seen_ns": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "kind": {
+                "enum": [
+                  "zeta",
+                  "subscription_proxy",
+                  "subscription_proxy_codex",
+                  "session_sync"
+                ]
+              },
+              "pid": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "producer_protocol": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "unsent": {
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "first_seen_ns",
+              "kind",
+              "pid",
+              "producer_protocol",
+              "unsent"
+            ],
+            "type": "object"
+          },
+          "maxItems": 16,
+          "type": "array"
+        },
+        "stale_producers_omitted": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "state": {
+          "enum": [
+            "compatible",
+            "replacing",
+            "receiver_version_mismatch"
+          ]
+        }
+      },
+      "required": [
+        "action",
+        "producer_protocol",
+        "receiver_protocol",
+        "relaunched",
+        "stale_producers",
+        "stale_producers_omitted",
+        "state"
+      ],
+      "type": "object"
+    },
     "telemetry_volume_7d": {
       "properties": {
         "covered_days": {
@@ -17087,13 +17179,24 @@
                     "type": "null"
                   }
                 ]
+              },
+              "receiver_version": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/telemetry_receiver_version"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               }
             },
             "required": [
               "health",
               "last_export",
               "last_export_ns",
-              "receiver"
+              "receiver",
+              "receiver_version"
             ],
             "type": "object"
           },
@@ -18146,6 +18249,16 @@
                   }
                 ]
               },
+              "receiver_version": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/telemetry_receiver_version"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "rollup_days": {
                 "type": "integer"
               },
@@ -18182,6 +18295,7 @@
               "over_cap",
               "raw_days",
               "receiver",
+              "receiver_version",
               "rollup_days",
               "used_bytes",
               "volume_7d"
@@ -18755,6 +18869,16 @@
               }
             ]
           },
+          "receiver_version": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/telemetry_receiver_version"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "rollup_days": {
             "type": "integer"
           },
@@ -18791,6 +18915,7 @@
           "over_cap",
           "raw_days",
           "receiver",
+          "receiver_version",
           "rollup_days",
           "used_bytes",
           "volume_7d"
