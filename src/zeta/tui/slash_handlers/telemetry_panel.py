@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import sys
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
@@ -16,6 +16,7 @@ from ...protocol import MAX_FRAME_BYTES
 from ...protocol.framing import result_fits
 from ...read_page import InvalidParams, TooLarge
 from ...storage_format import StorageFeature, feature_enabled, storage_upgrade
+from ...telemetry.health import freeze_live
 from ..cards.telemetry import (
     CONTENT_METHOD,
     DETAIL_METHOD,
@@ -41,7 +42,7 @@ _VERSION_ACTIONS = {
 }
 
 
-def version_action(version: dict[str, Any] | None) -> str | None:
+def version_action(version: Mapping[str, Any] | None) -> str | None:
     """What fixes a receiver of another capture protocol, or None when there is no mismatch."""
     if version is None or version["state"] in ("compatible", "replacing"):
         return None
@@ -51,7 +52,7 @@ def version_action(version: dict[str, Any] | None) -> str | None:
     return _VERSION_ACTIONS[version["action"]]
 
 
-def version_notes(version: dict[str, Any] | None) -> list[str]:
+def version_notes(version: Mapping[str, Any] | None) -> list[str]:
     """What the operator must do about a receiver of another protocol and stale producers."""
     if version is None:
         return []
@@ -76,7 +77,7 @@ class TelemetryCommandInput:
     scope: TelemetryViewScope
     full_screen: bool
     width: int
-    receiver_version: dict[str, Any] | None = None
+    receiver_version: Mapping[str, Any] | None = None
     usage_error: str | None = None
 
     def run(self) -> TelemetryCommandOutput:
@@ -227,7 +228,7 @@ class TelemetryPanelMixin:
             home=home, home_epoch=self.loop.store.observed_storage_epoch,
             scope=scope, full_screen=full_screen,
             width=max(1, frame_width - 2),
-            receiver_version=None if receiver is None else receiver.version,
+            receiver_version=None if receiver is None or receiver.version is None else freeze_live(receiver.version),
             usage_error=usage_error,
         )
 

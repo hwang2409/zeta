@@ -398,7 +398,9 @@ async def test_telemetry_schema_mismatch_under_a_legacy_receiver_names_the_recei
         screen = " ".join(" ".join(line.strip(" │") for line in _paint_rows(app, 80, 24)).split())
         assert "telemetry schema mismatch" in screen
         assert "restart zeta" not in screen, screen
-        assert "stop `zeta otel receiver` and a zeta session restarts it from the installed build" in screen, screen
+        # the card wraps the hint anywhere: compare without whitespace
+        action = "captures are not recorded; stop `zeta otel receiver` and a zeta session restarts it from the installed build"
+        assert "".join(action.split()) in "".join(screen.split()), screen
     finally:
         await app.close()
 
