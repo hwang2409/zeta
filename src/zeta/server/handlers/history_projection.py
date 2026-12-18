@@ -43,6 +43,7 @@ from . import child_run_lifecycle
 if TYPE_CHECKING:
     from ...core.store import ConversationStore
 
+
 def _failed_turn_history(message: Mapping[str, object]) -> dict[str, object] | None:
     metadata = message.get("metadata")
     if not isinstance(metadata, dict) or metadata.get(FAILED_TURN_MARKER) is not True:
