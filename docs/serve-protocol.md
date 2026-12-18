@@ -3238,7 +3238,11 @@ additive and older clients can ignore the unknown `kind` and continue normally.
 background child waits more than 15 minutes on a provider rate limit or a
 subscription limit; its data has `reason` (`rate_limit` or
 `subscription_limit`), `until` (ISO 8601), `provider`, `account` (string or
-null), and `retry_after` (seconds). The child stays running.
+null), and `retry_after` (seconds). The child stays running. When the provider
+gave no reset time for a subscription limit (an Anthropic extra-usage
+rejection with no overage-reset header), `until` is only the next check time,
+not a reset, and the notice `text` says "no reset time from the provider"
+instead of "resets <time>".
 A subscription hold of a native child also carries `provider_switch`, an object
 with `state` (`moved`, `switched`, or `not_switched`), `reason`, `from_model`,
 `from_account`, `to_model`, `to_account`, and `detail` (string or null, at most
@@ -4378,13 +4382,19 @@ credential/account changes. This kind can include these fields:
 | `reason` | string | reason for the hold; `"subscription_limit"` for a subscription limit |
 | `limit` | string | `"rate"` for a provider Retry-After hold, `"subscription"` for a subscription limit |
 | `account` | string | `provider:name` of the limited account; only when `limit` is `"subscription"` |
-| `until` | number, Unix timestamp in seconds | wall-clock time when the provider-requested hold ends, emitted as the numeric epoch value from `time.time()`; for a subscription limit, the provider's reset time |
+| `until` | number, Unix timestamp in seconds | wall-clock time when the provider-requested hold ends, emitted as the numeric epoch value from `time.time()`; for a subscription limit, the provider's reset time, or the next check time when `reset_known` is false |
+| `reset_known` | boolean | only when `limit` is `"subscription"`; false when the provider gave no reset time, so `until` is only the next check time and must not be shown as a reset |
 | `text` | string | human-readable hold status |
 
 A subscription limit (Codex HTTP 429 with `error.type: "usage_limit_reached"`)
 uses the same kind with `limit: "subscription"`. The turn holds until the
 reset time instead of ending, and `text` reads `<account> subscription limit
-until <local reset>; switch account or log in to resume`. A re-login or a user
+until <local reset>; switch account or log in to resume`. An Anthropic
+extra-usage rejection (HTTP 400) with no overage-reset header has no known
+reset: the hold probes again after five minutes, `reset_known` is false, and
+`text` reads `<account> subscription limit with no reset time from the
+provider; checking again at <local time>; switch account or log in to resume
+(<provider hint>)`. `reset_known` is additive. A re-login or a user
 account switch wakes the hold at once and probes again. The runtime never
 switches accounts by itself: an `account_limit` event with the recovery
 suggestion follows the `retry` event, and only the client or user acts on it.
@@ -4829,8 +4839,14 @@ error code and message. Provider status and origin remain internal.
   boundary. Its response contains the selected `account` and `replay: false`.
   The client uses this after an `account_limit` event; Zeta never retries the
   failed request. `account_limit.data` contains `account`, UTC `resets_at`,
-  absolute local `reset_local`, `window_minutes`, `action` (`switch`,
-  `accounts`, or `none`), and an optional single `alternative`.
+  absolute local `reset_local`, `window_minutes`, `reset_known` (boolean),
+  `action` (`switch`, `accounts`, or `none`), an optional single
+  `alternative`, and `detail` (string) only when the provider gave a recovery
+  hint: its own text on one printable line, at most 300 characters. When
+  `reset_known` is false the provider gave no reset time, and `resets_at` and
+  `reset_local` carry the next check time instead; clients must not present
+  them as a reset then. `reset_known` and `detail` are additive: older clients
+  still receive both reset strings and can ignore the new fields.
 - `set_settings`: takes `model` from that catalog and `approval_mode` (`ask`,
   `allow`, or `deny`). Both persist atomically in session metadata and apply to
   future completions. Explicit approval tool rules retain precedence. Invalid

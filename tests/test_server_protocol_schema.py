@@ -50,6 +50,12 @@ _CHILD = {"child_instance_id": "c1", "child_session_path": "agents/1", "descript
     # handlers/lifecycle.py project registry notice, an unmapped kind
     ("/events/sub_agent_receipt/params", {"event": "sub_agent_receipt", "session_id": "s", "data": {
         "kind": "project_registry_busy", "notification_id": "n2", "text": "busy"}}),
+    # accounts/exhaustion.py: an extra-usage 400 with no provider reset (ZETA-537)
+    ("/events/account_limit/params", {"event": "account_limit", "session_id": "s", "data": {
+        "account": "anthropic:first", "resets_at": "2026-12-18T19:05:00Z", "window_minutes": 5,
+        "reset_local": "dec 18 19:05 utc", "reset_known": False,
+        "detail": "You're out of extra usage. Add more at claude.ai/settings/usage and keep going.",
+        "action": "accounts", "alternative": None}}),
     # validation.optional_string accepts an explicit null
     ("/methods/new_session/params", {"model": None, "provider": None, "approval_mode": None}),
     ("/methods/project_init/params", {"directory": "/tmp/p", "name": None}),

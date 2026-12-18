@@ -114,6 +114,8 @@ def rate_limit_hold_text(data: Mapping[str, Any], *, pinned: bool = False) -> st
         return f"agy quota exhausted; waiting for the agy quota reset at {stamp}"
     if data.get("limit") == "subscription":
         recovery = "log in on the pinned account to retry sooner" if pinned else "switch account or log in to resume"
+        if data.get("reset_known") is False:
+            return f"subscription limit with no reset time from the provider; checking again at {stamp}; {recovery}"
         return f"subscription limit until {stamp}; {recovery}"
     return (
         f"rate-limited until {stamp} (provider asks {format_duration(data['retry_after'])}); "

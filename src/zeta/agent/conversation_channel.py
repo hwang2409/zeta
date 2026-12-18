@@ -272,18 +272,20 @@ def _hold_text(
     status: AccountStatus | None, switch: SwitchOutcome | None, *, until: str, cause: str, observed_at: str,
 ) -> str:
     """The parent's one hold notice: the move or switch it made, or why the child keeps waiting."""
+    # with no provider reset, `until` is only the next check, never a reset
+    reset = "no reset time from the provider" if hold.get("reset_known") is False else f"resets {until}"
     if switch is not None and switch.record["state"] == "moved":
         record = switch.record
         return (
             f"child {child_instance_id} hit the subscription limit on {record['from_account'] or hold['provider']} "
-            f"(resets {until}) and moved to {record['to_account']} on the same model {record['to_model']}. "
+            f"({reset}) and moved to {record['to_account']} on the same model {record['to_model']}. "
             "It keeps its worktree and conversation and continues."
         )
     if switch is not None and switch.continues:
         record = switch.record
         return (
             f"child {child_instance_id} hit the subscription limit on {record['from_account'] or hold['provider']} "
-            f"(resets {until}) and switched from {record['from_model']} to {record['to_model']} on "
+            f"({reset}) and switched from {record['from_model']} to {record['to_model']} on "
             f"{record['to_account']}. It keeps its worktree and conversation and continues. "
             "It will not switch back."
         )

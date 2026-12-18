@@ -7152,6 +7152,12 @@
                   }
                 ]
               },
+              "detail": {
+                "type": "string"
+              },
+              "reset_known": {
+                "type": "boolean"
+              },
               "reset_local": {
                 "type": "string"
               },
