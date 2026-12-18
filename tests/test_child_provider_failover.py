@@ -462,6 +462,11 @@ async def test_held_child_switches_once_and_finishes_on_the_target(tmp_path: Pat
         assert (target.marker["provider"], target.marker["model"]) == expected[:2]
         (hold,) = tree.holds()
         assert hold["provider_switch"]["state"] == "switched" and hold["provider_switch"]["to_model"] == expected[1]
+        # the recorded extra-usage 400s carry no reset: the notice must not call the probe a reset
+        no_reset = case in {"claude_to_codex", "claude_out_of_extra_usage_to_codex"}
+        reset_words = "(no reset time from the provider)" if no_reset else "(resets "
+        assert reset_words in str(hold["text"]), hold["text"]
+        assert no_reset is ("(resets " not in str(hold["text"]))
     finally:
         await tree.close()
 

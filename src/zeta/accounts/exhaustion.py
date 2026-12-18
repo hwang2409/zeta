@@ -14,9 +14,10 @@ from .usage import UsageSnapshot, UsageState, UsageWindow
 @dataclass(frozen=True, slots=True)
 class SubscriptionLimit:
     account: AccountId
-    resets_at: datetime
+    # None when the provider gave no reset time; the hold then only probes
+    resets_at: datetime | None
     window_minutes: int
-    # the provider's own recovery hint, shown with the hold when it names the fix
+    # the provider's own recovery hint (one printable line, capped), shown with the hold
     detail: str | None = None
     # an earlier probe when the account can recover before the reset (a top-up)
     probe_at: datetime | None = None
@@ -26,13 +27,16 @@ class SubscriptionLimit:
     @property
     def hold_until(self) -> datetime:
         """When the hold retries the account; the reset unless a probe comes first."""
-        return self.probe_at or self.resets_at
+        until = self.probe_at or self.resets_at
+        assert until is not None, "a limit with no reset always has a probe"
+        return until
 
     def usage_state(self, captured_at: datetime) -> UsageState:
+        # with no provider reset the probe ends the evidence window
         snapshot = UsageSnapshot(
             captured_at.astimezone(UTC),
             "provider_error",
-            (UsageWindow("primary", 100.0, self.window_minutes, self.resets_at),),
+            (UsageWindow("primary", 100.0, self.window_minutes, self.resets_at or self.hold_until),),
         )
         return UsageState(snapshot, "now")
 
@@ -40,14 +44,20 @@ class SubscriptionLimit:
         self, *, frozen: bool, alternatives: tuple[AccountId, ...]
     ) -> dict[str, object]:
         candidate = alternatives[0] if not frozen and len(alternatives) == 1 else None
-        return {
+        # with no provider reset, resets_at is the next check time and reset_known says so
+        reset = self.resets_at or self.hold_until
+        event: dict[str, object] = {
             "account": str(self.account),
-            "resets_at": self.resets_at.isoformat().replace("+00:00", "Z"),
+            "resets_at": reset.isoformat().replace("+00:00", "Z"),
             "window_minutes": self.window_minutes,
-            "reset_local": self.resets_at.astimezone().strftime("%b %d %H:%M %Z").lower(),
+            "reset_local": reset.astimezone().strftime("%b %d %H:%M %Z").lower(),
+            "reset_known": self.resets_at is not None,
             "action": "none" if frozen else ("switch" if candidate else "accounts"),
             "alternative": str(candidate) if candidate else None,
         }
+        if self.detail:
+            event["detail"] = self.detail
+        return event
 
 
 def classify_subscription_limit(
@@ -174,13 +184,27 @@ def _extra_usage_400(
     ):
         return None
     # a top-up ends the hold at any time, so probe at the bounded rate-limit probe;
-    # the limiter's overage reset, when sent, is still the reported reset
+    # the limiter's overage reset, when sent, is the reported reset, else none is known
     probe = now + timedelta(seconds=RATE_LIMIT_PROBE_SECONDS)
-    reset = _unified_reset(unified.get(_UNIFIED + "overage-reset"), now) or probe
-    minutes = max(1, int((reset - now).total_seconds() // 60))
+    reset = _unified_reset(unified.get(_UNIFIED + "overage-reset"), now)
+    minutes = max(1, int(((reset or probe) - now).total_seconds() // 60))
     return SubscriptionLimit(
-        account, reset, minutes, detail=message, probe_at=min(probe, reset), extra_usage=True
+        account,
+        reset,
+        minutes,
+        detail=_one_line(message),
+        probe_at=probe if reset is None else min(probe, reset),
+        extra_usage=True,
     )
+
+
+# the provider's hint goes to clients and hold text: one printable line, bounded
+_DETAIL_MAX_CHARS = 300
+
+
+def _one_line(text: str) -> str | None:
+    line = "".join(char for char in " ".join(text.split()) if char.isprintable())
+    return line[:_DETAIL_MAX_CHARS] or None
 
 
 def _unified_reset(value: object, now: datetime) -> datetime | None:
