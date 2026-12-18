@@ -351,7 +351,6 @@ class FeatureDescriptor(StrEnum):
     TOOL_APPROVAL_ORIGIN = "tool_approval_origin"
     TOOL_TIMING_V1 = "tool_timing_v1"
     TELEMETRY_READ_V1 = "telemetry_read_v1"
-    TELEMETRY_CONTENT_V1 = "telemetry_content_v1", ("telemetry_read_v1",)
     STATE_READ_V1 = "state_read_v1"
     # resource family features, in handlers.resources.FAMILIES order
     HOME_SETTINGS_V1 = "home_settings_v1"
@@ -367,6 +366,7 @@ class FeatureDescriptor(StrEnum):
     SHARED_SESSION_INTERACTION = "shared_session_interaction", ("multi_controller", "session_replay_seq")
     PROCESS_STATUS_V1 = "process_status_v1"
     LOGIN_CALLBACK_SUBMIT_V1 = "login_callback_submit_v1"
+    TELEMETRY_CONTENT_V1 = "telemetry_content_v1", ("telemetry_read_v1",)
     MULTI_CONTROLLER = "multi_controller"
     SESSION_IN_SCOPE = "session_in_scope"
 
@@ -676,7 +676,6 @@ class MethodDescriptor(Enum):
     TELEMETRY_SERIES = ("telemetry_series", None, "telemetry_read_v1", Access.READ)
     TELEMETRY_AGENT_TREE = ("telemetry_agent_tree", None, "telemetry_read_v1", Access.READ)
     TELEMETRY_SESSION_DETAIL = ("telemetry_session_detail", None, "telemetry_read_v1", Access.READ)
-    TELEMETRY_OPERATION_EVIDENCE = ("telemetry_operation_evidence", None, "telemetry_content_v1", Access.READ)
 
     def __init__(
         self, wire: str, since: str | None, feature: str | None, access: Access,

@@ -585,7 +585,6 @@ ordinary request on the same connection runs (see "ordering and lifecycle rules"
 | `telemetry_series` | `1.0` | `telemetry_read_v1` | `read` | no |
 | `telemetry_agent_tree` | `1.0` | `telemetry_read_v1` | `read` | no |
 | `telemetry_session_detail` | `1.0` | `telemetry_read_v1` | `read` | no |
-| `telemetry_operation_evidence` | `1.0` | `telemetry_content_v1` | `read` | no |
 | `home_settings_get` | `1.0` | `home_settings_v1` | `read` | no |
 | `home_settings_update` | `1.0` | `home_settings_v1` | `controller_write` | no |
 | `agent_run_catalog` | `1.0` | `agent_run_catalog_v1` | `read` | no |
@@ -617,6 +616,7 @@ ordinary request on the same connection runs (see "ordering and lifecycle rules"
 | `process_status` | `1.0` | `process_status_v1` | `read` | no |
 | `login_complete` | `1.1` | `login_callback_submit_v1` | `controller_write` | no |
 | `notification_context_register` | `1.2` | `notification_context_v1` | `session_mutation` | no |
+| `telemetry_operation_evidence` | `1.0` | `telemetry_content_v1` | `read` | no |
 <!-- /generated:methods -->
 
 ## common JSON-RPC shapes
@@ -5168,7 +5168,6 @@ negotiate a feature sees the behavior from before the feature existed.
 | `tool_approval_origin` | none | none | adds `approval_origin: "automatic" | "user"` to live `tool_start` calls and replayed history `tool_use` calls |
 | `tool_timing_v1` | none | none | adds `started_at` to live `tool_start` and `started_at`/`ended_at` to `tool_result` on live `tool_end` and history rows (needs an advanced storage epoch) |
 | `telemetry_read_v1` | none | none | enables the read-only `telemetry_status`, `telemetry_sessions`, `telemetry_trace`, `telemetry_overview`, `telemetry_models`, `telemetry_tools`, `telemetry_errors`, `telemetry_series`, `telemetry_agent_tree`, and `telemetry_session_detail` methods |
-| `telemetry_content_v1` | `telemetry_read_v1` | none | enables the read-only `telemetry_operation_evidence` method: the stored request, output, native activity, effect, and ACP child series of one operation, with capture state and loss |
 | `state_read_v1` | none | none | enables `state_catalog`, `state_projects`, `state_memory`, `state_memory_detail`, `state_inbox`, `state_inbox_detail`, `state_attention`, `state_sessions`, `state_session`, `state_agents`, `state_background_tasks`, `state_settings`, `state_accounts`, `state_storage`, and `state_retention` |
 | `home_settings_v1` | none | none | enables the [home settings](#home-settings-home_settings_v1-feature) resource family |
 | `agent_run_catalog_v1` | none | none | enables the [agent run catalog](#agent-run-catalog-agent_run_catalog_v1-feature) resource family |
@@ -5183,6 +5182,7 @@ negotiate a feature sees the behavior from before the feature existed.
 | `shared_session_interaction` | `multi_controller`, `session_replay_seq` | none | enables exact-id [shared session interaction](#shared_session_interaction) through `session_interaction_join` |
 | `process_status_v1` | none | none | enables the independent live `process_status` snapshot |
 | `login_callback_submit_v1` | none | none | enables the [login callback submission](#login-callback-submission-login_callback_submit_v1-feature) resource family |
+| `telemetry_content_v1` | `telemetry_read_v1` | none | enables the read-only `telemetry_operation_evidence` method: the stored request, output, native activity, effect, and ACP child series of one operation, with capture state and loss |
 | `multi_controller` | none | none | enables up to sixteen controllers, sessionless ones included, with exclusive ownership of attached and parked sessions, connection-local parking, and exact-id reclaim of independent per-session reconnect grace; see [`multi_controller`](#multi_controller) for limits and refusals |
 | `session_in_scope` | none | none | `list_sessions` rows and `state_sessions` items add `in_scope` (`true`, `false`, or `null` when unknown): whether the [session visibility](#session-visibility) rule lets this connection read the session; rows are never hidden |
 <!-- /generated:features -->

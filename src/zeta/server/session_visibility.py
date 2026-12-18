@@ -265,9 +265,11 @@ async def require_stored_visible(
     await _require_stored(read_scope(runtime), runtime.manager, session_id, resident=resident, corrupt_ok=corrupt_ok)
 
 
-async def require_session_visible(server: ZetaServer, session_id: str, *, resident: bool) -> None:
+async def require_session_visible(server: ZetaServer, session_id: str) -> None:
     """The same check for a sessionless read by id (telemetry evidence): serve's launch scope and
-    manager, with the resident exemption decided by the caller per request."""
+    manager. The resident exemption is decided here, per request: a session attached to, or parked
+    in, this serve is visible."""
+    resident = server.controllers.resident(session_id) is not None
     await _require_stored(server.read_scope(), server.manager, session_id, resident=resident, corrupt_ok=False)
 
 

@@ -922,9 +922,8 @@ async def test_operation_evidence_contract_and_visibility(tmp_path: Path, monkey
     from tests.test_server_session_park import _until
     from tests.test_server_session_read import Harness, out_of_scope
     from zeta.project_registry import ProjectRegistry
-    from zeta.server.handlers import telemetry as telemetry_handlers
+    from zeta.server import session_visibility
     from zeta.server.session_controllers import _MultiGrace
-    from zeta.server.session_visibility import require_session_visible
 
     harness = await asyncio.to_thread(Harness, tmp_path, launch_project=True)
     home = harness.server.home
@@ -1000,12 +999,14 @@ async def test_operation_evidence_contract_and_visibility(tmp_path: Path, monkey
         assert reply["error"] == out_of_scope(created, harness.project)
 
         # Deleted after the visibility step: a deleted page with no evidence. Deleted before: session_not_found.
-        async def delete_after_check(server, session_id, *, resident):
-            await require_session_visible(server, session_id, resident=resident)
+        require_session_visible = session_visibility.require_session_visible
+
+        async def delete_after_check(server, session_id):
+            await require_session_visible(server, session_id)
             await asyncio.to_thread(shutil.rmtree, home / "sessions" / session_id)
 
         # test-contract: seam delete the session's owner between the visibility step and the read.
-        monkeypatch.setattr(telemetry_handlers, "require_session_visible", delete_after_check)
+        monkeypatch.setattr(session_visibility, "require_session_visible", delete_after_check)
         raced = (await client.request("race", "telemetry_operation_evidence", evidence(same)))["result"]
         assert (raced["owner_state"], raced["operation_kind"], raced["primary"], raced["items"]) == ("deleted", None, [], [])
         monkeypatch.undo()
