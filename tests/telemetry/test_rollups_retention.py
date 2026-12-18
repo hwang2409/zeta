@@ -1200,6 +1200,7 @@ def test_mostly_expired_fingerprints_are_pruned_in_one_step(tmp_path: Path) -> N
         result = writer.maintenance_step(NOW)
         assert _fingerprint_counts(path) == (0, 1_000), "one step must remove every expired fingerprint and keep the live ones"
         assert (result["age_family"], result["age_rows"]) == ("fingerprints", EXPIRED_FINGERPRINTS)
+        assert writer._connection.execute("SELECT count(*) FROM temp.sqlite_master").fetchone() == (0,), "the rebuild drops its temp table"
         # a live fingerprint still deduplicates ingest; a new span is stored
         asyncio.run(submit(writer, [span(1, NOW - DAY), span(5_000, NOW - DAY)], "dedup after rebuild"))
         with contextlib.closing(sqlite3.connect(path)) as db:

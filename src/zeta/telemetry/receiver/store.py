@@ -33,7 +33,7 @@ from ..health import (
 )
 from ..owner import CaptureOwner, owner_storage_key
 from ..spool import CapacityRefused, SpoolFile, SpoolLedger
-from . import content, control, facts, volume
+from . import _fingerprints, content, control, facts, volume
 from ._schema import (
     _V5_SCHEMA,
     HOUR_NS,
@@ -58,9 +58,6 @@ log = logging.getLogger(__name__)
 SCHEMA_VERSION = 11
 SCALAR_PROJECTION_VERSION = 10
 PRUNE_CHUNK = 1_000
-# Each row delete seeks the random fingerprint key index, about 1.7k rows/s on a cold multi-GB file. Once at least this
-# many fingerprints and at least half of the table have expired, one rebuild keeps the live rows and drops the rest.
-FINGERPRINT_REBUILD_MIN_ROWS = 100_000
 VACUUM_MAX_BYTES = 64 << 20  # the one-time VACUUM of a larger pre-v3 file could outlast the auto-start deadline
 INGEST_QUEUE_CAPACITY = 64
 GRACEFUL_COMMIT_TIMEOUT_SECONDS = 5.0
@@ -183,15 +180,6 @@ ON CONFLICT(root_session_id) DO UPDATE SET
         ) THEN excluded.model_span_id ELSE sessions.model_span_id
     END;
 """
-
-_FINGERPRINT_INSERT = "INSERT INTO span_fingerprints (trace_id, span_id, seen_ns) VALUES (?, ?, ?) ON CONFLICT(trace_id, span_id) DO NOTHING"
-# keep, truncate, reinsert; the temporary copy lives only inside the rebuild transaction
-_FINGERPRINT_REBUILD = (
-    "CREATE TEMP TABLE fingerprint_keep AS SELECT trace_id, span_id, seen_ns FROM span_fingerprints WHERE seen_ns >= ?",
-    "DELETE FROM span_fingerprints",
-    "INSERT INTO span_fingerprints (trace_id, span_id, seen_ns) SELECT trace_id, span_id, seen_ns FROM temp.fingerprint_keep",
-    "DROP TABLE temp.fingerprint_keep",
-)
 
 _SPAN_INSERT = (
     f"INSERT INTO spans ({', '.join(SPAN_COLUMNS)}) VALUES ({', '.join(':' + name for name in SPAN_COLUMNS)}) "
@@ -1242,7 +1230,7 @@ class Writer:
                 if row["start_ns"] < fingerprint_cutoff:
                     expired += 1
                     continue
-                c.execute(_FINGERPRINT_INSERT, (row["trace_id"],row["span_id"],row["start_ns"]))
+                c.execute(_fingerprints.INSERT, (row["trace_id"],row["span_id"],row["start_ns"]))
                 if c.execute("SELECT changes()").fetchone()[0] != 1: continue
                 c.execute(_SPAN_INSERT, row)
                 if c.execute("SELECT changes()").fetchone()[0] != 1: continue
@@ -1424,60 +1412,22 @@ class Writer:
         raw_cutoff = now_ns - RAW_DAYS * DAY_NS
         expired_content = 0
         if not self._reclaim_pending_blobs:
-            expired_content, self._reclaim_pending_blobs = content.delete_expired_non_session_chunk(
-                self._connection, raw_cutoff,
-            )
+            expired_content, self._reclaim_pending_blobs = content.delete_expired_non_session_chunk(self._connection, raw_cutoff)
         if self._reclaim_pending_blobs:
-            _, self._reclaim_pending_blobs = content.purge_orphan_blobs(
-                self._connection, self._reclaim_pending_blobs,
-            )
+            _, self._reclaim_pending_blobs = content.purge_orphan_blobs(self._connection, self._reclaim_pending_blobs)
         expired_content += facts.prune(self._connection, raw_cutoff)
         if expired_content:
             return "raw", expired_content
         cutoffs = {"raw": raw_cutoff, "fingerprints": raw_cutoff, "rollups": (now_ns - ROLLUP_DAYS * DAY_NS) // HOUR_NS * HOUR_NS}
         for family, table, column, order in _RETENTION_ORDER:
-            cutoff = cutoffs[family]
-            rows = self._rebuild_fingerprints(cutoff) if family == "fingerprints" else 0
-            if rows := rows or self._delete_chunk(table, f"{column} < ?", (cutoff,), order):
+            if family == "fingerprints" and not self._fingerprint_rebuild_checked and self._ready.is_set() and not self._stopping.is_set():
+                self._fingerprint_rebuild_checked = True  # once per expired backlog; the bounded startup catch-up leaves it to a later turn
+                if rows := _fingerprints.rebuild_expired(self._connection, cutoffs[family]):
+                    return family, rows
+            if rows := self._delete_chunk(table, f"{column} < ?", (cutoffs[family],), order):
                 return family, rows
-            if family == "fingerprints":
-                self._fingerprint_rebuild_checked = False  # backlog empty: a later backlog is checked again
+            if family == "fingerprints": self._fingerprint_rebuild_checked = False  # backlog empty: check a later one again
         return None, 0
-
-    def _rebuild_fingerprints(self, cutoff: int) -> int:
-        """Rebuild the table once per large, mostly expired backlog in one writer transaction.
-
-        Return the expired fingerprints it removed, or 0 when the row path applies or the rebuild failed.
-        The startup catch-up stays bounded; the rebuild runs in a later maintenance or reclaim turn.
-        """
-        if self._fingerprint_rebuild_checked or not self._ready.is_set() or self._stopping.is_set():
-            return 0
-        self._fingerprint_rebuild_checked = True
-        c = self._connection
-        expired = c.execute("SELECT count(*) FROM (SELECT 1 FROM span_fingerprints WHERE seen_ns < ? LIMIT ?)",
-                            (cutoff, FINGERPRINT_REBUILD_MIN_ROWS)).fetchone()[0]
-        if expired < FINGERPRINT_REBUILD_MIN_ROWS:
-            return 0
-        expired = c.execute("SELECT count(*) FROM span_fingerprints WHERE seen_ns < ?", (cutoff,)).fetchone()[0]
-        live = c.execute("SELECT count(*) FROM (SELECT 1 FROM span_fingerprints WHERE seen_ns >= ? LIMIT ?)",
-                         (cutoff, expired + 1)).fetchone()[0]
-        if live > expired:
-            return 0
-        log.info("telemetry receiver: rebuilding span_fingerprints to drop %d expired rows and keep %d", expired, live)
-        try:
-            c.execute("BEGIN IMMEDIATE")
-            c.execute(_FINGERPRINT_REBUILD[0], (cutoff,))
-            for statement in _FINGERPRINT_REBUILD[1:]:
-                c.execute(statement)
-            c.commit()
-        except sqlite3.Error:
-            c.rollback()
-            log.exception("telemetry fingerprint rebuild failed; deleting expired fingerprints row by row")
-            return 0
-        except BaseException:
-            c.rollback()
-            raise
-        return expired
 
     def _size_step(self, measured: int, max_bytes: int) -> tuple[int, bool]:
         """Try one oldest raw chunk when physical reclaim is possible. Keep rollups and dedup history."""
