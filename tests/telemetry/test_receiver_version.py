@@ -832,7 +832,11 @@ def test_spool_scan_skips_other_protocols_sockets_and_the_producers_directory() 
             sockets.append(leftover)
         (directory / "producers").mkdir(mode=0o700)
         try:
-            assert SpoolLedger(directory).open_and_cleanup() == {}
+            scan = SpoolLedger(directory)
+            try:
+                assert scan.open_and_cleanup() == {}
+            finally:
+                scan.close()
             for leftover in sockets:
                 leftover.close()
             (directory / LEGACY_CAPTURE_SOCKET_NAME).unlink()
