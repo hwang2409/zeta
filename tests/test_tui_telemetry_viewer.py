@@ -28,6 +28,7 @@ from zeta.core.store import ConversationStore
 from zeta.runtime.loop import AgentLoop
 from zeta.session_incarnation import create_incarnation, current_owner
 from zeta.skills import SkillCatalog
+from zeta.storage_format import advance
 from zeta.telemetry import facts
 from zeta.telemetry.receiver import facts as fact_projection
 from zeta.telemetry.receiver import reader, store
@@ -43,13 +44,16 @@ OP_5 = "5" * 32
 OP_6 = "6" * 32
 
 
-def _make_app(tmp_path: Path) -> tuple[TUIApp, Path]:
+def _make_app(tmp_path: Path, *, epoch: int | None = None) -> tuple[TUIApp, Path]:
     home = tmp_path / "home"
     home.mkdir(mode=0o700)
+    if epoch is not None:
+        advance(home, expected_epoch=0, target_epoch=epoch)
     sessions = home / "sessions"
     sessions.mkdir()
     store_obj = ConversationStore(sessions)
-    create_incarnation(store_obj.session_dir)
+    if epoch is None:
+        create_incarnation(store_obj.session_dir)
     app = TUIApp(
         AgentLoop(
             FakeBackend([]),
@@ -348,6 +352,20 @@ async def test_telemetry_full_screen_renders_all_states_and_child_warning(
         assert "owner: deleted" in deleted_screen
         assert "no longer live" in deleted_screen
         _press_key(app, Keys.Escape)
+    finally:
+        await app.close()
+
+
+@pytest.mark.asyncio
+async def test_telemetry_below_incarnation_epoch_names_the_advance(tmp_path: Path) -> None:
+    app, home = _make_app(tmp_path, epoch=18)
+    try:
+        _init_db(home)
+        assert await await_or_fail(app._slash_commands.dispatch_async(app, "/telemetry"), what="epoch 18") == ""
+        screen = " ".join(line.strip() for line in _paint_rows(app, 80, 24))
+        assert "telemetry content off: this zeta home is at storage epoch 18" in screen
+        assert "--expected-epoch 18 --target-epoch 19" in screen
+        assert "owner: deleted" not in screen
     finally:
         await app.close()
 

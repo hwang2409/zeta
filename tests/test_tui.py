@@ -4372,6 +4372,9 @@ async def test_streamed_tool_output_is_not_repeated_at_end(tmp_path: Path) -> No
     app._print = rendered.append
 
     await app._consume_turn("prompt")
+    # the end card shows the stored run time
+    stored = app.loop.store.tool_result(call.id)
+    assert stored is not None and stored.started_at is not None
 
     expected_start = render_event(
         StreamEvent(StreamEventType.TOOL_EXECUTION_START, tool_call=call)
@@ -4384,6 +4387,8 @@ async def test_streamed_tool_output_is_not_repeated_at_end(tmp_path: Path) -> No
                 call.id,
                 "stdout:\nchunk\nstderr:\n",
                 structured_content={"stdout": "chunk", "stderr": "", "exit_code": 0},
+                started_at=stored.started_at,
+                ended_at=stored.ended_at,
             ),
         )
     )
@@ -4440,12 +4445,15 @@ async def test_tui_overflow_final_render_is_authoritative(tmp_path: Path) -> Non
     app._print = rendered.append
 
     await app._consume_turn("prompt")
+    # the end card shows the stored run time
+    stored = app.loop.store.tool_result(call.id)
+    assert stored is not None and stored.started_at is not None
 
     expected = render_event(
         StreamEvent(
             StreamEventType.TOOL_EXECUTION_END,
             tool_call=call,
-            tool_result=ToolResult(call.id, final_text),
+            tool_result=ToolResult(call.id, final_text, started_at=stored.started_at, ended_at=stored.ended_at),
         )
     )
     assert expected is not None
@@ -7544,8 +7552,8 @@ async def test_mcp_mount_notice_is_suppressed_after_terminal_restore(
         monkeypatch.setattr(session, "restore_terminal", restore_terminal)
         run_task = asyncio.create_task(app.run(session))
         await wait_until(lambda: app._input_loop_active)
-        pipe.send_text("\\x04")
-        await asyncio.wait_for(run_task, timeout=2)
+        pipe.send_text("\x04")
+        await await_or_fail(run_task, what="run_task")
 
     assert notices == []
 
@@ -7572,7 +7580,7 @@ async def test_mcp_notices_suppressed_while_suspended_for_fork_and_rendered_afte
         first_task = asyncio.create_task(app.run(first))
         await wait_until(lambda: app._input_loop_active)
         app.request_open_fork("discussion")
-        await asyncio.wait_for(first_task, timeout=2)
+        await await_or_fail(first_task, what="first_task")
         sink = app.loop._mcp_notice_sink
         assert sink is None
         if sink is not None:
@@ -7586,8 +7594,8 @@ async def test_mcp_notices_suppressed_while_suspended_for_fork_and_rendered_afte
         assert app.loop._mcp_notice_sink is not None
         app.loop._mcp_notice_sink("after resume")
         assert notices == ["after resume"]
-        pipe.send_text("\\x04")
-        await asyncio.wait_for(resumed_task, timeout=2)
+        pipe.send_text("\x04")
+        await await_or_fail(resumed_task, what="resumed_task")
 
 
 @pytest.mark.asyncio
@@ -10545,6 +10553,69 @@ async def test_prompt_crash_during_activation_keeps_accepted_input_in_draft(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("cancel", ["outer_run", "prompt_itself"])
+async def test_full_screen_run_cancel_propagates_only_from_outside(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cancel: str
+) -> None:
+    app = TUIApp(
+        AgentLoop(
+            FakeBackend([]),
+            ConversationStore(tmp_path / "sessions"),
+            skill_catalog=SkillCatalog.empty(),
+        ),
+        provider="codex",
+        model="offline",
+        console=Console(file=StringIO(), force_terminal=True),
+    )
+    if cancel == "prompt_itself":
+        # The prompt ends canceled on its own (no outer cancel): run absorbs it.
+        async def self_canceled_prompt(session: object, owner: object) -> object:
+            del session, owner
+            raise asyncio.CancelledError
+
+        monkeypatch.setattr(prompt_runtime_module, "run_prompt_toolkit", self_canceled_prompt)
+    with create_pipe_input() as pipe:
+        session = FullScreenPromptSession(
+            input=pipe,
+            output=DummyOutput(),
+            key_bindings=build_key_bindings(
+                on_history_previous=lambda _buffer: None,
+                on_history_next=lambda _buffer: None,
+                on_interrupt=app.abort_active,
+                on_exit=app.request_exit,
+            ),
+            multiline=True,
+        )
+        input_ready = asyncio.Event()
+        run_full_screen = app._run_full_screen
+
+        async def run_full_screen_after_ready(*args: object) -> None:
+            input_ready.set()
+            await run_full_screen(*args)
+
+        app._run_full_screen = run_full_screen_after_ready  # type: ignore[method-assign]
+        run = asyncio.create_task(app.run(session))
+        try:
+            if cancel == "prompt_itself":
+                await await_or_fail(run, what="run after the prompt's own cancel")
+                assert not run.cancelled()
+                return
+            await await_or_fail(input_ready.wait(), what="full-screen input loop")
+            await asyncio.sleep(0)
+            run.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await await_or_fail(run, what="canceled full-screen run")
+            assert run.cancelled(), "full-screen run swallowed an outer cancel"
+        finally:
+            if not run.done():
+                run.cancel()
+            await await_or_fail(
+                asyncio.gather(run, return_exceptions=True), what="run cleanup"
+            )
+            await app.close()
+
+
+@pytest.mark.asyncio
 async def test_cancel_run_during_activation_stops_prompt_and_activation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -11584,7 +11655,7 @@ async def _run_reopened_session(store: ConversationStore, full_screen: bool) -> 
         await asyncio.sleep(0)
         await wait_until(lambda: not app._startup_replay_active)
         pipe.send_text("\x04")
-        await asyncio.wait_for(run_task, timeout=2)
+        await await_or_fail(run_task, what="run_task")
     return _rendered_display(app, output, full_screen)
 
 
@@ -13423,8 +13494,8 @@ async def test_visual_snapshot_fake_turn_has_cards_receipt_and_thought(
     assert "inspect the session" in snapshot
     assert "✱ thought ·" in snapshot
     assert "Plan the inspection." not in snapshot
-    assert "  ⏺ bash seq 24" in lines
-    assert "  ⏺ read README.md · lines 1-2" in lines
+    assert any(re.fullmatch(r"  ⏺ bash seq 24 \d+\.\ds", line) for line in lines), "a timed card shows its run time"
+    assert any(re.fullmatch(r"  ⏺ read README.md · lines 1-2 \d+\.\ds", line) for line in lines)
     assert "line-0" not in snapshot, "finished successful cards fold to one line"
     assert "finished" in snapshot
     assert len(panel_lines) == 4, "only the running bash card draws a box"

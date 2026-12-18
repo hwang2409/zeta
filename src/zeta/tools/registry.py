@@ -11,11 +11,13 @@ import importlib
 import inspect
 import os
 import pkgutil
+import time
 import uuid
 import weakref
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
+from datetime import UTC, datetime, timedelta
 from enum import Enum, auto
 from functools import partial
 from pathlib import Path
@@ -303,6 +305,7 @@ class ToolRegistry(_RegistryPolicyMixin, _CallPreparationMixin, _LiveConfigRegis
         self.approval_policy = approval_policy
         self._owns_approval_policy = True
         self._approval_origins: dict[str, str] = {}
+        self._tool_starts: dict[str, tuple[datetime, int]] = {}  # call id -> (wall UTC, monotonic ns)
         self._approval_gate = ApprovalGate(self.approval_policy, self.pre_execute_hook)
         if self.approval_policy is not None and approval_store is not None:
             self.approval_policy.bind_store(approval_store)
@@ -701,6 +704,7 @@ class ToolRegistry(_RegistryPolicyMixin, _CallPreparationMixin, _LiveConfigRegis
         clone = copy.copy(self)
         clone._delivery_policy = self.delivery_policy
         clone._owns_approval_policy = False
+        clone._tool_starts = {}
         # Descendant sessions charge the root session's spill budget.
         clone._owns_spill_budget = False
         clone._profile_tool_allow = (
@@ -1293,9 +1297,12 @@ class ToolRegistry(_RegistryPolicyMixin, _CallPreparationMixin, _LiveConfigRegis
         if _retain_approval_origin:
             self._approval_origins[tool_call.id] = approval_origin
         if _lifecycle_payload_sink is not None:
-            _lifecycle_payload_sink(
-                "execution_start", {"approval_origin": approval_origin}
-            )
+            payload: dict[str, Any] = {"approval_origin": approval_origin}
+            if self._session_store is not None and self._session_store.tool_timing_enabled:
+                started = datetime.now(UTC)
+                self._tool_starts[tool_call.id] = (started, time.monotonic_ns())
+                payload["started_at"] = started.isoformat(timespec="microseconds")
+            _lifecycle_payload_sink("execution_start", payload)
         elif _lifecycle_sink is not None:
             _lifecycle_sink("execution_start")
         result = await self._run_tool_handler(
@@ -1413,6 +1420,21 @@ class ToolRegistry(_RegistryPolicyMixin, _CallPreparationMixin, _LiveConfigRegis
 
     def take_approval_origin(self, tool_call_id: str) -> str | None:
         return self._approval_origins.pop(tool_call_id, None)
+
+    def stamp_timing(self, tool_call_id: str, result: ToolResult) -> ToolResult:
+        """Add dispatch and result times to a new result; the start stays until drop_timing."""
+        start = self._tool_starts.get(tool_call_id)
+        if start is None or result.started_at is not None:
+            return result
+        started, start_ns = start
+        ended = started + timedelta(microseconds=(time.monotonic_ns() - start_ns) // 1000)
+        return replace(
+            result, started_at=started.isoformat(timespec="microseconds"),
+            ended_at=ended.isoformat(timespec="microseconds"),
+        )
+
+    def drop_timing(self, tool_call_id: str) -> None:
+        self._tool_starts.pop(tool_call_id, None)
 
     async def abort_approval(
         self, tool_call: ToolCall

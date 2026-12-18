@@ -1341,8 +1341,10 @@ async def test_streamed_message_log_is_cadence_stable(tmp_path: Path) -> None:
             if entry.type == "message"
         ]
         for message in messages:
-            # wall-clock request timing differs between any two runs
+            # wall-clock request and tool timing differ between any two runs
             message.get("metadata", {}).pop("request_timing", None)
+            for key in ("started_at", "ended_at"):
+                (message.get("tool_result") or {}).pop(key, None)
         return json.dumps(messages, sort_keys=True, separators=(",", ":"))
 
     small_chunks = await run("small", tmp_path / "small")

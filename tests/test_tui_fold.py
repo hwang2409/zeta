@@ -531,3 +531,40 @@ def test_open_choice_on_a_running_background_agent_survives_its_finish() -> None
             assert widget.toggle_all_folds() and widget.toggle_all_folds()
         presenter.handle_tool_event(_agent_end("completed", background=True), aborted=False)
         assert (ANSWER in _plain(widget)) is choose_open, "the card folds unless the user chose it open"
+
+
+def test_a_timed_result_shows_its_duration_live_and_after_reload() -> None:
+    timed = ToolResult(
+        "call-1", "out-1", structured_content={"stdout": "out-1", "exit_code": 0},
+        started_at="2026-12-18T10:00:00.000000+00:00", ended_at="2026-12-18T10:00:01.250000+00:00",
+    )
+    failed = ToolResult(
+        "call-2", "out-2", is_error=True, structured_content={"stdout": "out-2", "exit_code": 1},
+        started_at="2026-12-18T10:00:00.000000+00:00", ended_at="2026-12-18T10:01:05.000000+00:00",
+    )
+    results = {"call-0": _result(CALLS[0]), "call-1": timed, "call-2": failed}
+    presenter = _presenter()
+    widget = presenter.transcript
+    for call in CALLS:
+        presenter.handle_tool_event(StreamEvent(StreamEventType.TOOL_EXECUTION_START, tool_call=call), aborted=False)
+        end = StreamEvent(StreamEventType.TOOL_EXECUTION_END, tool_call=call, tool_result=results[call.id])
+        presenter.handle_tool_event(end, aborted=False)
+    entries = tuple(
+        SimpleNamespace(type="message", id=f"{kind}-{call.id}", message=message)
+        for call in CALLS
+        for kind, message in (
+            ("a", Message(MessageRole.ASSISTANT, [ToolUseContent(call)])),
+            ("r", Message(MessageRole.TOOL_RESULT, [], tool_result=results[call.id])),
+        )
+    )
+    for repaint in (False, True):
+        if repaint:
+            _root_repaint(presenter, entries)
+        lines = _plain(widget).splitlines()
+        folded = next(line for line in lines if "echo 1" in line)
+        assert "1.2s" in folded, "a folded timed card shows its duration on its summary line"
+        assert "⏺ bash echo 0 · exit 0" in [line.strip() for line in lines], "an untimed card shows no duration"
+        assert "1m05s" in _plain(widget), "an open (failed) timed card shows its duration"
+        _click(widget, _row(widget, "echo 1"))
+        assert "1.2s" in _plain(widget) and "out-1" in _plain(widget), "the opened card keeps the duration"
+        _click(widget, _row(widget, "echo 1"))

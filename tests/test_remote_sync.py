@@ -1030,20 +1030,22 @@ def test_ssh_install_refuses_reserved_reference_and_leaves_destination(
     assert not (remote / "sessions" / session_id).exists()
 
 
+@pytest.mark.parametrize("epoch", (8, 19))
 @pytest.mark.parametrize("kind", ("ssh", "local-publish", "local-pull"))
 def test_install_replace_preserves_retention_pin(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str, epoch: int
 ) -> None:
     # Replacing a session keeps its retention pin sidecar on every installer.
     # A snapshot may carry its own pin, so replacement must preserve the
-    # destination pin whether or not the source has one.
+    # destination pin whether or not the source has one. Only a home at the
+    # incarnation epoch gives each install a fresh incarnation.
     local = tmp_path / "local"
-    _set_remote_epoch(local, 8)
+    _set_remote_epoch(local, epoch)
     session_id = _ssh_session(local)
     if kind == "ssh":
         _install_ssh_shim(tmp_path, monkeypatch)
         remote = tmp_path / "remote"
-        _set_remote_epoch(remote, 8)
+        _set_remote_epoch(remote, epoch)
         transport = SshTransport("fake", str(remote), name="cloud")
         push_session(local, transport, session_id=session_id)
         destination = remote / "sessions" / session_id
@@ -1052,7 +1054,7 @@ def test_install_replace_preserves_retention_pin(
             push_session(local, transport, session_id=session_id, force=True)
     elif kind == "local-publish":
         remote = tmp_path / "remote"
-        _set_remote_epoch(remote, 8)
+        _set_remote_epoch(remote, epoch)
         push_session(local, LocalTransport(remote), session_id=session_id)
         destination = remote / "sessions" / session_id
 
@@ -1063,8 +1065,8 @@ def test_install_replace_preserves_retention_pin(
     else:  # local-pull
         source_remote = tmp_path / "source-remote"
         puller = tmp_path / "puller"
-        _set_remote_epoch(source_remote, 8)
-        _set_remote_epoch(puller, 8)
+        _set_remote_epoch(source_remote, epoch)
+        _set_remote_epoch(puller, epoch)
         push_session(local, LocalTransport(source_remote), session_id=session_id)
         pull_session(puller, LocalTransport(source_remote), session_id=session_id)
         destination = puller / "sessions" / session_id
@@ -1079,8 +1081,12 @@ def test_install_replace_preserves_retention_pin(
 
     source_owner = current_owner(local, session_id)
     before = current_owner(destination.parent.parent, session_id)
-    assert source_owner is not None and before is not None and before != source_owner
-    assert all(path == destination / SIDECAR for path in destination.rglob(SIDECAR))
+    if epoch < 19:
+        assert source_owner is None and before is None
+        assert not any(destination.rglob(SIDECAR))
+    else:
+        assert source_owner is not None and before is not None and before != source_owner
+        assert all(path == destination / SIDECAR for path in destination.rglob(SIDECAR))
     pin = destination / ".retention-pin.json"
     pin.write_text('{"pinned":true,"schema_version":1}\n', encoding="utf-8")
     pin.chmod(0o600)
@@ -1088,7 +1094,10 @@ def test_install_replace_preserves_retention_pin(
     reinstall()
 
     after = current_owner(destination.parent.parent, session_id)
-    assert after is not None and after not in {source_owner, before}
+    if epoch < 19:
+        assert after is None
+    else:
+        assert after is not None and after not in {source_owner, before}
     assert pin.read_text() == '{"pinned":true,"schema_version":1}\n'
 
 
