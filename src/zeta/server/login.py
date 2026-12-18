@@ -18,6 +18,7 @@ from ..accounts import (
     AccountRegistryMissingError,
     AccountStore,
 )
+from ..accounts.login import same_identity_warning
 from ..core.login_flow import (
     MAX_CALLBACK_URL_LENGTH,
     CallbackSlot,
@@ -247,7 +248,6 @@ class Logins:
                     publication_owner=self._publication_owner,
                     callback=callback,
                 )
-            return {"state": "succeeded"}
         except TimeoutError:
             return failure("login_timeout", "Sign-in timed out. Log in again to retry.")
         except AccountCredentialLockTimeoutError:
@@ -279,6 +279,11 @@ class Logins:
             return failure(
                 "login_failed", "Could not complete sign-in. Please try again."
             )
+        # Advisory only, outside the login deadline: a failed check skips the warning.
+        warning = await asyncio.to_thread(
+            same_identity_warning, self.home, AccountId(login_provider, account)
+        )
+        return {"state": "succeeded"} | ({"warning": warning} if warning else {})
 
     async def _run(
         self,

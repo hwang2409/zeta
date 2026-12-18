@@ -3755,6 +3755,16 @@ with `data.code: "state_unavailable"`. An observer receives `-32008` with
 `data.code` and `data.reason` set to `observer_read_only` and
 `data.method: "login_start"` before params are validated.
 
+A `succeeded` login result (from `login_status`, `login_cancel`, or
+`login_start`) can carry an optional `warning` string, for example
+`{"state":"succeeded","warning":"warning: anthropic:work signs in to the same
+provider account as anthropic:default; they share one usage limit, so
+switching between them does not help"}`. It is present only when the signed-in
+account, default or named, uses the same provider login as another account; it
+is absent otherwise. The warning is advisory: the login is saved either way,
+and a failed check omits the field. `login_complete` still returns
+`{"state":"pending"}`; the warning arrives on the `succeeded` result.
+
 When a named subscription account fails authentication, the live `error`
 event adds `params.data.auth_account: {account, label, provider}` for each
 connection that negotiated this feature, including observers subscribed to the
