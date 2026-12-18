@@ -7544,7 +7544,7 @@ async def test_mcp_mount_notice_is_suppressed_after_terminal_restore(
         monkeypatch.setattr(session, "restore_terminal", restore_terminal)
         run_task = asyncio.create_task(app.run(session))
         await wait_until(lambda: app._input_loop_active)
-        pipe.send_text("\\x04")
+        pipe.send_text("\x04")
         await await_or_fail(run_task, what="run_task")
 
     assert notices == []
@@ -7586,7 +7586,7 @@ async def test_mcp_notices_suppressed_while_suspended_for_fork_and_rendered_afte
         assert app.loop._mcp_notice_sink is not None
         app.loop._mcp_notice_sink("after resume")
         assert notices == ["after resume"]
-        pipe.send_text("\\x04")
+        pipe.send_text("\x04")
         await await_or_fail(resumed_task, what="resumed_task")
 
 
