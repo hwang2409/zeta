@@ -63,7 +63,7 @@ from zeta.telemetry.metadata import (
     RecordKind,
     ScalarDecisionCode,
 )
-from zeta.telemetry.receiver import capture, content, reader, store
+from zeta.telemetry.receiver import _schema, capture, content, reader, store
 from zeta.telemetry.receiver.capture import CaptureServer
 from zeta.telemetry.receiver.paths import MAX_BYTES, database_path
 from zeta.telemetry.recorder import ObservationRecorder
@@ -954,7 +954,7 @@ def _run_lifecycle_scenario(tmp_path: Path, scenario: str, monkeypatch: pytest.M
                 conn.execute("INSERT INTO viewer_meta (singleton, schema_version) VALUES (1, 5)")
                 for stmt in store.MIGRATIONS_2:
                     conn.execute(stmt)
-                for stmt in store.V3_SCHEMA:
+                for stmt in _schema.V3_SCHEMA:
                     if stmt.strip():
                         conn.execute(stmt)
                 conn.execute("CREATE INDEX IF NOT EXISTS spans_start ON spans(start_ns)")

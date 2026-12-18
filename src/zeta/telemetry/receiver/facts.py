@@ -308,6 +308,7 @@ def sweep(db: sqlite3.Connection, home: Path, after: int) -> int | None:
     """Advance a bounded maintenance cursor over exact owner and process identities."""
     from ...session_incarnation import current_owner
     from ...tools._shared._external_identity import identity
+    from .content import session_gone
 
     rows = db.execute('''SELECT operation_sequence, operation_id, owner_scope, owner_id, incarnation,
                                 pid, birth, terminal_kind, completeness
@@ -317,6 +318,8 @@ def sweep(db: sqlite3.Connection, home: Path, after: int) -> int | None:
         if scope == 'session':
             subject = SessionOwner(owner_id, incarnation)
             current = current_owner(home, owner_id)
+            if current is None and not session_gone(subject, home):
+                current = subject  # a transient error hid a live session: keep its facts this pass
             if current != subject:
                 with db:
                     db.execute('BEGIN IMMEDIATE')

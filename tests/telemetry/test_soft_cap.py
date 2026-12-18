@@ -17,12 +17,12 @@ from pathlib import Path
 import pytest
 
 from tests.support.capture import SettlingRecorder, durable_terminal
-from tests.support.owned import hang_guard
+from tests.support.owned import await_or_fail, hang_guard
 from tests.support.sockets import short_socket_path
 from zeta.session_incarnation import SessionOwner, create_incarnation, current_owner
 from zeta.telemetry.capture_client import BytesBodyRef, CaptureFacts
 from zeta.telemetry.health import CapacityState, CapacityWarning
-from zeta.telemetry.receiver import reader, store
+from zeta.telemetry.receiver import content, reader, store
 from zeta.telemetry.receiver.app import create_app
 from zeta.telemetry.receiver.capacity import (
     CAP_BYTES,
@@ -1153,3 +1153,131 @@ def test_reclaim_quantities_at_receiver(tmp_path, deny_checkpoint):
             assert reclaim['terminal_kind'] == 'success'
             assert detail['after'] == measured_after[0] < before
             assert detail['reclaimed_pages'] == page_counts[0] - page_counts[1] > 0
+
+
+def _writer_home(tmp_path: Path) -> Path:
+    home = tmp_path / "home"
+    (home / "telemetry").mkdir(parents=True, mode=0o700)
+    return home
+
+
+@pytest.mark.asyncio
+async def test_writer_survives_maintenance_error_and_keeps_committing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A disk-full error in one reclaim step backs off and retries; it never ends the sole writer."""
+    from zeta.telemetry.health import Counts
+    from zeta.telemetry.receiver.projector import project_request
+
+    home = _writer_home(tmp_path)
+    monkeypatch.setattr(store, "MAX_BYTES", 1)  # any database is over this cap: reclaim runs at once
+    counts = Counts()
+    writer = store.Writer(database_path(home), counts=counts, sample_interval=0.05)
+    reclaim = writer._reclaim_step_locked
+    failed = threading.Event()
+
+    def full_once(now_ns: int) -> None:
+        if not failed.is_set():
+            failed.set()
+            raise sqlite3.OperationalError("database or disk is full")
+        reclaim(now_ns)
+
+    writer._reclaim_step_locked = full_once
+    writer.start()
+    writer.start_capacity_timer()
+    try:
+        assert failed.wait(hang_guard(10)), "reclaim never ran above the cap"
+        monkeypatch.setattr(store, "MAX_BYTES", 64 << 20)  # the disk is free again
+        _wait_for_capacity(
+            writer.capacity,
+            lambda snap: snap.capacity_state == CapacityState.AVAILABLE,
+            timeout=15,
+            message="the writer did not reclaim after a maintenance error",
+        )
+        rows, _ = project_request(_otlp_batch(1, start_ns=time.time_ns()), HOME_ID)
+        sequence = await await_or_fail(writer.submit(rows), what="commit after a maintenance error")
+        assert sequence == 1
+        assert writer.alive
+        assert {"kind": "fact", "outcome": "failed", "reason": "store_failed", "count": 1} in counts.view()
+    finally:
+        writer.stop_capacity_timer()
+        writer.close()
+
+
+def test_health_not_ready_when_writer_dead(tmp_path: Path) -> None:
+    """A writer thread that ended makes /health unready and ingest refuse at once instead of hanging."""
+    directory = tmp_path / "telemetry"
+    directory.mkdir(mode=0o700)
+    app = create_app(directory, HOME_ID)
+    with TestClient(app, base_url="http://127.0.0.1:4323") as client:
+        writer = app.state.writer
+        assert client.get("/health").json()["ready"] is True
+        # test-contract: end the sole writer thread the way an uncaught error would
+        writer._queue.put(None)
+        writer._thread.join(hang_guard(10))
+        assert not writer._thread.is_alive()
+        health = client.get("/health").json()
+        assert health["ready"] is False, "a dead writer still reports ready"
+        assert health["not_ready_reason"] == "writer_stopped"
+        refused = client.post("/v1/traces", content=_otlp_batch(1, start_ns=time.time_ns()), headers=PROTOBUF)
+        assert refused.status_code == 503
+        observations = client.get("/health").json()["health"]["receiver"]["observations"]
+        assert {"kind": "otlp_request", "outcome": "rejected", "reason": "stopping", "count": 1} in observations
+
+
+def test_expired_backlog_reclaim_converges_in_bounded_steps(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Above the cap, an expired backlog is deleted in time-bounded quanta, not one chunk per reclaim pass."""
+    home = _writer_home(tmp_path)
+    monkeypatch.setattr(store, "MAX_BYTES", 1 << 30)
+    rows = 100 * store.PRUNE_CHUNK
+    writer = store.Writer(database_path(home), sample_interval=0.05)
+    passes: list[list[tuple[int, float]]] = []
+    reclaim, age_step = writer._reclaim_step_locked, writer._age_step
+
+    def counted_pass(now_ns: int) -> None:
+        passes.append([])
+        reclaim(now_ns)
+
+    def timed_age_step(now_ns: int) -> tuple[str | None, int]:
+        started = time.monotonic()
+        result = age_step(now_ns)
+        if passes:
+            passes[-1].append((result[1], time.monotonic() - started))
+        return result
+
+    writer._reclaim_step_locked = counted_pass
+    writer._age_step = timed_age_step
+    writer.start()
+    try:
+        expired = time.time_ns() - (store.RAW_DAYS + 1) * store.DAY_NS
+        with closing(sqlite3.connect(database_path(home))) as db, db:
+            db.executemany(
+                "INSERT INTO span_fingerprints VALUES(?,?,?)",
+                ((index.to_bytes(16, "big"), index.to_bytes(8, "big"), expired + index) for index in range(rows)),
+            )
+        cap = 4 << 20
+        assert measure_retained_files(database_path(home), None).used_bytes > cap
+        monkeypatch.setattr(store, "MAX_BYTES", cap)
+        # Sample now, so the wait below cannot pass on the stale snapshot taken before the backlog existed.
+        assert writer.capacity.sample("timer").capacity_state != CapacityState.AVAILABLE
+        writer.start_capacity_timer()
+        _wait_for_capacity(
+            writer.capacity,
+            lambda snap: snap.capacity_state == CapacityState.AVAILABLE,
+            timeout=60,
+            message="reclaim did not reach the low-water mark",
+        )
+        assert writer.capacity.snapshot().used_bytes < low_water_bytes(cap)
+    finally:
+        writer.stop_capacity_timer()
+        writer.close()
+    # Each pass vacuums up to VACUUM_PAGES pages, so freeing the backlog's pages takes few passes.
+    assert len(passes) <= rows // store.PRUNE_CHUNK, f"{len(passes)} reclaim passes for {rows} expired rows"
+    age_passes = [steps for steps in passes if sum(deleted for deleted, _ in steps)]
+    deleted = sum(deleted for steps in age_passes for deleted, _ in steps)
+    assert deleted >= rows // 2
+    # One chunk per pass needs `deleted / PRUNE_CHUNK` passes; a quantum deletes many chunks per pass.
+    assert len(age_passes) <= deleted // (4 * store.PRUNE_CHUNK), f"{len(age_passes)} age passes for {deleted} rows"
+    longest_chunk = max(seconds for steps in age_passes for _, seconds in steps)
+    for steps in age_passes:
+        assert sum(seconds for _, seconds in steps) <= content.WRITER_QUANTUM_SECONDS + longest_chunk
