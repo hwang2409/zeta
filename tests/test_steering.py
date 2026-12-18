@@ -546,7 +546,7 @@ async def _held_app(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[_H
         held.loop,
         provider="codex",
         model="offline",
-        console=Console(file=StringIO(), force_terminal=False),
+        console=Console(file=StringIO(), force_terminal=False, width=200),
     )
     return held, clock, app
 

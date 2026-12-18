@@ -91,6 +91,9 @@ class SubmissionPipeline(ApprovalPipelineMixin):
             report_stopped=lambda message: self._host._print_system(
                 f"notification failed; automatic retry stopped: {message}"
             ),
+            report_held=lambda message: self._host._print_system(
+                f"notification waits for the account: {message}"
+            ),
         )
         self._durable_tasks: dict[str, asyncio.Task[Any]] = {}
         # Running slash dispatches by submission id; each holds or awaits the

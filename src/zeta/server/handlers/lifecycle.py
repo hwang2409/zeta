@@ -52,6 +52,7 @@ from ...tools._shared.tool_process_record import OrphanedToolProcessError
 from .. import control as control_module
 from .. import model_selection
 from ..host_commands import SessionHostCommands
+from ..parking import keeps_resident
 from ..protocol import MAX_FRAME_BYTES, ErrorDescriptor, ProtocolError
 from ..session_visibility import (
     ListedSessions,
@@ -154,7 +155,7 @@ def _outgoing(
     control = record.control
     session_park = "session_park" in self.features
     retire = control.unhealthy() or record.runtime.session_id == target_id
-    if session_park and not retire and control.holds_work():
+    if session_park and not retire and keeps_resident(control):
         with controllers.reserve_park(self, record, target=target):
             yield _Outgoing(record, park=True)
         return
@@ -176,7 +177,7 @@ async def _session_swap(
     server = self.server
     outgoing = controller.control
     multi = server.controllers.controller_mode == "multi"
-    if not multi and (not park or not outgoing.holds_work()):
+    if not multi and (not park or not keeps_resident(outgoing)):
         with outgoing.reserve_session_swap():
             server.connections.replay_session_replaced()
             yield None, _Outgoing()

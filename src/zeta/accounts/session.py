@@ -10,13 +10,14 @@ import threading
 from collections.abc import Callable, Mapping
 from contextlib import ExitStack
 from dataclasses import dataclass, field, replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from ..core.session import account_home
 from ..oauth import OAUTH_REFRESH_TIMEOUT_SECONDS
 from ..protocol.types import is_owned_completion_backend
+from ..providers.rate_limit_hold import subscription_limit_wait
 from .availability import AccountDisplay
 from .exhaustion import classify_subscription_limit, recovery_alternatives
 from .home import AccountHome
@@ -71,6 +72,8 @@ class _PreparedAccountState:
     active_provider: str | None
     backend_state: Any
     authorize_commit: Callable[[], bool] | None = None
+    # a persisted provider rejection of the new active account, read off the loop
+    limit_seed: tuple[AccountId, datetime] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -93,6 +96,8 @@ class SessionAccountContext:
     _switch_sequences: dict[str, int] = field(default_factory=dict)
     _account_state_unknown: bool = False
     _unavailable_accounts: tuple[str, ...] = ()
+    # in memory only: when each account the provider rejected for its subscription limit may serve again
+    _limit_holds: dict[AccountId, datetime] = field(default_factory=dict)
     _unknown_state: _UnknownAccountState | None = field(
         default=None, init=False, repr=False
     )
@@ -127,6 +132,9 @@ class SessionAccountContext:
         # Pins are checked by resolve() for the provider a caller actually uses, so a
         # stale pin for another provider (or a forced-away one) never blocks resume.
         context._refresh_account_availability()
+        active = pins.get(context._active_provider) if context._active_provider else None
+        if active is not None and (until := context._limit_seed(context.store, active)) is not None:
+            context._limit_holds[active] = until
         return context
 
     @property
@@ -559,18 +567,25 @@ class SessionAccountContext:
             backend_state = replace(
                 backend_state, token_budget=metadata.compaction_budget
             )
+        pins = {
+            provider: AccountId(*value.split(":", 1))
+            for provider, value in metadata.selected_accounts.items()
+        }
+        active_provider = (
+            active_provider
+            if active_provider is not None
+            else account_provider(metadata.provider)
+        )
+        active = pins.get(active_provider) if active_provider is not None else None
+        until = self._limit_seed(self.store, active) if active is not None else None
         return _PreparedAccountState(
             previous,
             metadata,
-            {
-                provider: AccountId(*value.split(":", 1))
-                for provider, value in metadata.selected_accounts.items()
-            },
+            pins,
             dict(metadata.account_switch_sequences),
-            active_provider
-            if active_provider is not None
-            else account_provider(metadata.provider),
+            active_provider,
             backend_state,
+            limit_seed=None if until is None else (active, until),
         )
 
     def _commit_locked(
@@ -732,14 +747,22 @@ class SessionAccountContext:
             dict(metadata.account_switch_sequences),
             account_provider(metadata.provider),
             state.backend_state,
+            limit_seed=state.limit_seed,
         )
 
     def _apply(self, loop: Any, state: _PreparedAccountState) -> Any:
         for name in self.metadata.__slots__:
             setattr(self.metadata, name, getattr(state.metadata, name))
+        previous_account = self._pins.get(self._active_provider) if self._active_provider else None
         self._pins = state.pins
         self._switch_sequences = state.switch_sequences
         self._active_provider = state.active_provider
+        # seed only a newly active account: a model switch on the same account must not
+        # revive a hold that a later success already cleared
+        if state.limit_seed is not None and state.limit_seed[0] != previous_account:
+            account, until = state.limit_seed
+            self._limit_holds[account] = max(until, self._limit_holds.get(account, until))
+        # before the backend change: capacity_changed wakes the notification gate inside it
         retired = loop.apply_backend_state(state.backend_state)
         recorder = getattr(loop, 'capture_recorder', None)
         if recorder is not None:
@@ -821,7 +844,32 @@ class SessionAccountContext:
     async def subscription_limit_event(
         self, failure: object
     ) -> dict[str, object] | None:
-        return await asyncio.to_thread(self._subscription_limit_event, failure)
+        event = await asyncio.to_thread(self._subscription_limit_event, failure)
+        limit = getattr(failure, "subscription_limit", None)
+        if event is not None and limit is not None:
+            now = datetime.now(UTC)
+            wait = subscription_limit_wait(limit.hold_until.timestamp(), now.timestamp())
+            self._limit_holds[limit.account] = now + timedelta(seconds=wait)
+        return event
+
+    def held_until(self, now: datetime) -> datetime | None:
+        """When the active account may serve again after a subscription-limit rejection, or None."""
+        account = self._pins.get(self._active_provider) if self._active_provider else None
+        until = self._limit_holds.get(account) if account is not None else None
+        return until if until is not None and until > now else None
+
+    def clear_limit_hold(self, account: AccountId) -> bool:
+        """The account served a request; return whether it was held."""
+        return self._limit_holds.pop(account, None) is not None
+
+    @staticmethod
+    def _limit_seed(store: AccountStore, account: AccountId) -> datetime | None:
+        """A persisted provider rejection still in force; a polled 100% window is not proof."""
+        now = datetime.now(UTC)
+        state = read_usage(store, account, now=now)
+        if state.snapshot is None or state.snapshot.source != "provider_error":
+            return None
+        return state.exhausted_until(now)
 
     def _subscription_limit_event(self, failure: object) -> dict[str, object] | None:
         provider = self._active_provider

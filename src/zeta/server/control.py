@@ -247,6 +247,10 @@ class ServeControl:
             or loop.tool_registry.background_tasks.exit_delivery_pending
         )
 
+    def wake_can_start(self) -> bool:
+        """A wake turn needs the host commands its binding requires."""
+        return not (self._host_binding_required and self._active_host_commands is None)
+
     def _turn_done(self, task: asyncio.Task[None]) -> None:
         if not task.cancelled() and (exc := task.exception()) is not None:
             logger.error("serve turn task failed", exc_info=exc)
@@ -938,9 +942,7 @@ class ServeControl:
             return
         self._background_wake_pending = None
         host_commands = self._active_host_commands
-        if (
-            self._host_binding_required and host_commands is None
-        ) or not loop.schedule_notification_turn():
+        if not self.wake_can_start() or not loop.schedule_notification_turn():
             return
         self._notification_turn_started = False
         self._begin_generation()

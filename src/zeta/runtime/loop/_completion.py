@@ -181,8 +181,14 @@ async def subscription_limit_failure(
     if account_context is None:
         return provider_error, None
     limit_data = await account_context.subscription_limit_event(source)
+    event = None if limit_data is None else StreamEvent(StreamEventType.ACCOUNT_LIMIT, data=limit_data)
     if limit_data is None:
-        return provider_error, None
+        limit = getattr(source, "subscription_limit", None)
+        if limit is None:
+            return provider_error, None
+        # the adapter classified a limit the session cannot record (a forced resume on another
+        # provider): still a subscription limit, so a notification retry does not loop on it
+        limit_data = limit.recovery_event(frozen=True, alternatives=())
     error = replace(
         provider_error,
         code="subscription_limit",
@@ -191,7 +197,7 @@ async def subscription_limit_failure(
             f"resets {limit_data['reset_local']}"
         ),
     )
-    return error, StreamEvent(StreamEventType.ACCOUNT_LIMIT, data=limit_data)
+    return error, event
 
 
 

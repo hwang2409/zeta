@@ -149,6 +149,8 @@ class SessionStartupMixin:
 
         await asyncio.to_thread(recover_attention)
         await self._ensure_step_delivery()
+        # a session restored on a held account arms its release before any wake
+        self._notification_hold.refresh(self)
         for item in self._pending_task_recovery:
             await self.tool_registry.background_tasks.deliver_recovered_exit(item)
         self._pending_task_recovery = ()

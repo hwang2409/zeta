@@ -1303,8 +1303,8 @@ without that feature. Without `session_park`, nothing below changes.
 With the feature, `new_session`, and `resume` of another session, do not
 return `-32004` while the attached session holds work. Work is a turn, a
 pending or scheduled notification turn, a pending approval, a running
-background child or background task, or a background task exit that is not yet
-delivered. The server keeps that session running in the background ("parked")
+background child or background task, a background task exit that is not yet
+delivered, or a pending notification that waits for a held account. The server keeps that session running in the background ("parked")
 and attaches the requested session. When the attached session holds no work,
 the swap is the same as without the feature.
 
@@ -4388,6 +4388,13 @@ until <local reset>; switch account or log in to resume`. A re-login or a user
 account switch wakes the hold at once and probes again. The runtime never
 switches accounts by itself: an `account_limit` event with the recovery
 suggestion follows the `retry` event, and only the client or user acts on it.
+
+A notification turn (a wake with no client request) does not hold. It ends
+with `account_limit` and `error` `subscription_limit`, and its notifications
+stay pending. They run once after the reset, after `account_switch` to an
+account that is not held, or after a request on that account succeeds. A
+`steer` accepted during that turn is dropped with `delivery_status`
+`status: "dropped"`, `reason: "failed"`; send it again with `send`.
 
 These fields are additive. Older clients can ignore them. Unknown provider
 keys remain allowed inside `data`.
