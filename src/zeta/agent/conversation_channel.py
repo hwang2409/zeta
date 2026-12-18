@@ -670,8 +670,6 @@ class ConversationChannel:
             "provider": str(hold["provider"]),
             "account": account,
             "retry_after": float(hold["retry_after"]),
-            # a subscription hold says whether `until` is the provider's reset or only the next check
-            **({"reset_known": hold["reset_known"] is not False} if "reset_known" in hold else {}),
             "text": text,
             **({"provider_switch": dict(provider_switch.record)} if provider_switch is not None else {}),
         })

@@ -3247,10 +3247,7 @@ null), and `retry_after` (seconds). The child stays running. When the provider
 gave no reset time for a subscription limit (an Anthropic extra-usage
 rejection with no overage-reset header), `until` is only the next check time,
 not a reset, and the notice `text` says "no reset time from the provider"
-instead of "resets <time>". A subscription-limit hold also carries
-`reset_known` (boolean): false in that case, true when `until` is the
-provider's reset. A rate-limit hold has no `reset_known`. The field is
-additive; older clients can ignore it.
+instead of "resets <time>".
 A subscription hold of a native child also carries `provider_switch`, an object
 with `state` (`moved`, `switched`, or `not_switched`), `reason`, `from_model`,
 `from_account`, `to_model`, `to_account`, and `detail` (string or null, at most

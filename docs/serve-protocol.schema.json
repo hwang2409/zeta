@@ -7577,9 +7577,6 @@
                   "subscription_limit"
                 ]
               },
-              "reset_known": {
-                "type": "boolean"
-              },
               "retry_after": {
                 "type": "number"
               },
@@ -9602,9 +9599,6 @@
                       "rate_limit",
                       "subscription_limit"
                     ]
-                  },
-                  "reset_known": {
-                    "type": "boolean"
                   },
                   "retry_after": {
                     "type": "number"

@@ -467,8 +467,6 @@ async def test_held_child_switches_once_and_finishes_on_the_target(tmp_path: Pat
         reset_words = "(no reset time from the provider)" if no_reset else "(resets "
         assert reset_words in str(hold["text"]), hold["text"]
         assert no_reset is ("(resets " not in str(hold["text"]))
-        # a client reading `until` instead of the text can tell a check time from a reset
-        assert hold.get("reset_known") is (not no_reset), hold
     finally:
         await tree.close()
 
