@@ -7,6 +7,7 @@ import binascii
 import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta
 from enum import StrEnum
 from typing import (
     TYPE_CHECKING,
@@ -613,6 +614,9 @@ class ToolResult:
     )
     is_canceled: bool = field(default=False, compare=False)
     lifecycle_projection: dict[str, Any] | None = field(default=None, compare=False)
+    # UTC ISO-8601 dispatch and result times (tool_timing storage feature); both or neither.
+    started_at: str | None = field(default=None, compare=False)
+    ended_at: str | None = field(default=None, compare=False)
 
     def to_dict(self) -> dict[str, Any]:
         result: dict[str, Any] = {
@@ -622,6 +626,9 @@ class ToolResult:
         }
         if self.is_canceled:
             result["is_canceled"] = True
+        if self.started_at is not None:
+            result["started_at"] = self.started_at
+            result["ended_at"] = self.ended_at
         if self.content_blocks is not None:
             result["content_blocks"] = self.content_blocks
         if self.structured_content is not None:
@@ -679,6 +686,13 @@ class ToolResult:
                 )
         if structured_content is not None and type(structured_content) is not dict:
             raise ValueError("tool result structured_content must be an object")
+        started_at = value.get("started_at")
+        ended_at = value.get("ended_at")
+        if (started_at is None) != (ended_at is None):
+            raise ValueError("tool result started_at and ended_at come together")
+        for stamp in (started_at, ended_at):
+            if stamp is not None and not _is_utc_timestamp(stamp):
+                raise ValueError("tool result timing must be UTC ISO-8601 strings")
         return cls(
             tool_call_id=tool_call_id,
             content=content,
@@ -688,7 +702,34 @@ class ToolResult:
                 dict(structured_content) if structured_content is not None else None
             ),
             is_canceled=is_canceled,
+            started_at=started_at,
+            ended_at=ended_at,
         )
+
+
+def without_tool_timing(value: Any) -> Any:
+    """A tool_result dict without started_at/ended_at, for wire shapes and model prompts."""
+    if isinstance(value, dict) and "started_at" in value:
+        return {key: item for key, item in value.items() if key not in {"started_at", "ended_at"}}
+    return value
+
+
+def message_prompt_dict(message: Message) -> dict[str, Any]:
+    """``message.to_dict()`` for text a model reads: tool timing stays out of prompts."""
+    value = message.to_dict()
+    if "tool_result" in value:
+        value["tool_result"] = without_tool_timing(value["tool_result"])
+    return value
+
+
+def _is_utc_timestamp(value: object) -> bool:
+    if type(value) is not str:
+        return False
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        return False
+    return parsed.utcoffset() == timedelta(0)
 
 
 @dataclass(frozen=True, slots=True)

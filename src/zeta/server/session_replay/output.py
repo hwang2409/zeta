@@ -671,8 +671,9 @@ class ReplayOutput:
         rows = history.get("messages")
         if not isinstance(rows, list):
             return history
-        shaped = event_contract.shape_approval_history_rows(
+        shaped = event_contract.shape_history_rows(
             rows, include_restart_reason="approval_restart_reason" in features,
+            tool_timing="tool_timing_v1" in features,
         )
         def project_child(envelope: Any) -> Any:
             if not isinstance(envelope, dict) or not isinstance(child := envelope.get("child"), dict):

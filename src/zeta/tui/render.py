@@ -44,6 +44,7 @@ from .cards.base import (
     MAX_TOOL_LINES,
     Fold,
     command,
+    header_row,
 )
 from .cards.base import (
     arguments as _arguments,
@@ -88,6 +89,7 @@ from .cards.shared import (
 from .cards.shared import (
     scan_tool_output as _scan_tool_output,
 )
+from .cards.shared import tool_duration
 from .cards.tool import (
     TOOL_CARD_REGISTRY,
     code_label,
@@ -826,14 +828,20 @@ def tool_summary(event: StreamEvent, scan: _BoundedToolOutput | None = None) -> 
 def fold_tool_result(
     event: StreamEvent, card: RenderableType, scan: _BoundedToolOutput | None = None
 ) -> RenderableType:
-    """Fold a finished successful tool card to one line; failures stay open."""
+    """Fold a finished successful tool card to one line; failures stay open. A timed result shows its duration."""
 
     assert event.tool_result is not None
     name = event.tool_call.name.strip().lower() if event.tool_call is not None else ""
+    duration = tool_duration(event.tool_result)
+    if duration is not None and isinstance(card, Panel):
+        card.subtitle, card.subtitle_align = Text(duration, style=theme.DIM), "right"
     if isinstance(card, Fold) or name in UNFOLDED_TOOLS or name in {"write", "edit"} or tool_stays_open(event):
         return card
+    summary: RenderableType = tool_summary(event, scan)
+    if duration is not None:
+        summary = header_row(summary, Text(duration, style=theme.DIM))
     # The result id is the key: replay has no call when its row was paged out.
-    return Fold(("tool", event.tool_result.tool_call_id), tool_summary(event, scan), card, default_open=False)
+    return Fold(("tool", event.tool_result.tool_call_id), summary, card, default_open=False)
 
 
 def render_notification_context(data: dict, *, action: str) -> Text:

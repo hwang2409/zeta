@@ -26,7 +26,7 @@ from typing import Any, Final, Self
 from ._unix_permissions import Absent, private_dir
 from .locking import format_lock, open_created, shape_lock
 
-WRITER_EPOCH: Final = 17
+WRITER_EPOCH: Final = 18
 P06_FEATURE_EPOCH: Final = 6
 CHILD_QUESTION_STATES: Final = frozenset({"pending", "answered", "withdrawn"})
 
@@ -57,6 +57,7 @@ class StorageFeature(StrEnum):
     NOTIFICATION_CONTEXT = "notification_context"
     IDEMPOTENT_NEW_SESSION = "idempotent_new_session"
     SESSION_TREE_BUDGET_WINDOWS = "session_tree_budget_windows"
+    TOOL_TIMING = "tool_timing"
     GOOGLE_ACCOUNT = "google_account"  # stored google entries stay readable; no writer
 
 
@@ -82,6 +83,7 @@ FEATURE_EPOCHS: Final[dict[StorageFeature, int]] = {
     StorageFeature.NOTIFICATION_CONTEXT_TERMINAL_ASSOCIATION: 17,
     StorageFeature.IDEMPOTENT_NEW_SESSION: 17,
     StorageFeature.SESSION_TREE_BUDGET_WINDOWS: 17,
+    StorageFeature.TOOL_TIMING: 18,
     StorageFeature.DELIVERY_TOOL_POLICY_CHILD: 16,  # child resume lower bound and non-replayable approvals
     StorageFeature.CHILD_QUESTION_HOLD: 13,
     StorageFeature.PROVIDER_RECOVERY: 13,

@@ -174,11 +174,9 @@ the older epoch keeps stored features off, the result also has
 `storage_upgrade`:
 
 ```json
-{"home_epoch": 16, "target_epoch": 17,
- "unavailable_features": ["idempotent_new_session_v1",
-   "notification_context_terminal_association_v1",
-   "session_tree_budget_windows_v1"],
- "command": "zeta storage-format advance --expected-epoch 16 --target-epoch 17"}
+{"home_epoch": 17, "target_epoch": 18,
+ "unavailable_features": ["tool_timing_v1"],
+ "command": "zeta storage-format advance --expected-epoch 17 --target-epoch 18"}
 ```
 
 `home_epoch` is the epoch the server observed when it opened the home and
@@ -2905,6 +2903,23 @@ needs no feature negotiation; history rows do not carry it.
 `is_error`, and optional result fields). `tool_output` carries the same
 `tool_call`, bounded `output`, and `data`.
 
+Clients that negotiate `tool_timing_v1` (offered only on a home at the storage
+epoch that stores tool timing; see `storage_upgrade`) also receive a top-level
+`started_at` on `tool_start`, and `started_at` and `ended_at` in `tool_result` on
+`tool_end` and on history `tool_result` rows of `session_history`,
+`session_history_and_subscribe`, `child_run_history`, and `session_history_read`.
+Both are UTC ISO-8601 strings with microseconds, and a result has both or neither.
+`started_at` is taken when the tool starts to run, after approval and
+pre-execution hooks, so it excludes the approval wait; `ended_at` is taken when
+the result (including an error, timeout, or cancel result) is recorded. Nested
+`code` calls and child calls carry the fields on their own events. Results have
+neither field when they were written before the home was advanced, when the call
+was denied or refused before start or never started, for shell macros and inline
+`!` commands, and for rows written by crash recovery. A background `agent` call's
+`ended_at` is the time of its `running` receipt, not the child's end; its later
+terminal `tool_end` and a recovered end carry neither field. Rows of spawns made
+by `child_run_spawn` are not tool calls and carry neither field.
+
 ```json
 {"jsonrpc":"2.0","method":"event","params":{"event":"tool_start","session_id":"abc123","tool_call":{"id":"tool-call-1","name":"read","arguments":{"path":"README.md"}},"data":{}}}
 ```
@@ -2915,6 +2930,12 @@ needs no feature negotiation; history rows do not carry it.
 
 ```json
 {"jsonrpc":"2.0","method":"event","params":{"event":"tool_end","session_id":"abc123","tool_call":{"id":"tool-call-1","name":"read","arguments":{"path":"README.md"}},"tool_result":{"tool_call_id":"tool-call-1","content":"ok","is_error":false},"data":{}}}
+```
+
+With `tool_timing_v1`:
+
+```json
+{"jsonrpc":"2.0","method":"event","params":{"event":"tool_end","session_id":"abc123","tool_call":{"id":"tool-call-1","name":"read","arguments":{"path":"README.md"}},"tool_result":{"tool_call_id":"tool-call-1","content":"ok","is_error":false,"started_at":"2026-12-18T10:00:00.000000+00:00","ended_at":"2026-12-18T10:00:01.250000+00:00"},"data":{}}}
 ```
 
 An agent profile with `harness: agy` selects the enabled `agy` entry in the trusted
@@ -4140,7 +4161,7 @@ Event routing is:
 | `assistant_reset` | `assistant_reset` | `read` | session | no | none | none |
 | `approval_request` | none | `read` | session | no | none | none |
 | `approval_end` | none | `read` | session | no | none | none |
-| `tool_start` | none | `read` | session | no | none | none |
+| `tool_start` | none | `read` | session | no | `started_at` needs `tool_timing_v1` | none |
 | `tool_output` | none | `read` | session | no | none | none |
 | `tool_end` | none | `read` | session | no | none | none |
 | `sub_agent_receipt` | none | `read` | session | no | none | none |
@@ -4932,6 +4953,7 @@ negotiate a feature sees the behavior from before the feature existed.
 | `in_flight_replay` | `session_replay_seq` | none | a `session_history_and_subscribe` join during a reply starts its stream with the reply text, thinking, and running-tool output streamed so far, as ordinary `assistant_delta` and `tool_output` events (see "joining during a reply") |
 | `session_park` | `resume_attach` | none | `new_session` and `resume` of another session park a busy attached session instead of returning `-32004`, `resume` attaches a parked session again, a parked session closes once idle, at most 3 per connection are parked or closing (`-32004` with `data.reason: "parked_limit"`), `status` adds `parked_sessions`, and the controller gets `parked_session_changed` events (see "parking a busy session") |
 | `tool_approval_origin` | none | none | adds `approval_origin: "automatic" | "user"` to live `tool_start` calls and replayed history `tool_use` calls |
+| `tool_timing_v1` | none | none | adds `started_at` to live `tool_start` and `started_at`/`ended_at` to `tool_result` on live `tool_end` and history rows (needs an advanced storage epoch) |
 | `telemetry_read_v1` | none | none | enables the read-only `telemetry_status`, `telemetry_sessions`, `telemetry_trace`, `telemetry_overview`, `telemetry_models`, `telemetry_tools`, `telemetry_errors`, `telemetry_series`, and `telemetry_agent_tree` methods |
 | `state_read_v1` | none | none | enables `state_catalog`, `state_projects`, `state_memory`, `state_memory_detail`, `state_inbox`, `state_inbox_detail`, `state_attention`, `state_sessions`, `state_session`, `state_agents`, `state_background_tasks`, `state_settings`, `state_accounts`, `state_storage`, and `state_retention` |
 | `home_settings_v1` | none | none | enables the [home settings](#home-settings-home_settings_v1-feature) resource family |

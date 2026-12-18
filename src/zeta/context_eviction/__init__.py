@@ -19,6 +19,7 @@ from ..protocol.types import (
     ToolCall,
     ToolResult,
     ToolUseContent,
+    message_prompt_dict,
 )
 from ._fact_floor import validate_fact_floor
 from .receipt_constructors import (
@@ -1154,14 +1155,14 @@ def _entry_message(entry: ConversationEntry) -> Message:
 
 def _render_entry(entry: ConversationEntry) -> str:
     message = _entry_message(entry)
-    encoded = json.dumps(message.to_dict(), sort_keys=True, separators=(",", ":"))
+    encoded = json.dumps(message_prompt_dict(message), sort_keys=True, separators=(",", ":"))
     return f"seq {entry.seq}: {encoded}"
 
 
 def _searchable_entry(entry: ConversationEntry) -> str:
     message = _entry_message(entry)
     return json.dumps(
-        message.to_dict(), sort_keys=True, separators=(",", ":"), ensure_ascii=False
+        message_prompt_dict(message), sort_keys=True, separators=(",", ":"), ensure_ascii=False
     )
 
 

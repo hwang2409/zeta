@@ -833,6 +833,7 @@ def finalize_agent_results(
 ) -> list[ToolResult]:
     results: list[ToolResult] = []
     new_results: list[tuple[ToolCall, ToolResult]] = []
+    registry = getattr(owner, "tool_registry", None)
     for call, slot in zip(calls, slots, strict=True):
         result = owner._existing_tool_result(call.id)
         stored_result = result
@@ -940,6 +941,11 @@ def finalize_agent_results(
                     is_error=True,
                     is_canceled=True,
                 )
+        if registry is not None:
+            # Stamp the new result, then drop the start: every call ends here or in nested settle.
+            if stored_result is None:
+                result = registry.stamp_timing(call.id, result)
+            registry.drop_timing(call.id)
         if stored_result is None:
             new_results.append((call, result))
         results.append(result)
