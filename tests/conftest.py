@@ -187,6 +187,10 @@ def _update_fd_owners(after: dict[int, str], nodeid: str) -> None:
 
 
 _GET_RUNNING_LOOP = asyncio.get_running_loop
+# prompt_toolkit imports `input.vt100` lazily and binds `from asyncio import get_running_loop`
+# then; import it now so no test-time patch can become its loop for the whole worker (ZETA-527).
+if sys.platform != "win32":
+    import_module("prompt_toolkit.input.vt100")
 
 
 @pytest.hookimpl(wrapper=True)
