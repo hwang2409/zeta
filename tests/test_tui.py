@@ -10553,6 +10553,69 @@ async def test_prompt_crash_during_activation_keeps_accepted_input_in_draft(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("cancel", ["outer_run", "prompt_itself"])
+async def test_full_screen_run_cancel_propagates_only_from_outside(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cancel: str
+) -> None:
+    app = TUIApp(
+        AgentLoop(
+            FakeBackend([]),
+            ConversationStore(tmp_path / "sessions"),
+            skill_catalog=SkillCatalog.empty(),
+        ),
+        provider="codex",
+        model="offline",
+        console=Console(file=StringIO(), force_terminal=True),
+    )
+    if cancel == "prompt_itself":
+        # The prompt ends canceled on its own (no outer cancel): run absorbs it.
+        async def self_canceled_prompt(session: object, owner: object) -> object:
+            del session, owner
+            raise asyncio.CancelledError
+
+        monkeypatch.setattr(prompt_runtime_module, "run_prompt_toolkit", self_canceled_prompt)
+    with create_pipe_input() as pipe:
+        session = FullScreenPromptSession(
+            input=pipe,
+            output=DummyOutput(),
+            key_bindings=build_key_bindings(
+                on_history_previous=lambda _buffer: None,
+                on_history_next=lambda _buffer: None,
+                on_interrupt=app.abort_active,
+                on_exit=app.request_exit,
+            ),
+            multiline=True,
+        )
+        input_ready = asyncio.Event()
+        run_full_screen = app._run_full_screen
+
+        async def run_full_screen_after_ready(*args: object) -> None:
+            input_ready.set()
+            await run_full_screen(*args)
+
+        app._run_full_screen = run_full_screen_after_ready  # type: ignore[method-assign]
+        run = asyncio.create_task(app.run(session))
+        try:
+            if cancel == "prompt_itself":
+                await await_or_fail(run, what="run after the prompt's own cancel")
+                assert not run.cancelled()
+                return
+            await await_or_fail(input_ready.wait(), what="full-screen input loop")
+            await asyncio.sleep(0)
+            run.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await await_or_fail(run, what="canceled full-screen run")
+            assert run.cancelled(), "full-screen run swallowed an outer cancel"
+        finally:
+            if not run.done():
+                run.cancel()
+            await await_or_fail(
+                asyncio.gather(run, return_exceptions=True), what="run cleanup"
+            )
+            await app.close()
+
+
+@pytest.mark.asyncio
 async def test_cancel_run_during_activation_stops_prompt_and_activation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
