@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -48,6 +49,29 @@ def credential_fingerprint(token_store: object) -> tuple[int, int] | None:
 def subscription_limit_wait(resets_at: float, now: float) -> float:
     """Wait until the subscription reset; the hold wakes sooner on a re-login or switch."""
     return max(resets_at - now, SUBSCRIPTION_LIMIT_MIN_PROBE_SECONDS)
+
+
+@dataclass(frozen=True, slots=True)
+class HeldAttempts:
+    """One hold episode: the provider attempts held on one account for one reason, in memory only."""
+
+    source: object  # the latest held provider error
+    reason: str
+    account: object | None  # the subscription-limit account; None for a plain rate-limit hold
+    count: int
+    first_at: float  # wall-clock seconds
+    last_at: float
+
+    @staticmethod
+    def after(held: HeldAttempts | None, plan: Any, source: object, now: float) -> HeldAttempts | None:
+        """The episode after one more planned retry: None unless ``plan`` holds; a new one for
+        another account or reason. Counted before the wait, so a stop during it keeps the attempt."""
+        if plan is None or not plan.is_rate_limit_hold:
+            return None
+        account = getattr(plan.subscription_limit, "account", None)
+        if held is not None and held.reason == plan.reason and held.account == account:
+            return HeldAttempts(source, plan.reason, account, held.count + 1, held.first_at, now)
+        return HeldAttempts(source, plan.reason, account, 1, now, now)
 
 
 class ForegroundChildHeld(Exception):

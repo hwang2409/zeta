@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import json
 import re
 import time
 from datetime import UTC, datetime, timedelta
@@ -12,6 +13,7 @@ from pathlib import Path
 import httpx
 import pytest
 
+from tests.support.branch_reads import branch_messages
 from tests.support.credentials import named_account_credentials
 from tests.support.notification_fixtures import seed_completion
 from tests.support.owned import await_or_fail
@@ -22,7 +24,7 @@ from zeta.accounts import AccountUsage
 from zeta.accounts.session import SessionAccountContext
 from zeta.accounts.usage import UsageSnapshot, UsageWindow
 from zeta.oauth import OAuthTokens
-from zeta.protocol.types import MessageOrigin, StreamEventType
+from zeta.protocol.types import MessageOrigin, MessageRole, StreamEventType
 from zeta.providers.codex import CodexBackend
 from zeta.providers.rate_limit_hold import rate_limit_hold_text
 from zeta.runtime.loop import AgentLoop
@@ -91,6 +93,8 @@ class _Held:
         self.limited = True
         self.limit_response = _usage_limit_reached
         self.waits: list[float] = []
+        # set: a request on the second account waits here, so it emits nothing
+        self.second_gate: asyncio.Event | None = None
         self.client = httpx.AsyncClient(transport=httpx.MockTransport(self._handle))
         self.backends = {
             account: CodexBackend(
@@ -111,9 +115,12 @@ class _Held:
         self.loop.session_metadata = self.context.metadata
         self.loop.account_context = self.context
 
-    def _handle(self, request: httpx.Request) -> httpx.Response:
+    async def _handle(self, request: httpx.Request) -> httpx.Response:
         self.requests.append(request)
         self.arrived.setdefault(len(self.requests), asyncio.Event()).set()
+        if self.second_gate is not None and request.headers["authorization"] == f"Bearer {_codex_token('second')}":
+            # test-contract: seam only the test's cancel ends this request
+            await self.second_gate.wait()
         if self.limited and request.headers["authorization"] == f"Bearer {_codex_token('first')}":
             return self.limit_response(request)
         return httpx.Response(
@@ -258,6 +265,125 @@ async def test_cancel_during_subscription_hold_ends_turn_at_once(tmp_path: Path)
 
     assert held.waits == [5]
     assert held.tokens() == [f"Bearer {_codex_token('first')}"]
+
+
+def _held_records(held: _Held) -> list:
+    return [
+        message for message in branch_messages(held.opened.store)
+        if message.role is MessageRole.ASSISTANT and message.metadata.get("turn_failed") is True
+    ]
+
+
+async def _cancel_in_hold(held: _Held, *, probes: int = 0) -> None:
+    """Run a turn whose hold wait returns ``probes`` times (each a re-failing probe), then cancel it."""
+    holding = asyncio.Event()
+
+    async def probe_then_wait(delay: float) -> None:
+        held.waits.append(delay)
+        if len(held.waits) <= probes:
+            return
+        holding.set()
+        # test-contract: seam only the test's cancel ends this wait
+        await asyncio.Event().wait()
+
+    held.on_wait(probe_then_wait)
+    turn = asyncio.ensure_future(_collect(held.loop.run_turn("hello", origin=MessageOrigin.USER)))
+    try:
+        await await_or_fail(holding.wait(), what="subscription hold")
+        turn.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await await_or_fail(turn, what="cancelled held turn")
+    finally:
+        turn.cancel()
+
+
+@pytest.mark.asyncio
+async def test_cancel_during_subscription_hold_records_the_held_attempt(tmp_path: Path) -> None:
+    held = await asyncio.to_thread(_Held, tmp_path)
+    try:
+        await _cancel_in_hold(held)
+        messages = branch_messages(held.opened.store)
+    finally:
+        await held.close()
+
+    last = messages[-1]
+    assert last.role is MessageRole.ASSISTANT, "a held attempt the user stops must leave a record"
+    assert last.content == []
+    assert last.metadata["turn_failed"] is True
+    error = last.metadata["turn_error"]
+    assert {key: error[key] for key in ("code", "status_code", "provider_error")} == {
+        "code": "subscription_limit", "status_code": 429, "provider_error": True,
+    }
+    assert error["message"].startswith("codex:first · 1 held attempt, "), error["message"]
+    assert "stopped during the hold" in error["message"]
+    assert "usage_limit_reached" in error["message"], "the record keeps the provider's own error"
+    assert len(error["message"]) <= 400
+
+
+@pytest.mark.asyncio
+async def test_repeated_probes_make_one_bounded_record(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # test-contract: seam one poll covers the whole hold, so each returned wait is one probe
+    monkeypatch.setattr("zeta.providers.completion.RATE_LIMIT_CREDENTIAL_POLL_SECONDS", 10.0**9)
+    held = await asyncio.to_thread(_Held, tmp_path)
+    try:
+        await _cancel_in_hold(held, probes=50)
+        records = _held_records(held)
+    finally:
+        await held.close()
+
+    assert len(held.requests) == 51
+    assert len(records) == 1, "one record per hold episode, not one per probe"
+    error = records[0].metadata["turn_error"]
+    assert error["message"].startswith("codex:first · 51 held attempts, "), error["message"]
+    assert len(error["message"]) <= 400
+    holds = [record for record in records[0].metadata["provider_retries"] if record.get("reason") == "subscription_limit"]
+    assert len(holds) == 1, "repeated hold probes must not grow the stored row"
+    assert len(json.dumps(records[0].to_dict())) < 4096
+
+
+@pytest.mark.parametrize("cancel_after_switch", [False, True])
+@pytest.mark.asyncio
+async def test_account_switch_during_hold_records_the_old_account(
+    tmp_path: Path, cancel_after_switch: bool
+) -> None:
+    held = await asyncio.to_thread(_Held, tmp_path)
+    if cancel_after_switch:
+        held.second_gate = asyncio.Event()
+
+    async def user_switches(delay: float) -> None:
+        held.waits.append(delay)
+        await held.switch_to_second()
+
+    held.on_wait(user_switches)
+    try:
+        turn = asyncio.ensure_future(_collect(held.loop.run_turn("hello", origin=MessageOrigin.USER)))
+        try:
+            if cancel_after_switch:
+                # a stop after the switch must add no second row; the new
+                # account's request has its own retry budget
+                await held.request_number(2)
+                turn.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await await_or_fail(turn, what="cancelled turn after switch")
+            else:
+                await await_or_fail(turn, what="switched turn")
+        finally:
+            turn.cancel()
+        messages = branch_messages(held.opened.store)
+    finally:
+        await held.close()
+
+    failed = [message for message in messages if message.metadata.get("turn_failed") is True]
+    assert len(failed) == 1, "exactly one record for the switched-away account"
+    error = failed[0].metadata["turn_error"]
+    assert error["code"] == "subscription_limit"
+    assert error["message"].startswith("codex:first · 1 held attempt, "), error["message"]
+    assert "account switched during the hold" in error["message"]
+    if not cancel_after_switch:
+        assert messages[-1].role is MessageRole.ASSISTANT
+        assert messages.index(failed[0]) < len(messages) - 1, "the record comes before the reply"
 
 
 PROBE_SECONDS = 0.02

@@ -113,6 +113,7 @@ from ._completion import (
     account_generation,
     account_safe_message,
     can_retry_context,
+    held_attempt_failure,
     provider_prompt_tokens,
     rate_limit_failure,
     subscription_limit_failure,
@@ -1113,10 +1114,16 @@ class AgentLoop(
                 except (asyncio.CancelledError, GeneratorExit):
                     if completion is not None:
                         await completion.aclose()
-                    self._persist_partial_for_control(partial_blocks, assistant_message)
+                    self._persist_partial_for_control(partial_blocks, assistant_message, held_attempt_failure(
+                        provider_retry_budget, rate_limit_account))
                     raise
                 except ProviderAccountSwitched as exc:  # redispatch through the new account's backend
                     inference.error = exc
+                    # before the close: a stop while it closes must not lose the old account's record
+                    if (held := held_attempt_failure(
+                        provider_retry_budget, rate_limit_account, ended="account switched during the hold"
+                    )) is not None:
+                        self._persist_partial_for_control([], None, held)
                     await completion.aclose()  # type: ignore[union-attr]
                     if redispatch == "provider":  # a provider-recovery pass reuses context the switch makes unsafe
                         redispatch = "account"
@@ -1129,7 +1136,8 @@ class AgentLoop(
                     if completion is not None:
                         await completion.aclose()
                     if task_is_cancelling():
-                        self._persist_partial_for_control(partial_blocks, assistant_message)
+                        self._persist_partial_for_control(partial_blocks, assistant_message, held_attempt_failure(
+                            provider_retry_budget, rate_limit_account))
                         raise asyncio.CancelledError() from exc
                     provider_error = observed.error_info(exc)
                     provider_error_source = exc
@@ -1143,7 +1151,8 @@ class AgentLoop(
                     except BaseException as exc:  # noqa: BLE001 - preserve close errors
                         cleanup_error = exc
                 if task_is_cancelling():
-                    self._persist_partial_for_control(partial_blocks, assistant_message)
+                    self._persist_partial_for_control(partial_blocks, assistant_message, held_attempt_failure(
+                        provider_retry_budget, rate_limit_account))
                     raise asyncio.CancelledError()
                 if cleanup_error is not None and provider_error is None:
                     provider_error = _error_info(cleanup_error, provider_error=True)
