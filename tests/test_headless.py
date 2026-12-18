@@ -161,6 +161,40 @@ async def test_headless_renders_tool_output_limit_recovery_and_error() -> None:
     assert "max_tokens" in stderr
 
 
+@pytest.mark.asyncio
+async def test_headless_json_retry_hold_carries_reset_known() -> None:
+    class HeldLoop:
+        context_assembler = SimpleNamespace(
+            descendant_usage={}, descendant_usage_by_model={}
+        )
+
+        async def run_turn(
+            self,
+            _prompt: str,
+            *,
+            origin: MessageOrigin,
+            user_message: Message | None = None,
+        ):
+            del origin, user_message
+            yield StreamEvent(
+                StreamEventType.RETRY,
+                data={
+                    "kind": "provider_rate_limit_hold",
+                    "limit": "subscription",
+                    "until": 1_900_000_000.0,
+                    "reset_known": False,
+                    "text": "held",
+                },
+            )
+
+    code, stdout, _stderr = await _drive(HeldLoop(), "hello", "json")  # type: ignore[arg-type]
+
+    rows = [json.loads(line) for line in stdout.splitlines()]
+    assert code == 0
+    retry = next(row for row in rows if row["type"] == "retry")
+    assert retry.get("reset_known") is False, "a JSON consumer must see that until is no reset"
+
+
 def test_print_mode_runs_session_hook_inside_async_activation(
     tmp_path: Path,
 ) -> None:

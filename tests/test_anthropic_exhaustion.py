@@ -21,11 +21,12 @@ from zeta.accounts.exhaustion import classify_subscription_limit
 from zeta.accounts.usage import read_usage
 from zeta.core.session import SessionManager
 from zeta.oauth import OAuthTokens
-from zeta.protocol.types import MessageOrigin, StreamEventType
+from zeta.protocol.types import ErrorInfo, MessageOrigin, StreamEventType
 from zeta.providers.anthropic import AnthropicBackend
 from zeta.providers.anthropic_errors import http_error
 from zeta.providers.completion import CompletionRetryBudget
 from zeta.runtime.loop import AgentLoop
+from zeta.runtime.loop._completion import subscription_limit_failure
 from zeta.skills import SkillCatalog
 from zeta.storage_format import advance
 from zeta.tui.render import render_event
@@ -98,8 +99,9 @@ def test_recorded_extra_usage_400_is_account_exhaustion() -> None:
     limit = classify_subscription_limit("anthropic", ACCOUNT, _error(EXTRA_USAGE_400))
     assert limit is not None, "the extra-usage 400 is an exhausted account"
     # no reset time: hold for one bounded probe, like a long rate-limit hold
-    assert before + timedelta(seconds=300) <= limit.resets_at
-    assert limit.resets_at <= datetime.now(UTC) + timedelta(seconds=300)
+    assert limit.resets_at is None, "the provider gave no reset; the probe is not one"
+    assert before + timedelta(seconds=300) <= limit.hold_until
+    assert limit.hold_until <= datetime.now(UTC) + timedelta(seconds=300)
     assert limit.detail == EXTRA_USAGE
 
 
@@ -109,9 +111,47 @@ def test_recorded_out_of_extra_usage_400_is_account_exhaustion() -> None:
         "anthropic", ACCOUNT, _error(OUT_OF_EXTRA_USAGE_400)
     )
     assert limit is not None, "the out-of-extra-usage 400 is an exhausted account"
-    assert before + timedelta(seconds=300) <= limit.resets_at
-    assert limit.resets_at <= datetime.now(UTC) + timedelta(seconds=300)
+    assert limit.resets_at is None, "the provider gave no reset; the probe is not one"
+    assert before + timedelta(seconds=300) <= limit.hold_until
+    assert limit.hold_until <= datetime.now(UTC) + timedelta(seconds=300)
     assert limit.detail == OUT_OF_EXTRA_USAGE
+
+
+@pytest.mark.parametrize(
+    ("recorded", "detail"),
+    [(EXTRA_USAGE_400, EXTRA_USAGE), (OUT_OF_EXTRA_USAGE_400, OUT_OF_EXTRA_USAGE)],
+    ids=["extra-usage", "out-of-extra-usage"],
+)
+def test_extra_usage_400_without_overage_reset_has_no_known_reset(
+    recorded: tuple[int, dict[str, str], bytes], detail: str
+) -> None:
+    limit = classify_subscription_limit("anthropic", ACCOUNT, _error(recorded))
+    assert limit is not None
+    event = limit.recovery_event(frozen=False, alternatives=())
+    assert event.get("reset_known") is False, "a probe time must not read as a reset"
+    assert event.get("detail") == detail, "the provider's fix hint reaches the client"
+    # old clients still get a string: the next check time
+    assert event["resets_at"] == limit.hold_until.isoformat().replace("+00:00", "Z")
+    assert isinstance(event["reset_local"], str)
+
+
+def test_extra_usage_detail_is_one_capped_printable_line() -> None:
+    message = (
+        "You're out of extra usage.\n\tAdd more at claude.ai/settings/usage\x07 and keep going. "
+        + "x" * 400
+    )
+    body = json.dumps(
+        {"type": "error", "error": {"type": "invalid_request_error", "message": message}}
+    ).encode()
+    limit = classify_subscription_limit("anthropic", ACCOUNT, http_error(400, body, {}))
+    assert limit is not None
+    event = limit.recovery_event(frozen=False, alternatives=())
+    detail = event.get("detail")
+    assert isinstance(detail, str), "a long multi-line hint is still sent"
+    assert detail.startswith(
+        "You're out of extra usage. Add more at claude.ai/settings/usage and keep going. x"
+    ), detail
+    assert len(detail) <= 300 and detail.isprintable()
 
 
 def test_extra_usage_400_takes_the_limiter_overage_reset() -> None:
@@ -323,7 +363,8 @@ class _Held:
         (
             EXTRA_USAGE_400,
             (
-                r"^anthropic:first subscription limit until (\w{3} \d\d )?\d\d:\d\d; "
+                r"^anthropic:first subscription limit with no reset time from the provider; "
+                r"checking again at (\w{3} \d\d )?\d\d:\d\d; "
                 r"switch account or log in to resume \("
                 + re.escape(EXTRA_USAGE)
                 + r"\)$"
@@ -332,7 +373,8 @@ class _Held:
         (
             OUT_OF_EXTRA_USAGE_400,
             (
-                r"^anthropic:first subscription limit until (\w{3} \d\d )?\d\d:\d\d; "
+                r"^anthropic:first subscription limit with no reset time from the provider; "
+                r"checking again at (\w{3} \d\d )?\d\d:\d\d; "
                 r"switch account or log in to resume \("
                 + re.escape(OUT_OF_EXTRA_USAGE)
                 + r"\)$"
@@ -377,9 +419,21 @@ async def test_recorded_exhaustion_holds_turn_with_plain_message(
         event for event in events if event.type is StreamEventType.ACCOUNT_LIMIT
     )
     assert suggestion.data["account"] == "anthropic:first"
-    assert render_event(suggestion).plain.startswith(
-        "account limit · anthropic:first · resets "
-    )
+    # the recorded 400s carry no overage-reset header: the provider gave no reset
+    detail = {EXTRA_USAGE_400: EXTRA_USAGE, OUT_OF_EXTRA_USAGE_400: OUT_OF_EXTRA_USAGE}.get(recorded)
+    if detail is not None:
+        assert suggestion.data.get("reset_known") is False
+        assert suggestion.data.get("detail") == detail
+        assert render_event(suggestion).plain == (
+            f"account limit · anthropic:first · no reset time from the provider · {detail}"
+            " · opening /accounts"
+        )
+    else:
+        assert suggestion.data.get("reset_known") is True
+        assert "detail" not in suggestion.data
+        assert render_event(suggestion).plain.startswith(
+            "account limit · anthropic:first · resets "
+        )
     unified_reset = recorded[1].get("anthropic-ratelimit-unified-reset")
     if unified_reset is not None:
         # the limiter's own reset is the best known reset, not a guessed window
@@ -392,6 +446,9 @@ async def test_recorded_exhaustion_holds_turn_with_plain_message(
     assert await _serve_frames(suggestion) == [
         ("account_limit", {"data": suggestion.data})
     ]
+    served = (await _serve_frames(suggestion))[0][1]["data"]
+    assert served["reset_known"] is (detail is None)
+    assert served.get("detail") == detail
     # the hold record makes status and recovery treat the account as out of usage
     state = read_usage(held.context.store, held.first, now=datetime.now(UTC))
     assert state.known_exhausted(datetime.now(UTC))
@@ -454,6 +511,8 @@ async def test_extra_usage_hold_probes_for_a_top_up_before_the_overage_reset(
     assert suggestion.data["resets_at"] == datetime.fromtimestamp(
         reset, UTC
     ).isoformat().replace("+00:00", "Z")
+    assert suggestion.data.get("reset_known") is True
+    assert suggestion.data.get("detail") == OUT_OF_EXTRA_USAGE
     state = read_usage(held.context.store, held.first, now=datetime.now(UTC))
     assert state.snapshot is not None
     assert [w.resets_at for w in state.snapshot.windows] == [
@@ -469,3 +528,35 @@ async def test_extra_usage_hold_probes_for_a_top_up_before_the_overage_reset(
         "Bearer token-first",
     ]
     assert any(event.delta == "hello" for event in events)
+
+
+@pytest.mark.parametrize(
+    ("recorded", "detail"),
+    [(OUT_OF_EXTRA_USAGE_400, OUT_OF_EXTRA_USAGE), (FIVE_HOUR, None)],
+    ids=["400-no-reset", "429-five-hour"],
+)
+@pytest.mark.asyncio
+async def test_notification_turn_limit_error_names_no_reset_when_the_provider_gave_none(
+    tmp_path: Path,
+    recorded: tuple[int, dict[str, str], bytes] | tuple[str, float],
+    detail: str | None,
+) -> None:
+    if isinstance(recorded[0], str):  # a (claim, reset_in) pair, built now
+        recorded = _unified_429(*recorded)
+    held = await asyncio.to_thread(_Held, tmp_path, recorded)
+    try:
+        error, event = await subscription_limit_failure(
+            held.context, ErrorInfo("provider_error", "raw"), _error(recorded)
+        )
+    finally:
+        await held.loop.close()
+        await held.client.aclose()
+        held.opened.store.close()
+    assert event is not None and error.code == "subscription_limit"
+    if detail is None:
+        assert error.message.startswith("anthropic:first reached its subscription limit; resets ")
+        return
+    assert error.message == (
+        "anthropic:first reached its subscription limit; "
+        f"the provider gave no reset time ({detail})"
+    )
