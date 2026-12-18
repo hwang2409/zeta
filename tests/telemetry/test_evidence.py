@@ -282,8 +282,11 @@ def test_loss_operations_settle_without_a_terminal(tmp_path):
 def test_kind_conflict_is_fixture_built(tmp_path):
     with _env(tmp_path) as env:
         stored = _attempt(env, "call_kind-a1-000000000001")
+        assert drain_capture(hang_guard())  # the output row is committed (acked) before it is rewritten
         with closing(store._connect(database_path(env.home))) as db, db:
-            db.execute("UPDATE output_attempts SET series_kind='native_tool' WHERE group_id=?", ("call_kind-a1-000000000001",))
+            changed = db.execute("UPDATE output_attempts SET series_kind='native_tool' WHERE group_id=?",
+                                 ("call_kind-a1-000000000001",)).rowcount
+        assert changed == 1
         state, _, units = _states(_read(env, stored))["output"]
         assert (state, units) == ("kind_conflict", 0)
 
@@ -581,7 +584,9 @@ def test_content_authorization_refuses_every_unlisted_reference(tmp_path, monkey
         kind = _attempt(env, "call_kind-a1-000000000004")
         assert drain_capture(hang_guard())
         with closing(store._connect(database_path(env.home))) as db, db:
-            db.execute("UPDATE output_attempts SET series_kind='native_tool' WHERE group_id='call_kind-a1-000000000004'")
+            changed = db.execute(
+                "UPDATE output_attempts SET series_kind='native_tool' WHERE group_id='call_kind-a1-000000000004'").rowcount
+        assert changed == 1
         # Another owner stores a series with the same attempt id and other content.
         _make_owner(env.home, "f" * 32)
         foreign_recorder = ObservationRecorder.capture(env.home, "f" * 32)
