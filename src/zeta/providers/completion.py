@@ -196,7 +196,7 @@ class CompletionRetryBudget:
         self.failure_elapsed = max(0.0, now - self.first_failure_at)
         limit = getattr(source, "subscription_limit", None)
         if limit is not None and not self.exhausted:
-            wait = subscription_limit_wait(limit.resets_at.timestamp(), time.time())
+            wait = subscription_limit_wait(limit.hold_until.timestamp(), time.time())
             return RetryPlan(
                 attempt=self.attempts,
                 reason="subscription_limit",
@@ -1087,7 +1087,7 @@ class CompletionRun(AsyncIterator[StreamEvent]):
             # without an account generation an account switch cannot wake the hold
             pinned = self._control.account_generation is None
             if limit is not None:
-                data["until"] = limit.resets_at.timestamp()
+                data["until"] = limit.hold_until.timestamp()
                 data["account"] = str(limit.account)
                 data["text"] = f"{limit.account} {rate_limit_hold_text(data, pinned=pinned)}"
                 if limit.detail:

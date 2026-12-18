@@ -7552,8 +7552,8 @@ async def test_mcp_mount_notice_is_suppressed_after_terminal_restore(
         monkeypatch.setattr(session, "restore_terminal", restore_terminal)
         run_task = asyncio.create_task(app.run(session))
         await wait_until(lambda: app._input_loop_active)
-        pipe.send_text("\\x04")
-        await asyncio.wait_for(run_task, timeout=2)
+        pipe.send_text("\x04")
+        await await_or_fail(run_task, what="run_task")
 
     assert notices == []
 
@@ -7580,7 +7580,7 @@ async def test_mcp_notices_suppressed_while_suspended_for_fork_and_rendered_afte
         first_task = asyncio.create_task(app.run(first))
         await wait_until(lambda: app._input_loop_active)
         app.request_open_fork("discussion")
-        await asyncio.wait_for(first_task, timeout=2)
+        await await_or_fail(first_task, what="first_task")
         sink = app.loop._mcp_notice_sink
         assert sink is None
         if sink is not None:
@@ -7594,8 +7594,8 @@ async def test_mcp_notices_suppressed_while_suspended_for_fork_and_rendered_afte
         assert app.loop._mcp_notice_sink is not None
         app.loop._mcp_notice_sink("after resume")
         assert notices == ["after resume"]
-        pipe.send_text("\\x04")
-        await asyncio.wait_for(resumed_task, timeout=2)
+        pipe.send_text("\x04")
+        await await_or_fail(resumed_task, what="resumed_task")
 
 
 @pytest.mark.asyncio
@@ -11592,7 +11592,7 @@ async def _run_reopened_session(store: ConversationStore, full_screen: bool) -> 
         await asyncio.sleep(0)
         await wait_until(lambda: not app._startup_replay_active)
         pipe.send_text("\x04")
-        await asyncio.wait_for(run_task, timeout=2)
+        await await_or_fail(run_task, what="run_task")
     return _rendered_display(app, output, full_screen)
 
 

@@ -4651,7 +4651,10 @@ error code and message. Provider status and origin remain internal.
   account with `account`, `label`, optional `detail`, `current`, `default`, and
   `usage`. `usage` contains `freshness`, a safe optional `error`, and either a
   null `snapshot` or the normalized `version`, `captured_at`, `source`, and
-  `windows` fields documented in `accounts.md`. This request is lock-free and
+  `windows` fields documented in `accounts.md`, plus `model_windows`: per-model
+  weekly windows (`seven_day_opus`, `seven_day_sonnet`) with the same window
+  fields, or `[]` when the provider reports none. A spent `model_windows` entry
+  does not mark the account exhausted. This request is lock-free and
   never calls a provider endpoint.
 - `account_logout`: takes `session_id` and `account` (`provider:name`) and
   requires an idle session. It removes only Zeta's local credentials and catalog

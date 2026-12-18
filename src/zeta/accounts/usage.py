@@ -51,6 +51,9 @@ class UsageSnapshot:
     captured_at: datetime
     source: str
     windows: tuple[UsageWindow, ...]
+    # per-model weekly windows (Anthropic seven_day_opus/seven_day_sonnet): shown,
+    # never counted as the whole account exhausted
+    model_windows: tuple[UsageWindow, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -96,16 +99,36 @@ def normalize_usage(provider: str, value: object, captured_at: datetime) -> Usag
             )
             if value.get(source) is not None
         )
+        model_windows = tuple(
+            window
+            for source in _ANTHROPIC_MODEL_WINDOWS
+            if (window := _optional_anthropic_window(value, source)) is not None
+        )
     elif provider == "codex":
         rate_limit = value.get("rate_limit")
         if not isinstance(rate_limit, Mapping):
             raise ValueError("invalid usage response")
         windows = (_codex_window(rate_limit, "primary_window", "primary"),)
+        model_windows = ()
     else:
         raise ValueError("unknown usage provider")
     if not windows:
         raise ValueError("invalid usage response")
-    return UsageSnapshot(_utc(captured_at), "usage_endpoint", windows)
+    return UsageSnapshot(_utc(captured_at), "usage_endpoint", windows, model_windows)
+
+
+_ANTHROPIC_MODEL_WINDOWS = ("seven_day_opus", "seven_day_sonnet")
+
+
+def _optional_anthropic_window(value: Mapping[str, object], source: str) -> UsageWindow | None:
+    """A per-model window is extra detail: a malformed one is unknown, not a failed refresh."""
+
+    if value.get(source) is None:
+        return None
+    try:
+        return _anthropic_window(value, source, source, 10_080)
+    except (TypeError, ValueError):
+        return None
 
 
 def _percent(value: object) -> float:
@@ -399,6 +422,13 @@ class AccountUsage:
         }
         if snapshot is not None:
             value.update(_snapshot_json(snapshot))
+            # Releases before ZETA-531 reject unknown window kinds but skip unknown
+            # top-level keys, so per-model windows live in their own key. Its own
+            # captured_at lets a reader drop it after an older release's refresh.
+            value["model_windows"] = {
+                "captured_at": value["captured_at"],
+                "windows": value["model_windows"],
+            }
         data = (json.dumps(value, separators=(",", ":"), sort_keys=True) + "\n").encode()
         self.store._write_usage_bytes(account, data)
 
@@ -527,7 +557,7 @@ def format_usage_lines(state: UsageState) -> tuple[str, ...]:
     else:
         now = datetime.now().astimezone()
         lines = []
-        for window in state.snapshot.windows:
+        for window in (*state.snapshot.windows, *state.snapshot.model_windows):
             reset_text = _format_reset(window.resets_at, now=now)
             percent = f"{window.used_percent:g}%"
             lines.append(
@@ -550,6 +580,8 @@ def _format_reset(value: datetime, *, now: datetime | None = None) -> str:
 
 
 def _window_label(window: UsageWindow) -> str:
+    if window.kind in _ANTHROPIC_MODEL_WINDOWS:
+        return f"7d {window.kind.removeprefix('seven_day_')}"
     if window.window_minutes % (24 * 60) == 0:
         return f"{window.window_minutes // (24 * 60)}d"
     if window.window_minutes % 60 == 0:
@@ -570,16 +602,21 @@ def _snapshot_json(snapshot: UsageSnapshot) -> dict[str, object]:
         "version": 1,
         "captured_at": _iso(snapshot.captured_at),
         "source": snapshot.source,
-        "windows": [
-            {
-                "kind": window.kind,
-                "used_percent": window.used_percent,
-                "window_minutes": window.window_minutes,
-                "resets_at": _iso(window.resets_at),
-            }
-            for window in snapshot.windows
-        ],
+        "windows": _windows_json(snapshot.windows),
+        "model_windows": _windows_json(snapshot.model_windows),
     }
+
+
+def _windows_json(windows: tuple[UsageWindow, ...]) -> list[dict[str, object]]:
+    return [
+        {
+            "kind": window.kind,
+            "used_percent": window.used_percent,
+            "window_minutes": window.window_minutes,
+            "resets_at": _iso(window.resets_at),
+        }
+        for window in windows
+    ]
 
 
 def _snapshot_from_json(value: Mapping[str, object]) -> UsageSnapshot:
@@ -587,13 +624,23 @@ def _snapshot_from_json(value: Mapping[str, object]) -> UsageSnapshot:
     windows = value.get("windows")
     if source not in {"usage_endpoint", "provider_error"} or not isinstance(windows, list) or not windows:
         raise ValueError
+    captured_at = _iso_datetime(value.get("captured_at"))
+    return UsageSnapshot(
+        captured_at,
+        source,
+        _windows_from_json(windows, {"five_hour", "seven_day", "primary"}),
+        _model_windows_from_json(value.get("model_windows"), captured_at),
+    )
+
+
+def _windows_from_json(windows: list[object], kinds: set[str]) -> tuple[UsageWindow, ...]:
     parsed: list[UsageWindow] = []
     for raw in windows:
         if not isinstance(raw, Mapping):
             raise TypeError
         kind = raw.get("kind")
         minutes = raw.get("window_minutes")
-        if kind not in {"five_hour", "seven_day", "primary"}:
+        if kind not in kinds:
             raise ValueError
         if type(minutes) is not int or minutes <= 0:
             raise ValueError
@@ -605,7 +652,27 @@ def _snapshot_from_json(value: Mapping[str, object]) -> UsageSnapshot:
                 _iso_datetime(raw.get("resets_at")),
             )
         )
-    return UsageSnapshot(_iso_datetime(value.get("captured_at")), source, tuple(parsed))
+    return tuple(parsed)
+
+
+def _model_windows_from_json(value: object, captured_at: datetime) -> tuple[UsageWindow, ...]:
+    """Per-model windows count only when written with the current snapshot.
+
+    An older release refreshes `windows` and `captured_at` but keeps this key as it
+    was, so a different `captured_at` means the per-model windows are stale.
+    """
+
+    if not isinstance(value, Mapping):
+        return ()
+    try:
+        if _iso_datetime(value.get("captured_at")) != captured_at:
+            return ()
+        windows = value.get("windows")
+        if not isinstance(windows, list):
+            return ()
+        return _windows_from_json(windows, set(_ANTHROPIC_MODEL_WINDOWS))
+    except (TypeError, ValueError):
+        return ()
 
 
 def _utc(value: datetime) -> datetime:
