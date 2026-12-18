@@ -573,3 +573,154 @@ async def test_status_telemetry_health_coexists_with_distinct_telemetry_panel(
             assert f"logical_call {OP_1[:8]}" in telemetry_screen
         finally:
             await app.close()
+
+
+@pytest.mark.asyncio
+async def test_telemetry_evidence_grammar_does_no_read_on_usage_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from zeta.telemetry.receiver.evidence import TelemetryEvidenceReader
+
+    app, _home = _make_app(tmp_path)
+    reads: list[object] = []
+    monkeypatch.setattr(TelemetryEvidenceReader, "operation_evidence", lambda self, params, fits: reads.append(params))
+    try:
+        for text in (
+            "/telemetry evidence", "/telemetry evidence --limit 5", "/telemetry evidence not-hex",
+            f"/telemetry evidence {OP_1} --turn t1", f"/telemetry evidence {OP_1} --limit 0",
+            f"/telemetry evidence {OP_1} --limit", f"/telemetry evidence {OP_1} --cursor not-a-cursor",
+            f"/telemetry evidence {OP_1} {OP_2}",
+        ):
+            result = await await_or_fail(app._slash_commands.dispatch_async(app, text), what=text)
+            assert result == telemetry_card.TELEMETRY_USAGE, text
+            assert not app.telemetry_panel_active
+        assert reads == [], "invalid /telemetry evidence forms must never touch storage"
+    finally:
+        await app.close()
+
+
+def _fragments(app: TUIApp) -> list[tuple[str, str]]:
+    return [(style, text) for line in app._telemetry_panel_control._lines for style, text, *_ in line]
+
+
+@pytest.mark.asyncio
+async def test_telemetry_evidence_card_paints_states_off_loop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from zeta.telemetry.receiver.evidence import TelemetryEvidenceReader
+    from zeta.tui import theme
+    from zeta.tui.cards import telemetry_evidence
+
+    app, home = _make_app(tmp_path)
+    db_path = _init_db(home)
+    session_id = app.loop.store.session_id
+    activity = "a" * 32
+    # Running: the activity may still arrive (pending). Finished long ago: it is loss (missing).
+    _seed_op(home, db_path, session_id, OP_1, facts.Operation(facts.Kind.TOOL), facts.LinkFact("activity", activity))
+    _seed_op(home, db_path, session_id, OP_2, facts.Operation(facts.Kind.TOOL), facts.LinkFact("activity", "b" * 32),
+             facts.OperationOutcome(facts.Kind.TOOL, facts.Result.SUCCESS))
+    loop_thread = threading.get_ident()
+    threads: dict[str, int] = {}
+    real_read = TelemetryEvidenceReader.operation_evidence
+    real_render = telemetry_evidence.render_evidence_page
+
+    def tracked_read(self, params, fits):
+        threads["reader"] = threading.get_ident()
+        return real_read(self, params, fits)
+
+    def tracked_render(page, scope, *, width):
+        threads["render"] = threading.get_ident()
+        return real_render(page, scope, width=width)
+
+    from zeta.tui.slash_handlers import telemetry_panel
+
+    monkeypatch.setattr(TelemetryEvidenceReader, "operation_evidence", tracked_read)
+    monkeypatch.setattr(telemetry_panel, "render_evidence_page", tracked_render)
+    try:
+        # The single-operation detail card names the evidence command.
+        assert await await_or_fail(app._slash_commands.dispatch_async(app, f"/telemetry {OP_1}"), what="detail") == ""
+        screen = "".join(row.strip().strip("│").rstrip() for row in _paint_rows(app, 100, 40))
+        assert f"evidence: /telemetry evidence {OP_1}" in screen
+
+        assert await await_or_fail(
+            app._slash_commands.dispatch_async(app, f"/telemetry evidence {OP_1}"), what="pending evidence",
+        ) == ""
+        assert threads["reader"] != loop_thread and threads["render"] != loop_thread
+        rows = _paint_rows(app, 80, 24)
+        screen = "\n".join(rows)
+        assert f"evidence · tool {OP_1[:8]} · linked" in screen
+        assert "activity      aaaaaaaa pending · terminal none · units 0" in screen
+        assert any(text == "pending" and theme.ACCENT in style for style, text in _fragments(app))
+
+        def forbid(*_args, **_kwargs):
+            raise AssertionError("DB/JSON work must not run on paint, scroll, or close")
+
+        with monkeypatch.context() as patched:
+            patched.setattr(sqlite3, "connect", forbid)
+            patched.setattr(json, "dumps", forbid)
+            for width in (80, 36):
+                narrow = _paint_rows(app, width, 24)
+                assert all(cell_len(row) <= width for row in narrow)
+            _press_key(app, Keys.Escape)
+
+        _paint_rows(app, 80, 24)  # Set the terminal size before opening the overlay.
+        assert await await_or_fail(
+            app._slash_commands.dispatch_async(app, f"/telemetry evidence {OP_2}"), what="missing evidence",
+        ) == ""
+        assert "activity      bbbbbbbb missing · terminal none · units 0" in "\n".join(_paint_rows(app, 80, 24))
+        assert any(text == "missing" and theme.WARNING in style for style, text in _fragments(app))
+        _press_key(app, Keys.Escape)
+
+        # The TUI has no visibility step: a deleted owner is a deleted page, not an error.
+        sidecar = app.loop.store.session_dir / ".session-incarnation"
+        hidden = sidecar.with_name("hidden-incarnation")
+        sidecar.rename(hidden)
+        try:
+            assert await await_or_fail(
+                app._slash_commands.dispatch_async(app, f"/telemetry evidence {OP_1}"), what="deleted owner",
+            ) == ""
+            assert "owner: deleted" in "\n".join(_paint_rows(app, 80, 24))
+        finally:
+            hidden.rename(sidecar)
+    finally:
+        await app.close()
+
+
+def test_evidence_card_styles_every_state_and_keeps_full_continuation_ids() -> None:
+    from types import MappingProxyType
+
+    from zeta.telemetry.viewer.evidence import STATES
+    from zeta.tui import theme
+    from zeta.tui.cards.telemetry_evidence import render_evidence_page
+
+    expected = {"complete": theme.SUCCESS, "open": theme.ACCENT, "pending": theme.ACCENT, "process_lost": theme.ERROR,
+                "kind_conflict": theme.ERROR, "incomplete": theme.WARNING, "receipt_only": theme.WARNING,
+                "reclaimed": theme.WARNING, "missing": theme.WARNING}
+    assert set(expected) == set(STATES)
+    cursor = "c" * 120
+    scope = telemetry_card.TelemetryViewScope(
+        root_session_id="e" * 32, viewed_path=Path("/x"), child_view_active=False, view_generation=0,
+        method=telemetry_card.EVIDENCE_METHOD,
+        params=MappingProxyType({"session_id": "e" * 32, "operation_id": OP_3, "limit": 4}),
+    )
+    items = [{"relation": "child_prompt", "series_id": f"{index:032x}", "child_run_id": "e" * 32 + ":1", "state": state,
+              "terminal": None, "reason": None, "units": 0, "opened_ns": 1, "reclaim_may_affect": state == "missing"}
+             for index, state in enumerate(STATES)]
+    page = {"schema": "telemetry_operation_evidence.v1", "session_id": "e" * 32, "owner_state": "live",
+            "operation_id": OP_3, "operation_kind": "child", "join_coverage": "linked", "reclaim_may_affect": True,
+            "primary": [], "items": items, "next_cursor": cursor}
+    lines = render_evidence_page(page, scope, width=40)
+    styles = {text: style for line in lines for style, text, *_ in line if text in expected}
+    assert set(styles) == set(expected)
+    assert all(expected[state] in style for state, style in styles.items()), styles
+    plain = telemetry_card.plain_lines_text(lines).splitlines()
+    assert any("reclaim may have removed evidence" in row for row in plain)
+    assert any("reclaim may affect" in row for row in plain)
+    # The continuation command keeps the full cursor and operation id across wrapped rows.
+    start = plain.index("next page:") + 1
+    chunks = []
+    for row in plain[start:]:
+        if not row.startswith("  "):
+            break
+        chunks.append(row.removeprefix("  "))
+    assert "".join(chunks) == f"/telemetry evidence {OP_3} --cursor {cursor} --limit 4"
