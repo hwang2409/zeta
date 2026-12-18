@@ -1271,5 +1271,5 @@ def test_attempt_output_is_discarded_when_attempt_setup_fails_after_it_opens(
             provider="anthropic", model=None,
         )
         assert output is None
+        assert drain_capture(hang_guard()), "a failed attempt setup leaked its output's live slot and drain hold"
         assert call is not None and call.output is None
-    assert drain_capture(hang_guard()), "a failed attempt setup leaked its output's live slot and drain hold"
