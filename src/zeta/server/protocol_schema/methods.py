@@ -428,6 +428,7 @@ _EVIDENCE_ITEM = _object({
     "state": _enum(*telemetry_evidence.STATES), "terminal": _nullable(STRING), "reason": _nullable(STRING),
     "units": INTEGER, "opened_ns": _nullable(INTEGER), "reclaim_may_affect": BOOLEAN,
 })
+_SQLITE_COUNT = {"type": "integer", "minimum": 0, "maximum": (1 << 63) - 1}
 _FAMILY = (_params(optional={**_RANGE, "limit": _PAGE}), _page(as_of_ns=INTEGER))
 _TELEMETRY = {
     "telemetry_status": (_params(), _TELEMETRY_STATUS),
@@ -509,6 +510,31 @@ _TELEMETRY = {
             "primary": _array(_EVIDENCE_ITEM),
             "items": _array(_EVIDENCE_ITEM),
             "next_cursor": _CURSOR,
+        }),
+    ),
+    "telemetry_content": (
+        _params(
+            {"session_id": _HEX_ID, "operation_id": _HEX_ID, "relation": _enum(*telemetry_evidence.RELATIONS),
+             "series_id": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,128}$"}},
+            {"unit": _SQLITE_COUNT, "offset": _SQLITE_COUNT, "limit": {
+                "type": "integer", "minimum": telemetry_evidence.CONTENT_LIMIT_MIN,
+                "maximum": telemetry_evidence.CONTENT_LIMIT_MAX}},
+        ),
+        _object({
+            "schema": {"const": telemetry_evidence.CONTENT_SCHEMA},
+            "session_id": _HEX_ID,
+            "owner_state": _enum("live", "deleted"),
+            "operation_id": _HEX_ID,
+            "relation": _enum(*telemetry_evidence.RELATIONS),
+            "series_id": STRING,
+            "unit": INTEGER,
+            "units": _nullable(INTEGER),
+            "state": _enum("available", "missing", "corrupt", "deleted"),
+            "representation": _nullable(_enum("canonical_v2")),
+            "total_bytes": _nullable(INTEGER),
+            "offset": INTEGER,
+            "text": _nullable(STRING),
+            "next_offset": _nullable(INTEGER),
         }),
     ),
 }

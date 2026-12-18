@@ -547,7 +547,7 @@ async def test_effect_redaction_and_io_stay_off_event_loop(tmp_path, monkeypatch
                 assert rows
                 for digest, size, compressed in rows:
                     # test-contract: durability examine the actual canonical blob, not only the projected fields.
-                    canonical = content._read_v2_blob(db, digest, size, compressed)
+                    canonical = content.read_v2_slice(db, digest, size, compressed, 0, size)
                     assert all(text.encode() not in canonical for text in forbidden)
                 assert db.execute("SELECT kind FROM content_observations WHERE kind='effect'").fetchall() == []
         finally:
@@ -575,7 +575,7 @@ def assert_effect_secret_absent(env, secret, captured_logs):
         rows = db.execute("SELECT hash,uncompressed_bytes,compressed_bytes FROM content_blobs").fetchall()
         for digest, size, compressed in rows:
             # test-contract: durability check the canonical bytes actually retained by the receiver.
-            canonical = content._read_v2_blob(db, digest, size, compressed)
+            canonical = content.read_v2_slice(db, digest, size, compressed, 0, size)
             assert all(value not in canonical for value in forbidden)
 
 

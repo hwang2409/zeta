@@ -13,7 +13,7 @@ from prompt_toolkit.utils import get_cwidth
 
 from ...read_page import InvalidParams
 from ...telemetry.viewer import FactDetail, OperationDetail, SessionDetailPage, _parse
-from ...telemetry.viewer.evidence import parse_evidence
+from ...telemetry.viewer.evidence import parse_content, parse_evidence
 from .. import overlay, theme
 from ..overlay import FragmentLine
 
@@ -21,10 +21,14 @@ MAX_FACT_VALUE_CHARS = 240
 TELEMETRY_USAGE = (
     "usage: /telemetry [<operation_id> | --turn <turn_id> | --parent <operation_id>] "
     "[--cursor <cursor>] [--limit 1..100] | /telemetry evidence <operation_id> "
-    "[--cursor <cursor>] [--limit 1..100]"
+    "[--cursor <cursor>] [--limit 1..100] | /telemetry content <operation_id> <relation> <series_id> "
+    "[--unit N] [--offset N] [--limit 1024..262144]"
 )
 DETAIL_METHOD = "telemetry_session_detail"
 EVIDENCE_METHOD = "telemetry_operation_evidence"
+CONTENT_METHOD = "telemetry_content"
+# The overlay reads smaller slices than serve's default so a content card stays fast to wrap and paint.
+TUI_CONTENT_LIMIT = 16_384
 CHILD_SCOPE_WARNING = (
     "view context: child; source scope includes root and child operations"
 )
@@ -38,6 +42,8 @@ _OPTION_KEYS = {
     "--limit": "limit",
 }
 _EVIDENCE_OPTION_KEYS = {"--cursor": "cursor", "--limit": "limit"}
+_CONTENT_OPTION_KEYS = {"--unit": "unit", "--offset": "offset", "--limit": "limit"}
+_INTEGER_OPTIONS = {"limit", "unit", "offset"}
 _NAMED_FACT_SECTIONS: tuple[tuple[str, str], ...] = (
     ("decisions", "decision"),
     ("phases", "phase"),
@@ -89,6 +95,14 @@ def parse_telemetry_args(
             parsed.update(_parse_option_pairs(tokens[2:], _EVIDENCE_OPTION_KEYS))
             parse_evidence(parsed)
             return (EVIDENCE_METHOD, MappingProxyType(parsed)), None
+        if tokens[:1] == ["content"]:
+            if len(tokens) < 4 or any(token.startswith("-") for token in tokens[1:4]):
+                raise InvalidParams("missing content reference")
+            parsed.update(operation_id=tokens[1], relation=tokens[2], series_id=tokens[3])
+            parsed.update(_parse_option_pairs(tokens[4:], _CONTENT_OPTION_KEYS))
+            parsed.setdefault("limit", TUI_CONTENT_LIMIT)
+            parse_content(parsed)
+            return (CONTENT_METHOD, MappingProxyType(parsed)), None
         if len(tokens) == 1 and not tokens[0].startswith("-"):
             parsed["operation_id"] = tokens[0]
         else:
@@ -107,9 +121,9 @@ def _parse_option_pairs(tokens: Sequence[str], options: Mapping[str, str]) -> di
         key = options.get(option)
         if key is None or key in parsed:
             raise InvalidParams("unknown or repeated telemetry option")
-        if key == "limit":
+        if key in _INTEGER_OPTIONS:
             if not _DIGITS.fullmatch(raw):
-                raise InvalidParams("invalid telemetry limit")
+                raise InvalidParams("invalid telemetry number")
             parsed[key] = int(raw)
         else:
             parsed[key] = raw
