@@ -1,4 +1,4 @@
-"""Pure metadata-only telemetry command parser and overlay card renderer."""
+"""Pure ``/telemetry`` command parser and the scalar detail overlay card renderer."""
 
 from __future__ import annotations
 
@@ -13,14 +13,18 @@ from prompt_toolkit.utils import get_cwidth
 
 from ...read_page import InvalidParams
 from ...telemetry.viewer import FactDetail, OperationDetail, SessionDetailPage, _parse
+from ...telemetry.viewer.evidence import parse_evidence
 from .. import overlay, theme
 from ..overlay import FragmentLine
 
 MAX_FACT_VALUE_CHARS = 240
 TELEMETRY_USAGE = (
     "usage: /telemetry [<operation_id> | --turn <turn_id> | --parent <operation_id>] "
+    "[--cursor <cursor>] [--limit 1..100] | /telemetry evidence <operation_id> "
     "[--cursor <cursor>] [--limit 1..100]"
 )
+DETAIL_METHOD = "telemetry_session_detail"
+EVIDENCE_METHOD = "telemetry_operation_evidence"
 CHILD_SCOPE_WARNING = (
     "view context: child; source scope includes root and child operations"
 )
@@ -33,6 +37,7 @@ _OPTION_KEYS = {
     "--cursor": "cursor",
     "--limit": "limit",
 }
+_EVIDENCE_OPTION_KEYS = {"--cursor": "cursor", "--limit": "limit"}
 _NAMED_FACT_SECTIONS: tuple[tuple[str, str], ...] = (
     ("decisions", "decision"),
     ("phases", "phase"),
@@ -50,6 +55,7 @@ class TelemetryViewScope:
     viewed_path: Path
     child_view_active: bool
     view_generation: int
+    method: str
     params: MappingProxyType[str, str | int]
 
 
@@ -70,28 +76,35 @@ def short_id(identifier: str) -> str:
 
 def parse_telemetry_args(
     args: str, root_session_id: str
-) -> tuple[MappingProxyType[str, str | int] | None, str | None]:
-    """Parse ``/telemetry`` arguments into canonical ``telemetry_session_detail`` params."""
+) -> tuple[tuple[str, MappingProxyType[str, str | int]] | None, str | None]:
+    """Parse ``/telemetry`` arguments into a serve method and its canonical params."""
 
     parsed: dict[str, str | int] = {"session_id": root_session_id}
     tokens = args.split()
     try:
+        if tokens[:1] == ["evidence"]:
+            if len(tokens) < 2 or tokens[1].startswith("-"):
+                raise InvalidParams("missing operation id")
+            parsed["operation_id"] = tokens[1]
+            parsed.update(_parse_option_pairs(tokens[2:], _EVIDENCE_OPTION_KEYS))
+            parse_evidence(parsed)
+            return (EVIDENCE_METHOD, MappingProxyType(parsed)), None
         if len(tokens) == 1 and not tokens[0].startswith("-"):
             parsed["operation_id"] = tokens[0]
         else:
-            parsed.update(_parse_option_pairs(tokens))
+            parsed.update(_parse_option_pairs(tokens, _OPTION_KEYS))
         _parse(parsed)
     except InvalidParams:
         return None, TELEMETRY_USAGE
-    return MappingProxyType(parsed), None
+    return (DETAIL_METHOD, MappingProxyType(parsed)), None
 
 
-def _parse_option_pairs(tokens: Sequence[str]) -> dict[str, str | int]:
+def _parse_option_pairs(tokens: Sequence[str], options: Mapping[str, str]) -> dict[str, str | int]:
     parsed: dict[str, str | int] = {}
     if len(tokens) % 2:
         raise InvalidParams("missing telemetry option value")
     for option, raw in zip(tokens[::2], tokens[1::2], strict=True):
-        key = _OPTION_KEYS.get(option)
+        key = options.get(option)
         if key is None or key in parsed:
             raise InvalidParams("unknown or repeated telemetry option")
         if key == "limit":
@@ -101,6 +114,10 @@ def _parse_option_pairs(tokens: Sequence[str]) -> dict[str, str | int]:
         else:
             parsed[key] = raw
     return parsed
+
+
+def evidence_command(operation_id: str) -> str:
+    return f"/telemetry evidence {operation_id}"
 
 
 def continuation_command(params: Mapping[str, object], next_cursor: str) -> str:
@@ -293,6 +310,8 @@ def render_telemetry_page(
     else:
         for operation in items:
             lines.extend(_operation_lines(operation))
+        if "operation_id" in scope.params:
+            lines.append([overlay.label("  evidence: "), overlay.value(evidence_command(items[0]["operation_id"]))])
 
     next_cursor = page["next_cursor"]
     if next_cursor is not None:
@@ -344,6 +363,7 @@ __all__ = [
     "TelemetryCommandOutput",
     "TelemetryViewScope",
     "continuation_command",
+    "evidence_command",
     "format_fact_value",
     "parse_telemetry_args",
     "plain_lines_text",

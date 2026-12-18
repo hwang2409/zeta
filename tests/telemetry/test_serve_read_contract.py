@@ -22,6 +22,7 @@ import pytest
 from websockets.asyncio.client import connect
 
 from tests.support.owned import await_or_fail
+from tests.support.serve_close import close_serve
 from tests.support.serve_contract import ServeClient
 from tests.support.sockets import short_socket_path
 from tests.telemetry.test_rollups_retention import _old_database
@@ -899,3 +900,118 @@ async def test_telemetry_port_gate_lists_every_v1_method(tmp_path: Path) -> None
         advertised = set(client.hello["capabilities"]["requests"])  # type: ignore[attr-defined]
     assert sorted(declared) == sorted(TELEMETRY_READ_V1)
     assert set(TELEMETRY_READ_V1) <= advertised
+
+
+EVIDENCE_FEATURES = ["telemetry_read_v1", "telemetry_content_v1", "session_cwd", "multi_controller", "resume_attach"]
+
+
+def _seed_tool_operation(home: Path, session: str, operation: str) -> None:
+    """One open tool operation whose native activity has not arrived: ``pending``, not loss."""
+    path = home / "telemetry" / "telemetry.sqlite3"
+    if not path.exists():
+        path.parent.mkdir(mode=0o700, exist_ok=True)
+        open_database(path)
+    owner = current_owner(home, session)
+    assert owner is not None
+    _seed_detail_facts(home, owner, operation, facts.Operation(facts.Kind.TOOL), facts.LinkFact("activity", DETAIL_ACTIVITY))
+
+
+@pytest.mark.asyncio
+async def test_operation_evidence_contract_and_visibility(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """T15 (evidence): negotiation, shape, precedence, the read scope, and the resident exemption."""
+    from tests.test_server_session_park import _until
+    from tests.test_server_session_read import Harness, out_of_scope
+    from zeta.project_registry import ProjectRegistry
+    from zeta.server import session_visibility
+    from zeta.server.session_controllers import _MultiGrace
+
+    harness = await asyncio.to_thread(Harness, tmp_path, launch_project=True)
+    home = harness.server.home
+    same = await asyncio.to_thread(harness.session, harness.project)
+    other = await asyncio.to_thread(harness.session, harness.other_project)
+    q_root = tmp_path / "q"
+    q_root.mkdir()
+    await asyncio.to_thread(ProjectRegistry(home / "projects").create_project, "gamma", "repo", str(q_root.resolve()))
+    operations = {same: DETAIL_OPS[0], other: DETAIL_OPS[1]}  # operation ids are unique in the home
+    for session, operation in operations.items():
+        await asyncio.to_thread(_seed_tool_operation, home, session, operation)
+    expire = asyncio.Event()
+
+    async def held_deadline() -> None:
+        await await_or_fail(expire.wait(), what="grace deadline", timeout=60)
+
+    async def connect_client(features: list[str], **role: str) -> tuple[ServeClient, dict[str, Any]]:
+        reader_stream, writer = await asyncio.open_unix_connection(str(harness.server.socket_path), limit=2 * 1024 * 1024)
+        harness.writers.append(writer)
+        client = ServeClient(reader_stream, writer)
+        hello = await client.request("hello", "hello", {"protocol_version": "1.2", "features": features, **role})
+        assert "result" in hello, hello
+        return client, hello["result"]
+
+    def evidence(session: str, op: str | None = None, **params: Any) -> dict[str, Any]:
+        return {"session_id": session, "operation_id": op or operations[session], **params}
+
+    try:
+        await harness.server.start()
+        plain, plain_hello = await connect_client(["serve_observers", "telemetry_read_v1"], role="observer")
+        assert "telemetry_operation_evidence" not in plain_hello["capabilities"]["requests"]
+        assert (await plain.request("p", "telemetry_operation_evidence", evidence(same)))["error"]["code"] == -32601
+        client, hello = await connect_client(EVIDENCE_FEATURES)
+        assert {"telemetry_read_v1", "telemetry_content_v1"} <= set(hello["capabilities"]["features"])
+        assert "telemetry_operation_evidence" in hello["capabilities"]["requests"]
+
+        page = (await client.request("e", "telemetry_operation_evidence", evidence(same)))["result"]
+        assert page == {
+            "schema": "telemetry_operation_evidence.v1", "session_id": same, "owner_state": "live",
+            "operation_id": DETAIL_OPS[0], "operation_kind": "tool", "join_coverage": "linked",
+            "reclaim_may_affect": False, "next_cursor": None, "items": [],
+            "primary": [{"relation": "activity", "series_id": DETAIL_ACTIVITY, "child_run_id": None, "state": "pending",
+                         "terminal": None, "reason": None, "units": 0, "opened_ns": None, "reclaim_may_affect": False}],
+        }
+        # Precedence: params, then visibility, then the read.
+        for bad in ({"limit": 0}, {"cursor": None}, {"unknown": 1}, {"operation_id": "X" * 32}):
+            reply = await client.request("bad", "telemetry_operation_evidence", evidence(other, **bad))
+            assert reply["error"] == INVALID, bad
+        reply = await client.request("o", "telemetry_operation_evidence", evidence(other))
+        assert reply["error"] == out_of_scope(other, harness.project)
+        reply = await client.request("a", "telemetry_operation_evidence", evidence("0" * 32, "9" * 32))
+        assert reply["error"]["data"]["code"] == "session_not_found"
+        reply = await client.request("nf", "telemetry_operation_evidence", evidence(same, "9" * 32))
+        assert reply["error"]["data"] == {"code": "telemetry_operation_not_found", "operation_id": "9" * 32}
+
+        # A session resident in this serve is readable though another project owns it, and only while resident.
+        created = (await client.request("new", "new_session", {"cwd": str(q_root)}))["result"]["session"]["session_id"]
+        operations[created] = DETAIL_OPS[2]
+        await asyncio.to_thread(_seed_tool_operation, home, created, DETAIL_OPS[2])
+        assert (await client.request("r", "telemetry_operation_evidence", evidence(created)))["result"]["owner_state"] == "live"
+        record = harness.server.controllers.resident(created)
+        assert record is not None
+        # test-contract: seam an event in place of the wall-clock grace deadline.
+        monkeypatch.setattr(record.control, "_grace_deadline", held_deadline)
+        await await_or_fail(client.close(), what="drop the controller")
+        await _until(lambda: isinstance(harness.server.controllers.owner_of(record), _MultiGrace), "idle grace")
+        client, _ = await connect_client(EVIDENCE_FEATURES)
+        assert (await client.request("g", "telemetry_operation_evidence", evidence(created)))["result"]["owner_state"] == "live"
+        expire.set()
+        await _until(lambda: record.closing, "grace expiry starts retirement")
+        await await_or_fail(harness.server.controllers.wait_closed(created), what="grace expiry closes")
+        reply = await client.request("late", "telemetry_operation_evidence", evidence(created))
+        assert reply["error"] == out_of_scope(created, harness.project)
+
+        # Deleted after the visibility step: a deleted page with no evidence. Deleted before: session_not_found.
+        require_session_visible = session_visibility.require_session_visible
+
+        async def delete_after_check(server, session_id):
+            await require_session_visible(server, session_id)
+            await asyncio.to_thread(shutil.rmtree, home / "sessions" / session_id)
+
+        # test-contract: seam delete the session's owner between the visibility step and the read.
+        monkeypatch.setattr(session_visibility, "require_session_visible", delete_after_check)
+        raced = (await client.request("race", "telemetry_operation_evidence", evidence(same)))["result"]
+        assert (raced["owner_state"], raced["operation_kind"], raced["primary"], raced["items"]) == ("deleted", None, [], [])
+        monkeypatch.undo()
+        reply = await client.request("gone", "telemetry_operation_evidence", evidence(same))
+        assert reply["error"]["data"]["code"] == "session_not_found"
+    finally:
+        expire.set()
+        await close_serve(harness.server, *harness.writers)

@@ -200,6 +200,7 @@ RESOLVE: dict[MethodDescriptor | tuple[str, str], Resolve] = {
     ("mcp_management_v1", "mcp_auth_cancel"): _O,
     ("mcp_management_v1", "mcp_auth_logout"): _O,
     ("process_status_v1", "process_status"): _N,
+    ("telemetry_content_v1", "telemetry_operation_evidence"): _N,
     # login_callback_submit_v1
     ("login_callback_submit_v1", "login_complete"): _O,
 

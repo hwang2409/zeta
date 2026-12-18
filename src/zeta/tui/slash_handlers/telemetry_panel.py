@@ -15,6 +15,8 @@ from ...protocol.framing import result_fits
 from ...read_page import InvalidParams, TooLarge
 from ...storage_format import StorageFeature, feature_enabled, storage_upgrade
 from ..cards.telemetry import (
+    DETAIL_METHOD,
+    EVIDENCE_METHOD,
     TelemetryCommandOutput,
     TelemetryViewScope,
     parse_telemetry_args,
@@ -22,6 +24,7 @@ from ..cards.telemetry import (
     render_telemetry_error,
     render_telemetry_page,
 )
+from ..cards.telemetry_evidence import render_evidence_page
 from ..composer import FullScreenPromptSession
 from ..layout import STATUS_CARD_MAX_WIDTH, status_card_frame_limit
 from ..overlay import FragmentLine, OverlayControl
@@ -45,7 +48,7 @@ class TelemetryCommandInput:
 
 
 def _run_telemetry_worker(inputs: TelemetryCommandInput) -> TelemetryCommandOutput:
-    """Read scalar session detail and format overlay lines off the TUI event loop."""
+    """Read scalar detail or operation evidence and format overlay lines off the TUI event loop."""
 
     if inputs.usage_error is not None:
         return TelemetryCommandOutput(
@@ -53,14 +56,18 @@ def _run_telemetry_worker(inputs: TelemetryCommandInput) -> TelemetryCommandOutp
         )
 
     from ...telemetry.receiver import reader
+    from ...telemetry.receiver.evidence import TelemetryEvidenceReader
 
     def fits(result: object) -> bool:
         return result_fits("tui", result, MAX_FRAME_BYTES)
 
     try:
-        page = reader.TelemetryDetailReader(inputs.home).session_detail(
-            inputs.scope.params, fits
-        )
+        if inputs.scope.method == EVIDENCE_METHOD:
+            page = TelemetryEvidenceReader(inputs.home).operation_evidence(inputs.scope.params, fits)
+        else:
+            page = reader.TelemetryDetailReader(inputs.home).session_detail(
+                inputs.scope.params, fits
+            )
     except reader.OperationNotFound as exc:
         lines = render_telemetry_error(
             f"operation not found: {exc.operation_id[:8]}",
@@ -110,6 +117,8 @@ def _run_telemetry_worker(inputs: TelemetryCommandInput) -> TelemetryCommandOutp
                 width=inputs.width,
                 warning=True,
             )
+        elif inputs.scope.method == EVIDENCE_METHOD:
+            lines = render_evidence_page(page, inputs.scope, width=inputs.width)
         else:
             lines = render_telemetry_page(page, inputs.scope, width=inputs.width)
 
@@ -145,7 +154,8 @@ class TelemetryPanelMixin:
         root_session_id, viewed_path, child_view_active, view_generation = (
             self._telemetry_scope_tuple()
         )
-        params, usage_error = parse_telemetry_args(args, root_session_id)
+        query, usage_error = parse_telemetry_args(args, root_session_id)
+        method, params = query if query is not None else (DETAIL_METHOD, MappingProxyType({}))
         session = self._active_session
         full_screen = isinstance(session, FullScreenPromptSession)
         frame_width = (
@@ -159,7 +169,8 @@ class TelemetryPanelMixin:
             viewed_path=viewed_path,
             child_view_active=child_view_active,
             view_generation=view_generation,
-            params=params if params is not None else MappingProxyType({}),
+            method=method,
+            params=params,
         )
         home = Path(self._zeta_home or env_home())
         return TelemetryCommandInput(

@@ -10670,6 +10670,12 @@
       "implies": [],
       "requires": []
     },
+    "telemetry_content_v1": {
+      "implies": [],
+      "requires": [
+        "telemetry_read_v1"
+      ]
+    },
     "telemetry_read_v1": {
       "implies": [],
       "requires": []
@@ -17488,6 +17494,290 @@
           "as_of_ns",
           "items",
           "next_cursor"
+        ],
+        "type": "object"
+      },
+      "since": "1.0"
+    },
+    "telemetry_operation_evidence": {
+      "access": "read",
+      "control_lane": false,
+      "feature": "telemetry_content_v1",
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "cursor": {
+            "type": "string"
+          },
+          "limit": {
+            "maximum": 100,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "operation_id": {
+            "pattern": "^[0-9a-f]{32}$",
+            "type": "string"
+          },
+          "session_id": {
+            "pattern": "^[0-9a-f]{32}$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "operation_id",
+          "session_id"
+        ],
+        "type": "object"
+      },
+      "result": {
+        "properties": {
+          "items": {
+            "items": {
+              "properties": {
+                "child_run_id": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "opened_ns": {
+                  "anyOf": [
+                    {
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "reason": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "reclaim_may_affect": {
+                  "type": "boolean"
+                },
+                "relation": {
+                  "enum": [
+                    "request",
+                    "output",
+                    "activity",
+                    "effect",
+                    "child_process",
+                    "child_prompt"
+                  ]
+                },
+                "series_id": {
+                  "type": "string"
+                },
+                "state": {
+                  "enum": [
+                    "pending",
+                    "missing",
+                    "kind_conflict",
+                    "open",
+                    "process_lost",
+                    "receipt_only",
+                    "incomplete",
+                    "complete",
+                    "reclaimed"
+                  ]
+                },
+                "terminal": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "units": {
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "child_run_id",
+                "opened_ns",
+                "reason",
+                "reclaim_may_affect",
+                "relation",
+                "series_id",
+                "state",
+                "terminal",
+                "units"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "join_coverage": {
+            "anyOf": [
+              {
+                "enum": [
+                  "linked",
+                  "before_join_identity"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "next_cursor": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "operation_id": {
+            "pattern": "^[0-9a-f]{32}$",
+            "type": "string"
+          },
+          "operation_kind": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "owner_state": {
+            "enum": [
+              "live",
+              "deleted"
+            ]
+          },
+          "primary": {
+            "items": {
+              "properties": {
+                "child_run_id": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "opened_ns": {
+                  "anyOf": [
+                    {
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "reason": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "reclaim_may_affect": {
+                  "type": "boolean"
+                },
+                "relation": {
+                  "enum": [
+                    "request",
+                    "output",
+                    "activity",
+                    "effect",
+                    "child_process",
+                    "child_prompt"
+                  ]
+                },
+                "series_id": {
+                  "type": "string"
+                },
+                "state": {
+                  "enum": [
+                    "pending",
+                    "missing",
+                    "kind_conflict",
+                    "open",
+                    "process_lost",
+                    "receipt_only",
+                    "incomplete",
+                    "complete",
+                    "reclaimed"
+                  ]
+                },
+                "terminal": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "units": {
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "child_run_id",
+                "opened_ns",
+                "reason",
+                "reclaim_may_affect",
+                "relation",
+                "series_id",
+                "state",
+                "terminal",
+                "units"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "reclaim_may_affect": {
+            "type": "boolean"
+          },
+          "schema": {
+            "const": "telemetry_operation_evidence.v1"
+          },
+          "session_id": {
+            "pattern": "^[0-9a-f]{32}$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "items",
+          "join_coverage",
+          "next_cursor",
+          "operation_id",
+          "operation_kind",
+          "owner_state",
+          "primary",
+          "reclaim_may_affect",
+          "schema",
+          "session_id"
         ],
         "type": "object"
       },
