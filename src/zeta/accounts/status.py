@@ -38,7 +38,7 @@ def account_status(
         if item.account.provider != account.provider or usage is None:
             continue
         if item.account != account:
-            alternatives += _has_headroom(item, now)
+            alternatives += _has_headroom(item, displays, now)
             continue
         if usage.known_exhausted(now):
             used_percent = 100.0
@@ -75,7 +75,7 @@ def pick_child_account(
             or usage is None
             or usage.freshness != "now"
             or usage.auth_failed
-            or usage.known_exhausted(now)
+            or failover_target_blocked(displays, item.account, now)
         ):
             continue
         headroom[item.account] = 100.0 - max(_live_windows(usage, now), default=0.0)
@@ -106,10 +106,11 @@ def spawn_hold_refusal(
     if end is None or end - now <= SPAWN_REFUSE_HOLD_OVER:
         return None
     local = end.astimezone().strftime("%b %d %H:%M %Z").lower()
+    listed = displays()
     others = [
         f"{item.account} (model {DEFAULT_MODELS[_MODEL_PROVIDER[item.account.provider]]})"
-        for item in displays()
-        if item.account.provider != account.provider and _has_headroom(item, now)
+        for item in listed
+        if item.account.provider != account.provider and _has_headroom(item, listed, now)
     ]
     return (
         f"agent error: {account} is at its subscription limit until "
@@ -132,7 +133,7 @@ def _live_windows(usage: UsageState, now: datetime) -> list[float]:
     ]
 
 
-def _has_headroom(item: AccountDisplay, now: datetime) -> bool:
+def _has_headroom(item: AccountDisplay, displays: Sequence[AccountDisplay], now: datetime) -> bool:
     usage = item.usage
     return bool(
         item.available
@@ -140,8 +141,42 @@ def _has_headroom(item: AccountDisplay, now: datetime) -> bool:
         and usage.freshness == "now"
         and _live_windows(usage, now)
         and not usage.auth_failed
-        and not usage.known_exhausted(now)
+        and not failover_target_blocked(displays, item.account, now)
     )
+
+
+def failover_target_blocked(
+    displays: Sequence[AccountDisplay], account: AccountId, now: datetime
+) -> bool:
+    """Whether no automatic choice may pick ``account``: suggestion, move, or provider switch.
+
+    Usage belongs to the provider login, so an account is blocked when it is spent or
+    rejected for extra usage, or when another name of the same login is. An extra-usage
+    rejection holds until a request on that login succeeds (``ExtraUsageRejections``).
+    """
+    def spent(item: AccountDisplay) -> bool:
+        return item.extra_usage_rejected or (item.usage is not None and item.usage.known_exhausted(now))
+
+    item = next((item for item in displays if item.account == account), None)
+    if item is None:
+        return False
+    return spent(item) or item.identity is not None and any(
+        other.identity == item.identity and spent(other) for other in displays
+    )
+
+
+def recovery_alternatives(
+    current: AccountId, displays: Sequence[AccountDisplay], now: datetime
+) -> tuple[AccountId, ...]:
+    """The one account an ``account_limit`` suggests; none when zero or several qualify."""
+    eligible = tuple(
+        item.account
+        for item in displays
+        if item.account.provider == current.provider
+        and item.account != current
+        and _has_headroom(item, displays, now)
+    )
+    return eligible if len(eligible) == 1 else ()
 
 
 def account_status_text(status: Mapping[str, object]) -> str:

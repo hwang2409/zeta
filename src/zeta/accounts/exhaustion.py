@@ -20,6 +20,8 @@ class SubscriptionLimit:
     detail: str | None = None
     # an earlier probe when the account can recover before the reset (a top-up)
     probe_at: datetime | None = None
+    # spent extra usage: a plan-window usage poll cannot show it is back
+    extra_usage: bool = False
 
     @property
     def hold_until(self) -> datetime:
@@ -177,7 +179,7 @@ def _extra_usage_400(
     reset = _unified_reset(unified.get(_UNIFIED + "overage-reset"), now) or probe
     minutes = max(1, int((reset - now).total_seconds() // 60))
     return SubscriptionLimit(
-        account, reset, minutes, detail=message, probe_at=min(probe, reset)
+        account, reset, minutes, detail=message, probe_at=min(probe, reset), extra_usage=True
     )
 
 
@@ -199,19 +201,3 @@ def _claim_minutes(claim: object, remaining: timedelta) -> int:
         return _FIVE_HOURS_MINUTES
     return _SEVEN_DAYS_MINUTES
 
-
-def recovery_alternatives(
-    current: AccountId,
-    states: Mapping[AccountId, UsageState],
-    now: datetime,
-) -> tuple[AccountId, ...]:
-    eligible = tuple(
-        account
-        for account, state in states.items()
-        if account.provider == current.provider
-        and account != current
-        and state.freshness == "now"
-        and state.snapshot is not None
-        and not state.known_exhausted(now)
-    )
-    return eligible if len(eligible) == 1 else ()

@@ -28,12 +28,13 @@ from zeta.accounts import (
     AccountUsage,
     SessionAccountContext,
 )
+from zeta.accounts.availability import AccountDisplay
 from zeta.accounts.exhaustion import (
     SubscriptionLimit,
     classify_subscription_limit,
-    recovery_alternatives,
 )
 from zeta.accounts.home import AccountHome
+from zeta.accounts.status import recovery_alternatives
 from zeta.accounts.usage import (
     UsageSnapshot,
     UsageState,
@@ -186,28 +187,32 @@ def test_limit_marks_account_known_exhausted_until_reset(tmp_path: Path) -> None
     assert not persisted.known_exhausted(NOW + timedelta(hours=1, seconds=1))
 
 
+def _displays(*states: tuple[AccountId, UsageState]) -> list[AccountDisplay]:
+    return [AccountDisplay(account, account.name, usage=state) for account, state in states]
+
+
 def test_offers_switch_only_with_exactly_one_fresh_unexhausted_alternative() -> None:
     a, b, c = AccountId("codex", "a"), AccountId("codex", "b"), AccountId("codex", "c")
-    assert recovery_alternatives(a, {a: _state(100), b: _state(20)}, NOW) == (b,)
-    assert recovery_alternatives(a, {a: _state(100)}, NOW) == ()
+    assert recovery_alternatives(a, _displays((a, _state(100)), (b, _state(20))), NOW) == (b,)
+    assert recovery_alternatives(a, _displays((a, _state(100))), NOW) == ()
     assert (
-        recovery_alternatives(a, {a: _state(100), b: _state(20), c: _state(30)}, NOW)
+        recovery_alternatives(a, _displays((a, _state(100)), (b, _state(20)), (c, _state(30))), NOW)
         == ()
     )
     assert (
         recovery_alternatives(
-            a, {a: _state(100), b: _state(20, age=timedelta(minutes=16))}, NOW
+            a, _displays((a, _state(100)), (b, _state(20, age=timedelta(minutes=16)))), NOW
         )
         == ()
     )
-    assert recovery_alternatives(a, {a: _state(100), b: _state(100)}, NOW) == ()
+    assert recovery_alternatives(a, _displays((a, _state(100)), (b, _state(100))), NOW) == ()
 
 
 def test_switch_never_replays_failed_request() -> None:
     # Recovery returns a selection only; the caller must wait for new user input.
     other = AccountId("codex", "other")
     assert recovery_alternatives(
-        ACCOUNT, {ACCOUNT: _state(100), other: _state(1)}, NOW
+        ACCOUNT, _displays((ACCOUNT, _state(100)), (other, _state(1))), NOW
     ) == (other,)
 
 

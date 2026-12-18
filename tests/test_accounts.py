@@ -1784,6 +1784,45 @@ def test_login_warns_on_same_identity_and_never_prints_identity(
     assert AccountId("anthropic", "default2") in AccountStore(tmp_path).list()
 
 
+@pytest.mark.asyncio
+async def test_tui_login_shows_the_same_identity_warning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import zeta.tui.slash_handlers as tui_slash_handlers
+
+    home = tmp_path / "home"
+    email, workspace = "same.person@example.test", "Same Org"
+    await asyncio.to_thread(
+        named_account_credentials(home, "anthropic", "default").save,
+        OAuthTokens("token-default", "refresh", 9_999_999_999.0, email, workspace),
+    )
+
+    def login(home_arg, provider, label):
+        named_account_credentials(home_arg, provider, label).save(
+            OAuthTokens("token-new", "refresh", 9_999_999_999.0, email, workspace)
+        )
+
+    monkeypatch.setattr(tui_slash_handlers, "login_named_account", login)
+    manager = SessionManager(home)
+    opened = await asyncio.to_thread(manager.create, provider="codex", model="offline", cwd=tmp_path)
+    context = await asyncio.to_thread(SessionAccountContext.load, home, manager, opened.metadata)
+    loop = AgentLoop(FakeBackend([]), opened.store, skill_catalog=SkillCatalog.empty())
+    loop.account_context = context
+    app = TUIApp(loop, provider="codex", model="offline", zeta_home=home)
+    app._presenter.print_unit = lambda _renderable: None
+    try:
+        result = await app._slash_commands.dispatch_async(app, "/accounts login anthropic Work")
+        assert result == (
+            "logged in as anthropic:work\nwarning: anthropic:work signs in to the same provider "
+            "account as anthropic:default; they share one usage limit, so switching between "
+            "them does not help"
+        )
+        assert email not in result and workspace not in result
+    finally:
+        await app.close()
+        opened.store.close()
+
+
 def test_default_set_and_read_back(tmp_path: Path) -> None:
     store = AccountStore(tmp_path)
     personal = AccountId("anthropic", "personal")
