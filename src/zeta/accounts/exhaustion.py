@@ -88,19 +88,36 @@ def _error_object(failure: object) -> Mapping[str, object] | None:
 # Claude subscription windows: five hours and seven days.
 _FIVE_HOURS_MINUTES = 5 * 60
 _SEVEN_DAYS_MINUTES = 7 * 24 * 60
-_EXTRA_USAGE_PREFIX = "Third-party apps now draw from your extra usage"
+# The unified subscription limiter's response headers (Claude Code client source):
+# status `rejected` means a plan window is spent; reset is Unix seconds; the claim
+# names the window (five_hour, seven_day, seven_day_opus, seven_day_sonnet, overage).
+_UNIFIED = "anthropic-ratelimit-unified-"
+_CLAIM_MINUTES = {
+    "five_hour": _FIVE_HOURS_MINUTES,
+    "seven_day": _SEVEN_DAYS_MINUTES,
+    "seven_day_opus": _SEVEN_DAYS_MINUTES,
+    "seven_day_sonnet": _SEVEN_DAYS_MINUTES,
+}
+# Both recorded extra-usage 400s name the spent extra usage and its settings page.
+_EXTRA_USAGE_MARKERS = ("extra usage", "claude.ai/settings/usage")
 
 
 def _anthropic_limit(
     account: AccountId, failure: object, error: Mapping[str, object]
 ) -> SubscriptionLimit | None:
-    """Accept the recorded Anthropic Messages exhaustion responses (F073)."""
+    """Accept the recorded Anthropic Messages exhaustion responses (F073, ZETA-531)."""
 
     from ..providers.completion import MAX_PROVIDER_RETRY_SECONDS
     from ..providers.rate_limit_hold import RATE_LIMIT_PROBE_SECONDS
 
     status = getattr(failure, "status_code", None)
     now = datetime.now(UTC)
+    unified = getattr(failure, "ratelimit_unified", None) or {}
+    if status == 429 and unified.get(_UNIFIED + "status") == "rejected":
+        reset = _unified_reset(unified.get(_UNIFIED + "reset"), now)
+        if reset is not None:
+            claim = unified.get(_UNIFIED + "representative-claim")
+            return SubscriptionLimit(account, reset, _claim_minutes(claim, reset - now))
     if status == 429 and error.get("type") == "rate_limit_error":
         # a Retry-After the turn budget can never wait out means the plan window is spent
         retry_after = getattr(failure, "retry_after", None)
@@ -109,27 +126,42 @@ def _anthropic_limit(
             or retry_after <= MAX_PROVIDER_RETRY_SECONDS
         ):
             return None
-        window = (
-            _FIVE_HOURS_MINUTES
-            if retry_after <= _FIVE_HOURS_MINUTES * 60
-            else _SEVEN_DAYS_MINUTES
-        )
-        return SubscriptionLimit(account, now + timedelta(seconds=retry_after), window)
+        delta = timedelta(seconds=retry_after)
+        return SubscriptionLimit(account, now + delta, _claim_minutes(None, delta))
     message = error.get("message")
     if (
         status == 400
         and error.get("type") == "invalid_request_error"
         and isinstance(message, str)
-        and message.startswith(_EXTRA_USAGE_PREFIX)
+        and all(marker in message.lower() for marker in _EXTRA_USAGE_MARKERS)
     ):
-        # no reset time: hold one bounded probe, the same cap as a long rate-limit hold
-        return SubscriptionLimit(
-            account,
-            now + timedelta(seconds=RATE_LIMIT_PROBE_SECONDS),
-            int(RATE_LIMIT_PROBE_SECONDS // 60),
-            detail=message,
-        )
+        # extra usage has no reset in the body: use the limiter's overage reset when
+        # sent, else hold one bounded probe, the same cap as a long rate-limit hold
+        reset = _unified_reset(unified.get(_UNIFIED + "overage-reset"), now)
+        if reset is None:
+            reset = now + timedelta(seconds=RATE_LIMIT_PROBE_SECONDS)
+        minutes = max(1, int((reset - now).total_seconds() // 60))
+        return SubscriptionLimit(account, reset, minutes, detail=message)
     return None
+
+
+def _unified_reset(value: object, now: datetime) -> datetime | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        reset = datetime.fromtimestamp(float(value), UTC)
+    except (OverflowError, OSError, ValueError):
+        return None
+    return reset if reset > now else None
+
+
+def _claim_minutes(claim: object, remaining: timedelta) -> int:
+    if isinstance(claim, str) and claim in _CLAIM_MINUTES:
+        return _CLAIM_MINUTES[claim]
+    # only the seven-day window can reset more than five hours out
+    if remaining <= timedelta(minutes=_FIVE_HOURS_MINUTES):
+        return _FIVE_HOURS_MINUTES
+    return _SEVEN_DAYS_MINUTES
 
 
 def recovery_alternatives(

@@ -53,12 +53,15 @@ class AnthropicHTTPError(AnthropicBackendError):
         retry_after: float | None = None,
         retryable: bool = False,
         response_body: bytes | None = None,
+        ratelimit_unified: Mapping[str, str] | None = None,
     ) -> None:
         super().__init__(message)
         self.status_code = status_code
         self.retry_after = retry_after
         self.retryable = retryable
         self.response_body = response_body
+        # the subscription limiter's `anthropic-ratelimit-unified-*` headers, lowercased
+        self.ratelimit_unified = dict(ratelimit_unified or {})
 
 
 class AnthropicStreamError(AnthropicBackendError):
@@ -147,6 +150,11 @@ def http_error(
         retry_after=retry_after,
         retryable=kind == "overloaded_error",
         response_body=body,
+        ratelimit_unified={
+            name.lower(): value
+            for name, value in (headers or {}).items()
+            if name.lower().startswith("anthropic-ratelimit-unified-")
+        },
     )
     error.upstream_response = facts
     if account is not None:
