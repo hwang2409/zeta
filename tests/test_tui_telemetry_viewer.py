@@ -371,6 +371,31 @@ async def test_telemetry_below_incarnation_epoch_names_the_advance(tmp_path: Pat
 
 
 @pytest.mark.asyncio
+async def test_telemetry_detail_renders_native_activity_link(tmp_path: Path) -> None:
+    app, home = _make_app(tmp_path)
+    activity = "a" * 32
+    try:
+        db_path = _init_db(home)
+        _seed_op(
+            home, db_path, app.loop.store.session_id, OP_5,
+            facts.Operation(facts.Kind.TOOL, turn_id="turn-1"),
+            facts.LinkFact("tool", "call-1"),
+            facts.LinkFact("activity", activity),
+        )
+        assert await await_or_fail(
+            app._slash_commands.dispatch_async(app, f"/telemetry {OP_5}"), what="activity link",
+        ) == ""
+        # The overlay wraps long facts; join its rows to read each fact whole.
+        screen = "".join(row.strip().strip("│").rstrip() for row in _paint_rows(app, 80, 40))
+        assert (
+            '  links:    #1 tool (+1ns) {"identity":"call-1","kind":"tool"}'
+            f'    #2 activity (+2ns) {{"identity":"{activity}","kind":"activity"}}  other facts:'
+        ) in screen
+    finally:
+        await app.close()
+
+
+@pytest.mark.asyncio
 async def test_telemetry_normal_narrow_scroll_and_continuation(tmp_path: Path) -> None:
     app, home = _make_app(tmp_path)
     db_path = _init_db(home)

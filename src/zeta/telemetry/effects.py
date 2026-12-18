@@ -467,9 +467,8 @@ def _open_effect(home: Path, owner: CaptureOwner, spec: EffectSpec, link: Effect
     except (TypeError, ValueError, AttributeError):
         sender_for(home).count("content_invalid")
         return EffectHandle()
+    # A non-admitted output still sends its refusal receipt when the handle finishes.
     output = AttemptOutput(home, owner, f"effect_{token_hex(12)}", _record(spec, link, spec), None, None, series=series)
-    if not output.admitted:
-        return EffectHandle()
     return EffectHandle(output, spec, link)
 
 
