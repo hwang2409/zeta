@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, NamedTuple
 
+from ...session_incarnation import SIDECAR
 from ...tools._shared._external_identity import identity
 from ..encrypted_stage import FaultCallback, TransformIntegrityError
 from ..owner import (
@@ -1016,6 +1017,27 @@ _MAX_ROWS = 2_000
 _MAX_BLOBS = 256
 
 
+def session_gone(owner: SessionOwner, home: Path) -> bool:
+    """True only on proof: the session path is absent, or its sidecar names another incarnation.
+
+    ``current_owner`` reads every error as absent; the sweep must not delete a live session's content
+    because of a transient error such as descriptor exhaustion.
+    """
+    path = home / "sessions" / owner.source_session_id / SIDECAR
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except (FileNotFoundError, NotADirectoryError):
+        return True
+    except OSError:
+        return False
+    try:
+        return os.read(fd, 34) != f"{owner.source_incarnation_id}\n".encode("ascii")
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+
+
 class Sweep:
     """One resumable pass, with an indexed cursor and at most one transaction per step."""
 
@@ -1055,10 +1077,14 @@ class Sweep:
                 self.owners_done = True
                 break
             try:
-                live = owner_liveness(owner_from_storage_key(*key), self.home) == "live"
+                owner = owner_from_storage_key(*key)
+                state = owner_liveness(owner, self.home)
             except (TypeError, ValueError):
-                live = False
-            if not live:
+                owner, state = None, "invalid"
+            if state == "source_absent" and isinstance(owner, SessionOwner) and not session_gone(owner, self.home):
+                # A transient error (EMFILE, EIO) hid a live session: keep its content and look again next pass.
+                state = "live"
+            if state != "live":
                 self._delete_owner_chunk(connection, key)
                 return False
             self.owner_key = tuple(key)

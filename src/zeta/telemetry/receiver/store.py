@@ -54,6 +54,7 @@ VACUUM_MAX_BYTES = 64 << 20  # the one-time VACUUM of a larger pre-v3 file could
 INGEST_QUEUE_CAPACITY = 64
 GRACEFUL_COMMIT_TIMEOUT_SECONDS = 5.0
 BUSY_TIMEOUT_MS = 5_000
+MAINTENANCE_BACKOFF_SECONDS = 1.0  # after a failed maintenance pass, before the next attempt
 
 _TRACE_UPSERT = """
 INSERT INTO traces (
@@ -581,6 +582,8 @@ class Writer:
         self._last_reclaim_ns: int | None = None
         self._thread = threading.Thread(target=self._run, name="zeta-otel-receiver-writer", daemon=True)
         self._ready = threading.Event(); self._startup_error: BaseException | None = None
+        self._exited = threading.Event()
+        self._maintenance_retry_at = 0.0
         self._step_lock = threading.Lock()
         self._reclaim_wake = threading.Event()
         self._reclaim_pending_blobs: list[str] = []
@@ -640,6 +643,11 @@ class Writer:
             "capacity_warning": snap.capacity_warning,
             "volume_7d": self._volume.projection,
         }
+
+    @property
+    def alive(self) -> bool:
+        """True while the writer thread runs and is not stopping; the receiver is not ready without it."""
+        return self._thread.is_alive() and not self._exited.is_set() and not self._stopping.is_set()
 
     def start(self) -> None:
         """Start the writer thread and block until it has migrated and caught up; call it off the event loop."""
@@ -754,6 +762,7 @@ class Writer:
         except BaseException:
             release()
             raise
+        self._settle_if_exited()
         if not done.wait(timeout=timeout):
             cancelled.set()
             raise TimeoutError("sole writer commit timed out")
@@ -803,6 +812,7 @@ class Writer:
             self._queue.put_control((request, reply, 0))
         except queue.Full:
             raise control.ControlRefused("queue_full") from None
+        self._settle_if_exited()
         if not done.wait(timeout):
             raise TimeoutError("capture control acknowledgement timeout")
         if isinstance(result[0], BaseException):
@@ -820,11 +830,34 @@ class Writer:
             self._record_volume_sample(snap, prune=request.action == "sweep")
 
     def _enqueue(self, item: _Payload, *, wire_bytes: int = 0) -> asyncio.Future:
+        """Queue one payload; raise ``ControlRefused("stopping")`` at once when the writer thread has ended."""
+        if self._exited.is_set() or (self._thread.ident is not None and not self._thread.is_alive()):
+            raise control.ControlRefused("stopping")
         loop = asyncio.get_running_loop(); future = loop.create_future()
         def settle(outcome: object) -> None:
             if future.done(): return
             future.set_exception(outcome) if isinstance(outcome, BaseException) else future.set_result(outcome)
-        self._queue.put_nowait((item, lambda outcome: loop.call_soon_threadsafe(settle, outcome), wire_bytes)); return future
+        self._queue.put_nowait((item, lambda outcome: loop.call_soon_threadsafe(settle, outcome), wire_bytes))
+        self._settle_if_exited()
+        return future
+
+    def _settle_if_exited(self) -> None:
+        # The writer can end between a caller's liveness check and its put; settle what it left behind.
+        if self._exited.is_set():
+            self._refuse_pending()
+
+    def _refuse_pending(self) -> None:
+        """Answer every queued payload with a refusal, so no caller waits on a writer that has ended."""
+        while True:
+            try:
+                item = self._queue.get_nowait()
+            except queue.Empty:
+                return
+            if not item or item is _WAKE:
+                continue
+            payload, reply, _ = item
+            finalized = isinstance(payload, tuple) and len(payload) == 4 and isinstance(payload[0], content.FinalizedObservation)
+            reply(content.ContentRefused("stopping") if finalized else control.ControlRefused("stopping"))
 
     def close(self) -> None:
         self._stopping.set()
@@ -883,6 +916,13 @@ class Writer:
                 break
 
     def _run(self) -> None:
+        try:
+            self._run_writer()
+        finally:
+            self._exited.set()
+            self._refuse_pending()
+
+    def _run_writer(self) -> None:
         self._volume.bind_writer_thread()
         try:
             pre_layout = _probe_layout(self._path)
@@ -916,11 +956,14 @@ class Writer:
         try:
             while True:
                 reclaim_active = self._reclaim_should_continue()
+                backoff = self._maintenance_retry_at - time.monotonic()
                 try:
-                    timeout = (
-                        0 if (self._content_sweep is not None or reclaim_active or self._owner_sweep_requested)
-                        else max(0, self._next_sweep - self._sweep_clock())
-                    )
+                    if backoff > 0:
+                        timeout = backoff
+                    elif self._content_sweep is not None or reclaim_active or self._owner_sweep_requested:
+                        timeout = 0
+                    else:
+                        timeout = max(0, self._next_sweep - self._sweep_clock())
                     item = self._queue.get(timeout=timeout)
                 except queue.Empty:
                     item = ()
@@ -929,10 +972,8 @@ class Writer:
                 if item and item is not _WAKE:
                     rows, reply, _ = item
                     self._dispatch(rows, reply)
-                if not self._stopping.is_set():
-                    self._maintain_content()
-                if not self._stopping.is_set():
-                    self._maintain_capacity()
+                if not self._stopping.is_set() and time.monotonic() >= self._maintenance_retry_at:
+                    self._maintain()
         finally:
             try:
                 self._volume.flush_pending(self._connection)
@@ -1060,6 +1101,25 @@ class Writer:
         except sqlite3.Error:
             log.exception("telemetry volume sample failed")
 
+    def _maintain(self) -> None:
+        """One bounded content and capacity maintenance turn. A failure backs off; it never ends the writer."""
+        try:
+            self._maintain_content()
+            if not self._stopping.is_set():
+                self._maintain_capacity()
+        except Exception:  # the sole writer must outlive disk-full, I/O, and sweep errors
+            log.exception("telemetry maintenance failed; retrying in %.1f s", MAINTENANCE_BACKOFF_SECONDS)
+            self._counts.add(Kind.FACT, Outcome.FAILED, Reason.STORE_FAILED)
+            try:
+                if self._connection.in_transaction:
+                    self._connection.rollback()
+            except sqlite3.Error:
+                log.exception("telemetry maintenance rollback failed")
+            self._content_sweep = None
+            self._next_sweep = min(self._next_sweep, self._sweep_clock() + MAINTENANCE_BACKOFF_SECONDS)
+            self._capacity.mark_reclaim_stalled()
+            self._maintenance_retry_at = time.monotonic() + MAINTENANCE_BACKOFF_SECONDS
+
     def _maintain_content(self) -> None:
         now = self._sweep_clock()
         if self._content_sweep is None:
@@ -1086,8 +1146,8 @@ class Writer:
                             self._content_sweep = None
                             self._clear_owner_purge_if_idle()
                             return
-                    except sqlite3.OperationalError:
-                        # Busy disk or a concurrent read snapshot: try again on a later turn.
+                    except sqlite3.Error:
+                        # Busy or full disk, I/O error, or a concurrent read snapshot: try again on a later turn.
                         self._content_sweep = None
                         self._next_sweep = min(self._next_sweep, self._sweep_clock() + 1)
                         return
@@ -1174,8 +1234,8 @@ class Writer:
             self._update_sql_meta(now_ns, stalled=False)
             return
 
-        # Bounded age expiry and orphan projection cleanup.
-        _, age_rows = self._age_step(now_ns)
+        # Age expiry for one time quantum, then orphan projection cleanup; checkpoint once below.
+        age_rows = self._age_quantum(now_ns)
         _, orphans = self._sweep_orphans()
         if age_rows or orphans:
             self._forget_sweeps()
@@ -1416,6 +1476,20 @@ class Writer:
         """After any deletion, only a pass that starts after it can prove there are no orphans."""
         self._swept.clear()
         self._clean_pass = {table: self._sweep[table] == _SWEEP_START[table] for table in _SWEEP_KEY}
+
+    def _age_quantum(self, now_ns: int) -> int:
+        """Delete expired rows in ``PRUNE_CHUNK`` transactions for at most one writer quantum.
+
+        Each transaction stays small so readers are never starved; the caller checkpoints, vacuums,
+        and samples once at the end, so a large expired backlog converges at deletion speed.
+        """
+        deadline = time.monotonic() + content.WRITER_QUANTUM_SECONDS
+        total = 0
+        while True:
+            _, rows = self._age_step(now_ns)
+            total += rows
+            if not rows or self._stopping.is_set() or time.monotonic() >= deadline:
+                return total
 
     def _age_step(self, now_ns: int) -> tuple[str | None, int]:
         """Delete one chunk from the oldest family with rows past its age."""

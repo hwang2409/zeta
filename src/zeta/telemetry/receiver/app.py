@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import logging
 import math
 import queue
 import time
@@ -22,6 +23,7 @@ from starlette.routing import Route
 from ..health import Kind, Outcome, ProcessHealth, Reason
 from ..spool import CapacityRefused
 from .capacity import SAMPLE_INTERVAL_SECONDS
+from .control import ControlRefused
 from .process import AUTHORITY
 from .projector import MAX_BODY_BYTES, Reject, project_request
 from .store import SCHEMA_VERSION, Writer
@@ -171,6 +173,9 @@ def create_app(
         except queue.Full:
             process_health.counts.add(Kind.SPAN, Outcome.DROPPED, Reason.QUEUE_FULL, len(rows))
             return reject(Reason.QUEUE_FULL, 503, "receiver busy")
+        except ControlRefused:
+            process_health.counts.add(Kind.SPAN, Outcome.DROPPED, Reason.STOPPING, len(rows))
+            return reject(Reason.STOPPING, 503, "receiver writer stopped")
         try:
             await committed
         except CapacityRefused:
@@ -197,6 +202,7 @@ def create_app(
             if capture_health is not None
             else (None if capture is None else capture.health_snapshot)
         )
+        ready = writer.alive
         return JSONResponse({
             "health": {
                 "receiver": process_health.view(depth, queue_byte_high_water=high_water, last_ingest_ns=last_ingest_ns),
@@ -205,7 +211,8 @@ def create_app(
             "schema_version": SCHEMA_VERSION,
             "protocol": "http/protobuf",
             "otlp_url": f"http://{authority}/v1/traces",
-            "ready": True,
+            "ready": ready,
+            "not_ready_reason": None if ready else "writer_stopped",
             "storage": writer.storage_status,
             "capture": capture_snapshot,
             "dropped": {"foreign_home": dropped_foreign_home},
@@ -216,17 +223,22 @@ def create_app(
         nonlocal accepting, capture
         capture = capture_factory(writer) if capture_factory is not None else None
         app.state.capture = capture
+        capture_started = False
         try:
             await asyncio.to_thread(writer.start)
             if capture is not None:
-                await asyncio.to_thread(capture.start)
+                try:
+                    await asyncio.to_thread(capture.start)
+                    capture_started = True
+                except Exception:  # OTLP ingest stays up; capture health shows the failed state
+                    logging.getLogger(__name__).exception("capture server failed to start; serving OTLP only")
             await asyncio.to_thread(writer.start_capacity_timer)
             yield
         finally:
             accepting = False
             await asyncio.to_thread(writer.stop_capacity_timer)
             try:
-                if capture is not None:
+                if capture_started:
                     await asyncio.to_thread(capture.close)
             finally:
                 await asyncio.to_thread(writer.close)
