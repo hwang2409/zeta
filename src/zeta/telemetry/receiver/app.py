@@ -19,10 +19,10 @@ from starlette.requests import ClientDisconnect, Request
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
+from .. import AUTHORITY
 from ..health import Kind, Outcome, ProcessHealth, Reason
 from ..spool import CapacityRefused
 from .capacity import SAMPLE_INTERVAL_SECONDS
-from .process import AUTHORITY
 from .projector import MAX_BODY_BYTES, Reject, project_request
 from .store import SCHEMA_VERSION, Writer
 

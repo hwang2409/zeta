@@ -11,6 +11,14 @@ from typing import Any, Self
 
 from .attributes import GEN_AI_PROVIDER_NAMES
 
+# The built-in receiver's fixed loopback endpoint. It lives here, not in the receiver
+# package, so product modules can compare settings with it without loading the receiver.
+HOST = "127.0.0.1"
+PORT = 4323
+AUTHORITY = f"{HOST}:{PORT}"
+URL = f"http://{AUTHORITY}/"
+OTLP_URL = f"{URL}v1/traces"
+
 
 @dataclass(frozen=True)
 class TelemetryStatus:

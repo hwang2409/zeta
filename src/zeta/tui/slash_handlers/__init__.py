@@ -63,8 +63,8 @@ from ...session_retention import (
     retention_status,
 )
 from ...session_retention.pin import set_retention_pin
+from ...telemetry import OTLP_URL
 from ...telemetry.health import freeze_live, live_view
-from ...telemetry.receiver.process import OTLP_URL
 from ...tools._shared.user_discovery import trust_project_tools
 from .. import theme as _theme
 from ..models import known_models, match_models, validate_model_name

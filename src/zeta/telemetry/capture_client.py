@@ -16,11 +16,16 @@ from enum import IntEnum
 from pathlib import Path
 from typing import Protocol
 
-from .capture_control import CONTROL_FRAME_BYTES, TERMINALS, ControlRefused, Terminal
+from .capture_control import (
+    CONTROL_FRAME_BYTES,
+    KINDS,
+    TERMINALS,
+    ControlRefused,
+    Terminal,
+)
 from .capture_path import capture_address
 from .capture_sender import all_senders, sender_for
 from .owner import CaptureOwner, owner_liveness, owner_storage_key, owner_to_wire
-from .receiver.content import KINDS
 from .spool import CAPTURE_SOCKET_NAME
 
 MAX_CHUNK_BYTES = 65_536

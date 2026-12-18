@@ -22,10 +22,10 @@ from subprocess import DEVNULL, Popen
 from typing import Any
 
 from ...core.process_env import subprocess_env
-from .. import ReceiverState, TelemetryError
+from .. import HOST, OTLP_URL, PORT, ReceiverState, TelemetryError
 from ..health import receiver_health
 from . import process
-from .process import HOST, OTLP_URL, PORT, _home_id
+from .process import _home_id
 
 POLL_SECONDS = 10.0
 STARTUP_SECONDS = 15.0

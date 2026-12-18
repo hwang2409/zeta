@@ -16,13 +16,13 @@ import struct
 import zlib
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
-from typing import NewType
-
-from cryptography.exceptions import InvalidTag
-from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from typing import TYPE_CHECKING, NewType
 
 from .lexical import REDACTED_SECRET
 from .spool import CapacityRefused, SpoolFile, SpoolLedger, pread_exact, read_exact
+
+if TYPE_CHECKING:  # cryptography loads only when a staging or scratch arena opens
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 FORMAT_MAGIC = b"ZEC2"
 FORMAT_VERSION = 2
@@ -184,6 +184,8 @@ class EncryptedCanonicalStage:
         self._staging_id = secrets.token_bytes(16)
         self._nonce_prefix = secrets.token_bytes(4)
         self._key_buf = bytearray(secrets.token_bytes(32))
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
         self._aead: AESGCM | None = AESGCM(bytes(self._key_buf))
 
         self._stage_file: SpoolFile | None = None
@@ -252,6 +254,8 @@ class EncryptedCanonicalStage:
     ) -> tuple[int, bytes]:
         if len(ct) != CIPHERTEXT_RECORD_BYTES:
             raise TransformIntegrityError()
+        from cryptography.exceptions import InvalidTag
+
         try:
             pt = aead.decrypt(self._nonce(counter), ct, aad)
         except InvalidTag:
@@ -407,6 +411,8 @@ class EncryptedCanonicalStage:
         aad = _tx_aad(self._staging_id, self._receiver_generation, owner, counter)
         aead = self._require_writable()
         # Authenticate the route before it may cause a frame to be skipped.
+        from cryptography.exceptions import InvalidTag
+
         try:
             aead.decrypt(self._nonce(TX_ROUTE_COUNTER_BASE + slot), route[_TX_ROUTE.size:], aad)
         except InvalidTag:

@@ -32,9 +32,9 @@ from ..protocol.types import (
 from ..providers.completion import CompletionControl, CompletionRetryBudget, ResetPolicy
 from ..providers.factory import build_backend, load_anthropic_oauth_compat
 from ..runtime.offload import await_joined_offload
+from ..telemetry import OTLP_URL
 from ..telemetry.final_body import logical_call_scope, process_generation
 from ..telemetry.owner import ProxyOwner
-from ..telemetry.receiver.process import OTLP_URL
 from ..telemetry.recorder import ObservationRecorder
 from . import anthropic, request, routing
 from .codex_child import CodexStartupError
