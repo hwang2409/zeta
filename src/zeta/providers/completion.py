@@ -347,16 +347,14 @@ class CompletionRetryBudget:
             "delay": plan.delay,
             "decision": "retried",
         }
-        if not plan.is_rate_limit_hold:
-            self.records.append(record)
-            return
         # a hold can probe for days: its latest probe replaces the reason's one record
-        index = self.hold_record_index.get(plan.reason)
-        if index is None:
-            self.hold_record_index[plan.reason] = len(self.records)
-            self.records.append(record)
-        else:
+        index = self.hold_record_index.get(plan.reason) if plan.is_rate_limit_hold else None
+        if index is not None:
             self.records[index] = record
+            return
+        if plan.is_rate_limit_hold:
+            self.hold_record_index[plan.reason] = len(self.records)
+        self.records.append(record)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1014,7 +1012,8 @@ class CompletionRun(AsyncIterator[StreamEvent]):
         if plan is not None and (selected := self._observe_retry(plan, RetryStage.SELECTED)) is not None:
             selected.finish(OperationOutcome(Kind.MODEL, Result.SUCCESS))
         await self._record_failure_decision(error, will_retry=plan is not None)
-        self._note_hold(plan, error)
+        budget = self._control.budget
+        budget.held = HeldAttempts.after(budget.held, plan, error, time.time())
         if plan is None:
             if self._control.budget.exhausted:
                 self._fact(Decision.RETRY_EXHAUSTED, result=Result.REFUSED, before=self._control.budget.attempts)
@@ -1044,22 +1043,6 @@ class CompletionRun(AsyncIterator[StreamEvent]):
         if plan.is_rate_limit_hold:
             self._rate_limit_state = self._hold_generation()
         return True
-
-    def _note_hold(self, plan: RetryPlan | None, error: object) -> None:
-        """Count a held attempt before its wait, so a stop during the wait still has the record."""
-        budget = self._control.budget
-        if plan is None or not plan.is_rate_limit_hold:
-            budget.held = None
-            return
-        limit = plan.subscription_limit
-        account = None if limit is None else limit.account
-        now = time.time()
-        held = budget.held
-        budget.held = (
-            HeldAttempts(error, plan.reason, account, 1, now, now)
-            if held is None
-            else held.after(error, plan.reason, account, now)
-        )
 
     def _reset_emitted_output(self) -> None:
         if self._emitted:

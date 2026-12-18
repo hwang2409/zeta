@@ -62,11 +62,16 @@ class HeldAttempts:
     first_at: float  # wall-clock seconds
     last_at: float
 
-    def after(self, source: object, reason: str, account: object | None, now: float) -> HeldAttempts:
-        """This episode with one more held attempt, or a new episode for another account or reason."""
-        if reason == self.reason and account == self.account:
-            return HeldAttempts(source, reason, account, self.count + 1, self.first_at, now)
-        return HeldAttempts(source, reason, account, 1, now, now)
+    @staticmethod
+    def after(held: HeldAttempts | None, plan: Any, source: object, now: float) -> HeldAttempts | None:
+        """The episode after one more planned retry: None unless ``plan`` holds; a new one for
+        another account or reason. Counted before the wait, so a stop during it keeps the attempt."""
+        if plan is None or not plan.is_rate_limit_hold:
+            return None
+        account = getattr(plan.subscription_limit, "account", None)
+        if held is not None and held.reason == plan.reason and held.account == account:
+            return HeldAttempts(source, plan.reason, account, held.count + 1, held.first_at, now)
+        return HeldAttempts(source, plan.reason, account, 1, now, now)
 
 
 class ForegroundChildHeld(Exception):
