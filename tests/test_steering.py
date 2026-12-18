@@ -30,6 +30,15 @@ from tests.support.notification_fixtures import (
     seed_completion_once,
 )
 from tests.support.owned import await_or_fail, hang_guard, owned_app
+from tests.test_accounts_exhaustion import _codex_token
+from tests.test_subscription_limit_hold import (
+    PROBE_SECONDS,
+    HeldClock,
+    _Held,
+    first_of,
+    seed_notification,
+    settle,
+)
 from zeta.core.approval import ApprovalDecision, ApprovalPolicy
 from zeta.core.context import BudgetExceeded, ContextAssembler
 from zeta.core.store import ConversationStore
@@ -524,6 +533,133 @@ async def test_failed_notification_wake_schedules_one_timer_without_busy_loop(
     assert app.console.file.getvalue().count("retrying automatically") == 1
     await app._submissions.close()
     await app.loop.close()
+
+
+HELD_REPORT = "notification waits for the account: codex:first reached its subscription limit"
+
+
+async def _held_app(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[_Held, HeldClock, TUIApp]:
+    held = await asyncio.to_thread(_Held, tmp_path)
+    clock = HeldClock(held, monkeypatch)
+    seed_notification(held)
+    app = TUIApp(
+        held.loop,
+        provider="codex",
+        model="offline",
+        console=Console(file=StringIO(), force_terminal=False),
+    )
+    return held, clock, app
+
+
+async def _held_report_first(app: TUIApp, clock: HeldClock) -> None:
+    """Wake the app; the notification must report the held account before any hold is entered."""
+    reported = _watch_system_message(app, "notification waits for the account")
+    # test-contract: seam notification wake has no public completion future
+    app._submissions.wake()
+    # test-contract: seam first_of bounds this wait with a 10 s guard
+    report = asyncio.ensure_future(reported.wait())
+    try:
+        first = await first_of(report, clock.entered)
+    finally:
+        report.cancel()
+    assert first == "end", "a held account must end the notification turn, not hold it"
+
+
+async def _rendered(app: TUIApp, text: str) -> None:
+    async def wait() -> None:
+        while text not in app.console.file.getvalue():
+            # test-contract: latency the TUI has no public render-complete event
+            await asyncio.sleep(PROBE_SECONDS)
+
+    await await_or_fail(wait(), timeout=10, what=f"render {text!r}")
+
+
+async def _close_held_app(app: TUIApp, held: _Held) -> None:
+    try:
+        await await_or_fail(app._submissions.close(), timeout=10, what="close submissions")
+    finally:
+        await await_or_fail(held.close(), timeout=10, what="close held loop")
+
+
+def _delivered(store: ConversationStore) -> int:
+    return sum(message.metadata.get("zeta_event") == "agent_notifications" for message in branch_messages(store))
+
+
+@pytest.mark.asyncio
+async def test_held_account_notification_wake_reports_once_without_retry_timer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    held, _clock, app = await _held_app(tmp_path, monkeypatch)
+    timers, _captured = _capture_notification_timers(monkeypatch)
+    try:
+        await _held_report_first(app, _clock)
+        assert HELD_REPORT in app.console.file.getvalue()
+        assert len(held.requests) == 1
+        assert timers == [], "a held notification must not start the history retry timer"
+        # test-contract: seam notification wake has no public completion future
+        app._submissions.wake()
+        await settle()
+        assert len(held.requests) == 1
+        assert app.console.file.getvalue().count("notification waits for the account") == 1
+    finally:
+        await _close_held_app(app, held)
+
+
+@pytest.mark.asyncio
+async def test_held_account_notification_releases_once_after_reset(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    held, clock, app = await _held_app(tmp_path, monkeypatch)
+    try:
+        await _held_report_first(app, clock)
+        await settle()
+        assert len(held.requests) == 1
+        clock.reset()
+        await held.request_number(2)
+        await _rendered(app, "hello")
+        store = held.opened.store
+        assert store.agent_notifications() == []
+        assert _delivered(store) == 1
+        await settle()
+        assert len(held.requests) == 2
+    finally:
+        await _close_held_app(app, held)
+
+
+@pytest.mark.asyncio
+async def test_user_prompt_runs_while_notification_gated(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    held, clock, app = await _held_app(tmp_path, monkeypatch)
+    try:
+        await _held_report_first(app, clock)
+        app._submit_input("user text while held")
+        await held.request_number(2)
+        assert b"user text while held" in held.requests[1].content
+        await await_or_fail(clock.entered.wait(), timeout=10, what="user turn hold")
+        await _rendered(app, "codex:first subscription limit until")
+    finally:
+        await _close_held_app(app, held)
+
+
+@pytest.mark.asyncio
+async def test_account_switch_releases_gated_notification_in_tui(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    held, clock, app = await _held_app(tmp_path, monkeypatch)
+    try:
+        await _held_report_first(app, clock)
+        await held.switch_to_second()
+        await held.request_number(2)
+        await _rendered(app, "hello")
+        assert held.tokens()[1] == f"Bearer {_codex_token('second')}"
+        store = held.opened.store
+        assert store.agent_notifications() == []
+        assert _delivered(store) == 1
+        await settle()
+        assert len(held.requests) == 2
+    finally:
+        await _close_held_app(app, held)
 
 
 async def _raise_notification_failure(error: BaseException, **_kwargs):
