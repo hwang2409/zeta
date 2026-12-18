@@ -289,7 +289,9 @@ def test_bound_navigation_recurs_and_repaints_only_on_agent_changes(
             lifecycle_reads.append(path)
         return original_read(path)
 
-    monkeypatch.setattr(agent_card.asyncio, "get_running_loop", Loop)
+    monkeypatch.setattr(
+        agent_card, "asyncio", SimpleNamespace(**{**vars(asyncio), "get_running_loop": Loop})
+    )
     # test-contract: seam counts lifecycle reads at the metadata json reader
     monkeypatch.setattr(agent_view_state, "_read_json", record_read)
     navigation.bind_layout(None, None, lambda: invalidations.append(None))
@@ -347,7 +349,9 @@ def test_unbind_navigation_cancels_recurring_refresh(
             callbacks.append(callback)
             return handle
 
-    monkeypatch.setattr(agent_card.asyncio, "get_running_loop", Loop)
+    monkeypatch.setattr(
+        agent_card, "asyncio", SimpleNamespace(**{**vars(asyncio), "get_running_loop": Loop})
+    )
     navigation = AgentNavigation(root)
     navigation.bind_layout(None, None, lambda: invalidations.append(None))
     navigation.unbind_layout()
