@@ -57,7 +57,12 @@ def _result_rows(result: dict) -> dict[str, dict]:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("negotiated", [True, False], ids=["tool_timing_v1", "without"])
-async def test_tool_timing_reaches_live_events_and_history_only_when_negotiated(tmp_path: Path, negotiated: bool) -> None:
+async def test_tool_timing_reaches_live_events_and_history_only_when_negotiated(
+    tmp_path: Path, negotiated: bool, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Both sessions start outside any git checkout, so they resolve the same project scope and
+    # session_history_read does not depend on a git discovery that can time out under load.
+    monkeypatch.chdir(tmp_path)
     target = tmp_path / "note.txt"
     target.write_text("ok")
     backend = FakeBackend([
@@ -86,7 +91,9 @@ async def test_tool_timing_reaches_live_events_and_history_only_when_negotiated(
         history = (await request(reader, writer, 4, "session_history", {"session_id": session_id}))[-1]["result"]
         joined = (await request(reader, writer, 5, "session_history_and_subscribe", {"session_id": session_id}))[-1]["result"]
         await request(reader, writer, 6, "new_session", {"provider": "codex"})
-        read = (await request(reader, writer, 7, "session_history_read", {"session_id": session_id}))[-1]["result"]
+        reply = (await request(reader, writer, 7, "session_history_read", {"session_id": session_id}))[-1]
+        assert "result" in reply, reply
+        read = reply["result"]
         for name, result in (("session_history", history), ("session_history_and_subscribe", joined), ("session_history_read", read)):
             rows = _result_rows(result)
             assert all((key in rows["timed-read"]) is negotiated for key in _TIMING), name
