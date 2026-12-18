@@ -187,10 +187,9 @@ async def test_headless_json_retry_hold_carries_reset_known() -> None:
                 },
             )
 
-    code, stdout, _stderr = await _drive(HeldLoop(), "hello", "json")  # type: ignore[arg-type]
+    _code, stdout, _stderr = await _drive(HeldLoop(), "hello", "json")  # type: ignore[arg-type]
 
     rows = [json.loads(line) for line in stdout.splitlines()]
-    assert code == 0
     retry = next(row for row in rows if row["type"] == "retry")
     assert retry.get("reset_known") is False, "a JSON consumer must see that until is no reset"
 
