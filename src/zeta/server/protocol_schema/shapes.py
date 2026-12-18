@@ -303,7 +303,7 @@ _EVENT_FIELDS: dict[str, tuple[dict[str, object], dict[str, object]]] = {
     "account_limit": ({"data": _object({
         "account": STRING, "resets_at": STRING, "window_minutes": INTEGER, "reset_local": STRING,
         "action": _enum("none", "switch", "accounts"), "alternative": _nullable(STRING),
-    })}, {}),
+    }, {"reset_known": BOOLEAN, "detail": STRING})}, {}),
     "account_state_unknown": (_DATA, {}),
     # every builder sends tool_calls; the agent loop also sends turn and sometimes completion
     "turn_end": ({"data": _object({"tool_calls": INTEGER}, {"turn": INTEGER, "completion": True})}, {}),

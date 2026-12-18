@@ -945,10 +945,14 @@ def render_event(
         )
     if event.type is StreamEventType.ACCOUNT_LIMIT:
         account = event.data.get("account", "account")
-        reset = event.data.get("reset_local", event.data.get("resets_at", "unknown"))
+        if event.data.get("reset_known") is False:
+            detail = event.data.get("detail")
+            reset = "no reset time from the provider" + (f" · {detail}" if detail else "")
+        else:
+            reset = f"resets {event.data.get('reset_local', event.data.get('resets_at', 'unknown'))}"
         action = event.data.get("action")
         suffix = " · enter switches account" if action == "switch" else " · opening /accounts"
-        return Text(f"account limit · {account} · resets {reset}{suffix}", style=theme.WARNING)
+        return Text(f"account limit · {account} · {reset}{suffix}", style=theme.WARNING)
     if event.type is StreamEventType.ACCOUNT_STATE_UNKNOWN:
         return Text(
             "account state unknown · rechecking before provider call · use /accounts if it fails",

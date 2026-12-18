@@ -159,6 +159,7 @@ async def drive_turn(
                     "is_stall",
                     "retry_after",
                     "until",
+                    "reset_known",
                     "provider",
                 ):
                     if key in data:
