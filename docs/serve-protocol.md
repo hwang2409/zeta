@@ -4820,7 +4820,12 @@ error code and message. Provider status and origin remain internal.
   `windows` fields documented in `accounts.md`, plus `model_windows`: per-model
   weekly windows (`seven_day_opus`, `seven_day_sonnet`) with the same window
   fields, or `[]` when the provider reports none. A spent `model_windows` entry
-  does not mark the account exhausted. This request is lock-free and
+  does not mark the account exhausted. A window can also carry
+  `reset_known: false` (never `true`; absent means the reset is the
+  provider's): the provider rejected the account with no reset time (an
+  Anthropic extra-usage rejection with no overage-reset header), so
+  `resets_at` is only the next check time and clients must not present it as
+  a reset. The field is additive and optional. This request is lock-free and
   never calls a provider endpoint.
 - `account_logout`: takes `session_id` and `account` (`provider:name`) and
   requires an idle session. It removes only Zeta's local credentials and catalog

@@ -36,7 +36,10 @@ class SubscriptionLimit:
         snapshot = UsageSnapshot(
             captured_at.astimezone(UTC),
             "provider_error",
-            (UsageWindow("primary", 100.0, self.window_minutes, self.resets_at or self.hold_until),),
+            (UsageWindow(
+                "primary", 100.0, self.window_minutes, self.resets_at or self.hold_until,
+                reset_known=self.resets_at is not None,
+            ),),
         )
         return UsageState(snapshot, "now")
 
