@@ -3709,13 +3709,13 @@ def test_session_publication_source_mirror(tmp_path, monkeypatch, transport_kind
         if transport_kind == 'local':
             source = initialize_storage_home(tmp_path / 'source')
             destination = initialize_storage_home(env.home)
-            transport = LocalTransport(destination)
+            transport = LocalTransport(destination, capture_home=destination)
         else:
             source = initialize_storage_home(env.home)
             destination = initialize_storage_home(tmp_path / 'destination')
             _install_ssh_shim(tmp_path, monkeypatch)
             (source / 'settings.toml').write_text(f'[remotes]\ncloud = "ssh://fixture{destination}"\n')
-            transport = resolve_transport(source, 'cloud')
+            transport = resolve_transport(source, 'cloud', capture_home=source)
         opened = SessionManager(source).create(provider="codex", model="fake", cwd=repo)
         session_id = opened.metadata.session_id
         opened.store.close()
