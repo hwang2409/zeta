@@ -76,6 +76,23 @@ def named_login(
         yield existing or account
 
 
+def same_identity_warning(home: Path, account: AccountId) -> str | None:
+    """Warn, never refuse, when a new login is another name for an existing provider login."""
+    from .availability import same_identity_accounts
+
+    try:
+        matches = same_identity_accounts(AccountStore(account_home(home)), account)
+    except (AccountError, OSError, ValueError):
+        return None  # the login itself succeeded; a failed check only skips the warning
+    if not matches:
+        return None
+    return (
+        f"warning: {account} signs in to the same provider account as "
+        f"{', '.join(map(str, matches))}; they share one usage limit, so switching "
+        "between them does not help"
+    )
+
+
 def login_named_account(
     home: Path,
     provider: str,

@@ -139,6 +139,8 @@ class AccountStore(_AccountRegistry):
         self.accounts = self.home / "accounts"
         self._expected_identity: tuple[int, int] | None = None
         self._refreshes = refreshes if refreshes is not None else _RefreshTasks()
+        # every session and child of a serve or TUI root shares this store, so they share it
+        self.extra_usage_rejections = availability.ExtraUsageRejections()
 
     @contextmanager
     def _home(self) -> Iterator[int]:

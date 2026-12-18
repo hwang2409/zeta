@@ -12,7 +12,16 @@ import pytest
 from tests.support.credentials import named_account_credentials
 from tests.support.fake_backend import PerActorFakeBackend, ScriptedTurn
 from tests.support.owned import await_or_fail
-from tests.test_accounts_exhaustion import _account_context, _codex_token
+from tests.test_accounts_exhaustion import (
+    DUP_EMAIL,
+    DUP_WORKSPACE,
+    _account_context,
+    _codex_token,
+    _identity_home,
+    _pinned,
+    _reject_extra_usage,
+    _seed_fresh,
+)
 from tests.test_rate_limit_hold import _collect
 from zeta.accounts.availability import AccountDisplay
 from zeta.accounts.status import account_status, pick_child_account
@@ -302,3 +311,28 @@ def test_auth_failed_alternative_counts_as_no_headroom() -> None:
     displays = [display("parent"), display("b", error="authentication failed; log in again")]
     assert account_status(displays, _PARENT)["usable_alternatives"] == 0
     assert pick_child_account(_PARENT, displays[1:], now) is None
+
+
+def test_status_and_pick_skip_same_identity_and_rejected_accounts(tmp_path: Path) -> None:
+    # built through the real path: oauth.json identities, usage snapshots, and an extra-usage 400
+    same = (DUP_EMAIL, DUP_WORKSPACE)
+    home, runtime = _identity_home(
+        tmp_path, {"default": same, "default2": same, "other": ("other@example.test", "Other Org")}
+    )
+    for name in ("default", "default2", "other"):
+        _seed_fresh(runtime.store, name, 10.0)
+    held, held_opened = _pinned(home, runtime, tmp_path, "default2")
+    other, other_opened = _pinned(home, runtime, tmp_path, "other")
+    try:
+        _reject_extra_usage(held)
+        _reject_extra_usage(other)
+        # the 5-minute probe snapshot is gone: a plan-window poll says 49%
+        _seed_fresh(runtime.store, "other", 49.0)
+        displays = runtime.store.list_display()
+        current = AccountId("anthropic", "default2")
+        # default shares default2's spent login; other was rejected for extra usage
+        assert account_status(displays, current, held=True)["usable_alternatives"] == 0
+        assert pick_child_account(current, displays, datetime.now(UTC)) is None
+    finally:
+        held_opened.store.close()
+        other_opened.store.close()
