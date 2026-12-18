@@ -125,6 +125,9 @@ DEFS: dict[str, dict[str, object]] = {
             "content_blocks": {"type": "array"},
             "structured_content": True,
             "structured_content_truncated": _nullable(BOOLEAN),
+            # with tool_timing_v1: UTC ISO-8601 dispatch and result times, both or neither
+            "started_at": STRING,
+            "ended_at": STRING,
         },
     ),
     "Message": _object(
@@ -278,7 +281,7 @@ _EVENT_FIELDS: dict[str, tuple[dict[str, object], dict[str, object]]] = {
         {"request_id": STRING, "tool_call": _ref("ToolCall"), "data": OBJECT},
         {"reason": STRING},
     ),
-    "tool_start": ({"tool_call": _nullable(_ref("ToolCall")), "data": OBJECT}, {}),
+    "tool_start": ({"tool_call": _nullable(_ref("ToolCall")), "data": OBJECT}, {"started_at": STRING}),
     "tool_output": ({"tool_call": _nullable(_ref("ToolCall")), "output": STRING, "data": OBJECT}, {}),
     "tool_end": (
         {"tool_call": _nullable(_ref("ToolCall")), "tool_result": _nullable(_ref("ToolResult")), "data": OBJECT},

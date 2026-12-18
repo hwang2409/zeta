@@ -193,6 +193,10 @@ FEATURE_EFFECTS: dict[FeatureDescriptor, str] = {
         'adds `approval_origin: "automatic" | "user"` to live `tool_start` calls and replayed history '
         '`tool_use` calls'
     ),
+    FeatureDescriptor.TOOL_TIMING_V1: (
+        'adds `started_at` to live `tool_start` and `started_at`/`ended_at` to `tool_result` on live '
+        '`tool_end` and history rows (needs an advanced storage epoch)'
+    ),
     FeatureDescriptor.TELEMETRY_READ_V1: (
         'enables the read-only `telemetry_status`, `telemetry_sessions`, `telemetry_trace`, '
         '`telemetry_overview`, `telemetry_models`, `telemetry_tools`, `telemetry_errors`, `telemetry_series`, '

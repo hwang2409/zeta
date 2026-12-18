@@ -28,7 +28,7 @@ async def _hello(home: Path, epoch: int) -> dict[str, object]:
     reader, writer = await open_serve_tcp(server)
     try:
         frames = await request(reader, writer, 1, "hello", {
-            "protocol_version": "1.2", "features": ["idempotent_new_session_v1", "session_tree_budget_v1"],
+            "protocol_version": "1.2", "features": ["tool_timing_v1", "session_tree_budget_v1"],
         })
         return frames[0]["result"]
     finally:
@@ -42,19 +42,15 @@ async def test_serve_hello_names_the_storage_upgrade_on_an_older_home(tmp_path: 
     assert upgrade == {
         "home_epoch": _OLDER,
         "target_epoch": WRITER_EPOCH,
-        "unavailable_features": [
-            "idempotent_new_session_v1",
-            "notification_context_terminal_association_v1",
-            "session_tree_budget_windows_v1",
-        ],
+        "unavailable_features": ["tool_timing_v1"],
         "command": _COMMAND,
     }, "an older home must tell the client what is off and how to advance it"
-    assert "idempotent_new_session_v1" not in older["capabilities"]["features"]
+    assert "tool_timing_v1" not in older["capabilities"]["features"]
     assert any(_COMMAND in notice for notice in older.get("notices", []))
 
     current = await _hello(tmp_path / "current", WRITER_EPOCH)
     assert "storage_upgrade" not in current
-    assert "idempotent_new_session_v1" in current["capabilities"]["features"]
+    assert "tool_timing_v1" in current["capabilities"]["features"]
     assert not any("storage-format advance" in notice for notice in current.get("notices", []))
 
 

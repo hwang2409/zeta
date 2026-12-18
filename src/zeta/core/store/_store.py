@@ -632,6 +632,12 @@ class ConversationStore(
                     NotificationContextRegistry,
                 )
 
+                if (
+                    payload.tool_result is not None
+                    and payload.tool_result.started_at is not None
+                    and not self.tool_timing_enabled
+                ):
+                    raise ValueError("tool timing requires an advanced storage epoch")
                 if STAGED_CONTEXT in payload.metadata:
                     if not feature_enabled(self._storage_lease.observed_epoch, StorageFeature.STAGED_NOTIFICATION_CONTEXT):
                         raise ValueError("notification context claim requires an advanced storage epoch")

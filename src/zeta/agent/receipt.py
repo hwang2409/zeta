@@ -129,6 +129,8 @@ MAX_AGENT_RESULT_BYTES = 10_000
 # text and metadata are empty. Receipt call sites clamp configured tool-output
 # limits to this floor; direct callers are clamped here as a final safeguard.
 MIN_AGENT_RECEIPT_BYTES = 1_000
+# A UTC timestamp as long as every stored tool timing value.
+_TIMING_PLACEHOLDER = "2000-01-01T00:00:00.000000+00:00"
 _TRUNCATION_NOTE = "\n[truncated]"
 # A run that delivers a follow-up after the child's final response joins the
 # report (produced before the follow-up) and the reply (after it) with this
@@ -330,6 +332,9 @@ def _serialized_sizes(
         content_blocks=measured["content"],
         structured_content=measured["structuredContent"],
         is_canceled=measured.get("isCanceled", False),
+        # Reserve room for the tool timing the stored row may carry.
+        started_at=_TIMING_PLACEHOLDER,
+        ended_at=_TIMING_PLACEHOLDER,
     )
     message = Message(
         MessageRole.TOOL_RESULT,
@@ -833,6 +838,7 @@ def finalize_agent_results(
 ) -> list[ToolResult]:
     results: list[ToolResult] = []
     new_results: list[tuple[ToolCall, ToolResult]] = []
+    registry = getattr(owner, "tool_registry", None)
     for call, slot in zip(calls, slots, strict=True):
         result = owner._existing_tool_result(call.id)
         stored_result = result
@@ -940,6 +946,11 @@ def finalize_agent_results(
                     is_error=True,
                     is_canceled=True,
                 )
+        if registry is not None:
+            # Stamp the new result, then drop the start: every call ends here or in nested settle.
+            if stored_result is None:
+                result = registry.stamp_timing(call.id, result)
+            registry.drop_timing(call.id)
         if stored_result is None:
             new_results.append((call, result))
         results.append(result)
