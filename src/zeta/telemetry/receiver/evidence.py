@@ -291,14 +291,17 @@ def _content(db: sqlite3.Connection, owner: SessionOwner, query: ContentQuery, f
             raise ValueError("not a canonical v2 blob")
         # One byte past the limit shows whether the cut falls inside a character.
         window = content.read_v2_slice(db, blob["hash"], total, blob["compressed_bytes"], query.offset, query.limit + 1)
-        end = len(window) if len(window) <= query.limit else _char_boundary(window, query.limit)
-        text = window[:end].decode("utf-8")
     except content._MissingBlobPayload:
         return _chunk(query, "live", item["units"], "missing")
-    except (ValueError, zlib.error):  # hash, size, framing, or decode: never served
+    except (ValueError, zlib.error):  # hash, size, or framing: never served
         return _chunk(query, "live", item["units"], "corrupt")
     if window and window[0] & 0xC0 == 0x80:
         raise InvalidParams("content offset is inside a character")
+    end = len(window) if len(window) <= query.limit else _char_boundary(window, query.limit)
+    try:
+        text = window[:end].decode("utf-8")
+    except UnicodeDecodeError:  # verified bytes that are not UTF-8: the stored unit is not canonical text
+        return _chunk(query, "live", item["units"], "corrupt")
     next_offset = query.offset + end if query.offset + end < total else None
     result = _chunk(query, "live", item["units"], "available", total, text, next_offset)
     if not fits(result):

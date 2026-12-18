@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import os
 import re
 import sqlite3
 import subprocess
@@ -61,6 +62,7 @@ from zeta.telemetry.receiver.evidence import (
 from zeta.telemetry.receiver.paths import database_path
 from zeta.telemetry.recorder import ObservationRecorder
 from zeta.telemetry.viewer import OperationNotFound
+from zeta.telemetry.viewer.evidence import EvidenceNotFound
 
 SESSION = "e" * 32
 BODY = json.dumps({"model": "m", "messages": [{"role": "user", "content": "hello"}]}).encode()
@@ -390,6 +392,13 @@ async def test_child_series_and_reclaim_start(tmp_path):
                 "WHERE o.operation_kind='child' AND d.record_kind='decision' AND d.subtype='accepted'").fetchone()[0]
         _set_floor(env, spawn_start - RECLAIM_FLOOR_MARGIN_NS - 1)
         assert not _read(env, terminal)["reclaim_may_affect"]
+        # A child operation that starts more than the margin after the spawn: its own start cannot bound the
+        # run's content, so a floor between the two starts may still have reclaimed it.
+        late, pid = "7" * 32, os.getpid()
+        _commit(env, late, facts.Anchor("d" * 32, pid, _birth(pid), spawn_start + 3 * RECLAIM_FLOOR_MARGIN_NS, 0),
+                [(0, Operation(Kind.CHILD)), (1, LinkFact("child", run))])
+        _set_floor(env, spawn_start + RECLAIM_FLOOR_MARGIN_NS)
+        assert _read(env, late)["reclaim_may_affect"]
 
 
 
@@ -456,3 +465,201 @@ def test_indexed_items_page_with_an_owner_bound_cursor(tmp_path):
         with pytest.raises(InvalidParams):
             _read(env, terminal, cursor=first["next_cursor"])
 
+
+
+def _content(env, operation_id, relation, series_id, **params):
+    assert drain_capture(hang_guard())
+    chunk = TelemetryEvidenceReader(env.home).content(
+        {"session_id": SESSION, "operation_id": operation_id, "relation": relation, "series_id": series_id, **params},
+        lambda _: True)
+    # T12 (content part): no field but the canonical text is or contains a content digest or address.
+    assert not _DIGEST.search(json.dumps({key: value for key, value in chunk.items() if key != "text"})), chunk
+    return chunk
+
+
+def _paged(env, operation_id, relation, series_id, *, unit=0, limit=1024):
+    """Every slice of one unit, read to the end; each one fits its limit."""
+    texts, offset = [], 0
+    while True:
+        chunk = _content(env, operation_id, relation, series_id, unit=unit, offset=offset, limit=limit)
+        assert (chunk["state"], chunk["representation"], chunk["offset"]) == ("available", "canonical_v2", offset), chunk
+        assert len(chunk["text"].encode()) <= limit
+        texts.append(chunk["text"])
+        if chunk["next_offset"] is None:
+            return "".join(texts).encode(), chunk
+        assert chunk["next_offset"] > offset
+        offset = chunk["next_offset"]
+
+
+def _stored(env, series_id, unit=0):
+    """This session's stored canonical bytes of one series unit, read whole, and its blob key."""
+    with closing(sqlite3.connect(database_path(env.home))) as db:
+        row = db.execute(
+            "SELECT b.hash, b.uncompressed_bytes, b.compressed_bytes FROM output_refs r JOIN content_blobs b "
+            "ON b.hash=r.blob_hash WHERE r.source_session_id=? AND r.group_id=? AND r.ordinal=?",
+            (SESSION, series_id, unit)).fetchone()
+        return content.read_v2_slice(db, *row, 0, row[1]), row[0]
+
+
+def _request_blob(env, attempt):
+    with closing(sqlite3.connect(database_path(env.home))) as db:
+        row = db.execute("SELECT b.hash, b.uncompressed_bytes, b.compressed_bytes FROM content_attempts a "
+                         "JOIN content_blobs b ON b.hash=a.blob_hash WHERE a.source_session_id=? AND a.attempt_id=?",
+                         (SESSION, attempt)).fetchone()
+        return content.read_v2_slice(db, *row, 0, row[1])
+
+
+def test_content_pages_verified_slices_to_the_end(tmp_path):
+    """T13: chunks concatenate to the stored canonical bytes (ASCII and multibyte); integrity is a state."""
+    with _env(tmp_path) as env:
+        recorder = env.session_recorder
+        attempt = "call_slices-a1-000000000001"
+        body = json.dumps({"model": "m", "messages": [{"role": "user", "content": "ascii " * 400}]}).encode()
+        capture = CaptureFacts("POST", "messages", "application/json", "v2", len(body), "session", 0, "c")
+        handle = recorder.begin_final_body(recorder.owner, attempt, BytesBodyRef(body), capture)
+        series = recorder.begin_attempt_output(attempt, capture)
+        operation = recorder.begin_operation(Operation(Kind.ATTEMPT, attempt_ordinal=0))
+        operation.link(LinkFact("attempt", attempt))
+        operation.version(VersionFact(Dimension.ENDPOINT, "messages"))
+        series.observe("text", "é漢🙂" * 700)  # every cut can fall inside a two-, three-, or four-byte character
+        series.digest("text", "a digest record")
+        series.finish("success")
+        operation.finish(OperationOutcome(Kind.ATTEMPT, Result.SUCCESS))
+        settle(env.home, recorder.owner, handle)
+        op = operation.operation_id
+
+        text, last = _paged(env, op, "request", attempt)
+        assert text == _request_blob(env, attempt) and b"ascii ascii" in text
+        assert (last["units"], last["total_bytes"]) == (1, len(text))
+        units = _states(_read(env, op))["output"][2]
+        texts = []
+        for unit in range(units):  # the opening record and each later batch are separate units
+            text, last = _paged(env, op, "output", attempt, unit=unit)
+            assert text == _stored(env, attempt, unit)[0] and last["units"] == units
+            texts.append(text)
+        [text] = [text for text in texts if "é漢🙂".encode() in text]
+        assert len(text) > 4 * 1024  # several 1 KiB slices
+        unit = texts.index(text)
+        stored, blob_key = _stored(env, attempt, unit)
+        # The scan scope is right: the text holds a sha256 by design (a _Digest record); no other field does.
+        assert re.search(r"[0-9a-f]{64}", b"".join(texts).decode())
+        multibyte = text.index("é".encode())
+        with pytest.raises(InvalidParams):  # an offset inside a character
+            _content(env, op, "output", attempt, unit=unit, offset=multibyte + 1)
+        with pytest.raises(InvalidParams):
+            _content(env, op, "output", attempt, unit=unit, offset=len(text) + 1)
+        assert _content(env, op, "output", attempt, unit=unit, offset=len(text))["text"] == ""
+
+        # A corrupted part is never served; a deleted part is missing.
+        with closing(store._connect(database_path(env.home))) as db, db:
+            [(part,)] = db.execute("SELECT content FROM content_v2_payloads WHERE hash=? AND ordinal=0", (blob_key,))
+            db.execute("UPDATE content_v2_payloads SET content=? WHERE hash=? AND ordinal=0",
+                       (bytes([part[0] ^ 1]) + part[1:], blob_key))
+        chunk = _content(env, op, "output", attempt, unit=unit)
+        assert (chunk["state"], chunk["text"], chunk["representation"], chunk["next_offset"]) == ("corrupt", None, None, None)
+        with closing(store._connect(database_path(env.home))) as db, db:
+            db.execute("DELETE FROM content_v2_payloads WHERE hash=?", (blob_key,))
+        chunk = _content(env, op, "output", attempt, unit=unit)
+        assert (chunk["state"], chunk["text"], chunk["total_bytes"]) == ("missing", None, None)
+
+
+def test_content_authorization_refuses_every_unlisted_reference(tmp_path, monkeypatch):
+    """T11: a reference resolves only through the operation's own listing; every refusal is one error."""
+    with _env(tmp_path) as env:
+        attempt = "call_auth-a1-000000000001"
+        stored = _attempt(env, attempt)
+        other_attempt = "call_other-a1-000000000002"
+        other = _attempt(env, other_attempt)
+        with _hold_output_slots(env, "active"):
+            refused = _attempt(env, "call_refused-a1-000000000003")
+        kind = _attempt(env, "call_kind-a1-000000000004")
+        assert drain_capture(hang_guard())
+        with closing(store._connect(database_path(env.home))) as db, db:
+            db.execute("UPDATE output_attempts SET series_kind='native_tool' WHERE group_id='call_kind-a1-000000000004'")
+        # Another owner stores a series with the same attempt id and other content.
+        _make_owner(env.home, "f" * 32)
+        foreign_recorder = ObservationRecorder.capture(env.home, "f" * 32)
+        env.session_recorder, ours = foreign_recorder, env.session_recorder
+        foreign = _attempt(env, attempt, body=json.dumps({"model": "foreign"}).encode())
+        env.session_recorder = ours
+
+        own = _content(env, stored, "request", attempt)
+        assert own["state"] == "available" and "hello" in own["text"] and "foreign" not in own["text"]
+        assert _content(env, stored, "output", attempt)["text"] == _stored(env, attempt)[0].decode()
+        refusals = [
+            (stored, "request", other_attempt, {}),  # another operation's series
+            (other, "output", attempt, {}),
+            (foreign, "request", attempt, {}),  # another owner's operation, same series id
+            ("9" * 32, "request", attempt, {}),  # no such operation
+            (stored, "activity", attempt, {}),  # a relation the operation does not have
+            (stored, "request", attempt, {"unit": 1}),  # unit >= units
+            (stored, "output", attempt, {"unit": 7}),
+            (refused, "output", "call_refused-a1-000000000003", {}),  # receipt only: no unit
+            (kind, "output", "call_kind-a1-000000000004", {}),  # kind_conflict: no content is served
+        ]
+        for operation, relation, series_id, extra in refusals:
+            with pytest.raises(EvidenceNotFound) as caught:
+                _content(env, operation, relation, series_id, **extra)
+            assert (caught.value.operation_id, caught.value.relation, caught.value.series_id) == (
+                operation, relation, series_id)
+        for bad in ({"limit": 1023}, {"limit": 262_145}, {"unit": -1}, {"offset": True}, {"unknown": 1},
+                    {"series_id": "not an id"}, {"relation": "body"}):
+            params = {"session_id": SESSION, "operation_id": stored, "relation": "request", "series_id": attempt, **bad}
+            with pytest.raises(InvalidParams):
+                TelemetryEvidenceReader(env.home).content(params, lambda _: True)
+
+        # Deleted between the owner read and the end of the read: no text.
+        real_slice = content.read_v2_slice
+
+        def delete_mid_read(*args):
+            (env.home / "sessions" / SESSION).rename(env.home / f"gone-{SESSION}")
+            return real_slice(*args)
+
+        # test-contract: seam delete the session while the slice is being read.
+        monkeypatch.setattr(content, "read_v2_slice", delete_mid_read)
+        chunk = _content(env, stored, "request", attempt)
+        assert (chunk["owner_state"], chunk["state"], chunk["text"], chunk["units"]) == ("deleted", "deleted", None, None)
+        monkeypatch.undo()
+        # A replaced incarnation: the old operation's series are not the new owner's.
+        _make_owner(env.home, SESSION)
+        with pytest.raises(EvidenceNotFound):
+            _content(env, stored, "request", attempt)
+
+
+@pytest.mark.asyncio
+async def test_tool_content_is_redacted_and_listed_series_are_readable(tmp_path):
+    """T14: a secret in tool arguments is omitted in the served text; effect and child units read too."""
+    from tests.support.owned import await_or_fail
+    from zeta.core.tool_dispatch import execute_owned_tool
+
+    started = ["warm"]  # one call: the registry releases when it sees the second start
+    release = asyncio.Event()
+    secret = "hunter2-very-secret"
+    with _env(tmp_path) as env:
+        env.recorder = env.session_recorder
+        loop = _effect_tool_loop(env, started, release)
+        await await_or_fail(execute_owned_tool(
+            loop, ToolCall("call-1", "edit", {"file": "f.txt", "password": secret}),
+            lambda value, call_id: ToolResult(call_id, "done")), what="tool call")
+        assert await asyncio.to_thread(drain_capture, hang_guard())
+        with closing(sqlite3.connect(database_path(env.home))) as db:
+            [(tool,)] = db.execute("SELECT operation_id FROM fact_operations WHERE operation_kind='tool'").fetchall()
+        page = await asyncio.to_thread(_read, env, tool)
+        [activity], [effect] = page["primary"], page["items"]
+        text, _ = await asyncio.to_thread(_paged, env, tool, "activity", activity["series_id"])
+        assert secret.encode() not in text and b'"[secret omitted]"' in text and b'"f.txt"' in text
+        effect_text, _ = await asyncio.to_thread(_paged, env, tool, "effect", effect["series_id"])
+        assert effect_text == (await asyncio.to_thread(_stored, env, effect["series_id"]))[0]
+        with pytest.raises(EvidenceNotFound):  # an effect is not the activity relation
+            await asyncio.to_thread(_content, env, tool, "activity", effect["series_id"])
+
+        run = f"{SESSION}:3"
+        await asyncio.to_thread(_acp, env, run)
+        child_terminal(env.session_recorder, run, "completed", 1)
+        terminal = await asyncio.to_thread(_terminal_operation, env, run)
+        for item in (await asyncio.to_thread(_read, env, terminal))["items"]:
+            text, _ = await asyncio.to_thread(_paged, env, terminal, item["relation"], item["series_id"])
+            assert text == (await asyncio.to_thread(_stored, env, item["series_id"]))[0]
+            other = "child_prompt" if item["relation"] == "child_process" else "child_process"
+            with pytest.raises(EvidenceNotFound):  # the same series under the other child relation
+                await asyncio.to_thread(_content, env, terminal, other, item["series_id"])
