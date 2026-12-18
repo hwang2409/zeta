@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Literal, NamedTuple
 
 from ...tools._shared._external_identity import identity
+from ..capture_control import KINDS
 from ..encrypted_stage import FaultCallback, TransformIntegrityError
 from ..owner import (
     CaptureOwner,
@@ -32,12 +33,6 @@ from ..redaction import (
 from ..spool import read_exact
 from ..transform import validate_canonical_v2_bytes
 
-# One discriminated table keeps liveness queries and deletion in one index.
-# Each ordered part/output is its own observation; each may have one payload.
-KINDS = frozenset({
-    "logical_call", "logical_call_part", "provider_attempt", "attempt_output",
-    "tool", "acp", "effect", "decision", "version",
-})
 _KINDS_SQL = ",".join(map(repr, sorted(KINDS)))
 
 # Schema-6 tables (created on fresh DBs before MIGRATION_7 applies v2 columns/tables).

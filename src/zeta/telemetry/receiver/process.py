@@ -16,14 +16,9 @@ from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
 
-from .. import ReceiverState
+from .. import AUTHORITY, HOST, PORT, ReceiverState
 from ..health import receiver_health
 
-HOST = "127.0.0.1"
-PORT = 4323
-AUTHORITY = f"{HOST}:{PORT}"
-URL = f"http://{AUTHORITY}/"
-OTLP_URL = f"{URL}v1/traces"
 HEALTH_TIMEOUT_SECONDS = 1.0
 IDLE_EXIT_SECONDS = 15 * 60  # an auto-started receiver with no ingest and no /health for this long exits
 _HOME_ID = re.compile(r"[0-9a-f]{32}\Z")

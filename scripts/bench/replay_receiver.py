@@ -43,7 +43,7 @@ def launch_tui(receiver_address: tuple[str, int] | None = None) -> None:
     from replay_composer import ComposerReadiness
 
     from zeta.cli.main import main
-    from zeta.telemetry import Telemetry
+    from zeta.telemetry import OTLP_URL, Telemetry
     from zeta.telemetry import runtime as otel_runtime
     from zeta.telemetry.receiver import autostart, process
     from zeta.tui.app import TUIApp
@@ -62,7 +62,7 @@ def launch_tui(receiver_address: tuple[str, int] | None = None) -> None:
 
         def configure_owned(endpoint, receiver=None):
             # Keep the built-in supervisor, home identity and capture semantics.
-            require(endpoint == process.OTLP_URL and receiver is not None, "expected the built-in receiver")
+            require(endpoint == OTLP_URL and receiver is not None, "expected the built-in receiver")
             return configure(url, receiver)
 
         autostart._health = lambda: process.running_health(*receiver_address)

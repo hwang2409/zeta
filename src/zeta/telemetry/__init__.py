@@ -11,6 +11,14 @@ from typing import Any, Self
 
 from .attributes import GEN_AI_PROVIDER_NAMES
 
+# The built-in receiver's fixed loopback endpoint. It lives here, not in the receiver
+# package, so product modules can compare settings with it without loading the receiver.
+HOST = "127.0.0.1"
+PORT = 4323
+AUTHORITY = f"{HOST}:{PORT}"
+URL = f"http://{AUTHORITY}/"
+OTLP_URL = f"{URL}v1/traces"
+
 
 @dataclass(frozen=True)
 class TelemetryStatus:
@@ -129,6 +137,16 @@ class SpanHandle:
 
 # the disabled facade hands out this one handle, so a disabled span allocates nothing.
 _NOOP = SpanHandle()
+
+
+def builtin_capture_home(home: Path) -> Path | None:
+    """Return ``home`` when its settings select the built-in receiver, else None (unreadable settings count as off)."""
+    from ..config.settings import SettingsError, load_settings
+
+    try:
+        return home if load_settings(home=home).settings.otel_endpoint == OTLP_URL else None
+    except (OSError, SettingsError, ValueError):
+        return None
 
 
 class Telemetry:

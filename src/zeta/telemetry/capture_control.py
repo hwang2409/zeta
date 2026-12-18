@@ -23,6 +23,12 @@ TERMINALS = frozenset({
     "redacted_conflict", "source_absent", "source_replaced", "stopping", "transform_integrity_failed",
     "transform_mismatch", "unsupported_format",
 })
+# Observation kinds of the owned-content store. One discriminated table keeps liveness
+# queries and deletion in one index; each ordered part/output is its own observation.
+KINDS = frozenset({
+    "logical_call", "logical_call_part", "provider_attempt", "attempt_output",
+    "tool", "acp", "effect", "decision", "version",
+})
 COUNTERS = (TERMINALS - {"available"}) | {"control_history_lost", "control_outcome_unknown", "facts_open_handle_limit", "facts_record_limit"}
 _IDENTITY = re.compile(r"[0-9a-f]{32}")
 _SAFE_ID = re.compile(r"[a-zA-Z0-9_-]{1,128}")
