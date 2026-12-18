@@ -89,6 +89,7 @@ DETAIL_OP = {"operation_id": 0, "operation_sequence": 0, "operation_kind": 0, "p
              "facts": [DETAIL_FACT]}
 DETAIL_PAGE = {"schema": 0, "session_id": 0, "owner_state": 0, "as_of_sequence": 0, "items": [DETAIL_OP], "next_cursor": 0}
 DETAIL_OPS = ("1" * 32, "2" * 32, "3" * 32, "4" * 32)
+DETAIL_ACTIVITY = "a" * 32
 
 
 def _page(item: object) -> dict[str, Any]:
@@ -800,6 +801,8 @@ async def _session_detail_modes_and_errors(root: Path, monkeypatch: pytest.Monke
     _seed_detail_facts(
         home, owner, DETAIL_OPS[1],
         facts.Operation(facts.Kind.TOOL, parent_id="parent-b", turn_id="turn-b", turn_number=2),
+        facts.LinkFact("tool", "call-2"),
+        facts.LinkFact("activity", DETAIL_ACTIVITY),
     )
 
     server = ZetaServer(home=home, socket_path=short_socket_path(home), ws_port=0, provider="codex")
@@ -833,6 +836,11 @@ async def _session_detail_modes_and_errors(root: Path, monkeypatch: pytest.Monke
         by_parent = (await controller.request("p1", "telemetry_session_detail", {"session_id": ROOT, "parent_operation_id": "parent-b"}))["result"]
         assert [item["operation_id"] for item in by_turn["items"]] == [DETAIL_OPS[0]]
         assert [item["operation_id"] for item in by_parent["items"]] == [DETAIL_OPS[1]]
+        # The native activity link passes through detail as an ordinary link fact.
+        assert [(fact["subtype"], fact["value"]) for fact in by_parent["items"][0]["facts"] if fact["kind"] == "link"] == [
+            ("tool", {"kind": "tool", "identity": "call-2"}),
+            ("activity", {"kind": "activity", "identity": DETAIL_ACTIVITY}),
+        ]
 
         page1 = (await controller.request("pg1", "telemetry_session_detail", {"session_id": ROOT, "limit": 1}))["result"]
         page2 = (await controller.request("pg2", "telemetry_session_detail", {"session_id": ROOT, "limit": 1, "cursor": page1["next_cursor"]}))["result"]

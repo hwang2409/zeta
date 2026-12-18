@@ -317,7 +317,7 @@ class VersionFact:
 
 @dataclass(frozen=True, slots=True)
 class LinkFact:
-    kind: Literal['call', 'attempt', 'predecessor', 'successor', 'tool', 'effect', 'child', 'notification', 'delivery', 'source', 'target']
+    kind: Literal['call', 'attempt', 'predecessor', 'successor', 'tool', 'activity', 'effect', 'child', 'notification', 'delivery', 'source', 'target']
     identity: str
 
 
@@ -550,7 +550,7 @@ def _validate_version(fact: VersionFact) -> None:
 def _validate_link(fact: LinkFact) -> None:
     kind = fact.kind
     key = fact.identity
-    if kind not in ('call', 'attempt', 'predecessor', 'successor', 'tool', 'effect', 'child', 'notification', 'delivery', 'source', 'target'):
+    if kind not in ('call', 'attempt', 'predecessor', 'successor', 'tool', 'activity', 'effect', 'child', 'notification', 'delivery', 'source', 'target'):
         raise ValueError('unknown link')
     token(key, CHILD_RUN_ID if kind == 'child' and isinstance(key, str) and ':' in key else _KEY)
 

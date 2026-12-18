@@ -1206,3 +1206,106 @@ async def test_cross_module_store_transcript_parity_and_cardinality(tmp_path, mo
                 assert child_writes.count("append_child_run_started") == 1
             finally:
                 await loop.close()
+
+
+def _tool_joins(env):
+    """Each stored tool operation's link facts, and every stored series projection."""
+    from zeta.telemetry.attempt_output import drain_capture
+
+    assert drain_capture(hang_guard())
+    with closing(sqlite3.connect(database_path(env.home))) as database:
+        links: dict[str, dict[str, list[str]]] = {}
+        for operation, subtype, identity in database.execute(
+                "SELECT r.operation_id, r.subtype, json_extract(r.scalar_json, '$.identity') FROM fact_records r "
+                "JOIN fact_operations o USING(operation_id) WHERE o.operation_kind='tool' AND r.record_kind='link' "
+                "ORDER BY r.operation_id, r.ordinal"):
+            links.setdefault(operation, {}).setdefault(subtype, []).append(identity)
+        rows = database.execute(
+            "SELECT group_id, series_kind, tool_activity_id, next_ordinal, terminal, incomplete_reason "
+            "FROM output_attempts ORDER BY group_id").fetchall()
+    return links, rows
+
+
+def _effect_tool_loop(env, started, release):
+    from types import SimpleNamespace
+
+    from tests.support.owned import await_or_fail
+    from zeta.telemetry import Telemetry
+
+    class Registry:
+        def is_mcp_tool(self, _name):
+            return False
+
+        async def execute(self, call, **_options):
+            spec = replace(FILE, path=e.NormalizedPath("home", (call.arguments["file"],)))
+            started.append(call.arguments["file"])
+            if len(started) == 2:
+                release.set()
+            await await_or_fail(release.wait(), what="both duplicate calls running")
+            begin_current_effect(spec).finish(e.FileSuccess("success", "durable"))
+            return {"content": [{"type": "text", "text": "done"}]}
+
+    return SimpleNamespace(tool_registry=Registry(), telemetry=Telemetry.disabled(), capture_recorder=env.recorder,
+                           conversation_id="session:1", agent_profile="fixture")
+
+
+@pytest.mark.asyncio
+async def test_duplicate_tool_call_ids_join_by_exact_activity(tmp_path):
+    from tests.support.owned import await_or_fail
+    from zeta.core.tool_dispatch import execute_owned_tool
+    from zeta.protocol.types import ToolResult
+
+    started: list[str] = []
+    release = asyncio.Event()
+    with _capture_env(tmp_path, use_default_socket=True) as env:
+        (env.telemetry_dir / "home-id").write_text("a" * 32 + "\n")  # Operation facts need the home identity.
+        loop = _effect_tool_loop(env, started, release)
+        calls = [asyncio.create_task(execute_owned_tool(loop, ToolCall("same-call", "edit", {"file": name}),
+                                                        lambda value, call_id: ToolResult(call_id, "done")))
+                 for name in ("first.txt", "second.txt")]
+        for task in calls:
+            assert (await await_or_fail(task, what="duplicate call")).content == "done"
+        links, rows = await asyncio.to_thread(_tool_joins, env)
+        assert len(links) == 2
+        assert [found["tool"] for found in links.values()] == [["same-call"], ["same-call"]]
+        activities = [found["activity"] for found in links.values()]
+        assert all(len(ids) == 1 for ids in activities)
+        activities = {ids[0] for ids in activities}
+        assert len(activities) == 2
+        native = {group for group, kind, *_ in rows if kind == "native_tool"}
+        effects = {activity: group for group, kind, activity, *_ in rows if kind == "effect"}
+        assert native == activities == set(effects)
+        assert len([row for row in rows if row[1] == "effect"]) == 2
+        outputs = await asyncio.to_thread(series, env)
+        for activity in activities:
+            # The effect joined to this activity belongs to the call whose arguments the activity holds.
+            arguments = payloads(outputs[activity])[1]
+            opened = payloads(outputs[effects[activity]])[0]
+            assert opened["link"] == {"tool_activity_id": activity, "tool_call_id": "same-call"}
+            assert opened["facts"]["path"]["segments"] == [arguments["file"]]
+
+
+@pytest.mark.asyncio
+async def test_effect_refused_at_admission_leaves_joined_receipt(tmp_path):
+    from zeta.core.tool_dispatch import execute_owned_tool
+    from zeta.protocol.types import ToolResult
+
+    started: list[str] = []
+    release = asyncio.Event()
+    release.set()  # One call: nothing to wait for.
+    with _capture_env(tmp_path, use_default_socket=True) as env:
+        (env.telemetry_dir / "home-id").write_text("a" * 32 + "\n")  # Operation facts need the home identity.
+        loop = _effect_tool_loop(env, started, release)
+        with _hold_output_slots(env, "active"):
+            result = await execute_owned_tool(loop, ToolCall("refused-call", "edit", {"file": "f.txt"}),
+                                              lambda value, call_id: ToolResult(call_id, "done"))
+        assert result.content == "done"
+        links, rows = await asyncio.to_thread(_tool_joins, env)
+        [found] = links.values()
+        [activity] = found["activity"]
+        [native] = [row for row in rows if row[1] == "native_tool"]
+        [effect] = [row for row in rows if row[1] == "effect"]
+        # Both series were refused at the active limit, and each is still stored as a scalar receipt.
+        assert native == (activity, "native_tool", None, 0, "success", "output_active_limit")
+        assert effect[0].startswith("effect_")
+        assert effect[1:] == ("effect", activity, 0, "success", "output_active_limit")

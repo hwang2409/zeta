@@ -191,6 +191,11 @@ def logical_call_scope(
         yield call
 
 
+def attempt_has_output(endpoint_class: str) -> bool:
+    """Whether an attempt of this endpoint class opens an output series; the viewer uses the same rule."""
+    return endpoint_class != "websearch"
+
+
 def observe_final_body(
     body: bytes,
     *,
@@ -229,7 +234,7 @@ def observe_final_body(
         except Exception:
             lease.release()
             raise
-        if endpoint_class != "websearch":
+        if attempt_has_output(endpoint_class):
             output = active.recorder.begin_attempt_output(
                 attempt_id, facts, socket_path=active.socket_path, on_unavailable=on_unavailable,
             )
