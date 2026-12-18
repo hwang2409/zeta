@@ -21,8 +21,9 @@ from tests.test_accounts_exhaustion import _codex_token
 from tests.test_anthropic import SSE, client_for
 from tests.test_anthropic_exhaustion import (
     EXTRA_USAGE_400,
-    FIVE_HOUR_429,
+    FIVE_HOUR,
     OUT_OF_EXTRA_USAGE_400,
+    _unified_429,
 )
 from tests.test_child_hold_wake import _plain, _serve_frames, _usage_limit_reached
 from tests.test_rate_limit_hold import _collect
@@ -426,7 +427,7 @@ async def test_held_child_switches_once_and_finishes_on_the_target(tmp_path: Pat
         recorded = {
             "claude_to_codex": EXTRA_USAGE_400,
             "claude_out_of_extra_usage_to_codex": OUT_OF_EXTRA_USAGE_400,
-            "claude_five_hour_to_codex": FIVE_HOUR_429,
+            "claude_five_hour_to_codex": _unified_429(*FIVE_HOUR),
         }[case]
         child = ChildBackend("claude", OPUS, failures=[_claude_limit(recorded)], block_wait=0)
         target = TargetBackend("codex", "gpt-6.2-sol", tree_ref)

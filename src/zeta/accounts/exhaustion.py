@@ -18,6 +18,13 @@ class SubscriptionLimit:
     window_minutes: int
     # the provider's own recovery hint, shown with the hold when it names the fix
     detail: str | None = None
+    # an earlier probe when the account can recover before the reset (a top-up)
+    probe_at: datetime | None = None
+
+    @property
+    def hold_until(self) -> datetime:
+        """When the hold retries the account; the reset unless a probe comes first."""
+        return self.probe_at or self.resets_at
 
     def usage_state(self, captured_at: datetime) -> UsageState:
         snapshot = UsageSnapshot(
@@ -107,42 +114,71 @@ def _anthropic_limit(
 ) -> SubscriptionLimit | None:
     """Accept the recorded Anthropic Messages exhaustion responses (F073, ZETA-531)."""
 
-    from ..providers.completion import MAX_PROVIDER_RETRY_SECONDS
-    from ..providers.rate_limit_hold import RATE_LIMIT_PROBE_SECONDS
-
-    status = getattr(failure, "status_code", None)
     now = datetime.now(UTC)
     unified = getattr(failure, "ratelimit_unified", None) or {}
-    if status == 429 and unified.get(_UNIFIED + "status") == "rejected":
-        reset = _unified_reset(unified.get(_UNIFIED + "reset"), now)
-        if reset is not None:
-            claim = unified.get(_UNIFIED + "representative-claim")
-            return SubscriptionLimit(account, reset, _claim_minutes(claim, reset - now))
-    if status == 429 and error.get("type") == "rate_limit_error":
-        # a Retry-After the turn budget can never wait out means the plan window is spent
-        retry_after = getattr(failure, "retry_after", None)
-        if (
-            type(retry_after) not in {int, float}
-            or retry_after <= MAX_PROVIDER_RETRY_SECONDS
-        ):
-            return None
-        delta = timedelta(seconds=retry_after)
-        return SubscriptionLimit(account, now + delta, _claim_minutes(None, delta))
+    status = getattr(failure, "status_code", None)
+    if status == 429:
+        return _unified_429(account, unified, now) or _long_retry_after_429(
+            account, failure, error, now
+        )
+    if status == 400:
+        return _extra_usage_400(account, unified, error, now)
+    return None
+
+
+def _unified_429(
+    account: AccountId, unified: Mapping[str, str], now: datetime
+) -> SubscriptionLimit | None:
+    # the limiter's own verdict: a spent plan window with a future reset
+    if unified.get(_UNIFIED + "status") != "rejected":
+        return None
+    reset = _unified_reset(unified.get(_UNIFIED + "reset"), now)
+    if reset is None:
+        return None
+    claim = unified.get(_UNIFIED + "representative-claim")
+    return SubscriptionLimit(account, reset, _claim_minutes(claim, reset - now))
+
+
+def _long_retry_after_429(
+    account: AccountId, failure: object, error: Mapping[str, object], now: datetime
+) -> SubscriptionLimit | None:
+    # a Retry-After the turn budget can never wait out means the plan window is spent
+    from ..providers.completion import MAX_PROVIDER_RETRY_SECONDS
+
+    retry_after = getattr(failure, "retry_after", None)
+    if (
+        error.get("type") != "rate_limit_error"
+        or type(retry_after) not in {int, float}
+        or retry_after <= MAX_PROVIDER_RETRY_SECONDS
+    ):
+        return None
+    delta = timedelta(seconds=retry_after)
+    return SubscriptionLimit(account, now + delta, _claim_minutes(None, delta))
+
+
+def _extra_usage_400(
+    account: AccountId,
+    unified: Mapping[str, str],
+    error: Mapping[str, object],
+    now: datetime,
+) -> SubscriptionLimit | None:
+    from ..providers.rate_limit_hold import RATE_LIMIT_PROBE_SECONDS
+
     message = error.get("message")
     if (
-        status == 400
-        and error.get("type") == "invalid_request_error"
-        and isinstance(message, str)
-        and all(marker in message.lower() for marker in _EXTRA_USAGE_MARKERS)
+        error.get("type") != "invalid_request_error"
+        or not isinstance(message, str)
+        or not all(marker in message.lower() for marker in _EXTRA_USAGE_MARKERS)
     ):
-        # extra usage has no reset in the body: use the limiter's overage reset when
-        # sent, else hold one bounded probe, the same cap as a long rate-limit hold
-        reset = _unified_reset(unified.get(_UNIFIED + "overage-reset"), now)
-        if reset is None:
-            reset = now + timedelta(seconds=RATE_LIMIT_PROBE_SECONDS)
-        minutes = max(1, int((reset - now).total_seconds() // 60))
-        return SubscriptionLimit(account, reset, minutes, detail=message)
-    return None
+        return None
+    # a top-up ends the hold at any time, so probe at the bounded rate-limit probe;
+    # the limiter's overage reset, when sent, is still the reported reset
+    probe = now + timedelta(seconds=RATE_LIMIT_PROBE_SECONDS)
+    reset = _unified_reset(unified.get(_UNIFIED + "overage-reset"), now) or probe
+    minutes = max(1, int((reset - now).total_seconds() // 60))
+    return SubscriptionLimit(
+        account, reset, minutes, detail=message, probe_at=min(probe, reset)
+    )
 
 
 def _unified_reset(value: object, now: datetime) -> datetime | None:
