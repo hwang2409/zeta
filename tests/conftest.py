@@ -186,6 +186,28 @@ def _update_fd_owners(after: dict[int, str], nodeid: str) -> None:
             _FD_OWNERS[descriptor] = (description, nodeid)
 
 
+_GET_RUNNING_LOOP = asyncio.get_running_loop
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_runtest_call(item: pytest.Item):
+    """Fail a test that replaced the process-wide `asyncio.get_running_loop`.
+
+    Modules imported while it is replaced bind the fake for the whole worker:
+    prompt_toolkit imports `input.vt100` (`from asyncio import get_running_loop`)
+    on first use, and every later TUI input then attaches to the fake loop and
+    never reads a key (ZETA-527).
+    """
+    result = yield
+    if asyncio.get_running_loop is not _GET_RUNNING_LOOP:
+        raise AssertionError(
+            f"{item.nodeid} replaced asyncio.get_running_loop process-wide; patch the module"
+            " under test instead: monkeypatch.setattr(module, 'asyncio',"
+            " SimpleNamespace(**{**vars(asyncio), 'get_running_loop': fake}))"
+        )
+    return result
+
+
 @pytest.hookimpl(hookwrapper=True, tryfirst=True)
 def pytest_runtest_protocol(item: pytest.Item, nextitem: pytest.Item | None):
     """Report retained fds and stop workers before they approach FD_SETSIZE."""
