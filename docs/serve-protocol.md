@@ -1439,7 +1439,11 @@ integer Unix nanoseconds; ids are lowercase hex strings; absent values are
 {"enabled":true,"receiver":"ready","receiver_version":null,"endpoint":"builtin","last_export":null,"last_export_ns":null,"raw_days":14,"rollup_days":90,"max_bytes":1073741824,"used_bytes":0,"oldest_raw_ns":null,"oldest_rollup_ns":null,"over_cap":false,"volume_7d":null,"health":{"receiver":null,"exporter":null,"storage":null,"capture":null}}
 ```
 
-- `enabled`: `[otel].endpoint` is configured and the database exists.
+- `enabled`: `[otel].endpoint` is configured and the database exists. It is
+  also `false`, with no stored part (`oldest_raw_ns` and `oldest_rollup_ns`
+  `null`), while `receiver_version.state` is not `compatible` and the database
+  schema differs from the one this zeta reads: the receiver of the other
+  protocol owns that database, and `receiver_version.action` says what fixes it.
 - `receiver`: when this serve process uses the built-in endpoint, its
   supervisor's latest state: `starting` while it launches a receiver, `ready`
   when the receiver on `127.0.0.1:4323` reports this home's id, `stopped`
@@ -1693,7 +1697,9 @@ Errors:
   `{"code":-32005,"message":"state unavailable","data":{"code":"telemetry_off","retryable":true}}`
 - a database file whose `user_version` or `viewer_meta.schema_version` is not
   5, the one this zeta reads (including a schema-1, schema-2, schema-3, or schema-4 file
-  the receiver has not migrated yet, or a missing `viewer_meta` table), any method:
+  the receiver has not migrated yet, or a missing `viewer_meta` table), any method
+  (`telemetry_status` and `telemetry_overview` answer instead while
+  `receiver_version.state` is not `compatible`; see `enabled`):
   `{"code":-32000,"message":"telemetry schema is unsupported","data":{"code":"telemetry_schema_mismatch"}}`
 - one span alone larger than the frame: `{"code":-32007,"message":"result exceeds frame limit","data":{"code":"result_too_large"}}`
 
@@ -1755,6 +1761,8 @@ Params: `{"start_ns":null,"end_ns":null,"bucket":"hour","limit":200,"cursor":nul
 buckets ordered by `start_ns`; every page repeats `status`, `totals`, and the
 counts. At most 2,208 points come back over all pages. `active_models` and
 `active_tools` count distinct model and tool keys with calls in the range.
+When `status` has no stored part because of a receiver version mismatch (see
+`enabled`), `totals` and the counts are 0 and `series` is empty.
 
 #### `telemetry_models` and `telemetry_tools`
 

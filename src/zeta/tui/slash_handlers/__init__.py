@@ -9,7 +9,6 @@ from __future__ import annotations
 import asyncio
 import functools
 import inspect
-import sys
 import time
 from collections.abc import Awaitable, Callable
 from typing import Any
@@ -73,38 +72,11 @@ from ..render import render_event
 from .accounts_picker import AccountsPicker
 from .model_picker import ModelPicker
 from .permissions import publish_permissions
-from .telemetry_panel import TelemetryPanelMixin
+from .telemetry_panel import TelemetryPanelMixin, version_notes
 
 
 def _validate_model_name(provider: str, model: str) -> None:
     validate_model_name(provider, model)
-
-
-_VERSION_ACTIONS = {
-    "stop_receiver": "captures are not recorded; stop `zeta otel receiver` and a zeta session restarts it from the installed build",
-    "wait_idle": "captures are not recorded; replaces it when older sessions are idle",
-    "restart_session": "captures from this session are not recorded; restart this session",
-}
-
-
-def _version_notes(version: dict[str, Any] | None) -> list[str]:
-    """What the operator must do about a receiver of another protocol and stale producers."""
-    if version is None:
-        return []
-    notes = []
-    theirs = version["receiver_protocol"]
-    if version["state"] not in ("compatible", "replacing"):
-        notes.append(_VERSION_ACTIONS[version["action"]] if not version["relaunched"] else (
-            f"the receiver this process launched ({sys.executable}) still speaks protocol {theirs}; restart this session"
-        ))
-    for producer in version["stale_producers"]:
-        notes.append(
-            f"at least {producer['unsent']} captures not recorded by {producer['kind']} pid {producer['pid']} "
-            f"(protocol {producer['producer_protocol']}); restart it"
-        )
-    if version["stale_producers_omitted"]:
-        notes.append(f"{version['stale_producers_omitted']} more stale producers")
-    return notes
 
 
 class SlashHandlerMixin(TelemetryPanelMixin):
@@ -244,7 +216,7 @@ class SlashHandlerMixin(TelemetryPanelMixin):
                 state = f"{receiver.state} (replacing receiver protocol {theirs})"
             else:
                 state = f"{receiver.state} ({receiver.error}: receiver protocol {theirs}, this build {ours})"
-        notes = _version_notes(version)
+        notes = version_notes(version)
         lost = (receiver.capture or {}).get("receiver_down_unrecorded_attempts")
         # An upper bound: the receiver that restarted counted what its predecessor left behind.
         if lost:
