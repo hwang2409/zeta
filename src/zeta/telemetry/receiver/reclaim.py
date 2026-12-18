@@ -11,7 +11,8 @@ import stat
 from contextlib import closing
 from pathlib import Path
 
-from .paths import MAX_BYTES, SQLITE_FILE_SUFFIXES, database_path, database_size
+from .capacity import measure_retained_files
+from .paths import MAX_BYTES, SQLITE_FILE_SUFFIXES, database_path
 from .process import open_receiver_lock
 from .store import SCHEMA_VERSION
 
@@ -26,7 +27,7 @@ def _check_files(path: Path) -> None:
     # Never follow telemetry-directory or database aliases, or operate on linked SQLite sidecars.
     if not stat.S_ISDIR(path.parent.lstat().st_mode):
         raise _Refused("telemetry directory is not a real directory")
-    for suffix in (*SQLITE_FILE_SUFFIXES, "-journal"):
+    for suffix in SQLITE_FILE_SUFFIXES:
         file = path.with_name(path.name + suffix)
         try:
             info = file.lstat()
@@ -95,10 +96,10 @@ def run_reclaim(home: Path) -> int:
             except BlockingIOError:
                 raise _Refused("stop the receiver or other reclaim process before retrying") from None
             _check_files(path)
-            before = database_size(path)
-            _preflight(path.parent, before.total)
+            before = measure_retained_files(path, require_db=True)
+            _preflight(path.parent, before.used_bytes)
             _vacuum(path)
-            after = database_size(path)
+            after = measure_retained_files(path, require_db=True)
         finally:
             os.close(lock)
     except (FileNotFoundError, _Refused) as exc:
@@ -107,12 +108,12 @@ def run_reclaim(home: Path) -> int:
     except (OSError, sqlite3.Error, RuntimeError, KeyboardInterrupt) as exc:
         print(json.dumps({"status": "failed", "error": str(exc) or "interrupted"}))
         return 1
-    within_cap = after.total <= MAX_BYTES
+    within_cap = after.used_bytes <= MAX_BYTES
     print(json.dumps({
         "status": "reclaimed" if within_cap else "still_over_cap",
         "max_bytes": MAX_BYTES,
-        "bytes_before": before.total,
-        "bytes_after": after.total,
-        **after._asdict(),
+        "bytes_before": before.used_bytes,
+        "bytes_after": after.used_bytes,
+        **after.as_file_dict(),
     }))
     return 0 if within_cap else 1

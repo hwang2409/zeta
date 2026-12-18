@@ -248,7 +248,13 @@ async def run_handler_with_abort(
     def request_cancel() -> None:
         nonlocal deadline
         if deadline is None:
+            from ..telemetry.fact_versions import decision
+            from ..telemetry.facts import Decision, Kind, LinkFact, Result
+            from ..telemetry.final_body import current_tool_recorder
+
             handler_task.cancel()
+            decision(current_tool_recorder(), Kind.TOOL, Decision.CANCEL, result=Result.CANCELLED,
+                     link=LinkFact('tool', tool_call_id))
             deadline = clock.time() + HANDLER_CANCEL_DRAIN_SECONDS
 
     async def cancel_on_signal() -> None:

@@ -31,6 +31,7 @@ from ..oauth import (
     classify_oauth_refresh_failure,
     raise_if_unreadable,
 )
+from ..telemetry.final_body import observe_final_body
 from .anthropic_errors import (
     AnthropicAuthError,
     AnthropicBackendError,
@@ -54,6 +55,7 @@ from .completion import (
 from .must_complete_close import task_is_cancelling
 from .stream_diagnostics import Cause, StreamDiagnostics
 from .stream_errors import decode_stream_error
+from ..telemetry.attempt_output import AttemptOutput
 from .transport import (
     HTTPClientLease,
     SSEEventAccumulator,
@@ -616,6 +618,7 @@ class AnthropicBackend(CompletionBackend):
         stream_context = None
         entered = False
         completed = False
+        observation: AttemptOutput | None = None
         status = None
         primary_exception: BaseException | None = None
         try:
@@ -661,12 +664,19 @@ class AnthropicBackend(CompletionBackend):
                 **({"x-app": "cli"} if oauth_compat else {}),
                 **self.token_store.auth_headers(token),
             }
+            body = serialize_request_payload(payload)
             stream_started_at = time.monotonic()
+            observation = observe_final_body(
+                body,
+                endpoint_class="probe" if probe else "messages",
+                serializer_version="anthropic-messages-v1",
+                adapter="anthropic-messages", provider=self.provider, model=self.model,
+            )
             stream_context = client.stream(
                 "POST",
                 self.base_url,
                 headers=headers,
-                content=serialize_request_payload(payload),
+                content=body,
             )
             response = await stream_context.__aenter__()
             entered = True
@@ -683,6 +693,7 @@ class AnthropicBackend(CompletionBackend):
                 async for event in _decode_response(
                     response,
                     diagnostics_path=self.diagnostics_path,
+                    observation=observation,
                     model=self.model,
                     stream_started_at=stream_started_at,
                     messages_events=self._registered_account_only,
@@ -690,6 +701,8 @@ class AnthropicBackend(CompletionBackend):
                     completed = is_completion_sentinel(event)
                     if self._registered_account_only and event.type is StreamEventType.MESSAGE_END:
                         event = replace(event, upstream_response=UpstreamResponse(status))
+                    if observation is not None:
+                        observation.event(event)
                     yield event
             except AnthropicBackendError as exc:
                 primary_exception = exc
@@ -709,16 +722,23 @@ class AnthropicBackend(CompletionBackend):
         except BaseException as exc:
             primary_exception = exc
         finally:
-            primary_exception = await cleanup_transport(
-                stream_context=stream_context,
-                entered=entered,
-                client=client,
-                owns_client=False,
-                primary_exception=primary_exception,
-                http_error_type=AnthropicHTTPError,
-                diagnostics_path=self.diagnostics_path,
-                provider="claude",
-            )
+            try:
+                primary_exception = await cleanup_transport(
+                    stream_context=stream_context,
+                    entered=entered,
+                    client=client,
+                    owns_client=False,
+                    primary_exception=primary_exception,
+                    http_error_type=AnthropicHTTPError,
+                    diagnostics_path=self.diagnostics_path,
+                    provider="claude",
+                )
+            except BaseException as exc:
+                primary_exception = exc
+                raise
+            finally:
+                if observation is not None:
+                    observation.finish_provider(primary_exception, completed=completed)
             if primary_exception is not None:
                 if status is not None and isinstance(primary_exception, Exception):
                     facts = response_from_error(primary_exception)
@@ -749,11 +769,12 @@ async def _decode_response(
     response: httpx.Response,
     *,
     diagnostics_path: Path | None = None,
+    observation: AttemptOutput | None = None,
     model: str | None = None,
     stream_started_at: float | None = None,
     messages_events: bool = False,
 ) -> AsyncIterator[StreamEvent]:
-    decoder = SSEEventAccumulator("Anthropic", AnthropicStreamError)
+    decoder = SSEEventAccumulator("Anthropic", AnthropicStreamError, observation)
     blocks: dict[int, _BlockState] = {}
     active_blocks: set[int] = set()
     stopped_blocks: set[int] = set()
@@ -888,6 +909,14 @@ async def _decode_response(
                 return None, None
             return salvage(type(exc)), exc
 
+    def translate(record: tuple[str, dict[str, Any]]) -> tuple[StreamEvent | None, AnthropicStreamError | None]:
+        try:
+            return process_provider_error(record)
+        except AnthropicStreamError:
+            if observation is not None:
+                observation.observe("rejected", {"event": record[0], "payload": record[1]})
+            raise
+
     try:
         async for line in sse_lines(response):
             bytes_received += len(line.encode()) + 1
@@ -898,7 +927,7 @@ async def _decode_response(
             progress.observe(record)
             sse_events_received += 1
             last_event_at = time.monotonic()
-            translated, provider_error = process_provider_error(record)
+            translated, provider_error = translate(record)
             if translated is None:
                 continue
             if translated.type is StreamEventType.MESSAGE_END:
@@ -915,13 +944,13 @@ async def _decode_response(
             "Anthropic stream disconnected before message completion"
         ) from exc
 
-    record = decoder.finish()
+    record = decoder.finish(eof=True)
     if record is not None:
         report_provider_record(record[1].get("type", record[0]))
         progress.observe(record)
         sse_events_received += 1
         last_event_at = time.monotonic()
-        translated, provider_error = process_provider_error(record)
+        translated, provider_error = translate(record)
         if translated is not None:
             if translated.type is StreamEventType.MESSAGE_END:
                 translated = with_message_facts(translated)

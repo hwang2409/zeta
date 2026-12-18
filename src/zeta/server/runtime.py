@@ -686,6 +686,7 @@ class ServerRuntime:
             project_features_enabled=registry is not None,
             registry=self.manager.project_registry_state,
             project_projection=projection,
+            capture_home=self.telemetry.capture_home() if self.telemetry is not None else None,
         )
         return config, resumed_prompt, discovery
 

@@ -89,12 +89,14 @@ from ...providers.completion import (
     CompletionRun,
     ProviderAccountSwitched,
     ResetPolicy,
+    commit_assistant,
 )
 from ...providers.must_complete_close import DeadlineClock, MonotonicDeadlineClock
 from ...runtime.tool_setup import select_tool_registry
 from ...skills import SkillCatalog
 from ...skills.agent_catalog import AgentCatalog
 from ...telemetry import Telemetry
+from ...telemetry.recorder import ObservationRecorder
 from ...tools import ToolHandler, ToolRegistry, ToolStreamPublisher
 from ...tools._shared.process import TaskExitInput
 from ...tools.agent import AgentModelPolicy, agent_model_policy
@@ -115,6 +117,7 @@ from ._completion import (
     subscription_limit_failure,
     task_is_cancelling,
 )
+from ._context_services import ContextServicesMixin
 from ._store_writes import StoreWriteMixin
 from .backend_owners import BackendOwnerMixin
 from .empty_turn import (
@@ -152,6 +155,7 @@ TaskResult = TypeVar("TaskResult")
 
 class AgentLoop(
     BackendOwnerMixin,
+    ContextServicesMixin,
     TurnPersistenceMixin,
     ChildResultPayloadMixin,
     PlanModeRuntimeMixin,
@@ -203,6 +207,7 @@ class AgentLoop(
         configured_model: str | None = None,
         child_turn_control: ChildTurnControl | None = None,
         telemetry: Telemetry | None = None,
+        capture_recorder: ObservationRecorder | None = None,
         pre_dispatch_clock: DeadlineClock | None = None,
     ) -> None:
         if type(max_agent_depth) is not int or not (
@@ -220,8 +225,6 @@ class AgentLoop(
         self._pre_dispatch_clock = pre_dispatch_clock or MonotonicDeadlineClock()
         self._set_pre_dispatch_step: Callable[[str], None] = lambda _step: None
         self._report_pre_dispatch_stall: Callable[[str, str], None] = lambda _step, _error: None
-        # the process owner's telemetry (TUI app or zeta serve); disabled is a no-op
-        self.telemetry = telemetry or Telemetry.disabled()
         # span identity: the child runner sets the profile name and background flag
         self.agent_profile = "zeta"
         self.agent_background = False
@@ -342,14 +345,13 @@ class AgentLoop(
             on_completion_success=on_completion_success,
             usage_sink=usage_sink,
         )
+        self._configure_context_services(telemetry, capture_recorder)
         self._viewed_delivery_binding: DeliveryPolicyBinding | None = None
         self.session_tree_budget_snapshot: BudgetSnapshot | BudgetWindowSnapshot | None = None
         self._budget_home = budget_home
         self._budget_startup = asyncio.Lock() if budget_home is not None else None
         self.context_assembler.request_admission.source_session_id = self.conversation_id
         self.context_assembler.request_admission.tree_budget = session_tree_budget
-        self.context_assembler.telemetry = self.telemetry
-        self.context_assembler.notification_lifecycle = lambda full: self._background_owner.pending_for_view(self.store, full)
         self._initialize_step_delivery(store)
         self._configure_live_config(
             skill_catalog=self.tool_registry.skill_catalog,
@@ -1264,9 +1266,7 @@ class AgentLoop(
                 if isinstance(block, ToolUseContent)
             ]
             _validate_unique_tool_call_ids(calls)
-            assistant_message, calls, preparation_errors = (
-                await self.tool_registry.prepare_tool_calls(assistant_message)
-            )
+            assistant_message, calls, preparation_errors = await self.tool_registry.prepare_tool_calls(assistant_message)
             approval_requests: list[ApprovalAuditRequest] = []
             try:
                 for tool_call in calls:
@@ -1275,7 +1275,7 @@ class AgentLoop(
                     request = await self.tool_registry.prepare_approval(tool_call)
                     if request is not None:
                         approval_requests.append(request.audit_record())
-                await self._append_turn_message_with_approvals(
+                assistant_entry = await self._append_turn_message_with_approvals(
                     durable_message(assistant_message),
                     approval_requests,
                 )
@@ -1283,7 +1283,7 @@ class AgentLoop(
                 for tool_call in calls:
                     self.tool_registry.discard_prepared_approval(tool_call.id)
                 raise
-            completion.commit()
+            commit_assistant(completion, assistant_entry, self.agent_instance_id)
             if not calls and task_is_cancelling():
                 # The append deferred this cancel until the row was durable.
                 raise asyncio.CancelledError

@@ -174,9 +174,9 @@ the older epoch keeps stored features off, the result also has
 `storage_upgrade`:
 
 ```json
-{"home_epoch": 17, "target_epoch": 18,
+{"home_epoch": 17, "target_epoch": 19,
  "unavailable_features": ["tool_timing_v1"],
- "command": "zeta storage-format advance --expected-epoch 17 --target-epoch 18"}
+ "command": "zeta storage-format advance --expected-epoch 17 --target-epoch 19"}
 ```
 
 `home_epoch` is the epoch the server observed when it opened the home and
@@ -584,6 +584,7 @@ ordinary request on the same connection runs (see "ordering and lifecycle rules"
 | `telemetry_errors` | `1.0` | `telemetry_read_v1` | `read` | no |
 | `telemetry_series` | `1.0` | `telemetry_read_v1` | `read` | no |
 | `telemetry_agent_tree` | `1.0` | `telemetry_read_v1` | `read` | no |
+| `telemetry_session_detail` | `1.0` | `telemetry_read_v1` | `read` | no |
 | `home_settings_get` | `1.0` | `home_settings_v1` | `read` | no |
 | `home_settings_update` | `1.0` | `home_settings_v1` | `controller_write` | no |
 | `agent_run_catalog` | `1.0` | `agent_run_catalog_v1` | `read` | no |
@@ -1433,7 +1434,7 @@ integer Unix nanoseconds; ids are lowercase hex strings; absent values are
 `telemetry_status` takes `{}` and returns:
 
 ```json
-{"enabled":true,"receiver":"ready","endpoint":"builtin","last_export":null,"last_export_ns":null,"raw_days":14,"rollup_days":90,"max_bytes":1073741824,"used_bytes":0,"oldest_raw_ns":null,"oldest_rollup_ns":null,"over_cap":false,"health":{"receiver":null,"exporter":null,"storage":null}}
+{"enabled":true,"receiver":"ready","endpoint":"builtin","last_export":null,"last_export_ns":null,"raw_days":14,"rollup_days":90,"max_bytes":1073741824,"used_bytes":0,"oldest_raw_ns":null,"oldest_rollup_ns":null,"over_cap":false,"volume_7d":null,"health":{"receiver":null,"exporter":null,"storage":null,"capture":null}}
 ```
 
 - `enabled`: `[otel].endpoint` is configured and the database exists.
@@ -1447,12 +1448,21 @@ integer Unix nanoseconds; ids are lowercase hex strings; absent values are
   `external` for another configured endpoint, or `null`.
 - `last_export`: `ok` or `error` for this serve process's latest export
   batch, and `last_export_ns` when it finished; both `null` before the first.
-- `used_bytes`: the database file plus its `-wal` and `-shm` files.
+- `used_bytes`: complete inode-deduplicated retained bytes across the database,
+  `-wal`, `-shm`, `-journal`, and capture spools (or `null` when measurement
+  failed).
 - `oldest_raw_ns`: the earliest stored span start, or `null`.
 - `oldest_rollup_ns`: the start of the earliest stored rollup hour, or `null`.
-- `over_cap`: `used_bytes` is above `max_bytes`. The receiver still accepts
-  spans; cap-driven pruning removes only raw spans. Rollups and dedup
-  fingerprints still expire by age.
+- `over_cap`: `used_bytes` is above `max_bytes`, measurement failed, or the
+  receiver is in a capacity refusal episode. New raw/content work is refused
+  with `capacity_refused` while bounded reclaim and checkpoint reduce usage
+  strictly below `low_water_bytes`. Rollups and dedup fingerprints still expire
+  by age.
+- `volume_7d`: bounded cached seven-day content volume and global retained-size
+  projection (`telemetry_volume_7d` or `null` when unavailable or reading from
+  an older receiver). Equal to `health.storage.volume_7d` when `health.storage`
+  is present; never computed by querying SQLite or the filesystem on serve or
+  TUI event loops. `telemetry_session_detail` never carries `volume_7d`.
 
 A missing database is not an error here: a home without telemetry returns
 `enabled:false`, `receiver:"stopped"`, and `used_bytes:0`.
@@ -1481,7 +1491,8 @@ stats. An external collector does not expose its own health through zeta.
   `dropped`, and `failed`. Reasons are closed enums in the schema: `ok`,
   `invalid_host`, `invalid_origin`, `media_type`, `encoding`, `oversize`,
   `stopping`, `invalid_batch`, `queue_full`, `foreign_home`, `expired`,
-  `receiver_unavailable`, `export_failed`, `store_failed`, `disconnected`.
+  `receiver_unavailable`, `export_failed`, `store_failed`, `disconnected`,
+  `capacity_refused`.
   Counts are in-memory since the receiver/exporter started. A request
   row and a span row are different stages, not additive totals. Receiver
   accepted spans include deduplicated receipts, not only new rows. Exporter
@@ -1491,23 +1502,108 @@ stats. An external collector does not expose its own health through zeta.
   Counts never carry raw errors, IDs,
   URLs, or span names.
 - `storage`: `null` without a database sample. `db_bytes`, `wal_bytes`,
-  and `shm_bytes` are physical file sizes; absent sidecars count as zero.
-  `logical_bytes` is allocated SQLite pages minus freelist pages times page
-  size. `raw_cutoff_ns` is the last writer maintenance pass's age-policy
-  cutoff, not a claim that every older span has been removed. `raw_retained_ns`
-  is the sampled age of the oldest raw span (`null` when there are none).
-  `last_commit_ns` is the last successful ingest commit; `last_prune_ns`
-  records an actual retention or orphan deletion; `last_reclaim_ns` records
-  observed byte reduction during checkpoint/incremental vacuum, not a full
-  rebuild. `orphan_count` is zero only after a clean pass of the scalar
-  trace/session projections; it is unknown while the pass is incomplete.
+  `shm_bytes`, `journal_bytes`, and `spool_bytes` are physical file sizes;
+  absent sidecars count as zero. `used_bytes` is their inode-deduplicated total
+  (or `null` on measurement failure), `peak_bytes` is the monotonic peak of the
+  current refusal episode (or `null` outside an episode), and `max_bytes`,
+  `low_water_bytes`, and `normal_overshoot_bytes` are the resolved soft-cap
+  thresholds. `logical_bytes` is allocated SQLite pages minus freelist pages
+  times page size. `raw_cutoff_ns` is the last writer maintenance pass's
+  age-policy cutoff, not a claim that every older span has been removed.
+  `raw_retained_ns` is the sampled age of the oldest raw span (`null` when
+  there are none). `last_commit_ns` is the last successful ingest commit;
+  `last_prune_ns` records an actual retention or orphan deletion;
+  `last_reclaim_ns` records observed byte reduction during
+  checkpoint/incremental vacuum, not a full rebuild; `last_measurement_ns`,
+  `last_checkpoint_ns`, `episode_started_ns`, and `warning_since_ns` track
+  sampled capacity episodes. `orphan_count` is zero only after a clean pass of
+  the scalar trace/session projections; it is unknown while the pass is
+  incomplete.
 - `storage.cap_state`: `within_cap` when physical usage is at or below the
   cap, `pruning` while over the cap without a known need for offline reclaim
   (including a pinned WAL), `over_cap_reclaim_required` when the database
   file alone exceeds the cap and incremental reclaim is stalled or unavailable,
-  or `over_cap`
-  when usage exceeds the cap but current writer progress is unknown. This
-  does not imply that admission stopped or that future content reserves apply.
+  or `over_cap` when usage exceeds the cap or is unknown.
+- `storage.capacity_state`: sampled soft-cap controller state (`available`,
+  `refusing`, `reclaiming`, `reclaim_stalled`, or `null` when unavailable).
+- `storage.capacity_warning`: sticky episode warning (`pinned_reader`,
+  `schema_or_page_size_change`, `normal_path_overshoot`, `measurement_failed`,
+  or `null` when none).
+- `storage.volume_7d`: writer-cached bounded seven-day volume projection
+  (`null` when unavailable). Tracks exact UTC coverage over the seven complete
+  UTC days `[D(now) - 7d, D(now))` plus the current partial UTC day
+  `[D(now), now]` without bridging receiver restarts:
+  - `state`: `complete` only when all seven complete UTC days (all 168 UTC
+    hours) have exact full coverage; otherwise `collecting` with exact
+    `covered_days`, `uncovered_days`, `covered_hours`, and `uncovered_hours`
+    (uncovered days have `content: null` and `retained: null`, never
+    synthesized zeros; event-free covered days report exact zero volume);
+  - `window_start_ns`, `window_end_ns`, `segment_started_ns`, `last_sample_ns`,
+    and nullable `first_fully_covered_hour_ns`;
+  - `days`: up to seven daily UTC rows (`day_start_ns`, `covered`,
+    `covered_hours`, `uncovered_hours`, `content`, `retained`);
+  - `summary`: non-interpolated nearest-rank `low`, `p50` (4th), and `p95`
+    (7th) across the seven covered days for `accepted_observations`,
+    `new_unique_blob_bytes`, `canonical_bytes`, `logical_compressed_bytes`,
+    and `wire_bytes`. A byte family with any unknown observation sets
+    `available: false` and `low`/`p50`/`p95: null` while keeping exact
+    `known_bytes`, `known_observations`, and `unknown_observations`;
+  - `retained`: global retained-size `start`, `end`, `peak`, `net_change`
+    (`end - start`, negative after WAL checkpoint/prune/reclaim), and
+    `peak_excursion` (`peak - start`) for `db_bytes`, `wal_bytes`, `shm_bytes`,
+    `journal_bytes`, `spool_bytes`, and `used_bytes`. Unavailable first or
+    last samples and changes that depend on them are `null`; `peak` is the
+    maximum observed value. File-size deltas are retained-size changes,
+    not SQLite/WAL write amplification;
+  - `current_partial`: current partial UTC day counters and global retained-size
+    summary with its inclusive `covered_through_ns` watermark. `null` when
+    a clock retreat leaves the boundary hour with data or coverage that
+    cannot be split at that watermark. The complete-day window is still reported.
+- `capture`: `null` when unavailable or when reading from an older receiver
+  that does not emit capture health. Every unknown or unowned metric is `null`,
+  not zero; unknown enum values, out-of-range numbers (`< 0` or `>= 2^63`),
+  non-boolean flags, and malformed display identifiers are normalized to `null`
+  at the receiver allowlist boundary. The cached in-memory snapshot carries:
+  - `mode`: closed enum `receiver_process` or `receiver_child` (or `null`);
+  - `state`: closed enum `disabled`, `starting`, `ready`, `degraded`,
+    `stopping`, or `failed` (or `null`);
+  - `receiver_generation`: short 8-hex display prefix only (or `null`; the full
+    32-hex protocol generation never leaves local capture protocol state);
+  - stream and credit gauges: `active_streams`, `raw_credits`,
+    `raw_credits_high_water`, `canonical_credits`,
+    `canonical_credits_high_water`, `compression_credits`,
+    `compression_credits_high_water`;
+  - terminal-control depths: `client_terminal_control_depth`,
+    `client_terminal_control_high_water`, `receiver_terminal_control_depth`,
+    `receiver_terminal_control_high_water`;
+  - terminal and lifecycle totals: `accepted_count`, `available_count`,
+    `deleted_count`, `redacted_conflict_count`, `capacity_refused_count`,
+    `transform_integrity_failed_count`, `timeout_count`, `partial_frame_count`,
+    `queue_full_count`, `crash_count`, `shutdown_count`;
+  - outage and control-history counters: `receiver_down_unrecorded_attempts`,
+    `client_terminal_overflow`, `control_history_lost`,
+    `control_outcome_unknown`, `retired_incarnation_count`, and boolean
+    `outcomes_not_durable_while_receiver_down`;
+  - spool accounting and active-transform phase counts: `safe_spool_bytes`,
+    `safe_spool_reservations`, `safe_spool_count`, `safe_spool_oldest_age_ns`,
+    `encrypted_staging_bytes`, `encrypted_staging_reservations`,
+    `encrypted_staging_count`, `encrypted_staging_oldest_age_ns`,
+    `active_transforms_pass1`, `active_transforms_merge`,
+    `active_transforms_pass2`, `active_transforms_finalize`,
+    `active_transforms_commit`, `cancellation_count`;
+  - worker lifecycle and qualification fields: `worker_restart_count`,
+    `last_progress_age_ns`, `last_terminal_ack_age_ns`, `selected_mode`
+    (`receiver_process`, `receiver_child`, or `null`), and
+    `qualification_evidence_version` (bounded safe version token or `null`).
+  In TUI `/status`, viewing a child session labels home/parent telemetry
+  sections with `parent otel ...` so parent state stays distinct from the
+  viewed child session.
+- Restart and reconnect scope for `health.capture`: built-in receivers
+  (`zeta otel receiver`), `zeta serve` processes, TUIs, and affected long-lived
+  zeta child sessions must restart to load the capture-health projection, and
+  protocol clients must reconnect (and reload `serve-protocol.schema.json` if
+  they validate frames strictly) before consuming `health.capture`. Older
+  receivers remain readable with `health.capture: null`.
 
 `telemetry_sessions` params are all optional:
 `{"limit":50,"cursor":null,"start_ns":null,"end_ns":null,"status":"all","profile":null,"model":null,"session_id":"<32 lowercase hex>"}`.
@@ -1572,6 +1668,8 @@ Errors:
 
 - invalid params or cursor: `{"code":-32602,"message":"invalid params","data":{"code":"invalid_params"}}`
 - unknown trace: `{"code":-32602,"message":"resource not found","data":{"code":"trace_not_found","id":"<trace_id>"}}`
+- unknown operation for a live session owner (`telemetry_session_detail`):
+  `{"code":-32602,"message":"resource not found","data":{"code":"telemetry_operation_not_found","operation_id":"<32 hex>"}}`
 - no database file, data methods only:
   `{"code":-32005,"message":"state unavailable","data":{"code":"telemetry_off","retryable":true}}`
 - a database file whose `user_version` or `viewer_meta.schema_version` is not
@@ -1736,6 +1834,21 @@ An agent's `parent_session_id` is its conversation id without the last
 span's name; `depth` is that span's depth, else the number of `:` segments;
 `status` is `error` when any of its spans failed, else `ok` when any span is
 `ok`, else `unset`.
+
+#### `telemetry_session_detail`
+
+Read-only scalar operation detail for one current root session owner. Params select either one direct operation or a keyset page of operations (unknown fields are rejected; `cursor` must be a non-null string when present; `limit` is an integer 1 to 100, default 25):
+
+- direct: `{"session_id":"<32 hex>","operation_id":"<32 hex>"}`
+- page: `{"session_id":"<32 hex>","turn_id":"<token>","cursor":"<cursor>","limit":25}` or `{"session_id":"<32 hex>","parent_operation_id":"<token>","cursor":"<cursor>","limit":25}` (at most one filter; direct and page fields cannot be combined)
+
+`turn_id` and `parent_operation_id` match `[A-Za-z0-9_-]{1,128}`. Result:
+
+```json
+{"schema":"telemetry_session_detail.v1","session_id":"0123456789abcdef0123456789abcdef","owner_state":"live","as_of_sequence":1,"items":[{"operation_id":"11111111111111111111111111111111","operation_sequence":1,"operation_kind":"logical_call","parent_operation_id":null,"turn_id":"turn-1","turn_number":1,"started_ns":100,"terminal_kind":"success","fact_completeness":"complete","order_state":"ordered","facts":[{"ordinal":0,"kind":"open","subtype":"logical_call","offset_ns":0,"value":{"kind":"logical_call","parent_id":null,"turn_id":"turn-1","turn_number":1,"attempt_ordinal":null}}]}],"next_cursor":null}
+```
+
+`owner_state` is `"live"` or `"deleted"`. An absent or replaced session owner returns a successful page with `owner_state: "deleted"`, `as_of_sequence: null`, `items: []`, and `next_cursor: null`. A missing direct `operation_id` under a live owner returns `telemetry_operation_not_found`. `fact_completeness` is `"open"`, `"complete"`, `"telemetry_loss"`, or `"process_loss"`. Cursors bind to `session_id`, filter, snapshot ceiling (`as_of_sequence`), and owner identity; reusing a cursor across filters or after owner replacement returns `invalid_params`. Only scalar metadata facts are returned.
 
 ### state catalog (`state_read_v1` feature)
 
@@ -4067,6 +4180,7 @@ Error descriptors are:
 | `corrupt_state` | `-32000` | `corrupt_state` | stored state is invalid or unsupported |
 | `stale_state_snapshot` | `-32009` | `stale_state_snapshot` | the stored state changed during the read |
 | `trace_not_found` | `-32602` | `trace_not_found` | the requested trace does not exist |
+| `telemetry_operation_not_found` | `-32602` | `telemetry_operation_not_found` | the requested operation does not exist for the live session owner |
 | `telemetry_off` | `-32005` | `telemetry_off` | no telemetry database exists |
 | `telemetry_schema_mismatch` | `-32000` | `telemetry_schema_mismatch` | the telemetry database schema is not the one this zeta reads |
 | `result_too_large` | `-32007` | `result_too_large` | not even one item fits one frame |
@@ -4957,7 +5071,7 @@ negotiate a feature sees the behavior from before the feature existed.
 | `session_park` | `resume_attach` | none | `new_session` and `resume` of another session park a busy attached session instead of returning `-32004`, `resume` attaches a parked session again, a parked session closes once idle, at most 3 per connection are parked or closing (`-32004` with `data.reason: "parked_limit"`), `status` adds `parked_sessions`, and the controller gets `parked_session_changed` events (see "parking a busy session") |
 | `tool_approval_origin` | none | none | adds `approval_origin: "automatic" | "user"` to live `tool_start` calls and replayed history `tool_use` calls |
 | `tool_timing_v1` | none | none | adds `started_at` to live `tool_start` and `started_at`/`ended_at` to `tool_result` on live `tool_end` and history rows (needs an advanced storage epoch) |
-| `telemetry_read_v1` | none | none | enables the read-only `telemetry_status`, `telemetry_sessions`, `telemetry_trace`, `telemetry_overview`, `telemetry_models`, `telemetry_tools`, `telemetry_errors`, `telemetry_series`, and `telemetry_agent_tree` methods |
+| `telemetry_read_v1` | none | none | enables the read-only `telemetry_status`, `telemetry_sessions`, `telemetry_trace`, `telemetry_overview`, `telemetry_models`, `telemetry_tools`, `telemetry_errors`, `telemetry_series`, `telemetry_agent_tree`, and `telemetry_session_detail` methods |
 | `state_read_v1` | none | none | enables `state_catalog`, `state_projects`, `state_memory`, `state_memory_detail`, `state_inbox`, `state_inbox_detail`, `state_attention`, `state_sessions`, `state_session`, `state_agents`, `state_background_tasks`, `state_settings`, `state_accounts`, `state_storage`, and `state_retention` |
 | `home_settings_v1` | none | none | enables the [home settings](#home-settings-home_settings_v1-feature) resource family |
 | `agent_run_catalog_v1` | none | none | enables the [agent run catalog](#agent-run-catalog-agent_run_catalog_v1-feature) resource family |

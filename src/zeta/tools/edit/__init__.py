@@ -2,14 +2,28 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import os
+from collections.abc import Callable
 from itertools import pairwise
 from typing import NotRequired, TypedDict
 
 from ...protocol.types import StructuredToolResult
+from ...telemetry.effects import (
+    EffectHandle,
+    FileCancelled,
+    FileEffectSpec,
+    FileFailed,
+    FilePartial,
+    FileSuccess,
+    normalize_path,
+)
+from ...telemetry.final_body import begin_current_effect, current_effect_link
 from .._atomic_replace import (
     ConcurrentFileChangeError,
+    FilePublicationOutcomeUnknownError,
+    FilePublishedWithoutDurabilityError,
     PublicationGuard,
     atomic_replace,
     run_file_worker,
@@ -96,6 +110,7 @@ def _edit_target(
     abort_signal: AbortSignal,
     execution_context: ToolExecutionContext,
     publication: PublicationGuard,
+    opened: Callable[[EffectHandle], None],
 ) -> StructuredToolResult:
     try:
         for old_string, new_string in replacements:
@@ -129,6 +144,12 @@ def _edit_target(
             position = end
         parts.append(content[position:])
         updated_bytes = "".join(parts).encode("utf-8")
+        expected_digest = hashlib.sha256(content_bytes).digest()
+        if current_effect_link() is not None:
+            opened(begin_current_effect(FileEffectSpec(
+                "file", "edit", normalize_path(path, cwd=registry.bash_cwd, home=os.environ.get("HOME", "")),
+                "atomic_replace", len(matches), len(content_bytes), len(updated_bytes),
+            )))
         try:
             atomic_replace(
                 file_descriptor,
@@ -136,7 +157,7 @@ def _edit_target(
                 updated_bytes,
                 abort_signal,
                 publication,
-                expected_digest=hashlib.sha256(content_bytes).digest(),
+                expected_digest=expected_digest,
             )
         except ConcurrentFileChangeError as exc:
             raise ValueError(
@@ -183,16 +204,51 @@ async def _edit(
             )
         replacements = [(edit["old_string"], edit["new_string"]) for edit in batch]
 
-    return await run_file_worker(
-        _edit_target,
-        registry,
-        arguments["path"],
-        replacements,
-        batch=batch is not None,
-        abort_signal=abort_signal,
-        execution_context=execution_context,
-        signal=abort_signal,
-    )
+    effect: EffectHandle | None = None
+    terminal: FileSuccess | FileFailed | FileCancelled | FilePartial | None = None
+    loop = asyncio.get_running_loop()
+
+    def accept(handle: EffectHandle) -> None:
+        nonlocal effect
+        effect = handle
+        if terminal is not None:
+            handle.finish(terminal)
+
+    def opened(handle: EffectHandle) -> None:
+        loop.call_soon_threadsafe(accept, handle)
+
+    def finish(facts: FileSuccess | FileFailed | FileCancelled | FilePartial) -> None:
+        nonlocal terminal
+        terminal = facts
+        if effect is not None:
+            effect.finish(facts)
+
+    try:
+        result = await run_file_worker(
+            _edit_target,
+            registry,
+            arguments["path"],
+            replacements,
+            batch=batch is not None,
+            abort_signal=abort_signal,
+            execution_context=execution_context,
+            signal=abort_signal,
+            opened=opened,
+        )
+    except BaseException as exc:
+        if isinstance(exc, FilePublicationOutcomeUnknownError):
+            finish(FilePartial("partial", "publication_outcome_unknown"))
+        elif isinstance(exc, FilePublishedWithoutDurabilityError):
+            finish(FilePartial("partial", "published_not_durable"))
+        elif isinstance(exc, asyncio.CancelledError):
+            finish(FileCancelled("cancelled"))
+        elif isinstance(exc.__cause__, ConcurrentFileChangeError):
+            finish(FileFailed("failed", "concurrent_change"))
+        else:
+            finish(FileFailed("failed", "publication_failed"))
+        raise
+    finish(FileSuccess("success", "durable"))
+    return result
 
 
 def register(registry: ToolRegistry) -> None:

@@ -14,10 +14,23 @@ from ...protocol.types import (
     StreamEvent,
     StreamEventType,
 )
+from ...telemetry.fact_versions import decision
+from ...telemetry.facts import (
+    Decision,
+    Kind,
+    LinkFact,
+    Operation,
+    OperationOutcome,
+    PhaseFact,
+    Result,
+)
+from ...telemetry.final_body import current_logical_call, logical_call_scope
+from ...telemetry.owner import SessionOwner
 from ..session_tree_budget import BudgetPurpose, BudgetSource, SessionTreeBudget
 
 if TYPE_CHECKING:
     from ...telemetry import SpanHandle
+    from ...telemetry.recorder import ObservationRecorder
 
 
 class RequestBudgetExceeded(RuntimeError):
@@ -66,12 +79,14 @@ class SessionRequestAdmission:
         begin_attempt: Callable[[Sequence[Message], int], None],
         backend: CompletionBackend,
         inference_span: Callable[[CompletionBackend], SpanHandle],
+        capture_recorder: ObservationRecorder | None = None,
     ) -> None:
         self._estimate = estimate
         self._inference_span = inference_span
         self._budget = budget
         self._begin_attempt = begin_attempt
         self._backend = backend
+        self.capture_recorder = capture_recorder
         self.tree_budget: SessionTreeBudget | None = None
         self.source_session_id = ""
 
@@ -88,7 +103,12 @@ class SessionRequestAdmission:
         estimated_tokens = await asyncio.to_thread(
             self._estimate, final_messages, final_tools
         )
-        if estimated_tokens > token_budget:
+        refused = estimated_tokens > token_budget
+        decision(self.capture_recorder, Kind.CONTEXT,
+                 Decision.BUDGET_REFUSED if refused else Decision.ACCEPTED,
+                 result=Result.REFUSED if refused else Result.SUCCESS,
+                 before=estimated_tokens, after=token_budget)
+        if refused:
             raise RequestBudgetExceeded(
                 "provider request exceeds the current context window "
                 f"({estimated_tokens} of {token_budget} tokens)"
@@ -115,9 +135,40 @@ class SessionRequestAdmission:
         if self.tree_budget is not None:
             turn = await self.tree_budget.admit_turn(BudgetSource(self.source_session_id, purpose))
             control = replace(control, session_tree_turn=turn)
-        if estimated_tokens is not None:
-            self._begin_attempt(messages, estimated_tokens)
-        return backend.complete(messages, tool_schemas, control=control)
+        if estimated_tokens is None:
+            # Memory reconciliation already owns its project capture scope.
+            return backend.complete(messages, tool_schemas, control=control)
+
+        recorder = self.capture_recorder
+        socket_path = None
+        if (
+            recorder is None
+            and (active := current_logical_call()) is not None
+            and isinstance(active.recorder.owner, SessionOwner)
+        ):
+            recorder = active.recorder
+            socket_path = active.socket_path
+        with logical_call_scope(
+            recorder=recorder,
+            logical_owner_class="compaction" if purpose == "compaction" else "session",
+            socket_path=socket_path,
+        ) as call:
+            operation = recorder.begin_operation(Operation(Kind.CONTEXT), socket_path=socket_path) if recorder else None
+            if operation is not None:
+                if call is not None:
+                    operation.link(LinkFact('call', call.group_id))
+                start = operation.offset_ns()
+            outcome = Result.SUCCESS
+            try:
+                self._begin_attempt(messages, estimated_tokens)
+                return backend.complete(messages, tool_schemas, control=control)
+            except BaseException as exc:
+                outcome = Result.CANCELLED if isinstance(exc, asyncio.CancelledError) else Result.FAILED
+                raise
+            finally:
+                if operation is not None:
+                    operation.phase(PhaseFact('dispatch', start, operation.offset_ns()))
+                    operation.finish(OperationOutcome(Kind.CONTEXT, outcome, estimated_tokens))
 
     def update_backend(self, backend: CompletionBackend) -> None:
         """Replace the backend used by admitted compaction requests."""

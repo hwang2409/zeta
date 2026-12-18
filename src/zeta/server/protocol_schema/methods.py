@@ -11,11 +11,19 @@ from ...core.child_runs import NONTERMINAL_AGENT_STATES, TERMINAL_AGENT_STATES
 from ...core.store.notification_context import DEFAULT_TTL, MAX_TTL, MIN_TTL
 from ...project_inbox import KINDS
 from ...telemetry.health import (
+    CAPTURE_NUMBERS,
     STORAGE_NUMBERS,
+    VOLUME_CONTENT_FIELDS,
+    VOLUME_RETAINED_COMPONENTS,
+    CapacityState,
+    CapacityWarning,
     CapState,
+    CaptureMode,
+    CaptureState,
     Kind,
     Outcome,
     Reason,
+    VolumeState,
 )
 from ...telemetry.receiver import reader as telemetry
 from ..handlers import project_state
@@ -306,9 +314,91 @@ _PROCESS_HEALTH = _object({
                           "reason": _enum(*Reason), "count": _OFFSET}),
     },
 })
+_CAPTURE_COUNT = _nullable({"type": "integer", "minimum": 0, "maximum": (1 << 63) - 1})
+_CAPTURE_HEALTH = _object({
+    "mode": _nullable(_enum(*CaptureMode)),
+    "state": _nullable(_enum(*CaptureState)),
+    "receiver_generation": _nullable({"type": "string", "pattern": "^[0-9a-f]{8}$"}),
+    **dict.fromkeys(CAPTURE_NUMBERS, _CAPTURE_COUNT),
+    "outcomes_not_durable_while_receiver_down": _nullable(BOOLEAN),
+    "selected_mode": _nullable(_enum(*CaptureMode)),
+    "qualification_evidence_version": _nullable({"type": "string", "pattern": "^[A-Za-z0-9.+!_-]{1,128}$", "maxLength": 128}),
+})
+_SIGNED_INT = _nullable({"type": "integer", "minimum": -((1 << 63) - 1), "maximum": (1 << 63) - 1})
+_VOLUME_COUNT = {"type": "integer", "minimum": 0, "maximum": (1 << 63) - 1}
+_VOLUME_CONTENT = _object(dict.fromkeys(VOLUME_CONTENT_FIELDS, _VOLUME_COUNT))
+_VOLUME_RETAINED_COMPONENT = _object({
+    "start": _CAPTURE_COUNT,
+    "end": _CAPTURE_COUNT,
+    "peak": _CAPTURE_COUNT,
+    "net_change": _SIGNED_INT,
+    "peak_excursion": _CAPTURE_COUNT,
+})
+_VOLUME_RETAINED = _object(dict.fromkeys(VOLUME_RETAINED_COMPONENTS, _VOLUME_RETAINED_COMPONENT))
+_VOLUME_DAY = _object({
+    "day_start_ns": _VOLUME_COUNT,
+    "covered": BOOLEAN,
+    "covered_hours": {"type": "integer", "minimum": 0, "maximum": 24},
+    "uncovered_hours": {"type": "integer", "minimum": 0, "maximum": 24},
+    "content": _nullable(_VOLUME_CONTENT),
+    "retained": _nullable(_VOLUME_RETAINED),
+})
+_VOLUME_COUNT_SUMMARY = _object({
+    "available": BOOLEAN,
+    "total": _VOLUME_COUNT,
+    "low": _CAPTURE_COUNT,
+    "p50": _CAPTURE_COUNT,
+    "p95": _CAPTURE_COUNT,
+})
+_VOLUME_BYTE_SUMMARY = _object({
+    "available": BOOLEAN,
+    "known_bytes": _VOLUME_COUNT,
+    "known_observations": _VOLUME_COUNT,
+    "unknown_observations": _VOLUME_COUNT,
+    "low": _CAPTURE_COUNT,
+    "p50": _CAPTURE_COUNT,
+    "p95": _CAPTURE_COUNT,
+})
+_VOLUME_CURRENT_PARTIAL = _object({
+    "day_start_ns": _VOLUME_COUNT,
+    "covered_through_ns": _VOLUME_COUNT,
+    "covered_ns": {"type": "integer", "minimum": 0, "maximum": 86_400 * 10**9},
+    "covered_hours": {"type": "integer", "minimum": 0, "maximum": 24},
+    "content": _VOLUME_CONTENT,
+    "retained": _VOLUME_RETAINED,
+})
+DEFS["telemetry_volume_7d"] = _object({
+    "state": _enum(*VolumeState),
+    "window_start_ns": _VOLUME_COUNT,
+    "window_end_ns": _VOLUME_COUNT,
+    "segment_started_ns": _VOLUME_COUNT,
+    "last_sample_ns": _VOLUME_COUNT,
+    "first_fully_covered_hour_ns": _CAPTURE_COUNT,
+    "covered_days": {"type": "integer", "minimum": 0, "maximum": 7},
+    "uncovered_days": {"type": "integer", "minimum": 0, "maximum": 7},
+    "covered_hours": {"type": "integer", "minimum": 0, "maximum": 168},
+    "uncovered_hours": {"type": "integer", "minimum": 0, "maximum": 168},
+    "days": {"type": "array", "maxItems": 7, "items": _VOLUME_DAY},
+    "summary": _object({
+        "accepted_observations": _VOLUME_COUNT_SUMMARY,
+        "new_unique_blob_bytes": _VOLUME_COUNT_SUMMARY,
+        "canonical_bytes": _VOLUME_BYTE_SUMMARY,
+        "logical_compressed_bytes": _VOLUME_BYTE_SUMMARY,
+        "wire_bytes": _VOLUME_BYTE_SUMMARY,
+    }),
+    "retained": _VOLUME_RETAINED,
+    "current_partial": {**_VOLUME_CURRENT_PARTIAL, "type": ["object", "null"]},
+})
 DEFS["telemetry_health"] = _object({
     "receiver": _nullable(_PROCESS_HEALTH), "exporter": _nullable(_PROCESS_HEALTH),
-    "storage": _nullable(_object({**dict.fromkeys(STORAGE_NUMBERS, _NS), "cap_state": _nullable(_enum(*CapState))})),
+    "storage": _nullable(_object({
+        **dict.fromkeys(STORAGE_NUMBERS, _NS),
+        "cap_state": _nullable(_enum(*CapState)),
+        "capacity_state": _nullable(_enum(*CapacityState)),
+        "capacity_warning": _nullable(_enum(*CapacityWarning)),
+        "volume_7d": _nullable(_ref("telemetry_volume_7d")),
+    })),
+    "capture": _nullable(_CAPTURE_HEALTH),
 })
 _TELEMETRY_LIVE = {
     "receiver": _nullable(_enum("starting", "ready", "stopped", "error")),
@@ -319,6 +409,18 @@ _TELEMETRY_STATUS = _object({
     **_TELEMETRY_LIVE, "enabled": BOOLEAN, "endpoint": _nullable(STRING), "raw_days": INTEGER,
     "rollup_days": INTEGER, "max_bytes": INTEGER, "used_bytes": _nullable(INTEGER),
     "oldest_raw_ns": _nullable(INTEGER), "oldest_rollup_ns": _nullable(INTEGER), "over_cap": BOOLEAN,
+    "volume_7d": _nullable(_ref("telemetry_volume_7d")),
+})
+_DETAIL_TOKEN = {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,128}$", "minLength": 1, "maxLength": 128}
+_DETAIL_FACT = _object({
+    "ordinal": INTEGER, "kind": STRING, "subtype": STRING, "offset_ns": INTEGER, "value": OBJECT,
+})
+_DETAIL_OPERATION = _object({
+    "operation_id": _HEX_ID, "operation_sequence": INTEGER, "operation_kind": STRING,
+    "parent_operation_id": _nullable(STRING), "turn_id": _nullable(STRING),
+    "turn_number": _nullable(INTEGER), "started_ns": INTEGER, "terminal_kind": _nullable(STRING),
+    "fact_completeness": _enum("open", "complete", "telemetry_loss", "process_loss"),
+    "order_state": STRING, "facts": _array(_DETAIL_FACT),
 })
 _FAMILY = (_params(optional={**_RANGE, "limit": _PAGE}), _page(as_of_ns=INTEGER))
 _TELEMETRY = {
@@ -366,6 +468,26 @@ _TELEMETRY = {
         _object({
             "session_id": STRING, "trace_id": _nullable(STRING), "agent_session_id": _nullable(STRING),
             "items": _array(True), "next_cursor": _CURSOR,
+        }),
+    ),
+    "telemetry_session_detail": (
+        {"oneOf": [
+            _params({"session_id": _HEX_ID, "operation_id": _HEX_ID}),
+            {
+                **_params(
+                    {"session_id": _HEX_ID},
+                    {"turn_id": _DETAIL_TOKEN, "parent_operation_id": _DETAIL_TOKEN, "cursor": STRING, "limit": _LIMIT},
+                ),
+                "not": {"required": ["turn_id", "parent_operation_id"]},
+            },
+        ]},
+        _object({
+            "schema": {"const": "telemetry_session_detail.v1"},
+            "session_id": _HEX_ID,
+            "owner_state": _enum("live", "deleted"),
+            "as_of_sequence": _nullable(INTEGER),
+            "items": _array(_DETAIL_OPERATION),
+            "next_cursor": _CURSOR,
         }),
     ),
 }

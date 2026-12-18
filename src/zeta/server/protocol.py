@@ -12,6 +12,7 @@ from types import MappingProxyType
 from typing import Any, Literal, NamedTuple, Self
 
 from ..protocol import MAX_FRAME_BYTES
+from ..protocol.framing import encode_json_line, result_fits, result_response
 from ..storage_format import StorageFeature, StorageUpgrade, feature_enabled
 from .resource_protocol import Access, ResourceDescriptor, collect_families
 
@@ -223,6 +224,11 @@ class ErrorDescriptor(Enum):
     CORRUPT_STATE = (-32000, "corrupt_state", "stored state is invalid or unsupported")
     STALE_STATE_SNAPSHOT = (-32009, "stale_state_snapshot", "the stored state changed during the read")
     TRACE_NOT_FOUND = (-32602, "trace_not_found", "the requested trace does not exist")
+    TELEMETRY_OPERATION_NOT_FOUND = (
+        -32602,
+        "telemetry_operation_not_found",
+        "the requested operation does not exist for the live session owner",
+    )
     TELEMETRY_OFF = (-32005, "telemetry_off", "no telemetry database exists")
     TELEMETRY_SCHEMA_MISMATCH = (
         -32000,
@@ -668,6 +674,7 @@ class MethodDescriptor(Enum):
     TELEMETRY_ERRORS = ("telemetry_errors", None, "telemetry_read_v1", Access.READ)
     TELEMETRY_SERIES = ("telemetry_series", None, "telemetry_read_v1", Access.READ)
     TELEMETRY_AGENT_TREE = ("telemetry_agent_tree", None, "telemetry_read_v1", Access.READ)
+    TELEMETRY_SESSION_DETAIL = ("telemetry_session_detail", None, "telemetry_read_v1", Access.READ)
 
     def __init__(
         self, wire: str, since: str | None, feature: str | None, access: Access,
@@ -1039,13 +1046,12 @@ class FrameCodec:
         return {"id": raw_request_id, "method": method, "params": params, "trace_context": trace_context}
 
     def response(self, request_id: str | int | None, result: object) -> _Frame:
-        value = {"jsonrpc": "2.0", "id": request_id, "result": result}
-        return self._bounded_json(value, request_id=request_id)
+        return self._bounded_json(result_response(request_id, result), request_id=request_id)
 
     def _result_response(self, request_id: str | int | None, result: object) -> _Frame | None:
         """The result frame, or None when only an error frame could go out."""
         try:
-            payload = self._json_bytes({"jsonrpc": "2.0", "id": request_id, "result": result})
+            payload = self._json_bytes(result_response(request_id, result))
         except (TypeError, UnicodeEncodeError, ValueError, RecursionError):
             return None
         return payload if len(payload) <= MAX_FRAME_BYTES else None
@@ -1058,17 +1064,12 @@ class FrameCodec:
     def response_size(self, request_id: str | int | None, result: object) -> int:
         """Return the exact encoded response size without applying a fallback."""
 
-        return self.serialized_size(
-            {"jsonrpc": "2.0", "id": request_id, "result": result}
-        )
+        return self.serialized_size(result_response(request_id, result))
 
     def response_fits(self, request_id: str | int | None, result: object) -> bool:
         """Return whether a response can be sent without a size fallback."""
 
-        try:
-            return self.response_size(request_id, result) <= MAX_FRAME_BYTES
-        except (TypeError, UnicodeEncodeError, ValueError, RecursionError):
-            return False
+        return result_fits(request_id, result, MAX_FRAME_BYTES)
 
     def error_response(
         self,
@@ -1154,17 +1155,7 @@ class FrameCodec:
 
     @staticmethod
     def _json_bytes(value: object) -> _Frame:
-        return _Frame(
-            (
-                json.dumps(
-                    value,
-                    separators=(",", ":"),
-                    ensure_ascii=False,
-                    allow_nan=False,
-                )
-                + "\n"
-            ).encode("utf-8")
-        )
+        return _Frame(encode_json_line(value))
 
     def _minimal_error(
         self, request_id: str | int | None, descriptor: ErrorDescriptor, message: str

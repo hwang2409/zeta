@@ -12,6 +12,7 @@ import subprocess
 import tarfile
 import tempfile
 from dataclasses import dataclass, field
+from hashlib import sha256
 from pathlib import Path
 from typing import BinaryIO
 from urllib.parse import unquote, urlparse
@@ -33,6 +34,7 @@ from ..locking import (
     domain_lock_name,
     open_created,
 )
+from ..session_incarnation import LOCAL_NAMES, remote_publication_source
 from ..storage_format import (
     ACCEPTED_KEY_SETS,
     FEATURE_EPOCHS,
@@ -85,6 +87,7 @@ _REMOTE_WRITER_EPOCH = rf'''
 import contextlib, fcntl, json, os, pathlib, secrets, stat, sys, time
 from pathlib import Path
 _PROJECT_LOCKS_FEATURE_EPOCH = {FEATURE_EPOCHS[StorageFeature.PROJECT_LOCKS]}
+_SESSION_INCARNATION_EPOCH = {FEATURE_EPOCHS[StorageFeature.SESSION_INCARNATION]}
 _WRITER_EPOCH = WRITER_EPOCH = {writer_epoch()}
 GATED_HOME_PATHS = {GATED_HOME_PATHS!r}
 _MANIFEST = {storage_format._MANIFEST!r}
@@ -442,7 +445,10 @@ def _check_operation(home, ident, fd, *, exporting=False):
 '''
 )
 
-_SESSION_FETCH_SCRIPT = _SESSION_REFERENCE_GATE + _REMOTE_PUBLICATION + _REMOTE_OPERATION + r'''
+_SESSION_FETCH_SCRIPT = (
+    _SESSION_REFERENCE_GATE + _REMOTE_PUBLICATION + _REMOTE_OPERATION
+    + f"\n_LOCAL_NAMES = {sorted(LOCAL_NAMES)!r}\n"
+) + r'''
 import tarfile
 home = pathlib.Path(sys.argv[1]).expanduser().resolve()
 ident = sys.argv[2]
@@ -480,7 +486,7 @@ with _publication(home, ident, exporting=True), ExitStack() as held:
     with tarfile.open(fileobj=sys.stdout.buffer, mode="w|gz") as archive:
         for path in [root, *_session_paths(root)]:
             relative = path.relative_to(root)
-            if path == root / _RETENTION_PIN_FILENAME: continue
+            if path.name in _LOCAL_NAMES or path == root / _RETENTION_PIN_FILENAME: continue
             if path.is_symlink(): _reject(f"{path.relative_to(home)}: symlink in session")
             if path.name in {".lock", ".spill.lock", "runtime.lease"}: continue
             if path.is_dir() or path.is_file():
@@ -508,7 +514,7 @@ def digest(root):
     value = hashlib.sha256()
     if not root.exists(): return "missing"
     for path in _session_paths(root):
-        if path == root / _RETENTION_PIN_FILENAME:
+        if path.name in LOCAL_NAMES or path == root / _RETENTION_PIN_FILENAME:
             continue
         if path.is_symlink(): _reject(f"{path.relative_to(home)}: symlink in session")
         if path.is_file() and path.name not in {".lock", ".memory.lock", ".sessions.lock", ".spill.lock", "runtime.lease"}:
@@ -531,6 +537,7 @@ with tempfile.TemporaryDirectory(prefix=f".{ident}.incoming-", dir=parent) as te
             parts = pathlib.PurePosixPath(member.name).parts
             if not parts or parts[0] != "payload" or any(p in {"", ".", ".."} for p in parts) or member.issym() or member.islnk(): _reject(f"archive member {member.name}: unsafe path or link")
             target = staging.joinpath(*parts[1:])
+            if target.name in LOCAL_NAMES: _reject("archive includes local session identity")
             if target.name == "runtime.lease" or SESSION_PUBLICATION_ROOT in parts: _reject(f"archive member {member.name}: runtime lease")
             if member.isdir(): target.mkdir(parents=True, exist_ok=True, mode=0o700)
             elif member.isfile():
@@ -584,6 +591,7 @@ with tempfile.TemporaryDirectory(prefix=f".{ident}.incoming-", dir=parent) as te
             directory_fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
             try: os.fsync(directory_fd)
             finally: os.close(directory_fd)
+        if _writer_epoch(home) >= _SESSION_INCARNATION_EPOCH: create_incarnation(staging)
         backup = parent / f".{ident}.replaced-{os.getpid()}"
         if backup.exists(): shutil.rmtree(backup)
         mark_installed()
@@ -606,7 +614,10 @@ with tempfile.TemporaryDirectory(prefix=f".{ident}.incoming-", dir=parent) as te
 '''
 
 
-_SESSION_INSTALL_SCRIPT = _SESSION_REFERENCE_GATE + _REMOTE_PUBLICATION + _REMOTE_OPERATION + _SESSION_INSTALL_BODY
+_SESSION_INSTALL_SCRIPT = (
+    _SESSION_REFERENCE_GATE + remote_publication_source() + _REMOTE_PUBLICATION + _REMOTE_OPERATION
+    + _SESSION_INSTALL_BODY
+)
 
 
 _PROJECT_INSTALL_WRAPPER = r"""
@@ -730,6 +741,7 @@ class SshTransport:
     name: str | None = None
     max_archive_bytes: int = DEFAULT_MAX_ARCHIVE_BYTES
     max_archive_members: int = DEFAULT_MAX_ARCHIVE_MEMBERS
+    capture_home: Path | None = field(default=None, kw_only=True)  # None records no publication facts
     _resolved_home: str | None = field(default=None, init=False, repr=False)
 
     def __post_init__(self) -> None:
@@ -746,13 +758,13 @@ class SshTransport:
             raise RemoteSyncError("archive member limit must be positive")
 
     @classmethod
-    def from_url(cls, name: str, value: str) -> SshTransport:
+    def from_url(cls, name: str, value: str, *, capture_home: Path | None = None) -> SshTransport:
         parsed = urlparse(value)
         if parsed.scheme != "ssh" or not parsed.hostname or parsed.query or parsed.fragment:
             raise RemoteSyncError(f"remote {name!r} must be an ssh:// URL")
         host = parsed.netloc
         path = unquote(parsed.path) if parsed.path else "~/.zeta"
-        return cls(host=host, remote_home=path, name=name)
+        return cls(host=host, remote_home=path, name=name, capture_home=capture_home)
 
     @property
     def machine_id(self) -> str:
@@ -776,7 +788,19 @@ class SshTransport:
                 _make_manifest(outgoing, str(remote_cwd), previous=previous),
             )
             expected = self._existing_session_state(session_id, outgoing, force)
-            self._install_session(session_id, outgoing, expected)
+            if self.capture_home is None:
+                self._install_session(session_id, outgoing, expected)
+            else:
+                from ..telemetry.fact_versions import publication
+                from ..telemetry.facts import Kind, Operation, Result
+
+                target = sha256(f"{self.host}\0{self.remote_home}".encode()).hexdigest()[:32]
+                outcome = Result.FAILED
+                try:
+                    self._install_session(session_id, outgoing, expected)
+                    outcome = Result.SUCCESS
+                finally:
+                    publication(self.capture_home, Operation(Kind.PUBLICATION), target=target, force=force, result=outcome)
             shutil.copyfile(outgoing / "transfer.json", snapshot / "transfer.json")
         return snapshot
 

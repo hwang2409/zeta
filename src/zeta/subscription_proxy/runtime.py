@@ -31,6 +31,10 @@ from ..protocol.types import (
 from ..providers.completion import CompletionControl, CompletionRetryBudget, ResetPolicy
 from ..providers.factory import build_backend, load_anthropic_oauth_compat
 from ..runtime.offload import await_joined_offload
+from ..telemetry import builtin_capture_home
+from ..telemetry.final_body import logical_call_scope, process_generation
+from ..telemetry.owner import ProxyOwner
+from ..telemetry.recorder import ObservationRecorder
 from . import anthropic, request, routing
 from .codex_child import CodexStartupError
 from .codex_wire import CodexWire, send_error
@@ -170,12 +174,17 @@ class ProxyRuntime:
     def __init__(
         self, home: Path, port: int = 0, *, factory=None,
         _codex_account: AccountId | None = None, _codex_client=None,
+        capture_enabled: bool | None = None,
+        capture_socket_path: Path | None = None,
     ) -> None:
         self._home = home.resolve()
         self._port = port
         self._factory = factory
         self._codex_account = _codex_account
         self._codex_client = _codex_client
+        self._capture_enabled = capture_enabled
+        self._capture_home: Path | None = self._home if capture_enabled is True else None
+        self._capture_socket_path = capture_socket_path
         self._wire: CodexWire | None = None
         self._homes = AccountHomes()
         self._server: asyncio.Server | None = None
@@ -188,11 +197,24 @@ class ProxyRuntime:
         self._admitted: set[asyncio.Task] = set()
         self._invalid_auth: deque[float] = deque()
 
+    def _detect_capture_enabled(self) -> bool:
+        if self._capture_enabled is not None:
+            return self._capture_enabled
+        return builtin_capture_home(self._home) is not None
+
+    async def _resolve_capture_home(self) -> None:
+        if self._capture_enabled is not None:
+            self._capture_home = self._home if self._capture_enabled else None
+            return
+        enabled = await asyncio.to_thread(self._detect_capture_enabled)
+        self._capture_home = self._home if enabled else None
+
     async def __aenter__(self) -> Path:
         try:
             if not 0 <= self._port <= 65535:
                 raise ValueError("invalid port")
             await self._open_account()
+            await self._resolve_capture_home()
             port = await self._bind()
             # Join even on cancellation so rollback owns any published descriptor.
             await await_joined_offload(self._publish_descriptor, port)
@@ -226,8 +248,14 @@ class ProxyRuntime:
         except (OSError, RuntimeError, ValueError) as exc:
             raise CodexStartupError("codex_account_unavailable") from exc
         try:
+            await self._resolve_capture_home()
             port = await self._bind()
-            self._wire = CodexWire(self._account.credentials("codex", account), _client=self._codex_client)
+            self._wire = CodexWire(
+                self._account.credentials("codex", account),
+                _client=self._codex_client,
+                capture_home=self._capture_home,
+                capture_socket_path=self._capture_socket_path,
+            )
         except (OSError, RuntimeError, ValueError) as exc:
             raise CodexStartupError("codex_bind_failed") from exc
         return port, self._bearer.decode("ascii")
@@ -275,7 +303,12 @@ class ProxyRuntime:
                 if self._closing or connection.gone:
                     return
                 with private_http_io("zeta.accounts.", "zeta.codex"):
-                    await wire.exchange(payload, writer, lambda: self._closing or connection.gone)
+                    await wire.exchange(
+                        payload,
+                        writer,
+                        lambda: self._closing or connection.gone,
+                        request_id=f"req_{uuid4().hex}",
+                    )
             finally:
                 self._admitted.discard(active)
                 connection.active = None
@@ -384,7 +417,7 @@ class ProxyRuntime:
                 return True
             if len(self._admitted) >= ACTIVE:
                 raise Rejected(Fault.BUSY)
-            result = await self._admit(connection, writer, item)
+            result = await self._admit(connection, writer, item, request_id)
             if result is None:
                 return True
             status, data = self._project_result(request_id, result)
@@ -417,8 +450,10 @@ class ProxyRuntime:
             return result.response(request_id)
         return 200, result
 
-    async def _admit(self, connection: _Connection, writer: asyncio.StreamWriter, item):
-        task = asyncio.create_task(self._complete(item, writer))
+    async def _admit(
+        self, connection: _Connection, writer: asyncio.StreamWriter, item, request_id: str
+    ):
+        task = asyncio.create_task(self._complete(item, writer, request_id))
         self._admitted.add(task)
         connection.active = task
         _status(f"subscription proxy active: {len(self._admitted)}")
@@ -442,12 +477,20 @@ class ProxyRuntime:
             raise Rejected(Fault.INTERNAL)
         return backend
 
-    async def _complete(self, item, writer):
+    async def _complete(self, item, writer, request_id: str | None = None):
         backend: OwnedCompletionBackend | None = None
         run = None
         terminal = None
         stream = item.stream
         output = _SSEStream(writer, anthropic.Stream(item.model)) if stream else None
+        req_id = request_id or f"req_{uuid4().hex}"
+        recorder = (
+            ObservationRecorder.for_owner(
+                self._capture_home, ProxyOwner(process_generation(), req_id)
+            )
+            if self._capture_home is not None
+            else None
+        )
         with private_http_io("zeta.providers.", "zeta.oauth", "zeta.accounts."):
             try:
                 async with asyncio.timeout(COMPLETION_SECONDS):
@@ -456,8 +499,14 @@ class ProxyRuntime:
                         None, ResetPolicy.NO_RESET if stream else ResetPolicy.ALLOW_ASSISTANT_RESET,
                         CompletionRetryBudget(), None,
                     )
-                    run = backend.complete(item.messages, item.tools, control=control)
-                    terminal = await _terminal(run, output)
+                    with logical_call_scope(
+                        recorder=recorder,
+                        logical_owner_class="proxy_normalized",
+                        group_id=req_id,
+                        socket_path=self._capture_socket_path,
+                    ):
+                        run = backend.complete(item.messages, item.tools, control=control)
+                        terminal = await _terminal(run, output)
                     if output is not None:
                         await output.finish(terminal)
                         return None

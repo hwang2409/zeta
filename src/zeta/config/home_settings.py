@@ -37,7 +37,7 @@ from ..core.session_files import (
     require_off_loop_lock,
     write_session_file,
 )
-from ..telemetry.receiver.process import OTLP_URL
+from ..telemetry import OTLP_URL
 from .settings import (
     CODEX_PROXY_VERSION,
     SETTINGS_FILENAME,

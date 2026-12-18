@@ -12,6 +12,12 @@ from functools import cache
 from importlib.resources import files
 
 from ..providers.transport import CODEX_STREAM_BYTES
+from ..telemetry.attempt_output import (
+    AttemptOutput,
+    observe_raw_event,
+    observe_record,
+    reject_sse_frame,
+)
 
 MODEL = "gpt-5.6-luna"
 MIB = 1 << 20
@@ -318,7 +324,8 @@ _LIVENESS = {"keepalive", "response.in_progress", "response.metadata", "done"}
 
 
 class _SSE:
-    def __init__(self) -> None:
+    def __init__(self, observation: AttemptOutput | None = None) -> None:
+        self.observation = observation
         self.created = self.terminal = self.done = False
         self.event: str | None = None
         self.data: list[str] = []
@@ -356,6 +363,8 @@ class _SSE:
             self.payload("\n".join(self.data))
         elif self.terminal:
             raise InvalidResponses
+        else:
+            observe_record(self.observation, "raw", {"comment_or_heartbeat": True})
         wire = bytes(self.frame)
         self.event = None
         self.data.clear()
@@ -367,6 +376,7 @@ class _SSE:
             if not self.terminal or self.event is not None or self.frame != b"data: [DONE]\n\n" and self.frame != b"data: [DONE]\r\n\r\n":
                 raise InvalidResponses
             self.done = True
+            observe_record(self.observation, "raw", "[DONE]")
             return
         item = _json(data.encode("utf-8")).load()
         name = item.get("type") if isinstance(item, dict) else None
@@ -382,12 +392,14 @@ class _SSE:
             self.terminal = True
         elif name not in _LIVENESS and not self.created:
             raise InvalidResponses
+        observe_raw_event(self.observation, name, self.event, item)
 
 
-async def validated_sse(chunks: AsyncIterator[bytes]) -> AsyncIterator[bytes]:
-    parser = _SSE()
+async def validated_sse(chunks: AsyncIterator[bytes], observation: AttemptOutput | None = None) -> AsyncIterator[bytes]:
+    parser = _SSE(observation)
     line = bytearray()
     total = 0
+    eof = False
     try:
         async for chunk in chunks:
             total += len(chunk)
@@ -407,6 +419,12 @@ async def validated_sse(chunks: AsyncIterator[bytes]) -> AsyncIterator[bytes]:
                         yield frame
                 start = end
         if not parser.done or line or parser.frame:
+            eof = True
             raise InvalidResponses
+    except InvalidResponses as exc:
+        reject_sse_frame(observation, parser.frame, line, exc, eof=eof,
+                         over_limit=isinstance(exc, ResponsesLimit) or len(parser.frame) > MIB)
+        raise
     except (UnicodeError, json.JSONDecodeError, OverflowError, RecursionError) as exc:
+        reject_sse_frame(observation, parser.frame, None, exc, eof=False, over_limit=False)
         raise InvalidResponses from exc

@@ -15,7 +15,6 @@ from uuid import uuid4
 
 from ..acp._child import _ExternalChild
 from ..core.abort import AbortSignal as ToolAbortSignal
-from ..core.agent_progress import publish_child_started
 from ..core.checkpoints import _now
 from ..core.context_parts.code_audit import nested_call_data
 from ..core.session_files import SessionFileIntegrityError
@@ -57,6 +56,7 @@ from ..providers.rate_limit_hold import (
 )
 from ..runtime.offload import await_joined_offload
 from ..runtime.prompt import RuntimePrompt
+from ..telemetry.final_body import current_effect_link, tool_observation_scope
 from ..tools import ToolRegistry, ToolStreamPublisher
 from ..tools.agent import ChildApprovalPolicy, agent_stats
 from ..tools.ask_parent import register_ask_parent
@@ -64,7 +64,7 @@ from ..tools.finish import bind_finish_checks
 from ..tools.finish import register as register_finish
 from ..tools.registry import ToolExecutionContext
 from ..worktrees import child as child_worktree
-from . import budget, run_consumer
+from . import _child_spawn, budget, run_consumer
 from . import child_context as _child_context
 from .background_lifecycle import (
     _complete_despite_cancellation,
@@ -122,7 +122,7 @@ _EMPTY_METADATA: Mapping[str, object] = MappingProxyType({})
 if TYPE_CHECKING:
     from ..acp._child import _ExternalTurn
     from ..runtime.loop import AgentLoop
-
+    from ..telemetry.effects import ChildRefusalClass
 
 async def consume_child(
     child_loop: AgentLoop,
@@ -203,7 +203,7 @@ async def consume_child(
             stream.observe(event)
             forward_nested_agent_start(child_loop, event)
             if await hold_wake.observe(event):
-                if not background and caller_outwaited(event.data):
+                if _child_spawn.child_held(child_loop, outwaited=not background and caller_outwaited(event.data)):
                     raise ForegroundChildHeld(foreground_hold_text(event.data))
                 account_text = hold_wake.held_account_text()
                 hold_text = rate_limit_hold_text(event.data, pinned=account_text is not None)
@@ -552,6 +552,7 @@ async def _build_child_loop(
             freeze_live_config=child_scope is None or preset.harness is not None,
             configured_model=loop.configured_model,
             telemetry=loop.telemetry,
+            capture_recorder=loop.capture_recorder,
         )
 
         if not recovering:
@@ -619,12 +620,12 @@ async def run_agent_tool(
     error_message: Callable[[BaseException], str],
     execution_context: ToolExecutionContext | None = None,
 ) -> dict[str, object]:
-    result = await loop._background_owner.start_child_setup(lambda: _run_child(
-        loop, tool_call, arguments, abort_signal, publisher, validate_result,
-        error_message, execution_context,
+    return await loop._background_owner.start_child_setup(lambda: _child_spawn.observe_child_setup(
+        lambda observation: _run_child(
+            loop, tool_call, arguments, abort_signal, publisher, validate_result,
+            error_message, execution_context, observation=observation,
+        ),
     ))
-    assert isinstance(result, dict)
-    return result
 
 
 async def spawn_child(
@@ -639,9 +640,10 @@ async def spawn_child(
         **({"model": model} if model is not None else {}),
     }
     # A disconnected controller must not interrupt the durable start sequence.
-    launch = loop._background_owner.start_child_setup(lambda: _run_child(
-        loop, None, arguments, ToolAbortSignal(), None, validated_tool_result, str,
-    ))
+    with tool_observation_scope(None, None, ""):
+        launch = loop._background_owner.start_child_setup(lambda: _run_child(
+            loop, None, arguments, ToolAbortSignal(), None, validated_tool_result, str,
+        ))
     if await _complete_despite_cancellation(launch):
         raise asyncio.CancelledError
     result = launch.result()
@@ -659,33 +661,38 @@ async def _run_child(
     validate_result: Callable[[object, str], ToolResult],
     error_message: Callable[[BaseException], str],
     execution_context: ToolExecutionContext | None = None,
-    *, directory: child_worktree.ChildDirectory,
+    *, directory: child_worktree.ChildDirectory, observation: _child_spawn.ChildSpawnObservation | None = None,
 ) -> dict[str, object] | str:
     external = tool_call is None
+    if external or current_effect_link() is None:
+        observation = None
     if tool_call is None:
         # Existing markers and cards use a call id; no tool execution is admitted.
         tool_call = ToolCall(f"spawn-{uuid4().hex}", "agent", arguments)
 
     def failure(
-        text: str, *, code: str = "invalid_params", public_detail: bool = False
+        text: str, *, code: str = "invalid_params", public_detail: bool = False,
+        refusal: ChildRefusalClass | None = None,
     ) -> dict[str, object]:
         if external:
             raise ChildControlError(code, detail=text if public_detail else None)
+        if observation is not None and refusal is not None:
+            observation.refuse(refusal)
         return loop._child_result_payload(tool_call.id, text, state="failed")
 
     prompt = arguments.get("prompt")
     description = arguments.get("description")
     if type(prompt) is not str or not prompt.strip():
         return failure(
-            "agent error: prompt must be a nonempty string",
+            "agent error: prompt must be a nonempty string", refusal="invalid_prompt",
         )
     if type(description) is not str or not description.strip():
         return failure(
-            "agent error: description must be a nonempty string",
+            "agent error: description must be a nonempty string", refusal="invalid_description",
         )
     admission = loop.child_model_policy().admit(arguments)
     if admission.error is not None:
-        return failure(f"agent error: {admission.error}", public_detail=True)
+        return failure(f"agent error: {admission.error}", public_detail=True, refusal="model_policy")
     preset = admission.preset
     effective_model = admission.effective_model
     assert preset is not None and effective_model is not None
@@ -698,15 +705,15 @@ async def _run_child(
     ):
         return failure(
             "agent error: general agents are unavailable in plan mode; "
-            "use agent_type 'explore' or 'plan'",
+            "use agent_type 'explore' or 'plan'", refusal="plan_mode",
         )
     requested_max_turns = arguments.get("max_turns", preset.max_turns)
     if requested_max_turns is not None and not valid_max_turns(requested_max_turns):
         return failure(
-            "agent error: max_turns must be a positive integer",
+            "agent error: max_turns must be a positive integer", refusal="invalid_max_turns",
         )
     if (refusal := await directory.prepare(arguments, loop, preset, external=external)) is not None:
-        return failure(refusal[0], public_detail=refusal[1])
+        return failure(refusal[0], public_detail=refusal[1], refusal="directory_prepare")
     # The long kinds default to background -- a run on someone else's model, or
     # one sized for a big task. Waiting on either blocks the orchestrator for
     # the whole thing. An explicit background argument still wins.
@@ -716,7 +723,7 @@ async def _run_child(
         or (preset.source == "packaged" and preset.name == RUN_PRESET.name),
     )
     if type(background) is not bool:
-        return failure("agent error: background must be a boolean")
+        return failure("agent error: background must be a boolean", refusal="invalid_background")
     if getattr(loop, "one_shot", False):
         if external:
             raise ChildControlError("operation_busy")
@@ -726,9 +733,7 @@ async def _run_child(
         loop.agent_depth, loop.max_agent_depth, background
     )
     if nesting_error is not None:
-        return failure(
-            nesting_error, code="operation_busy",
-        )
+        return failure(nesting_error, code="operation_busy", refusal="nesting_limit")
     child_backend = external_child = child_account_pins = None
     account_context = getattr(loop, "account_context", None)
     if preset.harness is not None:
@@ -736,7 +741,7 @@ async def _run_child(
             external_child = await _ExternalChild.select(loop, preset.harness, background=background, selected_model=effective_model)
         except ChildControlError as exc:
             assert exc.detail is not None
-            return failure(exc.detail, code=exc.code, public_detail=True)
+            return failure(exc.detail, code=exc.code, public_detail=True, refusal="external_harness_selection")
     else:
         same_model = effective_model == getattr(loop.backend, "model", None)
         if same_model and admission.requested_model is not None:
@@ -764,16 +769,16 @@ async def _run_child(
         if external and isinstance(backend_error, ChildControlError):
             raise backend_error
         if backend_error is not None:  # an in-loop failure ignores code; it only shows the text
-            return failure(str(getattr(backend_error, "detail", None) or backend_error), code="state_unavailable")
+            return failure(str(getattr(backend_error, "detail", None) or backend_error), code="state_unavailable", refusal="backend_resolution")
         if (hold_error := await refuse_held_child_backend(loop, child_backend, child_account_pins)) is not None:
-            return failure(hold_error, code="state_unavailable", public_detail=True)
+            return failure(hold_error, code="state_unavailable", public_detail=True, refusal="held_backend")
         try:
             await loop._ensure_mcp_servers()
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001 - setup failures become receipts
             return failure(
-                f"agent error: {error_message(exc)}", code="state_unavailable",
+                f"agent error: {error_message(exc)}", code="state_unavailable", refusal="mcp_setup",
             )
     accepts_follow_ups = has_follow_up_loop(accepts_follow_ups=preset.accepts_follow_ups, background=background)
     # External children always run in the run consumer for durable controls; the public field is the capability.
@@ -783,9 +788,13 @@ async def _run_child(
         if preset.source == "packaged" and preset.name == GENERAL_PRESET.name
         else preset.name
     )
+    if observation is not None:
+        observation.submit(preset, background, effective_model, child_depth)
     child_number = await loop.store._commit_storage_command(_AllocateAgentIndexCommand())
     parent_identity = loop.agent_instance_id or loop.store.session_id
     child_instance_id = f"{parent_identity}:{child_number}"
+    if observation is not None:
+        observation.allocated(child_instance_id)
     if (worktree_error := await directory.create(loop.tool_registry, child_instance_id)) is not None:
         return failure(f"agent error: worktree: {worktree_error}")
     child_cwd = directory.cwd_override or str(loop.store.cwd)
@@ -938,16 +947,7 @@ async def _run_child(
                 _now(),
             )
 
-            def publish_start(lifecycle: dict[str, Any]) -> None:
-                publish_child_started(
-                    child_instance_id,
-                    entry.seq,
-                    entry.data,
-                    lifecycle=lifecycle,
-                    accepts_follow_ups=child_store.accepts_follow_ups,
-                )
-
-            await child_store._to_thread_store(lambda: child_store.announce_agent_lifecycle_start(publish_start))
+            await _child_spawn.publish_child_start(child_store, child_instance_id, entry, observation)
 
         await run_owner.start(start_run)
         child_store.bind_owner_thread()
@@ -1015,6 +1015,8 @@ async def _run_child(
             raise ChildControlError("state_unavailable") from None
         return failure_payload
     directory.installed()
+    if observation is not None:
+        observation.installed(background=background)
     return await _run_installed_child(
         loop, child_loop, child_store, run_owner, tool_call,
         prompt=prompt, description=description, preset=preset, child_depth=child_depth,
@@ -1092,6 +1094,7 @@ async def _run_installed_child(
 
     def report_pre_dispatch_stall(step: str, error: str) -> None:
         set_pre_dispatch_step(step)
+        _child_spawn.child_stalled(getattr(loop, "capture_recorder", None), child_instance_id)
 
         async def notify_parent() -> None:
             try:
@@ -1126,7 +1129,6 @@ async def _run_installed_child(
             return agent_stats(child_store.agent_lifecycle(), turns_used=turns_used)
         terminal_state, terminal_text = state, text
         return _foreground_terminal_stats(child_store, state, turns_used)
-
     def child_result(
         text: str,
         *,
@@ -1281,6 +1283,7 @@ async def _run_installed_child(
             terminal_state, text or terminal_text, child_turns(), canonical=text is not None,
             terminal_error=read_terminal_error(structured.get("terminal_error")) if isinstance(structured, dict) else None,
         )
+        _child_spawn.child_terminal(getattr(loop, "capture_recorder", None), child_instance_id, terminal_state, child_turns())
 
     turn_scope = (
         external_child.open_turns(loop.store, child_store, run_owner, child_policy, publish_lifecycle)
@@ -1303,6 +1306,7 @@ async def _run_installed_child(
         progress_saver = loop._create_task(save_progress_while_running()) if run_owner.recoverable else None
         stall_wake = loop._create_task(StallWake(
             loop._background_owner.conversation_channel, child_instance_id, child_store.session_dir, description, loop.stall_notice_minutes * 60,
+            observe_stall=partial(_child_spawn.child_stalled, loop.capture_recorder, child_instance_id),
         ).run()) if background and loop.stall_notice_minutes > 0 else None
         try:
             async with turn_scope as (external_turn, idle_wait):

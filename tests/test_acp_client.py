@@ -140,7 +140,7 @@ async def test_natural_leader_exit_preserves_wire_error(agent):
     assert not (fake.cwd / "external-process.lock").exists()
 
 
-async def test_permission_is_denied_without_zeta_approval(agent):
+async def test_permission_is_cancelled_without_zeta_approval(agent):
     fake = agent("permission")
     assert await fake.run() == ("hello world", ["inspect"])
     assert [frame["result"]["outcome"] for frame in fake.frames() if frame.get("id") == 19] == [

@@ -27,6 +27,14 @@ from ..protocol.types import (
     ToolUseContent,
 )
 from ..protocol.usage import normalize_usage
+from ..telemetry.attempt_output import (
+    AttemptOutput,
+    finish_provider_output,
+    observed_event,
+    reject_line,
+    reject_line_limit,
+)
+from ..telemetry.final_body import observe_final_body
 from .completion import (
     MAX_STALL_RETRIES,
     TRANSPORT_IDLE_SECONDS,
@@ -77,7 +85,7 @@ class OllamaError(RuntimeError):
         self.retryable = retryable
 
 
-async def _bounded_stream_lines(response: httpx.Response) -> AsyncIterator[bytes]:
+async def _bounded_stream_lines(response: httpx.Response, observation: AttemptOutput | None = None) -> AsyncIterator[bytes]:
     buffer = bytearray()
     chunks = response.aiter_bytes()
     async for chunk in chunks:
@@ -87,6 +95,7 @@ async def _bounded_stream_lines(response: httpx.Response) -> AsyncIterator[bytes
             newline = chunk.find(b"\n", start)
             end = len(chunk) if newline < 0 else newline
             if len(buffer) + end - start > OLLAMA_MAX_STREAM_LINE_BYTES:
+                reject_line_limit(observation, buffer, chunk, start, end)
                 raise OllamaError(
                     "Ollama stream line exceeded "
                     f"{OLLAMA_MAX_STREAM_LINE_BYTES} bytes"
@@ -354,12 +363,28 @@ class OllamaBackend(CompletionBackend):
         tools = _tools(tool_schemas)
         if tools:
             payload["tools"] = tools
+        body = json.dumps(
+            payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False
+        ).encode("utf-8")
         stream = None
         entered = False
+        observation: AttemptOutput | None = None
+        completed = False
+        pending_line: bytes | None = None
         primary_exception: BaseException | None = None
         try:
+            observation = observe_final_body(
+                body,
+                endpoint_class="probe" if probe else "chat",
+                serializer_version="ollama-chat-v1",
+                adapter="ollama-chat", provider=self.provider, model=self.model,
+            )
             stream = client.stream(
-                "POST", f"{self.base_url}/api/chat", json=payload, timeout=self.timeout
+                "POST",
+                f"{self.base_url}/api/chat",
+                headers={"content-type": "application/json"},
+                content=body,
+                timeout=self.timeout,
             )
             response = await stream.__aenter__()
             entered = True
@@ -385,8 +410,10 @@ class OllamaBackend(CompletionBackend):
                 usage: dict[str, Any] = {}
                 stop_reason: str | None = None
                 done = False
-                async for line in _bounded_stream_lines(response):
+                async for line in _bounded_stream_lines(response, observation):
+                    pending_line = line
                     if not line.strip():
+                        pending_line = None
                         continue
                     try:
                         item = json.loads(line)
@@ -459,25 +486,23 @@ class OllamaBackend(CompletionBackend):
                             else value
                         )
 
+                    pending_line = None
                     if not started:
                         started = True
-                        yield StreamEvent(
-                            StreamEventType.MESSAGE_START, data={"model": self.model}
-                        )
+                        event = StreamEvent(StreamEventType.MESSAGE_START, data={"model": self.model})
+                        yield observed_event(observation, event)
                     if thinking_chunk:
                         thinking += thinking_chunk
-                        yield StreamEvent(
-                            StreamEventType.MESSAGE_UPDATE,
-                            content=ThinkingContent(thinking_chunk),
-                        )
+                        event = StreamEvent(StreamEventType.MESSAGE_UPDATE, content=ThinkingContent(thinking_chunk))
+                        yield observed_event(observation, event)
                     if chunk:
                         text += chunk
-                        yield StreamEvent(StreamEventType.MESSAGE_UPDATE, delta=chunk)
+                        event = StreamEvent(StreamEventType.MESSAGE_UPDATE, delta=chunk)
+                        yield observed_event(observation, event)
                     for call in frame_calls:
                         calls.append(call)
-                        yield StreamEvent(
-                            StreamEventType.MESSAGE_UPDATE, tool_call=call
-                        )
+                        event = StreamEvent(StreamEventType.MESSAGE_UPDATE, tool_call=call)
+                        yield observed_event(observation, event)
                     usage.update(frame_usage)
                     if frame_done:
                         done = True
@@ -496,17 +521,20 @@ class OllamaBackend(CompletionBackend):
                 content = ([ThinkingContent(thinking)] if thinking else [])
                 content.extend([TextContent(text)] if text else [])
                 content.extend(ToolUseContent(call) for call in calls)
-                yield StreamEvent(
+                event = StreamEvent(
                     StreamEventType.MESSAGE_END,
                     message=Message(MessageRole.ASSISTANT, content),
                     data={"usage": normalize_usage(usage), "stop_reason": stop_reason},
                 )
+                completed = True
+                yield observed_event(observation, event)
             except httpx.TransportError as exc:
                 primary_exception = OllamaError(
                     f"Ollama connection failed: {exc}", retryable=True
                 )
                 primary_exception.__cause__ = exc
             except BaseException as exc:  # noqa: BLE001 - cleanup preserves control
+                reject_line(observation, pending_line, exc, OllamaError)
                 primary_exception = exc
         except httpx.TransportError as exc:
             primary_exception = OllamaError(
@@ -516,16 +544,22 @@ class OllamaBackend(CompletionBackend):
         except BaseException as exc:  # noqa: BLE001 - cleanup preserves control
             primary_exception = exc
         finally:
-            primary_exception = await cleanup_transport(
-                stream_context=stream,
-                entered=entered,
-                client=client,
-                owns_client=False,
-                primary_exception=primary_exception,
-                http_error_type=OllamaError,
-                diagnostics_path=self.diagnostics_path,
-                provider="ollama",
-            )
+            try:
+                primary_exception = await cleanup_transport(
+                    stream_context=stream,
+                    entered=entered,
+                    client=client,
+                    owns_client=False,
+                    primary_exception=primary_exception,
+                    http_error_type=OllamaError,
+                    diagnostics_path=self.diagnostics_path,
+                    provider="ollama",
+                )
+            except BaseException as exc:
+                primary_exception = exc
+                raise
+            finally:
+                finish_provider_output(observation, primary_exception, completed=completed)
             if primary_exception is not None:
                 raise primary_exception
 

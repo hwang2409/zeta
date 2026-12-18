@@ -9,7 +9,7 @@ from collections.abc import AsyncIterator, Callable, Coroutine, Mapping, Sequenc
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from pathlib import Path
-from typing import Any, Protocol, TypeVar
+from typing import TYPE_CHECKING, Any, Protocol, TypeVar
 
 from ..protocol.types import (
     StreamEvent,
@@ -19,8 +19,21 @@ from ..protocol.types import (
     ToolResult,
 )
 from ..telemetry import SpanHandle, Telemetry
+from ..telemetry.facts import (
+    Kind,
+    LinkFact,
+    Operation,
+    OperationOutcome,
+    PhaseFact,
+    Result,
+)
+from ..telemetry.final_body import tool_observation_scope
+from ..telemetry.recorder import Activity
 from .abort import AbortSignal
 from .agent_progress import read_agent_lifecycle
+
+if TYPE_CHECKING:
+    from ..telemetry.recorder import ObservationRecorder
 
 TaskResult = TypeVar("TaskResult")
 
@@ -106,6 +119,7 @@ def _runs_in_parallel(registry: _ToolRegistry, name: str) -> bool:
 class _AgentLoop(Protocol):
     tool_registry: _ToolRegistry | None
     telemetry: Telemetry
+    capture_recorder: ObservationRecorder | None
     agent_profile: str
     conversation_id: str
 
@@ -239,7 +253,27 @@ async def _traced_execute(
         agent_name=loop.agent_profile,
         conversation_id=loop.conversation_id,
     ) as span:
-        result = await registry.execute(tool_call, _span=span, **options)
+        recorder = loop.capture_recorder
+        operation = recorder.begin_operation(Operation(Kind.TOOL)) if recorder is not None else None
+        if operation is not None:
+            operation.link(LinkFact('tool', tool_call.id))
+        started = operation.offset_ns() if operation is not None else 0
+        with Activity(recorder, "native_tool", {
+            "call_id": tool_call.id, "name": name, "conversation_id": loop.conversation_id,
+        }) as activity, tool_observation_scope(recorder, activity.id, tool_call.id):
+            activity.observe("arguments", tool_call.arguments)
+            try:
+                result = await registry.execute(tool_call, _span=span, **options)
+                outcome = (Result.CANCELLED if result.get('isCanceled') else
+                           Result.FAILED if result.get('isError') else Result.SUCCESS)
+            except BaseException as exc:
+                outcome = Result.CANCELLED if isinstance(exc, asyncio.CancelledError) else Result.FAILED
+                raise
+            finally:
+                if operation is not None:
+                    operation.phase(PhaseFact('execute', started, operation.offset_ns()))
+                    operation.finish(OperationOutcome(Kind.TOOL, outcome))
+            activity.tool_result(result)
         if result.get("isError"):
             span.fail(None, code="tool_error")
         if loop.telemetry.enabled():

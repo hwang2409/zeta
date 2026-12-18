@@ -12,13 +12,16 @@ from tests.support.serve_close import close_serve
 from tests.support.server_client import open_serve_tcp, request
 from zeta.cli.main import build_parser
 from zeta.server.server import ZetaServer
-from zeta.storage_format import FEATURE_EPOCHS, WRITER_EPOCH, advance
+from zeta.storage_format import FEATURE_EPOCHS, WRITER_EPOCH, StorageFeature, advance
 from zeta.tui.app import create_app
 
 # the newest stored features: an older home keeps them off
 _NEWEST = sorted(feature for feature, epoch in FEATURE_EPOCHS.items() if epoch == WRITER_EPOCH)
 _OLDER = WRITER_EPOCH - 1
 _COMMAND = f"zeta storage-format advance --expected-epoch {_OLDER} --target-epoch {WRITER_EPOCH}"
+# the newest home without the serve-gated features named below
+_SERVE_OLDER = FEATURE_EPOCHS[StorageFeature.TOOL_TIMING] - 1
+_SERVE_COMMAND = f"zeta storage-format advance --expected-epoch {_SERVE_OLDER} --target-epoch {WRITER_EPOCH}"
 
 
 async def _hello(home: Path, epoch: int) -> dict[str, object]:
@@ -37,16 +40,16 @@ async def _hello(home: Path, epoch: int) -> dict[str, object]:
 
 @pytest.mark.asyncio
 async def test_serve_hello_names_the_storage_upgrade_on_an_older_home(tmp_path: Path) -> None:
-    older = await _hello(tmp_path / "older", _OLDER)
+    older = await _hello(tmp_path / "older", _SERVE_OLDER)
     upgrade = older.get("storage_upgrade")
     assert upgrade == {
-        "home_epoch": _OLDER,
+        "home_epoch": _SERVE_OLDER,
         "target_epoch": WRITER_EPOCH,
         "unavailable_features": ["tool_timing_v1"],
-        "command": _COMMAND,
+        "command": _SERVE_COMMAND,
     }, "an older home must tell the client what is off and how to advance it"
     assert "tool_timing_v1" not in older["capabilities"]["features"]
-    assert any(_COMMAND in notice for notice in older.get("notices", []))
+    assert any(_SERVE_COMMAND in notice for notice in older.get("notices", []))
 
     current = await _hello(tmp_path / "current", WRITER_EPOCH)
     assert "storage_upgrade" not in current

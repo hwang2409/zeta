@@ -54,6 +54,7 @@ _DURABILITY_CALLBACKS = {
 # evade the inventory. These are durability primitives, gated state moves, or
 # authoritative paths owned by another accepted slice.
 _RAW_PUBLICATION = {
+    ("session_incarnation/__init__.py", "_create", "os.replace"),
     ("storage_format.py", "_publish_manifest", "os.replace"),
     ("project_registry.py", "_rename_without_replacement", "os.rename"),
     ("session_retention/transaction.py", "_move_to_trash", "os.rename"),
@@ -104,6 +105,7 @@ _RAW_PUBLICATION = {
 }
 
 _RAW_DELETION = {
+    ("session_incarnation/__init__.py", "_create", "unlink"),
     # a removed worktree's receipt, in the repository's git dir
     ("worktrees/__init__.py", "remove", "unlink"),
     # Private temporary executable alias; not stored session or project data.
@@ -142,6 +144,12 @@ _RAW_DELETION = {
     ("tui/stderr_capture.py", "_open_capture", "unlink"),
     ("tui/stderr_capture.py", "_retain_logs", "unlink"),
     ("telemetry/receiver/process.py", "_home_id", "unlink"),
+    # Ephemeral capture-v2 socket and receiver-owned 0600 spool files only.
+    ("telemetry/receiver/capture.py", "_bind_socket", "unlink"),
+    ("telemetry/receiver/capture.py", "close", "unlink"),
+    ("telemetry/spool.py", "open_and_cleanup", "unlink"),
+    ("telemetry/spool.py", "create_file", "unlink"),
+    ("telemetry/spool.py", "_purge_locked", "unlink"),
     ("core/transcript_recovery/__init__.py", "_unlink_if_present", "unlink"),
     ("diagnostics/tui_stalls.py", "_append_bounded_record", "unlink"),
     ("mcp/management.py", "_atomic_json", "unlink"),

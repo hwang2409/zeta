@@ -341,6 +341,7 @@ class StallWake:
         *,
         clock: Callable[[], float] = time.time,
         sleep: Callable[[float], Awaitable[object]] = asyncio.sleep,
+        observe_stall: Callable[[], None] | None = None,
     ) -> None:
         self._channel = channel
         self._child = child_instance_id
@@ -349,6 +350,7 @@ class StallWake:
         self._threshold = threshold_seconds
         self._clock = clock
         self._sleep = sleep
+        self._observe_stall = observe_stall
         self._notified: float | None = None
         # a provider hold is quiet time by design: its end restarts the stall clock
         self._held_seen: float | None = None
@@ -384,6 +386,8 @@ class StallWake:
         if self._notified is not None and progress <= self._notified:
             return _MAX_STALL_CHECK_SECONDS
         self._notified = progress
+        if self._observe_stall is not None:
+            self._observe_stall()
         await self._publish(lifecycle, progress, stalled, has_descendants=bool(descendants))
         return _MAX_STALL_CHECK_SECONDS
 

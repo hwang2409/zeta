@@ -4,6 +4,8 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable
 from http import HTTPStatus
+from pathlib import Path
+from uuid import uuid4
 
 import httpx
 
@@ -16,6 +18,13 @@ from ..providers.transport import (
     CodexResponsesTransport,
     HTTPClientLease,
 )
+from ..telemetry.attempt_output import AttemptOutput, finish_output
+from ..telemetry.final_body import (
+    logical_call_scope,
+    process_generation,
+)
+from ..telemetry.owner import ProxyOwner
+from ..telemetry.recorder import ObservationRecorder
 from .errors import Reason, record_failure
 from .responses import InvalidResponses, validated_sse
 
@@ -52,31 +61,67 @@ async def send_error(writer: asyncio.StreamWriter, code: str) -> None:
 
 
 class CodexWire:
-    def __init__(self, credentials: AccountCredentials, *, _client: httpx.AsyncClient | None = None) -> None:
+    def __init__(
+        self,
+        credentials: AccountCredentials,
+        *,
+        _client: httpx.AsyncClient | None = None,
+        capture_home: Path | None = None,
+        capture_socket_path: Path | None = None,
+    ) -> None:
         self._credentials = credentials
         self._lease = HTTPClientLease(_client, timeout=httpx.Timeout(60, connect=10), trust_env=False)
+        self._capture_home = capture_home
+        self._capture_socket_path = capture_socket_path
 
     async def close_after_network(self) -> None:
         await self._lease.close_after_network()
 
-    async def exchange(self, payload: bytes, writer: asyncio.StreamWriter, closing: Callable[[], bool]) -> None:
+    async def exchange(
+        self,
+        payload: bytes,
+        writer: asyncio.StreamWriter,
+        closing: Callable[[], bool],
+        *,
+        request_id: str | None = None,
+    ) -> None:
         committed = False
 
-        async def consume(response: httpx.Response) -> None:
+        async def consume(response: httpx.Response, observation: AttemptOutput | None) -> None:
             nonlocal committed
             committed = True
             writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n")
-            async for frame in validated_sse(response.aiter_bytes()):
-                for offset in range(0, len(frame), 128 * 1024):
-                    writer.write(frame[offset : offset + 128 * 1024])
-                    async with asyncio.timeout(5):
-                        await writer.drain()
+            try:
+                async for frame in validated_sse(response.aiter_bytes(), observation):
+                    for offset in range(0, len(frame), 128 * 1024):
+                        writer.write(frame[offset : offset + 128 * 1024])
+                        async with asyncio.timeout(5):
+                            await writer.drain()
+            except InvalidResponses:
+                finish_output(observation, "frame_rejected")
+                raise
+            except (ConnectionError, TimeoutError):
+                finish_output(observation, "client_disconnected")
+                raise
+
+        req_id = request_id or f"req_{uuid4().hex}"
+        recorder = (
+            ObservationRecorder.for_owner(self._capture_home, ProxyOwner(process_generation(), req_id))
+            if self._capture_home is not None
+            else None
+        )
 
         try:
-            async with self._lease.borrow("codex response") as client:
-                status = await CodexResponsesTransport.passthrough(
-                    client, self._credentials, self._lease.borrow("codex refresh"), payload, consume, closing,
-                )
+            with logical_call_scope(
+                recorder=recorder,
+                logical_owner_class="proxy_raw",
+                group_id=req_id,
+                socket_path=self._capture_socket_path,
+            ):
+                async with self._lease.borrow("codex response") as client:
+                    status = await CodexResponsesTransport.passthrough(
+                        client, self._credentials, self._lease.borrow("codex refresh"), payload, consume, closing,
+                    )
             if status is None:
                 return
             code = _UPSTREAM[status]

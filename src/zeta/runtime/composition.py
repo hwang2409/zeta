@@ -36,8 +36,11 @@ from ..providers.completion import CompletionRetryBudget
 from ..providers.rate_limit_hold import credential_fingerprint
 from ..skills import SkillCatalog
 from ..skills.agent_catalog import AgentCatalog
-from ..storage_format import open_writer
+from ..storage_format import open_writer, writer_epoch
 from ..telemetry import Telemetry
+from ..telemetry.fact_versions import artifact, instruction_versions, versions
+from ..telemetry.facts import Dimension, Kind, VersionFact
+from ..telemetry.recorder import ObservationRecorder
 from ..tools._shared import tool_process_record
 from ..tools._shared.user_discovery import ExternalToolDiscovery, apply_external_tools
 from ..tools.code._guest import missing_runtime_notice
@@ -188,13 +191,19 @@ def compose_runtime(
             )
             cleanup.enter_context(opened.store)
         metadata = opened.metadata
+        capture_home = telemetry.capture_home() if telemetry is not None else None
+        capture_recorder = (
+            ObservationRecorder.capture(capture_home, metadata.session_id)
+            if capture_home is not None
+            else None
+        )
         homes = account_homes if account_homes is not None else AccountHomes()
         account_context = SessionAccountContext.load(
             home, manager, metadata, account_runtime=homes.open(account_home(home))
         )
         if require_selected_account:
-            account_context.require_active_available(provider)
-        backend_kwargs.update(account_context.backend_kwargs(provider))
+            account_context.require_active_available(provider, recorder=capture_recorder)
+        backend_kwargs.update(account_context.backend_kwargs(provider, recorder=capture_recorder if not require_selected_account else None))
         backend, selected_model = backend_builder(
             provider, session_model, **backend_kwargs
         )
@@ -291,10 +300,11 @@ def compose_runtime(
                 else cwd
             ),
         }
-        if project_context.prompt_recipe is None:
+        runtime_prompt = None if project_context.prompt_recipe is None else _runtime_prompt(project_context)
+        if runtime_prompt is None:
             loop_kwargs["system_prompt"] = project_context.system_prompt
         else:
-            loop_kwargs["runtime_prompt"] = _runtime_prompt(project_context)
+            loop_kwargs["runtime_prompt"] = runtime_prompt
         if max_turns is not None and max_turns > 0:
             loop_kwargs["max_turns"] = max_turns
         registry = ToolRegistry(
@@ -337,6 +347,7 @@ def compose_runtime(
             registry.unregister("request_attention")
             register_fork(registry)
         cleanup.callback(registry.background_tasks.release_directory)
+        policy.capture_recorder = capture_recorder
         loop = AgentLoop(
             backend,
             opened.store,
@@ -348,6 +359,7 @@ def compose_runtime(
             project_registry=project_registry,
             max_agent_depth=config.agents_max_depth,
             telemetry=telemetry,
+            capture_recorder=capture_recorder,
             **loop_kwargs,
         )
         if project_registry is not None and metadata.project_id and not metadata.parent_session_id:
@@ -443,7 +455,12 @@ def compose_runtime(
                             loop.register_backend_owner(memory_backend)
                 await loop.prepare_session_tree_budget()
                 return await complete_reconciliation(
-                    memory_backend, prompt, budget, admission=loop.context_assembler.request_admission,
+                    memory_backend,
+                    prompt,
+                    budget,
+                    admission=loop.context_assembler.request_admission,
+                    project_id=metadata.project_id,
+                    capture_home=capture_home,
                 )
 
             assert project_registry is not None
@@ -530,6 +547,31 @@ def compose_runtime(
             ),
         )
         cleanup.pop_all()
+        if capture_recorder is not None:
+            account = backend_kwargs.get('account')
+            values = [
+                VersionFact(Dimension.SESSION_EPOCH, writer_epoch()),
+                VersionFact(Dimension.PROVIDER, provider),
+                artifact(Dimension.ACCOUNT, str(account)) if account is not None else
+                VersionFact(Dimension.ACCOUNT, reason='not_observable'),
+                VersionFact(Dimension.MODEL, selected_model) if selected_model else
+                VersionFact(Dimension.MODEL, reason='unavailable'),
+                artifact(Dimension.BEHAVIOR, {
+                    'token_budget': effective_budget, 'stall_seconds': config.stream_stall_seconds,
+                    'stall_retries': config.stream_stall_retries, 'approvals': config.enforce_approvals,
+                    'max_child_depth': config.agents_max_depth, 'external_tools': config.allow_external_tools,
+                }),
+                artifact(Dimension.TOOL_SCHEMA, loop.tool_schemas),
+                artifact(Dimension.TOOL_REGISTRY, tuple(schema.get('name') for schema in loop.tool_schemas)),
+                artifact(Dimension.SKILL_CATALOG, skill_catalog.to_snapshot()),
+                *instruction_versions(project_context.system_prompt, runtime_prompt.prompt_components if runtime_prompt else {}),
+            ]
+            # Composition owns the selected profile, not a fresh catalog lookup.
+            profile = next((entry for entry in agent_catalog.to_snapshot()
+                            if entry.get('name') == loop.agent_profile), None)
+            values.append(artifact(Dimension.PROFILE, profile) if profile is not None else
+                          VersionFact(Dimension.PROFILE, reason='profile_unavailable'))
+            versions(capture_recorder, Kind.RESTART if resuming else Kind.SESSION, values)
         return composition
 
 

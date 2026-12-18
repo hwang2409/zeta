@@ -16,6 +16,8 @@ from ...config.live import (
 from ...protocol.types import StreamEvent, StreamEventType, harness_notice
 from ...skills import SkillCatalog
 from ...skills.agent_catalog import AgentCatalog
+from ...telemetry.fact_versions import artifact, versions
+from ...telemetry.facts import Dimension, Kind, Result, VersionFact
 from ..prompt import RuntimePrompt
 
 
@@ -133,7 +135,31 @@ class LiveConfigMixin:
             listeners=tuple(self._live_config_listeners),
         )
         async with self._live_config_lock:
-            candidate = await asyncio.to_thread(watcher.prepare, base, force=force)
+            recorder = getattr(self, "capture_recorder", None)
+
+            def prepare():
+                candidate = watcher.prepare(base, force=force)
+                values = ()
+                if recorder is not None and candidate is not None and candidate.changed:
+                    values = (
+                        artifact(Dimension.SKILL_CATALOG, candidate.skill_snapshot) if candidate.skill_snapshot is not None
+                        else VersionFact(Dimension.SKILL_CATALOG, reason='unavailable'),
+                        artifact(Dimension.AGENT_CATALOG, candidate.agent_snapshot) if candidate.agent_snapshot is not None
+                        else VersionFact(Dimension.AGENT_CATALOG, reason='unavailable'),
+                        artifact(Dimension.TOOL_SCHEMA, candidate.tool_schemas),
+                    )
+                return candidate, values
+
+            try:
+                candidate, facts = await asyncio.to_thread(prepare)
+            except Exception:  # Observe the failed preparation, then preserve its exception.
+                if recorder is not None:
+                    versions(recorder, Kind.SESSION, (
+                        VersionFact(Dimension.SKILL_CATALOG, reason='unavailable'),
+                        VersionFact(Dimension.AGENT_CATALOG, reason='unavailable'),
+                        VersionFact(Dimension.TOOL_SCHEMA, reason='unavailable'),
+                    ), result=Result.FAILED)
+                raise
             if candidate is None or not self._live_config_base_is_current(base):
                 return
             watcher.commit(candidate)
@@ -155,6 +181,8 @@ class LiveConfigMixin:
                 listener.commit_live_config(prepared)
             self._live_skill_catalog_snapshot = candidate.skill_snapshot
             self._live_agent_catalog_snapshot = candidate.agent_snapshot
+            if recorder is not None:
+                versions(recorder, Kind.SESSION, facts)
             if publish and candidate.notice:
                 self._live_config_notices.append(candidate.notice)
             if publish and candidate.payload is not None:

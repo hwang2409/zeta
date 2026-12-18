@@ -11,6 +11,7 @@ from acp.schema import SessionNotification
 from pydantic import ValidationError
 
 from ..agent.resume_descriptor import valid_external_session_id
+from ..telemetry.attempt_output import AttemptOutput, observe_record
 from .config import _unique_object
 
 STARTUP_SECONDS = 30
@@ -141,6 +142,7 @@ class BoundedACPTransport:
         self.restoring: str | None = None
         self.replay_bytes = 0
         self.replay_frames = 0
+        self.activity: AttemptOutput | None = None
         self.prompting = False
         self.prompt_settled = asyncio.Event()
         self.incoming: dict[int | str, str] = {}
@@ -185,6 +187,13 @@ class BoundedACPTransport:
                 self.fail("acp_limit", "outbound frame")
                 return
             self.writer.write(data)
+            params = message.get("params")
+            if self.activity is not None and method == "session/prompt" and isinstance(params, dict):
+                self.activity.observe("prompt", params.get("prompt"))
+            elif permission_reply:
+                observe_record(self.activity, "permission_decision", {
+                    "request_id": request_id, "result": message.get("result"), "error": message.get("error"),
+                })
             if method is None and request_id in self.incoming:
                 del self.incoming[request_id]
                 if not self.incoming:
@@ -234,9 +243,53 @@ class BoundedACPTransport:
             if not _valid_envelope(message):
                 self._reject(-32600)
                 return None
+            self._observe_prompt_update(message, len(raw))
             if self._dispatchable(message, len(raw)):
+                self._observe_permission(message)
                 return message
         return None
+
+    def _prompt_params(self, message: dict[str, Any]) -> dict[str, Any] | None:
+        if not self.prompting or self.prompt_settled.is_set():
+            return None
+        params = message.get("params")
+        return params if isinstance(params, dict) and params.get("sessionId") == self.session_id else None
+
+    def _observe_prompt_update(self, message: dict[str, Any], size: int) -> None:
+        activity = self.activity
+        if activity is None or message.get("method") != "session/update" or "id" in message:
+            return
+        params = self._prompt_params(message)
+        if params is None:
+            return
+        update = params.get("update")
+        tag = update.get("sessionUpdate") if isinstance(update, dict) else None
+        if tag == "agent_message_chunk":
+            # Session observes this channel after enforcing its normalized output limit.
+            return
+        if tag in ("tool_call", "tool_call_update", "agent_thought_chunk"):
+            if size > PROGRESS_BYTES:
+                activity.observe(tag, None, incomplete="acp_progress_limit")
+            elif tag == "agent_thought_chunk":
+                content = update.get("content")
+                text = content.get("text") if isinstance(content, dict) and content.get("type") == "text" else None
+                if isinstance(text, str):
+                    activity.scalar_delta((tag,), text)
+                else:
+                    activity.observe(tag, None, incomplete="unsupported_content_block")
+            else:
+                activity.observe(tag, update)
+            return
+        disposition = "unknown_update" if isinstance(tag, str) and tag not in _UPDATE_TYPES else "unsupported_update"
+        activity.observe(disposition, update, incomplete="unsupported_update_shape" if not isinstance(tag, str) else None)
+
+    def _observe_permission(self, message: dict[str, Any]) -> None:
+        if (self.activity is not None and message.get("method") == "session/request_permission"
+                and (params := self._prompt_params(message)) is not None):
+            self.activity.observe("permission_request", {
+                "request_id": message["id"], "tool_call": params.get("toolCall"),
+                "options": params.get("options"),
+            })
 
     def _reject(self, code: int) -> None:
         # Fixed payload only, synchronously queued before waking the close owner.

@@ -529,7 +529,8 @@ class _FixedReceiver:
 
 
 @pytest.mark.asyncio
-async def test_status_card_renders_the_receiver_line(tmp_path) -> None:
+@pytest.mark.parametrize(("lost", "suffix"), [(None, ""), (0, ""), (3, " · up to 3 captures lost at receiver restart")])
+async def test_status_card_renders_the_receiver_line(tmp_path, lost, suffix) -> None:
     exported = TelemetryStatus(True, "healthy", None, time.time_ns() - 5 * 10**9)
     store = ConversationStore(tmp_path / "sessions")
     app = TUIApp(
@@ -537,7 +538,9 @@ async def test_status_card_renders_the_receiver_line(tmp_path) -> None:
         provider="codex",
         model="offline",
         console=Console(file=StringIO(), force_terminal=True),
-        telemetry=Telemetry(_StatusOnlyTelemetry(exported), _FixedReceiver(ReceiverState("ready"))),
+        telemetry=Telemetry(_StatusOnlyTelemetry(exported), _FixedReceiver(
+            ReceiverState("ready", capture={"receiver_down_unrecorded_attempts": lost}),
+        )),
         otel_endpoint="http://127.0.0.1:4323/v1/traces",
     )
     try:
@@ -546,13 +549,17 @@ async def test_status_card_renders_the_receiver_line(tmp_path) -> None:
         app._install_full_screen_layout(session)
         app.open_status_card(app.slash_status())
 
-        screen = await _render_status(session, 120, 30)
+        screen = await _render_status(session, 160, 30)
         rows = [
-            "".join(screen.data_buffer[y][x].char for x in range(120)) for y in range(30)
+            "".join(screen.data_buffer[y][x].char for x in range(160)) for y in range(30)
         ]
-        receiver_rows = [row for row in rows if "otel receiver:" in row]
+        receiver_rows = [index for index, row in enumerate(rows) if "otel receiver:" in row]
         assert len(receiver_rows) == 1, rows
-        assert "otel receiver: http://127.0.0.1:4323/v1/traces ready, last export ok" in receiver_rows[0]
+        assert "otel receiver: http://127.0.0.1:4323/v1/traces ready, last export ok" in rows[receiver_rows[0]]
+        # The card wraps a long value onto the rows below it.
+        card = " ".join(row.strip(" │") for row in rows[receiver_rows[0]:])
+        assert ("captures lost" in card) == bool(suffix), rows
+        assert " ".join(suffix.split()) in " ".join(card.split()), rows
     finally:
         await app.close()
 

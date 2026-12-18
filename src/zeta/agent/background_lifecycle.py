@@ -31,6 +31,7 @@ from ..protocol.types import (
 )
 from ..worktrees.child import release_finished_worktree
 from . import conversation_channel
+from ._child_spawn import child_terminal
 from .background_owner import BackgroundAgentOwner
 from .child_run_owner import ChildRunTransitionOwner
 from .conversation_channel import recover_orphaned_questions
@@ -682,6 +683,7 @@ async def finish_background_child(
                     tool_call.id if lifecycle_state == "canceled" else None
                 ),
             )
+            child_terminal(getattr(child_loop, 'capture_recorder', None), child_instance_id, lifecycle_state, turns_used)
             for transferred_id in transferred:
                 background_owner.adopt(transferred_id, effective_parent_store, effective_parent_id)
             await background_owner.conversation_channel.close_questions(

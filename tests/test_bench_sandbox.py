@@ -27,7 +27,8 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def _load_sandbox():
+def _load_sandbox(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.syspath_prepend(str(ROOT / "scripts/bench"))
     spec = importlib.util.spec_from_file_location(
         "bench_sandbox", ROOT / "scripts/bench/sandbox.py"
     )
@@ -387,7 +388,7 @@ def test_bench_serve_probe_reaches_only_the_local_stub(
 def test_sandbox_setup_failure_removes_root_and_closes_stub(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failing: str
 ) -> None:
-    sandbox = _load_sandbox()
+    sandbox = _load_sandbox(monkeypatch)
     perf = tmp_path / "perf"
     monkeypatch.setattr(sandbox, "PERF", perf)
     stubs = []

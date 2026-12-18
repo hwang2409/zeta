@@ -200,7 +200,7 @@ FEATURE_EFFECTS: dict[FeatureDescriptor, str] = {
     FeatureDescriptor.TELEMETRY_READ_V1: (
         'enables the read-only `telemetry_status`, `telemetry_sessions`, `telemetry_trace`, '
         '`telemetry_overview`, `telemetry_models`, `telemetry_tools`, `telemetry_errors`, `telemetry_series`, '
-        'and `telemetry_agent_tree` methods'
+        '`telemetry_agent_tree`, and `telemetry_session_detail` methods'
     ),
     FeatureDescriptor.STATE_READ_V1: (
         'enables `state_catalog`, `state_projects`, `state_memory`, `state_memory_detail`, `state_inbox`, '

@@ -32,6 +32,7 @@ from .quota import QuotaHold, quota_reset
 if TYPE_CHECKING:
     from ..core.store import ConversationStore
     from ..runtime.loop import AgentLoop
+    from ..telemetry.recorder import ObservationRecorder
     from ..tools._shared.tool_process_record import ExternalProcessRecord
     from ..tools.agent.approval import ChildApprovalPolicy
     from .session import ACPSession
@@ -51,6 +52,7 @@ class _ExternalChild:
     session_id: str | None = None
     prompt_seq: int = 0
     ready: asyncio.Future[None] | None = None
+    recorder: ObservationRecorder | None = None
 
     @classmethod
     async def select(
@@ -74,7 +76,7 @@ class _ExternalChild:
             raise ChildControlError(
                 "state_unavailable", detail=f"agent error: {harness} is not enabled in home acp.json",
             )
-        return cls(harness, config, selected_model)
+        return cls(harness, config, selected_model, recorder=loop.capture_recorder)
 
     def resume_descriptor(self, cwd: str, description: str, depth: int, max_turns: int | None) -> dict[str, object]:
         return {"harness": self.harness, "process": None, "cwd": cwd, "description": description, "depth": depth,
@@ -108,7 +110,7 @@ class _ExternalChild:
             partial(approval_policy._request_external_approval, owner=owner, publish=publish)
             if approval_policy is not None else None
         )
-        session = ACPSession(child_store.session_dir, request_approval)
+        session = ACPSession(child_store.session_dir, request_approval, recorder=self.recorder)
 
         async def close() -> None:
             try:
@@ -137,7 +139,7 @@ class _ExternalChild:
                 sequence += 1
                 await checkpoint(prompt_seq=sequence, prompt_state="pending")
                 try:
-                    return await session.prompt(text, on_tool, on_text)
+                    return await session.prompt(text, on_tool, on_text, sequence=sequence)
                 except Exception as exc:
                     await checkpoint(prompt_state="failed")
                     if isinstance(exc, ACPError) and exc.kind == "acp_agent_error" and self.harness == "agy":

@@ -238,10 +238,10 @@ def _codex_token(account_id: str) -> str:
 
 
 def _account_context(
-    tmp_path: Path,
+    tmp_path: Path, *, home: Path | None = None,
 ) -> tuple[SessionAccountContext, object, AccountId, AccountId]:
     tmp_path.mkdir(mode=0o700, exist_ok=True)
-    home = tmp_path / "home"
+    home = home if home is not None else tmp_path / "home"
     advance(home, expected_epoch=0)
     first = AccountId("codex", "first")
     second = AccountId("codex", "second")
@@ -1249,3 +1249,101 @@ async def test_switch_after_recency_refresh_applies(tmp_path: Path) -> None:
     assert not context.account_state_unknown
     _assert_switch_state(context, second, second_backend, loop, sequence=1, boundary=4)
     opened.store.close()
+
+
+@pytest.mark.platform
+@pytest.mark.asyncio
+async def test_account_switch_at_receiver(tmp_path: Path) -> None:
+    from dataclasses import replace
+
+    from tests.support.owned import hang_guard
+    from tests.telemetry.test_capture_v2 import _capture_env
+    from zeta.telemetry.attempt_output import _WRITER
+    from zeta.telemetry.receiver.reader import iter_operations
+    from zeta.telemetry.recorder import ObservationRecorder
+    from zeta.telemetry.redaction import canonicalize
+
+    with _capture_env(tmp_path, use_default_socket=True) as env:
+        (env.telemetry_dir / 'home-id').write_text('a' * 32 + '\n')
+        context, opened, first, second = await asyncio.to_thread(_account_context, tmp_path, home=env.home)
+        try:
+            loop = _switch_loop(object())
+            backend = object()
+            recorder = ObservationRecorder.capture(env.home, opened.store.session_id)
+            assert recorder is not None
+            loop.capture_recorder = recorder
+            assert await asyncio.to_thread(context.resolve, 'codex') == first
+            await context.switch_active(loop, second, boundary=4, provider='codex', build_backend=lambda _a: backend)
+            await asyncio.to_thread(_assert_switch_state, context, second, backend, loop, sequence=1, boundary=4)
+            await asyncio.to_thread(lambda: _WRITER.submit(lambda: None).result(hang_guard()))
+            row, = iter_operations(env.home, recorder.owner)
+            assert row['terminal_kind'] == 'success'
+            triggers = [r['scalar']['trigger'] for r in row['records'] if r['record_kind'] == 'decision']
+            assert triggers == ['account_switch']
+            dimensions = {r['scalar']['dimension']: r['scalar']['value'] for r in row['records'] if r['record_kind'] == 'version'}
+            assert dimensions == {
+                'provider': 'codex', 'model': opened.metadata.model,
+                'account': canonicalize(str(second)).hash.removeprefix('v2:'),
+            }
+            next_backend = object()
+            committed = await context.switch_model(
+                loop, prepare=lambda metadata: replace(metadata, model='gpt-5.6-sol'),
+                build_backend=lambda _: next_backend,
+            )
+            persisted = await asyncio.to_thread(context.manager.read_metadata, committed.session_id)
+            assert persisted.model == committed.model == 'gpt-5.6-sol'
+            assert loop.backend is next_backend
+            await asyncio.to_thread(lambda: _WRITER.submit(lambda: None).result(hang_guard()))
+            initial, switched = iter_operations(env.home, recorder.owner)
+            assert initial == row and switched['terminal_kind'] == 'success'
+            assert [r['subtype'] for r in switched['records'] if r['record_kind'] == 'decision'] == ['model_switch']
+            assert {r['subtype']: r['scalar']['value'] for r in switched['records'] if r['record_kind'] == 'version'} == {
+                'provider': persisted.provider, 'model': persisted.model,
+                'account': canonicalize(str(await asyncio.to_thread(context.resolve, persisted.provider))).hash.removeprefix('v2:'),
+            }
+        finally:
+            opened.store.close()
+            context.manager._release_storage_lease()
+
+
+@pytest.mark.platform
+@pytest.mark.parametrize('selection', ['reuse', 'commit', 'unpinned'])
+def test_account_resolve_at_receiver(tmp_path, selection):
+    from tests.support.owned import hang_guard
+    from tests.telemetry.test_capture_v2 import _capture_env
+    from zeta.telemetry.attempt_output import _WRITER
+    from zeta.telemetry.receiver.reader import iter_operations
+    from zeta.telemetry.recorder import ObservationRecorder
+    from zeta.telemetry.redaction import canonicalize
+
+    with _capture_env(tmp_path, use_default_socket=True) as env:
+        (env.telemetry_dir / 'home-id').write_text('a' * 32 + '\n')
+        advance(env.home, expected_epoch=0)
+        account = AccountId('codex', 'selected' if selection != 'unpinned' else 'default')
+        if selection != 'unpinned':
+            named_account_credentials(env.home, account.provider, account.name).save(
+                OAuthTokens(_codex_token(account.name), 'refresh', 4_000_000_000),
+            )
+            AccountStore(env.home).set_default(account)
+        manager = SessionManager(env.home)
+        try:
+            opened = manager.create(provider='codex', model='gpt-5.6-luna', cwd=tmp_path)
+            with opened.store:
+                if selection == 'reuse':
+                    manager.record_account_selection(opened.metadata, account, boundary=0)
+                context = SessionAccountContext.load(env.home, manager, opened.metadata)
+                recorder = ObservationRecorder.capture(env.home, opened.metadata.session_id)
+                assert recorder is not None
+                assert context.resolve('codex', recorder=recorder) == account
+                metadata = manager.read_metadata(opened.metadata.session_id)
+                assert metadata.selected_accounts == ({} if selection == 'unpinned' else {'codex': str(account)})
+                _WRITER.submit(lambda: None).result(hang_guard())
+                row, = iter_operations(env.home, recorder.owner)
+                assert row['terminal_kind'] == 'success'
+                detail, = [record['scalar'] for record in row['records'] if record['record_kind'] == 'decision']
+                assert detail['trigger'] == {'reuse': 'account_pin_reused', 'commit': 'account_pin_committed',
+                                             'unpinned': 'account_unpinned'}[selection]
+                versions = {r['subtype']: r['scalar']['value'] for r in row['records'] if r['record_kind'] == 'version'}
+                assert versions == {'provider': account.provider, 'account': canonicalize(str(account)).hash.removeprefix('v2:')}
+        finally:
+            manager._release_storage_lease()

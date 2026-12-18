@@ -31,6 +31,7 @@ from .usage import read_usage, record_usage_snapshot
 
 if TYPE_CHECKING:
     from ..core.session import SessionManager, SessionMetadata
+    from ..telemetry.recorder import ObservationRecorder
 
 
 ACCOUNT_SWITCH_LOCK_TIMEOUT_SECONDS = OAUTH_REFRESH_TIMEOUT_SECONDS
@@ -176,7 +177,30 @@ class SessionAccountContext:
                 "or choose another with /accounts in an open session"
             )
 
-    def resolve(self, provider: str) -> AccountId:
+    def resolve(self, provider: str, *, recorder: ObservationRecorder | None = None) -> AccountId:
+        def observed(account: AccountId, *, pinned_before: bool, pinned_after: bool) -> AccountId:
+            if recorder is not None:
+                from ..telemetry.fact_versions import artifact
+                from ..telemetry.facts import (
+                    Decision,
+                    DecisionFact,
+                    Dimension,
+                    Kind,
+                    Operation,
+                    OperationOutcome,
+                    Result,
+                    VersionFact,
+                )
+
+                trigger = (Decision.ACCOUNT_PIN_REUSED if pinned_before else
+                           Decision.ACCOUNT_PIN_COMMITTED if pinned_after else Decision.ACCOUNT_UNPINNED)
+                op = recorder.begin_operation(Operation(Kind.SESSION))
+                op.decision(DecisionFact(trigger))
+                op.version(artifact(Dimension.ACCOUNT, str(account)))
+                op.version(VersionFact(Dimension.PROVIDER, account.provider))
+                op.finish(OperationOutcome(Kind.SESSION, Result.SUCCESS))
+            return account
+
         canonical = account_provider(provider)
         if canonical is None:
             raise ValueError("provider does not use a named account")
@@ -186,7 +210,7 @@ class SessionAccountContext:
         if selected is not None:
             if not self._frozen:
                 self._require_pinned(selected)
-            return selected
+            return observed(selected, pinned_before=True, pinned_after=True)
         if self._frozen:
             raise AccountError(
                 f"child account snapshot has no {canonical} account; start a new child"
@@ -199,21 +223,21 @@ class SessionAccountContext:
                     self.metadata, selected, boundary=0
                 )
                 self._pins[canonical] = selected
-        return selected
+        return observed(selected, pinned_before=False, pinned_after=canonical in self._pins)
 
-    def require_active_available(self, provider: str) -> None:
+    def require_active_available(self, provider: str, *, recorder: ObservationRecorder | None = None) -> None:
         canonical = account_provider(provider)
         if canonical is None or api_key_mode(provider):
             return
-        selected = self.resolve(canonical)
+        selected = self.resolve(canonical, recorder=recorder)
         if self.store.contains(selected):
             self.store.require_available(selected)
 
-    def backend_kwargs(self, provider: str) -> dict[str, object]:
+    def backend_kwargs(self, provider: str, *, recorder: ObservationRecorder | None = None) -> dict[str, object]:
         result: dict[str, object] = {"home": self.home}
         canonical = account_provider(provider)
         if canonical is not None and not api_key_mode(provider):
-            self.resolve(provider)
+            self.resolve(provider, recorder=recorder)
             if self.account_runtime is not None:
                 result["account_runtime"] = self.account_runtime
             if (account := self._pins.get(canonical)) is not None:
@@ -717,6 +741,36 @@ class SessionAccountContext:
         self._switch_sequences = state.switch_sequences
         self._active_provider = state.active_provider
         retired = loop.apply_backend_state(state.backend_state)
+        recorder = getattr(loop, 'capture_recorder', None)
+        if recorder is not None:
+            from ..telemetry.fact_versions import artifact
+            from ..telemetry.facts import (
+                Decision,
+                DecisionFact,
+                Dimension,
+                Kind,
+                Operation,
+                OperationOutcome,
+                Result,
+                VersionFact,
+            )
+
+            old, new = state.previous_metadata, state.metadata
+            triggers = []
+            if old.selected_accounts != new.selected_accounts:
+                triggers.append(Decision.ACCOUNT_SWITCH)
+            if (old.provider, old.model) != (new.provider, new.model):
+                triggers.append(Decision.MODEL_SWITCH)
+            if triggers:
+                operation = recorder.begin_operation(Operation(Kind.SESSION))
+                for trigger in triggers:
+                    operation.decision(DecisionFact(trigger))
+                operation.version(VersionFact(Dimension.PROVIDER, new.provider))
+                operation.version(VersionFact(Dimension.MODEL, new.model))
+                account = state.pins.get(state.active_provider) if state.active_provider is not None else None
+                operation.version(artifact(Dimension.ACCOUNT, str(account)) if account is not None else
+                                  VersionFact(Dimension.ACCOUNT, reason='not_observable'))
+                operation.finish(OperationOutcome(Kind.SESSION, Result.SUCCESS))
         self._account_state_unknown = False
         self._unknown_state = None
         return retired

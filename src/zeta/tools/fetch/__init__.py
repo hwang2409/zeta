@@ -7,13 +7,16 @@ import codecs
 import io
 import os
 import socket
+import time
 import zlib
-from collections.abc import AsyncIterator, Callable, Mapping
+from collections.abc import AsyncIterator, Callable, Iterator, Mapping
 from contextlib import AsyncExitStack, asynccontextmanager
 from functools import partial
 from html.parser import HTMLParser
 from ipaddress import IPv4Address, IPv6Address, ip_address, ip_network
-from typing import Any, BinaryIO, NamedTuple
+from itertools import count
+from types import TracebackType
+from typing import Any, BinaryIO, Literal, NamedTuple
 from urllib.parse import urljoin, urlsplit
 
 import httpx
@@ -21,6 +24,17 @@ import httpx
 from ...core.abort import AbortSignal
 from ...core.thread_call import run_owned_thread_call
 from ...protocol.types import StructuredToolResult
+from ...telemetry.effects import (
+    NetworkBodyObserved,
+    NetworkCancelled,
+    NetworkEffectSpec,
+    NetworkFailed,
+    NetworkPartial,
+    NetworkResponseObserved,
+    NetworkSuccess,
+    normalize_url,
+)
+from ...telemetry.final_body import begin_current_effect, current_effect_link
 from .._web_clients import SessionWebClients
 from ..code import output_budget
 from ..registry import (
@@ -264,6 +278,7 @@ async def _get_response_to_file(
     headers: Mapping[str, str] | None = None,
     received_destination: BinaryIO | None = None,
     web_clients: SessionWebClients,
+    effect_ordinals: Iterator[int] | None = None,
 ) -> httpx.Response:
     """Stream a bounded, decoded response body into a seekable file."""
 
@@ -283,6 +298,7 @@ async def _get_response_to_file(
                 destination=destination,
                 received_destination=received_destination,
                 web_clients=web_clients,
+                effect_ordinals=effect_ordinals,
             )
         except _DecompressionFailed as exc:
             if attempt == 0 and not _has_identity_encoding(request_headers):
@@ -310,6 +326,7 @@ async def _request_and_decode(
     destination: BinaryIO,
     received_destination: BinaryIO | None,
     web_clients: SessionWebClients,
+    effect_ordinals: Iterator[int] | None = None,
 ) -> httpx.Response:
     try:
         current_url = url
@@ -327,33 +344,58 @@ async def _request_and_decode(
                 client = await stack.enter_async_context(
                     web_clients.anonymous(origin)
                 )
+                effect: _FetchEffect | None = None
+
+                def seal_current(_type: type[BaseException] | None, exc: BaseException | None,
+                                 _traceback: TracebackType | None) -> None:
+                    # Stack closes here, before the next redirect iteration can rebind effect.
+                    if effect is not None:  # noqa: B023
+                        effect.seal(exc)  # noqa: B023
+
+                if effect_ordinals is not None:
+                    stack.push(seal_current)
                 # Dial only the addresses classified above; never re-resolve.
                 for index, address in enumerate(addresses):
+                    stream_url = _pinned_url(current_url, address.dial)
+                    stream_params = params if redirects_followed == 0 else None
+                    stream_headers = {**request_headers, "Host": _host_header(current_url)}
+                    if effect_ordinals is not None:
+                        effect = _FetchEffect(NetworkEffectSpec(
+                            "network", "request", current_method, normalize_url(current_url, stream_params),
+                            next(effect_ordinals), index, private_target,
+                        ))
                     try:
                         response = await stack.enter_async_context(
                             client.stream(
                                 current_method,
-                                _pinned_url(current_url, address.dial),
-                                params=params if redirects_followed == 0 else None,
+                                stream_url,
+                                params=stream_params,
                                 data=current_data,
-                                headers={
-                                    **request_headers,
-                                    "Host": _host_header(current_url),
-                                },
+                                headers=stream_headers,
                                 extensions={"sni_hostname": parsed.hostname},
                             )
                         )
                         break
-                    except httpx.ConnectError:
+                    except httpx.ConnectError as exc:
                         if index == len(addresses) - 1:
                             raise
+                        if effect is not None:
+                            effect.seal(exc)
+                            effect = None
+                if effect is not None:
+                    effect.status = response.status_code
+                    effect.handle.observe(NetworkResponseObserved(response.status_code, response.is_redirect))
                 if response.is_redirect:
                     location = response.headers.get("location")
                     if not location:
+                        if effect is not None:
+                            effect.failure = "redirect_missing_location"
                         raise ValueError(
                             "request failed: redirect response missing location"
                         )
                     if redirects_followed >= MAX_REDIRECTS:
+                        if effect is not None:
+                            effect.failure = "redirect_limit"
                         raise ValueError(
                             f"request failed: redirect limit exceeded ({MAX_REDIRECTS})"
                         )
@@ -364,19 +406,28 @@ async def _request_and_decode(
                     redirects_followed += 1
                     continue
                 if response.status_code >= 400:
+                    if effect is not None:
+                        effect.failure = "http_status"
                     reason = response.reason_phrase or "HTTP error"
                     raise ValueError(
                         f"request failed: HTTP {response.status_code} {reason}"
                     )
+                if effect is not None:
+                    effect.failure = "decode"
                 partial_notice = await _decode_body_to_file(
                     response,
                     destination=destination,
                     received_destination=received_destination,
                     max_bytes=max_bytes,
+                    effect=effect,
                 )
+                if effect is not None:
+                    effect.failure = "flush"
                 await _run_worker(
                     _flush_destinations, destination, received_destination
                 )
+                if effect is not None:
+                    effect.failure = "request"
                 headers = response.headers.copy()
                 headers.pop("content-encoding", None)
                 headers.pop("content-length", None)
@@ -401,6 +452,48 @@ async def _request_and_decode(
         raise ValueError(f"request failed: {exc}") from exc
 
 
+class _FetchEffect:
+    """Facts for one stream invocation, sealed after its existing exit path."""
+
+    def __init__(self, spec: NetworkEffectSpec) -> None:
+        self.handle = begin_current_effect(spec)
+        self.started = time.monotonic_ns()
+        self.status: int | None = None
+        self.decoder: _BodyDecoder | None = None
+        self.failure: Literal[
+            "connect", "timeout", "http_status", "redirect_missing_location", "redirect_limit", "decode", "flush", "request",
+        ] = "request"
+
+    def seal(self, exc: BaseException | None) -> None:
+        duration = time.monotonic_ns() - self.started
+        received = decoded = 0
+        if self.decoder is not None:
+            received = self.decoder.received
+            decoded = self.decoder.decompressed
+            self.handle.observe(NetworkBodyObserved(received, decoded))
+        if isinstance(exc, asyncio.CancelledError):
+            self.handle.finish(NetworkCancelled("cancelled", self.status, received, decoded, duration))
+        elif exc is not None:
+            failure = self.failure
+            if isinstance(exc, httpx.ConnectError):
+                failure = "connect"
+            elif isinstance(exc, httpx.TimeoutException):
+                failure = "timeout"
+            elif isinstance(exc, httpx.TooManyRedirects):
+                failure = "redirect_limit"
+            elif isinstance(exc, httpx.RequestError):
+                failure = "request"
+            self.handle.finish(NetworkFailed("failed", failure, self.status, received, decoded, duration))
+        elif self.decoder is not None and self.decoder.safety_limited:
+            self.handle.finish(NetworkPartial("partial", "response_safety_ceiling", self.status, received, decoded, duration))
+        elif self.decoder is not None and self.decoder.partial_notice is not None:
+            self.handle.finish(NetworkFailed("failed", "decode", self.status, received, decoded, duration))
+        elif self.status is not None and 200 <= self.status <= 399:
+            self.handle.finish(NetworkSuccess("success", self.status, received, decoded, duration))
+        else:
+            self.handle.finish(NetworkFailed("failed", "http_status", self.status, received, decoded, duration))
+
+
 class _BodyDecoder:
     def __init__(
         self,
@@ -420,6 +513,7 @@ class _BodyDecoder:
         self.received = 0
         self.decompressed = 0
         self.partial_notice: str | None = None
+        self.safety_limited = False
 
     def consume(self, raw_chunk: bytes) -> None:
         received_remaining = self.max_bytes - self.received
@@ -431,7 +525,9 @@ class _BodyDecoder:
         if self.decoder is None:
             if chunk:
                 self.destination.write(chunk)
+                self.decompressed += len(chunk)
             if received_limited:
+                self.safety_limited = True
                 self.partial_notice = (
                     f"stopped at {_format_safety_ceiling(self.max_bytes)}: response exceeded the "
                     "received safety limit"
@@ -458,6 +554,7 @@ class _BodyDecoder:
                 retried_raw_deflate = True
                 continue
             if len(decoded) > remaining:
+                self.safety_limited = True
                 self.destination.write(decoded[:remaining])
                 self.decompressed += remaining
                 self.partial_notice = (
@@ -477,6 +574,7 @@ class _BodyDecoder:
         ):
             self.compressed_prefix = None
         if self.partial_notice is None and received_limited:
+            self.safety_limited = True
             self.partial_notice = (
                 f"stopped at {_format_safety_ceiling(self.max_bytes)}: response exceeded the "
                 "received safety limit"
@@ -490,13 +588,16 @@ class _BodyDecoder:
             except zlib.error as exc:
                 raise _DecompressionFailed(str(exc)) from exc
             if len(decoded) > remaining:
+                self.safety_limited = True
                 self.destination.write(decoded[:remaining])
+                self.decompressed += remaining
                 self.partial_notice = (
                     f"stopped at {_format_safety_ceiling(self.max_bytes)}: response exceeded the "
                     "decompressed safety limit"
                 )
             elif decoded:
                 self.destination.write(decoded)
+                self.decompressed += len(decoded)
             if self.partial_notice is None and not self.decoder.eof:
                 self.partial_notice = (
                     "compressed stream ended early; returned decoded prefix"
@@ -510,6 +611,7 @@ async def _decode_body_to_file(
     destination: BinaryIO,
     received_destination: BinaryIO | None,
     max_bytes: int,
+    effect: _FetchEffect | None,
 ) -> str | None:
     content_encoding = response.headers.get("content-encoding", "")
     encodings = tuple(
@@ -525,6 +627,8 @@ async def _decode_body_to_file(
         received_destination=received_destination,
         max_bytes=max_bytes,
     )
+    if effect is not None:
+        effect.decoder = decoder
     async for raw_chunk in _raw_response_chunks(response):
         await _run_worker(decoder.consume, raw_chunk)
         if decoder.partial_notice is not None:
@@ -802,6 +906,7 @@ async def _fetch(
             max_bytes=max_bytes,
             received_destination=received_body,
             web_clients=registry.web_clients,
+            effect_ordinals=count() if current_effect_link() is not None else None,
         )
         if abort_signal.is_set():
             raise asyncio.CancelledError()

@@ -7,7 +7,9 @@ import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
+from ..telemetry.final_body import capture_home_scope
 from .must_complete_close import DeadlineClock, MonotonicDeadlineClock
 from .recovery_probe import Readiness, probe_readiness
 
@@ -39,13 +41,29 @@ class _Account:
 
 
 class ProviderRecoveryCoordinator:
-    def __init__(self, *, clock: DeadlineClock | None = None, wall=None, probe=probe_readiness) -> None:
+    def __init__(
+        self,
+        *,
+        clock: DeadlineClock | None = None,
+        wall=None,
+        probe=probe_readiness,
+        capture_home: Path | None = None,
+        capture_socket_path: Path | None = None,
+    ) -> None:
         self.clock = clock or MonotonicDeadlineClock()
         self.wall = wall or (lambda: datetime.now(UTC))
         self._probe = probe
+        self._capture_home = capture_home
+        self._capture_socket_path = capture_socket_path
         self._accounts: dict[object, _Account] = {}
         self._tasks: set[asyncio.Task[None]] = set()
         self._closed = False
+
+    def set_capture_home(
+        self, capture_home: Path | None, *, socket_path: Path | None = None
+    ) -> None:
+        self._capture_home = capture_home
+        self._capture_socket_path = socket_path
 
     def schedule(self, account, previous: RecoverySchedule | None) -> RecoverySchedule:
         if (state := self._accounts.get(account)) is not None:
@@ -112,7 +130,10 @@ class ProviderRecoveryCoordinator:
             try:
                 # A readiness request is never allowed to pin a suspended tree indefinitely.
                 async with asyncio.timeout(min(30, max(run.deadline for run in ready) - now)):
-                    result = await self._probe(ready[0].backend)
+                    with capture_home_scope(
+                        self._capture_home, socket_path=self._capture_socket_path
+                    ):
+                        result = await self._probe(ready[0].backend)
             except TimeoutError:
                 result = Readiness.RETRY
             now = self.clock.now()

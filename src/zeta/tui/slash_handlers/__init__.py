@@ -63,8 +63,8 @@ from ...session_retention import (
     retention_status,
 )
 from ...session_retention.pin import set_retention_pin
+from ...telemetry import OTLP_URL
 from ...telemetry.health import freeze_live, live_view
-from ...telemetry.receiver.process import OTLP_URL
 from ...tools._shared.user_discovery import trust_project_tools
 from .. import theme as _theme
 from ..models import known_models, match_models, validate_model_name
@@ -72,13 +72,14 @@ from ..render import render_event
 from .accounts_picker import AccountsPicker
 from .model_picker import ModelPicker
 from .permissions import publish_permissions
+from .telemetry_panel import TelemetryPanelMixin
 
 
 def _validate_model_name(provider: str, model: str) -> None:
     validate_model_name(provider, model)
 
 
-class SlashHandlerMixin:
+class SlashHandlerMixin(TelemetryPanelMixin):
     """Serve the session-state slash commands the registry dispatches."""
 
     @functools.cached_property
@@ -208,10 +209,13 @@ class SlashHandlerMixin:
         if receiver is None:
             return None
         state = receiver.state if receiver.error is None else f"{receiver.state} ({receiver.error})"
+        lost = (receiver.capture or {}).get("receiver_down_unrecorded_attempts")
+        # An upper bound: the receiver that restarted counted what its predecessor left behind.
+        lost_text = f" · up to {lost} captures lost at receiver restart" if lost else ""
         if live["last_export_ns"] is None:
-            return f"{OTLP_URL} {state}, no export yet"
+            return f"{OTLP_URL} {state}, no export yet{lost_text}"
         age = max(0, (time.time_ns() - live["last_export_ns"]) // 1_000_000_000)
-        return f"{OTLP_URL} {state}, last export {live['last_export']} {age}s ago"
+        return f"{OTLP_URL} {state}, last export {live['last_export']} {age}s ago{lost_text}"
 
     def model_choices(self) -> tuple[str, ...]:
         """Models the picker and the composer completer offer for this provider."""

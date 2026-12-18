@@ -22,10 +22,10 @@ from subprocess import DEVNULL, Popen
 from typing import Any
 
 from ...core.process_env import subprocess_env
-from .. import ReceiverState, TelemetryError
+from .. import HOST, OTLP_URL, PORT, ReceiverState, TelemetryError
 from ..health import receiver_health
 from . import process
-from .process import HOST, OTLP_URL, PORT, _home_id
+from .process import _home_id
 
 POLL_SECONDS = 10.0
 STARTUP_SECONDS = 15.0
@@ -106,8 +106,8 @@ class ReceiverSupervisor:
             if running is not None:
                 failures = 0
                 if running["home_id"] == self.home_id:
-                    health, storage = receiver_health(running)
-                    self._state = ReceiverState("ready", health=health, storage=storage)
+                    health, storage, capture = receiver_health(running)
+                    self._state = ReceiverState("ready", health=health, storage=storage, capture=capture)
                 else:
                     self._state = ReceiverState("error", FOREIGN_HOME)
                 self._stopped.wait(POLL_SECONDS)

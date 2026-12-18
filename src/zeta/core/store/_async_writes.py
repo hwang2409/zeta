@@ -35,6 +35,7 @@ from ._validation import _ValidatedAgentNotification
 if TYPE_CHECKING:
     from ..checkpoints import ConversationEntry
     from ._log import _DetachedLogState
+    from ._mutation_effect import StoreMutationEffect
     from ._store import ConversationStore
 
 
@@ -765,11 +766,17 @@ async def _submit_durable_mutation[DurableT, ResultT](
     submission_failed: Callable[[], None] | None = None,
     cancelled: Callable[[MutationCancellationPolicy], None] | None = None,
     return_committed_on_cancel: bool = False,
+    effect: StoreMutationEffect | None = None,
 ) -> ResultT:
     """Submit one durable mutation and enforce its cancellation policy."""
     cancellation = _MutationCancellation(worker_context)
     if before_submit is not None:
-        before_submit()
+        try:
+            before_submit()
+        except BaseException:
+            if effect is not None:
+                effect.submission_failed()
+            raise
     try:
         worker_future = asyncio.get_running_loop().run_in_executor(
             None,
@@ -780,6 +787,8 @@ async def _submit_durable_mutation[DurableT, ResultT](
             submission_failed,
         )
     except BaseException:
+        if effect is not None:
+            effect.submission_failed()
         if submission_failed is not None:
             submission_failed()
         raise
@@ -1166,10 +1175,8 @@ class AsyncDurableWritesMixin:
         )
         from ..session_tree_budget import WINDOW_EVENT_KEY, WINDOW_EVENT_ROW
 
-        command = AppendConversationRows(
-            (ConversationRow(WINDOW_EVENT_ROW, data),),
-            ConversationDedupeKey(namespace=WINDOW_EVENT_KEY, id=data["event_id"]),
-        )
+        key = ConversationDedupeKey(namespace=WINDOW_EVENT_KEY, id=data["event_id"])
+        command = AppendConversationRows((ConversationRow(WINDOW_EVENT_ROW, data),), key)
         async with self._async_write_lock:
             return await self._commit_async_unlocked(command, self.conversation_generation)
 
@@ -1181,7 +1188,10 @@ class AsyncDurableWritesMixin:
         command: ConversationMutation[Any],
         outcome: _SubmittedMutationOutcome,
         baseline: _ResidentMutationBaseline,
+        effect: StoreMutationEffect | None = None,
     ) -> CommittedDelta[Any]:
+        if effect is not None and outcome.error is None and outcome.delta is not None:
+            effect.committed(outcome.delta)
         await self._before_committed_install()
         with self._durable_write_condition:
             if not self._closing and not self._closed:
@@ -1203,6 +1213,7 @@ class AsyncDurableWritesMixin:
         self: ConversationStore,
         command: ConversationMutation[Any],
         expected_generation: int,
+        effect: StoreMutationEffect | None = None,
     ) -> CommittedDelta[Any]:
         baseline_patch = (
             dict(command.baseline_patch)
@@ -1227,7 +1238,7 @@ class AsyncDurableWritesMixin:
             lambda cancellation: self._run_committed_mutation(
                 command, expected_generation, cancellation
             ),
-            lambda outcome: self._finish_submitted_mutation(command, outcome, baseline),
+            lambda outcome: self._finish_submitted_mutation(command, outcome, baseline, effect),
             before_submit=self._before_mutation_submit,
             before_write=self._before_committed_mutation,
             worker_context=baseline,
@@ -1235,32 +1246,29 @@ class AsyncDurableWritesMixin:
             cancelled=self._submitted_mutation_cancelled,
             return_committed_on_cancel=isinstance(command, _StoreMutationCommand)
             and command.return_committed_on_cancel,
+            effect=effect,
         )
 
     def _address_commit_queued(self: ConversationStore) -> None:
         """Test seam after an address commit joins the resident lock queue."""
 
-    async def _commit_address_async(
-        self: ConversationStore, command: ConversationMutation[Any]
-    ) -> CommittedDelta[Any]:
+    async def _commit_address_async(self: ConversationStore, command: ConversationMutation[Any]) -> CommittedDelta[Any]:
         self._address_commit_waiters += 1
         self._address_commit_queued()
         try:
             async with self._async_write_lock:
-                return await self._commit_async_unlocked(
-                    command, self.conversation_generation
-                )
+                return await self._commit_async_unlocked(command, self.conversation_generation)
         finally:
             self._address_commit_waiters -= 1
 
-    async def _commit_storage_command(
-        self: ConversationStore, command: _StoreMutationCommand
-    ) -> Any:
-        async with self._async_write_lock:
-            return await self._commit_storage_command_unlocked(command)
+    async def _commit_storage_command(self: ConversationStore, command: _StoreMutationCommand) -> Any:
+        # Telemetry reaches the tool registry; keep it out of store initialization.
+        from ._mutation_effect import observe_storage_command
+
+        return await observe_storage_command(self._async_write_lock, command, self._commit_storage_command_unlocked)
 
     async def _commit_storage_command_unlocked(
-        self: ConversationStore, command: _StoreMutationCommand
+        self: ConversationStore, command: _StoreMutationCommand, effect: StoreMutationEffect | None = None,
     ) -> Any:
         command = replace(
             command,
@@ -1270,29 +1278,26 @@ class AsyncDurableWritesMixin:
         )
         resident_generation = self.conversation_generation
         try:
-            delta = await self._commit_async_unlocked(command, resident_generation)
+            delta = await self._commit_async_unlocked(command, resident_generation, effect)
         except ConversationGenerationConflict:
             if command.accept_external_generation:
                 raise
+            if effect is not None:
+                effect.retrying()
             if self.conversation_generation != resident_generation:
                 command = replace(
                     command,
                     baseline_count=len(self._resident_rows.rows),
                     baseline_digest=self._entry_prefix_digest,
-                    baseline_patch=_snapshot_patch_fields(
-                        self, command.patch_fields
-                    ),
+                    baseline_patch=_snapshot_patch_fields(self, command.patch_fields),
                 )
             delta = await self._commit_async_unlocked(
-                replace(command, accept_external_generation=True),
-                self.conversation_generation,
+                replace(command, accept_external_generation=True), self.conversation_generation, effect
             )
         return delta.result
 
     async def _refresh_off_loop(self: ConversationStore) -> None:
-        await self._commit_storage_command(
-            _RefreshCommand(accept_external_generation=True)
-        )
+        await self._commit_storage_command(_RefreshCommand(accept_external_generation=True))
 
     async def warm_step_delivery_writer(self: ConversationStore) -> None:
         await self._commit_storage_command(_WarmStepDeliveryCommand())

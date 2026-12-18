@@ -299,9 +299,13 @@ def run():
             options = [options[0], options[3]]
         elif scenario == "unknown":
             options[2]["kind"] = "future_kind"
-        if scenario == "announced":
+        if scenario in {"announced", "telemetry"}:
             update("tool_call", content=[], toolCallId="one", title="Inspect workspace", status="pending")
-        if scenario == "command":
+        if scenario == "telemetry":
+            permission(options, call={"toolCallId": "one", "title": "Inspect workspace",
+                                      "locations": [{"path": "sample.txt"}],
+                                      "rawInput": {"token": "fixture-nested-secret"}})
+        elif scenario == "command":
             # The observed agy shape: the command line is rawInput.CommandLine and the title.
             line = Path("command-line").read_text()
             permission(options, call={"toolCallId": "one", "title": line, "kind": "execute",
@@ -331,7 +335,13 @@ def run():
             return
         if Path("hold-step").exists():
             wait_release("release-step")
-        update(text="permission finished")
+        if scenario == "telemetry":
+            update("tool_call_update", content=[], toolCallId="one", rawOutput={"lines": ["one", "two"]})
+            update("tool_call_update", content=[], toolCallId="one", rawOutput={"oversized": "x" * 70_000})
+            update(text="permission finished sk-")
+            update(text="C" * 40)
+        else:
+            update(text="permission finished")
         send(id=prompt["id"], result={"stopReason": "end_turn"})
         while receive() is not None:
             pass
@@ -387,6 +397,11 @@ def run():
             pass
         return
     match SCENARIO:
+        case "future-update":
+            update("agent_thought_chunk", text="sk-")
+            update("future_update", rawOutput={"token": "future-fixture-secret"})
+            update("future_update", oversized="x" * 70_000)
+            update("agent_thought_chunk", text="D" * 40)
         case "utf8":
             raw(b"\xff" + SECRET.encode() + b"\n")
         case "json":
@@ -435,7 +450,8 @@ def run():
         while receive() is not None:
             pass
         return
-    update(tag="agent_thought_chunk", text="thinking")
+    if SCENARIO != "future-update":
+        update(tag="agent_thought_chunk", text="thinking")
     update(tag="tool_call", content=[], toolCallId="tool", title="inspect", status="completed", rawInput=SECRET, rawOutput=SECRET)
     update(text="hello \x1b\u202e\u200b\U000e0041")
     update(text=task)

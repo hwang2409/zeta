@@ -22,7 +22,10 @@ from typing import IO, Mapping
 
 from ..locking import execution_lock
 from ..skills import SkillCatalog
-from ..storage_format import advance, mapping_mutations, open_writer, release_later
+from ..session_incarnation import create_incarnation
+from ..storage_format import (
+    StorageFeature, advance, feature_enabled, mapping_mutations, open_writer, release_later,
+)
 from ..skills.agent_catalog import AgentCatalog
 from .checkpoints import ConversationIntegrityError, load_session_json
 from .project_context import associate_project_discovery, discover_project
@@ -357,6 +360,8 @@ class SessionManager(PromptCompositionMixin, SessionPreferenceMixin):
                     _storage_lease=staged._storage_lease,
                 ).close()
                 staged._write(metadata)
+                if feature_enabled(self.observed_storage_epoch, StorageFeature.SESSION_INCARNATION):
+                    create_incarnation(staged.sessions_dir / session_id)
                 if _pending_operation is not None:
                     with session_directory(staged.sessions_dir, session_id) as (_, fd):
                         atomic_publish_file(fd, OPERATION_FILE, _pending_operation)

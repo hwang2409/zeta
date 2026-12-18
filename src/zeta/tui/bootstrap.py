@@ -435,6 +435,7 @@ def _create_app_with_root(
             project_features_enabled=registry is not None,
             registry=manager.project_registry_state,
             project_projection=projection,
+            capture_home=telemetry.capture_home() if telemetry is not None else None,
         )
         project_context = resumed_prompt.context
         skill_catalog = resumed_prompt.skill_catalog

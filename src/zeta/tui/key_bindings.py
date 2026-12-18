@@ -370,6 +370,8 @@ def build_key_bindings(
     decisions_answering: Callable[[], bool] | None = None,
     on_decisions_open: Callable[[], None] | None = None,
     on_decisions_key: Callable[[str], None] | None = None,
+    telemetry_active: Callable[[], bool] | None = None,
+    on_telemetry_key: Callable[[str], None] | None = None,
     on_page_up: Callable[[], None] | None = None,
     on_page_down: Callable[[], None] | None = None,
     on_history_bottom: Callable[[], None] | None = None,
@@ -511,6 +513,14 @@ def build_key_bindings(
         )
 
     @Condition
+    def telemetry_panel_mode() -> bool:
+        return (
+            full_screen_mode()
+            and telemetry_active is not None
+            and telemetry_active()
+        )
+
+    @Condition
     def finder_mode() -> bool:
         # Not gated on startup: ctrl+f and ctrl+r open it then, and while it is
         # open Enter must stay its own, never the composer's submit.
@@ -536,6 +546,7 @@ def build_key_bindings(
             status_card_mode()
             or tasks_panel_mode()
             or decisions_panel_mode()
+            or telemetry_panel_mode()
             or finder_mode()
         )
 
@@ -776,6 +787,20 @@ def build_key_bindings(
         def tasks_escape(event: KeyPressEvent) -> None:
             del event
             on_tasks_key("escape")
+
+    if on_telemetry_key is not None:
+        for telemetry_key_name in (
+            "up", "down", "j", "k", "pageup", "pagedown", "home", "end",
+        ):
+            @bindings.add(telemetry_key_name, filter=telemetry_panel_mode, eager=True)
+            def telemetry_key(event: KeyPressEvent, key: str = telemetry_key_name) -> None:
+                del event
+                on_telemetry_key(key)
+
+        @bindings.add(Keys.Escape, filter=telemetry_panel_mode, eager=True)
+        def telemetry_escape(event: KeyPressEvent) -> None:
+            del event
+            on_telemetry_key("escape")
 
     if on_decisions_open is not None:
 

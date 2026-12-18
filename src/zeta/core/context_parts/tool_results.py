@@ -3,8 +3,13 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import replace
 
+from ...protocol.tool_batches import interrupted_tool_result, repair_tool_batches
 from ...protocol.types import Message, ToolResult, flatten_tool_content
+from ..checkpoints import ConversationEntry
+from .code_audit import code_projection, nested_approval_anchors
+from .types import _ContextItem
 
 
 def truncate_tool_results(
@@ -91,4 +96,48 @@ def _truncated_tool_message(
             is_canceled=original.is_canceled,
         ),
         metadata=dict(message.metadata),
+    )
+
+
+def with_interrupted_results(
+    items: list[_ContextItem], entries: Sequence[ConversationEntry]
+) -> list[_ContextItem]:
+    """Repair batches a dead process left open, with this branch's approval facts.
+
+    A call whose durable approval request never got ``allow`` did not run; any
+    other call with no result may have run.
+    """
+    allowed = {
+        entry.data.get("request_id")
+        for entry in entries
+        if entry.type == "approval_resolution" and entry.data.get("decision") == "allow"
+    }
+    requested = {
+        request["request_id"]
+        for entry in entries
+        if entry.type == "message"
+        for request in entry.data.get("approval_requests", ())
+    }
+    nested = nested_approval_anchors(entries)
+    if nested:
+        anchors = set(nested.values())
+        items = [item for item in items if (
+            (item.entry is None or item.entry.id not in anchors)
+            and (item.message.tool_result is None or item.message.tool_result.tool_call_id not in nested)
+        )]
+    for i, item in enumerate(items):
+        result = item.message.tool_result
+        if result is not None and code_projection(result.structured_content):
+            items[i] = replace(item, message=replace(
+                item.message, tool_result=replace(result, structured_content=None),
+            ), count_source=None)
+    return repair_tool_batches(
+        items,
+        lambda item: item.message,
+        lambda call_id: _ContextItem(
+            None,
+            interrupted_tool_result(
+                call_id, not_run=call_id in requested and call_id not in allowed
+            ),
+        ),
     )

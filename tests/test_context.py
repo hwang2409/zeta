@@ -1,7 +1,7 @@
 
 from tests.support.branch_reads import branch_entries, branch_messages, resident_entries
 
-from tests.support.owned import await_or_fail
+from tests.support.owned import await_or_fail, hang_guard
 from zeta.providers.completion import CompletionCleanupError, owned_completion
 from zeta.runtime.loop._completion import ObservedCompletion
 from pathlib import Path
@@ -2951,3 +2951,68 @@ async def test_system_prompt_change_during_preparation_is_retried(tmp_path: Path
             await asyncio.wait_for(preparation, 10)
         await loop.close()
         store.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("prompt_words", [1, 7000])
+async def test_measure_compaction_pressure_matches_production_floor(owned_context_store, prompt_words):
+    from dataclasses import asdict
+
+    from zeta.context_accounting import message_token_count
+
+    store = owned_context_store
+    user = with_message_origin(text(MessageRole.USER, "latest user"), MessageOrigin.USER)
+    call = ToolCall("call-1", "read", {"path": "synthetic"})
+    assistant = Message(MessageRole.ASSISTANT, [ToolUseContent(call)])
+    result = Message(MessageRole.TOOL_RESULT, [TextContent("result")], tool_result=ToolResult(call.id, "result"))
+    prompt = text(MessageRole.SYSTEM, "synthetic floor " * prompt_words)
+    store.append_message(with_message_origin(text(MessageRole.USER, "covered"), MessageOrigin.USER))
+    store.append_compaction_marker("fixed summary", 1, 1)
+    store.append_message(text(MessageRole.ASSISTANT, "compactible history"))
+    assembler = ContextAssembler(store, token_budget=80_000, retained_tail=1, system_prompt=prompt)
+    before = store.path.read_bytes()
+    head = store.active_branch_head_id()
+    projected = [user, assistant, result]
+    measured = await assembler.measure_compaction_pressure(projected)
+    assert store.path.read_bytes() == before and store.active_branch_head_id() == head
+    assert assembler.token_budget == 80_000 and assembler.last_context is None
+    assert all(type(value) is int for value in asdict(measured).values())
+    assert (measured.fixed_floor_tokens > 8192) == (prompt_words == 7000)
+
+    for message in projected:
+        store.append_message(message)
+    full = await assembler.assemble_context()
+    floor = sum(message_token_count(m) for m in full.messages if m != text(MessageRole.ASSISTANT, "compactible history"))
+    assert asdict(measured) == {"fixed_floor_tokens": floor, "pressured_context_tokens": full.token_count}
+    assert floor < full.token_count
+    with pytest.raises(ValueError, match="pressure messages"):
+        await assembler.measure_compaction_pressure([])
+
+
+@pytest.mark.asyncio
+async def test_pressure_measurement_retries_changed_branch_and_prompt(owned_context_store):
+    store = owned_context_store
+    entered, release = threading.Event(), threading.Event()
+    old_prompt = text(MessageRole.SYSTEM, "old prompt")
+    new_prompt = text(MessageRole.SYSTEM, "new prompt")
+    pressure = [text(MessageRole.ASSISTANT, "pressure"), text(MessageRole.ASSISTANT, "tail")]
+
+    def count_message(message):
+        content = message.content[0].text
+        if content == "old prompt":
+            entered.set()
+            assert release.wait(hang_guard(10)), "test did not release measurement"
+        return {"old prompt": 123, "new prompt": 20, "new branch": 9}.get(content, 1)
+
+    assembler = ContextAssembler(store, token_budget=30, retained_tail=1, system_prompt=old_prompt, token_counter=count_message)
+    task = asyncio.create_task(assembler.measure_compaction_pressure(pressure))
+    try:
+        assert await asyncio.to_thread(entered.wait, hang_guard(10)), "measurement did not reach old snapshot"
+        store.append_message(text(MessageRole.ASSISTANT, "new branch"))
+        _update_prompt(assembler, new_prompt)
+        release.set()
+        measured = await await_or_fail(task, what="pressure measurement")
+        assert (measured.fixed_floor_tokens, measured.pressured_context_tokens) == (21, 31)
+    finally:
+        release.set()
+        await await_or_fail(task, what="pressure measurement")

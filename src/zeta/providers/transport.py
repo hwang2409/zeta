@@ -35,6 +35,15 @@ from ..runtime._async_close import (
 from ..runtime._async_close import (
     retain_background_closes as _retain_background_closes,
 )
+from ..telemetry.attempt_output import (
+    AttemptOutput,
+    bind_transport_output,
+    finish_output,
+    finish_provider_output,
+    observe_record,
+    reject_sse_text,
+)
+from ..telemetry.final_body import observe_final_body
 from .completion import report_transport_activity
 from .must_complete_close import MustCompleteClose, task_is_cancelling
 from .stream_diagnostics import StreamDiagnostics
@@ -151,10 +160,12 @@ def retry_after_seconds(headers: Mapping[str, str] | None) -> float | None:
 class SSEEventAccumulator[ErrorT: RuntimeError]:
     """Accumulate one JSON SSE event while preserving provider error types."""
 
-    __slots__ = ("data", "error_type", "event", "provider")
+    __slots__ = ("data", "error_type", "event", "observation", "provider")
 
-    def __init__(self, provider: str, error_type: type[ErrorT]) -> None:
+    def __init__(self, provider: str, error_type: type[ErrorT],
+                 observation: AttemptOutput | None = None) -> None:
         self.provider = provider
+        self.observation = observation
         self.error_type = error_type
         self.event = "message"
         self.data: list[str] = []
@@ -172,7 +183,7 @@ class SSEEventAccumulator[ErrorT: RuntimeError]:
             self.data.append(value)
         return None
 
-    def finish(self) -> tuple[str, dict[str, Any]] | None:
+    def finish(self, *, eof: bool = False) -> tuple[str, dict[str, Any]] | None:
         if not self.data:
             self.event = "message"
             return None
@@ -185,8 +196,10 @@ class SSEEventAccumulator[ErrorT: RuntimeError]:
         try:
             payload = json.loads(value)
         except (json.JSONDecodeError, TypeError) as exc:
+            reject_sse_text(self.observation, value, eof=eof)
             raise self.error_type(f"{self.provider} returned invalid SSE JSON") from exc
         if not isinstance(payload, dict):
+            observe_record(self.observation, "rejected", {"event": event, "payload": payload})
             raise self.error_type(f"{self.provider} SSE payload is not an object")
         return event, payload
 
@@ -474,21 +487,39 @@ class CodexResponsesTransport:
     async def stream(
         client: httpx.AsyncClient, url: str, headers: Mapping[str, str], session_id: str, payload: bytes,
         *, header_timeout: float | None = None,
+        endpoint_class: str = "responses",
+        serializer_version: str = "codex-responses-v1",
+        model: str | None = None,
+        observe_attempt: Callable[[AttemptOutput | None], None] | None = None,
     ) -> AsyncIterator[httpx.Response]:
         # Build the request directly: client defaults, cookies and auth are not part of Responses.
         request = httpx.Request("POST", url, headers={**headers, "session-id": session_id}, content=payload)
-        async with asyncio.timeout(header_timeout):
-            response = await client.send(request, auth=None, stream=True, follow_redirects=False)
+        observation = observe_final_body(
+            payload,
+            endpoint_class=endpoint_class,
+            serializer_version=serializer_version,
+            adapter="codex-responses", provider="codex", model=model,
+        )
+        observation = bind_transport_output(observation, observe_attempt)
+        primary = None
         try:
-            yield response
+            async with asyncio.timeout(header_timeout):
+                response = await client.send(request, auth=None, stream=True, follow_redirects=False)
+            try:
+                yield response
+            finally:
+                await response.aclose()
+        except BaseException as exc:
+            primary = exc
+            raise
         finally:
-            await response.aclose()
+            finish_provider_output(observation, primary, completed=primary is None)
 
     @staticmethod
     async def passthrough(
         client: httpx.AsyncClient, credentials: AccountCredentials,
         borrow: AbstractAsyncContextManager[httpx.AsyncClient], payload: bytes,
-        consume: Callable[[httpx.Response], Awaitable[None]], closing: Callable[[], bool],
+        consume: Callable[[httpx.Response, AttemptOutput | None], Awaitable[None]], closing: Callable[[], bool],
     ) -> int | None:
         """Consume a successful raw stream once, or return a closed final HTTP status."""
         if closing():
@@ -500,28 +531,48 @@ class CodexResponsesTransport:
                 if closing():
                     return None
                 status = None
+                observation: AttemptOutput | None = None
+                terminal = "transport_error"
+
+                def bind_observation(value: AttemptOutput | None) -> None:
+                    nonlocal observation
+                    observation = value
+
                 try:
                     async with CodexResponsesTransport.stream(
                         client, CODEX_API_URL, credentials.auth_headers(attempt.token), session, payload,
                         header_timeout=30,
+                        endpoint_class="raw_proxy",
+                        serializer_version="codex-raw-proxy-v1",
+                        observe_attempt=bind_observation,
                     ) as response:
                         status = response.status_code
                         if not _codex_response_headers_valid(response):
+                            terminal = "header_rejected"
                             raise CodexResponseRejected
                         if status == 200:
-                            await consume(response)
+                            await consume(response, observation)
+                            terminal = "success"
                             return None
                         if retried or closing() or status not in (_CODEX_TRANSIENT | _CODEX_AUTH):
                             if not response.is_stream_consumed:
                                 async for _ in response.aiter_raw(chunk_size=65_536):
                                     break
+                            terminal = "upstream_status"
                             return status
+                        terminal = "auth_replay" if status in _CODEX_AUTH else "transient_replay"
+                except asyncio.CancelledError:
+                    terminal = "cancelled"
+                    raise
                 except Exception as exc:
                     if status is not None:
                         exc.upstream_response = UpstreamResponse(status)
                     elif isinstance(exc, httpx.ConnectError) and not (retried or closing()):
+                        terminal = "connect_replay"
                         continue
                     raise
+                finally:
+                    finish_output(observation, terminal)
                 if status in _CODEX_AUTH and not closing():
                     attempt = await credentials.refresh_existing_attempt(client, borrow, attempt.generation)
         return None

@@ -65,8 +65,44 @@ _CHILD = {"child_instance_id": "c1", "child_session_path": "agents/1", "descript
     # connections.py rewrites user_message attachments as handle rows under content_read
     ("/events/user_message/params", {"event": "user_message", "session_id": "s", "text": "look", "mode": "send", "attachments": [
         {"type": "attachment", "name": "a.png", "size": 2, "handle": "r1.row.mc.1"}]}),
+    ("/methods/telemetry_session_detail/params", {"session_id": _HEX}),
+    ("/methods/telemetry_session_detail/params", {"session_id": _HEX, "operation_id": _HEX}),
+    ("/methods/telemetry_session_detail/params", {"session_id": _HEX, "turn_id": "turn-1", "limit": 25, "cursor": "abc"}),
+    ("/methods/telemetry_session_detail/params", {"session_id": _HEX, "parent_operation_id": "parent_1", "limit": 1}),
+    ("/methods/telemetry_session_detail/result", {
+        "schema": "telemetry_session_detail.v1", "session_id": _HEX, "owner_state": "live", "as_of_sequence": 1,
+        "items": [{
+            "operation_id": _HEX, "operation_sequence": 1, "operation_kind": "logical_call",
+            "parent_operation_id": None, "turn_id": "turn-1", "turn_number": 1, "started_ns": 100,
+            "terminal_kind": "success", "fact_completeness": "complete", "order_state": "ordered",
+            "facts": [{"ordinal": 0, "kind": "open", "subtype": "logical_call", "offset_ns": 0, "value": {"kind": "logical_call"}}],
+        }],
+        "next_cursor": None,
+    }),
 ])
 def test_schema_accepts_real_wire_payloads(pointer: str, value: dict[str, object]) -> None:
     from tests.support.serve_contract import check_schema
 
     check_schema(value, pointer)
+
+
+@pytest.mark.parametrize("params", [
+    {},
+    {"session_id": "A" * 32},
+    {"session_id": _HEX, "operation_id": "bad"},
+    {"session_id": _HEX, "operation_id": _HEX, "limit": 1},
+    {"session_id": _HEX, "operation_id": _HEX, "turn_id": "t1"},
+    {"session_id": _HEX, "turn_id": "t1", "parent_operation_id": "p1"},
+    {"session_id": _HEX, "turn_id": None},
+    {"session_id": _HEX, "turn_id": "bad:id"},
+    {"session_id": _HEX, "cursor": None},
+    {"session_id": _HEX, "limit": 0},
+    {"session_id": _HEX, "limit": 101},
+    {"session_id": _HEX, "limit": True},
+    {"session_id": _HEX, "unknown": 1},
+])
+def test_telemetry_session_detail_schema_rejects_invalid_params(params: dict[str, object]) -> None:
+    from tests.support.serve_contract import check_schema
+
+    with pytest.raises(AssertionError):
+        check_schema(params, "/methods/telemetry_session_detail/params")

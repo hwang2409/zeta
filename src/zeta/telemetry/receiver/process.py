@@ -12,17 +12,13 @@ import secrets
 import socket
 import stat
 import sys
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
 
-from .. import ReceiverState
+from .. import AUTHORITY, HOST, PORT, ReceiverState
 from ..health import receiver_health
 
-HOST = "127.0.0.1"
-PORT = 4323
-AUTHORITY = f"{HOST}:{PORT}"
-URL = f"http://{AUTHORITY}/"
-OTLP_URL = f"{URL}v1/traces"
 HEALTH_TIMEOUT_SECONDS = 1.0
 IDLE_EXIT_SECONDS = 15 * 60  # an auto-started receiver with no ingest and no /health for this long exits
 _HOME_ID = re.compile(r"[0-9a-f]{32}\Z")
@@ -38,11 +34,12 @@ def open_receiver_lock(directory: Path) -> int:
     return fd
 
 
-def run_receiver(home: Path, idle_exit: bool = False) -> int:
+def run_receiver(home: Path, idle_exit: bool = False, *, listener: socket.socket | None = None) -> int:
     """Startup order: home id, lock, bind, migrate, serve. Returns the process exit code.
 
     With ``idle_exit`` (auto-started receivers), it exits cleanly after ``IDLE_EXIT_SECONDS``
     without an ingest or ``/health`` request; every supervisor checks health every 10 seconds.
+    A caller-supplied listener must already be listening on IPv4 loopback; the caller closes it.
     """
     from ...config.settings import SettingsError, load_settings
 
@@ -73,21 +70,22 @@ def run_receiver(home: Path, idle_exit: bool = False) -> int:
         print(f"zeta otel receiver: {exc}", file=sys.stderr)
         return 1
     try:
+        host, port = listener.getsockname() if listener is not None else (HOST, PORT)
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            if (payload := running_health(HOST, PORT)) is not None and payload["home_id"] == home_id:
-                print(f"already running at http://{AUTHORITY}")
+            if (payload := running_health(host, port)) is not None and payload["home_id"] == home_id:
+                print(f"already running at http://{host}:{port}")
             else:
                 print(f"zeta otel receiver: another receiver holds {directory / 'receiver.lock'} but is not answering", file=sys.stderr)
             return 1
         try:
-            listener = socket.create_server((HOST, PORT))
+            server_socket = nullcontext(listener) if listener is not None else socket.create_server((HOST, PORT))
         except OSError as exc:
             print(f"zeta otel receiver: cannot listen on {AUTHORITY}: {exc.strerror or exc}", file=sys.stderr)
             return 1
-        with listener:
-            return _serve(listener, directory, home_id, IDLE_EXIT_SECONDS if idle_exit else math.inf)
+        with server_socket as bound:
+            return _serve(bound, directory, home_id, IDLE_EXIT_SECONDS if idle_exit else math.inf)
     finally:
         os.close(lock)  # closing the descriptor releases the lock
 
@@ -96,10 +94,13 @@ def _serve(listener: socket.socket, directory: Path, home_id: str, idle_seconds:
     import uvicorn
 
     from .app import IdleExitServer, IdleTimer, create_app
+    from .capture import CaptureServer
 
     idle = IdleTimer(idle_seconds)
-    app = create_app(directory, home_id, idle)
-    print(f"zeta otel receiver: {OTLP_URL}", flush=True)  # the listener already accepts into its backlog
+    host, port = listener.getsockname()
+    authority = f"{host}:{port}"
+    app = create_app(directory, home_id, idle, authority=authority, capture_factory=lambda writer: CaptureServer(directory, writer, touch_idle=idle.touch))
+    print(f"zeta otel receiver: http://{authority}/v1/traces", flush=True)  # the listener already accepts into its backlog
     server = IdleExitServer(uvicorn.Config(app, log_level="warning", access_log=False, lifespan="on"), idle)
     server.run(sockets=[listener])
     return 0 if server.started else 1  # a failed migration fails the lifespan startup
@@ -113,8 +114,8 @@ def running_health(host: str, port: int) -> dict[str, Any] | None:
         response = connection.getresponse()
         if response.status != 200:
             return None
-        body = response.read(8193)
-        value = json.loads(body) if len(body) <= 8192 else None
+        body = response.read(65537)
+        value = json.loads(body) if len(body) <= 65536 else None
     except (OSError, ValueError, AttributeError, http.client.HTTPException):
         return None
     finally:
@@ -131,8 +132,8 @@ def home_health(home: Path) -> ReceiverState | None:
     payload = running_health(HOST, PORT)
     if payload is None or payload["home_id"] != home_id:
         return None
-    health, storage = receiver_health(payload)
-    return ReceiverState("ready", health=health, storage=storage)
+    health, storage, capture = receiver_health(payload)
+    return ReceiverState("ready", health=health, storage=storage, capture=capture)
 
 
 def receiver_ready(home: Path) -> bool:
