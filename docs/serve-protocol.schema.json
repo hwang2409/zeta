@@ -13039,6 +13039,9 @@
           },
           "state": {
             "type": "string"
+          },
+          "warning": {
+            "type": "string"
           }
         },
         "required": [
@@ -13153,6 +13156,9 @@
           },
           "state": {
             "type": "string"
+          },
+          "warning": {
+            "type": "string"
           }
         },
         "required": [
@@ -13195,6 +13201,9 @@
             "type": "object"
           },
           "state": {
+            "type": "string"
+          },
+          "warning": {
             "type": "string"
           }
         },

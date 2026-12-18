@@ -547,7 +547,10 @@ _TASK = _object(
     {"exit_code": _nullable(INTEGER)},
 )
 _BRANCHES = _object({"branches": _array(OBJECT)})
-_LOGIN = _object({"state": STRING}, {"authorization_url": STRING, "error": _object({"code": STRING, "message": STRING})})
+_LOGIN = _object(
+    {"state": STRING},
+    {"authorization_url": STRING, "warning": STRING, "error": _object({"code": STRING, "message": STRING})},
+)
 _PROVIDER = _object(optional={"provider": STRING})
 _SETTINGS = _object(
     {"model": _nullable(STRING), "approval_mode": _enum("ask", "allow", "deny")},
