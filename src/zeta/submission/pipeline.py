@@ -94,6 +94,7 @@ class SubmissionPipeline(ApprovalPipelineMixin):
             report_held=lambda message: self._host._print_system(
                 f"notification waits for the account: {message}"
             ),
+            gated=lambda: self._host.loop.notification_gated,
         )
         self._durable_tasks: dict[str, asyncio.Task[Any]] = {}
         # Running slash dispatches by submission id; each holds or awaits the

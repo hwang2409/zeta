@@ -4396,6 +4396,17 @@ account that is not held, or after a request on that account succeeds. A
 `steer` accepted during that turn is dropped with `delivery_status`
 `status: "dropped"`, `reason: "failed"`; send it again with `send`.
 
+Before its first output, a notification turn on a signed-in account (not
+API-key mode) also does not hold on an ordinary rate limit (`limit: "rate"`
+longer than the retry budget). It ends with `error` carrying the provider's
+code and the message `<account> is rate-limited; retry after <local time>`,
+with no `account_limit` event, and its notifications stay pending. They run
+once after the Retry-After, after `account_switch` to an account that is not
+held, or after a request on that account succeeds. A `steer` accepted during
+that turn is also dropped with `delivery_status` `status: "dropped"`,
+`reason: "failed"`. After its first output, or with no account to hold, the
+turn holds as above.
+
 These fields are additive. Older clients can ignore them. Unknown provider
 keys remain allowed inside `data`.
 

@@ -229,7 +229,7 @@ async def rate_gated_wake(client: ReplayClient, session_id: str) -> list[dict[st
     first, seen = await first_end_or_hold(client, session_id)
     assert first == "error", f"a rate-limited wake must end, not hold: {seen}"
     error = seen[-1]["error"]
-    assert error["status_code"] == 429, error
+    assert error["code"] == "http_error", error
     assert RATE_MESSAGE.fullmatch(error["message"]), error
     assert "account_limit" not in [params["event"] for params in seen], seen
     await await_or_fail(client.event("agent_end", {"session_id": session_id}), timeout=10, what="wake agent_end")

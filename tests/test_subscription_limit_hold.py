@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import re
 import time
 from datetime import UTC, datetime, timedelta
@@ -441,10 +442,10 @@ async def test_unrecordable_rate_limited_wake_holds_in_turn(
     held = await asyncio.to_thread(_Held, tmp_path)
     held.limit_response = _rate_limited
     clock = HeldClock(held, monkeypatch)
-    # loaded with no account pin, as before the first resolve: the gate could not hold this account
-    held.loop.account_context = SessionAccountContext.load(
-        held.context.home, held.context.manager, held.context.metadata
-    )
+    # a session with no account pin: the gate could not hold this account
+    metadata = copy.copy(held.context.metadata)
+    metadata.selected_accounts = {}
+    held.loop.account_context = SessionAccountContext.load(held.context.home, held.context.manager, metadata)
     turn: asyncio.Future[object] | None = None
     try:
         seed_notification(held)

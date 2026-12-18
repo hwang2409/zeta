@@ -166,6 +166,9 @@ class CompletionRetryBudget:
     committed: bool = False
     # False: a subscription limit ends the turn instead of holding it (root notification turns)
     hold_subscription_limit: bool = True
+    # False: a long rate limit ends the turn as exhausted and records its Retry-After here
+    hold_rate_limit: bool = True
+    refused_retry_after: float | None = None
 
     def _attempt_limit_reached(self) -> bool:
         # lock waits have their own bound in _plan_account_lock
@@ -275,13 +278,16 @@ class CompletionRetryBudget:
             is_rate_limit_hold(source, explicit_retry_after)
             and elapsed + delay > MAX_PROVIDER_RETRY_SECONDS
         ):
-            return RetryPlan(
-                attempt=self.attempts,
-                reason=retry_reason(source),
-                delay=min(delay, RATE_LIMIT_PROBE_SECONDS),
-                is_rate_limit_hold=True,
-                retry_after=explicit_retry_after,
-            )
+            if self.hold_rate_limit:
+                return RetryPlan(
+                    attempt=self.attempts,
+                    reason=retry_reason(source),
+                    delay=min(delay, RATE_LIMIT_PROBE_SECONDS),
+                    is_rate_limit_hold=True,
+                    retry_after=explicit_retry_after,
+                )
+            # refused: the exhausted branch below has the same condition and ends the turn
+            self.refused_retry_after = explicit_retry_after
         if (not is_stall or has_stall_duration) and elapsed + delay > MAX_PROVIDER_RETRY_SECONDS:
             self.exhausted = True
             record: dict[str, object] = {"decision": "budget-exhausted"}
