@@ -216,7 +216,7 @@ async def test_session_push_agent_tool_marks_registry_busy_as_retryable(
         session_store=opened.store,
     )
     register_session_push(registry)
-    monkeypatch.setattr(session_push_tool, "resolve_transport", lambda *_: object())
+    monkeypatch.setattr(session_push_tool, "resolve_transport", lambda *_, **__: object())
 
     def busy(*args: object, **kwargs: object) -> None:
         raise RemoteSyncError("project registry busy on peer; retry")
@@ -661,6 +661,56 @@ def test_pull_rejects_manifest_metadata_that_can_inject_resume_instructions(
 
     with pytest.raises(RemoteSyncError, match="manifest.*git.remote_url"):
         pull_session(destination, transport, session_id=session_id)
+
+
+def test_remote_sync_emits_no_publication_fact_when_telemetry_off(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from zeta.telemetry.facts import Kind
+    from zeta.telemetry.recorder import ObservationRecorder
+
+    published: list[Path] = []
+
+    class _Operation:
+        def link(self, _fact: object) -> None: ...
+        def decision(self, _fact: object) -> None: ...
+        def finish(self, _outcome: object) -> None: ...
+
+    def begin_home_operation(home: Path, spec: object) -> _Operation:
+        if getattr(spec, "kind", None) is Kind.PUBLICATION:
+            published.append(home)
+        return _Operation()
+
+    monkeypatch.setattr(ObservationRecorder, "begin_home_operation", staticmethod(begin_home_operation))
+    local = tmp_path / "local"
+    remote = initialize_storage_home(tmp_path / "remote home")
+    repo = tmp_path / "repo"
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    shim = bin_dir / "ssh"
+    shim.write_text(
+        '#!/bin/sh\n[ "$1" = -- ] && shift\nshift\nexec /bin/sh -c "$1"\n',
+        encoding="utf-8",
+    )
+    shim.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ['PATH']}")
+    local.mkdir(mode=0o700)
+    (local / "settings.toml").write_text(
+        f'[remotes]\ncloud = "ssh://fake{remote}"\n', encoding="utf-8"
+    )
+    _git_repo(repo)
+    _, opened = _session(local, repo)
+    session_id = opened.metadata.session_id
+    opened.store.close()
+
+    push_session(local, LocalTransport(tmp_path / "peer"), session_id=session_id)
+    push_session(local, resolve_transport(local, "cloud"), session_id=session_id)
+    assert published == [], "a process without telemetry recorded publication facts"
+
+    # The same pushes record when the caller captures telemetry.
+    push_session(local, LocalTransport(tmp_path / "peer", capture_home=local), session_id=session_id)
+    push_session(local, resolve_transport(local, "cloud", capture_home=local), session_id=session_id)
+    assert published == [(tmp_path / "peer").resolve(), local]
 
 
 def test_ssh_transport_uses_configured_alias_and_atomic_remote_home(

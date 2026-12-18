@@ -228,11 +228,13 @@ def _run_transfer(args: argparse.Namespace, out: IO[str], err: IO[str]) -> int:
         push_session,
         resolve_transport,
     )
+    from ..telemetry import builtin_capture_home
 
     home = env_home()
     try:
         transport = resolve_transport(
-            home, args.host, remote_home=args.remote_home
+            home, args.host, remote_home=args.remote_home,
+            capture_home=builtin_capture_home(home),
         )
         result = (
             push_session(

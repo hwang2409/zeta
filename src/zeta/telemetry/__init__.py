@@ -139,6 +139,16 @@ class SpanHandle:
 _NOOP = SpanHandle()
 
 
+def builtin_capture_home(home: Path) -> Path | None:
+    """Return ``home`` when its settings select the built-in receiver, else None (unreadable settings count as off)."""
+    from ..config.settings import SettingsError, load_settings
+
+    try:
+        return home if load_settings(home=home).settings.otel_endpoint == OTLP_URL else None
+    except (OSError, SettingsError, ValueError):
+        return None
+
+
 class Telemetry:
     """A process-owned, optional telemetry provider."""
 

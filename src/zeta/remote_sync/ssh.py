@@ -740,7 +740,7 @@ class SshTransport:
     name: str | None = None
     max_archive_bytes: int = DEFAULT_MAX_ARCHIVE_BYTES
     max_archive_members: int = DEFAULT_MAX_ARCHIVE_MEMBERS
-    local_home: Path | None = field(default=None, kw_only=True)
+    capture_home: Path | None = field(default=None, kw_only=True)  # None records no publication facts
     _resolved_home: str | None = field(default=None, init=False, repr=False)
 
     def __post_init__(self) -> None:
@@ -757,13 +757,13 @@ class SshTransport:
             raise RemoteSyncError("archive member limit must be positive")
 
     @classmethod
-    def from_url(cls, name: str, value: str, *, local_home: Path | None = None) -> SshTransport:
+    def from_url(cls, name: str, value: str, *, capture_home: Path | None = None) -> SshTransport:
         parsed = urlparse(value)
         if parsed.scheme != "ssh" or not parsed.hostname or parsed.query or parsed.fragment:
             raise RemoteSyncError(f"remote {name!r} must be an ssh:// URL")
         host = parsed.netloc
         path = unquote(parsed.path) if parsed.path else "~/.zeta"
-        return cls(host=host, remote_home=path, name=name, local_home=local_home)
+        return cls(host=host, remote_home=path, name=name, capture_home=capture_home)
 
     @property
     def machine_id(self) -> str:
@@ -787,7 +787,7 @@ class SshTransport:
                 _make_manifest(outgoing, str(remote_cwd), previous=previous),
             )
             expected = self._existing_session_state(session_id, outgoing, force)
-            if self.local_home is None:
+            if self.capture_home is None:
                 self._install_session(session_id, outgoing, expected)
             else:
                 from ..telemetry.fact_versions import publication
@@ -799,7 +799,7 @@ class SshTransport:
                     self._install_session(session_id, outgoing, expected)
                     outcome = Result.SUCCESS
                 finally:
-                    publication(self.local_home, Operation(Kind.PUBLICATION), target=target, force=force, result=outcome)
+                    publication(self.capture_home, Operation(Kind.PUBLICATION), target=target, force=force, result=outcome)
             shutil.copyfile(outgoing / "transfer.json", snapshot / "transfer.json")
         return snapshot
 
