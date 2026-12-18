@@ -905,15 +905,37 @@ async def test_telemetry_port_gate_lists_every_v1_method(tmp_path: Path) -> None
 EVIDENCE_FEATURES = ["telemetry_read_v1", "telemetry_content_v1", "session_cwd", "multi_controller", "resume_attach"]
 
 
-def _seed_tool_operation(home: Path, session: str, operation: str) -> None:
-    """One open tool operation whose native activity has not arrived: ``pending``, not loss."""
+def _seed_tool_operation(home: Path, session: str, operation: str, activity: str = DETAIL_ACTIVITY) -> None:
+    """One open tool operation; until its native activity series is stored it is ``pending``, not loss."""
     path = home / "telemetry" / "telemetry.sqlite3"
     if not path.exists():
         path.parent.mkdir(mode=0o700, exist_ok=True)
         open_database(path)
     owner = current_owner(home, session)
     assert owner is not None
-    _seed_detail_facts(home, owner, operation, facts.Operation(facts.Kind.TOOL), facts.LinkFact("activity", DETAIL_ACTIVITY))
+    _seed_detail_facts(home, owner, operation, facts.Operation(facts.Kind.TOOL), facts.LinkFact("activity", activity))
+
+
+CONTENT_ACTIVITY = "b" * 32
+
+
+def _seed_activity_series(home: Path, session: str, operation: str, value: object) -> bytes:
+    """A tool operation and its stored native activity series of one unit; returns the canonical bytes."""
+    import os
+
+    from zeta.telemetry.attempt_output import _birth
+    from zeta.telemetry.capture_client import SeriesJoin
+    from zeta.telemetry.receiver import content
+    from zeta.telemetry.redaction import canonicalize
+
+    _seed_tool_operation(home, session, operation, CONTENT_ACTIVITY)
+    owner = current_owner(home, session)
+    canonical = canonicalize(value)
+    batch = content.OutputBatch(owner, CONTENT_ACTIVITY, 0, "success", os.getpid(), _birth(os.getpid()), canonical,
+                                content._stream_compress_bytes(canonical.data), SeriesJoin("native_tool"))
+    with closing(store._connect(home / "telemetry" / "telemetry.sqlite3")) as db:
+        assert content.insert_output(db, home, batch, time.time_ns()).accepted
+    return canonical.data
 
 
 @pytest.mark.asyncio
@@ -951,11 +973,26 @@ async def test_operation_evidence_contract_and_visibility(tmp_path: Path, monkey
     def evidence(session: str, op: str | None = None, **params: Any) -> dict[str, Any]:
         return {"session_id": session, "operation_id": op or operations[session], **params}
 
+    content_ops: dict[str, str] = {}
+
+    def content_ref(session: str) -> dict[str, Any]:
+        operation = content_ops.get(session, "9" * 32)
+        return {"session_id": session, "operation_id": operation, "relation": "activity", "series_id": CONTENT_ACTIVITY}
+
+    async def seed_content(session: str, operation: str, value: str) -> bytes:
+        content_ops[session] = operation
+        return await asyncio.to_thread(_seed_activity_series, home, session, operation, {"value": value})
+
+    stored = await seed_content(same, "5" * 32, "same")
+    raced_session = await asyncio.to_thread(harness.session, harness.project)
+    await seed_content(raced_session, "7" * 32, "raced")
+
     try:
         await harness.server.start()
         plain, plain_hello = await connect_client(["serve_observers", "telemetry_read_v1"], role="observer")
         assert "telemetry_operation_evidence" not in plain_hello["capabilities"]["requests"]
         assert (await plain.request("p", "telemetry_operation_evidence", evidence(same)))["error"]["code"] == -32601
+        assert (await plain.request("pc", "telemetry_content", content_ref(same)))["error"]["code"] == -32601
         client, hello = await connect_client(EVIDENCE_FEATURES)
         assert {"telemetry_read_v1", "telemetry_content_v1"} <= set(hello["capabilities"]["features"])
         assert "telemetry_operation_evidence" in hello["capabilities"]["requests"]
@@ -974,6 +1011,11 @@ async def test_operation_evidence_contract_and_visibility(tmp_path: Path, monkey
             assert reply["error"] == INVALID, bad
         reply = await client.request("o", "telemetry_operation_evidence", evidence(other))
         assert reply["error"] == out_of_scope(other, harness.project)
+        assert (await client.request("c", "telemetry_content", content_ref(same)))["result"]["text"] == stored.decode()
+        reply = await client.request("co", "telemetry_content", content_ref(other))
+        assert reply["error"] == out_of_scope(other, harness.project)
+        reply = await client.request("cbad", "telemetry_content", {**content_ref(other), "limit": 1023})
+        assert reply["error"] == INVALID  # params before visibility
         reply = await client.request("a", "telemetry_operation_evidence", evidence("0" * 32, "9" * 32))
         assert reply["error"]["data"]["code"] == "session_not_found"
         reply = await client.request("nf", "telemetry_operation_evidence", evidence(same, "9" * 32))
@@ -983,7 +1025,9 @@ async def test_operation_evidence_contract_and_visibility(tmp_path: Path, monkey
         created = (await client.request("new", "new_session", {"cwd": str(q_root)}))["result"]["session"]["session_id"]
         operations[created] = DETAIL_OPS[2]
         await asyncio.to_thread(_seed_tool_operation, home, created, DETAIL_OPS[2])
+        resident = await seed_content(created, "6" * 32, "resident")
         assert (await client.request("r", "telemetry_operation_evidence", evidence(created)))["result"]["owner_state"] == "live"
+        assert (await client.request("rc", "telemetry_content", content_ref(created)))["result"]["text"] == resident.decode()
         record = harness.server.controllers.resident(created)
         assert record is not None
         # test-contract: seam an event in place of the wall-clock grace deadline.
@@ -992,10 +1036,13 @@ async def test_operation_evidence_contract_and_visibility(tmp_path: Path, monkey
         await _until(lambda: isinstance(harness.server.controllers.owner_of(record), _MultiGrace), "idle grace")
         client, _ = await connect_client(EVIDENCE_FEATURES)
         assert (await client.request("g", "telemetry_operation_evidence", evidence(created)))["result"]["owner_state"] == "live"
+        assert (await client.request("gc", "telemetry_content", content_ref(created)))["result"]["state"] == "available"
         expire.set()
         await _until(lambda: record.closing, "grace expiry starts retirement")
         await await_or_fail(harness.server.controllers.wait_closed(created), what="grace expiry closes")
         reply = await client.request("late", "telemetry_operation_evidence", evidence(created))
+        assert reply["error"] == out_of_scope(created, harness.project)
+        reply = await client.request("latec", "telemetry_content", content_ref(created))
         assert reply["error"] == out_of_scope(created, harness.project)
 
         # Deleted after the visibility step: a deleted page with no evidence. Deleted before: session_not_found.
@@ -1009,9 +1056,60 @@ async def test_operation_evidence_contract_and_visibility(tmp_path: Path, monkey
         monkeypatch.setattr(session_visibility, "require_session_visible", delete_after_check)
         raced = (await client.request("race", "telemetry_operation_evidence", evidence(same)))["result"]
         assert (raced["owner_state"], raced["operation_kind"], raced["primary"], raced["items"]) == ("deleted", None, [], [])
+        raced = (await client.request("racec", "telemetry_content", content_ref(raced_session)))["result"]
+        assert (raced["owner_state"], raced["state"], raced["text"], raced["units"]) == ("deleted", "deleted", None, None)
         monkeypatch.undo()
-        reply = await client.request("gone", "telemetry_operation_evidence", evidence(same))
-        assert reply["error"]["data"]["code"] == "session_not_found"
+        for method, params in (("telemetry_operation_evidence", evidence(same)), ("telemetry_content", content_ref(same))):
+            reply = await client.request("gone", method, params)
+            assert reply["error"]["data"]["code"] == "session_not_found"
     finally:
         expire.set()
+        await close_serve(harness.server, *harness.writers)
+
+
+@pytest.mark.asyncio
+async def test_content_slices_fit_the_frame_and_page_to_the_end(tmp_path: Path) -> None:
+    """T15 (content): the worst-case escaping slice fits one frame; slices page to the stored bytes; one refusal."""
+    from tests.test_server_session_read import Harness
+    from zeta.protocol import MAX_FRAME_BYTES
+    from zeta.protocol.framing import encode_json_line
+
+    harness = await asyncio.to_thread(Harness, tmp_path, launch_project=True)
+    session = await asyncio.to_thread(harness.session, harness.project)
+    operation = DETAIL_OPS[0]
+    # Every canonical backslash is escaped again in the frame: the slice doubles, the largest growth possible.
+    stored = await asyncio.to_thread(_seed_activity_series, harness.server.home, session, operation, "\\" * 300_000)
+    reference = {"session_id": session, "operation_id": operation, "relation": "activity", "series_id": CONTENT_ACTIVITY}
+    try:
+        await harness.server.start()
+        reader_stream, writer = await asyncio.open_unix_connection(str(harness.server.socket_path), limit=2 * 1024 * 1024)
+        harness.writers.append(writer)
+        client = ServeClient(reader_stream, writer)
+        assert "result" in await client.request("hello", "hello", {"protocol_version": "1.2", "features": EVIDENCE_FEATURES})
+
+        page = (await client.request("e", "telemetry_operation_evidence", {"session_id": session, "operation_id": operation}))
+        assert [(i["relation"], i["state"], i["units"]) for i in page["result"]["primary"]] == [("activity", "complete", 1)]
+        texts, offset = [], 0
+        while offset is not None:
+            reply = await client.request(f"c{offset}", "telemetry_content", {**reference, "offset": offset, "limit": 262_144})
+            frame = encode_json_line(reply)
+            assert len(frame) <= MAX_FRAME_BYTES, len(frame)
+            chunk = reply["result"]
+            assert (chunk["state"], chunk["representation"], chunk["units"], chunk["total_bytes"]) == (
+                "available", "canonical_v2", 1, len(stored))
+            texts.append(chunk["text"])
+            offset = chunk["next_offset"]
+        assert len(texts) == 3 and "".join(texts).encode() == stored
+        assert len(encode_json_line({"text": texts[0]})) > 2 * 262_144  # the worst case was reached
+
+        missing = {**reference, "series_id": "c" * 32}
+        reply = await client.request("nf", "telemetry_content", missing)
+        assert reply["error"] == {"code": -32602, "message": "resource not found", "data": {
+            "code": "telemetry_evidence_not_found", "operation_id": operation, "relation": "activity",
+            "series_id": "c" * 32}}
+        reply = await client.request("unit", "telemetry_content", {**reference, "unit": 1})
+        assert reply["error"]["data"]["code"] == "telemetry_evidence_not_found"
+        reply = await client.request("inside", "telemetry_content", {**reference, "offset": len(stored) + 1})
+        assert reply["error"] == INVALID
+    finally:
         await close_serve(harness.server, *harness.writers)

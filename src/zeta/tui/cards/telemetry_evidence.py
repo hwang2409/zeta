@@ -1,13 +1,14 @@
-"""Pure ``/telemetry evidence`` card: one operation's evidence states, loss, and continuation."""
+"""Pure ``/telemetry evidence`` and ``/telemetry content`` cards: evidence states, loss, and paged content."""
 
 from __future__ import annotations
 
 from collections.abc import Mapping
 
-from ...telemetry.viewer.evidence import EvidenceItem, EvidencePage
+from ...telemetry.viewer.evidence import ContentChunk, EvidenceItem, EvidencePage
 from .. import overlay, theme
 from ..overlay import FragmentLine
 from .telemetry import (
+    TUI_CONTENT_LIMIT,
     TelemetryViewScope,
     _footer_hint,
     _header_lines,
@@ -52,6 +53,24 @@ def continuation_command(params: Mapping[str, object], next_cursor: str) -> str:
     return " ".join(parts)
 
 
+def content_command(operation_id: str, relation: str, series_id: str, *, unit: int = 0, offset: int = 0,
+                    limit: object = TUI_CONTENT_LIMIT) -> str:
+    """The exact ``/telemetry content`` command for one slice; defaults are left out to keep it short."""
+    parts = ["/telemetry content", operation_id, relation, series_id]
+    for option, value, default in (("--unit", unit, 0), ("--offset", offset, 0), ("--limit", limit, TUI_CONTENT_LIMIT)):
+        if value != default:
+            parts.extend((option, str(value)))
+    return " ".join(parts)
+
+
+def _command_lines(label: str | None, command: str, width: int, indent: str) -> list[FragmentLine]:
+    """A copyable command, sliced across rows without losing its spaces."""
+    indent = indent if width > len(indent) else ""
+    lines: list[FragmentLine] = [] if label is None else [overlay.blank(), [overlay.label(label)]]
+    lines.extend([overlay.value(f"{indent}{chunk}")] for chunk in _wrap_continuation(command, width - len(indent)))
+    return lines
+
+
 def render_evidence_page(page: EvidencePage, scope: TelemetryViewScope, *, width: int) -> tuple[FragmentLine, ...]:
     """Render one ``telemetry_operation_evidence.v1`` page into precomputed overlay lines."""
 
@@ -78,11 +97,60 @@ def render_evidence_page(page: EvidencePage, scope: TelemetryViewScope, *, width
     lines.append(overlay.blank())
     if not items:
         lines.append([overlay.value("no evidence relation is stored or expected for this operation", theme.DIM)])
-    lines.extend(_item_line(item) for item in items)
+    for item in items:
+        lines.append(_item_line(item))
+        if item["units"] > 0:  # readable: the full command keeps every id copyable
+            lines.extend(_command_lines(None, content_command(page["operation_id"], item["relation"], item["series_id"]),
+                                        width, "    "))
     if page["next_cursor"] is not None:
-        lines.extend([overlay.blank(), [overlay.label("next page:")]])
-        indent = "  " if width > 2 else ""
-        for chunk in _wrap_continuation(continuation_command(scope.params, page["next_cursor"]), width - len(indent)):
-            lines.append([overlay.value(f"{indent}{chunk}")])
+        lines.extend(_command_lines("next page:", continuation_command(scope.params, page["next_cursor"]), width, "  "))
+    lines.extend(_footer_hint())
+    return _wrap_lines(lines, width)
+
+
+_CONTENT_STATE = {
+    "available": theme.SUCCESS,
+    "missing": theme.WARNING,
+    "corrupt": theme.ERROR,
+}
+_CONTENT_NOTE = {
+    "missing": "the stored unit is gone: reclaimed or deleted after it was listed",
+    "corrupt": "the stored unit failed its integrity check; no text is shown",
+}
+
+
+def render_content_chunk(chunk: ContentChunk, scope: TelemetryViewScope, *, width: int) -> tuple[FragmentLine, ...]:
+    """Render one ``telemetry_content.v1`` slice: header, the redacted canonical text, and the next command."""
+
+    lines = _header_lines(scope)
+    if chunk["owner_state"] == "deleted":
+        lines.extend([
+            [overlay.value("owner: deleted", theme.WARNING)],
+            [overlay.value("source session is no longer live; its content is unavailable", theme.DIM)],
+            *_footer_hint(),
+        ])
+        return _wrap_lines(lines, width)
+    unit, units, state = chunk["unit"], chunk["units"], chunk["state"]
+    header: FragmentLine = [
+        overlay.value(f"content · {chunk['relation']} {short_id(chunk['series_id'])}", f"bold {theme.BODY}"),
+        overlay.value(f" · unit {unit + 1} of {units} · ", theme.DIM),
+        overlay.value(state, _CONTENT_STATE.get(state, theme.WARNING)),
+    ]
+    lines.append(header)
+    text, total, next_offset = chunk["text"], chunk["total_bytes"], chunk["next_offset"]
+    if text is None:
+        lines.append([overlay.value(_CONTENT_NOTE.get(state, state), theme.DIM)])
+    else:
+        end = total if next_offset is None else next_offset
+        lines.append([overlay.value(f"bytes {chunk['offset']}..{end} of {total} · redacted canonical v2", theme.DIM)])
+        lines.append(overlay.blank())
+        lines.append([overlay.value(text, theme.BODY)])
+    reference = (chunk["operation_id"], chunk["relation"], chunk["series_id"])
+    limit = scope.params.get("limit", TUI_CONTENT_LIMIT)
+    if next_offset is not None:
+        lines.extend(_command_lines("next slice:", content_command(*reference, unit=unit, offset=next_offset, limit=limit),
+                                    width, "  "))
+    elif units is not None and unit + 1 < units:
+        lines.extend(_command_lines("next unit:", content_command(*reference, unit=unit + 1, limit=limit), width, "  "))
     lines.extend(_footer_hint())
     return _wrap_lines(lines, width)

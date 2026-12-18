@@ -6981,6 +6981,34 @@
       "data_code": null,
       "meaning": "requested turn or account state is unavailable"
     },
+    "telemetry_evidence_not_found": {
+      "code": -32602,
+      "data": {
+        "properties": {
+          "code": {
+            "const": "telemetry_evidence_not_found"
+          },
+          "operation_id": {
+            "type": "string"
+          },
+          "relation": {
+            "type": "string"
+          },
+          "series_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "operation_id",
+          "relation",
+          "series_id"
+        ],
+        "type": "object"
+      },
+      "data_code": "telemetry_evidence_not_found",
+      "meaning": "the requested content is not readable evidence of the operation"
+    },
     "telemetry_off": {
       "code": -32005,
       "data": {
@@ -17294,6 +17322,178 @@
           "next_cursor",
           "session_id",
           "trace_id"
+        ],
+        "type": "object"
+      },
+      "since": "1.0"
+    },
+    "telemetry_content": {
+      "access": "read",
+      "control_lane": false,
+      "feature": "telemetry_content_v1",
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "limit": {
+            "maximum": 262144,
+            "minimum": 1024,
+            "type": "integer"
+          },
+          "offset": {
+            "maximum": 9223372036854775807,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "operation_id": {
+            "pattern": "^[0-9a-f]{32}$",
+            "type": "string"
+          },
+          "relation": {
+            "enum": [
+              "request",
+              "output",
+              "activity",
+              "effect",
+              "child_process",
+              "child_prompt"
+            ]
+          },
+          "series_id": {
+            "pattern": "^[A-Za-z0-9_-]{1,128}$",
+            "type": "string"
+          },
+          "session_id": {
+            "pattern": "^[0-9a-f]{32}$",
+            "type": "string"
+          },
+          "unit": {
+            "maximum": 9223372036854775807,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "operation_id",
+          "relation",
+          "series_id",
+          "session_id"
+        ],
+        "type": "object"
+      },
+      "result": {
+        "properties": {
+          "next_offset": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "offset": {
+            "type": "integer"
+          },
+          "operation_id": {
+            "pattern": "^[0-9a-f]{32}$",
+            "type": "string"
+          },
+          "owner_state": {
+            "enum": [
+              "live",
+              "deleted"
+            ]
+          },
+          "relation": {
+            "enum": [
+              "request",
+              "output",
+              "activity",
+              "effect",
+              "child_process",
+              "child_prompt"
+            ]
+          },
+          "representation": {
+            "anyOf": [
+              {
+                "enum": [
+                  "canonical_v2"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "schema": {
+            "const": "telemetry_content.v1"
+          },
+          "series_id": {
+            "type": "string"
+          },
+          "session_id": {
+            "pattern": "^[0-9a-f]{32}$",
+            "type": "string"
+          },
+          "state": {
+            "enum": [
+              "available",
+              "missing",
+              "corrupt",
+              "deleted"
+            ]
+          },
+          "text": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "total_bytes": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "unit": {
+            "type": "integer"
+          },
+          "units": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "next_offset",
+          "offset",
+          "operation_id",
+          "owner_state",
+          "relation",
+          "representation",
+          "schema",
+          "series_id",
+          "session_id",
+          "state",
+          "text",
+          "total_bytes",
+          "unit",
+          "units"
         ],
         "type": "object"
       },

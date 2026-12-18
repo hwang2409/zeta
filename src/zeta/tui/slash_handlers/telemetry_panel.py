@@ -15,6 +15,7 @@ from ...protocol.framing import result_fits
 from ...read_page import InvalidParams, TooLarge
 from ...storage_format import StorageFeature, feature_enabled, storage_upgrade
 from ..cards.telemetry import (
+    CONTENT_METHOD,
     DETAIL_METHOD,
     EVIDENCE_METHOD,
     TelemetryCommandOutput,
@@ -24,7 +25,7 @@ from ..cards.telemetry import (
     render_telemetry_error,
     render_telemetry_page,
 )
-from ..cards.telemetry_evidence import render_evidence_page
+from ..cards.telemetry_evidence import render_content_chunk, render_evidence_page
 from ..composer import FullScreenPromptSession
 from ..layout import STATUS_CARD_MAX_WIDTH, status_card_frame_limit
 from ..overlay import FragmentLine, OverlayControl
@@ -48,7 +49,7 @@ class TelemetryCommandInput:
 
 
 def _run_telemetry_worker(inputs: TelemetryCommandInput) -> TelemetryCommandOutput:
-    """Read scalar detail or operation evidence and format overlay lines off the TUI event loop."""
+    """Read scalar detail, operation evidence, or content and format overlay lines off the TUI event loop."""
 
     if inputs.usage_error is not None:
         return TelemetryCommandOutput(
@@ -57,6 +58,7 @@ def _run_telemetry_worker(inputs: TelemetryCommandInput) -> TelemetryCommandOutp
 
     from ...telemetry.receiver import reader
     from ...telemetry.receiver.evidence import TelemetryEvidenceReader
+    from ...telemetry.viewer.evidence import EvidenceNotFound
 
     def fits(result: object) -> bool:
         return result_fits("tui", result, MAX_FRAME_BYTES)
@@ -64,6 +66,8 @@ def _run_telemetry_worker(inputs: TelemetryCommandInput) -> TelemetryCommandOutp
     try:
         if inputs.scope.method == EVIDENCE_METHOD:
             page = TelemetryEvidenceReader(inputs.home).operation_evidence(inputs.scope.params, fits)
+        elif inputs.scope.method == CONTENT_METHOD:
+            page = TelemetryEvidenceReader(inputs.home).content(inputs.scope.params, fits)
         else:
             page = reader.TelemetryDetailReader(inputs.home).session_detail(
                 inputs.scope.params, fits
@@ -72,6 +76,13 @@ def _run_telemetry_worker(inputs: TelemetryCommandInput) -> TelemetryCommandOutp
         lines = render_telemetry_error(
             f"operation not found: {exc.operation_id[:8]}",
             "run /telemetry to list retained operations for this source root",
+            inputs.scope,
+            width=inputs.width,
+        )
+    except EvidenceNotFound as exc:
+        lines = render_telemetry_error(
+            "evidence not found",
+            f"run /telemetry evidence {exc.operation_id} to list readable evidence",
             inputs.scope,
             width=inputs.width,
         )
@@ -119,6 +130,8 @@ def _run_telemetry_worker(inputs: TelemetryCommandInput) -> TelemetryCommandOutp
             )
         elif inputs.scope.method == EVIDENCE_METHOD:
             lines = render_evidence_page(page, inputs.scope, width=inputs.width)
+        elif inputs.scope.method == CONTENT_METHOD:
+            lines = render_content_chunk(page, inputs.scope, width=inputs.width)
         else:
             lines = render_telemetry_page(page, inputs.scope, width=inputs.width)
 

@@ -617,6 +617,7 @@ ordinary request on the same connection runs (see "ordering and lifecycle rules"
 | `login_complete` | `1.1` | `login_callback_submit_v1` | `controller_write` | no |
 | `notification_context_register` | `1.2` | `notification_context_v1` | `session_mutation` | no |
 | `telemetry_operation_evidence` | `1.0` | `telemetry_content_v1` | `read` | no |
+| `telemetry_content` | `1.0` | `telemetry_content_v1` | `read` | no |
 <!-- /generated:methods -->
 
 ## common JSON-RPC shapes
@@ -1854,12 +1855,14 @@ Read-only scalar operation detail for one current root session owner. Params sel
 ### telemetry evidence (`telemetry_content_v1` feature)
 
 `telemetry_content_v1` requires `telemetry_read_v1`. Negotiate both in a
-protocol 1.2 `hello`. Without it, `telemetry_operation_evidence` returns
-`-32601`. The method has the same read rules as the `telemetry_read_v1`
-methods: no session, no lock, no events, and one read-only snapshot in the read
-executor. It lists the stored evidence of one operation and its capture state.
-It returns no content: values are ids, states, counts, and timestamps. No value
-is a content digest or a content address.
+protocol 1.2 `hello`. Without it, `telemetry_operation_evidence` and
+`telemetry_content` return `-32601`. Both methods have the same read rules as
+the `telemetry_read_v1` methods: no session, no lock, no events, and one
+read-only snapshot in the read executor. `telemetry_operation_evidence` lists
+the stored evidence of one operation and its capture state; its values are ids,
+states, counts, and timestamps. `telemetry_content` returns one bounded slice of
+one listed series. No value of either method is a content digest or a content
+address.
 
 #### `telemetry_operation_evidence`
 
@@ -1945,6 +1948,55 @@ page with `owner_state: "deleted"` (and no evidence) is returned only when the
 session is deleted or replaced between the visibility check and the read.
 Cursors bind to the session, the operation, and the owner identity. After
 owner replacement, a cursor returns `invalid_params`.
+
+#### `telemetry_content`
+
+Params (`unit`, `offset`, and `limit` are optional; defaults `0`, `0`, and
+`65536`; `limit` is `1024` to `262144` bytes):
+
+```json
+{"session_id":"0123456789abcdef0123456789abcdef","operation_id":"11111111111111111111111111111111","relation":"activity","series_id":"22222222222222222222222222222222","unit":0,"offset":0,"limit":65536}
+```
+
+Result:
+
+```json
+{"schema":"telemetry_content.v1","session_id":"0123456789abcdef0123456789abcdef","owner_state":"live","operation_id":"11111111111111111111111111111111","relation":"activity","series_id":"22222222222222222222222222222222","unit":0,"units":1,"state":"available","representation":"canonical_v2","total_bytes":36,"offset":0,"text":"[\"a\",[[\"o\",[[0,\"value\",\"opened\"]]]]]","next_offset":null}
+```
+
+A content reference is the tuple `(session_id, operation_id, relation,
+series_id, unit)`, taken from a `telemetry_operation_evidence` item with
+`units > 0`. There is no token: each read derives the series again from the
+operation's stored links, the same way the evidence listing does, so a client
+can read only a series that the listing of that operation shows. A unit is the
+request body (`request`, one unit) or one stored batch of a series (`unit` is
+`0` to `units - 1`).
+
+`text` is the exact stored canonical text, already redacted: UTF-8 JSON in
+which an object is `["o",[[index,key,value],...]]` and an array is
+`["a",[...]]`. There is no unredacted form. `offset` and `next_offset` count
+bytes of the canonical UTF-8. A slice ends on a character boundary at most
+`limit` bytes after `offset`; `next_offset` is where the next slice starts,
+or `null` at the end of the unit. An `offset` inside a character or past the
+end returns `invalid_params`. The server checks the whole unit's integrity on
+every read, before it returns a slice.
+
+`state` is `available` (with `text`), `missing` (the stored unit is gone, for
+example reclaimed after the listing), `corrupt` (the stored unit fails its
+integrity check), or `deleted`. `text`, `representation`, and `next_offset`
+are `null` unless `state` is `available`; `total_bytes` is also `null` when the
+unit is `missing`.
+
+Precedence is the same as for `telemetry_operation_evidence`: params,
+visibility, database, owner, then the content reference, then the frame. Every
+refusal of the reference returns one error, `telemetry_evidence_not_found`
+with `data` `{operation_id, relation, series_id}`: an absent operation, a
+series the operation's listing does not show (another operation's, another
+owner's, or a different relation), a series with no stored unit or a
+`kind_conflict`, and `unit >= units`. A session deleted before the request
+returns `session_not_found`; a deletion between the visibility check and the
+end of the read returns `owner_state: "deleted"` and `state: "deleted"` with
+no text.
 
 ### state catalog (`state_read_v1` feature)
 
@@ -4277,6 +4329,7 @@ Error descriptors are:
 | `stale_state_snapshot` | `-32009` | `stale_state_snapshot` | the stored state changed during the read |
 | `trace_not_found` | `-32602` | `trace_not_found` | the requested trace does not exist |
 | `telemetry_operation_not_found` | `-32602` | `telemetry_operation_not_found` | the requested operation does not exist for the live session owner |
+| `telemetry_evidence_not_found` | `-32602` | `telemetry_evidence_not_found` | the requested content is not readable evidence of the operation |
 | `telemetry_off` | `-32005` | `telemetry_off` | no telemetry database exists |
 | `telemetry_schema_mismatch` | `-32000` | `telemetry_schema_mismatch` | the telemetry database schema is not the one this zeta reads |
 | `result_too_large` | `-32007` | `result_too_large` | not even one item fits one frame |
@@ -5182,7 +5235,7 @@ negotiate a feature sees the behavior from before the feature existed.
 | `shared_session_interaction` | `multi_controller`, `session_replay_seq` | none | enables exact-id [shared session interaction](#shared_session_interaction) through `session_interaction_join` |
 | `process_status_v1` | none | none | enables the independent live `process_status` snapshot |
 | `login_callback_submit_v1` | none | none | enables the [login callback submission](#login-callback-submission-login_callback_submit_v1-feature) resource family |
-| `telemetry_content_v1` | `telemetry_read_v1` | none | enables the read-only `telemetry_operation_evidence` method: the stored request, output, native activity, effect, and ACP child series of one operation, with capture state and loss |
+| `telemetry_content_v1` | `telemetry_read_v1` | none | enables the read-only `telemetry_operation_evidence` method (the stored request, output, native activity, effect, and ACP child series of one operation, with capture state and loss) and the `telemetry_content` method (bounded, verified slices of their redacted canonical content) |
 | `multi_controller` | none | none | enables up to sixteen controllers, sessionless ones included, with exclusive ownership of attached and parked sessions, connection-local parking, and exact-id reclaim of independent per-session reconnect grace; see [`multi_controller`](#multi_controller) for limits and refusals |
 | `session_in_scope` | none | none | `list_sessions` rows and `state_sessions` items add `in_scope` (`true`, `false`, or `null` when unknown): whether the [session visibility](#session-visibility) rule lets this connection read the session; rows are never hidden |
 <!-- /generated:features -->

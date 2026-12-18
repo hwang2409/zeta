@@ -8,6 +8,7 @@ from typing import Any
 from ...config.settings import load_settings
 from ...read_page import InvalidParams, TooLarge
 from ...telemetry.health import live_view
+from ...telemetry.viewer.evidence import EvidenceNotFound
 from ..protocol import ErrorDescriptor, FrameCodec, ProtocolError
 
 _CODEC = FrameCodec()
@@ -87,6 +88,12 @@ async def read_telemetry(client, request_id, read: Callable[[Any, Callable[[obje
                 ErrorDescriptor.TELEMETRY_OPERATION_NOT_FOUND,
                 "resource not found",
                 {"operation_id": exc.operation_id},
+            ) from None
+        except EvidenceNotFound as exc:
+            raise ProtocolError(
+                ErrorDescriptor.TELEMETRY_EVIDENCE_NOT_FOUND,
+                "resource not found",
+                {"operation_id": exc.operation_id, "relation": exc.relation, "series_id": exc.series_id},
             ) from None
         except reader.Unavailable:
             raise ProtocolError(ErrorDescriptor.TELEMETRY_OFF, "state unavailable", {"retryable": True}) from None

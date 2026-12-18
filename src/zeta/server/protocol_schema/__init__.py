@@ -203,8 +203,9 @@ FEATURE_EFFECTS: dict[FeatureDescriptor, str] = {
         '`telemetry_agent_tree`, and `telemetry_session_detail` methods'
     ),
     FeatureDescriptor.TELEMETRY_CONTENT_V1: (
-        'enables the read-only `telemetry_operation_evidence` method: the stored request, output, native '
-        'activity, effect, and ACP child series of one operation, with capture state and loss'
+        'enables the read-only `telemetry_operation_evidence` method (the stored request, output, native '
+        'activity, effect, and ACP child series of one operation, with capture state and loss) and the '
+        '`telemetry_content` method (bounded, verified slices of their redacted canonical content)'
     ),
     FeatureDescriptor.STATE_READ_V1: (
         'enables `state_catalog`, `state_projects`, `state_memory`, `state_memory_detail`, `state_inbox`, '

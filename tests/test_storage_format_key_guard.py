@@ -73,6 +73,7 @@ _KEY_SET_CHECK_ALLOWLIST: tuple[tuple[str, str, str], ...] = (
     ("zeta.telemetry.receiver._capture_child", "_pass", "rpc params"),
     ("zeta.telemetry.receiver.reader", "_only", "rpc params"),
     ("zeta.telemetry.viewer.__init__", "_parse", "rpc params"),
+    ("zeta.telemetry.viewer.evidence", "parse_content", "rpc params"),
     ("zeta.telemetry.viewer.evidence", "parse_evidence", "rpc params"),
     ("zeta.tools.code._guest", "_nested_call", "in-memory value"),
     ("zeta.tools.code._guest", "frame", "in-memory value"),

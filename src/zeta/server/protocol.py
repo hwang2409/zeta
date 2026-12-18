@@ -229,6 +229,11 @@ class ErrorDescriptor(Enum):
         "telemetry_operation_not_found",
         "the requested operation does not exist for the live session owner",
     )
+    TELEMETRY_EVIDENCE_NOT_FOUND = (
+        -32602,
+        "telemetry_evidence_not_found",
+        "the requested content is not readable evidence of the operation",
+    )
     TELEMETRY_OFF = (-32005, "telemetry_off", "no telemetry database exists")
     TELEMETRY_SCHEMA_MISMATCH = (
         -32000,
