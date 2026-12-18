@@ -164,6 +164,8 @@ class CompletionRetryBudget:
     excluded_account_lock_seconds: float = 0.0
     attempt_started_at: float | None = None
     committed: bool = False
+    # False: a subscription limit ends the turn instead of holding it (root notification turns)
+    hold_subscription_limit: bool = True
 
     def _attempt_limit_reached(self) -> bool:
         # lock waits have their own bound in _plan_account_lock
@@ -212,7 +214,7 @@ class CompletionRetryBudget:
         assert self.first_failure_at is not None
         self.failure_elapsed = max(0.0, now - self.first_failure_at)
         limit = getattr(source, "subscription_limit", None)
-        if limit is not None and not self.exhausted:
+        if limit is not None and not self.exhausted and self.hold_subscription_limit:
             wait = subscription_limit_wait(limit.hold_until.timestamp(), time.time())
             return RetryPlan(
                 attempt=self.attempts,
