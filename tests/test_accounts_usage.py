@@ -116,6 +116,71 @@ def test_anthropic_fixture_normalizes_five_hour_and_seven_day() -> None:
     )
 
 
+def _per_model_usage() -> dict[str, object]:
+    """The recorded usage reply with the per-model weekly windows filled in.
+
+    The recorded fixture has `seven_day_opus` and `seven_day_sonnet` null; a
+    filled window has the same shape as `seven_day` in the same reply.
+    """
+
+    payload = _fixture("anthropic_oauth_usage.json")
+    assert isinstance(payload, dict)
+    seven_day = payload["seven_day"]
+    payload["seven_day_opus"] = {**seven_day, "utilization": 100.0}
+    payload["seven_day_sonnet"] = {**seven_day, "utilization": 7.0}
+    return payload
+
+
+def test_per_model_weekly_windows_reach_status_serve_and_tui(tmp_path: Path) -> None:
+    store = AccountStore(tmp_path)
+    account = AccountId("anthropic", "work")
+    _seed(store, account)
+    usage = AccountUsage(
+        store,
+        clock=lambda: NOW,
+        transport=httpx.MockTransport(
+            lambda request: httpx.Response(200, json=_per_model_usage())
+        ),
+    )
+    asyncio.run(usage.refresh_stale())
+    state = read_usage(store, account, now=NOW)
+
+    snapshot = usage_json(state)["snapshot"]
+    assert isinstance(snapshot, dict)
+    reset = "2026-10-28T14:59:59.770826Z"
+    assert snapshot.get("model_windows") == [
+        {"kind": "seven_day_opus", "used_percent": 100.0, "window_minutes": 10_080, "resets_at": reset},
+        {"kind": "seven_day_sonnet", "used_percent": 7.0, "window_minutes": 10_080, "resets_at": reset},
+    ], "per-model weekly windows from the usage endpoint reach the snapshot"
+    assert [window["kind"] for window in snapshot["windows"]] == ["five_hour", "seven_day"]
+    lines = format_usage_lines(state)
+    assert any(line.startswith("7d opus 100% · resets ") for line in lines), lines
+    # one spent model window does not make the whole account exhausted
+    assert not state.known_exhausted(NOW)
+
+    # releases before ZETA-531 reject unknown kinds in `windows` but skip unknown
+    # top-level keys, so the stored `windows` keep only the kinds they accept
+    record = _usage_record(store, account)
+    assert {window["kind"] for window in record["windows"]} == {"five_hour", "seven_day"}
+    # an older release's refresh rewrites `windows` and `captured_at` and keeps the
+    # per-model key as it was: the stale per-model windows are then dropped
+    later = NOW + timedelta(minutes=20)
+    record["captured_at"] = later.isoformat()
+    store._write_usage_bytes(account, json.dumps(record).encode())
+    stale = read_usage(store, account, now=later)
+    assert stale.snapshot is not None
+    assert stale.snapshot.model_windows == ()
+    assert [window.kind for window in stale.snapshot.windows] == ["five_hour", "seven_day"]
+
+
+def test_malformed_per_model_window_is_unknown_not_a_failed_refresh() -> None:
+    payload = _per_model_usage()
+    payload["seven_day_opus"] = {"utilization": "full", "resets_at": None}
+    snapshot = normalize_usage("anthropic", payload, NOW)
+    assert [window.kind for window in snapshot.model_windows] == ["seven_day_sonnet"]
+    assert [window.kind for window in snapshot.windows] == ["five_hour", "seven_day"]
+
+
 def test_codex_fixture_normalizes_primary() -> None:
     snapshot = normalize_usage("codex", _fixture("codex_wham_usage.json"), NOW)
 
