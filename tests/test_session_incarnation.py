@@ -116,3 +116,17 @@ def test_unsafe_sidecar_fails_closed_without_advancing(tmp_path, shape):
         storage.advance(tmp_path, expected_epoch=18)
     with storage.open_reader(tmp_path) as epoch:
         assert epoch == 18
+
+
+@pytest.mark.platform
+@pytest.mark.parametrize("epoch", [15, 18, 19])
+def test_new_session_gets_sidecar_only_at_incarnation_epoch(tmp_path, epoch):
+    from zeta.telemetry.recorder import ObservationRecorder
+
+    storage.advance(tmp_path, expected_epoch=0, target_epoch=epoch)
+    opened = SessionManager(tmp_path).create(provider="ollama", model="fake", cwd=tmp_path, auto_project=False)
+    sid = opened.metadata.session_id
+    opened.store.close()
+    enabled = epoch >= 19
+    assert (tmp_path / "sessions" / sid / identity.SIDECAR).exists() is enabled, f"epoch {epoch} sidecar"
+    assert (ObservationRecorder.capture(tmp_path, sid) is not None) is enabled
