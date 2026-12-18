@@ -192,7 +192,7 @@ def logical_call_scope(
 
 
 def attempt_has_output(endpoint_class: str) -> bool:
-    """Whether an attempt of this endpoint class opens an output series; the viewer uses the same rule."""
+    """Whether an attempt of this endpoint class opens an output series (one rule for producer and readers)."""
     return endpoint_class != "websearch"
 
 
