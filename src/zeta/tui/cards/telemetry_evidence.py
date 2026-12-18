@@ -35,8 +35,6 @@ def _item_line(item: EvidenceItem) -> FragmentLine:
     parts = [f"terminal {item['terminal'] or 'none'}", f"units {item['units']}"]
     if item["reason"] is not None:
         parts.insert(1, f"reason {item['reason']}")
-    if item["child_run_id"] is not None:
-        parts.insert(0, f"run {item['child_run_id']}")
     line: FragmentLine = [
         overlay.value(f"  {item['relation']:<13} {short_id(item['series_id'])} ", theme.BODY),
         overlay.value(item["state"], _state_style(item["state"])),
@@ -69,6 +67,9 @@ def render_evidence_page(page: EvidencePage, scope: TelemetryViewScope, *, width
         overlay.value(f"evidence · {page['operation_kind']} {short_id(page['operation_id'])}", f"bold {theme.BODY}"),
         overlay.value(f" · {page['join_coverage']}", theme.DIM),
     ])
+    runs = {item["child_run_id"] for item in page["items"]} - {None}
+    if runs:  # every series of a child operation belongs to its one linked run
+        lines.append([overlay.label("run "), overlay.value(", ".join(sorted(runs)))])
     if page["join_coverage"] == "before_join_identity":
         lines.append([overlay.value(COVERAGE_NOTE, theme.DIM)])
     if page["reclaim_may_affect"]:
