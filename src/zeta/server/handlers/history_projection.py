@@ -31,18 +31,17 @@ from ...protocol.host_context import wire as host_context_wire
 from ...protocol.types import (
     FAILED_TURN_ERROR,
     FAILED_TURN_MARKER,
+    ErrorInfo,
     Message,
 )
 from .. import event_contract
+from ..model_selection import entitlement_error
 from ..event_contract import notification_payload
 from ..protocol import MAX_FRAME_BYTES, MAX_REQUEST_ID_BYTES, FrameCodec, bounded
 from . import child_run_lifecycle
 
 if TYPE_CHECKING:
     from ...core.store import ConversationStore
-
-ENTITLEMENT_ERROR_CODES = {"auth_error", "model_not_found", "permission_denied"}
-
 
 def _failed_turn_history(message: Mapping[str, object]) -> dict[str, object] | None:
     metadata = message.get("metadata")
@@ -57,10 +56,8 @@ def _failed_turn_history(message: Mapping[str, object]) -> dict[str, object] | N
         return {"code": "backend_error", "message": "turn failed"}
     provider_error = error.get("provider_error") is True
     status_code = error.get("status_code")
-    entitlement_failure = (
-        code != "auth_error"
-        and provider_error
-        and (code in ENTITLEMENT_ERROR_CODES or status_code in {400, 401, 403, 404})
+    entitlement_failure = code != "auth_error" and entitlement_error(
+        ErrorInfo(code, text, status_code if type(status_code) is int else None, provider_error)
     )
     return {
         "code": "model_access_error" if entitlement_failure else bounded(code, 100),

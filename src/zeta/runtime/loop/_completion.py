@@ -41,6 +41,7 @@ from ...protocol.usage import provider_input_tokens
 from ...providers.rate_limit_hold import local_stamp
 
 if TYPE_CHECKING:
+    from ...providers.completion import CompletionRetryBudget
     from ...telemetry import SpanHandle
 
 MAX_ERROR_MESSAGE = 400
@@ -213,6 +214,44 @@ def rate_limit_failure(
         else _error_info(source, provider_error=True)
     )
     return replace(error, message=f"{account} is rate-limited; retry after {local_stamp(until)}")
+
+
+def held_attempt_failure(
+    budget: CompletionRetryBudget | None, account: object | None, *, ended: str = "stopped during the hold"
+) -> ErrorInfo | None:
+    """Take the budget's hold episode as the failed-turn record of its held attempts, or None.
+
+    The message names the account, the attempt count and time span, how the hold ended,
+    and the latest attempt's redacted provider error, which keeps its request id.
+    """
+    held = None if budget is None else budget.take_held()
+    if held is None:
+        return None
+    source = held.source
+    error = (
+        replace(source, provider_error=True)
+        if isinstance(source, ErrorInfo)
+        else _error_info(source, provider_error=True)  # type: ignore[arg-type]
+    )
+    if held.reason == "subscription_limit":
+        error = replace(error, code="subscription_limit")
+    first = datetime.fromtimestamp(held.first_at, UTC)
+    last = datetime.fromtimestamp(held.last_at, UTC)
+    span = first.strftime("%Y-%m-%d %H:%M")
+    if last != first:
+        span += "–" + last.strftime("%H:%M" if last.date() == first.date() else "%Y-%m-%d %H:%M")
+    who = held.account or account
+    attempts = f"{held.count} held attempt{'' if held.count == 1 else 's'}"
+    message = " · ".join(
+        part for part in (
+            None if who is None else str(who),
+            f"{attempts}, {span} UTC, {ended}",
+            error.message,
+        ) if part
+    )
+    if len(message) > MAX_ERROR_MESSAGE:
+        message = f"{message[: MAX_ERROR_MESSAGE - 3]}..."
+    return replace(error, message=message)
 
 
 def account_generation(loop: Any) -> Callable[[], object]:

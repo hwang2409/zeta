@@ -4569,6 +4569,9 @@ tools, approvals, and background agents with `-32004`.
 Session fallback metadata is storage-only and never appears in wire responses.
 For foreground provider failures, 1.1 error events use `model_access_error` when
 HTTP 400/401/403/404 or a model-access code identifies a rejected completion.
+A `subscription_limit` error (an account out of usage, which can be an HTTP 400)
+is not a model-access failure: it keeps its code and does not restore a pending
+model fallback. `session_history` `failed_turn` rows use the same rule.
 Provider login failures retain `auth_error` so clients can request a new login instead
 of opening model settings. Other access failures use `model_reverted` after restoring
 a pending model fallback. The frontend client offers Open Settings for the model-access
@@ -4723,6 +4726,22 @@ error code and message. Provider status and origin remain internal.
   `{"type":"attachment","name":"shot.png","size":123}`; base64 stays off this
   response. Without `session_history_fidelity`, tool-use arguments keep their
   legacy empty object and tool results keep their legacy projection.
+
+  An assistant row for a failed provider request also has `failed_turn`:
+  `{code, message, provider_error}`. `code` uses the model-access rule above;
+  `message` is at most 1,000 characters. A turn the client stops while an
+  account is held (a `subscription_limit` code, or the provider's code for a
+  long rate-limit hold) keeps one such row per hold episode, not one per probe.
+  Its `message` names the account, the number of held attempts and their UTC
+  time span, how the hold ended (`stopped during the hold` or `account switched
+  during the hold`), and the latest attempt's redacted provider error, with
+  that attempt's request id when the provider sent one. The attempt count
+  includes the attempt whose wait was stopped. The row exists only in history;
+  live clients already received the `retry` hold notice and `account_limit`.
+  When such a row is followed by a `served_turn_end` with reason `user_stop`,
+  the row records the provider failure, and the turn outcome is still the turn
+  end (`last_turn_outcome` reports `user_stop`). An account switch during a
+  hold leaves the row before the reply from the new account.
 
   With `session_history_fidelity`, tool-use `tool_call` adds the stored
   `arguments` and required `arguments_truncated` boolean. Each string leaf is

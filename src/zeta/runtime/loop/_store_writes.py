@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING
 from ...core.session_links import ChildLineagePublisher
 from ...core.store import ConversationEntry
 from ...core.store._approval_display import ApprovalAuditRequest
-from ...protocol.types import ContentBlock, Message
+from ...protocol.types import ContentBlock, ErrorInfo, Message
 from ...transcript_search.index import (
     TranscriptIndexError,
     is_indexable_top_level_project_session,
@@ -46,10 +46,14 @@ class StoreWriteMixin:
         self: AgentLoop,
         partial_blocks: list[ContentBlock],
         assistant_message: Message | None,
+        held: ErrorInfo | None = None,
     ) -> None:
+        """Keep a stopped turn's partial output; with no output, a held attempt's record."""
         try:
             self._persist_partial_with_cancelled_tools(
-                partial_blocks, assistant_message
+                partial_blocks,
+                assistant_message,
+                failure=held if not partial_blocks and assistant_message is None else None,
             )
         except Exception as exc:  # noqa: BLE001 - warn when persistence fails
             try:

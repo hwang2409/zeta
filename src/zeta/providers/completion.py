@@ -55,6 +55,7 @@ from .must_complete_close import (
 from .rate_limit_hold import (
     RATE_LIMIT_CREDENTIAL_POLL_SECONDS,
     RATE_LIMIT_PROBE_SECONDS,
+    HeldAttempts,
     credential_fingerprint,
     is_rate_limit_hold,
     rate_limit_hold_text,
@@ -169,6 +170,15 @@ class CompletionRetryBudget:
     # False: a long rate limit ends the turn as exhausted and records its Retry-After here
     hold_rate_limit: bool = True
     refused_retry_after: float | None = None
+    # the current hold episode, until the attempt answers, another plan follows, or a writer takes it
+    held: HeldAttempts | None = None
+    # the one record each hold reason keeps in ``records``: hold probes are outside the attempt bound
+    hold_record_index: dict[str, int] = field(default_factory=dict)
+
+    def take_held(self) -> HeldAttempts | None:
+        """Return the hold episode for one durable record and forget it."""
+        held, self.held = self.held, None
+        return held
 
     def _attempt_limit_reached(self) -> bool:
         # lock waits have their own bound in _plan_account_lock
@@ -331,14 +341,22 @@ class CompletionRetryBudget:
 
     def record_retry(self, plan: RetryPlan) -> None:
         self.retry_wait_seconds += plan.delay
-        self.records.append(
-            {
-                "attempt": plan.attempt,
-                "reason": plan.reason,
-                "delay": plan.delay,
-                "decision": "retried",
-            }
-        )
+        record: dict[str, object] = {
+            "attempt": plan.attempt,
+            "reason": plan.reason,
+            "delay": plan.delay,
+            "decision": "retried",
+        }
+        if not plan.is_rate_limit_hold:
+            self.records.append(record)
+            return
+        # a hold can probe for days: its latest probe replaces the reason's one record
+        index = self.hold_record_index.get(plan.reason)
+        if index is None:
+            self.hold_record_index[plan.reason] = len(self.records)
+            self.records.append(record)
+        else:
+            self.records[index] = record
 
 
 @dataclass(frozen=True, slots=True)
@@ -772,6 +790,9 @@ class CompletionRun(AsyncIterator[StreamEvent]):
             event = signal.event
             if event is None:
                 continue
+            if event.type is not StreamEventType.ERROR:
+                # the provider answered: the hold, if any, is over
+                self._control.budget.held = None
             # an untruncated MESSAGE_END is the provider completion sentinel:
             # publish it and close the attempt without another read. a
             # truncated one is a salvage: it stands only if the attempt then
@@ -916,7 +937,10 @@ class CompletionRun(AsyncIterator[StreamEvent]):
         if self._is_unauthorized(error):
             return await self._retry_unauthorized(error)
         try:
-            return await self._retry_allowed(error) and await self._retry(error, event_data)
+            if not await self._retry_allowed(error):
+                self._control.budget.held = None  # this error ends the run: no hold continues
+                return False
+            return await self._retry(error, event_data)
         finally:
             await self._finish_attempt(error)
 
@@ -990,6 +1014,7 @@ class CompletionRun(AsyncIterator[StreamEvent]):
         if plan is not None and (selected := self._observe_retry(plan, RetryStage.SELECTED)) is not None:
             selected.finish(OperationOutcome(Kind.MODEL, Result.SUCCESS))
         await self._record_failure_decision(error, will_retry=plan is not None)
+        self._note_hold(plan, error)
         if plan is None:
             if self._control.budget.exhausted:
                 self._fact(Decision.RETRY_EXHAUSTED, result=Result.REFUSED, before=self._control.budget.attempts)
@@ -1019,6 +1044,22 @@ class CompletionRun(AsyncIterator[StreamEvent]):
         if plan.is_rate_limit_hold:
             self._rate_limit_state = self._hold_generation()
         return True
+
+    def _note_hold(self, plan: RetryPlan | None, error: object) -> None:
+        """Count a held attempt before its wait, so a stop during the wait still has the record."""
+        budget = self._control.budget
+        if plan is None or not plan.is_rate_limit_hold:
+            budget.held = None
+            return
+        limit = plan.subscription_limit
+        account = None if limit is None else limit.account
+        now = time.time()
+        held = budget.held
+        budget.held = (
+            HeldAttempts(error, plan.reason, account, 1, now, now)
+            if held is None
+            else held.after(error, plan.reason, account, now)
+        )
 
     def _reset_emitted_output(self) -> None:
         if self._emitted:
