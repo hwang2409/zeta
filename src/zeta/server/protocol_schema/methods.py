@@ -26,6 +26,7 @@ from ...telemetry.health import (
     VolumeState,
 )
 from ...telemetry.receiver import reader as telemetry
+from ...telemetry.viewer import evidence as telemetry_evidence
 from ..handlers import project_state
 from ..handlers.history import HISTORY_FIRST_PAGE_ENTRIES
 from ..protocol import MAX_FRAME_BYTES
@@ -422,6 +423,11 @@ _DETAIL_OPERATION = _object({
     "fact_completeness": _enum("open", "complete", "telemetry_loss", "process_loss"),
     "order_state": STRING, "facts": _array(_DETAIL_FACT),
 })
+_EVIDENCE_ITEM = _object({
+    "relation": _enum(*telemetry_evidence.RELATIONS), "series_id": STRING, "child_run_id": _nullable(STRING),
+    "state": _enum(*telemetry_evidence.STATES), "terminal": _nullable(STRING), "reason": _nullable(STRING),
+    "units": INTEGER, "opened_ns": _nullable(INTEGER), "reclaim_may_affect": BOOLEAN,
+})
 _FAMILY = (_params(optional={**_RANGE, "limit": _PAGE}), _page(as_of_ns=INTEGER))
 _TELEMETRY = {
     "telemetry_status": (_params(), _TELEMETRY_STATUS),
@@ -487,6 +493,21 @@ _TELEMETRY = {
             "owner_state": _enum("live", "deleted"),
             "as_of_sequence": _nullable(INTEGER),
             "items": _array(_DETAIL_OPERATION),
+            "next_cursor": _CURSOR,
+        }),
+    ),
+    "telemetry_operation_evidence": (
+        _params({"session_id": _HEX_ID, "operation_id": _HEX_ID}, {"cursor": STRING, "limit": _LIMIT}),
+        _object({
+            "schema": {"const": telemetry_evidence.EVIDENCE_SCHEMA},
+            "session_id": _HEX_ID,
+            "owner_state": _enum("live", "deleted"),
+            "operation_id": _HEX_ID,
+            "operation_kind": _nullable(STRING),
+            "join_coverage": _nullable(_enum("linked", "before_join_identity")),
+            "reclaim_may_affect": BOOLEAN,
+            "primary": _array(_EVIDENCE_ITEM),
+            "items": _array(_EVIDENCE_ITEM),
             "next_cursor": _CURSOR,
         }),
     ),

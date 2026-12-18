@@ -8,7 +8,9 @@ from typing import Any
 from ...config.settings import load_settings
 from ...read_page import InvalidParams, TooLarge
 from ...telemetry.health import live_view
+from ...telemetry.viewer.evidence import parse_evidence
 from ..protocol import ErrorDescriptor, FrameCodec, ProtocolError
+from ..session_visibility import require_session_visible
 
 _CODEC = FrameCodec()
 
@@ -61,6 +63,27 @@ async def telemetry_session_detail(client, request_id, params, controller):
         request_id,
         lambda reader, fits: reader.TelemetryDetailReader(client.server.home).session_detail(params, fits),
     )
+
+
+async def telemetry_operation_evidence(client, request_id, params, controller):
+    """Params, then the stored-session visibility rule (with the resident exemption), then the read."""
+    try:
+        session_id = parse_evidence(params).session_id
+    except InvalidParams:
+        raise ProtocolError(ErrorDescriptor.INVALID_TELEMETRY_PARAMS, "invalid params") from None
+    server = client.server
+    await require_session_visible(server, session_id, resident=server.controllers.resident(session_id) is not None)
+    return await _read(
+        client,
+        request_id,
+        lambda reader, fits: _evidence_reader(server.home).operation_evidence(params, fits),
+    )
+
+
+def _evidence_reader(home):
+    from ...telemetry.receiver.evidence import TelemetryEvidenceReader
+
+    return TelemetryEvidenceReader(home)
 
 
 def _endpoint(home):

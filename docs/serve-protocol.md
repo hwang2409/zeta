@@ -585,6 +585,7 @@ ordinary request on the same connection runs (see "ordering and lifecycle rules"
 | `telemetry_series` | `1.0` | `telemetry_read_v1` | `read` | no |
 | `telemetry_agent_tree` | `1.0` | `telemetry_read_v1` | `read` | no |
 | `telemetry_session_detail` | `1.0` | `telemetry_read_v1` | `read` | no |
+| `telemetry_operation_evidence` | `1.0` | `telemetry_content_v1` | `read` | no |
 | `home_settings_get` | `1.0` | `home_settings_v1` | `read` | no |
 | `home_settings_update` | `1.0` | `home_settings_v1` | `controller_write` | no |
 | `agent_run_catalog` | `1.0` | `agent_run_catalog_v1` | `read` | no |
@@ -1849,6 +1850,101 @@ Read-only scalar operation detail for one current root session owner. Params sel
 ```
 
 `owner_state` is `"live"` or `"deleted"`. An absent or replaced session owner returns a successful page with `owner_state: "deleted"`, `as_of_sequence: null`, `items: []`, and `next_cursor: null`. A missing direct `operation_id` under a live owner returns `telemetry_operation_not_found`. `fact_completeness` is `"open"`, `"complete"`, `"telemetry_loss"`, or `"process_loss"`. Cursors bind to `session_id`, filter, snapshot ceiling (`as_of_sequence`), and owner identity; reusing a cursor across filters or after owner replacement returns `invalid_params`. Only scalar metadata facts are returned.
+
+### telemetry evidence (`telemetry_content_v1` feature)
+
+`telemetry_content_v1` requires `telemetry_read_v1`. Negotiate both in a
+protocol 1.2 `hello`. Without it, `telemetry_operation_evidence` returns
+`-32601`. The method has the same read rules as the `telemetry_read_v1`
+methods: no session, no lock, no events, and one read-only snapshot in the read
+executor. It lists the stored evidence of one operation and its capture state.
+It returns no content: values are ids, states, counts, and timestamps. No value
+is a content digest or a content address.
+
+#### `telemetry_operation_evidence`
+
+Params (unknown fields are rejected; `cursor` must be a non-null string when
+present; `limit` is an integer 1 to 100, default 50):
+
+```json
+{"session_id":"0123456789abcdef0123456789abcdef","operation_id":"11111111111111111111111111111111","limit":50}
+```
+
+Result:
+
+```json
+{"schema":"telemetry_operation_evidence.v1","session_id":"0123456789abcdef0123456789abcdef","owner_state":"live","operation_id":"11111111111111111111111111111111","operation_kind":"tool","join_coverage":"linked","reclaim_may_affect":false,"primary":[{"relation":"activity","series_id":"22222222222222222222222222222222","child_run_id":null,"state":"receipt_only","terminal":"success","reason":"output_active_limit","units":0,"opened_ns":1734400000000000000,"reclaim_may_affect":false}],"items":[],"next_cursor":null}
+```
+
+Relations, each joined by an exact producer id (a tool call id is never a
+join key):
+
+- `provider_attempt` operations: `request` (the redacted request body) and
+  `output` (the output series; not for websearch attempts), both by the
+  operation's `attempt` link.
+- `tool` operations: `activity` (the native tool activity) by the `activity`
+  link, and `effect` series of that activity.
+- `child` operations: `child_process` and `child_prompt` (the ACP child's
+  series) of the run in the `child` link. Every child operation of one run
+  lists the same series.
+
+`primary` holds the direct relations (`request`, `output`, `activity`) on
+every page. `items` is a keyset page of the indexed relations (`effect`,
+`child_process`, `child_prompt`), ordered by `opened_ns` then `series_id`,
+and lists stored rows only. `units` is the number of stored content units
+(request: 1 when stored; series: the stored batch count). `opened_ns` is when
+the receiver stored the series' first unit (`null` when no row exists).
+
+`state` is a read-time state:
+
+- `pending`: no row yet, and capture may still arrive. This is not loss.
+- `missing`: no row, and the producer has had time to send it, or a reclaim
+  may have removed it.
+- `kind_conflict`: the stored row has a series kind that does not belong to
+  the relation.
+- `open`: the series has no terminal yet.
+- `process_lost`: the producer process died during the series.
+- `receipt_only`: the series ended with no stored unit; `reason` says why.
+- `incomplete`: some units are stored; `reason` says why the rest are not.
+  For `request`, the capture was refused and `reason` is its status.
+- `complete`: every unit is stored.
+- `reclaimed` (`request` only): the request was stored, then the soft cap
+  reclaimed it.
+
+An operation is settled when its producer is dead (`process_loss`), 60
+seconds after its terminal, or, for a `telemetry_loss` operation with no
+terminal, 60 seconds after its last stored fact. Before that, a relation with
+no row is `pending`. A `missing` relation can, rarely, become present on a
+later read when a late frame commits (a long request-transform backlog, or
+frames still queued in the producer). A present row becomes absent only
+through reclaim or deletion.
+
+`reclaim_may_affect` (per item, and on the page) is `true` when the soft cap
+reclaimed content that may include the series. The reclaim floor is compared
+with the relation's start minus a 60-second margin. For `child_*`, the start
+is that of the run's accepted spawn operation. A run with no such operation
+(for example a child started through `child_run_spawn`) has an unknown start,
+so the flag is `true` after any reclaim. A reclaimed series is absent from
+`items`, so a `true` page flag can be the only sign of it. The rule assumes the
+host clock does not step back by more than the margin. A relation with no row
+and `reclaim_may_affect: true` is `missing`, never `pending`.
+
+`join_coverage` is `before_join_identity` for an operation recorded before
+the database stored join identities; only `request` and `output` are listed
+for it.
+
+The session must be visible to the connection, with the same rule as `resume`.
+It is in the connection's read scope, or it is resident in this serve
+(attached, or parked in its reconnect grace). Precedence: params
+(`invalid_params`), visibility (`session_not_found`, `session_out_of_scope`,
+`state_unavailable`), database (`telemetry_off`,
+`telemetry_schema_mismatch`), owner, operation
+(`telemetry_operation_not_found`), page, and frame (`result_too_large`). A
+session deleted before the request returns `session_not_found`. A successful
+page with `owner_state: "deleted"` (and no evidence) is returned only when the
+session is deleted or replaced between the visibility check and the read.
+Cursors bind to the session, the operation, and the owner identity. After
+owner replacement, a cursor returns `invalid_params`.
 
 ### state catalog (`state_read_v1` feature)
 
@@ -5072,6 +5168,7 @@ negotiate a feature sees the behavior from before the feature existed.
 | `tool_approval_origin` | none | none | adds `approval_origin: "automatic" | "user"` to live `tool_start` calls and replayed history `tool_use` calls |
 | `tool_timing_v1` | none | none | adds `started_at` to live `tool_start` and `started_at`/`ended_at` to `tool_result` on live `tool_end` and history rows (needs an advanced storage epoch) |
 | `telemetry_read_v1` | none | none | enables the read-only `telemetry_status`, `telemetry_sessions`, `telemetry_trace`, `telemetry_overview`, `telemetry_models`, `telemetry_tools`, `telemetry_errors`, `telemetry_series`, `telemetry_agent_tree`, and `telemetry_session_detail` methods |
+| `telemetry_content_v1` | `telemetry_read_v1` | none | enables the read-only `telemetry_operation_evidence` method: the stored request, output, native activity, effect, and ACP child series of one operation, with capture state and loss |
 | `state_read_v1` | none | none | enables `state_catalog`, `state_projects`, `state_memory`, `state_memory_detail`, `state_inbox`, `state_inbox_detail`, `state_attention`, `state_sessions`, `state_session`, `state_agents`, `state_background_tasks`, `state_settings`, `state_accounts`, `state_storage`, and `state_retention` |
 | `home_settings_v1` | none | none | enables the [home settings](#home-settings-home_settings_v1-feature) resource family |
 | `agent_run_catalog_v1` | none | none | enables the [agent run catalog](#agent-run-catalog-agent_run_catalog_v1-feature) resource family |
