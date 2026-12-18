@@ -540,7 +540,7 @@ def test_content_pages_verified_slices_to_the_end(tmp_path):
         [text] = [text for text in texts if "é漢🙂".encode() in text]
         assert len(text) > 4 * 1024  # several 1 KiB slices
         unit = texts.index(text)
-        stored, blob_key = _stored(env, attempt, unit)
+        _, blob_key = _stored(env, attempt, unit)
         # The scan scope is right: the text holds a sha256 by design (a _Digest record); no other field does.
         assert re.search(r"[0-9a-f]{64}", b"".join(texts).decode())
         multibyte = text.index("é".encode())
