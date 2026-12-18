@@ -420,7 +420,7 @@ async def test_recorded_exhaustion_holds_turn_with_plain_message(
     )
     assert suggestion.data["account"] == "anthropic:first"
     # the recorded 400s carry no overage-reset header: the provider gave no reset
-    detail = {EXTRA_USAGE_400: EXTRA_USAGE, OUT_OF_EXTRA_USAGE_400: OUT_OF_EXTRA_USAGE}.get(recorded)
+    detail = json.loads(recorded[2])["error"]["message"] if recorded[0] == 400 else None
     if detail is not None:
         assert suggestion.data.get("reset_known") is False
         assert suggestion.data.get("detail") == detail
