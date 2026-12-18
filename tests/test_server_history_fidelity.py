@@ -17,6 +17,7 @@ from tests.support.owned import await_or_fail
 from tests.support.serve_close import close_serve
 from tests.support.server_client import approve_and_collect_grant, event, request
 from tests.support.sockets import short_socket_path as _socket_path
+from zeta.accounts import AccountId
 from zeta.agent.receipt import build_agent_receipt
 from zeta.agent.turn_limit import ChildTurnControl, build_turn_limit_result
 from zeta.core.approval import ApprovalDecision
@@ -34,6 +35,7 @@ from zeta.protocol.types import (
     ToolUseContent,
     with_message_origin,
 )
+from zeta.providers.anthropic_errors import http_error
 from zeta.providers.completion import owned_completion
 from zeta.server import ZetaServer
 
@@ -109,6 +111,75 @@ class _FailingBackend(CompletionBackend):
         raise RuntimeError("provider failed")
         if False:
             yield StreamEvent(StreamEventType.MESSAGE_START)
+
+
+class _HeldBackend(CompletionBackend):
+    """Every attempt hits a recorded extra-usage 400; the hold waits until the client stops it."""
+
+    def __init__(self) -> None:
+        self.held = asyncio.Event()
+
+    async def _completion_wait(self, delay: float) -> None:
+        del delay
+        self.held.set()
+        # test-contract: seam only the client's abort ends this wait
+        await asyncio.Event().wait()
+
+    @owned_completion
+    async def complete(
+        self,
+        messages: Sequence[Message],
+        tool_schemas: Sequence[ToolSchema],
+    ) -> AsyncIterator[StreamEvent]:
+        del messages, tool_schemas
+        body = (
+            b'{"type":"error","error":{"type":"invalid_request_error","message":'
+            b'"You\'re out of extra usage. Add more at claude.ai/settings/usage and keep going."},'
+            b'"request_id":"req_011Test"}'
+        )
+        raise http_error(400, body, account=AccountId("anthropic", "first"))
+        if False:
+            yield StreamEvent(StreamEventType.MESSAGE_START)
+
+
+@pytest.mark.asyncio
+async def test_stopped_hold_keeps_a_failed_row_before_the_user_stop_turn_end(
+    tmp_path: Path,
+) -> None:
+    backend = _HeldBackend()
+    server, reader, writer, session_id = await _open(
+        tmp_path, backend, features=["served_turn_end", "session_history_fidelity"]
+    )
+    finalized = asyncio.Event()
+    original_finalize = server.controllers.attached().control.deliveries.finalize_turn
+
+    async def track_finalize(*args, **kwargs) -> None:
+        await original_finalize(*args, **kwargs)
+        finalized.set()
+
+    server.controllers.attached().control.deliveries.finalize_turn = track_finalize
+    try:
+        await request(reader, writer, 11, "send", {"text": "hello"})
+        await event(reader, "turn_start")
+        await await_or_fail(backend.held.wait(), what="subscription hold")
+        await request(reader, writer, 12, "abort")
+        await event(reader, "turn_aborted")
+        await await_or_fail(finalized.wait(), what="served turn end")
+        status = (await request(reader, writer, 14, "status"))[-1]["result"]
+        rows = await _history(reader, writer, session_id)
+    finally:
+        await close_serve(server, writer)
+
+    assert status["last_turn_outcome"]["reason"] == "user_stop"
+    failed = [index for index, row in enumerate(rows) if "failed_turn" in row]
+    assert len(failed) == 1, "the stopped hold must leave one provider-failure record"
+    record = rows[failed[0]]["failed_turn"]
+    assert record["code"] == "subscription_limit", "a held usage limit is not a model-access failure"
+    assert record["provider_error"] is True
+    assert record["message"].startswith("anthropic:first · 1 held attempt, ")
+    assert "req_011Test" in record["message"]
+    assert [row.get("event") for row in rows[failed[0] + 1:]] == ["served_turn_end"]
+    assert rows[-1]["data"]["reason"] == "user_stop"
 
 
 @pytest.mark.asyncio

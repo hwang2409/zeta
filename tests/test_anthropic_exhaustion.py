@@ -7,11 +7,15 @@ import json
 import re
 import time
 from datetime import UTC, datetime, timedelta
+from io import StringIO
 from pathlib import Path
 
 import httpx
 import pytest
+from rich.console import Console
+from rich.text import Text
 
+from tests.support.branch_reads import branch_messages
 from tests.support.credentials import named_account_credentials
 from tests.support.owned import await_or_fail
 from tests.test_anthropic import SSE
@@ -21,13 +25,14 @@ from zeta.accounts.exhaustion import classify_subscription_limit
 from zeta.accounts.usage import read_usage
 from zeta.core.session import SessionManager
 from zeta.oauth import OAuthTokens
-from zeta.protocol.types import MessageOrigin, StreamEventType
+from zeta.protocol.types import MessageOrigin, MessageRole, StreamEventType
 from zeta.providers.anthropic import AnthropicBackend
 from zeta.providers.anthropic_errors import http_error
 from zeta.providers.completion import CompletionRetryBudget
 from zeta.runtime.loop import AgentLoop
 from zeta.skills import SkillCatalog
 from zeta.storage_format import advance
+from zeta.tui.app import TUIApp
 from zeta.tui.render import render_event
 
 pytestmark = pytest.mark.usefixtures("close_direct_test_agent_loops")
@@ -469,3 +474,59 @@ async def test_extra_usage_hold_probes_for_a_top_up_before_the_overage_reset(
         "Bearer token-first",
     ]
     assert any(event.delta == "hello" for event in events)
+
+
+@pytest.mark.asyncio
+async def test_cancelled_extra_usage_hold_records_status_request_id_and_account(
+    tmp_path: Path,
+) -> None:
+    status, headers, body = OUT_OF_EXTRA_USAGE_400
+    payload = json.loads(body)
+    payload["request_id"] = "req_011Test"
+    raw = json.dumps(payload)
+    held = await asyncio.to_thread(_Held, tmp_path, (status, headers, raw.encode()))
+    holding = asyncio.Event()
+
+    async def wait_forever(delay: float) -> None:
+        held.waits.append(delay)
+        holding.set()
+        # test-contract: seam only the test's cancel ends this wait
+        await asyncio.Event().wait()
+
+    for backend in held.backends.values():
+        backend._completion_wait = wait_forever
+    turn = asyncio.ensure_future(_collect(held.loop.run_turn("hello", origin=MessageOrigin.USER)))
+    try:
+        await await_or_fail(holding.wait(), what="extra-usage hold")
+        turn.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await await_or_fail(turn, what="cancelled held turn")
+        last = branch_messages(held.opened.store)[-1]
+        # the TUI shows the record when it replays history
+        output = StringIO()
+        app = TUIApp(
+            held.loop, provider="anthropic", model="claude-opus-5-5",
+            console=Console(file=output, force_terminal=False, width=1000),
+        )
+        await app._rebuild_transcript_async()
+        rendered = Text.from_ansi(output.getvalue()).plain
+    finally:
+        turn.cancel()
+        await held.loop.close()
+        await held.client.aclose()
+        held.opened.store.close()
+
+    assert last.role is MessageRole.ASSISTANT, "a held attempt the user stops must leave a record"
+    error = last.metadata["turn_error"]
+    assert {key: error[key] for key in ("code", "status_code", "provider_error")} == {
+        "code": "subscription_limit", "status_code": 400, "provider_error": True,
+    }
+    message = error["message"]
+    assert message.startswith("anthropic:first · 1 held attempt, "), message
+    assert "HTTP 400" in message
+    assert "req_011Test" in message
+    assert OUT_OF_EXTRA_USAGE in message
+    assert raw not in message, "the record keeps the redacted excerpt, never the raw body"
+    assert len(message) <= 400
+    assert "error · subscription_limit" in rendered
+    assert "req_011Test" in rendered
