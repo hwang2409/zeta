@@ -44,7 +44,6 @@ from .cards.base import (
     MAX_TOOL_LINES,
     Fold,
     command,
-    header_row,
 )
 from .cards.base import (
     arguments as _arguments,
@@ -837,9 +836,10 @@ def fold_tool_result(
         card.subtitle, card.subtitle_align = Text(duration, style=theme.DIM), "right"
     if isinstance(card, Fold) or name in UNFOLDED_TOOLS or name in {"write", "edit"} or tool_stays_open(event):
         return card
-    summary: RenderableType = tool_summary(event, scan)
+    summary = tool_summary(event, scan)
     if duration is not None:
-        summary = header_row(summary, Text(duration, style=theme.DIM))
+        # Same line, same wrapping as the summary, so the outcome text is never cut for the duration.
+        summary.append(f" {duration}", style=theme.DIM)
     # The result id is the key: replay has no call when its row was paged out.
     return Fold(("tool", event.tool_result.tool_call_id), summary, card, default_open=False)
 
