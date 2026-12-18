@@ -85,7 +85,7 @@ def _open_root_child(
     """
     if epoch is not None:
         # Pin the home manifest before first open so the observed epoch is exact.
-        home.mkdir(parents=True, exist_ok=True)
+        home.mkdir(mode=0o700, parents=True, exist_ok=True)
         (home / "storage-format.json").write_text(
             json.dumps({"writer_epoch": epoch}) + "\n"
         )

@@ -370,7 +370,7 @@ async def test_task_exit_recovered_after_restart_exactly_once(tmp_path: Path) ->
     from zeta.runtime.loop import AgentLoop
     from zeta.tools._shared.process import _BackgroundRecord
 
-    def seed_running_row(session_store: ConversationStore) -> None:
+    async def seed_running_row(session_store: ConversationStore) -> None:
         seed = BackgroundTaskRegistry(
             session_dir=session_store.session_dir,
             directory_fd=session_store.directory_fd,
@@ -379,7 +379,8 @@ async def test_task_exit_recovered_after_restart_exactly_once(tmp_path: Path) ->
             task_id="task-seed", command="sleep 99", pid=4242, process=None, running=True
         )
         seed._persist()
-        seed.release_directory()
+        # the seeded row has no process, so close only releases storage and the home lease
+        await seed.close()
 
     def task_exits(session_store: ConversationStore) -> list:
         return [
@@ -390,7 +391,7 @@ async def test_task_exit_recovered_after_restart_exactly_once(tmp_path: Path) ->
 
     # First resume: recovery must fire through the normal AgentLoop construction.
     store1 = ConversationStore(tmp_path, session_id="restart")
-    seed_running_row(store1)
+    await seed_running_row(store1)
     loop1 = AgentLoop(FakeBackend([]), store1, max_turns=1, skill_catalog=SkillCatalog.empty())
     await loop1.activate()
     recovered = task_exits(store1)
@@ -404,7 +405,7 @@ async def test_task_exit_recovered_after_restart_exactly_once(tmp_path: Path) ->
     # Second resume of the same session (crash left the row running again):
     # the observed-notification check must keep it at exactly one.
     store2 = ConversationStore(tmp_path, session_id="restart")
-    seed_running_row(store2)
+    await seed_running_row(store2)
     loop2 = AgentLoop(FakeBackend([]), store2, max_turns=1, skill_catalog=SkillCatalog.empty())
     await loop2.activate()
     assert len(task_exits(store2)) == 1
@@ -2844,6 +2845,9 @@ async def test_crash_between_data_and_manifest_recovers(
             store.session_dir / f"background-{after_manifest_id}.log"
         ).exists()
         await recovered_again.close()
+        # the crashed owners still retain the home lease until they close
+        await resumed.close()
+        await tasks.close()
 
 
 @pytest.mark.asyncio

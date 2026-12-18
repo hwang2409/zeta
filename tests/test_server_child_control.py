@@ -1573,7 +1573,8 @@ async def test_external_child_authoritative_rows_match_without_capture(tmp_path)
     snapshots = []
     for capture in (False, True):
         home = tmp_path / str(capture)
-        (home / "agents").mkdir(parents=True)
+        home.mkdir(mode=0o700)
+        (home / "agents").mkdir()
         (home / "agents" / "agy-fixture.md").write_text(
             "---\nname: agy-fixture\ndescription: offline external profile\nharness: agy\n---\nOffline fixture.\n"
         )

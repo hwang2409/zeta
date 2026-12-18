@@ -17,6 +17,7 @@ import httpx
 import pytest
 
 from tests.support.fake_backend import FakeBackend, ScriptedTurn
+from tests.support.owned import await_or_fail, hang_guard
 from tests.support.processes import SPAWN_DEADLINE_SECONDS
 from zeta.core.abort import AbortSignal
 from zeta.core.store import ConversationStore
@@ -1178,6 +1179,55 @@ async def test_stdio_stderr_log_keeps_loss_marker_and_data_boundaries(
     finally:
         await log.close()
     assert (tmp_path / "mcp-logs" / "lines.log").read_bytes().endswith(b"abc\n")
+
+
+@pytest.mark.asyncio
+async def test_stdio_stderr_log_cancelled_prepare_closes_its_descriptors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # serve close can cancel an MCP connect while its log is prepared off-loop
+    assert stderr_log_module is not None
+    log_class = stderr_log_module.RotatingStderrLog
+    prepared: list[tuple[int, int]] = []
+    ready, resume, closed = threading.Event(), threading.Event(), threading.Event()
+    real_prepare = log_class._prepare
+    real_close_fds = stderr_log_module._close_fds
+
+    def held_prepare(cls, path: Path):
+        log = real_prepare(path)
+        prepared.append((log._directory_fd, log._lock_fd))
+        ready.set()
+        assert resume.wait(hang_guard())
+        return log
+
+    def observed_close_fds(directory_fd: int, lock_fd: int) -> None:
+        real_close_fds(directory_fd, lock_fd)
+        if (directory_fd, lock_fd) in prepared:
+            closed.set()
+
+    # test-contract: seam hold the off-loop prepare until its waiter is cancelled.
+    monkeypatch.setattr(log_class, "_prepare", classmethod(held_prepare))
+    # test-contract: seam observe the descriptor close the abandoned result needs.
+    monkeypatch.setattr(stderr_log_module, "_close_fds", observed_close_fds)
+    waiter = asyncio.create_task(log_class.prepare(tmp_path / "mcp-logs" / "cancelled.log"))
+    try:
+        assert await asyncio.to_thread(ready.wait, hang_guard())
+        waiter.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await await_or_fail(waiter, what="cancelled prepare")
+        resume.set()
+        assert await asyncio.to_thread(closed.wait, hang_guard()), "cancelled prepare left its log open"
+        for descriptor in prepared[0]:
+            with pytest.raises(OSError):
+                os.fstat(descriptor)
+    finally:
+        resume.set()
+        if not closed.is_set():
+            for descriptor in (fd for pair in prepared for fd in pair):
+                try:
+                    os.close(descriptor)
+                except OSError:
+                    pass
 
 
 @pytest.mark.asyncio

@@ -147,7 +147,7 @@ async def test_telemetry_owner_shuts_down_once_on_every_exit(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, surface: str, step: str
 ) -> None:
     home = tmp_path / "home"
-    home.mkdir()
+    home.mkdir(mode=0o700)
     # nothing listens on the discard port; no span is recorded, so nothing is exported
     (home / "settings.toml").write_text(
         '[otel]\nendpoint = "http://127.0.0.1:9/v1/traces"\n[retention]\ndays = 0\n'
@@ -174,7 +174,7 @@ def test_tui_reports_a_telemetry_startup_error_instead_of_crashing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     home = tmp_path / "home"
-    home.mkdir()
+    home.mkdir(mode=0o700)
     (home / "settings.toml").write_text('[otel]\nendpoint = "http://127.0.0.1:9/v1/traces"\n')
     monkeypatch.setenv("ZETA_HOME", str(home))
     monkeypatch.setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:4318")

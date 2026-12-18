@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import asyncio
 from collections.abc import Callable
 
 from ..storage_format import StorageFormatError
@@ -14,13 +13,27 @@ def create_tui_app(
     tui_print: Callable[[str], None],
     has_console_message: Callable[[Exception], bool],
 ) -> object | None:
+    from ..core.session import SessionError
+    from ..first_run import SetupRequired
     from ..tui.bootstrap import create_app
+    from ..tui.first_run import SetupCancelled, guide
+    from ..tui.stderr_capture import CaptureInstallError, start_capture, sys_isatty
+
+    def require_prompt(_home) -> None:
+        raise SessionError("without a terminal, use --print <prompt>")
+
+    interactive = sys_isatty()
 
     try:
-        if args.continue_session or args.resume is not None:
+        if interactive and (args.continue_session or args.resume is not None):
             tui_print("Loading session…")
-            return asyncio.run(asyncio.to_thread(create_app, args))
-        return create_app(args)
+        return create_app(args, guide=guide if interactive else None,
+                          before_writers=start_capture if interactive else require_prompt)
+    except (SetupCancelled, SetupRequired):
+        raise
+    except CaptureInstallError as exc:
+        tui_print(f"zeta: could not start TUI; stderr log unavailable: {exc.path}")
+        return None
     except StorageFormatError:
         raise
     except ValueError as exc:

@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -56,6 +57,25 @@ def login_failure_message(exc: Exception) -> str:
     )
 
 
+@contextmanager
+def named_login(
+    store: AccountStore, account: AccountId, *, replace_existing: bool = False,
+    migrate: bool = False,
+) -> Iterator[AccountId]:
+    """Hold the provider login lock through publication; call off-loop."""
+    with store.provider_login_lock(account.provider):
+        if migrate:
+            store.migrate()
+        existing = store.registered_reference(account)
+        if existing is None:
+            if replace_existing and not migrate:
+                raise AccountError("the account no longer exists; go back and retry")
+            store.refuse_orphaning_registration(account)
+        elif not replace_existing:
+            raise AccountError(f"account {account} already exists; use --replace")
+        yield existing or account
+
+
 def login_named_account(
     home: Path,
     provider: str,
@@ -65,18 +85,5 @@ def login_named_account(
     login: Callable[..., Awaitable[Any]] = run_login,
 ) -> str | None:
     store = AccountStore(account_home(home))
-    with store.provider_login_lock(provider):
-        store.migrate()
-        try:
-            account = store.resolve_reference(provider, label)
-        except AccountError:
-            account = AccountId(provider, label)
-            store.refuse_orphaning_registration(account)
-        else:
-            if not replace_existing:
-                raise AccountError(
-                    f"account {provider}:{label} already exists; use --replace"
-                )
-        return asyncio.run(
-            login(build_login_provider(provider, store.home, account.name), pkce_values)
-        )
+    with named_login(store, AccountId(provider, label), replace_existing=replace_existing, migrate=True) as account:
+        return asyncio.run(login(build_login_provider(provider, store.home, account.name), pkce_values))

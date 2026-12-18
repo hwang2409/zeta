@@ -127,7 +127,7 @@ def _capture_env(
     else:
         short_ctx = None
         home = root / "home"
-        home.mkdir(parents=True, exist_ok=True)
+        home.mkdir(mode=0o700, parents=True, exist_ok=True)
 
     telemetry_dir = home / "telemetry"
     telemetry_dir.mkdir(mode=0o700, exist_ok=True)
@@ -1320,8 +1320,9 @@ def _run_lifecycle_scenario(tmp_path: Path, scenario: str, monkeypatch: pytest.M
         raw = b'{"safe":"dup-restart","api_key":"SECRET-DUP3"}'
         other = b'{"safe":"different-body","api_key":"SECRET-DUP3"}'
         home = tmp_path / "home"
+        home.mkdir(mode=0o700)
         telemetry_dir = home / "telemetry"
-        telemetry_dir.mkdir(mode=0o700, parents=True)
+        telemetry_dir.mkdir(mode=0o700)
         os.chmod(telemetry_dir, 0o700)
         owner = _make_owner(home, "session")
         recorder = SettlingRecorder(ObservationRecorder.capture(home, "session"))

@@ -112,7 +112,12 @@ def _unpacked_transfer(
     private zeta home, never the system temp directory.
     """
 
-    with tempfile.TemporaryDirectory(prefix="zeta-project-transfer-") as temporary:
+    parent = None
+    if __package__:
+        from .._unix_permissions import private_temp_parent
+
+        parent = private_temp_parent()
+    with tempfile.TemporaryDirectory(prefix="zeta-project-transfer-", dir=parent) as temporary:
         if __package__:
             from ..storage_format import open_writer
 

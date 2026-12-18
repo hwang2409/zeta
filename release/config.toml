@@ -1,0 +1,36 @@
+# Reserved placeholder. Hosting is not selected.
+public_base_url = "https://zeta.invalid"
+python_version = "3.14.10"
+pbs_release = "20261124"
+uv_version = "0.13.10"
+
+[build_from_sdist]
+pyvips = "3.2.0"
+
+[tuples.macos-aarch64]
+macos = "11.0"
+pbs_triple = "aarch64-apple-darwin"
+uv_triple = "aarch64-apple-darwin"
+pbs_sha256 = "81fca81fcc8a715288fd12286b66bbdaaf4a0db6818bc91826ddbcffae2ac2cf"
+uv_sha256 = "e419bf07533bdbf48795fc793601c834dd79db57a8c49ce8e25cfe3a8639958d"
+
+[tuples.macos-x86_64]
+macos = "11.0"
+pbs_triple = "x86_64-apple-darwin"
+uv_triple = "x86_64-apple-darwin"
+pbs_sha256 = "8198777467d9d3900417dc1cfd9d512956deaebabe293d08aea5cfa5c70d6957"
+uv_sha256 = "153e03197588204c04fc4c81cc4bafbfa4280222a385e4ee36a87aeec0ae63b4"
+
+[tuples.linux-aarch64-gnu]
+glibc = "2.28"
+pbs_triple = "aarch64-unknown-linux-gnu"
+uv_triple = "aarch64-unknown-linux-musl"
+pbs_sha256 = "2f5df923b202f9054b665c4b4c6ee3fc08bf1ec46cc640bb68ec52aecc658d30"
+uv_sha256 = "68174084fe40b6300361c5b2038066120dc62c92920c22a0f31f6fc74b066b57"
+
+[tuples.linux-x86_64-gnu]
+glibc = "2.28"
+pbs_triple = "x86_64-unknown-linux-gnu"
+uv_triple = "x86_64-unknown-linux-musl"
+pbs_sha256 = "73ee0629c19e9f87077f318cd50d7e703137c274479ce8e8fd5723e75c86c9bc"
+uv_sha256 = "5597970380083a340b7983af05a84824b4db1c62b7059c796935b7fd6dc95fd2"

@@ -187,7 +187,7 @@ def _capture_env(
     clock_ns=None,
 ) -> Iterator[_Env]:
     home = root / "home"
-    home.mkdir(parents=True, exist_ok=True)
+    home.mkdir(mode=0o700, parents=True, exist_ok=True)
     # Initialize storage-format manifest before creating session directories so AccountStore works.
     AccountStore(home)
     telemetry_dir = home / "telemetry"
@@ -1143,6 +1143,7 @@ async def test_transport_starts_without_waiting_for_receiver_transform_or_commit
     """Provider HTTP transport starts and completes immediately even when the capture receiver
     is stalled before admission or when begin_final_body fails."""
     home = tmp_path / "home"
+    home.mkdir(mode=0o700)
     session_dir = home / "sessions" / "sess-nonblock"
     session_dir.mkdir(parents=True)
     create_incarnation(session_dir)

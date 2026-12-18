@@ -143,8 +143,8 @@ async def test_provider_runtime_state_stays_in_zeta_home(
 ) -> None:
     zeta_home = tmp_path / "zeta"
     account_home = tmp_path / "accounts"
-    zeta_home.mkdir()
-    account_home.mkdir()
+    zeta_home.mkdir(mode=0o700)
+    account_home.mkdir(mode=0o700)
     (zeta_home / "settings.toml").write_text(
         'ollama_base_url = "http://runtime.example"\n'
     )
@@ -216,8 +216,8 @@ def test_non_account_state_stays_in_zeta_home(
 ) -> None:
     zeta_home = tmp_path / "zeta"
     account_home = tmp_path / "accounts"
-    zeta_home.mkdir()
-    account_home.mkdir()
+    zeta_home.mkdir(mode=0o700)
+    account_home.mkdir(mode=0o700)
     (zeta_home / "settings.toml").write_text('provider = "codex"\n')
     (account_home / "settings.toml").write_text('provider = "anthropic"\n')
     monkeypatch.setenv("ZETA_HOME", str(zeta_home))

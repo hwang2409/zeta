@@ -123,7 +123,7 @@ def env_home() -> Path:
     if "pytest" in sys.modules and (not value or not os.environ.get("ZETA_TEST_LIVE_HOME")):
         raise RuntimeError("pytest must set an isolated ZETA_HOME before resolving zeta home")
     if value is not None:
-        return Path(value)
+        return Path(value).expanduser().absolute()
     return Path.home() / ".zeta"
 
 

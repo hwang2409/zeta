@@ -360,7 +360,8 @@ async def test_project_scope_uses_the_root_sessions_load_from_a_worktree(tmp_pat
 @pytest.mark.asyncio
 async def test_saving_a_masked_read_back_is_refused(tmp_path: Path) -> None:
     skills = tmp_path / "home" / "skills"
-    skills.mkdir(parents=True)
+    skills.parent.mkdir(mode=0o700)
+    skills.mkdir()
     raw = _document("alpha", "uses sk_library_mask_secret_12345").encode()
     (skills / "alpha.md").write_bytes(raw)
     contract = await ServeContract.start(tmp_path, "websocket")

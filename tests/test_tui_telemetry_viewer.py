@@ -45,8 +45,9 @@ OP_6 = "6" * 32
 
 def _make_app(tmp_path: Path) -> tuple[TUIApp, Path]:
     home = tmp_path / "home"
+    home.mkdir(mode=0o700)
     sessions = home / "sessions"
-    sessions.mkdir(parents=True, exist_ok=True)
+    sessions.mkdir()
     store_obj = ConversationStore(sessions)
     create_incarnation(store_obj.session_dir)
     app = TUIApp(

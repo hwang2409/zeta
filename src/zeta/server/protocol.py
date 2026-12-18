@@ -13,6 +13,7 @@ from typing import Any, Literal, NamedTuple, Self
 
 from ..protocol import MAX_FRAME_BYTES
 from ..protocol.framing import encode_json_line, result_fits, result_response
+from ..storage_format import StorageFeature, StorageUpgrade, feature_enabled
 from .resource_protocol import Access, ResourceDescriptor, collect_families
 
 logger = logging.getLogger(__name__)
@@ -240,6 +241,8 @@ class ErrorDescriptor(Enum):
     SETTINGS_BUSY = (-32009, "settings_busy", "another zeta process is writing settings.toml")
     STALE_RESOURCE_REVISION = (-32009, None, "resource revision is stale")
     RESOURCE_BUSY = (-32004, "operation_busy", "another process is writing this resource")
+    SETUP_REQUIRED = (-32005, "setup_required", "session setup is required before a session can be created")
+    HOME_UNSAFE = (-32000, "home_unsafe", "the zeta or account home is unsafe")
     SETTINGS_MALFORMED = (-32000, "settings_malformed", "settings.toml does not parse or validate")
     SETTINGS_UNSAFE = (-32000, "settings_unsafe", "settings.toml is a link or not a regular, unshared file")
     TELEMETRY_UNAVAILABLE = (-32602, "telemetry_unavailable", "telemetry cannot start in this zeta install or environment")
@@ -376,6 +379,36 @@ class FeatureDescriptor(StrEnum):
 FEATURES = tuple(item.value for item in FeatureDescriptor)
 if any(not item.requires | item.implies <= set(FEATURES) for item in FeatureDescriptor):
     raise RuntimeError("feature requirements and implications must name declared features")
+
+
+# hello offers each of these only on a home whose epoch has the stored feature it needs
+STORAGE_GATED_FEATURES: Mapping[FeatureDescriptor, StorageFeature] = MappingProxyType({
+    FeatureDescriptor.DELIVERY_TOOL_POLICY_V1: StorageFeature.DELIVERY_TOOL_POLICY_ACCEPTANCE,
+    FeatureDescriptor.NOTIFICATION_CONTEXT_V1: StorageFeature.NOTIFICATION_CONTEXT,
+    FeatureDescriptor.NOTIFICATION_CONTEXT_TERMINAL_ASSOCIATION_V1: (
+        StorageFeature.NOTIFICATION_CONTEXT_TERMINAL_ASSOCIATION
+    ),
+    FeatureDescriptor.IDEMPOTENT_NEW_SESSION_V1: StorageFeature.IDEMPOTENT_NEW_SESSION,
+    FeatureDescriptor.SESSION_TREE_BUDGET_WINDOWS_V1: StorageFeature.SESSION_TREE_BUDGET_WINDOWS,
+})
+
+
+def storage_gated_off(home_epoch: int) -> set[str]:
+    """The features hello cannot offer on a home at ``home_epoch``."""
+    return {
+        str(name) for name, feature in STORAGE_GATED_FEATURES.items()
+        if not feature_enabled(home_epoch, feature)
+    }
+
+
+def storage_upgrade_signal(upgrade: StorageUpgrade) -> dict[str, object]:
+    """The hello ``storage_upgrade`` value for a home below this server's epoch."""
+    return {
+        "home_epoch": upgrade.home_epoch,
+        "target_epoch": upgrade.target_epoch,
+        "unavailable_features": sorted(storage_gated_off(upgrade.home_epoch)),
+        "command": upgrade.command,
+    }
 
 
 def negotiated_features(offered: Iterable[str]) -> list[str]:

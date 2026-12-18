@@ -196,7 +196,7 @@ async def test_installed_serve_process_survives_reconnect_and_restart(
     tmp_path: Path,
 ) -> None:
     token = hashlib.sha256(str(tmp_path).encode()).hexdigest()[:16]
-    home = Path("/tmp") / f"zeta-process-{token}-home"
+    home = Path("/tmp").resolve() / f"zeta-process-{token}-home"
     socket_path = _socket_path(tmp_path)
     default_socket = home / "run" / "serve.sock"
     processes: list[asyncio.subprocess.Process] = []

@@ -38,6 +38,8 @@ from ...core.session_tree_budget import (
 )
 from ...core.store import TranscriptLoadError
 from ...core.thread_call import run_must_complete_thread_call
+from ...first_run import NeedsSetup, SetupRequired
+from ...first_run.presentation import data as setup_data
 from ...mcp.config import (
     MCPServerConfig,
     home_config_path,
@@ -277,6 +279,17 @@ async def _setup(self, body: Any, params: dict[str, Any], controller: SessionUse
     return await controller.run(setup())
 
 
+def _setup_error(preflight: NeedsSetup) -> ProtocolError:
+    recovery = setup_data(preflight, serve=True)
+    if preflight.reason == "home_unsafe":
+        return ProtocolError(ErrorDescriptor.HOME_UNSAFE, ErrorDescriptor.HOME_UNSAFE.meaning, recovery)
+    if preflight.reason == "settings_malformed":
+        return ProtocolError(ErrorDescriptor.SETTINGS_MALFORMED, ErrorDescriptor.SETTINGS_MALFORMED.meaning, recovery)
+    if preflight.reason == "settings_unsafe":
+        return ProtocolError(ErrorDescriptor.SETTINGS_UNSAFE, ErrorDescriptor.SETTINGS_UNSAFE.meaning, recovery)
+    return ProtocolError(ErrorDescriptor.SETUP_REQUIRED, ErrorDescriptor.SETUP_REQUIRED.meaning, recovery)
+
+
 def _operation_busy() -> ProtocolError:
     descriptor = ErrorDescriptor.NEW_SESSION_OPERATION_IN_PROGRESS
     return ProtocolError(descriptor, descriptor.meaning, {"retryable": True})
@@ -340,6 +353,8 @@ async def _operation_new_session(self, params, controller) -> dict[str, object]:
                 **({"window_policy": policy} if policy is not None else {}),
             )
             return prepared
+        except SetupRequired as exc:
+            raise _setup_error(exc.outcome) from None
         except HomeSettingsError as exc:
             raise home_settings_error(exc) from None
         except (ProtocolError, OSError, ValueError):
@@ -401,20 +416,22 @@ async def _new_session(
                 initial_model = validation.required_string(params, "model")
             model_selection.validate(initial_model, initial_mode)
         candidate = host_commands(self, params)
+        provider = validation.optional_string(params, "provider")
+        preflight = await asyncio.to_thread(
+            controller.runtime.prepare_session, cwd, provider, initial_model
+        )
+        if isinstance(preflight, NeedsSetup):
+            raise _setup_error(preflight)
         async with _session_swap(self, "session_park" in self.features, controller) as (incoming, leaving):
             try:
                 home_settings = await self.server.refresh_home_settings()
-                if home_settings["settings_malformed"]:
-                    raise HomeSettingsError("settings_malformed")
             except HomeSettingsError as exc:
                 raise home_settings_error(exc) from None
             if incoming is None:
                 await controller.control._terminate_pending_approvals()
             await (incoming.control if incoming is not None else controller.control).runtime.create_session(
-                provider=validation.optional_string(params, "provider"),
-                model=initial_model,
-                cwd=cwd,
-                home_yolo=home_settings["home_yolo"],
+                launch=preflight,
+                home_yolo=home_settings.get("home_yolo"),
                 **_budget_kwargs(limits, policy),
             )
             if incoming is not None:
