@@ -15,6 +15,7 @@ from tests.support.owned import await_or_fail
 from zeta.telemetry.health import health_view
 from zeta.telemetry.receiver import _schema, reader, store
 from zeta.telemetry.receiver.capacity import measure_retained_files
+from zeta.telemetry.receiver.paths import RAW_DAYS
 from zeta.telemetry.receiver.projector import SPAN_COLUMNS
 from zeta.telemetry.receiver.store import Writer, open_database
 
@@ -1167,3 +1168,65 @@ def test_v11_volume_accounting_matrix(case_id: str, tmp_path: Path, monkeypatch)
             writer.close()
         return
     raise AssertionError(f"unhandled case: {case_id}")
+
+
+EXPIRED_FINGERPRINTS = 120_000  # above the rebuild minimum; the row path needs 120 passes of PRUNE_CHUNK
+
+
+def _seed_fingerprints(path: Path, *, expired: int, live: int) -> None:
+    """Seed after the writer started, so the bounded startup catch-up does not prune them first."""
+    insert = "INSERT INTO span_fingerprints VALUES(?,?,?)"
+    with contextlib.closing(sqlite3.connect(path)) as db:
+        db.executemany(insert, ((t.to_bytes(16, "big"), (t + 1).to_bytes(8, "big"), NOW - (RAW_DAYS + 1) * DAY)
+                                for t in range(10**6, 10**6 + expired)))
+        db.executemany(insert, ((t.to_bytes(16, "big"), (t + 1).to_bytes(8, "big"), NOW - DAY) for t in range(1, live + 1)))
+        db.commit()
+
+
+def _fingerprint_counts(path: Path) -> tuple[int, int]:
+    with contextlib.closing(sqlite3.connect(path)) as db:
+        return db.execute(
+            "SELECT count(*) FILTER (WHERE seen_ns < ?), count(*) FILTER (WHERE seen_ns >= ?) FROM span_fingerprints",
+            (NOW - RAW_DAYS * DAY, NOW - RAW_DAYS * DAY),
+        ).fetchone()
+
+
+def test_mostly_expired_fingerprints_are_pruned_in_one_step(tmp_path: Path) -> None:
+    path = tmp_path / "telemetry.sqlite3"
+    writer = Writer(path, clock_ns=lambda: NOW)
+    writer.start()
+    try:
+        _seed_fingerprints(path, expired=EXPIRED_FINGERPRINTS, live=1_000)
+        result = writer.maintenance_step(NOW)
+        assert _fingerprint_counts(path) == (0, 1_000), "one step must remove every expired fingerprint and keep the live ones"
+        assert (result["age_family"], result["age_rows"]) == ("fingerprints", EXPIRED_FINGERPRINTS)
+        assert writer._connection.execute("SELECT count(*) FROM temp.sqlite_master").fetchone() == (0,), "the rebuild drops its temp table"
+        # a live fingerprint still deduplicates ingest; a new span is stored
+        asyncio.run(submit(writer, [span(1, NOW - DAY), span(5_000, NOW - DAY)], "dedup after rebuild"))
+        with contextlib.closing(sqlite3.connect(path)) as db:
+            assert db.execute("SELECT trace_id FROM spans").fetchall() == [((5_000).to_bytes(16, "big"),)]
+    finally:
+        writer.close()
+
+
+def test_failed_fingerprint_rebuild_rolls_back_to_the_row_path(tmp_path: Path, monkeypatch) -> None:
+    path = tmp_path / "telemetry.sqlite3"
+    connect = sqlite3.connect
+
+    class Connection(sqlite3.Connection):
+        def execute(self, sql, parameters=()):
+            if sql == "DELETE FROM span_fingerprints":
+                raise sqlite3.OperationalError("injected rebuild failure")
+            return super().execute(sql, parameters)
+
+    monkeypatch.setattr(sqlite3, "connect", lambda *args, **kwargs: connect(*args, factory=Connection, **kwargs))
+    writer = Writer(path, clock_ns=lambda: NOW)
+    writer.start()
+    try:
+        _seed_fingerprints(path, expired=EXPIRED_FINGERPRINTS, live=1_000)
+        result = writer.maintenance_step(NOW)
+        assert (result["age_family"], result["age_rows"]) == ("fingerprints", store.PRUNE_CHUNK)
+        assert _fingerprint_counts(path) == (EXPIRED_FINGERPRINTS - store.PRUNE_CHUNK, 1_000)
+        assert writer._connection.execute("SELECT count(*) FROM temp.sqlite_master").fetchone() == (0,)
+    finally:
+        writer.close()

@@ -33,7 +33,7 @@ from ..health import (
 )
 from ..owner import CaptureOwner, owner_storage_key
 from ..spool import CapacityRefused, SpoolFile, SpoolLedger
-from . import content, control, facts, volume
+from . import _fingerprints, content, control, facts, volume
 from ._schema import (
     _V5_SCHEMA,
     HOUR_NS,
@@ -180,8 +180,6 @@ ON CONFLICT(root_session_id) DO UPDATE SET
         ) THEN excluded.model_span_id ELSE sessions.model_span_id
     END;
 """
-
-_FINGERPRINT_INSERT = "INSERT INTO span_fingerprints (trace_id, span_id, seen_ns) VALUES (?, ?, ?) ON CONFLICT(trace_id, span_id) DO NOTHING"
 
 _SPAN_INSERT = (
     f"INSERT INTO spans ({', '.join(SPAN_COLUMNS)}) VALUES ({', '.join(':' + name for name in SPAN_COLUMNS)}) "
@@ -505,6 +503,7 @@ class Writer:
         self._owner_req_lock = threading.Lock()
         self._owner_sweep_requested = False
         self._stalled_bytes: int | None = None  # in memory only: a restart may try one size victim again
+        self._fingerprint_rebuild_checked = False  # until the expired fingerprint backlog is empty
         self._incremental = False
         self._sweep = dict(_SWEEP_START)
         # a projection is swept once its cursor ends a pass that began at the start after the last deletion and found no orphan
@@ -1231,7 +1230,7 @@ class Writer:
                 if row["start_ns"] < fingerprint_cutoff:
                     expired += 1
                     continue
-                c.execute(_FINGERPRINT_INSERT, (row["trace_id"],row["span_id"],row["start_ns"]))
+                c.execute(_fingerprints.INSERT, (row["trace_id"],row["span_id"],row["start_ns"]))
                 if c.execute("SELECT changes()").fetchone()[0] != 1: continue
                 c.execute(_SPAN_INSERT, row)
                 if c.execute("SELECT changes()").fetchone()[0] != 1: continue
@@ -1413,20 +1412,21 @@ class Writer:
         raw_cutoff = now_ns - RAW_DAYS * DAY_NS
         expired_content = 0
         if not self._reclaim_pending_blobs:
-            expired_content, self._reclaim_pending_blobs = content.delete_expired_non_session_chunk(
-                self._connection, raw_cutoff,
-            )
+            expired_content, self._reclaim_pending_blobs = content.delete_expired_non_session_chunk(self._connection, raw_cutoff)
         if self._reclaim_pending_blobs:
-            _, self._reclaim_pending_blobs = content.purge_orphan_blobs(
-                self._connection, self._reclaim_pending_blobs,
-            )
+            _, self._reclaim_pending_blobs = content.purge_orphan_blobs(self._connection, self._reclaim_pending_blobs)
         expired_content += facts.prune(self._connection, raw_cutoff)
         if expired_content:
             return "raw", expired_content
         cutoffs = {"raw": raw_cutoff, "fingerprints": raw_cutoff, "rollups": (now_ns - ROLLUP_DAYS * DAY_NS) // HOUR_NS * HOUR_NS}
         for family, table, column, order in _RETENTION_ORDER:
+            if family == "fingerprints" and not self._fingerprint_rebuild_checked and self._ready.is_set() and not self._stopping.is_set():
+                self._fingerprint_rebuild_checked = True  # once per expired backlog; the bounded startup catch-up leaves it to a later turn
+                if rows := _fingerprints.rebuild_expired(self._connection, cutoffs[family]):
+                    return family, rows
             if rows := self._delete_chunk(table, f"{column} < ?", (cutoffs[family],), order):
                 return family, rows
+            if family == "fingerprints": self._fingerprint_rebuild_checked = False  # backlog empty: check a later one again
         return None, 0
 
     def _size_step(self, measured: int, max_bytes: int) -> tuple[int, bool]:
