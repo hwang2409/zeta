@@ -813,6 +813,11 @@ class StepDeliveryFlow:
         return "prompt" in self._edges
 
     @property
+    def owner_loop(self) -> asyncio.AbstractEventLoop:
+        """The event loop this flow was created on; its timers run there."""
+        return self._loop
+
+    @property
     def has_pending_edge(self) -> bool:
         return "prompt" in self._edges or (
             "notification" in self._edges and not self._low_capacity_notifications

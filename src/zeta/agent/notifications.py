@@ -7,7 +7,8 @@ import uuid
 from collections.abc import AsyncIterator, Callable, Iterator, Mapping
 from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
 from dataclasses import replace
-from typing import Literal
+from datetime import UTC, datetime
+from typing import Any, Literal
 
 from ..core.abort import AbortSignal as ToolAbortSignal
 from ..core.store import ConversationStore
@@ -20,6 +21,7 @@ from ..protocol.types import (
     StreamEventType,
     TextContent,
 )
+from ..providers.rate_limit_hold import RATE_LIMIT_PROBE_SECONDS
 from ..telemetry import SpanHandle
 from ..telemetry.fact_versions import decision
 from ..telemetry.facts import (
@@ -41,11 +43,79 @@ from .turn_limit import project_notification_data
 WakeState = Literal["idle", "scheduled", "running"]
 
 
+def _now() -> datetime:
+    return datetime.now(UTC)
+
+
+class _NotificationHold:
+    """The one owner of "may a root notification turn start now": not while the
+    active account holds a subscription limit. A refusal keeps one release timer
+    armed, so the notification starts once after the reset, a switch, or a success."""
+
+    def __init__(self) -> None:
+        self._timer: asyncio.TimerHandle | None = None
+
+    def admits(self, loop: Any) -> bool:
+        """Refusing arms the release timer as a side effect."""
+        if loop.agent_instance_id is not None:
+            return True
+        until = self._held_until(loop)
+        if until is None:
+            self.close()
+            return True
+        self._arm(loop, min((until - _now()).total_seconds(), RATE_LIMIT_PROBE_SECONDS))
+        return False
+
+    def refresh(self, loop: Any) -> None:
+        """Arm the release timer when pending notifications wait for a held account; never wakes."""
+        flow = loop.step_delivery
+        if loop.agent_instance_id is None and flow is not None and flow.has_pending_edge:
+            self.admits(loop)
+
+    def gated(self, loop: Any) -> bool:
+        """Pending notifications wait for a held account; no side effect."""
+        flow = loop.step_delivery
+        return (
+            loop.agent_instance_id is None
+            and flow is not None
+            and flow.has_pending_edge
+            and (self._timer is not None or self._held_until(loop) is not None)
+        )
+
+    def close(self) -> None:
+        if self._timer is not None:
+            self._timer.cancel()
+            self._timer = None
+
+    @staticmethod
+    def _held_until(loop: Any) -> datetime | None:
+        held_until = getattr(getattr(loop, "account_context", None), "held_until", None)
+        return None if held_until is None else held_until(_now())
+
+    def _arm(self, loop: Any, delay: float) -> None:
+        flow = loop.step_delivery
+        if self._timer is not None or flow is None or flow.owner_loop.is_closed():
+            return
+        self._timer = flow.owner_loop.call_later(max(delay, 0.0), self._fire, loop)
+
+    def _fire(self, loop: Any) -> None:
+        self._timer = None
+        flow = loop.step_delivery
+        # a held account re-arms inside admits; the wall clock is read again on each fire
+        if loop._closed or flow is None or not flow.has_pending_edge or not self.admits(loop):
+            return
+        if loop._turn_active:
+            loop._delivery_wake_pending = True
+        else:
+            loop._background_owner.notify_wake()
+
+
 class AgentNotificationMixin:
     """Route idle notification turns through ``StepDeliveryFlow``."""
 
     _notification_turn_scheduled: bool = False
     step_delivery: StepDeliveryFlow | None = None
+    _notification_hold: _NotificationHold
     _inbox_delivery_in_flight: set[str] | None
 
     def _initialize_step_delivery(self, store: ConversationStore) -> None:
@@ -332,6 +402,8 @@ class AgentNotificationMixin:
                     flow = self.step_delivery
                     if flow is not None:
                         flow.release_active()
+                    # a turn that ended on a held account arms the release with no frontend query
+                    self._notification_hold.refresh(self)
                     if self.agent_instance_id is None and self._delivery_wake_pending:
                         self._delivery_wake_pending = False
                         self._background_owner.notify_wake()
@@ -387,12 +459,13 @@ class AgentNotificationMixin:
         )
 
     def notification_system_message(self) -> Message | None:
+        """The pending wake, or None; a refusal by the account gate arms its release timer."""
         if self.step_delivery is None:
             self._initialize_step_delivery(self.store)
         flow = self.step_delivery
         if flow is not None:
             flow.initialize_resident_edges()
-        if flow is None or not flow.has_pending_edge:
+        if flow is None or not flow.has_pending_edge or not self._notification_hold.admits(self):
             return None
         return Message(MessageRole.SYSTEM, [TextContent("background updates pending")])
 
@@ -402,7 +475,7 @@ class AgentNotificationMixin:
         flow = self.step_delivery
         if flow is not None:
             flow.initialize_resident_edges()
-        if flow is None or not flow.has_pending_edge:
+        if flow is None or not flow.has_pending_edge or not self._notification_hold.admits(self):
             return False
         self._notification_turn_scheduled = True
         self._delivery_fact(Decision.SCHEDULE)
@@ -417,6 +490,22 @@ class AgentNotificationMixin:
         flow = self.step_delivery
         if flow is not None:
             flow.wake("notification")
+
+    @property
+    def notification_gated(self) -> bool:
+        """Parking only: pending notifications wait for a held account."""
+        return self._notification_hold.gated(self)
+
+    def _account_succeeded(self, account: object) -> None:
+        """A request on ``account`` succeeded: release notifications its limit held."""
+        clear = getattr(getattr(self, "account_context", None), "clear_limit_hold", None)
+        flow = self.step_delivery
+        if (
+            clear is not None and clear(account) and self.agent_instance_id is None
+            and flow is not None and flow.has_pending_edge
+        ):
+            # the turn is active; its finally wakes the frontend, which asks the gate again
+            self._delivery_wake_pending = True
 
     @property
     def notification_turn_state(self) -> WakeState:
