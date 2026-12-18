@@ -378,6 +378,9 @@ class _FixedReceiver:
     def snapshot(self) -> ReceiverState:
         return self._state
 
+    def stop(self) -> None:
+        return None
+
 
 @pytest.mark.asyncio
 async def test_telemetry_schema_mismatch_under_a_legacy_receiver_names_the_receiver_stop(tmp_path: Path) -> None:
