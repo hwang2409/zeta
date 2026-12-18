@@ -175,10 +175,13 @@ async def confirm(runtime: ServerRuntime) -> None:
         )
 
 
+ENTITLEMENT_ERROR_CODES = frozenset({"auth_error", "model_not_found", "permission_denied"})
+
+
 def entitlement_error(error: ErrorInfo) -> bool:
-    return error.provider_error and (
-        error.status_code in {400, 401, 403, 404}
-        or error.code in {"auth_error", "model_not_found", "permission_denied"}
+    """A provider refused the model for this account; a held usage limit is not a refusal."""
+    return error.provider_error and error.code != "subscription_limit" and (
+        error.status_code in {400, 401, 403, 404} or error.code in ENTITLEMENT_ERROR_CODES
     )
 
 

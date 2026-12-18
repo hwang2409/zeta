@@ -6246,6 +6246,7 @@ async def test_session_history_shows_zeta_notice_as_system_message(
         ("auth_error", None, "auth_error"),
         ("model_not_found", None, "model_access_error"),
         ("permission_denied", None, "model_access_error"),
+        ("subscription_limit", 400, "subscription_limit"),
     ],
 )
 async def test_history_projects_bounded_failed_turn_state(
@@ -8070,6 +8071,8 @@ async def test_unusable_model_reverts_durably_and_next_send_works(
         ("transport_error", None, True, False),
         ("auth_error", 403, False, False),
         ("http_error", None, True, False),
+        # an out-of-usage 400 is a held account, not a model the account cannot use
+        ("subscription_limit", 400, True, False),
     ],
 )
 def test_model_entitlement_error_classification(
