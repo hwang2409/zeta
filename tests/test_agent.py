@@ -10154,6 +10154,8 @@ def test_tool_result_retry_keeps_approval_origin(tmp_path: Path) -> None:
     registry = SimpleNamespace(
         peek_approval_origin=origins.get,
         take_approval_origin=lambda call_id: origins.pop(call_id, None),
+        stamp_timing=lambda call_id, result: result,
+        drop_timing=lambda call_id: None,
     )
     owner = SimpleNamespace(
         store=store,

@@ -199,7 +199,9 @@ class LoopNestedToolExecutor:
                 await registry.abort_approval(call)
             if loop.store.approval_state_now(call.id) is not None:
                 return loop._finalize_tool_results([call], [result])[0]
+            result = registry.stamp_timing(call.id, result)
             registry.take_approval_origin(call.id)
+            registry.drop_timing(call.id)
             loop._run_tool_post_effects(call, result)
             return result
 

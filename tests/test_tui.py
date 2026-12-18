@@ -4372,6 +4372,9 @@ async def test_streamed_tool_output_is_not_repeated_at_end(tmp_path: Path) -> No
     app._print = rendered.append
 
     await app._consume_turn("prompt")
+    # the end card shows the stored run time
+    stored = app.loop.store.tool_result(call.id)
+    assert stored is not None and stored.started_at is not None
 
     expected_start = render_event(
         StreamEvent(StreamEventType.TOOL_EXECUTION_START, tool_call=call)
@@ -4384,6 +4387,8 @@ async def test_streamed_tool_output_is_not_repeated_at_end(tmp_path: Path) -> No
                 call.id,
                 "stdout:\nchunk\nstderr:\n",
                 structured_content={"stdout": "chunk", "stderr": "", "exit_code": 0},
+                started_at=stored.started_at,
+                ended_at=stored.ended_at,
             ),
         )
     )
@@ -4440,12 +4445,15 @@ async def test_tui_overflow_final_render_is_authoritative(tmp_path: Path) -> Non
     app._print = rendered.append
 
     await app._consume_turn("prompt")
+    # the end card shows the stored run time
+    stored = app.loop.store.tool_result(call.id)
+    assert stored is not None and stored.started_at is not None
 
     expected = render_event(
         StreamEvent(
             StreamEventType.TOOL_EXECUTION_END,
             tool_call=call,
-            tool_result=ToolResult(call.id, final_text),
+            tool_result=ToolResult(call.id, final_text, started_at=stored.started_at, ended_at=stored.ended_at),
         )
     )
     assert expected is not None
@@ -13423,8 +13431,8 @@ async def test_visual_snapshot_fake_turn_has_cards_receipt_and_thought(
     assert "inspect the session" in snapshot
     assert "✱ thought ·" in snapshot
     assert "Plan the inspection." not in snapshot
-    assert "  ⏺ bash seq 24" in lines
-    assert "  ⏺ read README.md · lines 1-2" in lines
+    assert any(re.fullmatch(r"  ⏺ bash seq 24 \d+\.\ds", line) for line in lines), "a timed card shows its run time"
+    assert any(re.fullmatch(r"  ⏺ read README.md · lines 1-2 \d+\.\ds", line) for line in lines)
     assert "line-0" not in snapshot, "finished successful cards fold to one line"
     assert "finished" in snapshot
     assert len(panel_lines) == 4, "only the running bash card draws a box"

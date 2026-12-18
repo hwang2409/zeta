@@ -607,6 +607,10 @@ class AgentStateMixin:
     def external_child_process_enabled(self) -> bool:
         return feature_enabled(self._storage_lease.observed_epoch, StorageFeature.EXTERNAL_CHILD_PROCESS)
 
+    @property
+    def tool_timing_enabled(self) -> bool:
+        return feature_enabled(self._storage_lease.observed_epoch, StorageFeature.TOOL_TIMING)
+
     def checkpoint_external_child(self, run_id: str, checkpoint: dict[str, Any]) -> None:
         with self._append_lock():
             self._load_session_state_file()

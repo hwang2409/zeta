@@ -187,6 +187,7 @@ async def consume_child(
             ),
             owner=event.data.get("agent_instance_id"),
             approval_origin=event.data.get("approval_origin"),
+            started_at=event.data.get("started_at"),
         )
 
     def tool_step(name: str, summary: str) -> None:
@@ -1193,6 +1194,7 @@ async def _run_installed_child(
         depth: int | None = None,
         owner: object = None,
         approval_origin: object = None,
+        started_at: object = None,
     ) -> None:
         if call is None:
             return
@@ -1208,6 +1210,8 @@ async def _run_installed_child(
         data["agent_instance_id"] = owner if type(owner) is str else child_instance_id
         if approval_origin in {"automatic", "user"}:
             data["approval_origin"] = approval_origin
+        if type(started_at) is str:
+            data["started_at"] = started_at
         if background:
             loop._publish_background_event(
                 StreamEvent(

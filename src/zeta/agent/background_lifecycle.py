@@ -63,9 +63,11 @@ async def _publish_background_start(
     loop: AgentLoop, call: ToolCall, result: ToolResult, child_id: str,
     child_path: str, depth: int, *, spawned: bool, code_frame: bool,
 ) -> None:
-    receipt = Message(MessageRole.TOOL_RESULT, [TextContent(result.content)], tool_result=result)
     if code_frame:
         return  # the script gets the receipt; the transcript has no tool_use for a call inside `code`
+    # The `running` row times dispatch to this receipt; finalize then reuses the stored row.
+    result = loop.tool_registry.stamp_timing(call.id, result)
+    receipt = Message(MessageRole.TOOL_RESULT, [TextContent(result.content)], tool_result=result)
     if not spawned:
         # Parallel agent calls rely on synchronous publication in dispatch order.
         loop.store.append_message(receipt)

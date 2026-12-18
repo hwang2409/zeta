@@ -40,7 +40,7 @@ _in_flight: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Future]
 
 
 def _page(store, request_id, features, source, start, backward, limit, max_bytes):
-    from ...event_contract import shape_approval_history_rows
+    from ...event_contract import shape_history_rows
     from ...protocol import (
         ErrorDescriptor,
         FrameCodec,
@@ -115,9 +115,10 @@ def _page(store, request_id, features, source, start, backward, limit, max_bytes
     if extension:
         limit = min(limit, len(indexed.groups))
     groups = [
-        shape_approval_history_rows(
+        shape_history_rows(
             list(_history_group(projection, index - base, end=current, backward=backward, validator=validator, **row_features)[0]),
             include_restart_reason="approval_restart_reason" in features,
+            tool_timing="tool_timing_v1" in features,
         )
         for index in indexes[:limit]
     ]
