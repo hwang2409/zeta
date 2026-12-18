@@ -126,6 +126,7 @@ def test_replay_command_selects_allowlisted_data_and_cleans_up_on_open_failure(
 
 
 def _session(tmp_path: Path, *, with_project: bool = False) -> tuple[Path, str]:
+    tmp_path.mkdir(mode=0o700, exist_ok=True)
     source = tmp_path / ".zeta"
     project_id = None
     if with_project:

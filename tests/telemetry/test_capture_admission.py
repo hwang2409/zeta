@@ -572,3 +572,30 @@ def test_receiver_frees_link_admission_before_it_acknowledges(tmp_path, monkeypa
         loss = _capture_loss(env)
         assert loss == {"output_terminal_reason": [("success", None, 2)], "capture_control_counts": {},
                         "capture_terminals": {}}, repr(loss)
+
+
+def test_capture_after_the_writer_stops_counts_and_drops_without_raising(tmp_path, monkeypatch) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    from zeta.session_incarnation import SessionOwner
+    from zeta.telemetry.capture_client import CaptureFacts
+    from zeta.telemetry.capture_sender import sender_for
+    from zeta.telemetry.recorder import ObservationRecorder
+
+    stopped = ThreadPoolExecutor(max_workers=1)
+    stopped.shutdown()
+    # test-contract: seam the writer as it is after interpreter-exit shutdown.
+    monkeypatch.setattr(attempt_output, "_WRITER", stopped)
+    recorder = ObservationRecorder(tmp_path, SessionOwner("session", "a" * 32))
+    facts = CaptureFacts(
+        method="POST", endpoint_class="messages", media_type="application/json", serializer_version="v2",
+        wire_bytes=0, logical_owner_class="session", attempt_ordinal=0, group_id="call-1", kind="provider_attempt",
+    )
+    try:
+        output = recorder.begin_attempt_output("late", facts)
+        output.observe("accepted", "reply")
+        output.finish("success")
+    except RuntimeError as exc:
+        pytest.fail(f"a late capture raised into the provider stream: {exc}")
+    assert drain_capture(0), "a dropped output still holds its drain lane"
+    assert sender_for(tmp_path)._live.counters == {"stopping": 1}

@@ -3926,7 +3926,8 @@ async def test_close_cancels_adopted_grandchild_after_child_publication(
 ) -> None:
     backend = FinishGateBackend("handoff", background_child=True)
     # This test exercises cancel-on-close before the recovery epoch.
-    tmp_path.mkdir(exist_ok=True)
+    tmp_path.mkdir(mode=0o700, exist_ok=True)
+
     (tmp_path / "storage-format.json").write_text('{"writer_epoch":12}\n')
     store = ConversationStore(tmp_path / "sessions")
     loop = AgentLoop(backend, store, max_turns=1, skill_catalog=SkillCatalog.empty())
@@ -8140,7 +8141,7 @@ async def test_default_depth_allows_three_delegations_and_stops_there(
 @pytest.mark.asyncio
 async def test_configured_depth_five_allows_five_delegations(tmp_path: Path) -> None:
     home = tmp_path / "home"
-    home.mkdir()
+    home.mkdir(mode=0o700)
     (home / "settings.toml").write_text("[agents]\nmax_depth = 5\n", encoding="utf-8")
     try:
         configured_depth = getattr(
@@ -10153,6 +10154,8 @@ def test_tool_result_retry_keeps_approval_origin(tmp_path: Path) -> None:
     registry = SimpleNamespace(
         peek_approval_origin=origins.get,
         take_approval_origin=lambda call_id: origins.pop(call_id, None),
+        stamp_timing=lambda call_id, result: result,
+        drop_timing=lambda call_id: None,
     )
     owner = SimpleNamespace(
         store=store,
@@ -16912,7 +16915,7 @@ async def test_agent_cwd_uses_child_worktree_agents_md(
     """A child with an explicit cwd walks AGENTS.md from that cwd, not the parent's."""
 
     home = tmp_path / "home"
-    home.mkdir()
+    home.mkdir(mode=0o700)
     (home / "AGENTS.md").write_text("HOME-IDENTITY-MARKER", encoding="utf-8")
     monkeypatch.setenv("ZETA_HOME", str(home))
 
@@ -16973,12 +16976,12 @@ async def test_child_cwd_context_uses_active_home_and_skills(
     """Explicit-cwd children use the loop's active home and skill catalog."""
 
     ambient_home = tmp_path / "ambient-home"
-    ambient_home.mkdir()
+    ambient_home.mkdir(mode=0o700)
     (ambient_home / "AGENTS.md").write_text("AMBIENT-HOME-IDENTITY", encoding="utf-8")
     monkeypatch.setenv("ZETA_HOME", str(ambient_home))
 
     custom_home = tmp_path / "custom-home"
-    custom_home.mkdir()
+    custom_home.mkdir(mode=0o700)
     (custom_home / "AGENTS.md").write_text("CUSTOM-HOME-IDENTITY", encoding="utf-8")
     skill_path = tmp_path / "expected-skill.md"
     skill_path.write_text("skill body", encoding="utf-8")

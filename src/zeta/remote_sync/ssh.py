@@ -80,10 +80,14 @@ _REMOTE_LEASE_HOME = "\n".join(
 )
 
 
+_REMOTE_OPEN_CREATED = f"\n_CREATE_RACE_RETRIES = {_CREATE_RACE_RETRIES}\n{inspect.getsource(open_created)}\n"
+
+
 _REMOTE_WRITER_EPOCH = rf'''
 import contextlib, fcntl, json, os, pathlib, secrets, stat, sys, time
 from pathlib import Path
 _PROJECT_LOCKS_FEATURE_EPOCH = {FEATURE_EPOCHS[StorageFeature.PROJECT_LOCKS]}
+_SESSION_INCARNATION_EPOCH = {FEATURE_EPOCHS[StorageFeature.SESSION_INCARNATION]}
 _WRITER_EPOCH = WRITER_EPOCH = {writer_epoch()}
 GATED_HOME_PATHS = {GATED_HOME_PATHS!r}
 _MANIFEST = {storage_format._MANIFEST!r}
@@ -97,6 +101,7 @@ def _reject(reason): print(f"zeta-remote: {{reason}}", file=sys.stderr); sys.exi
 def _epoch_fail(reason): print(f"zeta-remote: {{reason}}", file=sys.stderr); sys.exit(53)
 
 {_REMOTE_LEASE_HOME}
+{_REMOTE_OPEN_CREATED}
 
 def _writer_epoch(home):
     # storage_format.open_writer's lease: bootstrap only an empty home, then
@@ -105,15 +110,19 @@ def _writer_epoch(home):
     if _LEASE is not None: return _LEASE[1]
     home.mkdir(parents=True, exist_ok=True, mode=0o700)
     try:
-        lock_fd = os.open(home / {storage_format._LOCK!r}, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        home_fd = os.open(home, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        lock_fd = open_created({storage_format._LOCK!r}, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600, dir_fd=home_fd)
     except OSError: _epoch_fail("cannot open the remote stored-format lock")
     try:
-        reason = _lease_home(lock_fd, home)
+        reason = _lease_home(lock_fd, home, home_fd)
         if reason == "busy": _epoch_fail("another process is initializing the remote home")
         if reason: _epoch_fail(f"{{_missing_manifest_text(home)}} on the remote host, with ZETA_HOME set to that path")
-        manifest = json.loads((home / _MANIFEST).read_text())
+        with os.fdopen(os.open(_MANIFEST, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=home_fd)) as stream:
+            manifest = json.load(stream)
     except (OSError, ValueError):
         os.close(lock_fd); _epoch_fail("remote stored-format manifest is unreadable")
+    finally:
+        os.close(home_fd)
     if type(manifest) is not dict or set(manifest) != {{"writer_epoch"}}: _epoch_fail("remote stored-format manifest is invalid")
     epoch = manifest.get("writer_epoch")
     if type(epoch) is not int or epoch < 1 or epoch > _WRITER_EPOCH: _epoch_fail(f"remote stored-format epoch {{epoch!r}} is unsupported (this zeta writes epoch {{_WRITER_EPOCH}})")
@@ -123,10 +132,7 @@ def _writer_epoch(home):
 
 
 # Remote Python need not have zeta installed; ship the same retry policy with it.
-_REMOTE_OPEN_CREATED = f"\n_CREATE_RACE_RETRIES = {_CREATE_RACE_RETRIES}\n{inspect.getsource(open_created)}\n"
-
-
-_PROJECT_AUTHORITY = _REMOTE_WRITER_EPOCH + _REMOTE_OPEN_CREATED + r'''
+_PROJECT_AUTHORITY = _REMOTE_WRITER_EPOCH + r'''
 def _lock_file(directory_fd, name, operation):
     try:
         fd = open_created(name, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600, dir_fd=directory_fd)
@@ -275,7 +281,7 @@ print(value, end="")
 # "{ident}" placeholder is filled at remote runtime by str.format).
 _RESERVATION_RELATIVE = reservation_path(Path(), "{ident}").as_posix()
 _QUARANTINE_RELATIVE = quarantine_path(Path(), "{ident}").as_posix()
-_SESSION_REFERENCE_GATE = "from __future__ import annotations\n" + _REMOTE_WRITER_EPOCH + _REMOTE_OPEN_CREATED + rf'''
+_SESSION_REFERENCE_GATE = "from __future__ import annotations\n" + _REMOTE_WRITER_EPOCH + rf'''
 _SESSION_RETENTION_EPOCH = {FEATURE_EPOCHS[StorageFeature.SESSION_RETENTION]}
 _GENERATION_NAME = {SESSION_REFERENCE_GENERATION!r}
 _REFERENCE_LOCK_NAME = {domain_lock_name(RETENTION_HOME_ID, REFERENCES_DOMAIN)!r}
@@ -585,7 +591,7 @@ with tempfile.TemporaryDirectory(prefix=f".{ident}.incoming-", dir=parent) as te
             directory_fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
             try: os.fsync(directory_fd)
             finally: os.close(directory_fd)
-        create_incarnation(staging)
+        if _writer_epoch(home) >= _SESSION_INCARNATION_EPOCH: create_incarnation(staging)
         backup = parent / f".{ident}.replaced-{os.getpid()}"
         if backup.exists(): shutil.rmtree(backup)
         mark_installed()
@@ -735,7 +741,7 @@ class SshTransport:
     name: str | None = None
     max_archive_bytes: int = DEFAULT_MAX_ARCHIVE_BYTES
     max_archive_members: int = DEFAULT_MAX_ARCHIVE_MEMBERS
-    local_home: Path | None = field(default=None, kw_only=True)
+    capture_home: Path | None = field(default=None, kw_only=True)  # None records no publication facts
     _resolved_home: str | None = field(default=None, init=False, repr=False)
 
     def __post_init__(self) -> None:
@@ -752,13 +758,13 @@ class SshTransport:
             raise RemoteSyncError("archive member limit must be positive")
 
     @classmethod
-    def from_url(cls, name: str, value: str, *, local_home: Path | None = None) -> SshTransport:
+    def from_url(cls, name: str, value: str, *, capture_home: Path | None = None) -> SshTransport:
         parsed = urlparse(value)
         if parsed.scheme != "ssh" or not parsed.hostname or parsed.query or parsed.fragment:
             raise RemoteSyncError(f"remote {name!r} must be an ssh:// URL")
         host = parsed.netloc
         path = unquote(parsed.path) if parsed.path else "~/.zeta"
-        return cls(host=host, remote_home=path, name=name, local_home=local_home)
+        return cls(host=host, remote_home=path, name=name, capture_home=capture_home)
 
     @property
     def machine_id(self) -> str:
@@ -782,7 +788,7 @@ class SshTransport:
                 _make_manifest(outgoing, str(remote_cwd), previous=previous),
             )
             expected = self._existing_session_state(session_id, outgoing, force)
-            if self.local_home is None:
+            if self.capture_home is None:
                 self._install_session(session_id, outgoing, expected)
             else:
                 from ..telemetry.fact_versions import publication
@@ -794,7 +800,7 @@ class SshTransport:
                     self._install_session(session_id, outgoing, expected)
                     outcome = Result.SUCCESS
                 finally:
-                    publication(self.local_home, Operation(Kind.PUBLICATION), target=target, force=force, result=outcome)
+                    publication(self.capture_home, Operation(Kind.PUBLICATION), target=target, force=force, result=outcome)
             shutil.copyfile(outgoing / "transfer.json", snapshot / "transfer.json")
         return snapshot
 

@@ -128,7 +128,7 @@ async def test_resume_intersects_and_persists_invocation_tool_policy(
     from zeta.tui.app import create_app
 
     home = tmp_path / "home"
-    home.mkdir()
+    home.mkdir(mode=0o700)
     monkeypatch.setenv("ZETA_HOME", str(home))
     monkeypatch.chdir(tmp_path)
     first = await asyncio.to_thread(create_app, build_parser().parse_args(["--provider", "codex"]))
@@ -178,7 +178,7 @@ async def test_resume_intersects_persisted_policy_with_ambient_policy(
     from zeta.tui.app import create_app
 
     home = tmp_path / "home"
-    home.mkdir()
+    home.mkdir(mode=0o700)
     monkeypatch.setenv("ZETA_HOME", str(home))
     monkeypatch.chdir(tmp_path)
     first = await asyncio.to_thread(create_app,
@@ -300,7 +300,7 @@ def test_cli_require_tools_rejects_exact_name_removed_by_resume_policy(
     from zeta.tui.app import create_app
 
     home = tmp_path / "home"
-    home.mkdir()
+    home.mkdir(mode=0o700)
     monkeypatch.setenv("ZETA_HOME", str(home))
     monkeypatch.chdir(tmp_path)
     first = create_app(
@@ -430,7 +430,7 @@ def test_policy_intersection_unions_denylists() -> None:
 def test_project_tool_policy_can_only_narrow_global_policy(tmp_path: Path) -> None:
     home = tmp_path / "home"
     project = tmp_path / "project"
-    home.mkdir()
+    home.mkdir(mode=0o700)
     project.mkdir()
     (home / "settings.toml").write_text(
         'tools = ["remote__*"]\ndisallowed_tools = ["bash"]\n',
@@ -466,7 +466,7 @@ def test_project_tool_policy_can_only_narrow_global_policy(tmp_path: Path) -> No
 def test_empty_project_allowlist_allows_nothing(tmp_path: Path) -> None:
     home = tmp_path / "home"
     project = tmp_path / "project"
-    home.mkdir()
+    home.mkdir(mode=0o700)
     project.mkdir()
     (home / "settings.toml").write_text(
         'tools = ["remote__*"]\n', encoding="utf-8"
@@ -505,7 +505,7 @@ def test_malformed_tool_policy_is_a_startup_error(
     tmp_path: Path, body: str, field: str
 ) -> None:
     home = tmp_path / "home"
-    home.mkdir()
+    home.mkdir(mode=0o700)
     (home / "settings.toml").write_text(body, encoding="utf-8")
 
     with pytest.raises(ValueError, match=field):
@@ -515,7 +515,7 @@ def test_malformed_tool_policy_is_a_startup_error(
 def test_cli_and_layered_settings_resolve_tool_patterns(tmp_path: Path) -> None:
     home = tmp_path / "home"
     project = tmp_path / "project"
-    home.mkdir()
+    home.mkdir(mode=0o700)
     project.mkdir()
     (home / "settings.toml").write_text(
         'tools = ["read", "remote__*"]\ndisallowed_tools = ["remote__type"]\n',
@@ -559,7 +559,7 @@ def test_cli_and_layered_settings_resolve_tool_patterns(tmp_path: Path) -> None:
 def test_only_global_settings_can_enable_hooks(tmp_path: Path) -> None:
     home = tmp_path / "home"
     project = tmp_path / "project"
-    home.mkdir()
+    home.mkdir(mode=0o700)
     project.mkdir()
     (home / "settings.toml").write_text("allow_hooks = true\n", encoding="utf-8")
     (project / "settings.toml").write_text("allow_hooks = false\n", encoding="utf-8")
@@ -581,7 +581,7 @@ def test_only_global_settings_can_enable_hooks(tmp_path: Path) -> None:
 def test_only_global_settings_can_enable_external_tools(tmp_path: Path) -> None:
     home = tmp_path / "home"
     project = tmp_path / "project"
-    home.mkdir()
+    home.mkdir(mode=0o700)
     project.mkdir()
     (home / "settings.toml").write_text(
         "allow_external_tools = true\n", encoding="utf-8"
@@ -611,7 +611,7 @@ async def test_mcp_start_failure_with_allowlist_does_not_advertise_builtins(
     from zeta.tui.app import create_app
 
     home = tmp_path / "home"
-    home.mkdir()
+    home.mkdir(mode=0o700)
     monkeypatch.setenv("ZETA_HOME", str(home))
     monkeypatch.chdir(tmp_path)
     (home / "mcp.json").write_text(
@@ -645,7 +645,7 @@ def test_require_tools_exits_nonzero_when_exact_allowlisted_tool_is_missing(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     home = tmp_path / "home"
-    home.mkdir()
+    home.mkdir(mode=0o700)
     monkeypatch.setenv("ZETA_HOME", str(home))
     monkeypatch.chdir(tmp_path)
     args = build_parser().parse_args(

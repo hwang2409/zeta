@@ -899,3 +899,64 @@ def test_control_restart_retirement_reuses_capacity(tmp_path):
 
     assert filled_sizes[0] > baseline
     assert filled_sizes[1] <= filled_sizes[0], "replacement batches grew the checkpointed DB after retirement"
+
+
+def test_capture_finishes_connection_lost_when_the_receiver_never_recovers_control(tmp_path):
+    import threading
+
+    from zeta.telemetry.capture_client import BytesBodyRef, start_capture
+
+    session = tmp_path / "sessions" / "session"
+    session.mkdir(parents=True)
+    create_incarnation(session)
+    owner = current_owner(tmp_path, "session")
+    assert owner is not None
+    path = short_socket_path(tmp_path, "cap")
+    listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    listener.bind(str(path))
+    listener.listen(4)
+    listener.settimeout(0.05)
+    connections = []
+    stop = threading.Event()
+
+    def receiver():
+        # A receiver that answers every control hello with lost history. Stop
+        # after many connections so an unbounded client loop ends unavailable.
+        with listener:
+            while len(connections) < 64 and not stop.is_set():
+                try:
+                    conn, _ = listener.accept()
+                except TimeoutError:
+                    continue
+                except OSError:
+                    return
+                connections.append(conn)
+                with conn, suppress(OSError, EOFError):
+                    conn.settimeout(hang_guard())
+                    assert recv_frame(conn)[0] is FrameType.INIT_LEASE_REQUEST
+                    send_json_frame(conn, FrameType.INIT_LEASE, {
+                        "incarnation": "1" * 32, "token": "2" * 32, "init_expires_at": 2**62})
+                    assert recv_frame(conn)[0] is FrameType.CLIENT_HELLO
+                    send_json_frame(conn, FrameType.CLIENT_STATE, {
+                        "generation": "3" * 32, "history_state": "control_history_lost",
+                        "watermark": 0, "retire_at": None})
+
+    thread = threading.Thread(target=receiver, daemon=True)
+    thread.start()
+    facts = CaptureFacts(
+        method="POST", endpoint_class="messages", media_type="application/json",
+        serializer_version="v2", wire_bytes=2, logical_owner_class="session",
+        attempt_ordinal=0, group_id="test-call", kind="provider_attempt",
+    )
+    handle = start_capture(home=tmp_path, owner=owner, attempt_id="never-recovers",
+                           body_ref=BytesBodyRef(b"{}"), facts=facts, socket_path=path)
+    try:
+        outcome = handle.wait(timeout=hang_guard(10))
+        assert outcome is not None and outcome.status == "connection_lost", outcome
+    finally:
+        handle.cancel()
+        stop.set()
+        thread.join(hang_guard(10))
+    from zeta.telemetry.capture_client import RECOVER_CONNECTIONS
+
+    assert len(connections) == RECOVER_CONNECTIONS

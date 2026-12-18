@@ -45,10 +45,8 @@ def test_resume_with_registry_path_as_file_warns_once_without_unretrieved_task(
 
     monkeypatch.setattr(AgentLoop, "close", close_after_refresh)
     parent = tmp_path / "real"
-    parent.mkdir()
-    alias = tmp_path / "alias"
-    alias.symlink_to(parent, target_is_directory=True)
-    monkeypatch.setenv("ZETA_HOME", str(alias / "home"))
+    parent.mkdir(mode=0o700)
+    monkeypatch.setenv("ZETA_HOME", str(parent / "home"))
     repo = tmp_path / "repo"
     repo.mkdir()
     subprocess.run(["git", "init", "-q"], cwd=repo, check=True)

@@ -1,7 +1,9 @@
 """Privacy checks at the receiver's storage, resolver, and maintenance interfaces."""
 
 import asyncio
+import errno
 import hashlib
+import os
 import threading
 import time
 from contextlib import closing
@@ -177,6 +179,32 @@ def test_rename_during_ingest_rolls_back_refs_and_blob(tmp_path, db, monkeypatch
 
 
 @pytest.mark.platform
+def test_sweep_keeps_content_on_transient_owner_error(tmp_path, db, monkeypatch):
+    owner = _owner(tmp_path, "session")
+    content.insert(db, tmp_path, content.Observation(owner, "call", "acp", 0, "private"), time.time_ns())
+    assert _counts(db) == (1, 1, 1)
+
+    def exhausted(*args, **kwargs):
+        raise OSError(errno.EMFILE, "Too many open files")
+
+    # test-contract: descriptor exhaustion for every Python-level open; SQLite opens through its own VFS
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "open", exhausted)
+        sweep = content.Sweep(tmp_path)
+        for _ in range(16):
+            if sweep.step(db):
+                break
+    assert _counts(db) == (1, 1, 1), "a transient owner error deleted a live session's content"
+    assert _read(tmp_path, owner).status == "available"
+    _move_to_trash(tmp_path, "session")
+    sweep = content.Sweep(tmp_path)
+    for _ in range(16):
+        if sweep.step(db):
+            break
+    assert _counts(db) == (0, 0, 0)
+
+
+@pytest.mark.platform
 def test_sweep_budgets_and_restart_resume(tmp_path, db):
     owner = _owner(tmp_path, "session")
     key = (owner.source_session_id, owner.source_incarnation_id)
@@ -316,9 +344,9 @@ def test_slice_1_uses_incarnation_not_deletion_coordination():
     from zeta.core.session_metadata import META_VERSION
     from zeta.storage_format import FEATURE_EPOCHS, StorageFeature, writer_epoch
 
-    assert writer_epoch() == 18
+    assert writer_epoch() == 19
     assert META_VERSION == 1
-    assert {feature for feature, epoch in FEATURE_EPOCHS.items() if epoch == 18} == {
+    assert {feature for feature, epoch in FEATURE_EPOCHS.items() if epoch == 19} == {
         StorageFeature.SESSION_INCARNATION,
     }
     product = Path(__file__).resolve().parents[2] / "src" / "zeta"

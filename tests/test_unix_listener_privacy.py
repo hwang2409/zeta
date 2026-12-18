@@ -42,7 +42,7 @@ def _add_inherited_acl(directory: Path) -> None:
         pytest.param(0o777, False, 0o755, False, False, id="shared"),
         pytest.param(0o700, False, 0o777, False, False, id="shared-ancestor"),
         pytest.param(0o755, False, 0o700, True, True, id="public-run-private-home"),
-        pytest.param(0o755, False, 0o755, False, True, id="public-run-public-home"),
+        pytest.param(0o755, False, 0o755, False, False, id="public-run-public-home"),
         # ancestor_mode None: zeta creates the missing home itself, under a group-write umask.
         pytest.param(None, False, None, True, True, id="new-home-group-umask"),
         pytest.param(

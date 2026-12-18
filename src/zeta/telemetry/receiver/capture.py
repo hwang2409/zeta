@@ -400,16 +400,16 @@ class CaptureServer:
 
     def start(self) -> int:
         """Disable core dumps, purge leftover spools, verify directory/socket safety, and listen."""
-        disable_core_dumps()
-        removed = self._ledger.open_and_cleanup()
-        # A dead receiver loses its queued captures with no terminal. Each left a raw
-        # file; one transform past its raw file may also have been lost (upper bound).
-        lost = removed.get("raw", 0) + any(kind != "raw" for kind in removed)
-        with self._lock:
-            self._unrecorded_attempts = lost
-            self._publish_health_locked()
-        self._writer.attach_capture_ledger(self._ledger)
         try:
+            disable_core_dumps()
+            removed = self._ledger.open_and_cleanup()
+            # A dead receiver loses its queued captures with no terminal. Each left a raw
+            # file; one transform past its raw file may also have been lost (upper bound).
+            lost = removed.get("raw", 0) + any(kind != "raw" for kind in removed)
+            with self._lock:
+                self._unrecorded_attempts = lost
+                self._publish_health_locked()
+            self._writer.attach_capture_ledger(self._ledger)
             self._writer.capacity.sample("startup")
             self._worker.start()
             self._writer.record_sandbox_ready()

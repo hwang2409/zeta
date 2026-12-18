@@ -216,12 +216,16 @@ class ServeContract:
         self._clients: list[ServeClient] = []
 
     @classmethod
-    async def start(cls, root: Path, transport: Transport, *flags: str) -> ServeContract:
+    async def start(cls, root: Path, transport: Transport, *flags: str, scripted_provider: bool = True, provider: str | None = "codex", env_home_override: str | None = None) -> ServeContract:
+        root.mkdir(mode=0o700, parents=True, exist_ok=True)
         socket_path = short_socket_path(root)
-        home = root / "home"
+        home = root / "home" if env_home_override is None else root / Path(env_home_override).expanduser()
         environment = os.environ.copy()
-        environment["ZETA_HOME"] = str(home)
-        environment["ZETA_TEST_SCRIPTED_PROVIDER"] = "1"
+        environment["ZETA_HOME"] = env_home_override if env_home_override is not None else str(home)
+        if scripted_provider:
+            environment["ZETA_TEST_SCRIPTED_PROVIDER"] = "1"
+        else:
+            environment.pop("ZETA_TEST_SCRIPTED_PROVIDER", None)
         # a readiness abort (SIGABRT) then dumps where serve was stuck to its stderr
         environment["PYTHONFAULTHANDLER"] = "1"
         entrypoint = Path(sys.executable).with_name("zeta")
@@ -238,12 +242,12 @@ class ServeContract:
             str(socket_path),
             "--ws",
             "0",
-            "--provider",
-            "codex",
+            *(["--provider", provider] if provider else []),
             "--cwd",
             str(root),
             "--no-auto-memory",
             env=environment,
+            cwd=root if env_home_override is not None else None,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )

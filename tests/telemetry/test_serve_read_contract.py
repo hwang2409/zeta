@@ -172,6 +172,7 @@ async def _write(home: Path, rows: list[dict], *, clock_ns: Callable[[], int] = 
         latest = max(row["start_ns"] for row in early)
         await _write(home, early, clock_ns=lambda: latest + HOUR)
         rows = [row for row in rows if row["start_ns"] >= cutoff]
+    home.mkdir(mode=0o700, exist_ok=True)
     path = home / "telemetry" / "telemetry.sqlite3"
     path.parent.mkdir(parents=True, exist_ok=True)
     open_database(path)

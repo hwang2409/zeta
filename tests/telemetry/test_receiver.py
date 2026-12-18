@@ -1638,3 +1638,41 @@ def test_capture_child_idle_and_active_deaths_count_crash_and_restart_once(tmp_p
     assert capture.health_snapshot["shutdown_count"] == 1
     assert capture.health_snapshot["crash_count"] == 2
     assert capture.health_snapshot["worker_restart_count"] == 2
+
+
+def test_receiver_serves_otlp_when_capture_server_fails_to_start(tmp_path: Path, monkeypatch) -> None:
+    from tests.support.sockets import short_socket_path
+    from zeta.telemetry.health import CaptureState
+    from zeta.telemetry.receiver._capture_worker import CaptureWorker
+    from zeta.telemetry.receiver.capture import CaptureServer
+
+    def no_sandbox(self) -> None:
+        raise RuntimeError("libseccomp.so.2 not found")
+
+    # test-contract: a platform with no capture sandbox; the worker never starts
+    monkeypatch.setattr(CaptureWorker, "start", no_sandbox)
+    home = tmp_path / "home"
+    directory = home / "telemetry"
+    directory.mkdir(parents=True, mode=0o700)
+    sock_path = short_socket_path(home, "cap-fail")
+    app = create_app(
+        directory, HOME_ID,
+        capture_factory=lambda writer: CaptureServer(directory, writer, home=home, socket_path=sock_path),
+    )
+    client = TestClient(app, base_url="http://127.0.0.1:4323")
+    try:
+        client.__enter__()
+        started = True
+    except RuntimeError:
+        started = False
+    assert started, "a capture start failure took OTLP ingest down with it"
+    try:
+        health = client.get("/health").json()
+        assert health["ready"] is True
+        assert health["capture"]["state"] == CaptureState.FAILED.value
+        assert not sock_path.exists()
+        accepted = client.post("/v1/traces", content=_body(_span(1)), headers=PROTOBUF)
+        assert accepted.status_code == 200
+        assert _sessions(directory / "telemetry.sqlite3")["items"][0]["span_count"] == 1
+    finally:
+        client.__exit__(None, None, None)

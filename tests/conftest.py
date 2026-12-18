@@ -176,6 +176,18 @@ def _open_file_descriptors() -> dict[int, str]:
     return {}
 
 
+def _collect_and_release() -> None:
+    """Collect garbage, then run the releases its finalizers only queue.
+
+    A finalizer queues its lease close for the next storage call (or exit), so
+    without the drain a collected owner's descriptors still count as retained.
+    """
+    from zeta.storage_format import drain_releases
+
+    gc.collect()
+    drain_releases()
+
+
 def _update_fd_owners(after: dict[int, str], nodeid: str) -> None:
     for descriptor in tuple(_FD_OWNERS):
         if descriptor not in after:
@@ -184,6 +196,32 @@ def _update_fd_owners(after: dict[int, str], nodeid: str) -> None:
         previous = _FD_OWNERS.get(descriptor)
         if previous is None or previous[0] != description:
             _FD_OWNERS[descriptor] = (description, nodeid)
+
+
+_GET_RUNNING_LOOP = asyncio.get_running_loop
+# prompt_toolkit imports `input.vt100` lazily and binds `from asyncio import get_running_loop`
+# then; import it now so no test-time patch can become its loop for the whole worker (ZETA-527).
+if sys.platform != "win32":
+    import_module("prompt_toolkit.input.vt100")
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_runtest_call(item: pytest.Item):
+    """Fail a test that replaced the process-wide `asyncio.get_running_loop`.
+
+    Modules imported while it is replaced bind the fake for the whole worker:
+    prompt_toolkit imports `input.vt100` (`from asyncio import get_running_loop`)
+    on first use, and every later TUI input then attaches to the fake loop and
+    never reads a key (ZETA-527).
+    """
+    result = yield
+    if asyncio.get_running_loop is not _GET_RUNNING_LOOP:
+        raise AssertionError(
+            f"{item.nodeid} replaced asyncio.get_running_loop process-wide; patch the module"
+            " under test instead: monkeypatch.setattr(module, 'asyncio',"
+            " SimpleNamespace(**{**vars(asyncio), 'get_running_loop': fake}))"
+        )
+    return result
 
 
 @pytest.hookimpl(hookwrapper=True, tryfirst=True)
@@ -206,7 +244,7 @@ def pytest_runtest_protocol(item: pytest.Item, nextitem: pytest.Item | None):
     after = _open_file_descriptors()
     previous_count = _FD_RETAINED_COUNTS[-1] if _FD_RETAINED_COUNTS else _FD_START_COUNT
     if previous_count is not None and len(after) > previous_count:
-        gc.collect()
+        _collect_and_release()
         after = _open_file_descriptors()
     _update_fd_owners(after, item.nodeid)
     added = tuple(after[fd] for fd in sorted(after.keys() - before.keys()))
@@ -299,7 +337,7 @@ def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
     if _IS_REPOSITORY_TESTS:
         _finish_owner_counts(session)
 
-    gc.collect()
+    _collect_and_release()
     end = _open_file_descriptors()
     _update_fd_owners(end, "session-finish")
     _FD_RETAINED_COUNTS.append(len(end))
@@ -354,7 +392,7 @@ def bootstrap_tui_storage_format(monkeypatch: pytest.MonkeyPatch):
     registry_init = ToolRegistry.__init__
 
     def open_test_writer(home: Path):
-        home.mkdir(parents=True, exist_ok=True)
+        home.mkdir(mode=0o700, parents=True, exist_ok=True)
         if not (home / "storage-format.json").exists():
             advance(home, expected_epoch=0)
         result = []
@@ -548,7 +586,7 @@ async def close_direct_test_runtime_owners(monkeypatch: pytest.MonkeyPatch):
 
     @wraps(account_store_init)
     def tracked_account_store_init(store, *args, **kwargs):
-        home = Path(args[0] if args else kwargs["home"])
+        home = Path(args[0] if args else kwargs["home"]).expanduser().absolute()
         ensure_format(home)
         account_store_init(store, *args, **kwargs)
 
@@ -850,10 +888,11 @@ def block_real_http_connections(monkeypatch: pytest.MonkeyPatch) -> None:
 def _inject_scripted_completion_backend(monkeypatch: pytest.MonkeyPatch) -> None:
     """Keep provider-backed tests offline through the production backend seam."""
     try:
-        from tests.support.tui_backend import FakeInteractiveBackend
+        from tests.support.tui_backend import FakeInteractiveBackend, scripted_readiness
     except ModuleNotFoundError:
         return
     from zeta.tui import app as tui_app
+    from zeta.tui import bootstrap
 
     def build_backend(provider: str, model: str | None, **_kwargs: object):
         selected = (
@@ -867,6 +906,7 @@ def _inject_scripted_completion_backend(monkeypatch: pytest.MonkeyPatch) -> None
         return FakeInteractiveBackend(delay=0, model=selected), selected
 
     monkeypatch.setattr(tui_app, "build_backend", build_backend)
+    monkeypatch.setattr(bootstrap, "check", scripted_readiness)
 
 
 _STORE_HOME_MARKERS = (

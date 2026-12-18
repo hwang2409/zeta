@@ -168,6 +168,26 @@ warnings. Account cleanup warnings name the affected paths and advise checking
 their mode or ownership, then deleting or fixing them; paths are bounded and the
 array never contains file contents. These notices are included in every successful
 handshake while the warning remains current.
+
+When the home's stored-format epoch is below the epoch this server writes, and
+the older epoch keeps stored features off, the result also has
+`storage_upgrade`:
+
+```json
+{"home_epoch": 17, "target_epoch": 19,
+ "unavailable_features": ["tool_timing_v1"],
+ "command": "zeta storage-format advance --expected-epoch 17 --target-epoch 19"}
+```
+
+`home_epoch` is the epoch the server observed when it opened the home and
+`target_epoch` is the epoch it writes. `unavailable_features` lists, in sorted
+order, every optional feature that the server cannot negotiate on this home
+because of its epoch, whether or not the client requested it. `command` is the
+offline advance that turns them on (see "Storage and rollout" under [`new_session`](#new_session)).
+`notices` then also contains one line with the same facts and command, for a
+client that shows notices but does not read `storage_upgrade`. The key is absent
+on a home at the server's epoch. The TUI shows the same line as a startup
+warning. Neither serve nor the TUI advances the home.
 The frontend client gates all extensions on the returned version; it never sends extension
 requests to a 1.0 server. A mismatch returns `-32002` with `requested` and `supported` fields, then closes
 the connection. Clients must not send other requests before `hello`.
@@ -866,6 +886,33 @@ Without `session_park`, a swap (`new_session`, or `resume` of another session)
 closes the attached session when no turn is busy: its background children and
 background tasks stop, and a pending approval of a child is terminated.
 
+After validation and before the swap, `new_session` checks home privacy,
+settings, provider resolution, and account readiness. It never prompts or opens
+a browser. A refusal leaves the existing attachment, approvals, bindings, and
+parked sessions unchanged. This check does not replace resume or in-turn
+`auth_error` handling.
+
+- `-32005` / `setup_required` means configuration or account setup is needed.
+  `data.reason` is `provider_missing`, `login_required`, `account_default_missing`,
+  `account_unavailable`, `account_registry_conflict`, or `account_registry_corrupt`.
+- `-32000` / `home_unsafe` reports `kind`, `evidence` (`home_role`,
+  `component_index`, and a path-free `reason` such as `mode 0755, must be 0700`),
+  `action`, and at most one non-mutating inspection command, which is the only
+  place the refused path appears. A root-owned ancestor symlink, such as `/tmp` on macOS or
+  `/home` on Fedora Silverblue, is followed; the home itself and any other symlink
+  are refused with `kind: "symlink"`.
+  `settings_malformed` and `settings_unsafe` keep their existing descriptors.
+
+The error data includes `provider` (nullable), `retryable: false`, `accounts`
+(up to 20 `{account,label,provider,available}` rows), `accounts_truncated`,
+`recoveries`, and `recoveries_truncated`. An account row's `provider` is the
+runtime name (`claude` or `codex`), even when its account ID starts with
+`anthropic:`. A recovery is an ordered list of up to three `{surface,command}`
+steps, each command at most 512 characters. `cli` steps run outside serve;
+`serve` steps describe the `provider` parameter to use on a new request after
+setup. Registry errors include only bounded evidence and manual repair guidance,
+not account rows or repair commands.
+
 With the `session_cwd` feature, optional `cwd` selects the session working
 directory. It must be an absolute path to an existing directory; the server
 stores the resolved path. Other values return `-32602`. A `cwd` without the
@@ -981,7 +1028,9 @@ copy does not delete another copy on a different home. The private
 `.session-publication/` coordination files do not travel with sessions.
 
 Restarting on compatible code alone does not activate the feature on a
-previously initialized home. For an existing main home at epoch 16:
+previously initialized home: `hello` then returns `storage_upgrade` (see
+[handshake](#handshake)) with the exact advance command, and the TUI shows it as
+a startup warning. For an existing main home at epoch 16:
 
 1. Stop serve and all other writers of the home, including TUIs, headless
    sessions and children, retention workers, and remote installers.
@@ -2967,6 +3016,23 @@ needs no feature negotiation; history rows do not carry it.
 `is_error`, and optional result fields). `tool_output` carries the same
 `tool_call`, bounded `output`, and `data`.
 
+Clients that negotiate `tool_timing_v1` (offered only on a home at the storage
+epoch that stores tool timing; see `storage_upgrade`) also receive a top-level
+`started_at` on `tool_start`, and `started_at` and `ended_at` in `tool_result` on
+`tool_end` and on history `tool_result` rows of `session_history`,
+`session_history_and_subscribe`, `child_run_history`, and `session_history_read`.
+Both are UTC ISO-8601 strings with microseconds, and a result has both or neither.
+`started_at` is taken when the tool starts to run, after approval and
+pre-execution hooks, so it excludes the approval wait; `ended_at` is taken when
+the result (including an error, timeout, or cancel result) is recorded. Nested
+`code` calls and child calls carry the fields on their own events. Results have
+neither field when they were written before the home was advanced, when the call
+was denied or refused before start or never started, for shell macros and inline
+`!` commands, and for rows written by crash recovery. A background `agent` call's
+`ended_at` is the time of its `running` receipt, not the child's end; its later
+terminal `tool_end` and a recovered end carry neither field. Rows of spawns made
+by `child_run_spawn` are not tool calls and carry neither field.
+
 ```json
 {"jsonrpc":"2.0","method":"event","params":{"event":"tool_start","session_id":"abc123","tool_call":{"id":"tool-call-1","name":"read","arguments":{"path":"README.md"}},"data":{}}}
 ```
@@ -2977,6 +3043,12 @@ needs no feature negotiation; history rows do not carry it.
 
 ```json
 {"jsonrpc":"2.0","method":"event","params":{"event":"tool_end","session_id":"abc123","tool_call":{"id":"tool-call-1","name":"read","arguments":{"path":"README.md"}},"tool_result":{"tool_call_id":"tool-call-1","content":"ok","is_error":false},"data":{}}}
+```
+
+With `tool_timing_v1`:
+
+```json
+{"jsonrpc":"2.0","method":"event","params":{"event":"tool_end","session_id":"abc123","tool_call":{"id":"tool-call-1","name":"read","arguments":{"path":"README.md"}},"tool_result":{"tool_call_id":"tool-call-1","content":"ok","is_error":false,"started_at":"2026-12-18T10:00:00.000000+00:00","ended_at":"2026-12-18T10:00:01.250000+00:00"},"data":{}}}
 ```
 
 An agent profile with `harness: agy` selects the enabled `agy` entry in the trusted
@@ -4117,6 +4189,8 @@ Error descriptors are:
 | `settings_busy` | `-32009` | `settings_busy` | another zeta process is writing settings.toml |
 | `stale_resource_revision` | `-32009` | none | resource revision is stale |
 | `resource_busy` | `-32004` | `operation_busy` | another process is writing this resource |
+| `setup_required` | `-32005` | `setup_required` | session setup is required before a session can be created |
+| `home_unsafe` | `-32000` | `home_unsafe` | the zeta or account home is unsafe |
 | `settings_malformed` | `-32000` | `settings_malformed` | settings.toml does not parse or validate |
 | `settings_unsafe` | `-32000` | `settings_unsafe` | settings.toml is a link or not a regular, unshared file |
 | `telemetry_unavailable` | `-32602` | `telemetry_unavailable` | telemetry cannot start in this zeta install or environment |
@@ -4201,7 +4275,7 @@ Event routing is:
 | `assistant_reset` | `assistant_reset` | `read` | session | no | none | none |
 | `approval_request` | none | `read` | session | no | none | none |
 | `approval_end` | none | `read` | session | no | none | none |
-| `tool_start` | none | `read` | session | no | none | none |
+| `tool_start` | none | `read` | session | no | `started_at` needs `tool_timing_v1` | none |
 | `tool_output` | none | `read` | session | no | none | none |
 | `tool_end` | none | `read` | session | no | none | none |
 | `sub_agent_receipt` | none | `read` | session | no | none | none |
@@ -4691,7 +4765,10 @@ error code and message. Provider status and origin remain internal.
   account with `account`, `label`, optional `detail`, `current`, `default`, and
   `usage`. `usage` contains `freshness`, a safe optional `error`, and either a
   null `snapshot` or the normalized `version`, `captured_at`, `source`, and
-  `windows` fields documented in `accounts.md`. This request is lock-free and
+  `windows` fields documented in `accounts.md`, plus `model_windows`: per-model
+  weekly windows (`seven_day_opus`, `seven_day_sonnet`) with the same window
+  fields, or `[]` when the provider reports none. A spent `model_windows` entry
+  does not mark the account exhausted. This request is lock-free and
   never calls a provider endpoint.
 - `account_logout`: takes `session_id` and `account` (`provider:name`) and
   requires an idle session. It removes only Zeta's local credentials and catalog
@@ -4993,6 +5070,7 @@ negotiate a feature sees the behavior from before the feature existed.
 | `in_flight_replay` | `session_replay_seq` | none | a `session_history_and_subscribe` join during a reply starts its stream with the reply text, thinking, and running-tool output streamed so far, as ordinary `assistant_delta` and `tool_output` events (see "joining during a reply") |
 | `session_park` | `resume_attach` | none | `new_session` and `resume` of another session park a busy attached session instead of returning `-32004`, `resume` attaches a parked session again, a parked session closes once idle, at most 3 per connection are parked or closing (`-32004` with `data.reason: "parked_limit"`), `status` adds `parked_sessions`, and the controller gets `parked_session_changed` events (see "parking a busy session") |
 | `tool_approval_origin` | none | none | adds `approval_origin: "automatic" | "user"` to live `tool_start` calls and replayed history `tool_use` calls |
+| `tool_timing_v1` | none | none | adds `started_at` to live `tool_start` and `started_at`/`ended_at` to `tool_result` on live `tool_end` and history rows (needs an advanced storage epoch) |
 | `telemetry_read_v1` | none | none | enables the read-only `telemetry_status`, `telemetry_sessions`, `telemetry_trace`, `telemetry_overview`, `telemetry_models`, `telemetry_tools`, `telemetry_errors`, `telemetry_series`, `telemetry_agent_tree`, and `telemetry_session_detail` methods |
 | `state_read_v1` | none | none | enables `state_catalog`, `state_projects`, `state_memory`, `state_memory_detail`, `state_inbox`, `state_inbox_detail`, `state_attention`, `state_sessions`, `state_session`, `state_agents`, `state_background_tasks`, `state_settings`, `state_accounts`, `state_storage`, and `state_retention` |
 | `home_settings_v1` | none | none | enables the [home settings](#home-settings-home_settings_v1-feature) resource family |

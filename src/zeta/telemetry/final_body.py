@@ -206,6 +206,7 @@ def observe_final_body(
     active = current_logical_call()
     if active is None:
         return None
+    output: AttemptOutput | None = None
     try:
         on_unavailable = active.body_outage_counter()
         lease = BytesBodyRef(body)
@@ -228,7 +229,6 @@ def observe_final_body(
         except Exception:
             lease.release()
             raise
-        output = None
         if endpoint_class != "websearch":
             output = active.recorder.begin_attempt_output(
                 attempt_id, facts, socket_path=active.socket_path, on_unavailable=on_unavailable,
@@ -262,8 +262,12 @@ def observe_final_body(
             on_body_only_attempt(operation)
         return output
     except Exception:  # noqa: BLE001 - capture must not alter provider sends
+        if output is not None:
+            # Free its live slot and drain hold; no terminal follows an output the stream never sees.
+            if active.output is output:
+                active.output = None
+            output.discard()
         return None
-    return None
 
 
 __all__ = [

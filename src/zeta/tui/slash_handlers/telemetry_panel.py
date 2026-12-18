@@ -13,6 +13,7 @@ from ...core.session import env_home
 from ...protocol import MAX_FRAME_BYTES
 from ...protocol.framing import result_fits
 from ...read_page import InvalidParams, TooLarge
+from ...storage_format import StorageFeature, feature_enabled, storage_upgrade
 from ..cards.telemetry import (
     TelemetryCommandOutput,
     TelemetryViewScope,
@@ -33,6 +34,7 @@ class TelemetryCommandInput:
     """Frozen input passed from prepare to the off-loop slash worker."""
 
     home: Path
+    home_epoch: int
     scope: TelemetryViewScope
     full_screen: bool
     width: int
@@ -96,7 +98,20 @@ def _run_telemetry_worker(inputs: TelemetryCommandInput) -> TelemetryCommandOutp
             width=inputs.width,
         )
     else:
-        lines = render_telemetry_page(page, inputs.scope, width=inputs.width)
+        upgrade = storage_upgrade(inputs.home_epoch)
+        if page["owner_state"] == "deleted" and upgrade is not None and not feature_enabled(
+            inputs.home_epoch, StorageFeature.SESSION_INCARNATION,
+        ):
+            # Below this epoch no session has an incarnation, so none is captured.
+            lines = render_telemetry_error(
+                f"telemetry content off: this zeta home is at storage epoch {inputs.home_epoch}",
+                f"stop every zeta process that uses this home, then run: {upgrade.command}",
+                inputs.scope,
+                width=inputs.width,
+                warning=True,
+            )
+        else:
+            lines = render_telemetry_page(page, inputs.scope, width=inputs.width)
 
     plain = "" if inputs.full_screen else plain_lines_text(lines)
     return TelemetryCommandOutput(
@@ -148,7 +163,8 @@ class TelemetryPanelMixin:
         )
         home = Path(self._zeta_home or env_home())
         return TelemetryCommandInput(
-            home=home, scope=scope, full_screen=full_screen,
+            home=home, home_epoch=self.loop.store.observed_storage_epoch,
+            scope=scope, full_screen=full_screen,
             width=max(1, frame_width - 2), usage_error=usage_error,
         )
 

@@ -49,6 +49,17 @@ def child_observed(recorder, child_id: str | None, trigger: Decision, result: Re
     decision(recorder, Kind.CHILD, trigger, result=result, link=LinkFact('child', child_id) if child_id else None)
 
 
+def child_held(child_loop, *, outwaited: bool) -> bool:
+    """Record a child's rate-limit hold; return whether the foreground caller is outwaited."""
+    trigger = Decision.HOLD_OUTWAITED if outwaited else Decision.HOLD
+    child_observed(getattr(child_loop, 'capture_recorder', None), child_loop.agent_instance_id, trigger)
+    return outwaited
+
+
+def child_stalled(recorder, child_id: str | None) -> None:
+    child_observed(recorder, child_id, Decision.STALL)
+
+
 _CHILD_TERMINAL = {'completed': Result.SUCCESS, 'failed': Result.FAILED, 'canceled': Result.CANCELLED}
 
 

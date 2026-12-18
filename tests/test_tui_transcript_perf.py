@@ -15,6 +15,7 @@ import weakref
 from collections import OrderedDict
 from collections.abc import Callable
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -27,6 +28,7 @@ from rich.markdown import Markdown
 from rich.panel import Panel
 from rich.text import Text
 
+from tests.support.owned import await_or_fail
 from zeta.agent.child_stream import ChildStream, live_child_text
 from zeta.core.store import ConversationStore
 from zeta.protocol.types import (
@@ -143,7 +145,11 @@ def test_stream_invalidation_does_not_add_an_idle_trailing_paint(
     loop.call_later.side_effect = lambda _delay, callback: (
         callbacks.append(callback) or Mock()
     )
-    monkeypatch.setattr(composer_module.asyncio, "get_running_loop", lambda: loop)
+    monkeypatch.setattr(
+        composer_module,
+        "asyncio",
+        SimpleNamespace(**{**vars(asyncio), "get_running_loop": lambda: loop}),
+    )
     app, transcript = _streaming_app()
     frames: list[str] = []
     app._invalidate_prompt = lambda: frames.append(
@@ -181,7 +187,11 @@ def test_background_repaint_coalescing_keeps_trailing_and_immediate_paths(
     store = ConversationStore(tmp_path / "sessions")
     request.addfinalizer(store.close)
     app._agent_navigation = AgentNavigation(store)
-    monkeypatch.setattr(composer_module.asyncio, "get_running_loop", lambda: loop)
+    monkeypatch.setattr(
+        composer_module,
+        "asyncio",
+        SimpleNamespace(**{**vars(asyncio), "get_running_loop": lambda: loop}),
+    )
     app._fork_controller = None
     paints: list[str] = []
     app._invalidate_prompt = lambda: paints.append(
@@ -603,6 +613,10 @@ async def test_finished_agent_cards_release_transcript_sources(
     tmp_path: Path,
 ) -> None:
     await asyncio.to_thread(lambda: None)
+    # Capture the test harness writer lease before creating transcript sources.
+    with ConversationStore(tmp_path / "agents", session_id="baseline"):
+        pass
+    baseline_fds = _open_fds_under(tmp_path)
     baseline_tasks = set(asyncio.all_tasks())
     transcript = TranscriptWidget()
 
@@ -641,9 +655,9 @@ async def test_finished_agent_cards_release_transcript_sources(
 
     final_card = transcript._card_units[(None, "agent-99")].card
     pending = asyncio.all_tasks() - baseline_tasks - {asyncio.current_task()}
-    await asyncio.gather(*pending)
+    await await_or_fail(asyncio.gather(*pending), what="release transcript sources")
 
-    assert _open_fds_under(tmp_path) == []
+    assert _open_fds_under(tmp_path) == baseline_fds
     assert all(
         unit.card.transcript_source is None
         for unit in transcript._card_units.values()

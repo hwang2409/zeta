@@ -333,7 +333,7 @@ def test_registered_home_project_does_not_capture_nested_repo(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     user_home = tmp_path / "home"
-    user_home.mkdir()
+    user_home.mkdir(mode=0o700)
     nested = repo(user_home)
     # the project rules read the login home, not $HOME
     monkeypatch.setattr("zeta.core.session.login_home", lambda: user_home.resolve())
@@ -369,7 +369,7 @@ def test_linked_worktree_under_home_uses_nested_repo_project(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     user_home = tmp_path / "home"
-    user_home.mkdir()
+    user_home.mkdir(mode=0o700)
     nested = repo(user_home)
     worktree = user_home / "linked"
     git(nested, "worktree", "add", str(worktree), "-b", "linked")
@@ -388,7 +388,7 @@ def test_git_repo_at_home_does_not_create_project_for_descendant(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     user_home = tmp_path / "home"
-    user_home.mkdir()
+    user_home.mkdir(mode=0o700)
     git(user_home, "init")
     nested = user_home / "src"
     nested.mkdir()
@@ -552,7 +552,7 @@ def test_linked_worktree_loads_primary_project_memory_on_open_and_resume(
     git(primary, "worktree", "add", "-b", "outside-linked", str(linked))
     home = tmp_path / "zeta-home"
     user_home = tmp_path / "user-home"
-    user_home.mkdir()
+    user_home.mkdir(mode=0o700)
     m = SessionManager(home, user_home=user_home)
     primary_session = m.create(provider="codex", model="test", cwd=primary)
     assert primary_session.metadata.project_id is not None
@@ -595,7 +595,7 @@ def test_startup_runs_git_discovery_once_for_association_and_instruction_policy(
     root = repo(tmp_path)
     home = tmp_path / "zeta-home"
     user_home = tmp_path / "user-home"
-    user_home.mkdir()
+    user_home.mkdir(mode=0o700)
     monkeypatch.setenv("HOME", str(user_home))
     monkeypatch.setenv("ZETA_HOME", str(home))
     monkeypatch.chdir(root)
@@ -633,7 +633,7 @@ def test_hanging_git_frontend_startup_has_one_bounded_warning(
     cwd.mkdir()
     home = tmp_path / "zeta-home"
     user_home = tmp_path / "user-home"
-    user_home.mkdir()
+    user_home.mkdir(mode=0o700)
     monkeypatch.setenv("HOME", str(user_home))
     monkeypatch.setenv("ZETA_HOME", str(home))
     monkeypatch.chdir(cwd)
@@ -661,7 +661,7 @@ def test_hanging_git_registered_project_one_warning_one_deadline(
     cwd.mkdir()
     home = tmp_path / "zeta-home"
     user_home = tmp_path / "user-home"
-    user_home.mkdir()
+    user_home.mkdir(mode=0o700)
     project = ProjectRegistry(home / "projects").create_project("repo", "git", root)
     private = home / "projects" / project.project_id / "AGENTS.md"
     private.write_text("PRIVATE-MUST-NOT-LOAD", encoding="utf-8")
@@ -803,7 +803,7 @@ def test_first_auto_created_session_refreshes_project_memory_on_resume(
     root = repo(tmp_path)
     home = tmp_path / "zeta-home"
     user_home = tmp_path / "user-home"
-    user_home.mkdir()
+    user_home.mkdir(mode=0o700)
     monkeypatch.setenv("HOME", str(user_home))
     monkeypatch.setenv("ZETA_HOME", str(home))
     monkeypatch.chdir(root)
@@ -849,7 +849,7 @@ async def test_project_init_rebinds_runtime_child_and_approval(
     plain.mkdir()
     home = tmp_path / "zeta-home"
     user_home = tmp_path / "user-home"
-    user_home.mkdir()
+    user_home.mkdir(mode=0o700)
     monkeypatch.setenv("HOME", str(user_home))
     monkeypatch.setenv("ZETA_HOME", str(home))
     monkeypatch.chdir(plain)
@@ -965,7 +965,7 @@ def test_real_cli_no_session_does_not_create_project(tmp_path: Path) -> None:
     root = repo(tmp_path)
     home = tmp_path / "zeta-home"
     user_home = tmp_path / "user-home"
-    user_home.mkdir()
+    user_home.mkdir(mode=0o700)
     env = {
         **os.environ,
         "HOME": str(user_home),
@@ -1044,7 +1044,7 @@ def test_explicit_resume_discovers_only_the_stored_session_cwd(
 
     home = tmp_path / "zeta-home"
     user_home = tmp_path / "user-home"
-    user_home.mkdir()
+    user_home.mkdir(mode=0o700)
     manager = SessionManager(home, user_home=user_home)
     skills = discover_session_skills(home=home, project_dir=session_repo)
     agents = discover_session_agents(home=home, project_dir=session_repo)

@@ -164,7 +164,7 @@ async def test_runtime_blocks_user_tool_import_in_restricted_session(
     from zeta.tui.app import create_app
 
     home = tmp_path / "home"
-    home.mkdir()
+    home.mkdir(mode=0o700)
     artifact = tmp_path / "import-ran"
     _write_tool(
         home / "tools",

@@ -17,7 +17,6 @@ from zeta.core.approval import (
     ApprovalPolicy,
     ApprovalRequest,
 )
-from zeta.core.session import env_home
 from zeta.core.store import ConversationStore
 from zeta.protocol.types import Message, MessageRole, ToolCall, ToolUseContent
 from zeta.skills import SkillCatalog
@@ -1338,11 +1337,11 @@ async def test_approved_file_execution(
     store_home = tmp_path
     if case == "restricted_spill_symlink_home":
         real_home = tmp_path / "home"
-        real_home.mkdir()
+        real_home.mkdir(mode=0o700)
         linked_home = tmp_path / "linked-home"
         linked_home.symlink_to(real_home, target_is_directory=True)
         monkeypatch.setenv("ZETA_HOME", str(linked_home))
-        store_home = env_home() / "sessions"
+        store_home = real_home / "sessions"
 
     with (
         ConversationStore(store_home / "parent", cwd=cwd) as parent_store,

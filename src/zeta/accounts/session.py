@@ -227,7 +227,7 @@ class SessionAccountContext:
 
     def require_active_available(self, provider: str, *, recorder: ObservationRecorder | None = None) -> None:
         canonical = account_provider(provider)
-        if canonical is None:
+        if canonical is None or api_key_mode(provider):
             return
         selected = self.resolve(canonical, recorder=recorder)
         if self.store.contains(selected):

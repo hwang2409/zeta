@@ -125,6 +125,9 @@ DEFS: dict[str, dict[str, object]] = {
             "content_blocks": {"type": "array"},
             "structured_content": True,
             "structured_content_truncated": _nullable(BOOLEAN),
+            # with tool_timing_v1: UTC ISO-8601 dispatch and result times, both or neither
+            "started_at": STRING,
+            "ended_at": STRING,
         },
     ),
     "Message": _object(
@@ -278,7 +281,7 @@ _EVENT_FIELDS: dict[str, tuple[dict[str, object], dict[str, object]]] = {
         {"request_id": STRING, "tool_call": _ref("ToolCall"), "data": OBJECT},
         {"reason": STRING},
     ),
-    "tool_start": ({"tool_call": _nullable(_ref("ToolCall")), "data": OBJECT}, {}),
+    "tool_start": ({"tool_call": _nullable(_ref("ToolCall")), "data": OBJECT}, {"started_at": STRING}),
     "tool_output": ({"tool_call": _nullable(_ref("ToolCall")), "output": STRING, "data": OBJECT}, {}),
     "tool_end": (
         {"tool_call": _nullable(_ref("ToolCall")), "tool_result": _nullable(_ref("ToolResult")), "data": OBJECT},
@@ -403,7 +406,37 @@ EVENT_PARAMS: dict[str, dict[str, object]] = {
 
 # error data fields beyond ``code``, keyed by ErrorDescriptor name: (always sent, sometimes sent)
 _RETRYABLE: tuple[dict[str, object], dict[str, object]] = ({}, {"retryable": BOOLEAN})
+_COMMAND = {"type": "string", "maxLength": 512}
+_SETUP_COMMON = {
+    "provider": _nullable(_enum("claude", "codex", "ollama")),
+    "accounts": {"type": "array", "maxItems": 20, "items": _object({
+        "account": {"type": "string", "maxLength": 74},
+        "label": {"type": "string", "maxLength": 64},
+        "provider": _enum("claude", "codex"), "available": BOOLEAN,
+    })},
+    "accounts_truncated": BOOLEAN,
+    "recoveries": {"type": "array", "maxItems": 20, "items": {
+        "type": "array", "maxItems": 3,
+        "items": _object({"surface": _enum("cli", "serve"), "command": _COMMAND}),
+    }},
+    "recoveries_truncated": BOOLEAN, "retryable": {"const": False},
+}
 ERROR_DATA_FIELDS: dict[str, tuple[dict[str, object], dict[str, object]]] = {
+    "SETUP_REQUIRED": ({**_SETUP_COMMON, "reason": _enum(
+        "provider_missing", "login_required", "account_default_missing", "account_unavailable",
+        "account_registry_conflict", "account_registry_corrupt",
+    )}, {
+        "registry_state": _enum("missing_with_account_dirs", "corrupt_or_conflicting"),
+        "evidence": {"type": "array", "maxItems": 5, "items": {"type": "string", "maxLength": 74}},
+        "evidence_truncated": BOOLEAN, "action": _COMMAND,
+    }),
+    "HOME_UNSAFE": ({**_SETUP_COMMON, "reason": {"const": "home_unsafe"},
+        "kind": _enum("symlink", "not_directory", "wrong_owner", "unsafe_mode", "darwin_acl", "missing_parent", "parent_unsafe"),
+        "evidence": _object({"home_role": _enum("zeta", "account"), "component_index": _NONNEGATIVE, "reason": STRING}),
+        "action": _COMMAND, "recovery_commands": {"type": "array", "maxItems": 1, "items": _COMMAND},
+    }, {}),
+    "SETTINGS_MALFORMED": ({}, {**_SETUP_COMMON, "reason": {"const": "settings_malformed"}, "action": _COMMAND}),
+    "SETTINGS_UNSAFE": ({}, {**_SETUP_COMMON, "reason": {"const": "settings_unsafe"}, "action": _COMMAND}),
     "NEW_SESSION_OPERATION_IN_PROGRESS": ({"retryable": {"const": True}}, {}),
     "NOTIFICATION_CONTEXT_INVALID": ({"reason": _enum("keys", "work", "correlation_key", "context", "depth", "count", "ttl")}, {}),
     "NOTIFICATION_CONTEXT_TOO_LARGE": ({"limit_bytes": {"const": 16_384}, "bytes": INTEGER}, {}),
@@ -489,5 +522,14 @@ HELLO_RESULT = _object(
         "default_approval_mode": STRING,
         "persistent_approval_grants_allowed": BOOLEAN,
     },
-    {"notices": STRINGS},
+    {
+        "notices": STRINGS,
+        # the home is below this server's storage epoch, so these features stay off
+        "storage_upgrade": _object({
+            "home_epoch": INTEGER,
+            "target_epoch": INTEGER,
+            "unavailable_features": STRINGS,
+            "command": STRING,
+        }),
+    },
 )

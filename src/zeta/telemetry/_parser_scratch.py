@@ -9,12 +9,13 @@ import struct
 from collections.abc import Callable, Iterator
 from functools import cmp_to_key
 from itertools import islice, pairwise
-
-from cryptography.exceptions import InvalidTag
-from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from typing import TYPE_CHECKING
 
 from .encrypted_stage import FaultCallback, TransformIntegrityError
 from .spool import SpoolFile, SpoolLedger, pread_exact
+
+if TYPE_CHECKING:  # cryptography loads only when a staging or scratch arena opens
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 # All records have the same physical size. A clear run number selects an AAD
 # domain, not an equality bucket; its value depends only on record placement.
@@ -56,6 +57,8 @@ class ParserScratch:
         self._fault_hook = fault_hook
         self._key = bytearray(secrets.token_bytes(32))
         self._tag_key = bytearray(secrets.token_bytes(32))
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
         self._aead: AESGCM | None = AESGCM(bytes(self._key))
         binding = tuple(x.encode() for x in (*owner, attempt)) + (generation,)
         self._aad = b"zeta capture parser scratch\x01" + bytes([pass_no]) + b"".join(
@@ -92,6 +95,8 @@ class ParserScratch:
         if run is not None and prefix != _RUN.pack(run):
             raise TransformIntegrityError()
         nonce = record.to_bytes(12, "big")
+        from cryptography.exceptions import InvalidTag
+
         try:
             plain = self._aead.decrypt(nonce, raw[_RUN.size:], self._aad + prefix + nonce)
         except InvalidTag:

@@ -23,10 +23,10 @@ from tests.telemetry.test_serve_propagation import (  # noqa: F401 - traced is a
     _server,
     traced,
 )
-from zeta.telemetry import ReceiverState, Telemetry
+from zeta.telemetry import OTLP_URL, ReceiverState, Telemetry
 from zeta.telemetry.health import live_view
 from zeta.telemetry.receiver import autostart, process
-from zeta.telemetry.receiver.process import OTLP_URL, receiver_ready
+from zeta.telemetry.receiver.process import receiver_ready
 
 
 class Checks:

@@ -14,7 +14,7 @@ import pytest
 from tests.support.owned import await_or_fail
 from zeta.telemetry.capture_client import SeriesJoin
 from zeta.telemetry.health import health_view
-from zeta.telemetry.receiver import reader, store
+from zeta.telemetry.receiver import _schema, reader, store
 from zeta.telemetry.receiver.capacity import measure_retained_files
 from zeta.telemetry.receiver.projector import SPAN_COLUMNS
 from zeta.telemetry.receiver.store import Writer, open_database
@@ -182,7 +182,7 @@ def _old_database(path: Path, schema: int, rows: tuple[dict, ...]) -> None:
             for statement in store.MIGRATIONS_2:
                 db.execute(statement)
         if schema >= 3:
-            for statement in store.V3_SCHEMA:
+            for statement in _schema.V3_SCHEMA:
                 if statement.strip():
                     db.execute(statement)
             for row in rows:
@@ -494,7 +494,7 @@ def _build_v10_database(path: Path) -> None:
         db.executescript(store.SCHEMA)
         for statement in store.MIGRATIONS_2:
             db.execute(statement)
-        for statement in store.V3_SCHEMA:
+        for statement in _schema.V3_SCHEMA:
             if statement.strip():
                 db.execute(statement)
         db.execute("CREATE INDEX spans_start ON spans(start_ns)")

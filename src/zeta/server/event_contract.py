@@ -18,7 +18,7 @@ from ..core.session_tree_budget import (
     parse_crossing,
     parse_window_event,
 )
-from ..protocol.types import Message, StreamEvent, StreamEventType
+from ..protocol.types import Message, StreamEvent, StreamEventType, without_tool_timing
 from .handlers.resources.account_list import FEATURE as ACCOUNT_FEATURE
 from .protocol import TOOL_OUTPUT_MAX_BYTES, EventDescriptor, bounded
 
@@ -301,11 +301,15 @@ def tool_start(
     tool_call = _tool_call(event)
     data = dict(event.data)
     origin = data.pop("approval_origin", None)
+    started_at = data.pop("started_at", None)
     if approval_origin and tool_call is not None and origin in {"automatic", "user"}:
         tool_call = {**tool_call, "approval_origin": origin}
     if fidelity:
         tool_call = _project_tool_call(tool_call)
-    return {"tool_call": tool_call, "data": data}
+    fields: dict[str, object] = {"tool_call": tool_call, "data": data}
+    if type(started_at) is str:
+        fields["started_at"] = started_at
+    return fields
 
 
 def tool_output(event: StreamEvent, *, fidelity: bool = False) -> dict[str, object]:
@@ -357,21 +361,21 @@ def approval_end_for_features(
     return shaped
 
 
-def shape_approval_history_rows(
-    rows: list[dict[str, object]], *, include_restart_reason: bool
+def shape_history_rows(
+    rows: list[dict[str, object]], *, include_restart_reason: bool, tool_timing: bool
 ) -> list[dict[str, object]]:
-    """Strip ``server_restarted`` from projected ``approval_end`` history rows for
-    a legacy connection. Only removes bytes, so cached page sizes stay safe."""
-    if include_restart_reason:
+    """Strip ``server_restarted`` from projected ``approval_end`` history rows and
+    tool timing from ``tool_result`` rows for a connection without those features.
+    Only removes bytes, so cached page sizes stay safe."""
+    if include_restart_reason and tool_timing:
         return rows
     shaped: list[dict[str, object]] = []
     for row in rows:
-        if row.get("event") == "approval_end":
-            shaped.append(
-                approval_end_for_features(row, include_restart_reason=False)
-            )
-        else:
-            shaped.append(row)
+        if not include_restart_reason and row.get("event") == "approval_end":
+            row = approval_end_for_features(row, include_restart_reason=False)
+        if not tool_timing and isinstance(result := row.get("tool_result"), dict) and "started_at" in result:
+            row = {**row, "tool_result": without_tool_timing(result)}
+        shaped.append(row)
     return shaped
 
 

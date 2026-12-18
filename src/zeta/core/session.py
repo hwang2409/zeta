@@ -23,7 +23,9 @@ from typing import IO, Mapping
 from ..locking import execution_lock
 from ..skills import SkillCatalog
 from ..session_incarnation import create_incarnation
-from ..storage_format import advance, mapping_mutations, open_writer, release_later
+from ..storage_format import (
+    StorageFeature, advance, feature_enabled, mapping_mutations, open_writer, release_later,
+)
 from ..skills.agent_catalog import AgentCatalog
 from .checkpoints import ConversationIntegrityError, load_session_json
 from .project_context import associate_project_discovery, discover_project
@@ -123,7 +125,7 @@ def env_home() -> Path:
     if "pytest" in sys.modules and (not value or not os.environ.get("ZETA_TEST_LIVE_HOME")):
         raise RuntimeError("pytest must set an isolated ZETA_HOME before resolving zeta home")
     if value is not None:
-        return Path(value)
+        return Path(value).expanduser().absolute()
     return Path.home() / ".zeta"
 
 
@@ -358,7 +360,8 @@ class SessionManager(PromptCompositionMixin, SessionPreferenceMixin):
                     _storage_lease=staged._storage_lease,
                 ).close()
                 staged._write(metadata)
-                create_incarnation(staged.sessions_dir / session_id)
+                if feature_enabled(self.observed_storage_epoch, StorageFeature.SESSION_INCARNATION):
+                    create_incarnation(staged.sessions_dir / session_id)
                 if _pending_operation is not None:
                     with session_directory(staged.sessions_dir, session_id) as (_, fd):
                         atomic_publish_file(fd, OPERATION_FILE, _pending_operation)

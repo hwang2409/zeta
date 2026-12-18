@@ -60,7 +60,7 @@ def initialize_storage_home(home: Path) -> Path:
 
 @contextmanager
 def prepared_storage_home(home: Path, shape: StorageHomeShape) -> Iterator[None]:
-    home.mkdir(parents=True)
+    home.mkdir(mode=0o700, parents=True)
     lock_path = home / ".storage-format.lock"
     lock_fd: int | None = None
 
@@ -70,6 +70,7 @@ def prepared_storage_home(home: Path, shape: StorageHomeShape) -> Iterator[None]
             home,
             dirs_exist_ok=True,
         )
+        home.chmod(0o700)  # copytree applies the source directory mode
     else:
         lock_path.touch()
 

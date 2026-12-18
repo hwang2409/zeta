@@ -7,6 +7,7 @@ from typing import Any
 
 from ...protocol.types import StructuredToolResult
 from ...remote_sync import RemoteSyncError, push_session, resolve_transport
+from ...telemetry.final_body import current_tool_recorder
 from ..registry import ToolRegistry, _success_result, text_block
 
 
@@ -17,7 +18,10 @@ async def _push(
     try:
         store = registry.session_store
         home = store.root_dir.parent
-        transport = resolve_transport(home, host)
+        recorder = current_tool_recorder()
+        transport = resolve_transport(
+            home, host, capture_home=None if recorder is None else recorder.home
+        )
         result = await asyncio.to_thread(
             push_session,
             home,

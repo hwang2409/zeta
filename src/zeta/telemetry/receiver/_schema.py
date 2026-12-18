@@ -1,6 +1,15 @@
 """Historical telemetry schema and scalar projection migrations."""
 
+from __future__ import annotations
+
+import json
+import sqlite3
+from typing import Any
+
 from .content import _KINDS_SQL
+from .projector import root_session_id
+
+HOUR_NS = 3_600 * 10**9
 
 # the schema-1 tables; a new database also runs all migrations
 SCHEMA = """
@@ -239,3 +248,95 @@ V12_SCHEMA = (
     """ALTER TABLE viewer_meta ADD COLUMN content_reclaimed_through_ns INTEGER NOT NULL DEFAULT 0
   CHECK (content_reclaimed_through_ns >= 0)""",
 )
+
+
+def _set_v3_tables(connection: sqlite3.Connection) -> None:
+    for statement in V3_SCHEMA:
+        if statement.strip():
+            connection.execute(statement)
+
+
+def _model_key(row: dict[str, Any]) -> str:
+    return json.dumps([row.get("provider"), row.get("response_model") or row.get("request_model")], separators=(",", ":"))
+
+
+def _tool_key(row: dict[str, Any]) -> str:
+    return json.dumps([row.get("tool_name"), row.get("tool_type")], separators=(",", ":"))
+
+
+def _upsert_series(connection: sqlite3.Connection, row: dict[str, Any], hour: int, group: str, key: str) -> None:
+    model = row["operation"] == "chat" and (row.get("response_model") or row.get("request_model")) is not None
+    tool = row["operation"] == "execute_tool" and row.get("tool_name") is not None
+    connection.execute("""INSERT INTO hourly_series VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(hour_ns,group_by,group_key) DO UPDATE SET spans=spans+1,errors=errors+excluded.errors,model_calls=model_calls+excluded.model_calls,tool_calls=tool_calls+excluded.tool_calls,input_tokens=input_tokens+excluded.input_tokens,output_tokens=output_tokens+excluded.output_tokens,total_tokens=total_tokens+excluded.total_tokens,duration_ns=duration_ns+excluded.duration_ns""", (hour, group, key, 1, int(row["status"] == "error"), int(model), int(tool), row.get("input_tokens") or 0 if model else 0, row.get("output_tokens") or 0 if model else 0, row.get("total_tokens") or 0 if model else 0, row["duration_ns"]))
+    _insert_distinct(connection, row, hour, group, key)
+
+
+def _insert_distinct(connection: sqlite3.Connection, row: dict[str, Any], hour: int, group: str, key: str) -> None:
+    for kind, identity in (("trace", row["trace_id"]), ("session", root_session_id(row.get("session_id")))):
+        if identity is not None:
+            connection.execute("INSERT OR IGNORE INTO hourly_distinct VALUES(?,?,?,?,?)", (hour, group, key, kind, identity.encode() if isinstance(identity, str) else identity))
+
+
+def _project_rollup(connection: sqlite3.Connection, row: dict[str, Any]) -> None:
+    hour = row["start_ns"] // HOUR_NS * HOUR_NS
+    _upsert_series(connection, row, hour, "none", "")
+    _upsert_series(connection, row, hour, "operation", row["operation"])
+    model = row["operation"] == "chat" and (row.get("response_model") or row.get("request_model")) is not None
+    tool = row["operation"] == "execute_tool" and row.get("tool_name") is not None
+    if model:
+        key = _model_key(row)
+        connection.execute("""INSERT INTO hourly_models (hour_ns,model_key,provider,model,calls,errors,duration_ns,input_tokens,output_tokens,total_tokens,last_ns) VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(hour_ns,model_key) DO UPDATE SET calls=calls+1,errors=errors+excluded.errors,duration_ns=duration_ns+excluded.duration_ns,input_tokens=input_tokens+excluded.input_tokens,output_tokens=output_tokens+excluded.output_tokens,total_tokens=total_tokens+excluded.total_tokens,last_ns=MAX(last_ns,excluded.last_ns)""", (hour,key,row.get("provider"),row.get("response_model") or row.get("request_model"),1,int(row["status"]=="error"),row["duration_ns"],row.get("input_tokens") or 0,row.get("output_tokens") or 0,row.get("total_tokens") or 0,row["end_ns"]))
+        bucket = _histogram_bucket(row["duration_ns"])
+        connection.execute("INSERT INTO hourly_latency VALUES(?,?,?,?,1) ON CONFLICT(hour_ns,family,family_key,bucket) DO UPDATE SET calls=calls+1", (hour,"model",key,bucket))
+        _upsert_series(connection, row, hour, "model", key)
+    if tool:
+        key = _tool_key(row)
+        connection.execute("""INSERT INTO hourly_tools VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(hour_ns,tool_key) DO UPDATE SET calls=calls+1,errors=errors+excluded.errors,duration_ns=duration_ns+excluded.duration_ns,argument_bytes=argument_bytes+excluded.argument_bytes,result_bytes=result_bytes+excluded.result_bytes,last_ns=MAX(last_ns,excluded.last_ns)""", (hour,key,row["tool_name"],row.get("tool_type"),1,int(row["status"]=="error"),row["duration_ns"],row.get("tool_argument_bytes") or 0,row.get("tool_result_bytes") or 0,row["end_ns"]))
+        bucket = _histogram_bucket(row["duration_ns"])
+        connection.execute("INSERT INTO hourly_latency VALUES(?,?,?,?,1) ON CONFLICT(hour_ns,family,family_key,bucket) DO UPDATE SET calls=calls+1", (hour,"tool",key,bucket))
+        _upsert_series(connection, row, hour, "tool", key)
+
+
+def _project_v5(connection: sqlite3.Connection, row: dict[str, Any]) -> None:
+    hour = row["start_ns"] // HOUR_NS * HOUR_NS
+    model = row["response_model"] or row["request_model"]
+    if row["operation"] == "chat" and model is not None:
+        if row["cache_read_tokens"] or row["cache_write_tokens"]:
+            connection.execute(
+                "UPDATE hourly_models SET cache_read_tokens=cache_read_tokens+?, cache_write_tokens=cache_write_tokens+? "
+                "WHERE hour_ns=? AND model_key=?",
+                (row["cache_read_tokens"] or 0, row["cache_write_tokens"] or 0, hour, _model_key(row)),
+            )
+        if row["ttft_ns"] is not None:
+            connection.execute(
+                "INSERT INTO hourly_ttft VALUES(?,json_array(?,?),?,1) "
+                "ON CONFLICT(hour_ns,model_key,bucket) DO UPDATE SET calls=calls+1",
+                (hour, row["provider"], model, _histogram_bucket(row["ttft_ns"])),
+            )
+    if row["status"] == "error":
+        # JSON null is a unique rollup key, unlike SQL NULL, and cannot collide with a string.
+        connection.execute(
+            "INSERT INTO hourly_errors VALUES(?,?,json_quote(?),1) "
+            "ON CONFLICT(hour_ns,operation,class_key) DO UPDATE SET calls=calls+1",
+            (hour, row["operation"], row["error_type"]),
+        )
+
+
+def _histogram_bucket(duration_ns: int) -> int:
+    return 0 if duration_ns == 0 else min(63, duration_ns.bit_length())
+
+
+def _row_dict(row: sqlite3.Row) -> dict[str, Any]:
+    result = dict(row)
+    result.setdefault("events", [])
+    return result
+
+
+def _migrate_v3(connection: sqlite3.Connection) -> None:
+    """Create the v3 tables and backfill fingerprints and rollups from every raw span."""
+    _set_v3_tables(connection)
+    connection.row_factory = sqlite3.Row
+    for raw in connection.execute("SELECT * FROM spans"):
+        row = _row_dict(raw)
+        connection.execute("INSERT OR IGNORE INTO span_fingerprints VALUES(?,?,?)", (row["trace_id"],row["span_id"],row["start_ns"]))
+        _project_rollup(connection, row)

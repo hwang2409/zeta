@@ -63,7 +63,7 @@ from zeta.telemetry.metadata import (
     RecordKind,
     ScalarDecisionCode,
 )
-from zeta.telemetry.receiver import capture, content, reader, store
+from zeta.telemetry.receiver import _schema, capture, content, reader, store
 from zeta.telemetry.receiver.capture import CaptureServer
 from zeta.telemetry.receiver.paths import MAX_BYTES, database_path
 from zeta.telemetry.recorder import ObservationRecorder
@@ -127,7 +127,7 @@ def _capture_env(
     else:
         short_ctx = None
         home = root / "home"
-        home.mkdir(parents=True, exist_ok=True)
+        home.mkdir(mode=0o700, parents=True, exist_ok=True)
 
     telemetry_dir = home / "telemetry"
     telemetry_dir.mkdir(mode=0o700, exist_ok=True)
@@ -954,7 +954,7 @@ def _run_lifecycle_scenario(tmp_path: Path, scenario: str, monkeypatch: pytest.M
                 conn.execute("INSERT INTO viewer_meta (singleton, schema_version) VALUES (1, 5)")
                 for stmt in store.MIGRATIONS_2:
                     conn.execute(stmt)
-                for stmt in store.V3_SCHEMA:
+                for stmt in _schema.V3_SCHEMA:
                     if stmt.strip():
                         conn.execute(stmt)
                 conn.execute("CREATE INDEX IF NOT EXISTS spans_start ON spans(start_ns)")
@@ -1320,8 +1320,9 @@ def _run_lifecycle_scenario(tmp_path: Path, scenario: str, monkeypatch: pytest.M
         raw = b'{"safe":"dup-restart","api_key":"SECRET-DUP3"}'
         other = b'{"safe":"different-body","api_key":"SECRET-DUP3"}'
         home = tmp_path / "home"
+        home.mkdir(mode=0o700)
         telemetry_dir = home / "telemetry"
-        telemetry_dir.mkdir(mode=0o700, parents=True)
+        telemetry_dir.mkdir(mode=0o700)
         os.chmod(telemetry_dir, 0o700)
         owner = _make_owner(home, "session")
         recorder = SettlingRecorder(ObservationRecorder.capture(home, "session"))
@@ -2993,6 +2994,7 @@ async def _fence_output_writer() -> None:
 
 @pytest.mark.parametrize(("provider", "reason"), (
     ("anthropic", None), ("anthropic", "decode_ambiguity"), ("anthropic", "eof_ambiguity"),
+    ("anthropic", "escaped_key"),
     ("codex", None), ("ollama", None), ("ollama", "product_record_limit"),
     ("raw", None), ("raw", "undecodable"),
 ))
@@ -3007,6 +3009,10 @@ async def test_malformed_provider_output_retains_only_redacted_record(
         payload += b" \xff"
     elif reason == "product_record_limit":
         payload = payload.ljust(ollama.OLLAMA_MAX_STREAM_LINE_BYTES, b"x") + b" beyond-limit"
+    elif reason == "escaped_key":
+        # A truncated frame whose sensitive key is \u-escaped: only the key marks the value secret.
+        secret = "hunter2hunter2"
+        payload = b'{"pass\\u0077ord":"' + secret.encode() + b'"'
     wire = payload + b"\n" if provider == "ollama" else b"data: " + payload + b"\n\n"
     if reason == "eof_ambiguity":
         wire = wire.removesuffix(b"\n\n")  # no line or event delimiter before EOF
@@ -3064,8 +3070,9 @@ async def test_malformed_provider_output_retains_only_redacted_record(
         assert len(value.encode()) <= 64 * 1024
         if reason == "product_record_limit":
             assert "beyond-limit" not in value
-        assert rejected.get("content_incomplete", False) is (reason is not None)
-        assert rejected.get("incomplete_reason") == reason
+        incomplete = None if reason == "escaped_key" else reason
+        assert rejected.get("content_incomplete", False) is (incomplete is not None)
+        assert rejected.get("incomplete_reason") == incomplete
 
 
 def test_attempt_output_links_durable_assistant_identity_without_omitting_blob(tmp_path: Path) -> None:

@@ -99,10 +99,12 @@ class LocalTransport:
 
     _home: Path
     name: str = "local"
+    capture_home: Path | None = None  # the caller's telemetry capture home; None records no publication facts
 
-    def __init__(self, home: str | Path, name: str = "local") -> None:
+    def __init__(self, home: str | Path, name: str = "local", *, capture_home: Path | None = None) -> None:
         self._home = Path(home).expanduser().resolve()
         self.name = name
+        self.capture_home = capture_home
 
     @property
     def home(self) -> Path:
@@ -123,7 +125,9 @@ class LocalTransport:
                 with owned_publication_attempt(
                     self.home, lease, installed_ids[0], referenced_ids=referenced_ids,
                 ) as attempt:
-                    return self._publish_session(snapshot, force=force, attempt=attempt)
+                    return self._publish_session(
+                        snapshot, force=force, attempt=attempt, epoch=lease.observed_epoch,
+                    )
             except SessionPublicationInProgressError as exc:
                 raise RemoteSyncError("remote session is changing; retry") from exc
             except SessionReferenceUnavailable:
@@ -131,7 +135,7 @@ class LocalTransport:
             except SessionError as exc:
                 raise RemoteSyncError(str(exc)) from exc
 
-    def _publish_session(self, snapshot: Path, *, force: bool, attempt) -> Path:
+    def _publish_session(self, snapshot: Path, *, force: bool, attempt, epoch: int) -> Path:
         manifest = _read_manifest(snapshot)
         session_id = manifest["session_id"]
         sessions = self.home / "sessions"
@@ -162,7 +166,8 @@ class LocalTransport:
                     shutil.rmtree(staging)
                 shutil.copytree(snapshot, staging, ignore=shutil.ignore_patterns(*LOCAL_NAMES))
                 _map_missing_cwd(staging, self.home / "remote-workspaces" / session_id)
-                create_incarnation(staging)
+                if feature_enabled(epoch, StorageFeature.SESSION_INCARNATION):
+                    create_incarnation(staging)
                 try:
                     attempt.reference(self.home, session_id).mark_installed((session_id,))
                     _atomic_replace_directory(staging, destination)
@@ -171,20 +176,25 @@ class LocalTransport:
                         shutil.rmtree(staging)
                 installed = current_owner(self.home, session_id)
                 if installed is not None and installed != previous:
-                    publication(self.home, Operation(Kind.PUBLICATION, subject_owner=previous, current_owner=installed),
+                    self._publication(Operation(Kind.PUBLICATION, subject_owner=previous, current_owner=installed),
                                 force=force)
         except SessionInUseError as exc:
-            publication(self.home, Operation(Kind.PUBLICATION), force=force, result=Result.REFUSED)
+            self._publication(Operation(Kind.PUBLICATION), force=force, result=Result.REFUSED)
             raise RemoteSyncError(
                 "remote session is active; stop it before replacement"
             ) from exc
         except SessionError as exc:
-            publication(self.home, Operation(Kind.PUBLICATION, subject_owner=previous), force=force, result=Result.FAILED)
+            self._publication(Operation(Kind.PUBLICATION, subject_owner=previous), force=force, result=Result.FAILED)
             raise RemoteSyncError(str(exc)) from exc
         except (OSError, RemoteSyncError):
-            publication(self.home, Operation(Kind.PUBLICATION, subject_owner=previous), force=force, result=Result.FAILED)
+            self._publication(Operation(Kind.PUBLICATION, subject_owner=previous), force=force, result=Result.FAILED)
             raise
         return destination
+
+    def _publication(self, spec: Operation, *, force: bool, result: Result = Result.SUCCESS) -> None:
+        # Only a capturing process records; the facts stay with the home whose owners they name.
+        if self.capture_home is not None:
+            publication(self.home, spec, force=force, result=result)
 
     def fetch_session(self, session_id: str, destination: Path) -> Path:
         manager = SessionManager(self.home)
@@ -210,9 +220,13 @@ class LocalTransport:
 
 
 def resolve_transport(
-    home: str | Path, target: str, *, remote_home: str | None = None
+    home: str | Path, target: str, *, remote_home: str | None = None,
+    capture_home: Path | None = None,
 ) -> Transport:
-    """Resolve a configured alias or an explicitly supplied SSH host."""
+    """Resolve a configured alias or an explicitly supplied SSH host.
+
+    ``capture_home`` is the caller's telemetry capture home; None records no publication facts.
+    """
 
     if not isinstance(target, str) or not target.strip():
         raise RemoteSyncError("remote host must be nonempty")
@@ -233,7 +247,7 @@ def resolve_transport(
     if configured is not None:
         if not isinstance(configured, str):
             raise RemoteSyncError(f"remote {target!r} must be an ssh:// URL")
-        transport = SshTransport.from_url(target, configured, local_home=Path(home).expanduser())
+        transport = SshTransport.from_url(target, configured, capture_home=capture_home)
         if remote_home is not None:
             transport.remote_home = remote_home
         return transport
@@ -241,7 +255,7 @@ def resolve_transport(
         raise RemoteSyncError(
             "unknown remote URL; configure an alias or pass an SSH host explicitly"
         )
-    return SshTransport(target, remote_home or "~/.zeta", name=target, local_home=Path(home).expanduser())
+    return SshTransport(target, remote_home or "~/.zeta", name=target, capture_home=capture_home)
 
 
 def push_session(
@@ -367,7 +381,8 @@ def _pull_session(
                 _append_resume_hint(snapshot)
                 manifest = _make_manifest(snapshot, str(mapped), previous=previous)
                 _write_json(snapshot / "transfer.json", manifest)
-                create_incarnation(snapshot)
+                if feature_enabled(storage_lease.observed_epoch, StorageFeature.SESSION_INCARNATION):
+                    create_incarnation(snapshot)
                 attempt.reference(local_home, safe_id).mark_installed(installed_ids)
                 _atomic_replace_directory(snapshot, destination)
         except SessionPublicationInProgressError as exc:

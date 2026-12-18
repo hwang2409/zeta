@@ -17,14 +17,23 @@ from enum import IntEnum
 from pathlib import Path
 from typing import Literal, Protocol, get_args
 
-from .capture_control import CONTROL_FRAME_BYTES, TERMINALS, ControlRefused, Terminal
+from .capture_control import (
+    CONTROL_FRAME_BYTES,
+    KINDS,
+    TERMINALS,
+    ControlRefused,
+    Terminal,
+)
 from .capture_path import capture_address
 from .capture_sender import all_senders, sender_for
 from .owner import CaptureOwner, owner_liveness, owner_storage_key, owner_to_wire
-from .receiver.content import KINDS
 from .spool import CAPTURE_SOCKET_NAME
 
 MAX_CHUNK_BYTES = 65_536
+# Control recovery may need a new connection per phase: a lease resume, closing a
+# sealed old lease, replacing a fresh lease the receiver did not accept, then the
+# current state. More connections than that mean the receiver never recovers.
+RECOVER_CONNECTIONS = 6
 _FRAME_HEADER = struct.Struct("!IB")
 _CHUNK_PREFIX = struct.Struct("!QQ")
 _MAX_FRAME_PAYLOAD = MAX_CHUNK_BYTES + 4096
@@ -717,7 +726,7 @@ def start_capture(
             handle._attach_wake(wake_w)
             os.set_blocking(wake_r, False)
             os.set_blocking(wake_w, False)
-            while True:
+            for _ in range(RECOVER_CONNECTIONS):
                 sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
                 sock.settimeout(min(connect_timeout, 1))
                 try:
@@ -731,6 +740,10 @@ def start_capture(
                     break
                 sock.close()
                 sock = None
+            else:
+                # A receiver that never confirms the control history must not hold a raw slot forever.
+                handle._finish(CaptureOutcome(status="connection_lost", attempt_id=attempt_id))
+                return
             stream.send_json(
                 FrameType.HELLO,
                 {
