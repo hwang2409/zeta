@@ -1509,3 +1509,60 @@ async def test_successful_completion_clears_extra_usage_rejection(tmp_path: Path
         await client.aclose()
         first_opened.store.close()
         second_opened.store.close()
+
+
+@pytest.mark.asyncio
+async def test_extra_usage_snapshot_without_reset_shows_no_reset_time(tmp_path: Path) -> None:
+    """An extra-usage 400 has no provider reset: every usage.json reader says so, none says "resets"."""
+    from io import StringIO
+
+    from rich.console import Console
+
+    from tests.support.serve_contract import validate_reply
+    from zeta.runtime.loop.resource_notice import _read_account, format_resources
+    from zeta.server.slash_commands import ServerSlashSession
+    from zeta.tui.slash_handlers.accounts_picker import AccountsPicker
+
+    def setup() -> tuple[SessionAccountContext, object]:
+        home, runtime = _identity_home(tmp_path, {"default": None, "other": None})
+        _seed_fresh(runtime.store, "other", 10.0)
+        return _pinned(home, runtime, tmp_path, "default")
+
+    context, opened = await asyncio.to_thread(setup)
+    account = AccountId("anthropic", "default")
+    try:
+        await asyncio.to_thread(_reject_extra_usage, context)
+        raw = await asyncio.to_thread(context.store._read_usage_bytes, account)
+        (stored,) = json.loads(raw)["windows"]
+        rows = (await server_accounts.list_accounts(SimpleNamespace(loop=SimpleNamespace(account_context=context))))
+        validate_reply("account_list", {"session_id": "s"}, {"result": rows})
+        (wire,) = next(row for row in rows["accounts"] if row["account"] == str(account))["usage"]["snapshot"]["windows"]
+        usage = await asyncio.to_thread(read_usage, context.store, account)
+        console = Console(record=True, width=120, file=StringIO())
+        console.print(AccountsPicker((account,), {}, {}, usages={account: usage}).render())
+        slash = await ServerSlashSession.slash_accounts(
+            SimpleNamespace(_runtime=SimpleNamespace(loop=SimpleNamespace(account_context=context))), ""
+        )
+        now = datetime.now(UTC)
+        nudge = format_resources(*await asyncio.to_thread(_read_account, context, now), None, now)
+        assert nudge is not None
+        shown = {
+            "usage.json": stored.get("reset_known"),
+            "account_list": wire.get("reset_known"),
+            "/accounts": format_usage_lines(usage)[0],
+            "tui picker": "no reset time from the provider" in console.export_text()
+            and "resets" not in console.export_text(),
+            "serve /accounts": "no reset time from the provider" in slash and "limit reached · resets" not in slash,
+            "resource nudge": nudge[0],
+        }
+        assert shown == {
+            "usage.json": False,
+            "account_list": False,
+            "/accounts": "limit reached · no reset time from the provider",
+            "tui picker": True,
+            "serve /accounts": True,
+            "resource nudge": "account anthropic:default · 5m 100% · no reset time from the provider",
+        }
+    finally:
+        opened.store.close()
+
