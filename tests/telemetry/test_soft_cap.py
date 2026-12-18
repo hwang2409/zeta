@@ -1258,6 +1258,8 @@ def test_expired_backlog_reclaim_converges_in_bounded_steps(tmp_path: Path, monk
         cap = 4 << 20
         assert measure_retained_files(database_path(home), None).used_bytes > cap
         monkeypatch.setattr(store, "MAX_BYTES", cap)
+        # Sample now, so the wait below cannot pass on the stale snapshot taken before the backlog existed.
+        assert writer.capacity.sample("timer").capacity_state != CapacityState.AVAILABLE
         writer.start_capacity_timer()
         _wait_for_capacity(
             writer.capacity,
@@ -1269,6 +1271,8 @@ def test_expired_backlog_reclaim_converges_in_bounded_steps(tmp_path: Path, monk
     finally:
         writer.stop_capacity_timer()
         writer.close()
+    # Each pass vacuums up to VACUUM_PAGES pages, so freeing the backlog's pages takes few passes.
+    assert len(passes) <= rows // store.PRUNE_CHUNK, f"{len(passes)} reclaim passes for {rows} expired rows"
     age_passes = [steps for steps in passes if sum(deleted for deleted, _ in steps)]
     deleted = sum(deleted for steps in age_passes for deleted, _ in steps)
     assert deleted >= rows // 2

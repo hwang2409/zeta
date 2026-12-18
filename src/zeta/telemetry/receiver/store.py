@@ -1428,7 +1428,8 @@ class Writer:
             if c.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]:
                 return False, True
             if self._incremental:
-                c.execute(f"PRAGMA incremental_vacuum({VACUUM_PAGES})")
+                # The pragma frees one page per step: fetch every row, or each pass frees only one page.
+                c.execute(f"PRAGMA incremental_vacuum({VACUUM_PAGES})").fetchall()
                 if c.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]:
                     return False, True
             return True, False
