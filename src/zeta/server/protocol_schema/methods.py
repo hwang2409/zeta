@@ -515,7 +515,7 @@ _TELEMETRY = {
     "telemetry_content": (
         _params(
             {"session_id": _HEX_ID, "operation_id": _HEX_ID, "relation": _enum(*telemetry_evidence.RELATIONS),
-             "series_id": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,128}$"}},
+             "series_id": {"type": "string", "pattern": f"^{telemetry_evidence.SERIES_ID.pattern}$"}},
             {"unit": _SQLITE_COUNT, "offset": _SQLITE_COUNT, "limit": {
                 "type": "integer", "minimum": telemetry_evidence.CONTENT_LIMIT_MIN,
                 "maximum": telemetry_evidence.CONTENT_LIMIT_MAX}},

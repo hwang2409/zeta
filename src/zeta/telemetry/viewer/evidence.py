@@ -16,7 +16,7 @@ _KEYS = {"session_id", "operation_id", "cursor", "limit"}
 CONTENT_SCHEMA = "telemetry_content.v1"
 _CONTENT_KEYS = {"session_id", "operation_id", "relation", "series_id", "unit", "offset", "limit"}
 # Every series id is a producer attempt, activity, effect, or ACP id: the capture header's own charset.
-_SERIES_ID = re.compile(r"[A-Za-z0-9_-]{1,128}")
+SERIES_ID = re.compile(r"[A-Za-z0-9_-]{1,128}")
 CONTENT_LIMIT_DEFAULT = 65_536
 CONTENT_LIMIT_MIN = 1_024
 # Canonical text has no raw control bytes, so JSON escaping at most doubles it: 512 KiB < the 1 MiB frame.
@@ -132,7 +132,7 @@ def parse_content(params: Mapping[str, object]) -> ContentQuery:
         raise InvalidParams("unknown or missing content params")
     session, operation = _id(params.get("session_id")), _id(params["operation_id"])
     relation, series = params["relation"], params["series_id"]
-    if relation not in RELATIONS or not isinstance(series, str) or not _SERIES_ID.fullmatch(series):
+    if relation not in RELATIONS or not isinstance(series, str) or not SERIES_ID.fullmatch(series):
         raise InvalidParams("invalid content relation or series")
     unit, offset = params.get("unit", 0), params.get("offset", 0)
     limit = params.get("limit", CONTENT_LIMIT_DEFAULT)
