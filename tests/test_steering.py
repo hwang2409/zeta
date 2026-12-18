@@ -565,13 +565,17 @@ async def _held_report_first(app: TUIApp, clock: HeldClock) -> None:
     assert first == "end", "a held account must end the notification turn, not hold it"
 
 
-async def _rendered(app: TUIApp, text: str) -> None:
+async def _until(done: Callable[[], bool], what: str) -> None:
     async def wait() -> None:
-        while text not in app.console.file.getvalue():
-            # test-contract: latency the TUI has no public render-complete event
+        while not done():
+            # test-contract: latency the TUI has no public turn-complete event
             await asyncio.sleep(PROBE_SECONDS)
 
-    await await_or_fail(wait(), timeout=10, what=f"render {text!r}")
+    await await_or_fail(wait(), timeout=10, what=what)
+
+
+async def _rendered(app: TUIApp, text: str) -> None:
+    await _until(lambda: text in app.console.file.getvalue(), f"render {text!r}")
 
 
 async def _close_held_app(app: TUIApp, held: _Held) -> None:
@@ -619,7 +623,8 @@ async def test_held_account_notification_releases_once_after_reset(
         await held.request_number(2)
         await _rendered(app, "hello")
         store = held.opened.store
-        assert store.agent_notifications() == []
+        # the turn acknowledges its delivery after the rendered reply
+        await _until(lambda: store.agent_notifications() == [], "notification delivered")
         assert _delivered(store) == 1
         await settle()
         assert len(held.requests) == 2
@@ -655,7 +660,8 @@ async def test_account_switch_releases_gated_notification_in_tui(
         await _rendered(app, "hello")
         assert held.tokens()[1] == f"Bearer {_codex_token('second')}"
         store = held.opened.store
-        assert store.agent_notifications() == []
+        # the turn acknowledges its delivery after the rendered reply
+        await _until(lambda: store.agent_notifications() == [], "notification delivered")
         assert _delivered(store) == 1
         await settle()
         assert len(held.requests) == 2

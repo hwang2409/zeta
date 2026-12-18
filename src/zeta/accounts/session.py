@@ -17,7 +17,6 @@ from typing import TYPE_CHECKING, Any
 from ..core.session import account_home
 from ..oauth import OAUTH_REFRESH_TIMEOUT_SECONDS
 from ..protocol.types import is_owned_completion_backend
-from ..providers.rate_limit_hold import subscription_limit_wait
 from .availability import AccountDisplay
 from .exhaustion import classify_subscription_limit, recovery_alternatives
 from .home import AccountHome
@@ -847,6 +846,9 @@ class SessionAccountContext:
         event = await asyncio.to_thread(self._subscription_limit_event, failure)
         limit = getattr(failure, "subscription_limit", None)
         if event is not None and limit is not None:
+            # lazy: importing accounts must not load the provider package (websearch boundary)
+            from ..providers.rate_limit_hold import subscription_limit_wait
+
             now = datetime.now(UTC)
             wait = subscription_limit_wait(limit.hold_until.timestamp(), now.timestamp())
             self._limit_holds[limit.account] = now + timedelta(seconds=wait)
