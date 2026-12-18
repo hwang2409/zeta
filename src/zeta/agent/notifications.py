@@ -49,7 +49,7 @@ def _now() -> datetime:
 
 class _NotificationHold:
     """The one owner of "may a root notification turn start now": not while the
-    active account holds a subscription limit. A refusal keeps one release timer
+    active account holds a rate or subscription limit. A refusal keeps one release timer
     armed, so the notification starts once after the reset, a switch, or a success."""
 
     def __init__(self) -> None:
@@ -493,7 +493,7 @@ class AgentNotificationMixin:
 
     @property
     def notification_gated(self) -> bool:
-        """Parking only: pending notifications wait for a held account."""
+        """Pending notifications wait for a held account; serve parking and the TUI notification retry read it."""
         return self._notification_hold.gated(self)
 
     def _account_succeeded(self, account: object) -> None:

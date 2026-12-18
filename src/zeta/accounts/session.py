@@ -26,7 +26,7 @@ from .status import (
     pick_child_account,
     spawn_hold_refusal,
 )
-from .store import AccountError, AccountId, AccountStore
+from .store import AccountCredentials, AccountError, AccountId, AccountStore
 from .usage import read_usage, record_usage_snapshot
 
 if TYPE_CHECKING:
@@ -854,8 +854,23 @@ class SessionAccountContext:
             self._limit_holds[limit.account] = now + timedelta(seconds=wait)
         return event
 
+    def rate_limit_account(self, credentials: object) -> AccountId | None:
+        """The account a rate limit on ``credentials`` can hold for the notification gate, or None:
+        the active pin, never in api-key mode."""
+        account = credentials.account if isinstance(credentials, AccountCredentials) else None
+        if account is None or api_key_mode(account.provider) or self._active_provider is None:
+            return None
+        return account if self._pins.get(self._active_provider) == account else None
+
+    def record_rate_limit(self, account: AccountId, retry_after: float) -> datetime:
+        """Hold ``account`` until its Retry-After, in memory only; return the release time."""
+        until = datetime.now(UTC) + timedelta(seconds=retry_after)
+        until = max(until, self._limit_holds.get(account, until))
+        self._limit_holds[account] = until
+        return until
+
     def held_until(self, now: datetime) -> datetime | None:
-        """When the active account may serve again after a subscription-limit rejection, or None."""
+        """When the active account may serve again after a rate- or subscription-limit rejection, or None."""
         account = self._pins.get(self._active_provider) if self._active_provider else None
         until = self._limit_holds.get(account) if account is not None else None
         return until if until is not None and until > now else None

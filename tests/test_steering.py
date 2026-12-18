@@ -4,11 +4,13 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import errno
 import json
 import os
 import stat
 from collections.abc import AsyncIterator, Callable, Sequence
+from datetime import UTC, datetime
 from io import StringIO
 from pathlib import Path
 from typing import Any
@@ -33,12 +35,18 @@ from tests.support.owned import await_or_fail, hang_guard, owned_app
 from tests.test_accounts_exhaustion import _codex_token
 from tests.test_subscription_limit_hold import (
     PROBE_SECONDS,
+    RESETS_AT,
     HeldClock,
     _Held,
+    _rate_limited,
+    _usage_limit_reached,
     first_of,
     seed_notification,
     settle,
 )
+from zeta.accounts.exhaustion import SubscriptionLimit
+from zeta.accounts.session import SessionAccountContext
+from zeta.accounts.usage import record_usage_snapshot
 from zeta.core.approval import ApprovalDecision, ApprovalPolicy
 from zeta.core.context import BudgetExceeded, ContextAssembler
 from zeta.core.store import ConversationStore
@@ -538,8 +546,11 @@ async def test_failed_notification_wake_schedules_one_timer_without_busy_loop(
 HELD_REPORT = "notification waits for the account: codex:first reached its subscription limit"
 
 
-async def _held_app(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[_Held, HeldClock, TUIApp]:
+async def _held_app(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, limit: Callable[[Any], Any] = _usage_limit_reached
+) -> tuple[_Held, HeldClock, TUIApp]:
     held = await asyncio.to_thread(_Held, tmp_path)
+    held.limit_response = limit
     clock = HeldClock(held, monkeypatch)
     seed_notification(held)
     app = TUIApp(
@@ -665,6 +676,77 @@ async def test_account_switch_releases_gated_notification_in_tui(
         assert _delivered(store) == 1
         await settle()
         assert len(held.requests) == 2
+    finally:
+        await _close_held_app(app, held)
+
+
+@pytest.mark.asyncio
+async def test_rate_limited_notification_wake_reports_held_without_retry_timer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    held, clock, app = await _held_app(tmp_path, monkeypatch, _rate_limited)
+    timers, _captured = _capture_notification_timers(monkeypatch)
+    try:
+        await _held_report_first(app, clock)
+        output = app.console.file.getvalue()
+        assert "notification waits for the account: codex:first is rate-limited; retry after" in output
+        assert len(held.requests) == 1
+        assert timers == [], "a rate-limited notification must not start the history retry timer"
+        # test-contract: seam notification wake has no public completion future
+        app._submissions.wake()
+        await settle()
+        assert len(held.requests) == 1
+        assert app.console.file.getvalue().count("notification waits for the account") == 1
+    finally:
+        await _close_held_app(app, held)
+
+
+@pytest.mark.asyncio
+async def test_user_prompt_runs_while_rate_limited_notification_gated(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    held, clock, app = await _held_app(tmp_path, monkeypatch, _rate_limited)
+    try:
+        await _held_report_first(app, clock)
+        app._submit_input("user text while held")
+        await held.request_number(2)
+        assert b"user text while held" in held.requests[1].content
+        await await_or_fail(clock.entered.wait(), timeout=10, what="user turn hold")
+        await _rendered(app, "rate-limited until")
+    finally:
+        await _close_held_app(app, held)
+
+
+@pytest.mark.asyncio
+async def test_tui_restart_on_held_account_releases_after_reset_without_wake(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    held = await asyncio.to_thread(_Held, tmp_path)
+    clock = HeldClock(held, monkeypatch)
+    now = datetime.now(UTC)
+    snapshot = SubscriptionLimit(held.first, datetime.fromtimestamp(RESETS_AT, UTC), 10_080).usage_state(now).snapshot
+    assert snapshot is not None
+    await asyncio.to_thread(record_usage_snapshot, held.context.store, held.first, snapshot, now)
+    # a restart loads the persisted pin and its provider rejection; no child or task is recovered
+    metadata = copy.copy(held.context.metadata)
+    metadata.selected_accounts = {"codex": str(held.first)}
+    held.context = SessionAccountContext.load(held.context.home, held.context.manager, metadata)
+    held.loop.account_context = held.context
+    seed_notification(held)
+    app = TUIApp(held.loop, provider="codex", model="offline",
+                 console=Console(file=StringIO(), force_terminal=False, width=200))
+    try:
+        await await_or_fail(app.loop.activate(), timeout=10, what="activate restored session")
+        await settle()
+        assert held.requests == [], "a restart on a held account must not send the notification"
+        clock.reset()
+        await held.request_number(1)
+        await _rendered(app, "hello")
+        store = held.opened.store
+        await _until(lambda: store.agent_notifications() == [], "notification delivered")
+        assert _delivered(store) == 1
+        await settle()
+        assert len(held.requests) == 1
     finally:
         await _close_held_app(app, held)
 

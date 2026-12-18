@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import re
 import time
 from datetime import UTC, datetime, timedelta
@@ -18,6 +19,7 @@ from tests.test_accounts import _codex_hello_sse
 from tests.test_accounts_exhaustion import _account_context, _codex_token
 from tests.test_rate_limit_hold import _collect, _serve_mapping
 from zeta.accounts import AccountUsage
+from zeta.accounts.session import SessionAccountContext
 from zeta.accounts.usage import UsageSnapshot, UsageWindow
 from zeta.oauth import OAuthTokens
 from zeta.protocol.types import MessageOrigin, StreamEventType
@@ -52,8 +54,21 @@ def _usage_limit_reached(request: httpx.Request) -> httpx.Response:
     )
 
 
+RATE_RETRY_AFTER = 600
+
+
+def _rate_limited(request: httpx.Request) -> httpx.Response:
+    # an ordinary rate limit: a long Retry-After, not a subscription exhaustion
+    return httpx.Response(
+        429,
+        headers={"retry-after": str(RATE_RETRY_AFTER)},
+        json={"error": {"type": "rate_limit_exceeded", "message": "Rate limit reached"}},
+        request=request,
+    )
+
+
 class _Held:
-    """Two codex accounts, the first at its subscription limit until RESETS_AT."""
+    """Two codex accounts; the first answers ``limit_response`` (a subscription limit until RESETS_AT)."""
 
     def __init__(self, tmp_path: Path) -> None:
         self.context, self.opened, self.first, self.second = _account_context(tmp_path)
@@ -74,6 +89,7 @@ class _Held:
         self.requests: list[httpx.Request] = []
         self.arrived: dict[int, asyncio.Event] = {}
         self.limited = True
+        self.limit_response = _usage_limit_reached
         self.waits: list[float] = []
         self.client = httpx.AsyncClient(transport=httpx.MockTransport(self._handle))
         self.backends = {
@@ -99,7 +115,7 @@ class _Held:
         self.requests.append(request)
         self.arrived.setdefault(len(self.requests), asyncio.Event()).set()
         if self.limited and request.headers["authorization"] == f"Bearer {_codex_token('first')}":
-            return _usage_limit_reached(request)
+            return self.limit_response(request)
         return httpx.Response(
             200,
             headers={"content-type": "text/event-stream"},
@@ -371,6 +387,72 @@ async def test_success_on_held_account_releases_gate_before_reset(
         assert any(event.type is StreamEventType.MESSAGE_END for event in events)
         seed_notification(held, "child-2")
         assert held.loop.schedule_notification_turn() is True, "a success on the account releases the gate"
+    finally:
+        if turn is not None:
+            await cancel(turn)
+        await held.close()
+
+
+@pytest.mark.asyncio
+async def test_root_wake_ends_on_rate_limit_and_arms_release_at_retry_after(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    held = await asyncio.to_thread(_Held, tmp_path)
+    held.limit_response = _rate_limited
+    clock = HeldClock(held, monkeypatch)
+    woke = asyncio.Event()
+    wakes = 0
+
+    def wake() -> None:
+        nonlocal wakes
+        wakes += 1
+        woke.set()
+
+    turn: asyncio.Future[object] | None = None
+    try:
+        seed_notification(held)
+        assert held.loop.notification_system_message() is not None
+        held.loop.set_background_wake_callback(wake)
+        turn = asyncio.ensure_future(_collect(held.loop.run_notification_turn()))
+        assert await first_of(turn, clock.entered) == "end", "a root wake must end on a long rate limit, not hold"
+        errors = [event.error for event in turn.result() if event.type is StreamEventType.ERROR]
+        assert [error.status_code for error in errors] == [429]
+        assert errors[0].provider_error is True
+        assert re.fullmatch(r"codex:first is rate-limited; retry after (\w{3} \d\d )?\d\d:\d\d", errors[0].message)
+        assert not any(event.type is StreamEventType.ACCOUNT_LIMIT for event in turn.result())
+        await settle()
+        assert wakes == 0, "nothing may wake the notification before the Retry-After"
+        clock.offset = timedelta(seconds=RATE_RETRY_AFTER + 60)
+        held.limited = False
+        await await_or_fail(woke.wait(), timeout=10, what="release wake")
+        await settle()
+        assert wakes == 1
+        assert held.loop.schedule_notification_turn() is True
+        assert len(held.requests) == 1
+    finally:
+        if turn is not None:
+            await cancel(turn)
+        await held.close()
+
+
+@pytest.mark.asyncio
+async def test_unrecordable_rate_limited_wake_holds_in_turn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    held = await asyncio.to_thread(_Held, tmp_path)
+    held.limit_response = _rate_limited
+    clock = HeldClock(held, monkeypatch)
+    # a session with no account pin: the gate could not hold this account
+    metadata = copy.copy(held.context.metadata)
+    metadata.selected_accounts = {}
+    held.loop.account_context = SessionAccountContext.load(held.context.home, held.context.manager, metadata)
+    turn: asyncio.Future[object] | None = None
+    try:
+        seed_notification(held)
+        assert held.loop.notification_system_message() is not None
+        turn = asyncio.ensure_future(_collect(held.loop.run_notification_turn()))
+        assert await first_of(turn, clock.entered) == "hold", "a rate limit the gate cannot hold keeps the in-turn hold"
+        assert len(held.requests) == 1
     finally:
         if turn is not None:
             await cancel(turn)
