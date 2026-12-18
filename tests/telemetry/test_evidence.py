@@ -469,9 +469,15 @@ def test_indexed_items_page_with_an_owner_bound_cursor(tmp_path):
 
 def _content(env, operation_id, relation, series_id, **params):
     assert drain_capture(hang_guard())
-    chunk = TelemetryEvidenceReader(env.home).content(
-        {"session_id": SESSION, "operation_id": operation_id, "relation": relation, "series_id": series_id, **params},
-        lambda _: True)
+    try:
+        chunk = TelemetryEvidenceReader(env.home).content(
+            {"session_id": SESSION, "operation_id": operation_id, "relation": relation, "series_id": series_id,
+             **params},
+            lambda _: True)
+    except (EvidenceNotFound, InvalidParams) as refusal:
+        # T12 (errors): a refusal carries no content digest or address in its message or its fields either.
+        assert not _DIGEST.search(json.dumps([str(refusal), refusal.args, vars(refusal)], default=str)), refusal
+        raise
     # T12 (content part): no field but the canonical text is or contains a content digest or address.
     assert not _DIGEST.search(json.dumps({key: value for key, value in chunk.items() if key != "text"})), chunk
     return chunk
@@ -604,9 +610,8 @@ def test_content_authorization_refuses_every_unlisted_reference(tmp_path, monkey
                 operation, relation, series_id)
         for bad in ({"limit": 1023}, {"limit": 262_145}, {"unit": -1}, {"offset": True}, {"unknown": 1},
                     {"series_id": "not an id"}, {"relation": "body"}):
-            params = {"session_id": SESSION, "operation_id": stored, "relation": "request", "series_id": attempt, **bad}
             with pytest.raises(InvalidParams):
-                TelemetryEvidenceReader(env.home).content(params, lambda _: True)
+                _content(env, stored, **{"relation": "request", "series_id": attempt, **bad})
 
         # Deleted between the owner read and the end of the read: no text.
         real_slice = content.read_v2_slice

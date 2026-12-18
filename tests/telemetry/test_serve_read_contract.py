@@ -25,6 +25,7 @@ from tests.support.owned import await_or_fail
 from tests.support.serve_close import close_serve
 from tests.support.serve_contract import ServeClient
 from tests.support.sockets import short_socket_path
+from tests.telemetry.test_evidence import _DIGEST
 from tests.telemetry.test_rollups_retention import _old_database
 from zeta.server import ZetaServer
 from zeta.server import protocol as protocol_module
@@ -905,6 +906,15 @@ async def test_telemetry_port_gate_lists_every_v1_method(tmp_path: Path) -> None
 EVIDENCE_FEATURES = ["telemetry_read_v1", "telemetry_content_v1", "session_cwd", "multi_controller", "resume_attach"]
 
 
+class _ScanningClient(ServeClient):
+    """T12 (errors): no error reply carries a content digest or a ``v2:`` address in its message or data."""
+
+    async def request(self, request_id: str, method: str, params: dict[str, object] | None = None) -> dict[str, Any]:
+        reply = await super().request(request_id, method, params)
+        assert not _DIGEST.search(json.dumps(reply.get("error"))), reply
+        return reply
+
+
 def _seed_tool_operation(home: Path, session: str, operation: str, activity: str = DETAIL_ACTIVITY) -> None:
     """One open tool operation; until its native activity series is stored it is ``pending``, not loss."""
     path = home / "telemetry" / "telemetry.sqlite3"
@@ -965,7 +975,7 @@ async def test_operation_evidence_contract_and_visibility(tmp_path: Path, monkey
     async def connect_client(features: list[str], **role: str) -> tuple[ServeClient, dict[str, Any]]:
         reader_stream, writer = await asyncio.open_unix_connection(str(harness.server.socket_path), limit=2 * 1024 * 1024)
         harness.writers.append(writer)
-        client = ServeClient(reader_stream, writer)
+        client = _ScanningClient(reader_stream, writer)
         hello = await client.request("hello", "hello", {"protocol_version": "1.2", "features": features, **role})
         assert "result" in hello, hello
         return client, hello["result"]
@@ -1084,7 +1094,7 @@ async def test_content_slices_fit_the_frame_and_page_to_the_end(tmp_path: Path) 
         await harness.server.start()
         reader_stream, writer = await asyncio.open_unix_connection(str(harness.server.socket_path), limit=2 * 1024 * 1024)
         harness.writers.append(writer)
-        client = ServeClient(reader_stream, writer)
+        client = _ScanningClient(reader_stream, writer)
         assert "result" in await client.request("hello", "hello", {"protocol_version": "1.2", "features": EVIDENCE_FEATURES})
 
         page = (await client.request("e", "telemetry_operation_evidence", {"session_id": session, "operation_id": operation}))

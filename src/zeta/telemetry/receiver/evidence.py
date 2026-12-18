@@ -277,24 +277,9 @@ def _content(db: sqlite3.Connection, owner: SessionOwner, query: ContentQuery, f
         query.relation, query.series_id, series.row, None, series.accepted, "missing", False)
     if item is None or item["state"] == "kind_conflict" or query.unit >= item["units"]:
         raise EvidenceNotFound(query.operation_id, query.relation, query.series_id)
-    if query.relation == "request":  # one unit: the request body
-        blob = db.execute(_REQUEST_BLOB_SQL, (*key, query.series_id)).fetchone()
-    else:
-        blob = db.execute(_UNIT_BLOB_SQL, (*key, query.series_id, query.unit)).fetchone()
-    if blob is None or blob["hash"] is None:  # the batch or its blob row is gone
-        return _chunk(query, "live", item["units"], "missing")
-    total = blob["uncompressed_bytes"]
-    if query.offset > total:
-        raise InvalidParams("content offset is past the end of the unit")
-    try:
-        if blob["codec"] != "zlib" or blob["representation_version"] != 2:
-            raise ValueError("not a canonical v2 blob")
-        # One byte past the limit shows whether the cut falls inside a character.
-        window = content.read_v2_slice(db, blob["hash"], total, blob["compressed_bytes"], query.offset, query.limit + 1)
-    except content._MissingBlobPayload:
-        return _chunk(query, "live", item["units"], "missing")
-    except (ValueError, zlib.error):  # hash, size, or framing: never served
-        return _chunk(query, "live", item["units"], "corrupt")
+    state, total, window = _unit_window(db, key, query)
+    if state != "available":
+        return _chunk(query, "live", item["units"], state)
     if window and window[0] & 0xC0 == 0x80:
         raise InvalidParams("content offset is inside a character")
     end = len(window) if len(window) <= query.limit else _char_boundary(window, query.limit)
@@ -307,6 +292,33 @@ def _content(db: sqlite3.Connection, owner: SessionOwner, query: ContentQuery, f
     if not fits(result):
         raise TooLarge("one content slice does not fit the frame")
     return result
+
+
+def _unit_window(db: sqlite3.Connection, key: tuple[str, str], query: ContentQuery) -> tuple[str, int, bytes]:
+    """The verified window of one authorized unit, read one byte past ``limit``, as ``(state, total, window)``.
+
+    The blob key stays inside this function. ``state`` is ``missing`` or ``corrupt`` with an empty window
+    when nothing can be served; an offset past the end of a present unit is ``InvalidParams``.
+    """
+    if query.relation == "request":  # one unit: the request body
+        blob = db.execute(_REQUEST_BLOB_SQL, (*key, query.series_id)).fetchone()
+    else:
+        blob = db.execute(_UNIT_BLOB_SQL, (*key, query.series_id, query.unit)).fetchone()
+    if blob is None or blob["hash"] is None:  # the batch or its blob row is gone
+        return "missing", 0, b""
+    total = blob["uncompressed_bytes"]
+    if query.offset > total:
+        raise InvalidParams("content offset is past the end of the unit")
+    try:
+        if blob["codec"] != "zlib" or blob["representation_version"] != 2:
+            raise ValueError("not a canonical v2 blob")
+        # One byte past the limit shows whether the cut falls inside a character.
+        window = content.read_v2_slice(db, blob["hash"], total, blob["compressed_bytes"], query.offset, query.limit + 1)
+    except content._MissingBlobPayload:
+        return "missing", total, b""
+    except (ValueError, zlib.error):  # hash, size, or framing: never served
+        return "corrupt", total, b""
+    return "available", total, window
 
 
 def _char_boundary(window: bytes, end: int) -> int:
