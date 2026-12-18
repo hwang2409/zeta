@@ -20,7 +20,7 @@ from tests.telemetry.test_capture_v2 import (
 from zeta.protocol.types import ToolCall
 from zeta.skills import SkillCatalog
 from zeta.telemetry import effects as e
-from zeta.telemetry.attempt_output import _WRITER
+from zeta.telemetry.attempt_output import _WRITER, drain_capture
 from zeta.telemetry.capture_client import (
     FrameType,
     SeriesJoin,
@@ -141,7 +141,10 @@ def test_effect_noops_and_invalid_transitions(tmp_path):
                 begin_current_effect(spec).finish(e.FileSuccess("success", "durable"))
             with _hold_output_slots(env, "active"):
                 begin_current_effect(FILE).finish(e.FileSuccess("success", "durable"))
-            assert not any(group.startswith("effect_") for group in series(env))
+            # Invalid specs open nothing; the effect refused at the active limit leaves a receipt.
+            assert drain_capture(hang_guard())  # The receipt goes on the receipt lane, not the writer.
+            [refused] = [result for group, result in series(env).items() if group.startswith("effect_")]
+            assert refused == ("unavailable", "output_active_limit")
             for facts in ((e.NetworkBodyObserved(1, 1),),
                           (e.NetworkResponseObserved(200, False), e.NetworkResponseObserved(200, False)),
                           (e.NetworkResponseObserved(True, False),)):
@@ -1210,8 +1213,6 @@ async def test_cross_module_store_transcript_parity_and_cardinality(tmp_path, mo
 
 def _tool_joins(env):
     """Each stored tool operation's link facts, and every stored series projection."""
-    from zeta.telemetry.attempt_output import drain_capture
-
     assert drain_capture(hang_guard())
     with closing(sqlite3.connect(database_path(env.home))) as database:
         links: dict[str, dict[str, list[str]]] = {}
