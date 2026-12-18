@@ -24,9 +24,11 @@ JSONL event schema (``--format json``), one JSON object per line:
 - ``{"type": "retry", "text": <str>, "retry": <int>, "delay": <float>,
      "kind"?: "provider_retry"|"provider_rate_limit_hold", "attempt"?: <int>,
      "reason"?: <str>, "retry_after"?: <float>, "until"?: <float>,
-     "provider"?: <str>,
+     "reset_known"?: <bool>, "provider"?: <str>,
      "is_stall"?: <bool>}`` — emitted for provider retries. Turn-level retries
   include ``kind``, ``attempt``, and ``reason``; stall retries use ``is_stall``.
+  A subscription-limit hold has ``reset_known``; when it is false the provider
+  gave no reset time and ``until`` is only the next check.
   In text mode the same text is written to stderr instead. Text mode streams
   assistant deltas to stdout. If a retry resets text already printed there, it
   writes ``[assistant response restarted]`` on its own line before the retried

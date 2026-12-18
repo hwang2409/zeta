@@ -193,13 +193,16 @@ async def subscription_limit_failure(
     error = replace(
         provider_error,
         code="subscription_limit",
-        message=(
-            f"{limit_data['account']} reached its subscription limit; "
-            f"resets {limit_data['reset_local']}"
-        ),
+        message=f"{limit_data['account']} reached its subscription limit; {_limit_reset_text(limit_data)}",
     )
     return error, event
 
+
+def _limit_reset_text(limit_data: dict[str, object]) -> str:
+    if limit_data.get("reset_known") is not False:
+        return f"resets {limit_data['reset_local']}"
+    detail = limit_data.get("detail")
+    return "the provider gave no reset time" + (f" ({detail})" if detail else "")
 
 
 def rate_limit_failure(

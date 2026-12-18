@@ -1180,6 +1180,8 @@ class CompletionRun(AsyncIterator[StreamEvent]):
             if limit is not None:
                 data["until"] = limit.hold_until.timestamp()
                 data["account"] = str(limit.account)
+                # false: the provider gave no reset, so `until` is only the next check
+                data["reset_known"] = limit.resets_at is not None
                 data["text"] = f"{limit.account} {rate_limit_hold_text(data, pinned=pinned)}"
                 if limit.detail:
                     data["text"] += f" ({limit.detail})"
