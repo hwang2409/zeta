@@ -48,6 +48,33 @@ def _recorded(name: str) -> tuple[int, dict[str, str], bytes]:
 
 RATE_LIMIT_429 = _recorded("anthropic_messages_429_rate_limit_error.json")
 EXTRA_USAGE_400 = _recorded("anthropic_messages_400_extra_usage.json")
+OUT_OF_EXTRA_USAGE_400 = _recorded("anthropic_messages_400_out_of_extra_usage.json")
+OUT_OF_EXTRA_USAGE = (
+    "You're out of extra usage. Add more at claude.ai/settings/usage and keep going."
+)
+
+
+def _unified_429(claim: str, reset_in: float) -> tuple[int, dict[str, str], bytes]:
+    """A spent plan window: no Retry-After, only the unified limiter headers.
+
+    No real 5-hour or per-model 429 was recorded, so these cases use only the
+    header names and values of the Claude Code client, never guessed body text.
+    """
+
+    status, _headers, body = RATE_LIMIT_429
+    return status, {
+        "anthropic-ratelimit-unified-status": "rejected",
+        "anthropic-ratelimit-unified-reset": str(int(time.time() + reset_in)),
+        "anthropic-ratelimit-unified-representative-claim": claim,
+    }, body
+
+
+# (claim, reset_in) pairs: the reset is computed when a test runs, never at import,
+# so no case depends on the time since collection. The opus reset is under five
+# hours, so only the claim, not the remaining time, can give the seven-day window.
+FIVE_HOUR = ("five_hour", 2 * 3600)
+OPUS_WEEK = ("seven_day_opus", 20 * 60)
+SONNET_WEEK = ("seven_day_sonnet", 3 * 24 * 3600)
 
 
 def _error(recorded: tuple[int, dict[str, str], bytes]):
@@ -76,6 +103,76 @@ def test_recorded_extra_usage_400_is_account_exhaustion() -> None:
     assert limit.detail == EXTRA_USAGE
 
 
+def test_recorded_out_of_extra_usage_400_is_account_exhaustion() -> None:
+    before = datetime.now(UTC)
+    limit = classify_subscription_limit(
+        "anthropic", ACCOUNT, _error(OUT_OF_EXTRA_USAGE_400)
+    )
+    assert limit is not None, "the out-of-extra-usage 400 is an exhausted account"
+    assert before + timedelta(seconds=300) <= limit.resets_at
+    assert limit.resets_at <= datetime.now(UTC) + timedelta(seconds=300)
+    assert limit.detail == OUT_OF_EXTRA_USAGE
+
+
+def test_extra_usage_400_takes_the_limiter_overage_reset() -> None:
+    status, _headers, body = OUT_OF_EXTRA_USAGE_400
+    reset = int(time.time()) + 3 * 24 * 3600
+    error = http_error(
+        status, body, {"Anthropic-Ratelimit-Unified-Overage-Reset": str(reset)}
+    )
+    limit = classify_subscription_limit("anthropic", ACCOUNT, error)
+    assert limit is not None
+    assert limit.resets_at == datetime.fromtimestamp(reset, UTC)
+
+
+@pytest.mark.parametrize(
+    ("unified", "window"),
+    [(FIVE_HOUR, 300), (OPUS_WEEK, 10_080), (SONNET_WEEK, 10_080)],
+    ids=["five-hour", "opus-week", "sonnet-week"],
+)
+def test_rejected_unified_429_is_account_exhaustion(
+    unified: tuple[str, float], window: int
+) -> None:
+    recorded = _unified_429(*unified)
+    limit = classify_subscription_limit("anthropic", ACCOUNT, _error(recorded))
+    assert limit is not None, "a rejected unified limiter 429 is a spent plan window"
+    reset = int(recorded[1]["anthropic-ratelimit-unified-reset"])
+    assert limit.resets_at == datetime.fromtimestamp(reset, UTC)
+    assert limit.window_minutes == window
+
+
+@pytest.mark.parametrize("state", ["allowed", "allowed_warning"])
+def test_plain_rate_limit_429_is_not_exhaustion(state: str) -> None:
+    # an ordinary rate limit: short Retry-After, and the plan limiter still allows
+    status, _headers, body = RATE_LIMIT_429
+    error = http_error(status, body, {
+        "retry-after": "5",
+        "anthropic-ratelimit-unified-status": state,
+        "anthropic-ratelimit-unified-reset": str(int(time.time()) + 3600),
+        "anthropic-ratelimit-unified-representative-claim": "five_hour",
+    }, account=ACCOUNT)
+    assert getattr(error, "subscription_limit", None) is None
+    budget = CompletionRetryBudget()
+    budget.start_attempt("completion", 0.0)
+    plan = budget.plan(error, 0.0)
+    assert plan is not None and plan.subscription_limit is None
+    assert plan.delay == 5.0
+
+
+def test_rejected_unified_429_with_past_reset_is_an_ordinary_retry() -> None:
+    # a reset already past names no spent window: the short Retry-After rule decides
+    status, headers, body = _unified_429("five_hour", -60)
+    error = http_error(status, body, {**headers, "retry-after": "5"}, account=ACCOUNT)
+    assert getattr(error, "subscription_limit", None) is None
+    assert classify_subscription_limit("anthropic", ACCOUNT, error) is None
+    budget = CompletionRetryBudget()
+    budget.start_attempt("completion", 0.0)
+    plan = budget.plan(error, 0.0)
+    assert plan is not None and not plan.is_rate_limit_hold
+    assert plan.subscription_limit is None
+    assert plan.delay == 5.0
+
+
 def test_short_retry_after_429_still_retries_inside_budget() -> None:
     status, _headers, body = RATE_LIMIT_429
     error = http_error(status, body, {"retry-after": "5"})
@@ -101,13 +198,21 @@ def test_absurd_retry_after_is_no_value(value: str) -> None:
     assert getattr(error, "subscription_limit", None) is None
 
 
-def test_other_anthropic_400_is_not_exhaustion() -> None:
+@pytest.mark.parametrize(
+    "message",
+    [
+        "bad",
+        "max_tokens: 64001 > 64000, which is the maximum allowed",
+        "Your usage of tools is invalid: tool_use ids must be unique",
+    ],
+)
+def test_other_anthropic_400_is_not_exhaustion(message: str) -> None:
     body = json.dumps(
-        {"type": "error", "error": {"type": "invalid_request_error", "message": "bad"}}
+        {"type": "error", "error": {"type": "invalid_request_error", "message": message}}
     ).encode()
-    assert (
-        classify_subscription_limit("anthropic", ACCOUNT, http_error(400, body)) is None
-    )
+    error = http_error(400, body, account=ACCOUNT)
+    assert getattr(error, "subscription_limit", None) is None
+    assert classify_subscription_limit("anthropic", ACCOUNT, error) is None
 
 
 def test_codex_classifier_ignores_anthropic_shapes() -> None:
@@ -224,13 +329,37 @@ class _Held:
                 + r"\)$"
             ),
         ),
+        (
+            OUT_OF_EXTRA_USAGE_400,
+            (
+                r"^anthropic:first subscription limit until (\w{3} \d\d )?\d\d:\d\d; "
+                r"switch account or log in to resume \("
+                + re.escape(OUT_OF_EXTRA_USAGE)
+                + r"\)$"
+            ),
+        ),
+        *(
+            (
+                recorded,
+                (
+                    r"^anthropic:first subscription limit until (\w{3} \d\d )?\d\d:\d\d; "
+                    r"switch account or log in to resume$"
+                ),
+            )
+            for recorded in (FIVE_HOUR, OPUS_WEEK, SONNET_WEEK)
+        ),
     ],
-    ids=["429-retry-after", "400-extra-usage"],
+    ids=["429-retry-after", "400-extra-usage", "400-out-of-extra-usage",
+         "429-five-hour", "429-opus-week", "429-sonnet-week"],
 )
 @pytest.mark.asyncio
 async def test_recorded_exhaustion_holds_turn_with_plain_message(
-    tmp_path: Path, recorded: tuple[int, dict[str, str], bytes], text: str
+    tmp_path: Path,
+    recorded: tuple[int, dict[str, str], bytes] | tuple[str, float],
+    text: str,
 ) -> None:
+    if isinstance(recorded[0], str):  # a (claim, reset_in) pair, built now
+        recorded = _unified_429(*recorded)
     held = await asyncio.to_thread(_Held, tmp_path, recorded)
     events = await held.run()
 
@@ -251,6 +380,18 @@ async def test_recorded_exhaustion_holds_turn_with_plain_message(
     assert render_event(suggestion).plain.startswith(
         "account limit · anthropic:first · resets "
     )
+    unified_reset = recorded[1].get("anthropic-ratelimit-unified-reset")
+    if unified_reset is not None:
+        # the limiter's own reset is the best known reset, not a guessed window
+        assert suggestion.data["resets_at"] == datetime.fromtimestamp(
+            int(unified_reset), UTC
+        ).isoformat().replace("+00:00", "Z")
+    # serve maps the same event to the client unchanged (test_child_hold_wake imports this module)
+    from tests.test_child_hold_wake import _serve_frames
+
+    assert await _serve_frames(suggestion) == [
+        ("account_limit", {"data": suggestion.data})
+    ]
     # the hold record makes status and recovery treat the account as out of usage
     state = read_usage(held.context.store, held.first, now=datetime.now(UTC))
     assert state.known_exhausted(datetime.now(UTC))
@@ -290,4 +431,41 @@ async def test_short_limit_holds_exactly_retry_after_and_never_switches_by_itsel
         "Bearer token-first",
     ]
     assert held.loop.backend is held.backends[held.first]
+    assert any(event.delta == "hello" for event in events)
+
+
+@pytest.mark.asyncio
+async def test_extra_usage_hold_probes_for_a_top_up_before_the_overage_reset(
+    tmp_path: Path,
+) -> None:
+    status, _headers, body = OUT_OF_EXTRA_USAGE_400
+    reset = int(time.time()) + 3 * 24 * 3600
+    recorded = (status, {"anthropic-ratelimit-unified-overage-reset": str(reset)}, body)
+    held = await asyncio.to_thread(_Held, tmp_path, recorded)
+    held.exhausted_once = True
+    before = time.time()
+    events = await held.run(user_switches=False)
+    after = time.time()
+
+    # the account_limit event and the usage record keep the limiter's overage reset
+    suggestion = next(
+        event for event in events if event.type is StreamEventType.ACCOUNT_LIMIT
+    )
+    assert suggestion.data["resets_at"] == datetime.fromtimestamp(
+        reset, UTC
+    ).isoformat().replace("+00:00", "Z")
+    state = read_usage(held.context.store, held.first, now=datetime.now(UTC))
+    assert state.snapshot is not None
+    assert [w.resets_at for w in state.snapshot.windows] == [
+        datetime.fromtimestamp(reset, UTC)
+    ]
+    # the hold wakes at the bounded probe, so a top-up resumes without a re-login
+    hold = next(event for event in events if event.type is StreamEventType.RETRY)
+    assert before + 300 <= hold.data["until"] <= after + 300
+    assert 299 <= hold.data["delay"] <= 300
+    assert sum(held.waits) == pytest.approx(hold.data["delay"])
+    assert [request.headers["authorization"] for request in held.requests] == [
+        "Bearer token-first",
+        "Bearer token-first",
+    ]
     assert any(event.delta == "hello" for event in events)

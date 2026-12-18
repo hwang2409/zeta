@@ -15,6 +15,7 @@ import weakref
 from collections import OrderedDict
 from collections.abc import Callable
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -144,7 +145,11 @@ def test_stream_invalidation_does_not_add_an_idle_trailing_paint(
     loop.call_later.side_effect = lambda _delay, callback: (
         callbacks.append(callback) or Mock()
     )
-    monkeypatch.setattr(composer_module.asyncio, "get_running_loop", lambda: loop)
+    monkeypatch.setattr(
+        composer_module,
+        "asyncio",
+        SimpleNamespace(**{**vars(asyncio), "get_running_loop": lambda: loop}),
+    )
     app, transcript = _streaming_app()
     frames: list[str] = []
     app._invalidate_prompt = lambda: frames.append(
@@ -182,7 +187,11 @@ def test_background_repaint_coalescing_keeps_trailing_and_immediate_paths(
     store = ConversationStore(tmp_path / "sessions")
     request.addfinalizer(store.close)
     app._agent_navigation = AgentNavigation(store)
-    monkeypatch.setattr(composer_module.asyncio, "get_running_loop", lambda: loop)
+    monkeypatch.setattr(
+        composer_module,
+        "asyncio",
+        SimpleNamespace(**{**vars(asyncio), "get_running_loop": lambda: loop}),
+    )
     app._fork_controller = None
     paints: list[str] = []
     app._invalidate_prompt = lambda: paints.append(
