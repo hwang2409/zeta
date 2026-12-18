@@ -3,6 +3,7 @@
 import asyncio
 import errno
 import hashlib
+import json
 import os
 import threading
 import time
@@ -18,6 +19,7 @@ from zeta.session_incarnation import (
     create_incarnation,
     current_owner,
 )
+from zeta.telemetry.lexical import REDACTED_SECRET
 from zeta.telemetry.receiver import content, reader, store
 from zeta.telemetry.receiver.paths import database_path
 from zeta.telemetry.redaction import ContentInvalidError, canonicalize
@@ -63,6 +65,49 @@ def test_nested_sensitive_pairs_redact_before_hashing(label):
     assert redacted == canonicalize(shape("fixture-secret-two"))
     assert redacted == canonicalize(shape("[secret omitted]"))
     assert b'["a",["accept","application/json"]],["a",[8,3]]' in redacted.data
+
+
+def _plain(node):
+    if isinstance(node, list) and node[:1] == ["o"]:
+        return {key: _plain(value) for _, key, value in node[1]}
+    if isinstance(node, list) and node[:1] == ["a"]:
+        return [_plain(item) for item in node[1]]
+    return node
+
+
+def test_usage_token_counts_survive_while_credentials_stay_redacted():
+    anthropic_usage = {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {
+        "input_tokens": 1204, "output_tokens": 345, "cache_read_input_tokens": 9000,
+        "cache_creation_input_tokens": 512,
+        "cache_creation": {"ephemeral_5m_input_tokens": 512, "ephemeral_1h_input_tokens": 0},
+        "server_tool_use": {"web_search_requests": 0}, "service_tier": "standard",
+    }}
+    codex_usage = {"type": "response.completed", "response": {"id": "resp_1", "usage": {
+        "input_tokens": 2048, "input_tokens_details": {"cached_tokens": 1024},
+        "output_tokens": 77, "output_tokens_details": {"reasoning_tokens": 64}, "total_tokens": 2125,
+    }}}
+    chat_usage = {"usage": {
+        "prompt_tokens": 19, "completion_tokens": 10, "total_tokens": 29,
+        "prompt_tokens_details": {"cached_tokens": 0, "audio_tokens": 0},
+        "completion_tokens_details": {"reasoning_tokens": 0, "audio_tokens": 0,
+                                      "accepted_prediction_tokens": 0, "rejected_prediction_tokens": 0},
+    }}
+    for usage in (anthropic_usage, codex_usage, chat_usage):
+        assert _plain(json.loads(canonicalize(usage).data)) == usage
+
+    secret = "sk-ant-api03-" + "Q" * 40
+    credential_keys = ["api_key", "apikey", "authorization", "access_token", "refresh_token", "id_token",
+                       "auth_token", "session_token", "bearer", "token", "x-api-key", "secret", "password"]
+    for key in credential_keys:
+        pairs = json.loads(canonicalize({key: secret, "safe": 1}).data)
+        assert pairs == ["o", [[0, REDACTED_SECRET, REDACTED_SECRET], [1, "safe", 1]]], key
+    for value in (secret, [secret], {"note": secret}, True):
+        for key in ("input_tokens", "total_tokens", "cached_tokens"):
+            result = canonicalize({"usage": {key: value}})
+            assert secret.encode() not in result.data, (key, value)
+            assert _plain(json.loads(result.data)) == {"usage": {key: REDACTED_SECRET}}, (key, value)
+    assert _plain(json.loads(canonicalize({"prompt_tokens_details": secret}).data)) == {
+        "prompt_tokens_details": REDACTED_SECRET}
 
 
 def _owner(home, name):

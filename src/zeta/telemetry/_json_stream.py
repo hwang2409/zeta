@@ -16,8 +16,10 @@ from .encrypted_stage import (
 )
 from .lexical import (
     REDACTED_SECRET,
+    KeyDecision,
     LexicalDecision,
     LexicalSuppressor,
+    ObjectKeyMatcher,
     SensitiveNameMatcher,
 )
 from .metadata import (
@@ -132,6 +134,7 @@ _F_FIRST_CLI_INLINE = 1 << 8
 _F_HIDE_NEXT = 1 << 9
 _F_DEFERRED_VAL = 1 << 10
 _F_ELEM1_CLI_INLINE = 1 << 11
+_F_CUR_USAGE = 1 << 12
 
 
 class _FrameStack:
@@ -450,7 +453,7 @@ class _StreamingJsonParser:
         self._str_high_surrogate = 0
 
         self._str_lex = LexicalSuppressor()
-        self._str_key_sens = SensitiveNameMatcher()
+        self._str_key_sens = ObjectKeyMatcher()
         self._str_key_exact = _ExactLabelTracker()
         self._key_writer: KeyWriter | None = None
         self._str_label_sens = SensitiveNameMatcher()
@@ -480,7 +483,7 @@ class _StreamingJsonParser:
         else:
             self._stage.commit_safe(tx, json_escape=json_escape, target=self._target)
 
-    def _next_value_location(self, *, is_string: bool) -> tuple[int, int, int, bool]:
+    def _next_value_location(self, first: str) -> tuple[int, int, int, bool]:
         """Return ``(path_id, parent_path_id, step, is_suppressed)`` for the next JSON value."""
         top = self._stack.top()
         if top is None:
@@ -489,7 +492,10 @@ class _StreamingJsonParser:
         pid = self._path_alloc.alloc()
         if top.kind == _OBJ_KIND:
             sup = bool(top.flags & (_F_SUPPRESSED | _F_CUR_KEY_SENS))
-            if not sup and (top.flags & _F_CUR_VALUE):
+            if not sup and (top.flags & _F_CUR_USAGE) and not self._str_key_sens.value_admitted(first):
+                sup = True
+                self._tape.emit(RecordKind.REDACT_NODE, StructuralReason.SENSITIVE_KEY, pid, top.path_id, step)
+            elif not sup and (top.flags & _F_CUR_VALUE):
                 if top.flags & _F_NAMED_SECRET:
                     sup = True
                     self._tape.emit(RecordKind.REDACT_NODE, StructuralReason.NAMED_VALUE, pid, top.path_id, step)
@@ -505,7 +511,7 @@ class _StreamingJsonParser:
         if not sup:
             if step == 0:
                 top.elem0_path = pid
-                if is_string and self._stage is not None:
+                if first == '"' and self._stage is not None:
                     top.tx_elem0 = self._stage.begin_scalar()
                     self._target = top.tx_elem0
             elif step == 1:
@@ -535,7 +541,7 @@ class _StreamingJsonParser:
         if ch not in ('{', '[', '"', '-', 't', 'f', 'n') and ch not in _DIGITS:
             raise ContentInvalidError("invalid JSON token")
 
-        pid, parent_pid, step, sup = self._next_value_location(is_string=(ch == '"'))
+        pid, parent_pid, step, sup = self._next_value_location(ch)
         defer_elem1_marker = (
             top is not None
             and top.kind == _ARR_KIND
@@ -615,7 +621,7 @@ class _StreamingJsonParser:
                 else:
                     self._emit_out(b"]")
             top.ordinal += 1
-            top.flags &= ~(_F_CUR_NAME | _F_CUR_KEY | _F_CUR_VALUE | _F_CUR_KEY_SENS)
+            top.flags &= ~(_F_CUR_NAME | _F_CUR_KEY | _F_CUR_VALUE | _F_CUR_KEY_SENS | _F_CUR_USAGE)
             top.expect = _OBJ_COMMA_OR_END
             return
         step = top.ordinal
@@ -754,7 +760,7 @@ class _StreamingJsonParser:
             assert self._key_writer is not None
             self._key_writer.append(utf8)
             if not self._str_suppressed:
-                if self._str_tx is not None and not self._str_key_sens.matched and not self._str_lex.suppressed:
+                if self._str_tx is not None and not self._str_key_sens.suppressed and not self._str_lex.suppressed:
                     assert self._stage is not None
                     self._stage.append_decoded(self._str_tx, utf8)
                 self._str_key_exact.feed(span)
@@ -849,7 +855,8 @@ class _StreamingJsonParser:
             self._key_writer = None
             if not self._str_suppressed:
                 is_name, is_key, is_value = self._str_key_exact.match()
-                key_sens = self._str_key_sens.finish()
+                key_decision = self._str_key_sens.finish()
+                key_sens = key_decision == KeyDecision.SUPPRESS
                 key_lex = self._str_lex.finish()
                 if is_name:
                     top.flags |= _F_CUR_NAME
@@ -859,6 +866,8 @@ class _StreamingJsonParser:
                     top.flags |= _F_CUR_VALUE
                 if key_sens:
                     top.flags |= _F_CUR_KEY_SENS
+                if key_decision == KeyDecision.USAGE_COUNT:
+                    top.flags |= _F_CUR_USAGE
                 if top.ordinal > 0:
                     self._emit_out(b",")
                 self._emit_out(f"[{top.ordinal},".encode("ascii"))
