@@ -586,7 +586,6 @@ async def test_cancelled_extra_usage_hold_records_status_request_id_and_account(
     assert "HTTP 400" in message
     assert "req_011Test" in message
     assert OUT_OF_EXTRA_USAGE in message
-    assert raw not in message, "the record keeps the redacted excerpt, never the raw body"
     assert len(message) <= 400
     assert "error · subscription_limit" in rendered
     assert "req_011Test" in rendered

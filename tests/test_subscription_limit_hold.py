@@ -361,7 +361,8 @@ async def test_account_switch_during_hold_records_the_old_account(
         turn = asyncio.ensure_future(_collect(held.loop.run_turn("hello", origin=MessageOrigin.USER)))
         try:
             if cancel_after_switch:
-                # the new account has the request and has emitted nothing yet
+                # a stop after the switch must add no second row; the new
+                # account's request has its own retry budget
                 await held.request_number(2)
                 turn.cancel()
                 with pytest.raises(asyncio.CancelledError):
