@@ -45,12 +45,14 @@ class NotificationRetry:
         schedule_history: Callable[[], None],
         report_failure: Callable[[str], None],
         report_stopped: Callable[[str], None],
+        report_held: Callable[[str], None],
     ) -> None:
         self._wake = wake
         self._has_notification = has_notification
         self._schedule_history = schedule_history
         self._report_failure = report_failure
         self._report_stopped = report_stopped
+        self._report_held = report_held
         self._call_later = lambda delay, timer_callback: (
             asyncio.get_running_loop().call_later(delay, timer_callback)
         )
@@ -87,6 +89,10 @@ class NotificationRetry:
                 return
             if kind == "history":
                 self._schedule_history()
+                # the account gate may hold the notification this retry was for
+                if not self._has_notification():
+                    self.recovered()
+                    return
             self._ready = False
             start_provider()
         except Exception as exc:  # noqa: BLE001
@@ -102,6 +108,11 @@ class NotificationRetry:
             failure = NotificationFailure(exc)
         if failure is None:
             self.recovered()
+            return
+        if self._account_held(failure):
+            # the loop's notification gate owns the restart; a retry timer would only be rejected
+            self.recovered()
+            self._report_held(failure.message)
             return
         if not self._handle_failure("history", failure):
             return
@@ -131,6 +142,11 @@ class NotificationRetry:
         if self._failed(kind):
             self._report_failure(failure.message)
         return True
+
+    @staticmethod
+    def _account_held(failure: NotificationFailure) -> bool:
+        error = failure.error
+        return isinstance(error, ErrorInfo) and error.code == "subscription_limit"
 
     @staticmethod
     def _is_transient(failure: NotificationFailure) -> bool:

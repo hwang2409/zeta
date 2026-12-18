@@ -26,7 +26,7 @@ from ...agent.budget import (
     agent_tool_available,
 )
 from ...agent.durable import durable_message
-from ...agent.notifications import AgentNotificationMixin
+from ...agent.notifications import AgentNotificationMixin, _NotificationHold
 from ...agent.pending_delivery import (
     SHUTDOWN_DELIVERY_TIMEOUT_SECONDS,
     NotificationInput,
@@ -271,6 +271,7 @@ class AgentLoop(
         self._inbox_delivery_in_flight: set[str] | None = None
         self._abort_admitted = False
         self._delivery_wake_pending = False
+        self._notification_hold = _NotificationHold()
         self.explicit_finish = False
         self.stall_notice_minutes = DEFAULT_STALL_NOTICE_MINUTES
         self._explicit_finish_report: dict[str, object] | None = None
@@ -587,6 +588,7 @@ class AgentLoop(
                     await self.memory_reconciler.close()
                 if self.agent_depth == 0:
                     self._background_owner.set_wake_callback(None)
+                self._notification_hold.close()
                 await self._close_relay()
                 await self._drain_transcript_refreshes()
                 if cancel_background and self.agent_depth == 0:
@@ -975,7 +977,10 @@ class AgentLoop(
                         provider_retry_budget is None
                         or prepared_delivery.prompt_id != provider_budget_prompt_id
                     ):
-                        provider_retry_budget = CompletionRetryBudget()
+                        # a root notification turn on a held account ends; the notification gate releases it
+                        provider_retry_budget = CompletionRetryBudget(
+                            hold_subscription_limit=not (notification_turn and self.agent_instance_id is None)
+                        )
                         provider_budget_prompt_id = prepared_delivery.prompt_id
                         self._turn_provider_retry_records = provider_retry_budget.records
                     admitted_request = prepared_delivery.admitted_request
@@ -1228,6 +1233,8 @@ class AgentLoop(
             redispatch = None
             if provider_started and has_active_delivery:
                 await self._acknowledge_step_delivery(step_delivery, inbox_delivery)
+            if completion_succeeded and isinstance(attempt_credentials, AccountCredentials):
+                self._account_succeeded(attempt_credentials.account)
             if completion_succeeded and self.on_completion_success is not None:
                 completion_result = self.on_completion_success()
                 if inspect.isawaitable(completion_result):

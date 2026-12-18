@@ -12,6 +12,7 @@ import httpx
 import pytest
 
 from tests.support.credentials import named_account_credentials
+from tests.support.notification_fixtures import seed_completion
 from tests.support.owned import await_or_fail
 from tests.test_accounts import _codex_hello_sse
 from tests.test_accounts_exhaustion import _account_context, _codex_token
@@ -71,6 +72,8 @@ class _Held:
             finished=now,
         )
         self.requests: list[httpx.Request] = []
+        self.arrived: dict[int, asyncio.Event] = {}
+        self.limited = True
         self.waits: list[float] = []
         self.client = httpx.AsyncClient(transport=httpx.MockTransport(self._handle))
         self.backends = {
@@ -94,13 +97,19 @@ class _Held:
 
     def _handle(self, request: httpx.Request) -> httpx.Response:
         self.requests.append(request)
-        if request.headers["authorization"] == f"Bearer {_codex_token('first')}":
+        self.arrived.setdefault(len(self.requests), asyncio.Event()).set()
+        if self.limited and request.headers["authorization"] == f"Bearer {_codex_token('first')}":
             return _usage_limit_reached(request)
         return httpx.Response(
             200,
             headers={"content-type": "text/event-stream"},
             text=_codex_hello_sse(),
             request=request,
+        )
+
+    async def request_number(self, count: int) -> None:
+        await await_or_fail(
+            self.arrived.setdefault(count, asyncio.Event()).wait(), timeout=10, what=f"provider request {count}"
         )
 
     def tokens(self) -> list[str]:
@@ -233,3 +242,136 @@ async def test_cancel_during_subscription_hold_ends_turn_at_once(tmp_path: Path)
 
     assert held.waits == [5]
     assert held.tokens() == [f"Bearer {_codex_token('first')}"]
+
+
+PROBE_SECONDS = 0.02
+SETTLE_SECONDS = 5 * PROBE_SECONDS
+
+
+class HeldClock:
+    """A fake wall clock for the notification gate; ``reset`` also lets the provider serve again."""
+
+    def __init__(self, held: _Held, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.held = held
+        self.offset = timedelta()
+        self.entered = asyncio.Event()
+        # test-contract: seam the release timer reads this wall clock; a test cannot wait days for a reset
+        monkeypatch.setattr("zeta.agent.notifications._now", self.now, raising=False)
+        # test-contract: seam a real probe period is minutes; the test checks the release in milliseconds
+        monkeypatch.setattr(
+            "zeta.agent.notifications.RATE_LIMIT_PROBE_SECONDS", PROBE_SECONDS, raising=False
+        )
+
+        async def hold_forever(delay: float) -> None:
+            held.waits.append(delay)
+            self.entered.set()
+            # test-contract: seam a held turn waits here until the test cancels it
+            await asyncio.Event().wait()
+
+        held.on_wait(hold_forever)
+
+    def now(self) -> datetime:
+        return datetime.now(UTC) + self.offset
+
+    def reset(self) -> None:
+        self.held.limited = False
+        self.offset = datetime.fromtimestamp(RESETS_AT, UTC) + timedelta(days=1) - datetime.now(UTC)
+
+
+def seed_notification(held: _Held, child: str = "child") -> None:
+    seed_completion(
+        held.opened.store, child, child_session_path=f"/tmp/{child}", description=child,
+        status="completed", text="done",
+    )
+
+
+async def settle() -> None:
+    # test-contract: latency five probe periods prove that nothing more happens
+    await asyncio.sleep(SETTLE_SECONDS)
+
+
+async def first_of(turn: asyncio.Future[object], entered: asyncio.Event) -> str:
+    """Which comes first: the turn ends, or it enters a subscription hold."""
+    # test-contract: seam the race below bounds this wait with a 10 s guard
+    hold = asyncio.ensure_future(entered.wait())
+    try:
+        done, _ = await await_or_fail(
+            asyncio.wait([turn, hold], return_when=asyncio.FIRST_COMPLETED), timeout=10, what="turn end or hold"
+        )
+    finally:
+        hold.cancel()
+    return "end" if turn in done else "hold"
+
+
+async def cancel(turn: asyncio.Future[object]) -> None:
+    turn.cancel()
+    await await_or_fail(asyncio.gather(turn, return_exceptions=True), timeout=10, what="cancel turn")
+
+
+@pytest.mark.asyncio
+async def test_root_wake_ends_on_limit_and_arms_its_own_release(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    held = await asyncio.to_thread(_Held, tmp_path)
+    clock = HeldClock(held, monkeypatch)
+    woke = asyncio.Event()
+    wakes = 0
+
+    def wake() -> None:
+        nonlocal wakes
+        wakes += 1
+        woke.set()
+
+    turn: asyncio.Future[object] | None = None
+    try:
+        seed_notification(held)
+        assert held.loop.notification_system_message() is not None
+        held.loop.set_background_wake_callback(wake)
+        turn = asyncio.ensure_future(_collect(held.loop.run_notification_turn()))
+        assert await first_of(turn, clock.entered) == "end", "a root wake must end on the limit, not hold"
+        events = turn.result()
+        errors = [event.error for event in events if event.type is StreamEventType.ERROR]
+        assert [error.code for error in errors] == ["subscription_limit"]
+        assert any(event.type is StreamEventType.ACCOUNT_LIMIT for event in events)
+        assert not [
+            event for event in events
+            if event.type is StreamEventType.RETRY and event.data.get("kind") == "provider_rate_limit_hold"
+        ]
+        await settle()
+        assert wakes == 0, "nothing may wake the notification before the reset"
+        clock.reset()
+        await await_or_fail(woke.wait(), timeout=10, what="release wake")
+        await settle()
+        assert wakes == 1
+        assert held.loop.schedule_notification_turn() is True
+        assert len(held.requests) == 1
+    finally:
+        if turn is not None:
+            await cancel(turn)
+        await held.close()
+
+
+@pytest.mark.asyncio
+async def test_success_on_held_account_releases_gate_before_reset(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    held = await asyncio.to_thread(_Held, tmp_path)
+    clock = HeldClock(held, monkeypatch)
+    turn: asyncio.Future[object] | None = None
+    try:
+        seed_notification(held)
+        assert held.loop.notification_system_message() is not None
+        turn = asyncio.ensure_future(_collect(held.loop.run_notification_turn()))
+        assert await first_of(turn, clock.entered) == "end", "a root wake must end on the limit, not hold"
+        assert held.loop.schedule_notification_turn() is False, "the held account gates the notification"
+        held.limited = False
+        events = await await_or_fail(
+            _collect(held.loop.run_turn("hi", origin=MessageOrigin.USER)), timeout=10, what="user turn"
+        )
+        assert any(event.type is StreamEventType.MESSAGE_END for event in events)
+        seed_notification(held, "child-2")
+        assert held.loop.schedule_notification_turn() is True, "a success on the account releases the gate"
+    finally:
+        if turn is not None:
+            await cancel(turn)
+        await held.close()
