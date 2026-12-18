@@ -35,8 +35,8 @@ from ...protocol.types import (
     Message,
 )
 from .. import event_contract
-from ..model_selection import entitlement_error
 from ..event_contract import notification_payload
+from ..model_selection import entitlement_error
 from ..protocol import MAX_FRAME_BYTES, MAX_REQUEST_ID_BYTES, FrameCodec, bounded
 from . import child_run_lifecycle
 
