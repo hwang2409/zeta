@@ -318,7 +318,8 @@ async def test_running_writer_purges_raw_capacity_and_services_ingest(tmp_path, 
             monkeypatch.setattr(content.Sweep, "step", park)
         _move_to_trash(tmp_path, "session")
         if shutdown:
-            await await_or_fail(writer.submit([]), what="schedule a running max-cap sweep")
+            # The writer's own 0.03 s sweep timer starts the purge. Do not await a writer
+            # round-trip here: the timer can park the writer in the seam first (ZETA-557).
             assert await await_or_fail(asyncio.to_thread(entered.wait, hang_guard(10)), what="first max-cap chunk commits")
             pending = _counts(db)
             assert 0 < pending[0] < 96
