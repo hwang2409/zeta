@@ -8,15 +8,17 @@ an MIT SPDX header; nothing from its FSL or AGPL parts.
 | --- | --- | --- | --- | --- |
 | `trycua/cua` `libs/cua-driver/rust/crates/cua-driver-core/src/security_prompt.rs` @ `6c50ffff1855` (`MACOS_PROMPT_OWNERS`, `MACOS_NOTIFICATION_CENTER`) | `Sources/ZetaComputerCore/HardDeny.swift` (`promptOwners`) | MIT (file SPDX header) | Copyright (c) 2026 Cua AI, Inc. | ported: owner table (bundle id + executable name) |
 | `openclaw/Peekaboo` `Core/PeekabooAutomationKit/Sources/PeekabooAutomationKit/Services/UI/WindowRoutedApplicationClassifier.swift` @ `dc8761e1885d` (`chromiumBundlePrefixes`) | `Sources/ZetaComputerCore/Input.swift` (`Transport.chromiumPrefixes`) | MIT | Copyright (c) 2025 Peter Steinberger | ported: prefix table and prefix match |
+| `openclaw/Peekaboo` `Core/PeekabooAutomationKit/Sources/PeekabooAutomationKit/Services/UI/WindowRoutedPointerDriver.swift` @ `dc8761e1885d` (`WindowRoutedPointerSPI`, `stampRoutingFields`) | `Sources/ZetaComputer/Events.swift` (`SPI.setWindowLocation`, `SPI.skyLightPost`, `EventPoster.stamp`) | MIT | Copyright (c) 2025 Peter Steinberger | ported: SPI resolution by `dlsym`, window-local point, routing fields (target pid, window under pointer, field 51) |
+| `trycua/cua` `libs/cua-driver/rust/crates/platform-macos/src/input/skylight.rs` @ `6c50ffff1855` (`prepare_post_to_pid`, `extract_event_record`, `post_window_key_records`, `focus_record`, `make_key_window_record`, `prime_exact_window_key`) | `Sources/ZetaComputer/Events.swift` (`SPI`), `Sources/ZetaComputer/Accessibility.swift` (`keyWindowProof`) | MIT (file SPDX header) | Copyright (c) 2026 Cua AI, Inc. | ported from Rust: authentication message for Chromium-class keys, in-app key-window records, proof by `AXFocusedWindow` re-read. Not taken: the `AXFocusedWindow` write step, any front-process call |
 
 design references, no code taken: cua `platform-macos/src/focus_steal.rs`, `focus_guard.rs`,
-`input/mouse.rs`, `skylight.rs` (self-activation cases, pid-routed delivery, key-window
-records) and Peekaboo `WindowRoutedPointerDriver.swift`, `BackgroundInputDriver.swift`
-(window-local stamping, release after an interrupted down, secure-field refusal).
+`input/mouse.rs` (self-activation cases, pid-routed delivery) and Peekaboo
+`BackgroundInputDriver.swift` (actionable-element order, release after an interrupted down,
+secure-field refusal).
 
 zeta's own archived helper (`origin/feature/computer-use` `65e49c721`
 `helpers/macos-computer/`) supplied the key-code table and the release-to-original-owner
-rule; it is zeta code, not third-party.
+rule, and the ScreenCaptureKit capture bridge; it is zeta code, not third-party.
 
 ## MIT License (trycua/cua)
 
