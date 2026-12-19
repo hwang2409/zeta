@@ -1,6 +1,6 @@
 import Foundation
 
-/// The compiled hard deny (design §7). No setting, flag, environment variable, or file
+/// The compiled hard deny (design §7, r3). No setting, flag, environment variable, or file
 /// lifts it. Rule 1 is a static owner table; rule 2 walks the process tree.
 public enum HardDeny {
     /// Rule 1 owners keyed by bundle id. Ids marked "verified" were read from the
@@ -57,8 +57,9 @@ public enum HardDeny {
         "me.proton.pass.electron": "credential store", // verified
     ]
 
-    /// Prompt and credential-dialog owners (rule 1 and rule 4), bundle id and executable
-    /// name; either one matches. Ported from cua `MACOS_PROMPT_OWNERS` (MIT, see
+    /// Credential, permission (TCC), and capture-consent dialog owners, bundle id and
+    /// executable name; either one matches. Input never goes to them: a click on one of
+    /// their windows fails with `hard_denied` naming the dialog. Ported from cua `MACOS_PROMPT_OWNERS` (MIT, see
     /// THIRD_PARTY_NOTICES.md), plus credential agents and the helper itself. Unlike cua,
     /// every UserNotificationCenter window counts (no consent-alert filter): fail closed.
     public static let promptOwners: [(bundleID: String, executable: String)] = [
@@ -70,6 +71,8 @@ public enum HardDeny {
         ("com.apple.CoreLocationAgent", "CoreLocationAgent"),
         ("com.apple.AuthenticationServicesCore.AuthenticationServicesAgent", "AuthenticationServicesAgent"),
         ("com.apple.AuthenticationServicesUI", "AuthenticationServicesUI"),
+        ("com.apple.replayd", "replayd"),
+        ("com.apple.screencaptureui", "screencaptureui"),
         ("dev.zeta.computer-helper", "ZetaComputer"),
     ]
     static let promptOwnerBundleIDs = Set(promptOwners.map { $0.bundleID.lowercased() })
@@ -136,8 +139,17 @@ public enum HardDeny {
             ?? processTreeReason(root: app.pid, table: table)
     }
 
-    /// Rule 4: the first on-screen window owned by a prompt owner.
-    public static func visiblePrompt(in windows: [WindowInfo]) -> WindowInfo? {
-        windows.first { isPromptOwner(bundleID: $0.bundleID, executable: $0.ownerName) }
+    /// The dialog name when `window` belongs to a prompt owner.
+    public static func promptName(_ window: WindowInfo) -> String? {
+        guard isPromptOwner(bundleID: window.bundleID, executable: window.ownerName) else { return nil }
+        return window.ownerName.isEmpty ? (window.bundleID ?? "pid \(window.pid)") : window.ownerName
+    }
+
+    public static func isBundleID(_ value: String) -> Bool {
+        let parts = value.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count >= 2, value.count <= 255 else { return false }
+        return parts.allSatisfy { part in
+            !part.isEmpty && part.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-" || $0 == "_") }
+        }
     }
 }

@@ -67,6 +67,9 @@ public enum Geometry {
         guard let top = windows.first(where: { $0.bounds.contains(point) }) else {
             return HelperFailure(.hardDenied, "no window of the target is at that point")
         }
+        if let dialog = HardDeny.promptName(top) {
+            return HelperFailure(.hardDenied, "that point is on a \(dialog) dialog (credential or permission prompt); the user must answer it")
+        }
         if hitSet.contains(where: { $0.id == top.id }) { return nil }
         if top.pid != hitSet.first?.pid {
             return HelperFailure(.hardDenied, "that point is covered by another app (pid \(top.pid)); take a screenshot")

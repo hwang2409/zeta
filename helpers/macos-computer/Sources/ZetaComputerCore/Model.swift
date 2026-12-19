@@ -75,20 +75,18 @@ public struct WindowInfo: Equatable, Sendable {
     }
 }
 
-/// The typed failure kinds. The first 13 equal slice 1's `FailureKind`; `aborted` answers
-/// a request whose op was cancelled by `release_all` or a closed socket.
+/// The typed failure kinds (slice 1's `FailureKind`), plus `aborted` for a request whose op
+/// was cancelled by `release_all` or a closed socket. `killed` means the stop switch is on.
 public enum FailureKind: String, Sendable {
     case needsForeground = "needs_foreground"
     case unsupported
     case notAllowed = "not_allowed"
     case hardDenied = "hard_denied"
-    case promptVisible = "prompt_visible"
     case killed
     case locked
     case secureInput = "secure_input"
     case notPermitted = "not_permitted"
     case stale
-    case focusChanged = "focus_changed"
     case badRequest = "bad_request"
     case `internal`
     case aborted
