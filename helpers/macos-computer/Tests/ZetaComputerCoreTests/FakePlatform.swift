@@ -82,7 +82,6 @@ func leasedEngine(_ fake: FakePlatform = FakePlatform()) -> (Engine, FakePlatfor
 }
 
 /// Selects TextEdit and captures.
-/// Arms, selects TextEdit, and captures.
 func capturedEngine(_ fake: FakePlatform = FakePlatform()) -> (Engine, FakePlatform) {
     let (engine, fake) = leasedEngine(fake)
     let selected = engine.handle(["id": "s", "op": "select", "bundle_id": "com.apple.TextEdit"], connection: 1)

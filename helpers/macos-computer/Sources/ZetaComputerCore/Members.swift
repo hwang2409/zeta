@@ -19,6 +19,7 @@ extension Engine {
 
     func ax(_ intent: AXIntent, _ action: Action, _ state: Op) throws -> String? {
         if let cancelled = state.token.cancellation { throw cancelled }
+        try checkStopped()
         switch platform.accessibility(intent, route: action.route) {
         case .done(let verified):
             state.sent += 1
