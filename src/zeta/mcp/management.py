@@ -46,6 +46,7 @@ from .oauth_store import (
 
 if TYPE_CHECKING:
     from ..tools.registry import ToolRegistry
+    from .oauth import CallbackOffer
 
 Scope = Literal["user", "project", "effective"]
 _ConfigScope = Literal["user", "project"]
@@ -1130,6 +1131,9 @@ class MCPManagementService:
         before_commit: Callable[[], None] | None = None,
         registry: ToolRegistry | None = None,
         target: tuple[ManagedServer, MCPServerConfig | None] | None = None,
+        submit_ready: Callable[[CallbackOffer], None] | None = None,
+        on_accept: Callable[[], None] | None = None,
+        remote: bool = False,
     ) -> None:
         from .oauth import authorize
 
@@ -1152,9 +1156,9 @@ class MCPManagementService:
             authorization_params=config.authorization_params,
         )
         if launch_ready is not None:
-            token = await self._login_headless(
-                name, partial(flow, launch_ready=launch_ready), before_commit,
-            )
+            token = await self._login_headless(name, partial(
+                flow, launch_ready=launch_ready, submit_ready=submit_ready, on_accept=on_accept, remote=remote,
+            ), before_commit)
         else:
             await self._credential_store.load(name)
             candidate = await flow(no_browser=no_browser)
