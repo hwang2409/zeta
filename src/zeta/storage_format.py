@@ -27,7 +27,7 @@ from ._unix_permissions import Absent, private_dir
 from .locking import format_lock, open_created, shape_lock
 from .session_incarnation import migrate_incarnations
 
-WRITER_EPOCH: Final = 19
+WRITER_EPOCH: Final = 20
 P06_FEATURE_EPOCH: Final = 6
 CHILD_QUESTION_STATES: Final = frozenset({"pending", "answered", "withdrawn"})
 
@@ -60,6 +60,7 @@ class StorageFeature(StrEnum):
     IDEMPOTENT_NEW_SESSION = "idempotent_new_session"
     SESSION_TREE_BUDGET_WINDOWS = "session_tree_budget_windows"
     TOOL_TIMING = "tool_timing"
+    ATTENTION_MESSAGE_REPLY = "attention_message_reply"
     GOOGLE_ACCOUNT = "google_account"  # stored google entries stay readable; no writer
 
 
@@ -87,6 +88,7 @@ FEATURE_EPOCHS: Final[dict[StorageFeature, int]] = {
     StorageFeature.IDEMPOTENT_NEW_SESSION: 17,
     StorageFeature.SESSION_TREE_BUDGET_WINDOWS: 17,
     StorageFeature.TOOL_TIMING: 18,
+    StorageFeature.ATTENTION_MESSAGE_REPLY: 20,
     StorageFeature.DELIVERY_TOOL_POLICY_CHILD: 16,  # child resume lower bound and non-replayable approvals
     StorageFeature.CHILD_QUESTION_HOLD: 13,
     StorageFeature.PROVIDER_RECOVERY: 13,
@@ -314,7 +316,9 @@ ACCEPTED_KEY_SETS: Final[dict[str, frozenset[str]]] = {
     'tool_result_resource': frozenset({'annotations', 'resource', 'type'}),
     'tool_result_resource_contents': frozenset({'blob', 'mimeType', 'text', 'uri'}),
     'tool_result_annotations': frozenset({'audience', 'lastModified', 'priority'}),
-    'attention_record': frozenset({'created_at', 'kind', 'decision', 'entry_id', 'entry_seq', 'fork_session_id', 'id', 'lane', 'options', 'project_id', 'recommendation', 'resolved_at', 'session_id', 'status', 'title', 'why'}),
+    'attention_record': frozenset({'created_at', 'kind', 'decision', 'entry_id', 'entry_seq', 'fork_session_id', 'id', 'lane', 'options', 'project_id', 'recommendation', 'resolved_at', 'resolved_by', 'session_id', 'status', 'title', 'unverified_replies', 'why'}),
+    'attention_resolved_by': frozenset({'from_project', 'from_session', 'message_id'}),
+    'attention_unverified_reply': frozenset({'from_project', 'from_session', 'message_id', 'received_at', 'via'}),
     'attention_fork_meta': frozenset({'attention_id', 'forked_at_entry', 'forked_from_session'}),
     "transcript_recovery.evidence": frozenset(
         {
@@ -402,6 +406,7 @@ CLOSED_VARIANTS: Final[dict[str, frozenset[object]]] = {
     "child_resume.account_pins": frozenset({"pending", "selected"}),
     "approval.resolution_reason": APPROVAL_RESOLUTION_REASONS,
     "attention.kind": frozenset({"decision", "answer", "decided", "deferred"}),
+    "attention.unverified_via": frozenset({"inbox", "relay"}),
     "account.provider": frozenset({"anthropic", "codex", "google"}),
     # Retired: stored google entries stay readable; no writer.
     "oauth.google.version": frozenset({1}),

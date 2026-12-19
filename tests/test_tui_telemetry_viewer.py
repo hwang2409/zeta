@@ -29,7 +29,7 @@ from zeta.core.store import ConversationStore
 from zeta.runtime.loop import AgentLoop
 from zeta.session_incarnation import create_incarnation, current_owner
 from zeta.skills import SkillCatalog
-from zeta.storage_format import advance
+from zeta.storage_format import FEATURE_EPOCHS, WRITER_EPOCH, StorageFeature, advance
 from zeta.telemetry import ReceiverState, Telemetry, facts
 from zeta.telemetry.receiver import facts as fact_projection
 from zeta.telemetry.receiver import reader, store
@@ -359,13 +359,14 @@ async def test_telemetry_full_screen_renders_all_states_and_child_warning(
 
 @pytest.mark.asyncio
 async def test_telemetry_below_incarnation_epoch_names_the_advance(tmp_path: Path) -> None:
-    app, home = _make_app(tmp_path, epoch=18)
+    before_incarnation = FEATURE_EPOCHS[StorageFeature.SESSION_INCARNATION] - 1
+    app, home = _make_app(tmp_path, epoch=before_incarnation)
     try:
         _init_db(home)
-        assert await await_or_fail(app._slash_commands.dispatch_async(app, "/telemetry"), what="epoch 18") == ""
+        assert await await_or_fail(app._slash_commands.dispatch_async(app, "/telemetry"), what="below incarnation") == ""
         screen = " ".join(line.strip() for line in _paint_rows(app, 80, 24))
-        assert "telemetry content off: this zeta home is at storage epoch 18" in screen
-        assert "--expected-epoch 18 --target-epoch 19" in screen
+        assert f"telemetry content off: this zeta home is at storage epoch {before_incarnation}" in screen
+        assert f"--expected-epoch {before_incarnation} --target-epoch {WRITER_EPOCH}" in screen
         assert "owner: deleted" not in screen
     finally:
         await app.close()

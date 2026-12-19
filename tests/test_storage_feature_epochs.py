@@ -189,8 +189,9 @@ async def test_main_epoch_16_advances_all_final_shapes_to_17(tmp_path):
     from zeta.core.store import ConversationStore
 
     predecessor, port = 16, 17
-    # main's tool timing took port + 1; the telemetry port (port + 2) owns SESSION_INCARNATION only.
-    assert storage_format.writer_epoch() == port + 2
+    # main's tool timing took port + 1; the telemetry port (port + 2) owns SESSION_INCARNATION only;
+    # attention message replies took port + 3.
+    assert storage_format.writer_epoch() == port + 3
     feature = storage_format.StorageFeature
     shipped = {
         feature.SESSION_TREE_BUDGET,
@@ -210,6 +211,7 @@ async def test_main_epoch_16_advances_all_final_shapes_to_17(tmp_path):
     assert {key: epoch for key, epoch in storage_format.FEATURE_EPOCHS.items() if epoch > port} == {
         feature.TOOL_TIMING: port + 1,
         feature.SESSION_INCARNATION: port + 2,
+        feature.ATTENTION_MESSAGE_REPLY: port + 3,
     }
     limits, policy = BudgetLimits(5, 100, 5), BudgetWindowPolicy((70, 90))
     wire = {"session_tree_budget": asdict(limits), "session_tree_budget_window": policy.to_wire()}

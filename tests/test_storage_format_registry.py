@@ -21,7 +21,7 @@ from zeta.accounts.store import _read_publication_pending
 from zeta.acp.config import load_acp_config
 from zeta.agent.resume_descriptor import validate_child_resume
 from zeta.attention_forks import read_attention_fork
-from zeta.attention_records import AttentionRecord
+from zeta.attention_records import AttentionRecord, ResolvedBy, UnverifiedReply
 from zeta.context_eviction._fact_floor import validate_fact_floor
 from zeta.context_eviction.receipt_constructors import (
     _valid_persisted_reasoning_receipt_metadata,
@@ -1399,6 +1399,21 @@ def test_strict_production_validators_are_bound_to_registry(
                     "status",
                 }
             ),
+        ),
+        ShapeCase(
+            "attention_resolved_by",
+            ResolvedBy.from_dict,
+            {"message_id": "b" * 32, "from_project": "p", "from_session": "s"},
+            frozenset({"message_id", "from_project", "from_session"}),
+        ),
+        ShapeCase(
+            "attention_unverified_reply",
+            UnverifiedReply.from_dict,
+            {
+                "message_id": "b" * 32, "via": "inbox", "from_project": "p",
+                "from_session": "s", "received_at": timestamp,
+            },
+            frozenset({"message_id", "via", "from_project", "from_session", "received_at"}),
         ),
         ShapeCase(
             "attention_fork_meta",

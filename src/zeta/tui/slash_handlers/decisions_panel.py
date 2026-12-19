@@ -17,7 +17,7 @@ from pathlib import Path
 
 from prompt_toolkit.document import Document
 
-from ...attention_decisions import format_open_decisions
+from ...attention_decisions import format_closed_decisions, format_open_decisions
 from ...attention_records import Broken, broken_record_refusal
 from ...protocol.types import StreamEvent, StreamEventType
 from ...runtime.project_registry_state import (
@@ -59,7 +59,7 @@ def _scan_decisions(
     loop: asyncio.AbstractEventLoop,
     work: asyncio.Future[tuple],
 ) -> None:
-    from ...attention_decisions import open_decisions
+    from ...attention_decisions import closed_by_reply, open_decisions
 
     attention_dir = home / "sessions" / session_id / "attention"
 
@@ -82,7 +82,10 @@ def _scan_decisions(
     try:
         for attempt in range(_SCAN_RETRY_LIMIT + 1):
             signature_before = signature()
-            result = open_decisions(home, session_id, registry_state)
+            result = (
+                open_decisions(home, session_id, registry_state),
+                closed_by_reply(home, session_id),
+            )
             # Keep the projection and its validation on the worker.
             if signature() == signature_before or attempt == _SCAN_RETRY_LIMIT:
                 break
@@ -242,7 +245,9 @@ class DecisionsMixin:
         parts = args.split(maxsplit=2)
         if not parts or parts[0] not in {"reply", "dismiss"}:
             await DecisionsMixin._recover_decisions(self, self._decisions_session_id)
-        items = await DecisionsMixin._read_decisions(self, _SCAN_TIMEOUT)
+        items, closed = await DecisionsMixin._read_decisions(self, _SCAN_TIMEOUT)
+        if command == "closed":
+            return format_closed_decisions(closed)
         if parts and parts[0] in {"reply", "dismiss"}:
             if len(parts) < 2:
                 return "usage: /decisions reply <id> <text> or /decisions dismiss <id>"
@@ -291,6 +296,11 @@ class DecisionsMixin:
             and event.tool_call.name == "resolve_attention"
             and event.tool_result is not None
             and not event.tool_result.is_error
+        ) or (
+            # A close-hook notice carries no event name live; any harness notice
+            # costs one coalesced off-loop scan.
+            event.type is StreamEventType.AGENT_NOTIFICATION
+            and event.data.get("kind") == "harness_notice"
         ):
             self.request_decisions_refresh()
 
@@ -350,10 +360,10 @@ class DecisionsMixin:
     async def _decisions_tick(self) -> None:
         generation = self._advance_decisions_generation()
         try:
-            items = await self._read_decisions(_SCAN_TIMEOUT, generation)
+            items, closed = await self._read_decisions(_SCAN_TIMEOUT, generation)
         except TimeoutError as exc:
             self._set_decisions_error(exc)
-            items = await self._read_decisions(timeout=None, generation=generation)
+            items, closed = await self._read_decisions(timeout=None, generation=generation)
         action_items = {
             (item.session_id, item.record.id) for item in items
             if not isinstance(item.record, Broken) and not item.is_fyi
@@ -388,7 +398,7 @@ class DecisionsMixin:
         ) = counts
         self._decisions_error = None
         if self._decisions_panel_open:
-            self._decisions_panel.set_items(items, staged)
+            self._decisions_panel.set_items(items, staged, closed=closed)
             self._decisions_panel_control.set_lines(
                 self._decisions_panel.render_lines(loading=self.overlay_loading),
                 keep_offset=True,

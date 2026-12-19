@@ -607,8 +607,8 @@ async def _audit_production_row(path: str, tmp_path: Path) -> dict[str, object]:
                 return ()
 
             @staticmethod
-            def poll() -> tuple[tuple[InboxMessageSender, ...], tuple[dict[str, object], ...]]:
-                return Scanner.scan(), Scanner.scan_sent()
+            def poll() -> tuple[tuple[InboxMessageSender, ...], tuple[dict[str, object], ...], tuple]:
+                return Scanner.scan(), Scanner.scan_sent(), ()
 
         loop._inbox_scanner = Scanner()
         await loop._check_project_inbox()
