@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import threading
 from collections import deque
 
@@ -10,9 +11,12 @@ from tests.support.owned import await_or_fail, hang_guard
 from zeta.core import session_tree_budget as ledger
 from zeta.core.context_parts.admission import SessionRequestAdmission
 from zeta.core.session_tree_budget import (
+    BudgetError,
     BudgetLimits,
     BudgetRefusal,
+    BudgetSource,
     BudgetUsageError,
+    BudgetWindowPolicy,
     SessionTreeBudget,
 )
 from zeta.memory.provider import complete_reconciliation
@@ -341,3 +345,65 @@ async def test_memory_dispatch_charges_the_same_ledger(owner):
         await _dispatch(admission, backend)
     state = await owner.snapshot()
     assert (state.used.requests, state.used.tokens, state.used.provider_turns, state.in_flight) == (1, 10, 1, 0)
+
+
+async def _hold(owner, kind, session_id="root"):
+    return await (await owner.admit_turn(BudgetSource(session_id, kind))).admit_attempt()
+
+
+@pytest.mark.parametrize("background", ["memory", "compaction"])
+@pytest.mark.parametrize("first", ["background", "foreground"])
+async def test_background_and_foreground_attempts_never_block_each_other(owner, background, first):
+    await owner.create(BudgetLimits(9, 100, 9))
+    order = (background, "foreground") if first == "background" else ("foreground", background)
+    leases = [await _hold(owner, order[0])]
+    leases.append(await _hold(owner, order[1]))
+    assert (await owner.snapshot()).in_flight == 2
+    for lease in leases:
+        await lease.settle(None)
+    assert (await owner.snapshot()).in_flight == 0
+
+
+@pytest.mark.parametrize(("held", "second"), [
+    ("memory", "memory"), ("compaction", "compaction"),
+    ("foreground", "foreground"), ("foreground", "notification"), ("notification", "background"),
+])
+async def test_same_slot_attempt_is_still_refused_in_flight(owner, held, second):
+    await owner.create(BudgetLimits(9, 100, 9))
+    lease = await _hold(owner, held)
+    try:
+        with pytest.raises(BudgetRefusal) as refused:
+            await _hold(owner, second)
+        assert refused.value.reason == "in_flight"
+        assert (await owner.snapshot()).in_flight == 1
+    finally:
+        await lease.settle(None)
+
+
+class _FixedClock:
+    def utc_now(self):
+        from datetime import UTC, datetime
+        return datetime(2026, 12, 18, 12, tzinfo=UTC)
+
+
+@pytest.mark.parametrize("window", [False, True], ids=["cumulative", "utc-day"])
+@pytest.mark.parametrize(("kind", "loads"), [("memory", True), ("compaction", True), ("notification", False)])
+async def test_stored_markers_load_once_per_session_slot(tmp_path, window, kind, loads):
+    advance(tmp_path, expected_epoch=0, target_epoch=17)
+    (tmp_path / "sessions" / "root").mkdir(parents=True)
+    writer = SessionTreeBudget(tmp_path, "root", "a" * 32, clock=_FixedClock())
+    await writer.create(BudgetLimits(9, 100, 9), window_policy=BudgetWindowPolicy((70, 90)) if window else None)
+    await _hold(writer, "foreground")
+    sidecar = tmp_path / "sessions" / "root" / "session_tree_budget.json"
+    data = json.loads(sidecar.read_text())
+    data["in_flight_attempts"].append({**data["in_flight_attempts"][0], "id": "b" * 32, "source_kind": kind})
+    used = data["windows"][data["current_window_id"]]["used"] if window else data["used"]
+    used["requests"] += 1
+    used["provider_turns"] += 1
+    sidecar.write_text(json.dumps(data, separators=(",", ":"), sort_keys=window) + "\n")
+    reader = SessionTreeBudget(tmp_path, "root", "c" * 32, clock=_FixedClock())
+    if loads:
+        assert (await reader.snapshot()).in_flight == 2
+    else:
+        with pytest.raises(BudgetError, match="invalid session tree budget data"):
+            await reader.snapshot()

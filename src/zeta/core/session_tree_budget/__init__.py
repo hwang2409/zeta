@@ -52,6 +52,14 @@ BudgetState = Literal["active", "warning", "exhausted"]
 CrossingKind = Literal["warning", "exhausted"]
 _METRICS = get_args(BudgetMetric)
 _CROSSINGS = get_args(CrossingKind)
+# Kinds that run beside a session's agent loop. Each gets its own in-flight
+# slot; foreground, background, and notification turns share one.
+_BACKGROUND_SLOTS = frozenset({"compaction", "memory"})
+
+
+def _attempt_slot(session_id: str, kind: str) -> tuple[str, str]:
+    """The one-in-flight key: at most one unsettled attempt per session per slot."""
+    return session_id, kind if kind in _BACKGROUND_SLOTS else "foreground"
 
 
 class BudgetError(SessionError):
@@ -393,16 +401,16 @@ class _Ledger:
                               (used["requests"] - len(markers)) * _MAX_ATTEMPT_TOKENS)
                 or data["crossed"] != _crossed(used, limits)):
             raise _invalid()
-        sessions, ids = set(), set()
+        slots, ids = set(), set()
         for marker in markers:
             item = _object(marker, "id", "owner_incarnation", "source_session_id",
                            "source_kind", "created_at")
             source = BudgetSource(item["source_session_id"], item["source_kind"])
             if (not _matches(item["id"], _UUID) or not _matches(item["owner_incarnation"], _UUID)
                     or not _timestamp(item["created_at"]) or item["created_at"] > updated_at
-                    or source.session_id in sessions or item["id"] in ids):
+                    or _attempt_slot(source.session_id, source.kind) in slots or item["id"] in ids):
                 raise _invalid()
-            sessions.add(source.session_id)
+            slots.add(_attempt_slot(source.session_id, source.kind))
             ids.add(item["id"])
         return cls(root, limits, used, markers, updated_at)
 
@@ -537,7 +545,7 @@ class _WindowLedger:
         return ledger
 
     def _validate_markers(self) -> tuple[dict[str, int], dict[str, str]]:
-        sessions, ids = set(), set()
+        slots, ids = set(), set()
         counts, latest = {}, {}
         for marker in self.markers:
             item = _object(marker, "id", "owner_incarnation", "source_session_id",
@@ -547,9 +555,9 @@ class _WindowLedger:
             _window_date(window)
             if (window not in self.windows or not _timestamp(created) or created[:10] != window
                     or not _matches(item["id"], _UUID) or not _matches(item["owner_incarnation"], _UUID)
-                    or source.session_id in sessions or item["id"] in ids):
+                    or _attempt_slot(source.session_id, source.kind) in slots or item["id"] in ids):
                 raise _invalid()
-            sessions.add(source.session_id)
+            slots.add(_attempt_slot(source.session_id, source.kind))
             ids.add(item["id"])
             counts[window] = counts.get(window, 0) + 1
             latest[window] = max(latest.get(window, ""), created)
@@ -945,7 +953,8 @@ class SessionTreeBudget:
             if ledger is None:
                 return AttemptLease(self, None, turn.source, BudgetUpdate(None))
             self._check(ledger, "requests")
-            if any(m["source_session_id"] == turn.source.session_id for m in ledger.markers):
+            slot = _attempt_slot(turn.source.session_id, turn.source.kind)
+            if any(_attempt_slot(m["source_session_id"], m["source_kind"]) == slot for m in ledger.markers):
                 raise BudgetRefusal("in_flight", ledger.snapshot())
             attempt_id = uuid.uuid4().hex
             marker = {
