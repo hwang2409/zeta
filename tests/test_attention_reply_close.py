@@ -1,0 +1,482 @@
+"""The close hook: a user inbox reply that names an attention item closes it.
+
+Every test drives the public seams: inbox sends, the owner's inbox poll
+(`ProjectInboxScanner.poll` with its `AttentionReplyHook`), the reply journal,
+and the stored record. Each test names the mutation it catches.
+"""
+
+from __future__ import annotations
+
+import json
+import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from zeta import attention_reply_hook, storage_format
+from zeta.attention_decisions import format_open_decisions, open_decisions
+from zeta.attention_records import (
+    AttentionRecord,
+    AttentionStore,
+    ResolvedBy,
+    UnverifiedReply,
+    state_attention_rows,
+)
+from zeta.attention_replies import AttentionReplies
+from zeta.attention_reply_hook import AttentionReplyHook
+from zeta.core.session import SessionManager
+from zeta.core.session_execution import OwnerHint, SessionExecutionLease
+from zeta.core.session_files import child_directory, session_root
+from zeta.project_inbox import AGENT_ORIGIN, ProjectInbox, ProjectInboxScanner
+from zeta.runtime.project_registry_state import ProjectRegistryState
+
+
+@dataclass
+class Env:
+    home: Path
+    manager: SessionManager
+    project: str
+    sessions: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def registry(self):
+        return self.manager.project_registry
+
+    @property
+    def inbox(self) -> ProjectInbox:
+        return ProjectInbox(self.registry, sessions_root=self.home / "sessions")
+
+    def sid(self, label: str) -> str:
+        return self.sessions[label].store.session_id
+
+    def session_dir(self, label: str) -> Path:
+        return self.home / "sessions" / self.sid(label)
+
+    def kill(self, label: str) -> None:
+        """Close the session's store: its lease is released and nobody holds it."""
+        self.sessions[label].store.close()
+
+    def ask(self, label: str, title: str = "pick a database") -> str:
+        epoch = storage_format.verify(self.home).writer_epoch
+        return AttentionStore(self.session_dir(label), writer_epoch=epoch).request(
+            session_id=self.sid(label), project_id=self.project, entry_id=None, entry_seq=None,
+            title=title, why="the user must choose",
+        ).id
+
+    def record(self, label: str, attention_id: str) -> AttentionRecord:
+        return AttentionStore(self.session_dir(label), writer_epoch=20).get(attention_id)
+
+    def record_bytes(self, label: str, attention_id: str) -> bytes:
+        return (self.session_dir(label) / "attention" / f"{attention_id}.json").read_bytes()
+
+    def scanner(self, label: str) -> ProjectInboxScanner:
+        sid = self.sid(label)
+        return ProjectInboxScanner(
+            self.registry, self.project, sessions_root=self.home / "sessions", session_id=sid,
+            reply_hook=AttentionReplyHook(
+                self.home, self.project, sid, registry_state=ProjectRegistryState(self.registry)
+            ),
+        )
+
+    def send(
+        self, sender: str, attention_id: str | None, body: str = "use postgres", *,
+        origin: str = "user", to_session: str | None = None,
+    ) -> str:
+        send = self.inbox.send_user if origin == "user" else self.inbox.send_agent
+        return send(
+            from_project=self.project, from_session=self.sid(sender), to_project=self.project,
+            kind="reply", title="answer", body=body, in_reply_to=attention_id, to_session=to_session,
+        )
+
+
+@contextmanager
+def _env(tmp_path: Path, labels: tuple[str, ...] = ("A", "B"), *, epoch: int | None = None) -> Iterator[Env]:
+    home = tmp_path / ".zeta"
+    if epoch is not None:
+        storage_format.advance(home, expected_epoch=0, target_epoch=epoch)
+    manager = SessionManager(home)
+    env = Env(home, manager, manager.project_registry.create_project("alpha", "alpha work").project_id)
+    try:
+        for label in labels:
+            env.sessions[label] = manager.create(
+                provider="codex", model="fake", cwd=home, project_id=env.project, auto_project=False
+            )
+        yield env
+    finally:
+        for opened in env.sessions.values():
+            opened.store.close()
+        manager.project_registry._storage_lease.close()
+        manager._storage_lease.close()
+
+
+def _texts(notices) -> list[str]:
+    return [notice.text for notice in notices]
+
+
+def test_user_reply_closes_the_item_even_after_another_session_claimed_or_finished_it(tmp_path: Path) -> None:
+    # mutation: poll_snapshot reads reply candidates from new only -> both items stay open.
+    with _env(tmp_path, ("A", "B", "C")) as env:
+        claimed_item, done_item = env.ask("B", "claimed"), env.ask("B", "done")
+        owner = env.scanner("B")
+        owner.poll()
+        claimed = env.send("A", claimed_item, "claimed answer")
+        finished = env.send("A", done_item, "done answer")
+        env.inbox.claim(env.project, claimed, env.sid("C"))
+        env.inbox.claim(env.project, finished, env.sid("C"))
+        env.inbox.done(env.project, finished, env.sid("C"), "handled")
+
+        _messages, _sent, notices = owner.poll()
+
+        assert env.record("B", claimed_item).decision == "claimed answer"
+        assert env.record("B", done_item).decision == "done answer"
+        assert env.record("B", done_item).resolved_by == ResolvedBy(finished, env.project, env.sid("A"))
+        assert all(notice.wrote for notice in notices) and len(notices) == 2, _texts(notices)
+
+
+@pytest.mark.parametrize("batch", [False, True], ids=["single", "batch"])
+def test_relayed_decisions_close_once_and_the_owner_poll_writes_nothing(tmp_path: Path, batch: bool) -> None:
+    # mutation: resolved_outcome without its duplicate check -> the owner gets an already-resolved notice.
+    with _env(tmp_path) as env:
+        items = [env.ask("B", "first"), env.ask("B", "second")]
+        replies = AttentionReplies(env.home, env.sid("B"))
+        if batch:
+            outcome = replies.stage_and_flush([(items[0], "one"), (items[1], "two")], env.sid("A"))
+        else:
+            items = items[:1]
+            outcome = replies.reply(items[0], "one", env.sid("A"))
+        sent = {item.attention_id: item.message_id for item in outcome.items}
+        before = [env.record_bytes("B", item) for item in items]
+        for item in items:
+            assert env.record("B", item).resolved_by == ResolvedBy(sent[item], env.project, env.sid("A"))
+
+        _messages, _sent, notices = env.scanner("B").poll()
+
+        assert notices == ()
+        assert [env.record_bytes("B", item) for item in items] == before
+
+
+def test_an_agent_close_through_the_journal_leaves_no_unverified_entry(tmp_path: Path) -> None:
+    # mutation: the hook checks the author before the resolved state -> an unverified entry is written.
+    with _env(tmp_path) as env:
+        item = env.ask("B")
+        AttentionReplies(env.home, env.sid("B"), origin=AGENT_ORIGIN).reply(item, "agent pick", env.sid("A"))
+        before = env.record_bytes("B", item)
+
+        _messages, _sent, notices = env.scanner("B").poll()
+
+        assert notices == ()
+        assert env.record_bytes("B", item) == before
+        assert env.record("B", item).unverified_replies == ()
+
+
+@pytest.mark.parametrize("delegated", [False, True], ids=["plain", "delegated"])
+def test_an_agent_reply_is_recorded_unverified_and_the_item_stays_open(tmp_path: Path, delegated: bool) -> None:
+    # mutation: the close rule reads is_trusted (authority) instead of author -> the delegated send closes the item.
+    with _env(tmp_path) as env:
+        item = env.ask("B")
+        if delegated:
+            env.inbox.set_delegation(env.project, env.project, "reply", enabled=True)
+        message_id = env.send("A", item, "agent says yes", origin="agent")
+        trusted = env.inbox.list(env.project)["new"][0]["authority"] == "trusted_assignment"
+        assert trusted is delegated
+
+        _messages, _sent, notices = env.scanner("B").poll()
+
+        record = env.record("B", item)
+        assert record.status == "open"
+        [entry] = record.unverified_replies
+        assert (entry.message_id, entry.via, entry.from_session) == (message_id, "inbox", env.sid("A"))
+        assert _texts(notices) == [(
+            f'unverified reply to {item} "pick a database" from agent {env.project}/{env.sid("A")[:8]} '
+            f"(message {message_id[:8]}); item stays open"
+        )]
+        assert f"unverified reply: agent {env.project}/{env.sid('A')[:8]} · message {message_id[:8]}" in (
+            format_open_decisions(open_decisions(env.home, env.sid("B")), fyi=None)
+        )
+        [row] = state_attention_rows(env.session_dir("B"), 20)
+        assert row["unverified_replies"] == [entry.to_dict()]
+
+
+@pytest.mark.parametrize("authority", ["information", "trusted_assignment"])
+def test_a_relay_reply_never_closes_the_item(tmp_path: Path, authority: str) -> None:
+    # mutation: the close rule reads is_trusted instead of author -> the trusted relay reply closes the item.
+    from tests.test_relay_inbox import _message
+
+    with _env(tmp_path) as env:
+        item = env.ask("B")
+        env.manager.set_relay_authority(env.sessions["B"].metadata, authority)
+        record = _message("remote", env.project) | {
+            "to": f"local/{env.project}/receiver", "to_session_id": env.sid("B"), "in_reply_to": item,
+            "kind": "reply",
+        }
+        env.inbox.publish_relay_information(record, recipient_project=env.project, recipient_session=env.sid("B"))
+
+        _messages, _sent, notices = env.scanner("B").poll()
+
+        stored = env.record("B", item)
+        assert stored.status == "open"
+        assert [(entry.via, entry.message_id) for entry in stored.unverified_replies] == [("relay", record["id"])]
+        assert len(notices) == 1 and "from relay remote/" in notices[0].text
+
+
+def test_unverified_replies_dedupe_by_message_and_keep_the_newest_five(tmp_path: Path) -> None:
+    # mutations: dedupe removed -> two entries for one message; bound removed -> six entries kept.
+    with _env(tmp_path) as env:
+        item = env.ask("B")
+        first = env.send("A", item, "agent one", origin="agent")
+        env.scanner("B").poll()
+        before = env.record_bytes("B", item)
+        # A restarted owner sees the same message again; its record must not change.
+        _messages, _sent, notices = env.scanner("B").poll()
+        assert notices == () and env.record_bytes("B", item) == before
+
+        later = [env.send("A", item, f"agent {index}", origin="agent") for index in range(5)]
+        env.scanner("B").poll()
+
+        kept = [entry.message_id for entry in env.record("B", item).unverified_replies]
+        assert sorted(kept) == sorted(later) and first not in kept
+
+
+def test_a_user_reply_after_unverified_ones_closes_and_later_replies_change_nothing(tmp_path: Path) -> None:
+    # mutation: the resolved check runs after the author rules -> the late agent reply is appended to a resolved item.
+    with _env(tmp_path) as env:
+        item = env.ask("B")
+        owner = env.scanner("B")
+        agent = env.send("A", item, "agent guess", origin="agent")
+        owner.poll()
+        user = env.send("A", item, "user answer")
+        owner.poll()
+        record = env.record("B", item)
+        assert (record.status, record.decision) == ("resolved", "user answer")
+        assert [entry.message_id for entry in record.unverified_replies] == [agent]
+        before = env.record_bytes("B", item)
+
+        late_user = env.send("A", item, "changed my mind")
+        late_agent = env.send("A", item, "agent again", origin="agent")
+        _messages, _sent, notices = owner.poll()
+
+        assert env.record_bytes("B", item) == before
+        assert env.record("B", item).resolved_by == ResolvedBy(user, env.project, env.sid("A"))
+        assert [(notice.message_id, notice.wrote) for notice in notices] == [(late_user, False)]
+        assert "arrived after it was resolved" in notices[0].text
+        assert late_agent not in {notice.message_id for notice in notices}
+
+
+def test_only_the_exact_id_of_this_sessions_item_matches(tmp_path: Path) -> None:
+    # mutation: the hook writes a live other session's item as if it were its own -> B's record changes.
+    with _env(tmp_path, ("A", "B", "C")) as env:
+        item = env.ask("B", "pick a database")
+        env.send("A", None, f"about {item}: pick a database")  # id in the body, no in_reply_to
+        before = env.record_bytes("B", item)
+        _messages, _sent, notices = env.scanner("B").poll()
+        assert notices == () and env.record_bytes("B", item) == before
+
+        env.send("A", item, "user answer")
+        _messages, _sent, notices = env.scanner("C").poll()  # B is live: C leaves it alone
+
+        assert notices == () and env.record_bytes("B", item) == before
+
+
+def test_a_successor_closes_a_dead_owners_item_and_never_leases_a_live_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # mutation: the owner probe removed -> C tries B's lease while B is live (the spy sees an acquire).
+    with _env(tmp_path, ("A", "B", "C")) as env:
+        live_item = env.ask("B", "live")
+        acquired: list[str] = []
+        real_acquire = SessionExecutionLease.acquire.__func__
+
+        def spy(cls, *args, **kwargs):
+            acquired.append(kwargs.get("session_id"))
+            return real_acquire(cls, *args, **kwargs)
+
+        # test-contract: seam count lease attempts made by the hook
+        monkeypatch.setattr(SessionExecutionLease, "acquire", classmethod(spy))
+        successor = env.scanner("C")
+        live_reply = env.send("A", live_item, "for the live owner")
+        _messages, _sent, notices = successor.poll()
+        assert (notices, acquired) == ((), [])
+        assert live_reply in successor.reply_hook.seen
+        assert env.record("B", live_item).status == "open"
+
+        dead_item = env.ask("B", "dead")
+        env.kill("B")
+        reply = env.send("A", dead_item, "for the dead owner")  # moves the generation
+        _messages, _sent, notices = successor.poll()
+
+        assert acquired == [env.sid("B")]  # only the dead owner's item took a lease
+        assert env.record("B", dead_item).resolved_by == ResolvedBy(reply, env.project, env.sid("A"))
+        assert env.record("B", live_item).status == "open"  # never retried
+        assert [notice.message_id for notice in notices] == [reply]
+
+
+@pytest.mark.parametrize("case", ["staged", "empty", "oversize", "spilled"])
+def test_invalid_user_replies_are_refused_with_a_reason(tmp_path: Path, case: str) -> None:
+    # mutation: the validity checks removed -> the item closes with a staged, empty, or oversize decision.
+    reasons = {
+        "staged": "staged in a TUI decisions popup",
+        "empty": "the reply is empty",
+        "oversize": "the reply is over 32,000 bytes",
+        "spilled": "the reply is over 32,000 bytes",
+    }
+    bodies = {"staged": "user answer", "empty": "   ", "oversize": "x" * 32_001, "spilled": "y" * 70_000}
+    with _env(tmp_path) as env:
+        item = env.ask("B")
+        if case == "staged":
+            AttentionReplies(env.home, env.sid("B")).stage(item, "staged answer")
+        env.send("A", item, bodies[case])
+
+        _messages, _sent, notices = env.scanner("B").poll()
+
+        assert env.record("B", item).status == "open"
+        [notice] = notices
+        assert not notice.wrote and reasons[case] in notice.text, notice.text
+        if case == "spilled":
+            assert (env.home / "projects" / env.project / "inbox" / "bodies").iterdir()
+
+
+def test_below_the_feature_epoch_a_user_reply_is_refused_and_the_journal_still_closes(tmp_path: Path) -> None:
+    # mutation: the resolved check runs after the epoch check -> the journal's own message gets a refused notice.
+    with _env(tmp_path, epoch=19) as env:
+        item, relayed = env.ask("B", "by inbox"), env.ask("B", "by journal")
+        env.send("A", item, "user answer")
+        env.send("A", item, "agent answer", origin="agent")
+        AttentionReplies(env.home, env.sid("B")).reply(relayed, "journal answer", env.sid("A"))
+
+        _messages, _sent, notices = env.scanner("B").poll()
+
+        assert env.record("B", item).status == "open"
+        assert env.record("B", item).unverified_replies == ()
+        journal = env.record("B", relayed)
+        assert (journal.status, journal.resolved_by) == ("resolved", None)
+        [notice] = notices
+        assert "storage-format advance --expected-epoch 19 --target-epoch 20" in notice.text
+
+
+def test_a_restart_repeats_no_notice_and_other_sessions_never_speak_for_a_dead_owner(tmp_path: Path) -> None:
+    # mutations: first-poll seeding removed -> the restart repeats the already-resolved notice;
+    # a no-write notice emitted for a foreign item -> C or D reports B's refused reply.
+    with _env(tmp_path, ("A", "B", "C", "D")) as env:
+        item = env.ask("B")
+        first = env.send("A", item, "first")
+        env.scanner("B").poll()
+        late = env.send("A", item, "late")
+        env.inbox.claim(env.project, late, env.sid("B"))  # the owner's model took it
+        restarted = env.scanner("B").poll()[2]
+        assert restarted == ()
+        assert env.record("B", item).resolved_by.message_id == first
+
+        staged = env.ask("B", "staged")
+        AttentionReplies(env.home, env.sid("B")).stage(staged, "popup answer")
+        env.kill("B")
+        env.send("A", staged, "inbox answer", to_session=env.sid("B"))
+        env.send("A", item, "too late", to_session=env.sid("B"))
+        for label in ("C", "D"):
+            assert env.scanner(label).poll()[2] == (), label
+            assert env.scanner(label).poll()[2] == (), label  # a restart stays quiet
+        assert env.record("B", staged).status == "open"
+
+
+def test_a_failed_lease_is_retried_by_a_forced_rescan_without_a_generation_move(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # mutations: the transient outcome added to seen, or the forced rescan removed -> the item stays open.
+    with _env(tmp_path, ("A", "B", "C")) as env:
+        item = env.ask("B")
+        env.kill("B")
+        successor = env.scanner("C")
+        successor.poll()
+        reply = env.send("A", item, "user answer")
+        # test-contract: seam the probe saw no holder; a recoverer then takes the lease first
+        monkeypatch.setattr(attention_reply_hook, "owner_state", lambda home, owner: None)
+        with session_root(env.home / "sessions") as root_fd, child_directory(root_fd, env.sid("B")) as fd:
+            lease = SessionExecutionLease.acquire(
+                fd, session_id=env.sid("B"), owner=OwnerHint("headless"), recovery=True,
+                require_unowned=True, home=env.home,
+            )
+            try:
+                assert successor.poll()[2] == ()
+            finally:
+                lease.close()
+        assert env.record("B", item).status == "open"
+        assert reply not in successor.reply_hook.seen
+
+        _messages, _sent, notices = successor.poll()  # nothing moved since
+
+        assert env.record("B", item).resolved_by == ResolvedBy(reply, env.project, env.sid("A"))
+        assert [notice.message_id for notice in notices] == [reply]
+
+
+def test_a_reply_addressed_to_a_dead_owner_reaches_its_successor(tmp_path: Path) -> None:
+    # mutation: poll_snapshot filters new candidates by to_session -> C never sees the reply.
+    with _env(tmp_path, ("A", "B", "C", "D")) as env:
+        item = env.ask("B")
+        env.kill("B")
+        reply = env.send("A", item, "user answer", to_session=env.sid("B"))
+
+        messages, _sent, notices = env.scanner("C").poll()
+
+        assert env.record("B", item).resolved_by == ResolvedBy(reply, env.project, env.sid("A"))
+        assert [notice.message_id for notice in notices] == [reply]
+        assert reply not in {message["message_id"] for message in messages}
+        assert env.inbox.new_ids(env.project, session_id=env.sid("D")) == ()
+        assert reply in {record["id"] for record in env.inbox.list(env.project)["new"]}
+
+
+def test_the_owner_waits_for_a_journal_that_holds_the_lock_at_epoch_19(tmp_path: Path) -> None:
+    # mutation: classification before journal recovery -> the owner's poll sees the open item and refuses.
+    with _env(tmp_path, epoch=19) as env:
+        item = env.ask("B")
+        owner = env.scanner("B")
+        owner.poll()
+        results: list[tuple] = []
+        polls: list[threading.Thread] = []
+
+        def poll_now() -> None:
+            # The owner polls at publish time, while the journal still holds the lock.
+            thread = threading.Thread(target=lambda: results.append(owner.poll()))
+            polls.append(thread)
+            thread.start()
+            thread.join(1.0)
+
+        AttentionReplies(env.home, env.sid("B"), on_inbox_visible=poll_now).reply(item, "journal answer", env.sid("A"))
+        polls[0].join(10)
+        assert not polls[0].is_alive()
+
+        assert env.record("B", item).status == "resolved"
+        assert results[0][2] == ()
+
+
+def test_reply_keys_round_trip_and_are_refused_below_the_epoch(tmp_path: Path) -> None:
+    # mutations: a key left out of the accepted set -> the record does not load; the write gate removed -> epoch 19 stores it.
+    with _env(tmp_path) as env:
+        item = env.ask("B")
+        old = env.record("B", item)
+        resolved_by = ResolvedBy("b" * 32, env.project, env.sid("A"))
+        replies = tuple(
+            UnverifiedReply(f"{index:032x}", "relay", "remote/p/a", "c" * 32, "2026-12-19T00:00:00Z")
+            for index in range(5)
+        )
+        stored = AttentionRecord(**{
+            **{name: getattr(old, name) for name in old.__dataclass_fields__},
+            "resolved_by": resolved_by, "unverified_replies": replies,
+        })
+        AttentionStore(env.session_dir("B"), writer_epoch=20).replace(stored)
+        assert env.record("B", item) == stored
+        raw = json.loads(env.record_bytes("B", item))
+        assert AttentionRecord.from_dict(raw) == stored
+        with pytest.raises(ValueError, match="1 to 5"):
+            AttentionRecord.from_dict({**raw, "unverified_replies": [*raw["unverified_replies"], raw["unverified_replies"][0]]})
+        for key in ("resolved_by", "unverified_replies"):
+            with pytest.raises(ValueError, match="newer storage epoch"):
+                AttentionStore(env.session_dir("B"), writer_epoch=19).replace(
+                    AttentionRecord(**{
+                        **{name: getattr(old, name) for name in old.__dataclass_fields__},
+                        key: stored.resolved_by if key == "resolved_by" else replies,
+                    })
+                )
+        assert "resolved_by" not in json.loads(env.record_bytes("B", env.ask("B", "plain")))
