@@ -40,6 +40,7 @@ from .project_inbox_sent.scanner import ProjectInboxScanner  # noqa: F401
 from .project_registry import Project, ProjectRegistry, ProjectRegistryError
 from .relay.message import MESSAGE_FIELDS, address_project, is_timestamp
 from .session_liveness import session_is_live
+from .state_snapshot import timestamp_ns
 from .storage_format import (
     CLOSED_VARIANTS,
     FEATURE_EPOCHS,
@@ -291,6 +292,7 @@ class ReplyCandidate:
 
     message_id: str
     in_reply_to: str
+    created_at: str
     status: str
     author: str | None
     origin: str
@@ -794,7 +796,7 @@ class ProjectInbox:
         self, project_id: str, *, status: str | None = None, message_id: str | None = None,
     ) -> list[dict[str, Any]] | dict[str, Any] | None:
         """Read metadata or one explicit body without claim recovery or locks."""
-        from .state_snapshot import BODY_BYTES, clip, timestamp_ns
+        from .state_snapshot import BODY_BYTES, clip
 
         if message_id is not None:
             _id(message_id)
@@ -910,25 +912,7 @@ class ProjectInbox:
                 self._reply_candidate(target.project_id, "new", record, delegations)
                 for record in records
             ]
-            listed = set()
-            for index, status in ((1, "claimed"), (2, "done")):
-                for name in sorted(os.listdir(dirs[index])):
-                    listed.add((status, name))
-                    if (status, name) not in known:
-                        try:
-                            record = self._read_record(
-                                dirs[index], name, dirs[3], resolve_body=False
-                            )
-                        except FileNotFoundError:
-                            continue
-                        except InboxError:
-                            record = None
-                        known[(status, name)] = record and self._reply_candidate(
-                            target.project_id, status, record, delegations
-                        )
-                    candidates.append(known[(status, name)])
-            for key in set(known) - listed:
-                del known[key]
+            candidates += self._cached_reply_candidates(dirs, known, target.project_id, delegations)
         if session_id is not None:
             session_id = _id(session_id, "session id")
             records = [
@@ -943,8 +927,40 @@ class ProjectInbox:
                 }}
                 for record in records
             ),
-            tuple(candidate for candidate in candidates if candidate is not None),
+            # Route in arrival order: the first user reply wins, the newest is kept.
+            tuple(sorted(
+                (candidate for candidate in candidates if candidate is not None),
+                key=lambda candidate: (timestamp_ns(candidate.created_at), candidate.message_id),
+            )),
         )
+
+    def _cached_reply_candidates(
+        self,
+        dirs: tuple[int, ...],
+        known: dict[tuple[str, str], ReplyCandidate | None],
+        project_id: str,
+        delegations: Callable[[], set[tuple[str, str]]],
+    ) -> list[ReplyCandidate | None]:
+        """Claimed and done candidates; read each record once, while it stays there."""
+        candidates: list[ReplyCandidate | None] = []
+        listed = set()
+        for index, status in ((1, "claimed"), (2, "done")):
+            for name in sorted(os.listdir(dirs[index])):
+                listed.add((status, name))
+                if (status, name) not in known:
+                    try:
+                        record = self._read_record(dirs[index], name, dirs[3], resolve_body=False)
+                    except FileNotFoundError:
+                        continue
+                    except InboxError:
+                        record = None
+                    known[(status, name)] = record and self._reply_candidate(
+                        project_id, status, record, delegations
+                    )
+                candidates.append(known[(status, name)])
+        for key in set(known) - listed:
+            del known[key]
+        return candidates
 
     def _reply_candidate(
         self,
@@ -954,12 +970,14 @@ class ProjectInbox:
         delegations: Callable[[], set[tuple[str, str]]],
     ) -> ReplyCandidate | None:
         in_reply_to = record.get("in_reply_to")
-        if in_reply_to is None:
+        # Without a valid time the reply has no place in arrival order.
+        if in_reply_to is None or not is_timestamp(record["created_at"]):
             return None
         decorated = decorate(self.registry, project_id, record, delegations(), self.sessions_root)
         return ReplyCandidate(
             message_id=record["id"],
             in_reply_to=in_reply_to,
+            created_at=record["created_at"],
             status=status,
             author=decorated.get("author"),
             origin=record["origin"],

@@ -8,6 +8,7 @@ and the stored record. Each test names the mutation it catches.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import json
 import threading
 from collections.abc import Iterator
@@ -87,12 +88,13 @@ class Env:
 
     def send(
         self, sender: str, attention_id: str | None, body: str = "use postgres", *,
-        origin: str = "user", to_session: str | None = None,
+        origin: str = "user", to_session: str | None = None, message_id: str | None = None,
     ) -> str:
         send = self.inbox.send_user if origin == "user" else self.inbox.send_agent
         return send(
             from_project=self.project, from_session=self.sid(sender), to_project=self.project,
             kind="reply", title="answer", body=body, in_reply_to=attention_id, to_session=to_session,
+            message_id=message_id,
         )
 
 
@@ -176,18 +178,26 @@ def test_an_agent_close_through_the_journal_leaves_no_unverified_entry(tmp_path:
         assert env.record("B", item).unverified_replies == ()
 
 
-@pytest.mark.parametrize("delegated", [False, True], ids=["plain", "delegated"])
-def test_an_agent_reply_is_recorded_unverified_and_the_item_stays_open(tmp_path: Path, delegated: bool) -> None:
-    # mutation: the close rule reads is_trusted (authority) instead of author -> the delegated send closes the item.
+@pytest.mark.parametrize("case", ["plain", "delegated", "authorless"])
+def test_an_agent_reply_is_recorded_unverified_and_the_item_stays_open(tmp_path: Path, case: str) -> None:
+    # mutations: the close rule reads is_trusted (authority) instead of author -> the delegated send
+    # closes the item; a missing author counts as user -> the authorless candidate closes it.
     with _env(tmp_path) as env:
         item = env.ask("B")
-        if delegated:
+        if case == "delegated":
             env.inbox.set_delegation(env.project, env.project, "reply", enabled=True)
-        message_id = env.send("A", item, "agent says yes", origin="agent")
+        message_id = env.send("A", item, "agent says yes", origin="user" if case == "authorless" else "agent")
         trusted = env.inbox.list(env.project)["new"][0]["authority"] == "trusted_assignment"
-        assert trusted is delegated
+        assert trusted is (case != "plain")
 
-        _messages, _sent, notices = env.scanner("B").poll()
+        if case == "authorless":
+            # A record with no author (written below the delegation epoch) never closes.
+            [candidate] = env.inbox.poll_snapshot(env.project).candidates
+            hook = env.scanner("B").reply_hook
+            notices, transient = hook.handle([dataclasses.replace(candidate, author=None)])
+            assert not transient
+        else:
+            _messages, _sent, notices = env.scanner("B").poll()
 
         record = env.record("B", item)
         assert record.status == "open"
@@ -242,6 +252,23 @@ def test_unverified_replies_dedupe_by_message_and_keep_the_newest_five(tmp_path:
 
         kept = [entry.message_id for entry in env.record("B", item).unverified_replies]
         assert sorted(kept) == sorted(later) and first not in kept
+
+
+def test_the_earlier_of_two_user_replies_seen_in_one_poll_closes_the_item(tmp_path: Path) -> None:
+    # mutation: candidates routed in message-id order -> the later reply, whose id sorts first, closes it.
+    with _env(tmp_path) as env:
+        item = env.ask("B")
+        owner = env.scanner("B")
+        owner.poll()
+        first = env.send("A", item, "first answer", message_id="f" * 32)
+        later = env.send("A", item, "later correction", message_id="0" * 32)
+
+        _messages, _sent, notices = owner.poll()
+
+        record = env.record("B", item)
+        assert (record.decision, record.resolved_by) == ("first answer", ResolvedBy(first, env.project, env.sid("A")))
+        assert [(notice.message_id, notice.wrote) for notice in notices] == [(first, True), (later, False)]
+        assert "arrived after it was resolved" in notices[1].text
 
 
 def test_a_user_reply_after_unverified_ones_closes_and_later_replies_change_nothing(tmp_path: Path) -> None:

@@ -59,7 +59,8 @@ class ProjectInboxScanner:
         self.reply_hook = reply_hook
         # Reply candidates read from claimed and done, by name.
         self._known_replies: dict[tuple[str, str], ReplyCandidate | None] = {}
-        # A transient hook failure forces one rescan even when nothing moved.
+        # A transient hook failure forces one rescan even when nothing moved;
+        # if that rescan fails again, the next try waits for a generation move.
         self.rescan_pending = False
 
     @property
@@ -106,11 +107,13 @@ class ProjectInboxScanner:
 
     def _apply_replies(self, snapshot: InboxSnapshot | None) -> tuple[ReplyNotice, ...]:
         """Run the close hook after the snapshot released the inbox lock (lock order)."""
-        self.rescan_pending = False
-        if snapshot is None or self.reply_hook is None or not snapshot.candidates:
+        forced, self.rescan_pending = self.rescan_pending, False
+        if snapshot is None or self.reply_hook is None:
             return ()
+        # Even with no candidates: the first call seeds the hook's quiet set.
         notices, transient = self.reply_hook.handle(snapshot.candidates)
-        self.rescan_pending = transient
+        # One forced rescan per failure; a failure that lasts waits for a generation move.
+        self.rescan_pending = transient and not forced
         return notices
 
     def _generation_signature(self) -> _Signature:

@@ -2100,13 +2100,15 @@ Attention {attention_id, project_id, session_id, kind, requires_action, status, 
 ```
 
 An Attention row has two optional fields. `resolved_by`
-`{message_id, from_project, from_session}` is present when a user inbox
-message whose `in_reply_to` names the item closed it; it names that message.
-`unverified_replies` is a list of at most 5 entries
-`{message_id, via, from_project, from_session, received_at}`, newest kept: an
-agent (`via: "inbox"`) or relay (`via: "relay"`) message named the item but
-could not close it, so the item stays open. Neither field carries a message
-body or title. Only a message the local user sent closes an item.
+`{message_id, from_project, from_session}` names the inbox message that closed
+the item: a user inbox message whose `in_reply_to` names it, or the message an
+authorized close sent (a `/decisions` reply or `resolve_attention`). Do not
+label it a user reply from this field alone. `unverified_replies` is a list of
+at most 5 entries `{message_id, via, from_project, from_session, received_at}`,
+newest kept: an agent (`via: "inbox"`) or relay (`via: "relay"`) message named
+the item but could not close it, so the item stays open. Neither field carries
+a message body or title. An inbox message closes an item only when the local
+user sent it; agent and relay messages never do.
 
 Project `path` is the canonical integration root, or `null` when there is none.
 `memory_count` counts all listed memory rows, including legacy files whose
@@ -5334,8 +5336,9 @@ records or use `status: "done"` for resolved history.
 
 `/decisions action` and `/decisions fyi` select the corresponding open list
 for the attached session's project. `/decisions closed` lists the items of
-that project that a user reply message closed, newest first, with the
-session and message that closed each one. Bare `/decisions` still lists both over
+that project that a reply message closed (a user inbox reply or an authorized
+close, as `resolved_by` above), newest first, with the session and message
+that closed each one. Bare `/decisions` still lists both over
 serve. Reading does not acknowledge an FYI note; `/decisions dismiss <id>`
 resolves it in the owning session.
 
