@@ -4,14 +4,23 @@ from __future__ import annotations
 
 import asyncio
 import io
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping, Sequence
 from typing import Any
 
-from .executor import ExecutorFailure, Frame, Point
+from .executor import (
+    ExecutorFailure,
+    Frame,
+    LaunchedApp,
+    Point,
+    SelectedTarget,
+    TargetApp,
+    TargetWindow,
+)
 from .scaling import fit
 
 DEFAULT_TARGET = "fake pid 1 start 0 window 1"
 DEFAULT_TITLE = "fake"
+DEFAULT_BUNDLE_ID = "com.example.Fake"
 
 
 class FakeComputerExecutor:
@@ -28,6 +37,9 @@ class FakeComputerExecutor:
         title: str = DEFAULT_TITLE,
         fail: Mapping[int | str, ExecutorFailure] | None = None,
         effects: Mapping[str, str] | None = None,
+        apps: Sequence[TargetApp] | None = None,
+        hard_denied: Collection[str] = (),
+        launchable: Mapping[str, TargetApp] | None = None,
     ) -> None:
         self.width = width
         self.height = height
@@ -37,6 +49,25 @@ class FakeComputerExecutor:
         self.title = title
         self._fail: dict[int | str, ExecutorFailure] = dict(fail) if fail else {}
         self._effects: dict[str, str] = dict(effects) if effects else {}
+        self._apps: list[TargetApp] = (
+            list(apps)
+            if apps is not None
+            else [
+                TargetApp(
+                    bundle_id=DEFAULT_BUNDLE_ID,
+                    pid=1,
+                    windows=(TargetWindow(id=1, title=title),),
+                )
+            ]
+        )
+        self._hard_denied: frozenset[str] = frozenset(
+            bundle.lower() for bundle in hard_denied
+        )
+        self._launchable: dict[str, TargetApp] | None = (
+            {bundle.lower(): app for bundle, app in launchable.items()}
+            if launchable is not None
+            else None
+        )
         self._initial_image_size = fit(width, height)
         self.actions: list[tuple[str, str, dict[str, Any]]] = []
         self.pointer_position: Point = (0.0, 0.0)
@@ -206,6 +237,77 @@ class FakeComputerExecutor:
             self.mouse_down = False
             raise
 
+    async def list_targets(self) -> tuple[TargetApp, ...]:
+        self._record_and_check("targets", self.target, {}, fallback_fail_key="list")
+        return tuple(
+            app for app in self._apps if app.bundle_id.lower() not in self._hard_denied
+        )
+
+    async def select_target(
+        self, bundle_id: str, *, window_title: str | None = None
+    ) -> SelectedTarget:
+        self._record_and_check(
+            "select",
+            bundle_id,
+            {"bundle_id": bundle_id, "window_title": window_title},
+        )
+        normalized = bundle_id.lower()
+        if normalized in self._hard_denied:
+            raise ExecutorFailure("hard_denied", f"{bundle_id} is never allowed")
+        app = next(
+            (item for item in self._apps if item.bundle_id.lower() == normalized),
+            None,
+        )
+        if app is None:
+            raise ExecutorFailure(
+                "not_allowed", f"{bundle_id} is not running; launch it first"
+            )
+        if window_title is not None:
+            window = next(
+                (item for item in app.windows if item.title == window_title),
+                None,
+            )
+        else:
+            window = app.windows[0] if app.windows else None
+        if window is None:
+            raise ExecutorFailure(
+                "unsupported", f"{bundle_id} has no on-screen window"
+            )
+        self.target = f"{app.bundle_id} pid {app.pid} window {window.id}"
+        self.title = window.title
+        return SelectedTarget(target=self.target, title=self.title)
+
+    async def launch_target(self, bundle_id: str) -> LaunchedApp:
+        self._record_and_check("launch", bundle_id, {"bundle_id": bundle_id})
+        normalized = bundle_id.lower()
+        if normalized in self._hard_denied:
+            raise ExecutorFailure("hard_denied", f"{bundle_id} is never allowed")
+        existing = next(
+            (item for item in self._apps if item.bundle_id.lower() == normalized),
+            None,
+        )
+        if existing is not None:
+            return LaunchedApp(bundle_id=existing.bundle_id, pid=existing.pid)
+        if self._launchable is not None:
+            app = self._launchable.get(normalized)
+            if app is None:
+                raise ExecutorFailure("unsupported", f"{bundle_id} is not installed")
+            self._apps.append(app)
+            return LaunchedApp(bundle_id=app.bundle_id, pid=app.pid)
+        next_pid = max((item.pid for item in self._apps), default=0) + 1
+        next_window_id = (
+            max((win.id for item in self._apps for win in item.windows), default=0) + 1
+        )
+        launched = TargetApp(
+            bundle_id=bundle_id,
+            pid=next_pid,
+            windows=(
+                TargetWindow(id=next_window_id, title=bundle_id.rsplit(".", 1)[-1]),
+            ),
+        )
+        self._apps.append(launched)
+        return LaunchedApp(bundle_id=launched.bundle_id, pid=launched.pid)
+
     async def release_all(self) -> None:
         self.mouse_down = False
         self.released_count += 1
@@ -216,6 +318,7 @@ class FakeComputerExecutor:
 
 
 __all__ = [
+    "DEFAULT_BUNDLE_ID",
     "DEFAULT_TARGET",
     "DEFAULT_TITLE",
     "FakeComputerExecutor",

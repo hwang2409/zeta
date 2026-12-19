@@ -15,7 +15,16 @@ from pathlib import Path
 from typing import Any, get_args
 
 from ...config.computer_paths import DEFAULT_SOCKET_PATH
-from .executor import ExecutorFailure, FailureKind, Frame, Point
+from .executor import (
+    ExecutorFailure,
+    FailureKind,
+    Frame,
+    LaunchedApp,
+    Point,
+    SelectedTarget,
+    TargetApp,
+    TargetWindow,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -101,6 +110,53 @@ def _parse_cursor(reply: Mapping[str, Any]) -> tuple[str, Point]:
     ):
         raise ExecutorFailure("internal", "invalid cursor_position reply")
     return (target, (float(x), float(y)))
+
+
+def _parse_targets(reply: Mapping[str, Any]) -> tuple[TargetApp, ...]:
+    raw_targets = reply.get("targets")
+    if not isinstance(raw_targets, list):
+        raise ExecutorFailure("internal", "malformed targets reply from helper")
+    apps: list[TargetApp] = []
+    for raw_app in raw_targets:
+        if not isinstance(raw_app, Mapping):
+            raise ExecutorFailure("internal", "malformed targets reply from helper")
+        bundle_id = raw_app.get("bundle_id")
+        pid = raw_app.get("pid")
+        raw_windows = raw_app.get("windows")
+        if (
+            not isinstance(bundle_id, str)
+            or not bundle_id
+            or type(pid) is not int
+            or not isinstance(raw_windows, list)
+        ):
+            raise ExecutorFailure("internal", "malformed targets reply from helper")
+        windows: list[TargetWindow] = []
+        for raw_window in raw_windows:
+            if not isinstance(raw_window, Mapping):
+                raise ExecutorFailure("internal", "malformed targets reply from helper")
+            window_id = raw_window.get("id")
+            title = raw_window.get("title", "")
+            if type(window_id) is not int or not isinstance(title, str):
+                raise ExecutorFailure("internal", "malformed targets reply from helper")
+            windows.append(TargetWindow(id=window_id, title=title))
+        apps.append(TargetApp(bundle_id=bundle_id, pid=pid, windows=tuple(windows)))
+    return tuple(apps)
+
+
+def _parse_selected_target(reply: Mapping[str, Any]) -> SelectedTarget:
+    target = reply.get("target")
+    title = reply.get("title", "")
+    if not isinstance(target, str) or not target or not isinstance(title, str):
+        raise ExecutorFailure("internal", "malformed select reply from helper")
+    return SelectedTarget(target=target, title=title)
+
+
+def _parse_launched_app(reply: Mapping[str, Any]) -> LaunchedApp:
+    bundle_id = reply.get("bundle_id")
+    pid = reply.get("pid")
+    if not isinstance(bundle_id, str) or not bundle_id or type(pid) is not int:
+        raise ExecutorFailure("internal", "malformed launch reply from helper")
+    return LaunchedApp(bundle_id=bundle_id, pid=pid)
 
 
 async def send_helper_request(
@@ -441,6 +497,23 @@ class MacOSComputerExecutor:
             except ExecutorFailure:
                 self._drop_connection()
                 raise
+
+    async def list_targets(self) -> tuple[TargetApp, ...]:
+        reply = await self._call_lease_op("targets")
+        return _parse_targets(reply)
+
+    async def select_target(
+        self, bundle_id: str, *, window_title: str | None = None
+    ) -> SelectedTarget:
+        payload: dict[str, Any] = {"bundle_id": bundle_id}
+        if window_title is not None:
+            payload["window_title"] = window_title
+        reply = await self._call_lease_op("select", payload)
+        return _parse_selected_target(reply)
+
+    async def launch_target(self, bundle_id: str) -> LaunchedApp:
+        reply = await self._call_lease_op("launch", {"bundle_id": bundle_id})
+        return _parse_launched_app(reply)
 
     async def release_all(self) -> None:
         if self._writer is None or self._writer.is_closing():

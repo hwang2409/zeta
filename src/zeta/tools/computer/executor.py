@@ -39,6 +39,48 @@ class ExecutorFailure(Exception):
         self.completed: bool = completed
 
 
+def format_failure(exc: ExecutorFailure) -> str:
+    """Format one ``ExecutorFailure`` into the model-facing ``<kind>: message`` string."""
+
+    text = f"{exc.kind}: {exc.message}"
+    if exc.completed:
+        text = f"{text}; the action was performed"
+    return text
+
+
+@dataclass(frozen=True, slots=True)
+class TargetWindow:
+    """One on-screen layer-0 window owned by a targetable application."""
+
+    id: int
+    title: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class TargetApp:
+    """One running targetable application and its on-screen layer-0 windows."""
+
+    bundle_id: str
+    pid: int
+    windows: tuple[TargetWindow, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class SelectedTarget:
+    """Pinned window identity returned by ``select_target``."""
+
+    target: str
+    title: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class LaunchedApp:
+    """Launched application identity returned by ``launch_target``."""
+
+    bundle_id: str
+    pid: int
+
+
 @dataclass(frozen=True, slots=True)
 class Frame:
     """One captured frame of a target window or display.
@@ -109,6 +151,14 @@ class ComputerExecutor(Protocol):
 
     async def cursor_position(self) -> tuple[str, Point]: ...
 
+    async def list_targets(self) -> tuple[TargetApp, ...]: ...
+
+    async def select_target(
+        self, bundle_id: str, *, window_title: str | None = None
+    ) -> SelectedTarget: ...
+
+    async def launch_target(self, bundle_id: str) -> LaunchedApp: ...
+
     async def release_all(self) -> None: ...
 
     async def close(self) -> None: ...
@@ -137,6 +187,11 @@ __all__ = [
     "ExecutorFailure",
     "FailureKind",
     "Frame",
+    "LaunchedApp",
     "Point",
+    "SelectedTarget",
+    "TargetApp",
+    "TargetWindow",
     "build_executor",
+    "format_failure",
 ]
