@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 from datetime import UTC, datetime
 from itertools import product
@@ -9,7 +10,7 @@ from types import SimpleNamespace
 import pytest
 
 from tests.support.fake_backend import FakeBackend
-from tests.support.owned import await_or_fail
+from tests.support.owned import await_or_fail, hang_guard
 from tests.test_server import _connect, _event, _read, _request
 from tests.test_session_tree_budget_enforcement import _Attempt, _Backend, _end
 from zeta.agent import runner
@@ -44,6 +45,12 @@ async def _hello(reader, writer, features):
     return (await _request(reader, writer, 1, "hello", {
         "protocol_version": "1.2", "features": features,
     }))[-1]["result"]["capabilities"]["features"]
+
+
+async def _root_settled(control) -> None:
+    async with asyncio.timeout(hang_guard()):
+        while control.holds_work() or control._background_wake_pending is not None:
+            await asyncio.sleep(0)
 
 
 async def _budget_event(reader, name):
@@ -169,6 +176,10 @@ async def test_child_crossing_serve_to_tui(tmp_path, monkeypatch, window):
         rendered = render_event(StreamEvent(event.type, data=exhausted["data"])).plain
         assert ("exhausted: tokens (10/10)" if window else second) in rendered
         assert render_event(StreamEvent(event.type, data={**event.data, "extra": True})) is None
+        if window:
+            # The root's child-completion notification turns are refused in this window; a turn
+            # admitted after the day changes would charge the new window.
+            await _root_settled(server.controllers.attached().control)
         baseline = (await _request(reader, writer, 30, "status", {}))[-1]["result"][WINDOW if window else FIELD]
         assert (BudgetWindowSnapshot if window else BudgetSnapshot).from_wire(baseline).exhausted == ("tokens",)
         if window:

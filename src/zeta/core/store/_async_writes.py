@@ -7,6 +7,7 @@ import copy
 import threading
 import weakref
 from collections.abc import Awaitable, Callable, Mapping
+from contextlib import suppress
 from dataclasses import dataclass, replace
 from dataclasses import field as dataclass_field
 from typing import TYPE_CHECKING, Any, ClassVar
@@ -16,15 +17,19 @@ from ...protocol.terminal_error import TerminalError
 from ..agent_progress import remove_live_agent_lifecycle
 from ..checkpoints import ConversationIntegrityError
 from ..checkpoints.mutation import (
+    AppendConversationRows,
     CommittedDelta,
+    ConversationDedupeKey,
     ConversationGenerationConflict,
     ConversationMutation,
+    ConversationRow,
     MutationCancellationPolicy,
     _copy_patch_value,
     _cursor,
     _ResidentPatch,
     execute_mutation,
 )
+from ..session_tree_budget import WINDOW_EVENT_KEY, WINDOW_EVENT_ROW
 from ._pending_prompts import (
     PendingPromptsClosedError,
     PendingPromptWriterReloadedError,
@@ -1168,16 +1173,12 @@ class AsyncDurableWritesMixin:
             return await self._commit_async_unlocked(command, expected_generation)
 
     async def append_budget_window_event_async(self: ConversationStore, data: dict[str, Any]) -> CommittedDelta[Any]:
-        from ..checkpoints.mutation import (
-            AppendConversationRows,
-            ConversationDedupeKey,
-            ConversationRow,
-        )
-        from ..session_tree_budget import WINDOW_EVENT_KEY, WINDOW_EVENT_ROW
-
         key = ConversationDedupeKey(namespace=WINDOW_EVENT_KEY, id=data["event_id"])
         command = AppendConversationRows((ConversationRow(WINDOW_EVENT_ROW, data),), key)
         async with self._async_write_lock:
+            for _attempt in range(2):  # a resident sync append can race the commit; the dedupe key makes a retry safe
+                with suppress(ConversationGenerationConflict):
+                    return await self._commit_async_unlocked(command, self.conversation_generation)
             return await self._commit_async_unlocked(command, self.conversation_generation)
 
     async def _before_committed_install(self: ConversationStore) -> None:
