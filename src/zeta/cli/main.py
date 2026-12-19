@@ -27,6 +27,7 @@ from ..storage_format import (
     feature_enabled,
     writer_epoch,
 )
+from .computer import add_computer_parser
 from .relay import add_relay_parser
 from .retention import create_tui_app
 
@@ -493,6 +494,7 @@ def build_parser() -> argparse.ArgumentParser:
     storage_format_advance.add_argument(
         "--target-epoch", type=int, default=writer_epoch()
     )
+    add_computer_parser(commands)
     completion_parser = commands.add_parser(
         "completion",
         help="print a static shell completion script",
@@ -1156,6 +1158,8 @@ def _main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(original_argv)
     if args.command == "relay":
         return args.relay_handler(args)
+    if args.command == "computer":
+        return args.computer_handler(args)
     if args.command == "__remote_bridge":
         from ..remote.bridge import run as run_remote_bridge
 

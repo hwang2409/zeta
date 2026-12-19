@@ -134,7 +134,7 @@ _COMMAND_KEYS = frozenset({"command_niceness"})
 _VOICE_KEYS = frozenset({"engine", "model"})
 _AGENTS_KEYS = frozenset({"explicit_finish", "max_depth", "stall_notice_minutes"})
 _COMPUTER_KEYS = frozenset({"executor"})
-_COMPUTER_EXECUTORS = frozenset({"fake"})
+_COMPUTER_EXECUTORS = frozenset({"fake", "macos"})
 _EMPTY_MAPPING: Mapping[str, Any] = MappingProxyType({})
 
 

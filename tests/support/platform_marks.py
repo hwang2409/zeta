@@ -105,6 +105,8 @@ _MODULES = {
     "zeta.remote.descriptor": SOCKETS,
     "zeta.server.diagnostics": SOCKETS,
     "zeta.tools._shared.sandbox": FILESYSTEM,
+    "zeta.tools.computer.macos": SOCKETS,
+    "zeta.cli.computer": PROCESSES,
     "zeta.tui.stderr_capture": EVENT_LOOP,
 }
 # Product modules that use a platform primitive but whose tests need no macOS run, each
