@@ -502,6 +502,7 @@ async def test_inbox_send_names_an_attention_item_only_with_inbox_reply_to(tmp_p
         })
         assert "result" in created[-1], created
         refused = await _request(reader, writer, "ungated", "project_inbox_send", params)
+        assert "error" in refused[-1], "in_reply_to was accepted without inbox_reply_to_v1"
         assert refused[-1]["error"]["code"] == -32602, refused
     finally:
         await close_serve(server, writer)
