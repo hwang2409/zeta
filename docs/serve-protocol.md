@@ -5483,8 +5483,14 @@ Requests (physical native transport attempts) and provider turns (logical
 native completions) are charged before their respective calls and cannot
 overshoot. Tokens are observed normalized input plus output usage (cache input
 once, no double counting of reasoning). After observed tokens reach the limit,
-no new calls are admitted. Overshoot is bounded by the observed usage of calls
-in flight at the crossing, at most one per concurrently running native session.
+no new calls are admitted. Each native session has three in-flight slots: one
+shared by its `foreground`, `background`, and `notification` calls, one for
+`compaction`, and one for `memory`. A slot holds at most one unsettled attempt;
+an attempt for a busy slot is refused at once with
+`session_tree_budget_in_flight` and does not wait. Calls in different slots
+never block each other, so a long memory catch-up does not refuse the
+session's turns. Overshoot is bounded by the observed usage of calls in flight
+at the crossing, at most one per running native session per slot.
 `in_flight` is the integer count of admitted attempts not yet settled, not a
 reservation. Already admitted calls finish and count; tools and completed results
 are not canceled or discarded by a crossing.
@@ -5505,7 +5511,13 @@ A restart retains limits and charges, retiring stale in-flight markers without
 inventing usage. Reconnecting without the feature omits budget projections and
 events but cannot reset or bypass enforcement; the terminal error stays bounded.
 Unbudgeted sessions and old-client projections are unchanged. The cumulative
-budget ledger requires storage epoch 16 or later.
+budget ledger requires storage epoch 16 or later. Both ledger versions keep at
+most one in-flight marker per session per slot, keyed by the stored
+`source_kind`, so ledgers from earlier builds load unchanged. A build from
+before per-slot markers rejects a ledger that holds two markers for one session
+(for example `memory` and `foreground`) as invalid budget data, so after a
+rollback that root's budgeted calls fail until a current build settles or
+retires those markers.
 
 ### UTC-day session-tree budgets (`session_tree_budget_windows_v1`)
 
