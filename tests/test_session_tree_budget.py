@@ -267,7 +267,7 @@ async def test_distinct_sessions_settle_overshoot_exactly_once(ledger, tmp_path)
     one, two = await await_or_fail(
         asyncio.gather(owner.admit_attempt(left), other.admit_attempt(right)), what="admit sibling attempts",
     )
-    same_session = await other.admit_turn(BudgetSource(_ROOT.session_id, "memory"))
+    same_session = await other.admit_turn(BudgetSource(_ROOT.session_id, "notification"))
     with pytest.raises(BudgetRefusal) as exc:
         await other.admit_attempt(same_session)
     assert exc.value.reason == "in_flight"
