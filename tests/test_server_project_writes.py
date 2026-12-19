@@ -232,7 +232,10 @@ async def test_format_two_entry_add_and_update_are_undoable(tmp_path: Path) -> N
         restored = await _memory(controller, beta)
         assert undo_update["revision"] == restored["digest"]
         assert "use serve adds" in rendered(restored)
-        undo_add = (await update("undo-add", restored["digest"], {"op": "undo"}))["result"]
+        # A bare undo now would undo that undo, so name the add's version.
+        undo_add = (await update("undo-add", restored["digest"], {
+            "op": "undo", "target": added["result"]["data"]["version_id"],
+        }))["result"]
         emptied = await _memory(controller, beta)
         assert undo_add["revision"] == emptied["digest"]
         assert rendered(emptied) == rendered(first)
