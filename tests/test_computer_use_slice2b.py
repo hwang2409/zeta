@@ -667,20 +667,29 @@ async def test_stop_during_op_start_resumes_and_cli_commands(
         cmds.append(cmd)
         return subprocess.CompletedProcess(cmd, 0, "", "")
 
-    assert await asyncio.to_thread(run_start, paths=paths, runner=_noop_runner) == 1
+    with monkeypatch.context() as mp:
+        mp.setattr(computer_cli, "_HELPER_START_TIMEOUT_SECONDS", 0.15)
+        mp.setattr(computer_cli, "_HELPER_START_POLL_INTERVAL_SECONDS", 0.02)
+        assert await asyncio.to_thread(run_start, paths=paths, runner=_noop_runner) == 1
     assert "helper=not_running" in capsys.readouterr().out
     assert cmds == [["launchctl", "kickstart", expected_service]]
 
-    # When kickstart brings the helper back, `run_start` queries again and succeeds.
+    # When kickstart brings the helper back asynchronously after returning,
+    # `run_start` retries until it replies and succeeds.
     running_loop = asyncio.get_running_loop()
     restarted = FakeHelperServer(sock, stop_path=stop_path)
     cmds.clear()
+    delayed_futures: list[Any] = []
+
+    async def _delayed_start() -> None:
+        await asyncio.sleep(0.15)
+        await restarted.start()
 
     def _kickstart_runner(cmd: list[str]) -> subprocess.CompletedProcess[str]:
         cmds.append(cmd)
         if cmd[:2] == ["launchctl", "kickstart"]:
-            asyncio.run_coroutine_threadsafe(restarted.start(), running_loop).result(
-                timeout=hang_guard()
+            delayed_futures.append(
+                asyncio.run_coroutine_threadsafe(_delayed_start(), running_loop)
             )
         return subprocess.CompletedProcess(cmd, 0, "", "")
 
@@ -706,7 +715,7 @@ async def test_stop_during_op_start_resumes_and_cli_commands(
                         {
                             "accessibility": True,
                             "screen_recording": True,
-                            "capture_consent": "granted",
+                            "capture_consent": "recorded",
                         }
                     )
                     + "\n",
@@ -725,8 +734,9 @@ async def test_stop_during_op_start_resumes_and_cli_commands(
             == 0
         )
         setup_out = capsys.readouterr().out
-        assert '"capture_consent": "granted"' in setup_out
+        assert '"capture_consent": "recorded"' in setup_out
         assert "helper=running" in setup_out
+        assert "zeta computer setup" in setup_out
         assert setup_cmds[0][:8] == [
             "open",
             "-n",
@@ -738,6 +748,42 @@ async def test_stop_during_op_start_resumes_and_cli_commands(
             "--result",
         ]
         assert setup_cmds[1] == ["launchctl", "kickstart", "-k", expected_service]
+
+        # First-run incomplete result (false/false/"not_attempted") exits 1 and names
+        # the missing items with instructions to re-run `zeta computer setup`.
+        def _incomplete_setup_runner(
+            cmd: list[str],
+        ) -> subprocess.CompletedProcess[str]:
+            if cmd[0] == "open":
+                result_idx = cmd.index("--result") + 1
+                Path(cmd[result_idx]).write_text(
+                    json.dumps(
+                        {
+                            "accessibility": False,
+                            "screen_recording": False,
+                            "capture_consent": "not_attempted",
+                        }
+                    )
+                    + "\n",
+                    encoding="utf-8",
+                )
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        assert (
+            await asyncio.to_thread(
+                run_setup,
+                paths=paths,
+                runner=_incomplete_setup_runner,
+                timeout=2.0,
+                poll_interval=0.01,
+            )
+            == 1
+        )
+        incomplete_cap = capsys.readouterr()
+        assert "accessibility" in incomplete_cap.err
+        assert "screen_recording" in incomplete_cap.err
+        assert "capture_consent (not_attempted)" in incomplete_cap.err
+        assert "then run `zeta computer setup` again" in incomplete_cap.err
 
         # `run_setup` times out cleanly if the helper never writes the result file.
         assert (
@@ -752,6 +798,8 @@ async def test_stop_during_op_start_resumes_and_cli_commands(
         )
         assert "timed out" in capsys.readouterr().err
     finally:
+        for fut in delayed_futures:
+            await await_or_fail(asyncio.wrap_future(fut), what="delayed helper start")
         await restarted.stop()
 
 

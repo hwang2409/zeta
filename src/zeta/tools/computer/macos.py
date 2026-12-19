@@ -14,12 +14,10 @@ from contextlib import suppress
 from pathlib import Path
 from typing import Any, get_args
 
+from ...cli.computer import DEFAULT_SOCKET_PATH, DEFAULT_STATE_DIR
 from .executor import ExecutorFailure, FailureKind, Frame, Point
 
 logger = logging.getLogger(__name__)
-
-DEFAULT_STATE_DIR = Path.home() / ".zeta" / "computer"
-DEFAULT_SOCKET_PATH = DEFAULT_STATE_DIR / "helper.sock"
 
 INITIAL_IMAGE_SIZE: tuple[int, int] = (1280, 800)
 _SOCKET_READ_LIMIT = 32 * 1024 * 1024  # Retina PNG replies in base64 can exceed 64 KiB.

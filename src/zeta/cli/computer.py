@@ -17,8 +17,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from ..tools.computer import macos as _macos_mod
-from ..tools.computer.macos import DEFAULT_SOCKET_PATH, DEFAULT_STATE_DIR
+DEFAULT_STATE_DIR = Path.home() / ".zeta" / "computer"
+DEFAULT_SOCKET_PATH = DEFAULT_STATE_DIR / "helper.sock"
 
 HELPER_BUNDLE_ID = "dev.zeta.computer-helper"
 DEFAULT_SIGNING_IDENTITY = "Zeta Local Code Signing"
@@ -28,13 +28,15 @@ DEFAULT_LAUNCH_AGENT_PATH = (
     Path.home() / "Library" / "LaunchAgents" / f"{HELPER_BUNDLE_ID}.plist"
 )
 
+_HELPER_START_TIMEOUT_SECONDS = 5.0
+_HELPER_START_POLL_INTERVAL_SECONDS = 0.2
 _SETUP_TIMEOUT_SECONDS = 300.0
 _SETUP_POLL_INTERVAL_SECONDS = 0.25
 _SETUP_INSTRUCTIONS = (
     "Opening ZetaComputer setup. Approve the macOS prompts as they appear:\n"
     "1. Accessibility: click Open System Settings, then turn on ZetaComputer.\n"
     "2. Screen & System Audio Recording: click Open System Settings, then turn on ZetaComputer.\n"
-    "3. Screen capture consent: click Allow to let ZetaComputer capture windows directly."
+    "3. Run `zeta computer setup` again, then click Allow on the capture prompt."
 )
 
 
@@ -50,7 +52,7 @@ class ComputerPaths:
 
 
 def default_paths() -> ComputerPaths:
-    return ComputerPaths(socket_path=_macos_mod.DEFAULT_SOCKET_PATH)
+    return ComputerPaths()
 
 
 def find_build_script() -> Path | None:
@@ -105,6 +107,38 @@ def _query_helper(
         return None, "not_running"
     except (OSError, ExecutorFailure) as exc:
         return None, str(exc)
+
+
+def _wait_for_helper(
+    socket_path: Path,
+    op: str,
+    *,
+    timeout: float | None = None,
+    poll_interval: float | None = None,
+) -> tuple[dict[str, Any] | None, str | None]:
+    resolved_timeout = (
+        _HELPER_START_TIMEOUT_SECONDS if timeout is None else timeout
+    )
+    resolved_interval = (
+        _HELPER_START_POLL_INTERVAL_SECONDS
+        if poll_interval is None
+        else poll_interval
+    )
+    deadline = time.monotonic() + max(0.0, resolved_timeout)
+    last_error: str | None = None
+    while True:
+        remaining = deadline - time.monotonic()
+        per_call_timeout = (
+            min(2.0, max(0.1, remaining)) if resolved_timeout > 0 else 2.0
+        )
+        reply, error = _query_helper(socket_path, op, timeout=per_call_timeout)
+        if reply is not None:
+            return reply, None
+        last_error = error
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return None, last_error
+        time.sleep(min(resolved_interval, remaining))
 
 
 def _run_cmd(cmd: list[str]) -> subprocess.CompletedProcess[str]:
@@ -216,7 +250,7 @@ def run_start(
     reply, _ = _query_helper(resolved.socket_path, "start", timeout=2.0)
     if reply is None and sys.platform == "darwin":
         _kickstart_helper(runner)
-        reply, _ = _query_helper(resolved.socket_path, "start", timeout=2.0)
+        reply, _ = _wait_for_helper(resolved.socket_path, "start")
     if reply is None:
         print("helper=not_running")
         return 1
@@ -326,17 +360,24 @@ def _wait_for_setup_result(
 
 
 def _setup_succeeded(result: dict[str, Any]) -> bool:
-    if not (
+    return (
         result.get("accessibility") is True
         and result.get("screen_recording") is True
-    ):
-        return False
+        and result.get("capture_consent") == "recorded"
+    )
+
+
+def _missing_setup_items(result: dict[str, Any]) -> list[str]:
+    missing: list[str] = []
+    if result.get("accessibility") is not True:
+        missing.append("accessibility")
+    if result.get("screen_recording") is not True:
+        missing.append("screen_recording")
     consent = result.get("capture_consent")
-    if isinstance(consent, bool):
-        return consent
-    if isinstance(consent, str):
-        return consent in {"granted", "ok", "allowed"}
-    return True
+    if consent != "recorded":
+        detail = f" ({consent})" if isinstance(consent, str) and consent else ""
+        missing.append(f"capture_consent{detail}")
+    return missing
 
 
 def run_setup(
@@ -398,10 +439,14 @@ def run_setup(
         return 1
     print(json.dumps(result, sort_keys=True))
     _kickstart_helper(runner, kill=True)
+    _wait_for_helper(resolved.socket_path, "status")
     status_rc = run_status(paths=resolved)
     if not _setup_succeeded(result):
+        missing = ", ".join(_missing_setup_items(result))
         print(
-            "zeta computer setup: permissions or capture consent incomplete",
+            f"zeta computer setup: missing {missing}; "
+            "approve the pending permissions in System Settings, "
+            "then run `zeta computer setup` again",
             file=sys.stderr,
         )
         return 1
@@ -507,6 +552,8 @@ def _handle_uninstall(_args: argparse.Namespace) -> int:
 
 
 __all__ = [
+    "DEFAULT_SOCKET_PATH",
+    "DEFAULT_STATE_DIR",
     "ComputerPaths",
     "add_computer_parser",
     "default_paths",
