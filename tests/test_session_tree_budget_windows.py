@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import subprocess
 import sys
+import threading
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta, timezone
 from types import SimpleNamespace
@@ -27,6 +29,7 @@ from zeta.core.session_tree_budget import (
     SessionTreeBudget,
 )
 from zeta.core.store import ConversationStore
+from zeta.protocol.types import Message, MessageRole, TextContent
 from zeta.runtime.loop.session_startup import SessionStartupMixin
 from zeta.storage_format import advance
 
@@ -431,3 +434,106 @@ asyncio.run(opened.store.append_budget_window_event_async(json.loads(sys.argv[3]
             task.cancel()
             await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), hang_guard())
         await asyncio.to_thread(loop.store.close)
+
+
+async def _window_drain_with_resident_races(tmp_path, races: int):
+    """A window drainer whose first `races` commits lose to a resident sync append."""
+    advance(tmp_path, expected_epoch=0, target_epoch=17)
+    manager = SessionManager(tmp_path)
+    opened = await asyncio.to_thread(manager.create, provider="codex", model="offline", cwd=tmp_path)
+    store = opened.store
+    clock = Clock()
+    owner = SessionTreeBudget(tmp_path, opened.metadata.session_id, store.execution_lease.epoch, clock=clock)
+    loop = SessionStartupMixin()
+    loop.store = store
+    loop.context_assembler = SimpleNamespace(request_admission=SimpleNamespace(tree_budget=owner))
+    loop.live = []
+    loop._publish_background_event = loop.live.append
+    loop._closed = False
+    loop._create_task = asyncio.create_task
+    main = asyncio.get_running_loop()
+    loop.raced = 0
+
+    def resident_append(done: threading.Event) -> None:
+        try:
+            # The loop thread persists a failed turn outside the async write lock.
+            store.append_message(Message(MessageRole.ASSISTANT, [TextContent("failed turn")]))
+            loop.raced += 1
+        finally:
+            done.set()
+
+    def race() -> None:
+        # Worker thread: the durable writer already compared its cursor.
+        if loop.raced < races:
+            done = threading.Event()
+            main.call_soon_threadsafe(resident_append, done)
+            assert done.wait(hang_guard())
+
+    # test-contract: seam a resident sync append lands inside the window event commit window.
+    store._after_committed_mutation_started = race
+    await owner.create(_LIMITS, window_policy=_POLICY)
+    clock.now = _MIDNIGHT
+    return store, owner, loop
+
+
+def _window_rows(store):
+    return [store.entry(ref).data for ref in store.resident_refs() if ref.type == budget_module.WINDOW_EVENT_ROW]
+
+
+@pytest.mark.platform
+@pytest.mark.asyncio
+async def test_window_event_append_retries_a_resident_append_in_its_commit_window(tmp_path, caplog):
+    store, owner, loop = await _window_drain_with_resident_races(tmp_path, races=1)
+    try:
+        pending = await owner._pending_window_events()
+        (event,) = pending
+        with caplog.at_level(logging.WARNING):
+            await await_or_fail(loop._drain_budget_window_events(pending), what="drain window outbox")
+        assert loop.raced == 1
+        # test-contract: durability a generation conflict from a resident append retries, not defers.
+        assert _window_rows(store) == [event], caplog.text
+        assert [entry.data for entry in loop.live] == [event]
+        assert not await owner._pending_window_events()
+        assert not [record for record in caplog.records if record.levelno >= logging.WARNING]
+    finally:
+        await asyncio.to_thread(store.close)
+
+
+@pytest.mark.platform
+@pytest.mark.asyncio
+async def test_failed_window_drain_schedules_its_own_redrain(tmp_path, caplog):
+    store, owner, loop = await _window_drain_with_resident_races(tmp_path, races=3)
+    waiting = asyncio.Event()
+    go = asyncio.Event()
+    delays = []
+
+    async def wait(delay):
+        delays.append(delay)
+        waiting.set()
+        await await_or_fail(go.wait(), what="release the scheduled window redrain")
+
+    # test-contract: seam drive the redrain backoff without wall-clock sleeps.
+    loop._budget_window_redrain_wait = wait
+    try:
+        pending = await owner._pending_window_events()
+        (event,) = pending
+        with caplog.at_level(logging.WARNING):
+            await await_or_fail(loop._drain_budget_window_events(pending), what="drain window outbox")
+        assert "could not append session tree budget window event" in caplog.text
+        assert _window_rows(store) == [] and loop.live == []
+        # test-contract: durability a failed drain re-drains the outbox without another budget update.
+        await await_or_fail(waiting.wait(), what="scheduled window redrain")
+        assert await owner._pending_window_events() == pending
+        go.set()
+        await await_or_fail(loop._budget_window_redrain, what="scheduled window redrain delivers")
+        assert delays == [1.0] and loop.raced == 3
+        assert _window_rows(store) == [event]
+        assert [entry.data for entry in loop.live] == [event]
+        assert not await owner._pending_window_events()
+    finally:
+        go.set()
+        redrain = getattr(loop, "_budget_window_redrain", None)
+        if redrain is not None and not redrain.done():
+            redrain.cancel()
+            await asyncio.wait_for(asyncio.gather(redrain, return_exceptions=True), hang_guard())
+        await asyncio.to_thread(store.close)

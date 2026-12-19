@@ -1178,6 +1178,12 @@ class AsyncDurableWritesMixin:
         key = ConversationDedupeKey(namespace=WINDOW_EVENT_KEY, id=data["event_id"])
         command = AppendConversationRows((ConversationRow(WINDOW_EVENT_ROW, data),), key)
         async with self._async_write_lock:
+            # A resident sync append can land inside the commit window; the dedupe key makes a retry safe.
+            for _attempt in range(2):
+                try:
+                    return await self._commit_async_unlocked(command, self.conversation_generation)
+                except ConversationGenerationConflict:
+                    continue
             return await self._commit_async_unlocked(command, self.conversation_generation)
 
     async def _before_committed_install(self: ConversationStore) -> None:

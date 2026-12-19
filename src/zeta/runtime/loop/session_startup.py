@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import itertools
 import logging
 import os
 from collections.abc import Callable
@@ -23,9 +24,13 @@ from ...core.session_tree_budget import (
 from ...protocol.types import StreamEvent, StreamEventType
 
 logger = logging.getLogger(__name__)
+# Seconds before each re-drain of a window outbox that a drain could not deliver; the last repeats.
+_WINDOW_REDRAIN_DELAYS = (1.0, 2.0, 4.0, 8.0, 16.0, 30.0)
 
 
 class SessionStartupMixin:
+    _budget_window_redrain: asyncio.Task[None] | None = None
+
     async def prepare_session_tree_budget(self) -> SessionTreeBudget | None:
         return await self.configure_session_tree_budget()
 
@@ -78,6 +83,11 @@ class SessionStartupMixin:
         self.context_assembler.request_admission.tree_budget = owner
 
     async def _drain_budget_window_events(self, pending: tuple[dict, ...]) -> None:
+        if not await self._deliver_budget_window_events(pending):
+            self._schedule_budget_window_redrain()
+
+    async def _deliver_budget_window_events(self, pending: tuple[dict, ...]) -> bool:
+        """Append, publish, then acknowledge each event in outbox order; False leaves the rest pending."""
         owner = self.context_assembler.request_admission.tree_budget
         assert owner is not None
         for event in pending:
@@ -87,7 +97,7 @@ class SessionStartupMixin:
                 raise
             except Exception:
                 logger.warning("could not append session tree budget window event", exc_info=True)
-                return
+                return False
             if delta.duplicate is False:
                 (entry,) = delta.committed_entries
                 try:
@@ -100,7 +110,36 @@ class SessionStartupMixin:
                 await owner._ack_window_event(event["event_id"])
             except BudgetError:
                 logger.warning("could not acknowledge session tree budget window event", exc_info=True)
+                return False
+        return True
+
+    def _schedule_budget_window_redrain(self) -> None:
+        # A quiet session has no later budget update to drain the outbox; close cancels this tracked task.
+        if self._closed or (self._budget_window_redrain is not None and not self._budget_window_redrain.done()):
+            return
+        self._budget_window_redrain = self._create_task(self._redrain_budget_window_events())
+
+    async def _redrain_budget_window_events(self) -> None:
+        owner = self.context_assembler.request_admission.tree_budget
+        assert owner is not None
+        for attempt in itertools.count():
+            await self._budget_window_redrain_wait(_WINDOW_REDRAIN_DELAYS[min(attempt, len(_WINDOW_REDRAIN_DELAYS) - 1)])
+            try:
+                pending = await owner._pending_window_events()
+            except BudgetError:
+                logger.warning("could not read session tree budget window outbox", exc_info=True)
+                continue
+            try:
+                if await self._deliver_budget_window_events(pending):
+                    return
+            except ConversationDedupeConflict:
+                # A different row holds this event id; retrying cannot resolve it.
+                logger.warning("session tree budget window event conflicts with its stored row", exc_info=True)
                 return
+
+    async def _budget_window_redrain_wait(self, delay: float) -> None:
+        """Test seam: the backoff before the next outbox drain."""
+        await asyncio.sleep(delay)
 
     def _publish_budget_update(self, update: BudgetUpdate) -> None:
         if update.snapshot is None:
