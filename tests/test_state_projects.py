@@ -270,10 +270,20 @@ def seed_messaging(home):
     home.mkdir(mode=0o700, exist_ok=True)
     advance(home, expected_epoch=0)
     registry = project_registry.ProjectRegistry(home / "projects")
+    manager = SessionManager(home)
     try:
-        return registry.create_project("messaging-0", "synthetic scope", memory_profile="messaging").project_id
+        project_id = registry.create_project("messaging-0", "synthetic scope", memory_profile="messaging").project_id
+        session = manager.create(provider="codex", model="gpt-5.6-luna", cwd=str(home), project_id=project_id)
+        session.store.close()
+        sources = (MemorySource(session.metadata.session_id, 1, 1, ("user",), WHEN, 6),)
+        registry._compare_and_swap_entries(
+            project_id, expected_digest=registry._entry_memory_state(project_id).digest,
+            reconciliation_key="e" * 64, operations=(AddOperation("people", "synthetic person", sources),),
+        )
+        return project_id
     finally:
         registry._storage_lease.close()
+        manager._storage_lease.close()
 
 
 async def test_state_memory_profile_kinds(tmp_path):
@@ -281,25 +291,19 @@ async def test_state_memory_profile_kinds(tmp_path):
     params = {"project_id": project_id}
     contract = await ServeContract.start(tmp_path, "websocket")
     try:
-        writer = await contract.connect()
-        base = ["state_read_v1", "projects", "projects-memory-v2", "project_writes_v1"]
-        assert "result" in await writer.request("hello", "hello", {
-            "protocol_version": "1.2", "features": [*base, "memory_profile_kinds"],
+        client = await contract.connect()
+        assert "result" in await client.request("hello", "hello", {
+            "protocol_version": "1.2", "features": ["state_read_v1", "memory_profile_kinds"],
         })
-        show = (await writer.request("show", "project_show", params))["result"]
-        assert "result" in await writer.request("set", "project_memory_update", {
-            **params, "revision": show["memory"]["digest"],
-            "mutation": {"format": 2, "op": "set", "kind": "people", "content": "synthetic person"},
-        })
-        rows = (await writer.request("list", "state_memory", params))["result"]["items"]
+        rows = (await client.request("list", "state_memory", params))["result"]["items"]
         assert [row["kind"] for row in rows] == ["people"], "messaging memory must report its real kind"
-        detail = (await writer.request("detail", "state_memory_detail", {
+        detail = (await client.request("detail", "state_memory_detail", {
             **params, "memory_id": rows[0]["memory_id"],
         }))["result"]
         assert detail["memory"] == rows[0]
-        people = (await writer.request("filter", "state_memory", {**params, "kind": "people"}))["result"]["items"]
+        people = (await client.request("filter", "state_memory", {**params, "kind": "people"}))["result"]["items"]
         assert people == rows
-        threads = (await writer.request("empty", "state_memory", {**params, "kind": "threads"}))["result"]["items"]
+        threads = (await client.request("empty", "state_memory", {**params, "kind": "threads"}))["result"]["items"]
         assert threads == []
 
         old = await contract.connect("observer")
