@@ -3,58 +3,67 @@ import Foundation
 /// The compiled hard deny (design §7, r3). No setting, flag, environment variable, or file
 /// lifts it. Rule 1 is a static owner table; rule 2 walks the process tree.
 public enum HardDeny {
-    /// Rule 1 owners keyed by bundle id. Ids marked "verified" were read from the
-    /// Homebrew cask (`uninstall quit:` or the `Preferences/<id>.plist` zap path at
-    /// Homebrew/homebrew-cask main, 2026-12-19); the rest are the vendor's documented id
-    /// and are also caught by executable name.
-    public static let ownerBundleIDs: [String: String] = [
+    /// Normalizes a bundle id for case-insensitive comparison (LaunchServices ignores case).
+    public static func normalizeBundleID(_ bundleID: String) -> String {
+        bundleID.lowercased()
+    }
+
+    /// Rule 1 owners keyed by normalized (lowercased) bundle id. Ids marked "verified" were
+    /// read from the Homebrew cask (`uninstall quit:` or the `Preferences/<id>.plist` zap
+    /// path at Homebrew/homebrew-cask main, 2026-12-19); the rest are the vendor's
+    /// documented id and are also caught by executable name.
+    public static let ownerBundleIDs: [String: String] = Dictionary(
+        uniqueKeysWithValues: rawOwnerBundleIDs.map { (normalizeBundleID($0.0), $0.1) }
+    )
+
+    private static let rawOwnerBundleIDs: [(String, String)] = [
         // terminals
-        "com.apple.Terminal": "terminal",
-        "com.googlecode.iterm2": "terminal",
-        "com.mitchellh.ghostty": "terminal", // verified
-        "com.github.wez.wezterm": "terminal", // verified
-        "org.alacritty": "terminal", // verified
-        "net.kovidgoyal.kitty": "terminal", // verified
-        "dev.warp.Warp-Stable": "terminal", // verified
-        "co.zeit.hyper": "terminal", // verified
+        ("com.apple.Terminal", "terminal"),
+        ("com.googlecode.iterm2", "terminal"),
+        ("com.mitchellh.ghostty", "terminal"), // verified
+        ("com.github.wez.wezterm", "terminal"), // verified
+        ("org.alacritty", "terminal"), // verified
+        ("net.kovidgoyal.kitty", "terminal"), // verified
+        ("dev.warp.Warp-Stable", "terminal"), // verified
+        ("co.zeit.hyper", "terminal"), // verified
         // remote-screen clients: they can show this desktop and its terminals
-        "com.apple.ScreenSharing": "remote screen",
-        "com.apple.RemoteDesktop": "remote screen",
-        "com.microsoft.rdc.macos": "remote screen", // verified (Windows App)
-        "com.p5sys.jump.mac.viewer": "remote screen",
-        "com.p5sys.jump.mac.viewer.web": "remote screen", // verified
-        "com.realvnc.vncviewer": "remote screen", // verified
-        "com.realvnc.rvncconnect": "remote screen", // verified
+        ("com.apple.ScreenSharing", "remote screen"),
+        ("com.apple.RemoteDesktop", "remote screen"),
+        ("com.microsoft.rdc.macos", "remote screen"), // verified (Windows App)
+        ("com.p5sys.jump.mac.viewer", "remote screen"),
+        ("com.p5sys.jump.mac.viewer.web", "remote screen"), // verified
+        ("com.realvnc.vncviewer", "remote screen"), // verified
+        ("com.realvnc.rvncconnect", "remote screen"), // verified
         // GUI ssh clients
-        "com.termius-dmg.mac": "ssh client", // verified
-        "com.termius.mac": "ssh client",
-        "com.lemonmojo.RoyalTSX.App": "ssh client", // verified
-        "com.panic.Prompt3": "ssh client",
-        "com.panic.prompt": "ssh client",
+        ("com.termius-dmg.mac", "ssh client"), // verified
+        ("com.termius.mac", "ssh client"),
+        ("com.lemonmojo.RoyalTSX.App", "ssh client"), // verified
+        ("com.panic.Prompt3", "ssh client"),
+        ("com.panic.prompt", "ssh client"),
         // agent desktop apps and editors that host agent panels
-        "com.anthropic.claudefordesktop": "agent app", // verified
-        "com.openai.chat": "agent app", // verified
-        "com.openai.codex": "agent app", // verified
-        "com.openai.sky.CUAService": "agent app", // verified
-        "com.google.antigravity": "agent app", // verified
-        "com.todesktop.230313mzl4w4u92": "agent app", // Cursor
-        "com.exafunction.windsurf": "agent app", // verified (Windsurf / Devin Desktop)
-        "com.microsoft.VSCode": "agent app", // verified
-        "com.microsoft.VSCodeInsiders": "agent app",
-        "dev.zed.Zed": "agent app", // verified
-        "dev.zed.Zed-Preview": "agent app",
+        ("com.anthropic.claudefordesktop", "agent app"), // verified
+        ("com.openai.chat", "agent app"), // verified
+        ("com.openai.codex", "agent app"), // verified
+        ("com.openai.sky.CUAService", "agent app"), // verified
+        ("com.google.antigravity", "agent app"), // verified
+        ("com.todesktop.230313mzl4w4u92", "agent app"), // Cursor
+        ("com.exafunction.windsurf", "agent app"), // verified (Windsurf / Devin Desktop)
+        ("com.microsoft.VSCode", "agent app"), // verified
+        ("com.microsoft.VSCodeInsiders", "agent app"),
+        ("dev.zed.Zed", "agent app"), // verified
+        ("dev.zed.Zed-Preview", "agent app"),
         // settings and credential stores
-        "com.apple.systempreferences": "system settings",
-        "com.apple.keychainaccess": "credential store",
-        "com.apple.Passwords": "credential store",
-        "com.1password.1password": "credential store",
-        "com.agilebits.onepassword7": "credential store",
-        "com.bitwarden.desktop": "credential store", // verified
-        "org.keepassxc.keepassxc": "credential store", // verified
-        "com.dashlane.Dashlane": "credential store",
-        "com.lastpass.LastPass": "credential store", // verified
-        "in.sinew.Enpass-Desktop": "credential store", // verified
-        "me.proton.pass.electron": "credential store", // verified
+        ("com.apple.systempreferences", "system settings"),
+        ("com.apple.keychainaccess", "credential store"),
+        ("com.apple.Passwords", "credential store"),
+        ("com.1password.1password", "credential store"),
+        ("com.agilebits.onepassword7", "credential store"),
+        ("com.bitwarden.desktop", "credential store"), // verified
+        ("org.keepassxc.keepassxc", "credential store"), // verified
+        ("com.dashlane.Dashlane", "credential store"),
+        ("com.lastpass.LastPass", "credential store"), // verified
+        ("in.sinew.Enpass-Desktop", "credential store"), // verified
+        ("me.proton.pass.electron", "credential store"), // verified
     ]
 
     /// Credential, permission (TCC), and capture-consent dialog owners, bundle id and
@@ -75,11 +84,11 @@ public enum HardDeny {
         ("com.apple.screencaptureui", "screencaptureui"),
         ("dev.zeta.computer-helper", "ZetaComputer"),
     ]
-    static let promptOwnerBundleIDs = Set(promptOwners.map { $0.bundleID.lowercased() })
+    static let promptOwnerBundleIDs = Set(promptOwners.map { normalizeBundleID($0.bundleID) })
     static let promptOwnerExecutables = Set(promptOwners.map(\.executable))
 
     static func isPromptOwner(bundleID: String?, executable: String?) -> Bool {
-        if let bundleID, promptOwnerBundleIDs.contains(bundleID.lowercased()) { return true }
+        if let bundleID, promptOwnerBundleIDs.contains(normalizeBundleID(bundleID)) { return true }
         if let executable, promptOwnerExecutables.contains(executable) { return true }
         return false
     }
@@ -100,7 +109,7 @@ public enum HardDeny {
 
     /// Rule 1. Returns the reason, or nil when the app is not a static owner.
     public static func staticOwner(bundleID: String, executableName: String? = nil) -> String? {
-        if let reason = ownerBundleIDs[bundleID] { return reason }
+        if let reason = ownerBundleIDs[normalizeBundleID(bundleID)] { return reason }
         if isPromptOwner(bundleID: bundleID, executable: executableName) { return "prompt owner" }
         if let executableName, ownerExecutableNames.contains(executableName) { return "denied executable" }
         return nil

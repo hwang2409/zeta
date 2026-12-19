@@ -7,7 +7,7 @@ import Testing
 enum SourceLint {
     static let banned = [
         "cghidEventTap", ".post(tap:", "CGWarpMouseCursorPosition", "CGDisplayMoveCursorToPoint",
-        "activate(", "kAXRaiseAction", "SLPSSetFrontProcess", "AXFrontmost", "getenv",
+        "activate(", "activates = true", "kAXRaiseAction", "SLPSSetFrontProcess", "AXFrontmost", "getenv",
         "processInfo.environment",
     ]
 
@@ -30,6 +30,7 @@ enum SourceLint {
     @Test func lintCatchesEachBannedCall() {
         #expect(SourceLint.violations(in: "event.post(tap: .cghidEventTap)") == ["cghidEventTap", ".post(tap:"])
         #expect(SourceLint.violations(in: "app.activate(options: [])") == ["activate("])
+        #expect(SourceLint.violations(in: "config.activates = true") == ["activates = true"])
         #expect(SourceLint.violations(in: "let v = getenv(\"X\")") == ["getenv"])
         #expect(SourceLint.violations(in: "event.postToPid(pid)").isEmpty)
     }

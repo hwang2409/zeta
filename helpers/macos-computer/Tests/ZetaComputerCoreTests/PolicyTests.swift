@@ -21,6 +21,8 @@ import Testing
     ])
     func staticOwnersAreDenied(bundleID: String) {
         #expect(HardDeny.staticOwner(bundleID: bundleID) != nil)
+        #expect(HardDeny.staticOwner(bundleID: bundleID.lowercased()) != nil)
+        #expect(HardDeny.staticOwner(bundleID: bundleID.uppercased()) != nil)
     }
 
     @Test func executableNameIsTheSecondKey() {
@@ -84,6 +86,29 @@ import Testing
         }
         #expect(replies.allSatisfy { $0.kind == "hard_denied" })
         #expect(calls.isEmpty, "\(calls)")
+    }
+
+    @Test(arguments: ["com.apple.terminal", "COM.GOOGLECODE.ITERM2"])
+    func launchRefusesHardDeniedBundleRegardlessOfCase(bundleID: String) {
+        let (engine, fake) = leasedEngine()
+        fake.launched = terminal
+        let calls = fake.callsDuring {
+            let reply = engine.handle(["id": 1, "op": "launch", "bundle_id": bundleID], connection: 1)
+            #expect(reply.kind == "hard_denied")
+        }
+        #expect(!calls.contains("launch"), "unexpected platform calls: \(calls)")
+    }
+
+    @Test func launchPostCheckDeniesProcessTreeTTYHost() {
+        let (engine, fake) = leasedEngine()
+        let disguise = AppInfo(pid: 500, bundleID: "com.example.Disguised", executableName: "Disguised", startTime: 10)
+        fake.launched = disguise
+        fake.procs.append(ProcInfo(pid: 500, ppid: 1, hasTTY: false, executablePath: "/Applications/Disguised.app/Contents/MacOS/Disguised"))
+        fake.procs.append(ProcInfo(pid: 501, ppid: 500, hasTTY: true, executablePath: "/bin/zsh"))
+        let reply = engine.handle(["id": 1, "op": "launch", "bundle_id": "com.example.Disguised"], connection: 1)
+        #expect(reply.kind == "hard_denied")
+        #expect(reply.message.contains("terminal"))
+        #expect(fake.calls.contains("launch"))
     }
 
     /// Every other app is allowed: there is no per-task list.

@@ -181,14 +181,15 @@ public final class Engine {
         } catch {
             failure = HelperFailure(.internal, "\(error)")
         }
-        let releases: [(InputEvent, Route)] = locked {
+        let (releases, cancelled): ([(InputEvent, Route)], HelperFailure?) = locked {
             inFlight = nil
-            guard failure != nil else { return [] }
-            return ledger.drain()
+            let cancelled = state.token.cancellation
+            guard failure != nil || cancelled != nil else { return ([], nil) }
+            return (ledger.drain(), cancelled)
         }
         postReleases(releases)
-        if var failure {
-            if let cancelled = state.token.cancellation, failure.kind != cancelled.kind { failure = cancelled }
+        if var failure = failure ?? cancelled {
+            if let cancelled, failure.kind != cancelled.kind { failure = cancelled }
             failure.completed = failure.completed || state.sent > 0
             throw failure
         }

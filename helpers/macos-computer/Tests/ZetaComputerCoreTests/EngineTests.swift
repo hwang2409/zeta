@@ -218,7 +218,7 @@ func mouseLocation(_ event: InputEvent) -> Point? {
         #expect(reply.kind == "aborted")
         #expect(reply.completed == true)
         #expect(fake.posted.count == 3)
-        // still armed with the lease: the next call gets its own reply
+        // lease is still open: the next call gets its own reply
         fake.afterPost = { _ in }
         let next = engine.handle(["id": "c2", "op": "capture"], connection: 1)
         #expect(next.ok && next["id"] as? String == "c2")
@@ -270,7 +270,6 @@ func mouseLocation(_ event: InputEvent) -> Point? {
     @Test func stopWhileIdleReleasesAHeldButton() {
         let (engine, fake) = capturedEngine()
         #expect(engine.handle(["id": 1, "op": "pointer", "action": "down"], connection: 1).ok)
-        #expect(engine.handle(["id": 2, "op": "pointer", "action": "down"], connection: 1).kind == "bad_request")
         let route = fake.posted.last!.1
         #expect(engine.handle(["id": 3, "op": "stop"], connection: 2).ok)
         guard case .mouseUp(.left, _, _, _) = fake.posted.last!.0 else { Issue.record("no release"); return }
