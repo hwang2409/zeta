@@ -10,7 +10,7 @@ import pytest
 
 from tests.support.fake_backend import FakeBackend
 from tests.support.owned import await_or_fail
-from tests.test_server import _connect, _event, _request
+from tests.test_server import _connect, _event, _read, _request
 from tests.test_session_tree_budget_enforcement import _Attempt, _Backend, _end
 from zeta.agent import runner
 from zeta.core import session_tree_budget as budget_module
@@ -344,3 +344,29 @@ async def test_attaching_to_a_window_never_converts_or_weakens_it(tmp_path):
             writer.close()
             await writer.wait_closed()
             await server.close()
+
+
+async def test_foreground_turn_runs_while_memory_attempt_is_in_flight(tmp_path):
+    advance(tmp_path, expected_epoch=0, target_epoch=16)
+    backend = _Backend(_Attempt([_end()]))
+    server = ZetaServer(home=tmp_path, port=0, provider="codex", backend_factory=lambda *_: (backend, "offline"))
+    reader, writer = await _connect(server)
+    try:
+        await _hello(reader, writer, [FEATURE])
+        sid = (await _request(reader, writer, 2, "new_session", {FIELD: LIMITS}))[-1]["result"]["session"]["session_id"]
+        owner = await server.controllers.attached().runtime.loop.prepare_session_tree_budget()
+        memory = await (await owner.admit_turn(BudgetSource(sid, "memory"))).admit_attempt()
+        try:
+            await _request(reader, writer, 3, "send", {"text": "foreground while memory runs"})
+            params = {}
+            while params.get("event") not in ("turn_end", "error"):
+                params = (await await_or_fail(_read(reader), what="foreground turn terminal")).get("params", {})
+            assert params["event"] == "turn_end", params.get("error")
+            assert backend.opened and not backend.remaining
+            assert (await owner.snapshot()).in_flight == 1
+        finally:
+            await memory.settle(None)
+    finally:
+        writer.close()
+        await writer.wait_closed()
+        await server.close()
