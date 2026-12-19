@@ -3,20 +3,25 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from .attention_records import (
     AttentionRecord,
     AttentionStore,
     Broken,
     Loaded,
-    observed_epoch_for_session,
     state_attention_slots,
 )
 from .core.session import SessionMetadata, read_session_metadata
-from .core.session_execution import execution_owner_state
+from .core.session_execution import (
+    OwnerHint,
+    SessionExecutionLease,
+    execution_owner_state,
+)
 from .core.session_files import SessionError, child_directory, session_root
 from .project_errors import ProjectRegistryError
 from .project_registry import ProjectRegistry
@@ -25,6 +30,9 @@ from .runtime.project_registry_state import (
     available_project_registry,
 )
 from .storage_format import verify
+
+if TYPE_CHECKING:
+    from .attention_replies import AttentionReplies
 
 
 @dataclass(frozen=True, slots=True)
@@ -93,26 +101,113 @@ def _is_open_for_owner(record: AttentionRecord, owner: SessionMetadata) -> bool:
     )
 
 
+@dataclass(frozen=True, slots=True)
+class ItemOwner:
+    """A top-level session of the project queue that stores the item; `record` is None when broken."""
+
+    metadata: SessionMetadata
+    session_dir: Path
+    record: AttentionRecord | None
+
+    @property
+    def session_id(self) -> str:
+        return self.metadata.session_id
+
+    @property
+    def owns(self) -> bool:
+        return (
+            self.record is not None
+            and self.record.project_id == self.metadata.project_id
+            and self.record.session_id == self.metadata.session_id
+        )
+
+
+def item_owners(
+    home: Path,
+    project_id: str,
+    attention_id: str,
+    *,
+    owners: tuple[tuple[SessionMetadata, Path], ...] | None = None,
+) -> tuple[ItemOwner, ...]:
+    """The one owner lookup for an attention id: every queue session that stores it.
+
+    `owners` reuses one `attention_owners` walk across several ids.
+    """
+    epoch = verify(home).writer_epoch
+    found = []
+    for metadata, session_dir in owners if owners is not None else attention_owners(home, project_id):
+        try:
+            record = AttentionStore(session_dir, writer_epoch=epoch).get(attention_id)
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError):
+            record = None
+        found.append(ItemOwner(metadata, session_dir, record))
+    return tuple(found)
+
+
+def foreign_owner(
+    home: Path,
+    project_id: str,
+    current_session: str,
+    attention_id: str,
+    *,
+    owners: tuple[tuple[SessionMetadata, Path], ...] | None = None,
+) -> tuple[ItemOwner, ...]:
+    """Other queue sessions that own the item; a broken or misowned record raises ValueError."""
+    matches = tuple(
+        owner for owner in item_owners(home, project_id, attention_id, owners=owners)
+        if owner.session_id != current_session
+    )
+    for owner in matches:
+        if owner.record is None:
+            raise ValueError(f"attention record {attention_id} in session {owner.session_id} is broken")
+        if not owner.owns:
+            raise ValueError("attention record ownership does not match its project")
+    return matches
+
+
+@contextmanager
+def dead_owner(
+    home: Path, owner_id: str, *, registry_state: ProjectRegistryState | None = None
+) -> Iterator[AttentionReplies]:
+    """Hold a dead owner's recovery lease around its reply owner; a live owner raises SessionOwnedError."""
+    from .attention_replies import AttentionReplies
+
+    with session_root(home / "sessions") as root_fd, child_directory(root_fd, owner_id) as directory_fd:
+        lease = SessionExecutionLease.acquire(
+            directory_fd,
+            session_id=owner_id,
+            owner=OwnerHint("headless"),
+            recovery=True,
+            require_unowned=True,
+            home=home,
+        )
+        try:
+            yield AttentionReplies(home, owner_id, registry_state=registry_state)
+        finally:
+            lease.close()
+
+
+def owner_state(home: Path, owner_id: str) -> str | None:
+    """Probe the owner's lease without waiting: "owned", "recovery", "external", or None when unheld."""
+    with session_root(home / "sessions") as root_fd, child_directory(root_fd, owner_id) as directory_fd:
+        return execution_owner_state(directory_fd)
+
+
 def live_item_owner(home: Path, project_id: str, attention_id: str) -> str | None:
     """Name the session that owns an open item of the project queue, only while that session is live.
 
     A dead owner, one being recovered, an unknown item, or several owners give None.
     """
-    owners = []
-    for metadata, session_dir in attention_owners(home, project_id):
-        try:
-            record = AttentionStore(
-                session_dir, writer_epoch=observed_epoch_for_session(session_dir)
-            ).get(attention_id)
-        except (OSError, ValueError):
-            continue
-        if _is_open_for_owner(record, metadata):
-            owners.append(metadata.session_id)
+    owners = [
+        owner.session_id for owner in item_owners(home, project_id, attention_id)
+        if owner.owns and owner.record is not None and owner.record.status == "open"
+    ]
     if len(owners) != 1:
         return None
     try:
-        with session_root(home / "sessions") as root_fd, child_directory(root_fd, owners[0]) as directory_fd:
-            state = execution_owner_state(directory_fd)
+        state = owner_state(home, owners[0])
     except (OSError, SessionError):
         return None
     return owners[0] if state in {"owned", "external"} else None
@@ -265,6 +360,80 @@ def open_decisions(
     return tuple(sorted((*items, *elsewhere), key=_decision_sort_key))
 
 
+CLOSED_DAYS = 7
+CLOSED_LIMIT = 20
+
+
+def closed_by_reply(
+    home: Path,
+    session_id: str,
+    *,
+    limit: int = CLOSED_LIMIT,
+    now: datetime | None = None,
+) -> tuple[ProjectAttentionItem, ...]:
+    """Items of the viewed project's queue closed by a reply in the last 7 days, newest first."""
+    home = Path(home)
+    try:
+        project_id = read_session_metadata(home / "sessions", session_id).project_id
+    except (OSError, SessionError, ValueError):
+        return ()
+    cutoff = (now or datetime.now(UTC)).timestamp() - CLOSED_DAYS * 86_400
+    epoch = verify(home).writer_epoch
+    rows = []
+    for metadata, session_dir in attention_owners(
+        home, project_id, unassigned_session=session_id if project_id is None else None
+    ):
+        try:
+            records = AttentionStore(session_dir, writer_epoch=epoch).list()
+        except (OSError, ValueError):
+            continue
+        for record in records:
+            if (
+                isinstance(record, AttentionRecord)
+                and record.resolved_by is not None
+                and record.session_id == metadata.session_id
+                and _timestamp(record.resolved_at) >= cutoff
+            ):
+                rows.append(ProjectAttentionItem(metadata.session_id, record))
+    rows.sort(key=lambda item: _timestamp(item.record.resolved_at), reverse=True)
+    return tuple(rows[:limit])
+
+
+def _timestamp(value: str | None) -> float:
+    try:
+        return datetime.fromisoformat(value or "").timestamp()
+    except ValueError:
+        return 0.0
+
+
+def unverified_reply_lines(record: AttentionRecord, *, now: datetime | None = None) -> tuple[str, ...]:
+    """One line per reply that named the item but could not close it."""
+    return tuple(
+        f"unverified reply: {'relay' if item.via == 'relay' else 'agent'} "
+        f"{item.from_project}/{item.from_session[:8]} · message {item.message_id[:8]} · "
+        f"{compact_age(item.received_at, now=now)}"
+        for item in record.unverified_replies
+    )
+
+
+def closed_reply_line(item: ProjectAttentionItem, *, now: datetime | None = None) -> str:
+    record = item.record
+    assert isinstance(record, AttentionRecord) and record.resolved_by is not None
+    return (
+        f"{record.title} · user reply from session {record.resolved_by.from_session[:8]} · "
+        f"message {record.resolved_by.message_id[:8]} · {compact_age(record.resolved_at or '', now=now)}"
+    )
+
+
+def format_closed_decisions(items: tuple[ProjectAttentionItem, ...]) -> str:
+    if not items:
+        return f"no items closed by a reply in the last {CLOSED_DAYS} days"
+    return "\n".join(
+        [f"closed by reply (last {CLOSED_DAYS} days):"]
+        + [f"  {item.record.id} {closed_reply_line(item)}" for item in items]
+    )
+
+
 def format_open_decisions(items: tuple[DecisionItem, ...], *, fyi: bool | None) -> str:
     if fyi is not None:
         items = tuple(item for item in items if item.is_fyi == fyi)
@@ -275,11 +444,11 @@ def format_open_decisions(items: tuple[DecisionItem, ...], *, fyi: bool | None) 
         if item.other_project and not (index and items[index - 1].other_project):
             lines.append("open decisions in other projects:")
         record = item.record
-        lines.append(
-            f"  {record.id} [broken] {record.path}: {record.reason}"
-            if isinstance(record, Broken)
-            else f"  {record.id} [{record.kind}] {record.title} [{item.project_name} · {item.session_id[:8]}]"
-        )
+        if isinstance(record, Broken):
+            lines.append(f"  {record.id} [broken] {record.path}: {record.reason}")
+            continue
+        lines.append(f"  {record.id} [{record.kind}] {record.title} [{item.project_name} · {item.session_id[:8]}]")
+        lines.extend(f"    {line}" for line in unverified_reply_lines(record))
     return "\n".join(lines)
 
 

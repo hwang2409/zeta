@@ -14,18 +14,22 @@ from pathlib import Path
 from typing import Literal
 
 from .attention_records import (
+    MAX_UNVERIFIED_REPLIES,
     AttentionRecord,
     AttentionStore,
     Broken,
     Missing,
+    ResolvedBy,
+    UnverifiedReply,
     broken_record_refusal,
     observed_epoch_for_session,
 )
-from .project_inbox import AGENT_ORIGIN, USER_ORIGIN, ProjectInbox
+from .project_inbox import AGENT_ORIGIN, USER_ORIGIN, ProjectInbox, ReplyCandidate
 from .runtime.project_registry_state import (
     ProjectRegistryState,
     available_project_registry,
 )
+from .storage_format import StorageFeature, feature_enabled, storage_upgrade
 
 _MAX_REPLY_BYTES = 32_000
 
@@ -56,6 +60,38 @@ class ReplyOutcome:
         return bool(self.items) and all(
             item.status == "already-resolved" for item in self.items
         )
+
+
+MessageReplyStatus = Literal[
+    "applied", "unverified", "duplicate", "already-resolved", "refused", "ignored"
+]
+
+
+@dataclass(frozen=True, slots=True)
+class MessageReplyOutcome:
+    """What one inbox message that names an item did to it.
+
+    `applied` and `unverified` wrote the record. `already-resolved` and `refused`
+    are user messages that changed nothing; the rest are silent.
+    """
+
+    status: MessageReplyStatus
+    title: str = ""
+    reason: str = ""
+
+
+def resolved_outcome(record: AttentionRecord, candidate: ReplyCandidate) -> MessageReplyOutcome:
+    """Classify a message naming an already-resolved item; it never writes."""
+    known = {item.message_id for item in record.unverified_replies}
+    if record.resolved_by is not None:
+        known.add(record.resolved_by.message_id)
+    if candidate.message_id in known:
+        return MessageReplyOutcome("duplicate", record.title)
+    # Without resolved_by the close predates this feature or its epoch; its own
+    # message cannot be told from a late reply, so stay silent.
+    if candidate.is_user and record.resolved_by is not None:
+        return MessageReplyOutcome("already-resolved", record.title)
+    return MessageReplyOutcome("ignored", record.title)
 
 
 class ReplyConflict(ValueError):
@@ -136,6 +172,87 @@ class AttentionReplies:
             return self._outcome(
                 recovered, items=(ReplyItemOutcome(attention_id, "applied"),)
             )
+
+    def record_message_reply(self, candidate: ReplyCandidate) -> MessageReplyOutcome:
+        """Apply an inbox message that names an item of this session (the close hook).
+
+        Only a user message closes the item; any other message is recorded as an
+        unverified reply and the item stays open.
+        """
+        attention_id = self._validate_attention_id(candidate.in_reply_to)
+        with self._operation() as recovered:
+            epoch = observed_epoch_for_session(self.session_dir)
+            store = AttentionStore(self.session_dir, writer_epoch=epoch)
+            state = store.record_state(attention_id)
+            if isinstance(state, Missing):
+                return MessageReplyOutcome("ignored")
+            if isinstance(state, Broken):
+                return self._refusal(candidate, "", broken_record_refusal(state))
+            record = state.value
+            if record.session_id != self.source_session_id:
+                return MessageReplyOutcome("ignored")
+            if record.status == "resolved":
+                return resolved_outcome(record, candidate)
+            if not feature_enabled(epoch, StorageFeature.ATTENTION_MESSAGE_REPLY):
+                upgrade = storage_upgrade(epoch)
+                command = upgrade.command if upgrade is not None else "zeta storage-format advance"
+                return self._refusal(
+                    candidate, record.title, f"this zeta home is at storage epoch {epoch}; run: {command}"
+                )
+            if not candidate.is_user:
+                return self._record_unverified(store, record, candidate)
+            if any(item_id == attention_id for item_id, _ in recovered.staged):
+                return self._refusal(
+                    candidate, record.title, "a reply to it is staged in a TUI decisions popup"
+                )
+            reply = self._message_body(record, candidate)
+            if isinstance(reply, MessageReplyOutcome):
+                return reply
+            store.replace(replace(
+                record,
+                status="resolved",
+                resolved_at=_now(),
+                decision=reply,
+                resolved_by=ResolvedBy(candidate.message_id, candidate.from_project, candidate.from_session),
+            ))
+            return MessageReplyOutcome("applied", record.title)
+
+    def _message_body(
+        self, record: AttentionRecord, candidate: ReplyCandidate
+    ) -> str | MessageReplyOutcome:
+        state = self.registry_state or available_project_registry(self.home / "projects")
+        if state.registry is None:
+            raise ValueError("project registry is unavailable")
+        found = ProjectInbox(state.registry, sessions_root=self.home / "sessions").message(
+            record.project_id or "", candidate.message_id
+        )
+        if found is None:
+            return self._refusal(candidate, record.title, "the message is no longer readable")
+        body = found[1]["body"]
+        if not body.strip():
+            return self._refusal(candidate, record.title, "the reply is empty")
+        if len(body.encode()) > _MAX_REPLY_BYTES:
+            return self._refusal(candidate, record.title, f"the reply is over {_MAX_REPLY_BYTES:,} bytes")
+        return self._validate_reply(body)
+
+    @staticmethod
+    def _record_unverified(
+        store: AttentionStore, record: AttentionRecord, candidate: ReplyCandidate
+    ) -> MessageReplyOutcome:
+        if any(item.message_id == candidate.message_id for item in record.unverified_replies):
+            return MessageReplyOutcome("duplicate", record.title)
+        entry = UnverifiedReply(
+            candidate.message_id, candidate.via, candidate.from_project, candidate.from_session, _now()
+        )
+        kept = (*record.unverified_replies, entry)[-MAX_UNVERIFIED_REPLIES:]
+        store.replace(replace(record, unverified_replies=kept))
+        return MessageReplyOutcome("unverified", record.title)
+
+    @staticmethod
+    def _refusal(candidate: ReplyCandidate, title: str, reason: str) -> MessageReplyOutcome:
+        if not candidate.is_user:
+            return MessageReplyOutcome("ignored", title)
+        return MessageReplyOutcome("refused", title, reason)
 
     def _recover_locked(self) -> ReplyOutcome:
         recovered: list[ReplyItemOutcome] = []
@@ -621,9 +738,19 @@ class AttentionReplies:
             )
             current = self._record(record.id)
             if current.status == "open":
-                AttentionStore(self.session_dir, writer_epoch=observed_epoch_for_session(self.session_dir)).replace(
+                epoch = observed_epoch_for_session(self.session_dir)
+                resolved_by = (
+                    ResolvedBy(_item_message_id(record.id, reply), record.project_id, sender)
+                    if feature_enabled(epoch, StorageFeature.ATTENTION_MESSAGE_REPLY)
+                    else None
+                )
+                AttentionStore(self.session_dir, writer_epoch=epoch).replace(
                     replace(
-                        current, status="resolved", resolved_at=_now(), decision=reply
+                        current,
+                        status="resolved",
+                        resolved_at=_now(),
+                        decision=reply,
+                        resolved_by=resolved_by,
                     )
                 )
         return None

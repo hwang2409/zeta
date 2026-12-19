@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import codecs
 import datetime as dt
+import functools
 import hashlib
 import json
 import logging
@@ -16,6 +17,7 @@ import uuid
 from collections import OrderedDict
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, TypedDict
 
@@ -281,6 +283,35 @@ class InboxSender(TypedDict):
 class InboxMessageSender(TypedDict):
     message_id: str
     sender: InboxSender
+
+
+@dataclass(frozen=True, slots=True)
+class ReplyCandidate:
+    """Metadata of one inbox message that names an attention item; no body."""
+
+    message_id: str
+    in_reply_to: str
+    status: str
+    author: str | None
+    origin: str
+    from_project: str
+    from_session: str
+    to_session: str | None
+
+    @property
+    def is_user(self) -> bool:
+        """Only a local user send closes an item; relay and every agent send do not."""
+        return self.author == "user"
+
+    @property
+    def via(self) -> str:
+        return "relay" if self.origin == RELAY_ORIGIN else "inbox"
+
+
+@dataclass(frozen=True, slots=True)
+class InboxSnapshot:
+    messages: tuple[InboxMessageSender, ...]
+    candidates: tuple[ReplyCandidate, ...]
 
 
 class ProjectInbox:
@@ -808,6 +839,26 @@ class ProjectInbox:
         except _InboxNotFound:
             return [] if message_id is None else None
 
+    def message(
+        self, project: str, message_id: str, *, resolve_body: bool = True
+    ) -> tuple[str, dict[str, Any]] | None:
+        """Find one message of a project id in new, claimed, or done; None once it is gone."""
+        name = f"{_id(message_id)}.json"
+        with _storage_errors(), self._lock(project, exclusive=False) as project_fd:
+            try:
+                with self._directory_handles(project_fd, create=False) as dirs:
+                    for index, status in enumerate(("new", "claimed", "done")):
+                        try:
+                            record = self._read_record(
+                                dirs[index], name, dirs[3], resolve_body=resolve_body
+                            )
+                        except FileNotFoundError:
+                            continue
+                        return status, record
+            except _InboxNotFound:
+                pass
+        return None
+
     def _read_tracked_message(
         self,
         source_project: str,
@@ -815,48 +866,38 @@ class ProjectInbox:
         target_project: str,
         message_id: str,
     ) -> tuple[str, dict[str, Any]] | None:
-        name = f"{_id(message_id)}.json"
-
-        def read(project_fd: int) -> tuple[str, dict[str, Any]] | None:
-            try:
-                with self._directory_handles(
-                    project_fd, create=False
-                ) as dirs:
-                    for index, status in enumerate(("new", "claimed", "done")):
-                        try:
-                            record = self._read_record(
-                                dirs[index], name, dirs[3], resolve_body=False
-                            )
-                        except FileNotFoundError:
-                            continue
-                        sender = record.get("from")
-                        if not isinstance(sender, dict) or sender != {
-                            "project": source_project,
-                            "session": source_session,
-                        }:
-                            raise InboxError("tracked sent message has another sender")
-                        return status, record
-                    return None
-            except _InboxNotFound:
-                return None
-
-        with _storage_errors(), self._lock(target_project, exclusive=False) as project_fd:
-            return read(project_fd)
+        found = self.message(target_project, message_id, resolve_body=False)
+        if found is not None and found[1].get("from") != {
+            "project": source_project,
+            "session": source_session,
+        }:
+            raise InboxError("tracked sent message has another sender")
+        return found
 
     def new_ids(
         self, project: str, *, session_id: str | None = None
     ) -> tuple[str, ...]:
-        return tuple(message["message_id"] for message in self.new_message_senders(
-            project, session_id=session_id
-        ))
+        return tuple(
+            message["message_id"]
+            for message in self.poll_snapshot(project, session_id=session_id).messages
+        )
 
-    def new_message_senders(
-        self, project: str, *, session_id: str | None = None
-    ) -> tuple[InboxMessageSender, ...]:
-        """Snapshot new-message identities without loading spilled bodies."""
+    def poll_snapshot(
+        self,
+        project: str,
+        *,
+        session_id: str | None = None,
+        known: dict[tuple[str, str], ReplyCandidate | None] | None = None,
+    ) -> InboxSnapshot:
+        """New-message senders for a session plus every reply candidate, without bodies.
+
+        Candidates come from new (any recipient), claimed, and done. `known` caches
+        claimed and done records by name: they never change while they stay there.
+        """
         target = self._resolve_project(project)
         self._ensure_directories(target.project_id)
         invalid: list[dict[str, str]] = []
+        known = {} if known is None else known
         with self._directories(target.project_id, create=True) as dirs:
             self._recover_stale(
                 *dirs[:3], bodies_fd=dirs[3], inbox_fd=dirs[5], invalid=invalid
@@ -864,6 +905,30 @@ class ProjectInbox:
             records = self._read_directory(
                 dirs[0], dirs[3], status="new", invalid=invalid, resolve_body=False
             )
+            delegations = functools.cache(lambda: self._delegations(target.project_id))
+            candidates = [
+                self._reply_candidate(target.project_id, "new", record, delegations)
+                for record in records
+            ]
+            listed = set()
+            for index, status in ((1, "claimed"), (2, "done")):
+                for name in sorted(os.listdir(dirs[index])):
+                    listed.add((status, name))
+                    if (status, name) not in known:
+                        try:
+                            record = self._read_record(
+                                dirs[index], name, dirs[3], resolve_body=False
+                            )
+                        except FileNotFoundError:
+                            continue
+                        except InboxError:
+                            record = None
+                        known[(status, name)] = record and self._reply_candidate(
+                            target.project_id, status, record, delegations
+                        )
+                    candidates.append(known[(status, name)])
+            for key in set(known) - listed:
+                del known[key]
         if session_id is not None:
             session_id = _id(session_id, "session id")
             records = [
@@ -871,11 +936,36 @@ class ProjectInbox:
                 for record in records
                 if record.get("to_session") in {None, session_id}
             ]
-        return tuple(
-            {"message_id": record["id"], "sender": {
-                "project": record["from"]["project"], "session": record["from"]["session"],
-            }}
-            for record in records
+        return InboxSnapshot(
+            tuple(
+                {"message_id": record["id"], "sender": {
+                    "project": record["from"]["project"], "session": record["from"]["session"],
+                }}
+                for record in records
+            ),
+            tuple(candidate for candidate in candidates if candidate is not None),
+        )
+
+    def _reply_candidate(
+        self,
+        project_id: str,
+        status: str,
+        record: dict[str, Any],
+        delegations: Callable[[], set[tuple[str, str]]],
+    ) -> ReplyCandidate | None:
+        in_reply_to = record.get("in_reply_to")
+        if in_reply_to is None:
+            return None
+        decorated = decorate(self.registry, project_id, record, delegations(), self.sessions_root)
+        return ReplyCandidate(
+            message_id=record["id"],
+            in_reply_to=in_reply_to,
+            status=status,
+            author=decorated.get("author"),
+            origin=record["origin"],
+            from_project=record["from"]["project"],
+            from_session=record["from"]["session"],
+            to_session=record.get("to_session"),
         )
 
     def claim_wake(self, project: str, message_ids: tuple[str, ...]) -> bool:

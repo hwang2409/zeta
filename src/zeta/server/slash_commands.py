@@ -17,7 +17,13 @@ from typing import Protocol
 
 from ..accounts.store import rename_account_command
 from ..accounts.usage import format_usage_lines
-from ..attention_decisions import DecisionItem, format_open_decisions, open_decisions
+from ..attention_decisions import (
+    DecisionItem,
+    closed_by_reply,
+    format_closed_decisions,
+    format_open_decisions,
+    open_decisions,
+)
 from ..attention_records import Broken
 from ..config.settings import load_settings
 from ..core.commands.plan_commands import run_implement_command, run_plan_command
@@ -185,6 +191,11 @@ class ServerSlashSession:
             return await self._slash_decisions_batch(
                 remainder, opened.metadata.session_id
             )
+        if command == "closed":
+            closed = await asyncio.to_thread(
+                closed_by_reply, self._runtime.home, opened.metadata.session_id
+            )
+            return format_closed_decisions(closed)
         if command in {"dismiss", "reply"}:
             items = await asyncio.to_thread(
                 open_decisions,

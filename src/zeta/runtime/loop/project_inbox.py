@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 from dataclasses import dataclass
 from typing import Any
 
 from ...agent.pending_delivery import NotificationInput
+from ...attention_reply_hook import AttentionReplyHook, ReplyNotice
 from ...project_inbox import (
     SENT_STATUS_EVENT,
     InboxError,
@@ -25,6 +27,11 @@ _MAX_SENT_STATUS_LINES = 10
 class _PollResult:
     messages: tuple[InboxMessageSender, ...]
     sent: tuple[dict[str, Any], ...]
+    reply_notices: tuple[ReplyNotice, ...] = ()
+
+    @classmethod
+    def of(cls, result: tuple) -> _PollResult:
+        return cls(tuple(result[0] or ()), tuple(result[1]), tuple(result[2]))
 
 
 class ProjectInboxNotificationMixin:
@@ -86,12 +93,19 @@ class ProjectInboxNotificationMixin:
             )
             self.tool_registry.sent_message_tracker = tracker
         sent_outcome = tracker.reconcile(self.store.sent_message_receipts())
+        home = projects.root.parent
         scanner = ProjectInboxScanner(
             projects,
             project_id,
-            sessions_root=projects.root.parent / "sessions",
+            sessions_root=home / "sessions",
             session_id=self.store.session_id,
             tracker=tracker,
+            reply_hook=AttentionReplyHook(
+                home,
+                project_id,
+                self.store.session_id,
+                registry_state=self.tool_registry.project_registry_state,
+            ),
         )
         scanner._activation_sent_outcome = sent_outcome
         return scanner
@@ -148,7 +162,7 @@ class ProjectInboxNotificationMixin:
                 if not worker.cancelled():
                     worker.exception()
                 raise
-            poll = _PollResult(tuple(result[0] or ()), tuple(result[1]))
+            poll = _PollResult.of(result)
             self._pending_project_inbox_poll = poll
         await self._deliver_project_inbox_poll(scanner, poll)
         self._pending_project_inbox_poll = None
@@ -187,6 +201,7 @@ class ProjectInboxNotificationMixin:
     ) -> None:
         await ProjectInboxNotificationMixin._record_sent_statuses(self, poll.sent)
         completed = self.store.delivery_fold.completed_inbox_message_ids
+        await ProjectInboxNotificationMixin._append_reply_notices(self, poll, completed)
         in_flight = self._inbox_delivery_in_flight or ()
         messages = tuple(
             message for message in poll.messages
@@ -213,6 +228,24 @@ class ProjectInboxNotificationMixin:
                 ),
             )
         )
+
+    async def _append_reply_notices(self, poll: _PollResult, completed: Any) -> None:
+        """Persist and show the close hook's notices; a redelivered poll appends none again."""
+        notices = poll.reply_notices
+        while notices:
+            notice, notices = notices[0], notices[1:]
+            # A reply already handled in an earlier run needs no new no-write notice.
+            if notice.wrote or notice.message_id not in completed:
+                message = harness_notice("attention", notice.text, event="attention_reply_close")
+                entry = await self._append_turn_message(message)
+                self._publish_background_event(StreamEvent(
+                    StreamEventType.AGENT_NOTIFICATION,
+                    data={"kind": "harness_notice", "notification_id": entry.id, "text": message.content[0].text},
+                    row_seq=entry.seq,
+                ))
+            if getattr(self, "_pending_project_inbox_poll", None) is poll:
+                poll = dataclasses.replace(poll, reply_notices=notices)
+                self._pending_project_inbox_poll = poll
 
     async def _record_sent_statuses(self, messages: tuple[dict[str, Any], ...]) -> None:
         pending: dict[tuple[str, str], dict[str, Any]] = getattr(
@@ -312,9 +345,7 @@ class ProjectInboxNotificationMixin:
                 self._inbox_scanner = scanner
             result = await asyncio.to_thread(scanner.poll)
             await ProjectInboxNotificationMixin._deliver_project_inbox_poll(
-                self,
-                scanner,
-                _PollResult(tuple(result[0] or ()), tuple(result[1])),
+                self, scanner, _PollResult.of(result)
             )
         except (InboxError, OSError, ProjectRegistryError) as exc:
             self._set_project_inbox_health("degraded", str(exc))

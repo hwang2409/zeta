@@ -10,9 +10,13 @@ from ..project_registry import ProjectRegistry
 from . import SentLedgerOutcome, SentMessageTracker
 
 if TYPE_CHECKING:
-    from ..project_inbox import InboxMessageSender
+    from ..attention_reply_hook import AttentionReplyHook, ReplyNotice
+    from ..project_inbox import InboxMessageSender, InboxSnapshot, ReplyCandidate
 
 _Signature = tuple[int, tuple[tuple[str, int], ...]]
+_Poll = tuple[
+    "tuple[InboxMessageSender, ...] | None", tuple[dict[str, Any], ...], "tuple[ReplyNotice, ...]"
+]
 
 
 class ProjectInboxScanner:
@@ -26,6 +30,7 @@ class ProjectInboxScanner:
         sessions_root: Path,
         session_id: str | None = None,
         tracker: SentMessageTracker | None = None,
+        reply_hook: AttentionReplyHook | None = None,
     ) -> None:
         if tracker is not None and tracker.session_id != session_id:
             raise ValueError("sent-message tracker belongs to another session")
@@ -51,14 +56,19 @@ class ProjectInboxScanner:
         self._fingerprint: tuple[tuple[int, int, int, int] | None, ...] | None = None
         self._signature: _Signature | None = None
         self._recovery_warning: str | None = None
+        self.reply_hook = reply_hook
+        # Reply candidates read from claimed and done, by name.
+        self._known_replies: dict[tuple[str, str], ReplyCandidate | None] = {}
+        # A transient hook failure forces one rescan even when nothing moved.
+        self.rescan_pending = False
 
     @property
     def recovery_warning(self) -> str | None:
         """The last poll's durable-intent recovery failure, if any."""
         return self._recovery_warning
 
-    def poll(self) -> tuple[tuple[InboxMessageSender, ...] | None, tuple[dict[str, Any], ...]]:
-        """Return one complete incoming and sent snapshot for a supervisor."""
+    def poll(self) -> _Poll:
+        """Return one incoming, sent, and reply-notice snapshot for a supervisor."""
         self._recovery_warning = None
         if self.tracker is not None and self.inbox.generation_enabled:
             # Retry every poll, not only the first: a live-session publish that
@@ -71,23 +81,37 @@ class ProjectInboxScanner:
             self.tracker is not None and self.tracker.broken_cached
         ):
             return self._poll_by_generation()
-        messages = self.scan()
+        snapshot = self._scan_snapshot()
         sent = self.scan_sent()
-        return messages, sent
+        return (
+            None if snapshot is None else snapshot.messages, sent, self._apply_replies(snapshot)
+        )
 
-    def _poll_by_generation(
-        self,
-    ) -> tuple[tuple[InboxMessageSender, ...] | None, tuple[dict[str, Any], ...]]:
+    def _poll_by_generation(self) -> _Poll:
         """Skip the whole scan when no inbox generation moved since last poll."""
         signature = self._generation_signature()
-        if self._signature is not None and signature == self._signature:
-            return None, ()
-        messages = self.inbox.new_message_senders(self.project_id, session_id=self.session_id)
+        if self._signature is not None and signature == self._signature and not self.rescan_pending:
+            return None, (), ()
+        snapshot = self._snapshot()
         sent = self.scan_sent()
         # Commit the pre-scan generation; a mutation during the scan only causes
         # one extra conservative rescan on the next poll.
         self._signature = signature
-        return messages, sent
+        return snapshot.messages, sent, self._apply_replies(snapshot)
+
+    def _snapshot(self) -> InboxSnapshot:
+        return self.inbox.poll_snapshot(
+            self.project_id, session_id=self.session_id, known=self._known_replies
+        )
+
+    def _apply_replies(self, snapshot: InboxSnapshot | None) -> tuple[ReplyNotice, ...]:
+        """Run the close hook after the snapshot released the inbox lock (lock order)."""
+        self.rescan_pending = False
+        if snapshot is None or self.reply_hook is None or not snapshot.candidates:
+            return ()
+        notices, transient = self.reply_hook.handle(snapshot.candidates)
+        self.rescan_pending = transient
+        return notices
 
     def _generation_signature(self) -> _Signature:
         own = self.inbox.generation.project_generation(self.project_id)
@@ -100,16 +124,20 @@ class ProjectInboxScanner:
         )
 
     def scan(self) -> tuple[InboxMessageSender, ...] | None:
+        snapshot = self._scan_snapshot()
+        return None if snapshot is None else snapshot.messages
+
+    def _scan_snapshot(self) -> InboxSnapshot | None:
         current = self._directory_fingerprint()
-        if self._fingerprint is not None and current == self._fingerprint:
+        if self._fingerprint is not None and current == self._fingerprint and not self.rescan_pending:
             return None
-        messages = self.inbox.new_message_senders(self.project_id, session_id=self.session_id)
+        snapshot = self._snapshot()
         self._fingerprint = (
             current
             if any(item is not None for item in current)
             else self._directory_fingerprint()
         )
-        return messages
+        return snapshot
 
     def scan_sent(self) -> tuple[dict[str, Any], ...]:
         """Read only sender-tracked targets; empty tracking has no inbox I/O."""
