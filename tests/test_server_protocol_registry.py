@@ -114,6 +114,7 @@ _EXPECTED_OWNERSHIP = {
         telemetry_session_detail
         agent_run_catalog_v1:agent_run_catalog home_settings_v1:home_settings_get
         mcp_management_v1:mcp_auth_status process_status_v1:process_status
+        telemetry_content_v1:telemetry_operation_evidence telemetry_content_v1:telemetry_content
     """,
 }
 
@@ -245,6 +246,14 @@ _OWNER_FAILURE_CASES = {
     "mcp_auth_logout": (f"{_MCP_OWNER}.logout", {"name": "test"}),
     "account_list": ("zeta.accounts.AccountStore.catalog_snapshot", {}),
     "process_status": ("zeta.server.handlers.resources.process_status.read_process_status", {}),
+    "telemetry_operation_evidence": (
+        "zeta.server.session_visibility.require_session_visible",
+        {"session_id": "0" * 32, "operation_id": "1" * 32},
+    ),
+    "telemetry_content": (
+        "zeta.server.session_visibility.require_session_visible",
+        {"session_id": "0" * 32, "operation_id": "1" * 32, "relation": "request", "series_id": "call_x"},
+    ),
     "login_start": ("zeta.server.login.Logins.login_start", {"provider": "claude"}),
     "login_complete": ("zeta.server.login.Logins.login_complete", {"provider": "claude", "callback_url": "x"}),
     "project_memory_update": ("zeta.project_registry.ProjectRegistry.show_project", {
@@ -1518,6 +1527,12 @@ STRUCTURED_ERROR_FIXTURES = (
         "resource not found",
         {"operation_id": "11111111111111111111111111111111"},
         b'{"jsonrpc":"2.0","id":7,"error":{"code":-32602,"message":"resource not found","data":{"code":"telemetry_operation_not_found","operation_id":"11111111111111111111111111111111"}}}\n',
+    ),
+    (
+        ErrorDescriptor.TELEMETRY_EVIDENCE_NOT_FOUND,
+        "resource not found",
+        {"operation_id": "11111111111111111111111111111111", "relation": "output", "series_id": "call_x"},
+        b'{"jsonrpc":"2.0","id":7,"error":{"code":-32602,"message":"resource not found","data":{"code":"telemetry_evidence_not_found","operation_id":"11111111111111111111111111111111","relation":"output","series_id":"call_x"}}}\n',
     ),
     (
         ErrorDescriptor.TELEMETRY_OFF,

@@ -105,7 +105,7 @@ async def test_missing_database_is_unavailable_and_is_never_created(tmp_path: Pa
         detail = await client.request("detail", "telemetry_session_detail", {"session_id": "a" * 32})
 
         assert status["result"] == {
-            "enabled": False, "receiver": "stopped", "endpoint": None, "last_export": None, "last_export_ns": None,
+            "enabled": False, "receiver": "stopped", "receiver_version": None, "endpoint": None, "last_export": None, "last_export_ns": None,
             "raw_days": 14, "rollup_days": 90, "max_bytes": 1 << 30, "used_bytes": 0, "oldest_raw_ns": None,
             "oldest_rollup_ns": None, "over_cap": False, "volume_7d": None, "health": health_view(),
         }
@@ -365,6 +365,57 @@ async def test_a_slow_session_detail_read_does_not_block_the_event_loop(
         assert pong["result"] == {"pong": True}
         assert released == [True], "ping waited for telemetry_session_detail: the read ran on the event loop"
         assert slow["id"] == "slow-detail"
+    finally:
+        release.set()
+        await close_serve(server, writer, observer)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("method", "reader_method", "extra"), [
+    ("telemetry_operation_evidence", "operation_evidence", {}),
+    ("telemetry_content", "content", {"relation": "request", "series_id": "call_x"}),
+])
+async def test_a_slow_evidence_read_does_not_block_the_event_loop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, method: str, reader_method: str, extra: dict[str, str],
+) -> None:
+    from tests.test_server_session_read import Harness
+    from zeta.telemetry.receiver.evidence import TelemetryEvidenceReader
+
+    release = threading.Event()
+    entered = threading.Event()
+    released: list[bool] = []
+    real_evidence = getattr(TelemetryEvidenceReader, reader_method)
+
+    def slow_evidence(self, params, fits):
+        entered.set()
+        released.append(release.wait(hang_guard(10)))
+        return real_evidence(self, params, fits)
+
+    monkeypatch.setattr(TelemetryEvidenceReader, reader_method, slow_evidence)
+    harness = await asyncio.to_thread(Harness, tmp_path, launch_project=True)
+    session = await asyncio.to_thread(harness.session, harness.project)  # visible: the read itself is reached
+    server = harness.server
+    await await_or_fail(server.start(), what="serve start")
+    connect = asyncio.open_unix_connection
+    reader_stream, writer = await await_or_fail(connect(str(server.socket_path)), what="controller connect")
+    observer_stream, observer = await await_or_fail(connect(str(server.socket_path)), what="observer connect")
+    try:
+        await request(reader_stream, writer, "hello", "hello",
+                      {"protocol_version": "1.2", "features": ["telemetry_read_v1", "telemetry_content_v1"]})
+        await request(observer_stream, observer, "hello", "hello",
+                      {"protocol_version": "1.2", "role": "observer", "features": ["serve_observers", "ping"]})
+        await send(reader_stream, writer, "slow-evidence", method,
+                   {"session_id": session, "operation_id": "1" * 32, **extra})
+        assert await asyncio.to_thread(entered.wait, hang_guard(10)), "slow evidence read did not start"
+        await send(observer_stream, observer, "ping", "ping")
+
+        pong = await read(observer_stream)
+        release.set()
+        slow = await read(reader_stream)
+
+        assert pong["result"] == {"pong": True}
+        assert released == [True], f"ping waited for {method}: the read ran on the event loop"
+        assert slow["id"] == "slow-evidence"
     finally:
         release.set()
         await close_serve(server, writer, observer)

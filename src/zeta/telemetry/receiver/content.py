@@ -12,7 +12,7 @@ import zlib
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal, NamedTuple
+from typing import TYPE_CHECKING, Literal, NamedTuple
 
 from ...session_incarnation import SIDECAR
 from ...tools._shared._external_identity import identity
@@ -33,6 +33,9 @@ from ..redaction import (
 )
 from ..spool import read_exact
 from ..transform import validate_canonical_v2_bytes
+
+if TYPE_CHECKING:
+    from ..capture_client import SeriesJoin
 
 _KINDS_SQL = ",".join(map(repr, sorted(KINDS)))
 
@@ -316,26 +319,30 @@ def _decompress_and_verify(
     expected_hash: str,
     expected_uncompressed: int,
     *,
-    collect_plain: bool,
+    keep: tuple[int, int] | None,
 ) -> bytes:
-    """Bounded chunked zlib decompression with streaming SHA-256 and exact length verification."""
+    """Bounded chunked zlib decompression with streaming SHA-256 and exact length verification.
+
+    Returns the plain bytes in ``keep = (start, end)`` (none when ``keep`` is None), and only after the
+    whole payload's hash and size verify; memory is one window plus the kept range."""
     if expected_uncompressed < 0:
         raise ValueError("negative uncompressed size")
     decompressor = zlib.decompressobj()
     hasher = hashlib.sha256()
-    out = bytearray() if collect_plain else None
+    out = bytearray()
     total_uncompressed = 0
 
     def accept(piece: bytes) -> None:
         nonlocal total_uncompressed
         if not piece:
             return
+        start = total_uncompressed
         total_uncompressed += len(piece)
         if total_uncompressed > expected_uncompressed:
             raise ValueError("decompressed payload exceeded declared size")
         hasher.update(piece)
-        if out is not None:
-            out.extend(piece)
+        if keep is not None and keep[0] < total_uncompressed and start < keep[1]:
+            out.extend(piece[max(keep[0] - start, 0):keep[1] - start])
 
     # A single input chunk can expand by orders of magnitude. Limit the
     # output window too, including when draining zlib's internal output.
@@ -357,13 +364,13 @@ def _decompress_and_verify(
         raise ValueError("uncompressed byte count mismatch")
     if hasher.hexdigest() != expected_hash:
         raise ValueError("redacted hash mismatch")
-    return bytes(out) if out is not None else b""
+    return bytes(out)
 
 
 def _stream_decompress_and_verify(payload: bytes, expected_hash: str, expected_uncompressed: int) -> bytes:
     view = memoryview(payload)
     chunks = (bytes(view[off : off + _DECOMPRESS_CHUNK]) for off in range(0, len(view), _DECOMPRESS_CHUNK))
-    return _decompress_and_verify(chunks, expected_hash, expected_uncompressed, collect_plain=True)
+    return _decompress_and_verify(chunks, expected_hash, expected_uncompressed, keep=(0, expected_uncompressed))
 
 
 def _publish_v2_blob(
@@ -410,7 +417,7 @@ def _publish_v2_blob(
             yield chunk
 
     try:
-        _decompress_and_verify(counted_chunks(), digest, canonical_bytes, collect_plain=False)
+        _decompress_and_verify(counted_chunks(), digest, canonical_bytes, keep=None)
     except (OSError, ValueError, zlib.error):
         raise TransformIntegrityError() from None
     if seen != compressed_bytes:
@@ -438,9 +445,11 @@ class _MissingBlobPayload(ValueError):
     pass
 
 
-def _read_v2_blob(
-    connection: sqlite3.Connection, blob_key: str, canonical_bytes: int, compressed_bytes: int,
+def read_v2_slice(
+    connection: sqlite3.Connection, blob_key: str, canonical_bytes: int, compressed_bytes: int, offset: int, limit: int,
 ) -> bytes:
+    """Canonical bytes ``[offset, offset + limit)`` of one stored v2 blob, returned only after the whole
+    blob verifies. Raises ``_MissingBlobPayload`` for an absent part, ``ValueError``/``zlib.error`` otherwise."""
     digest = blob_key.removeprefix(_V2_BLOB_PREFIX)
     if not blob_key.startswith(_V2_BLOB_PREFIX) or not _SHA256_RE.fullmatch(digest):
         raise ValueError("invalid v2 blob identity")
@@ -461,7 +470,7 @@ def _read_v2_blob(
         if seen != compressed_bytes:
             raise ValueError("compressed byte count mismatch")
 
-    return _decompress_and_verify(chunks(), digest, canonical_bytes, collect_plain=True)
+    return _decompress_and_verify(chunks(), digest, canonical_bytes, keep=(offset, offset + limit))
 
 
 def insert(
@@ -532,6 +541,12 @@ class OutputBatch:
     birth: tuple[int, ...]
     canonical: CanonicalContent
     compressed: bytes
+    series: SeriesJoin
+
+
+def _projection(series: SeriesJoin) -> tuple[str, str | None, str | None]:
+    """The join columns a series row carries; a pre-v12 row (all NULL) never matches a header."""
+    return series.kind, series.child_run_id, series.tool_activity_id
 
 
 def insert_output(
@@ -552,9 +567,10 @@ def insert_output(
     with connection:
         connection.execute("BEGIN IMMEDIATE")
         series = connection.execute(
-            f"SELECT next_ordinal,terminal,incomplete_reason,pid,birth FROM output_attempts WHERE ({_OWNER},group_id)=(?,?,?)", key,
+            f"SELECT next_ordinal,terminal,incomplete_reason,pid,birth,series_kind,child_run_id,tool_activity_id "
+            f"FROM output_attempts WHERE ({_OWNER},group_id)=(?,?,?)", key,
         ).fetchone()
-        actor = (item.pid, json.dumps(item.birth))
+        actor = (item.pid, json.dumps(item.birth), *_projection(item.series))
         if series is not None and series[3:] != actor:
             raise RedactedConflictError()
         if series is not None and item.ordinal < series[0]:
@@ -571,7 +587,8 @@ def insert_output(
         connection.execute("INSERT INTO output_refs VALUES(?,?,?,?,?,?)", (*observation, blob_key))
         if series is None:
             connection.execute(
-                f"INSERT INTO output_attempts ({_OWNER},group_id,next_ordinal,terminal,pid,birth) VALUES(?,?,?,1,?,?,?)",
+                f"INSERT INTO output_attempts ({_OWNER},group_id,next_ordinal,terminal,pid,birth,"
+                "series_kind,child_run_id,tool_activity_id) VALUES(?,?,?,1,?,?,?,?,?,?)",
                 (*key, item.terminal, *actor),
             )
         else:
@@ -603,6 +620,7 @@ class OutputReceipt:
     pid: int
     birth: tuple[int, ...]
     reason: str
+    series: SeriesJoin
 
 
 def _insert_output_receipt(
@@ -615,14 +633,15 @@ def _insert_output_receipt(
 ) -> InsertAccounting:
     """Seal without a blob, including when no earlier content batch was admitted."""
     key = (*owner_storage_key(item.owner), item.attempt)
-    receipt = (item.terminal, item.reason, item.pid, json.dumps(item.birth))
+    receipt = (item.terminal, item.reason, item.pid, json.dumps(item.birth), *_projection(item.series))
     with connection:
         connection.execute("BEGIN IMMEDIATE")
         state = owner_liveness(item.owner, home)
         if state != "live":
             raise ContentRefused(state)
         existing = connection.execute(
-            f"SELECT terminal,incomplete_reason,pid,birth FROM output_attempts WHERE ({_OWNER},group_id)=(?,?,?)", key,
+            f"SELECT terminal,incomplete_reason,pid,birth,series_kind,child_run_id,tool_activity_id "
+            f"FROM output_attempts WHERE ({_OWNER},group_id)=(?,?,?)", key,
         ).fetchone()
         if existing == receipt:
             return InsertAccounting(accepted=False, kind="attempt_output")
@@ -630,8 +649,8 @@ def _insert_output_receipt(
             # Share the content owner/lifecycle index, but create no payload reference.
             connection.execute("INSERT INTO content_observations VALUES(?,?,?,?,0,?)", (*key, "attempt_output", now_ns))
             connection.execute(
-                f"INSERT INTO output_attempts ({_OWNER},group_id,next_ordinal,terminal,incomplete_reason,pid,birth) "
-                "VALUES(?,?,?,0,?,?,?,?)", (*key, *receipt),
+                f"INSERT INTO output_attempts ({_OWNER},group_id,next_ordinal,terminal,incomplete_reason,pid,birth,"
+                "series_kind,child_run_id,tool_activity_id) VALUES(?,?,?,0,?,?,?,?,?,?,?)", (*key, *receipt),
             )
             accounting = InsertAccounting(accepted=True, kind="attempt_output")
         elif existing == (None, None, *receipt[2:]):
@@ -721,7 +740,7 @@ def _decode_output_batch(connection: sqlite3.Connection, batch: sqlite3.Row | No
     if (not isinstance(digest, str) or codec != "zlib" or version != 2
             or type(size) is not int or type(compressed) is not int or min(size, compressed) <= 0):
         raise ValueError("invalid output blob metadata")
-    value = validate_canonical_v2_bytes(_read_v2_blob(connection, digest, size, compressed))
+    value = validate_canonical_v2_bytes(read_v2_slice(connection, digest, size, compressed, 0, size))
     if not isinstance(value, list) or len(value) != 2 or value[0] != "a" or not isinstance(value[1], list):
         raise ValueError("output batch is not an array")
     return value[1]
@@ -963,7 +982,8 @@ def read(connection: sqlite3.Connection, home: Path, owner: CaptureOwner, group_
             raw = _stream_decompress_and_verify(payload, blob_key, uncompressed_bytes)
             parsed = json.loads(raw.decode("utf-8"))
         else:
-            parsed = validate_canonical_v2_bytes(_read_v2_blob(connection, blob_key, uncompressed_bytes, compressed_bytes))
+            parsed = validate_canonical_v2_bytes(
+                read_v2_slice(connection, blob_key, uncompressed_bytes, compressed_bytes, 0, uncompressed_bytes))
         if owner_liveness(owner, home) != "live":
             return Result("deleted")
         return Result("available", parsed)
@@ -1174,6 +1194,11 @@ def delete_oldest_chunk(connection: sqlite3.Connection, *, limit: int = 128) -> 
         batch = list(_budget(rows))
         if not batch:
             return 0, []
+        # Rows are oldest first, so the last one is the newest content this chunk deletes.
+        newest = connection.execute(f"SELECT created_ns FROM content_observations WHERE {_MATCH}", batch[-1][0]).fetchone()[0]
+        connection.execute(
+            "UPDATE viewer_meta SET content_reclaimed_through_ns=max(content_reclaimed_through_ns,?)", (newest,),
+        )
         connection.executemany(f"DELETE FROM content_observations WHERE {_MATCH}", (key for key, _ in batch))
     blobs = list(dict.fromkeys(digest for _, digest in batch if digest is not None))
     return len(batch), blobs

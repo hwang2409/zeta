@@ -533,6 +533,7 @@ def live_view(telemetry: Telemetry) -> dict[str, Any]:
         "receiver": None if receiver is None else receiver.state,
         "last_export": exported.last_export,
         "last_export_ns": exported.last_export_ns,
+        "receiver_version": None if receiver is None else receiver.version,
         "health": health_view(
             None if receiver is None else receiver.health, telemetry.exporter_health(),
             None if receiver is None else receiver.storage,

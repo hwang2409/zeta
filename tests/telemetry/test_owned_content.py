@@ -399,3 +399,37 @@ def test_slice_1_uses_incarnation_not_deletion_coordination():
     for source in product.rglob("*.py"):
         text = source.read_text(encoding="utf-8")
         assert not any(symbol in text for symbol in obsolete), source.relative_to(product)
+
+
+def test_v2_slice_returns_exact_windows_only_after_whole_blob_verification(db):
+    """T13: any window equals the stored bytes; memory stays one window plus the slice; corruption never returns."""
+    import secrets
+    import tracemalloc
+    import zlib
+
+    canonical = canonicalize(secrets.token_hex(4 * 2**20))  # about 8 MiB of incompressible-enough text
+    compressed = content._stream_compress_bytes(canonical.data)
+    size = len(canonical.data)
+    assert size > 8 * 10**6
+    with db:
+        key, _ = content._publish_v2_blob(
+            db, canonical.hash, size, len(compressed),
+            (compressed[i:i + 65_536] for i in range(0, len(compressed), 65_536)))
+    for offset, limit in ((0, 1024), (size - 100, 1024), (70_000, 262_144), (size, 1024), (0, size)):
+        assert content.read_v2_slice(db, key, size, len(compressed), offset, limit) == canonical.data[offset:offset + limit]
+    tracemalloc.start()
+    try:
+        content.read_v2_slice(db, key, size, len(compressed), size // 2, 262_144)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert peak < 4 * 65_536 + 2 * 262_144, peak  # a few 64 KiB windows plus the slice, never the 8 MiB blob
+
+    # A flipped byte in the last part: the head window was already decompressed, but nothing is returned.
+    last = (len(compressed) - 1) // 65_536
+    [(part,)] = db.execute("SELECT content FROM content_v2_payloads WHERE hash=? AND ordinal=?", (key, last))
+    with db:
+        db.execute("UPDATE content_v2_payloads SET content=? WHERE hash=? AND ordinal=?",
+                   (part[:-1] + bytes([part[-1] ^ 1]), key, last))
+    with pytest.raises((ValueError, zlib.error)):
+        content.read_v2_slice(db, key, size, len(compressed), 0, 1024)

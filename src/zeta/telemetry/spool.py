@@ -24,7 +24,21 @@ SPOOL_KINDS = frozenset({
     "parser",
     "raw",
 })
-CAPTURE_SOCKET_NAME = "capture-v2.sock"
+# The capture frame contract version. Producer and receiver must be equal: the
+# socket name carries it, so a producer never reaches a receiver of another
+# protocol, and the receiver's /health advertises it. Change any frame shape,
+# limit, or closed value set and this number moves (the contract pin test fails).
+CAPTURE_PROTOCOL = 1
+
+
+def capture_socket_name(protocol: int) -> str:
+    """No ``capture-`` prefix: every build's spool scan skips another protocol's socket."""
+    return f"capture.p{protocol}.sock"
+
+
+CAPTURE_SOCKET_NAME = capture_socket_name(CAPTURE_PROTOCOL)
+# The socket of receivers that advertise no protocol (protocol 0); a crashed one leaves it behind.
+LEGACY_CAPTURE_SOCKET_NAME = "capture-v2.sock"
 
 
 class UnsafeSpoolError(RuntimeError):
@@ -140,7 +154,7 @@ def open_safe_telemetry_dir(directory: Path) -> int:
 
 
 def _is_spool_name(name: str) -> bool:
-    if not name.startswith(SPOOL_PREFIX) or name == CAPTURE_SOCKET_NAME:
+    if not name.startswith(SPOOL_PREFIX):
         return False
     parts = name.split("-", 2)
     return len(parts) >= 2 and parts[1] in SPOOL_KINDS
@@ -221,7 +235,7 @@ class SpoolLedger:
             try:
                 removed: dict[str, int] = {}
                 for name in os.listdir(self._directory):
-                    if name == CAPTURE_SOCKET_NAME:
+                    if name == LEGACY_CAPTURE_SOCKET_NAME:
                         info = os.lstat(name, dir_fd=dir_fd)
                         if stat.S_ISLNK(info.st_mode) or info.st_uid != os.getuid():
                             raise UnsafeSpoolError(f"unsafe socket entry {name}")

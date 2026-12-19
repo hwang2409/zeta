@@ -22,7 +22,7 @@ from starlette.routing import Route
 
 from .. import AUTHORITY
 from ..health import Kind, Outcome, ProcessHealth, Reason
-from ..spool import CapacityRefused
+from ..spool import CAPTURE_PROTOCOL, CapacityRefused
 from .capacity import SAMPLE_INTERVAL_SECONDS
 from .control import ControlRefused
 from .projector import MAX_BODY_BYTES, Reject, project_request
@@ -41,17 +41,24 @@ _SECURITY_HEADERS = [
 
 
 class IdleTimer:
-    """Time since the last ingest or ``/health`` request; ``seconds=math.inf`` never expires."""
+    """Time since the last ingest or ``/health`` request; ``seconds=math.inf`` never expires.
+
+    ``expire_now`` (a granted capture RETIRE) is sticky: a later request does not undo it.
+    """
 
     def __init__(self, seconds: float, clock: Callable[[], float] = time.monotonic) -> None:
         self.seconds, self._clock = seconds, clock
         self._last = clock()
+        self._retired = False
 
     def touch(self) -> None:
         self._last = self._clock()
 
+    def expire_now(self) -> None:
+        self._retired = True
+
     def expired(self) -> bool:
-        return self._clock() - self._last >= self.seconds
+        return self._retired or self._clock() - self._last >= self.seconds
 
 
 class IdleExitServer(uvicorn.Server):
@@ -210,6 +217,7 @@ def create_app(
             "home_id": home_id,
             "schema_version": SCHEMA_VERSION,
             "protocol": "http/protobuf",
+            "capture_protocol": CAPTURE_PROTOCOL,
             "otlp_url": f"http://{authority}/v1/traces",
             "ready": ready,
             "not_ready_reason": None if ready else "writer_stopped",
