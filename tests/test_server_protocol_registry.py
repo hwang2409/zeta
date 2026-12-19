@@ -82,6 +82,7 @@ _EXPECTED_OWNERSHIP = {
         mcp_management_v1:mcp_server_set_enabled mcp_management_v1:mcp_server_set_trusted
         mcp_management_v1:mcp_server_test mcp_management_v1:mcp_auth_start
         mcp_management_v1:mcp_auth_cancel mcp_management_v1:mcp_auth_logout
+        mcp_auth_complete_v1:mcp_auth_complete
         project_writes_v1:project_memory_update project_writes_v1:project_inbox_send
         project_init_v1:project_init login_callback_submit_v1:login_complete
     """,
@@ -244,6 +245,9 @@ _OWNER_FAILURE_CASES = {
     "mcp_auth_status": ("zeta.server.handlers.resources._mcp_auth.MCPAuth.status", {"name": "test"}),
     "mcp_auth_cancel": ("zeta.server.handlers.resources._mcp_auth.MCPAuth.cancel", {"name": "test"}),
     "mcp_auth_logout": (f"{_MCP_OWNER}.logout", {"name": "test"}),
+    "mcp_auth_complete": (
+        "zeta.server.handlers.resources._mcp_auth.MCPAuth.complete", {"name": "test", "callback_url": "x"},
+    ),
     "account_list": ("zeta.accounts.AccountStore.catalog_snapshot", {}),
     "process_status": ("zeta.server.handlers.resources.process_status.read_process_status", {}),
     "telemetry_operation_evidence": (
@@ -1425,6 +1429,24 @@ STRUCTURED_ERROR_FIXTURES = (
         "a callback was already accepted for this login",
         None,
         b'{"jsonrpc":"2.0","id":7,"error":{"code":-32005,"message":"a callback was already accepted for this login","data":{"code":"login_callback_already_submitted"}}}\n',
+    ),
+    (
+        ErrorDescriptor.MCP_AUTH_NOT_PENDING,
+        "no pending MCP authorization for this server on this connection",
+        None,
+        b'{"jsonrpc":"2.0","id":7,"error":{"code":-32005,"message":"no pending MCP authorization for this server on this connection","data":{"code":"mcp_auth_not_pending"}}}\n',
+    ),
+    (
+        ErrorDescriptor.MCP_AUTH_EXPIRED,
+        "the MCP authorization attempt expired",
+        None,
+        b'{"jsonrpc":"2.0","id":7,"error":{"code":-32005,"message":"the MCP authorization attempt expired","data":{"code":"mcp_auth_expired"}}}\n',
+    ),
+    (
+        ErrorDescriptor.MCP_AUTH_CALLBACK_ALREADY_SUBMITTED,
+        "a callback was already accepted for this MCP authorization",
+        None,
+        b'{"jsonrpc":"2.0","id":7,"error":{"code":-32005,"message":"a callback was already accepted for this MCP authorization","data":{"code":"mcp_auth_callback_already_submitted"}}}\n',
     ),
     (
         ErrorDescriptor.OBSERVER_READ_ONLY,

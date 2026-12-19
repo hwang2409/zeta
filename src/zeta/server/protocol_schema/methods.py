@@ -118,6 +118,9 @@ _MCP_ADD = _params({"name": _TEXT, "scope": _MCP_SCOPE}, {
 _MCP_WRITE_RESULT = _revisioned(_MCP_SERVERS, restart=_RESTART)
 _MCP_TARGET = _params({"name": _TEXT}, {"scope": _enum("user", "project", "effective"), "revision": _REVISION})
 _MCP_AUTH_STATE = _enum("idle", "pending", "succeeded", "failed", "cancelled")
+_MCP_AUTH_START = _params(
+    {"name": _TEXT}, {"scope": _enum("user", "project", "effective"), "revision": _REVISION, "remote": BOOLEAN},
+)
 
 
 def _mcp_write(mutation: dict[str, object]) -> dict[str, object]:
@@ -856,11 +859,15 @@ METHODS: dict[str, dict[str, dict[str, object]]] = {
     "mcp_server_set_trusted": _mcp_write(_params({"name": _TEXT, "trusted": BOOLEAN})),
     "mcp_server_test": {"params": _MCP_TARGET, "result": _data({"status": STRING, "tool_count": INTEGER})},
     "mcp_auth_start": {
-        "params": _MCP_TARGET, "result": _data({"state": _MCP_AUTH_STATE}, {"authorization_url": STRING}),
+        "params": _MCP_AUTH_START, "result": _data({"state": _MCP_AUTH_STATE}, {"authorization_url": STRING}),
     },
     "mcp_auth_status": {"params": _params({"name": _TEXT}), "result": _data({"state": _MCP_AUTH_STATE})},
     "mcp_auth_cancel": {"params": _params({"name": _TEXT}), "result": _data({"state": _MCP_AUTH_STATE})},
     "mcp_auth_logout": {"params": _MCP_TARGET, "result": _data({"state": {"const": "unauthorized"}})},
+    "mcp_auth_complete": {
+        "params": _params({"name": _TEXT, "callback_url": {"type": "string", "maxLength": 4096}}),
+        "result": _data({"state": {"const": "pending"}}),
+    },
     "skill_catalog": {"params": _LIBRARY_CATALOG, "result": _LIBRARY_PAGE},
     "agent_profile_catalog": {"params": _LIBRARY_CATALOG, "result": _LIBRARY_PAGE},
     "skill_read": {"params": _params({"name": STRING, "scope": _LIBRARY_SCOPE}), "result": _LIBRARY_DETAIL},
