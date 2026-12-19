@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import inspect
 import json
 import multiprocessing
@@ -19,6 +20,7 @@ import httpx
 import pytest
 
 from tests.support.fake_backend import FakeBackend, ScriptedTurn
+from tests.support.owned import await_or_fail
 from tests.support.processes import wait_ready
 from tests.support.storage_homes import initialize_storage_home
 from zeta.core.abort import AbortSignal
@@ -1068,33 +1070,42 @@ def test_authorization_url_defensively_rejects_reserved_params(
 
 
 @pytest.mark.asyncio
-async def test_authorize_rejects_mismatched_state(
+async def test_authorize_keeps_waiting_after_a_mismatched_state(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    home = _monkey_home(monkeypatch, tmp_path)
+    _monkey_home(monkeypatch, tmp_path)
     auth = _FakeAuthServer()
     http_client = httpx.AsyncClient(transport=httpx.MockTransport(auth.handle))
+    replies: list[bytes] = []
 
     async def _do_redirect(url: str) -> None:
-        parsed = urlparse(url)
-        params = parse_qs(parsed.query)
+        params = parse_qs(urlparse(url).query)
         redirect_uri = params["redirect_uri"][0]
-        await _fire_redirect(f"{redirect_uri}?code=auth-code&state=WRONG")
+        state = params["state"][0]
+        replies.append(await _fire_redirect(f"{redirect_uri}?code=forged&state=WRONG"))
+        replies.append(await _fire_redirect(f"{redirect_uri}?code=auth-code&state={state}"))
 
     loop = asyncio.get_running_loop()
+    browser: list[concurrent.futures.Future[None]] = []
 
     def open_browser(url: str) -> None:
-        asyncio.run_coroutine_threadsafe(_do_redirect(url), loop)
+        browser.append(asyncio.run_coroutine_threadsafe(_do_redirect(url), loop))
 
-    with pytest.raises(MCPOAuthStateError):
-        await authorize(
+    try:
+        token = await await_or_fail(authorize(
             server_name="live",
             server_url=auth.server_url,
             http_client=http_client,
             browser_opener=open_browser,
-        )
-    assert not token_store_path("live", home).exists()
-    await http_client.aclose()
+        ), what="OAuth flow after a rejected callback")
+        await await_or_fail(asyncio.wrap_future(browser[0]), what="browser redirects")
+    finally:
+        await http_client.aclose()
+    assert replies[0].startswith(b"HTTP/1.1 400 ")
+    assert replies[1].startswith(b"HTTP/1.1 200 ")
+    [token_request] = auth.token_requests
+    assert token_request["code"] == "auth-code"
+    assert token.access_token == "access-token-1"
 
 
 @pytest.mark.asyncio

@@ -600,6 +600,7 @@ ordinary request on the same connection runs (see "ordering and lifecycle rules"
 | `mcp_auth_status` | `1.0` | `mcp_management_v1` | `read` | no |
 | `mcp_auth_cancel` | `1.0` | `mcp_management_v1` | `controller_write` | no |
 | `mcp_auth_logout` | `1.0` | `mcp_management_v1` | `controller_write` | no |
+| `mcp_auth_complete` | `1.0` | `mcp_auth_complete_v1` | `controller_write` | no |
 | `skill_catalog` | `1.0` | `library_read_v1` | `read` | no |
 | `skill_read` | `1.0` | `library_read_v1` | `read` | no |
 | `agent_profile_catalog` | `1.0` | `library_read_v1` | `read` | no |
@@ -3685,12 +3686,15 @@ Open it with a browser that can reach the serve host's loopback address; do
 not log or persist it. The first GET redirects the browser to the provider
 with HTTP 302. Reuse returns 404 while the listener is open. Cancel and the
 OAuth callback timeout end the listener and invalidate the launch URL.
-Serve does not return the provider URL in any RPC response.
+Serve does not return the provider URL in any RPC response, except the reply
+to `mcp_auth_start` with `remote:true` (see
+[remote MCP authorization](#remote-mcp-authorization-mcp_auth_complete_v1-feature)).
 
 OAuth uses the exact resource identifier advertised by protected-resource
 metadata, including any path. If discovery falls back to the configured MCP
-URL, that URL is used as the resource, not returned over serve. Headless mode
-still does not forward configured extra authorization parameters.
+URL, the full configured URL, including any query string, is used as the
+resource; it is returned only inside the `remote:true` start reply. Headless
+mode forwards configured authorization parameters to the provider URL.
 
 `mcp_auth_status` and `mcp_auth_cancel` accept `{name}` and return
 `{data:{state}}` (`idle`, `pending`, `succeeded`, `failed`, or `cancelled`).
@@ -3713,6 +3717,69 @@ but can still delete the shared credential and fence an earlier login.
 Disconnect cancels that connection's pending attempts; shutdown closes all
 attempts. A successful login stores credentials for the whole serve home,
 not for one connection or session.
+
+### Remote MCP authorization (`mcp_auth_complete_v1` feature)
+
+A controller that is not on the serve host can finish an MCP OAuth attempt
+from its own browser. Request `mcp_auth_complete_v1` together with
+`mcp_management_v1` in `hello`; hello drops it without `mcp_management_v1`.
+
+`mcp_auth_start` then also accepts `remote` (boolean, default false):
+`{name,scope?,revision?,remote?}`. Without the feature, `remote` returns
+`-32602 invalid_params`. With `remote:true`, serve arms no launch route and
+returns `{data:{state:"pending",authorization_url}}`, where `authorization_url`
+is the provider's authorization URL, not a loopback launch URL. The field name
+is the same; its meaning differs only in this opt-in reply. This reply is the
+one exception to the rule that serve never returns the provider URL: the URL
+appears only in the direct reply to the controller that sent the request,
+never in events, history, logs, spans, status, telemetry capture, or error
+text, and serve never persists it.
+
+The URL contains exactly: the provider authorization endpoint (with any query
+it has), `response_type`, `client_id`, the loopback `redirect_uri`, `state`,
+`code_challenge` and `code_challenge_method`, `resource` (the advertised
+resource, or on discovery fallback the full configured MCP URL, including any
+query string), `scope` when requested, and every configured
+`authorization_params` entry. It never contains the PKCE verifier,
+`client_secret`, the authorization code, or tokens. `client_secret` is not a
+reserved authorization parameter (`src/zeta/mcp/config.py`); a config that
+puts it in `authorization_params` sends it in the URL, so in this reply; do
+not. Do not log or persist the URL. Over plain TCP or WebSocket without TLS
+the reply, including `state`, is clear text, as for `login_start`.
+
+Open the URL in any browser. The provider redirects to the loopback
+`redirect_uri`, which the remote browser usually cannot reach; copy the full
+address from the browser and send
+`mcp_auth_complete {name, callback_url}` (`callback_url` at most 4096
+characters). The loopback listener stays open, so a browser on the serve host
+can still finish the attempt directly. The first valid callback from either
+path wins and starts the only token exchange; poll `mcp_auth_status` for the
+result. The callback deadline is the same as the OAuth callback timeout.
+
+`mcp_auth_complete` acts only on the caller's own attempt for `name` (the
+connection's attempt with `multi_controller`). It returns `{data:{state:"pending"}}`
+when the callback reached the attempt; a provider error with a matching state
+also returns `pending`, and status then reports `failed`. Errors:
+
+- `-32602 invalid_params` with `data.reason: "callback_url_invalid"`: not a
+  URL on the redirect URI's origin and path, a fragment, user info, a missing
+  or repeated `state` or `code`, non-ASCII text, or longer than 4096
+  characters. The attempt stays pending.
+- `-32602 invalid_params` with `data.reason: "state_mismatch"`. The attempt
+  stays pending.
+- `-32005 mcp_auth_not_pending`: no attempt for this name on this connection,
+  start failed before the URL, or the attempt was cancelled.
+- `-32005 mcp_auth_expired`: the callback deadline passed.
+- `-32005 mcp_auth_callback_already_submitted`: a callback was already taken
+  by either path, whether the exchange is pending, succeeded, or failed.
+- Observers receive `-32008` with `data.code` and `data.reason` set to
+  `observer_read_only` and `data.method: "mcp_auth_complete"` before params
+  are validated. Unnegotiated, the method returns `-32601`.
+
+Error messages are fixed text. zeta never echoes, logs, persists, or traces
+the submitted URL, the code, the state, the verifier, or tokens. The PKCE
+verifier and client secrets never leave the serve host. A multi-controller
+disconnect cancels the attempt; a reconnecting client starts again.
 
 ### accounts
 
@@ -4197,6 +4264,9 @@ Error descriptors are:
 | `login_in_progress` | `-32005` | `login_in_progress` | a login is already pending |
 | `login_not_pending` | `-32005` | `login_not_pending` | no pending login for this provider on this connection |
 | `login_callback_already_submitted` | `-32005` | `login_callback_already_submitted` | a callback was already accepted for this login |
+| `mcp_auth_not_pending` | `-32005` | `mcp_auth_not_pending` | no pending MCP authorization for this server on this connection |
+| `mcp_auth_expired` | `-32005` | `mcp_auth_expired` | the MCP authorization attempt expired |
+| `mcp_auth_callback_already_submitted` | `-32005` | `mcp_auth_callback_already_submitted` | a callback was already accepted for this MCP authorization |
 | `observer_read_only` | `-32008` | `observer_read_only` | a read-only observer requested a write method |
 | `project_not_found` | `-32602` | `project_not_found` | the requested project does not exist |
 | `project_registry_busy` | `-32000` | `project_registry_busy` | another process holds the project registry lock |
@@ -5164,6 +5234,7 @@ negotiate a feature sees the behavior from before the feature existed.
 | `agent_run_catalog_v1` | none | none | enables the [agent run catalog](#agent-run-catalog-agent_run_catalog_v1-feature) resource family |
 | `child_run_control_v1` | none | none | enables the [child run control](#child-run-control-child_run_control_v1-feature) resource family |
 | `mcp_management_v1` | none | none | enables the [MCP management](#mcp-management-mcp_management_v1-feature) resource family |
+| `mcp_auth_complete_v1` | `mcp_management_v1` | none | enables `mcp_auth_complete` and `mcp_auth_start` `remote:true`, which returns the provider URL in the start reply; see [remote MCP authorization](#remote-mcp-authorization-mcp_auth_complete_v1-feature) |
 | `account_list_idle_v1` | none | none | enables controller-only idle `account_list` and named `login_start`; adds public failed-account identity to live auth errors for controllers and observers |
 | `library_read_v1` | none | none | enables the [skills and agent profiles](#skills-and-agent-profiles-library_read_v1-feature) resource family |
 | `library_write_v1` | none | none | enables the [skill and agent profile writes](#skill-and-agent-profile-writes-library_write_v1-feature) resource family |
