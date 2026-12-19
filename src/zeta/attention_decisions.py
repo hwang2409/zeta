@@ -406,12 +406,20 @@ def _timestamp(value: str | None) -> float:
         return 0.0
 
 
+def reply_origin(via: str, from_project: str, from_session: str, project_id: str | None) -> str:
+    """Name a reply's sender; the item's own project is left out."""
+    if via == "relay":
+        return f"relay {from_project}/{from_session[:8]}"
+    if from_project == project_id:
+        return f"agent session {from_session[:8]}"
+    return f"agent {from_project}/{from_session[:8]}"
+
+
 def unverified_reply_lines(record: AttentionRecord, *, now: datetime | None = None) -> tuple[str, ...]:
     """One line per reply that named the item but could not close it."""
     return tuple(
-        f"unverified reply: {'relay' if item.via == 'relay' else 'agent'} "
-        f"{item.from_project}/{item.from_session[:8]} · message {item.message_id[:8]} · "
-        f"{compact_age(item.received_at, now=now)}"
+        f"unverified reply: {reply_origin(item.via, item.from_project, item.from_session, record.project_id)} · "
+        f"message {item.message_id[:8]} · {compact_age(item.received_at, now=now)}"
         for item in record.unverified_replies
     )
 
@@ -420,8 +428,8 @@ def closed_reply_line(item: ProjectAttentionItem, *, now: datetime | None = None
     record = item.record
     assert isinstance(record, AttentionRecord) and record.resolved_by is not None
     return (
-        f"{record.title} · user reply from session {record.resolved_by.from_session[:8]} · "
-        f"message {record.resolved_by.message_id[:8]} · {compact_age(record.resolved_at or '', now=now)}"
+        f"{compact_age(record.resolved_at or '', now=now)} · session {record.resolved_by.from_session[:8]} · "
+        f"message {record.resolved_by.message_id[:8]} · {record.title}"
     )
 
 

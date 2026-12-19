@@ -7,6 +7,7 @@ and the stored record. Each test names the mutation it catches.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import threading
 from collections.abc import Iterator
@@ -18,6 +19,7 @@ from typing import Any
 import pytest
 
 from tests.support.owned import hang_guard
+from tests.support.serve_close import close_serve
 from zeta import attention_reply_hook, storage_format
 from zeta.attention_decisions import format_open_decisions, open_decisions
 from zeta.attention_records import (
@@ -192,10 +194,10 @@ def test_an_agent_reply_is_recorded_unverified_and_the_item_stays_open(tmp_path:
         [entry] = record.unverified_replies
         assert (entry.message_id, entry.via, entry.from_session) == (message_id, "inbox", env.sid("A"))
         assert _texts(notices) == [(
-            f'unverified reply to {item} "pick a database" from agent {env.project}/{env.sid("A")[:8]} '
+            f'unverified reply to {item} "pick a database" from agent session {env.sid("A")[:8]} '
             f"(message {message_id[:8]}); item stays open"
         )]
-        assert f"unverified reply: agent {env.project}/{env.sid('A')[:8]} · message {message_id[:8]}" in (
+        assert f"unverified reply: agent session {env.sid('A')[:8]} · message {message_id[:8]}" in (
             format_open_decisions(open_decisions(env.home, env.sid("B")), fyi=None)
         )
         [row] = state_attention_rows(env.session_dir("B"), 20)
@@ -498,3 +500,228 @@ def test_reply_keys_round_trip_and_are_refused_below_the_epoch(tmp_path: Path) -
                     })
                 )
         assert "resolved_by" not in json.loads(env.record_bytes("B", env.ask("B", "plain")))
+
+
+@pytest.mark.asyncio
+async def test_a_serve_user_reply_closes_the_item_and_the_notice_reaches_the_client(tmp_path: Path) -> None:
+    # mutation: the scanner never calls the hook -> the item stays open and no notice event arrives.
+    from tests.support.server_client import read_until, request
+    from tests.test_server import _connect
+    from zeta.project_registry import ProjectRegistry
+    from zeta.server import ZetaServer
+
+    home, cwd = tmp_path / "home", tmp_path / "work"
+    cwd.mkdir()
+
+    def create_project() -> str:
+        registry = ProjectRegistry(home / "projects")
+        try:
+            return registry.create_project("serve attention", "test", cwd).project_id
+        finally:
+            registry._storage_lease.close()
+
+    project_id = await asyncio.to_thread(create_project)
+    server = ZetaServer(home=home, cwd=cwd, port=0, provider="codex")
+    reader, writer = await _connect(server)
+    try:
+        features = ["projects", "project_writes_v1", "inbox_reply_to_v1"]
+        hello = await request(reader, writer, 1, "hello", {"protocol_version": "1.2", "features": features})
+        assert "inbox_reply_to_v1" in hello[-1]["result"]["capabilities"]["features"]
+        session_id = (await request(reader, writer, 2, "new_session", {"provider": "codex"}))[-1]["result"][
+            "session"
+        ]["session_id"]
+        session_dir = home / "sessions" / session_id
+        item = await asyncio.to_thread(
+            lambda: AttentionStore(session_dir, writer_epoch=20).request(
+                session_id=session_id, project_id=project_id, entry_id=None, entry_seq=None,
+                title="pick a database", why="the user must choose",
+            ).id
+        )
+        sent = await request(reader, writer, 3, "project_inbox_send", {
+            "project_id": project_id,
+            "mutation": {
+                "kind": "reply", "title": "answer", "body": "use postgres", "delivery_id": "web-1",
+                "in_reply_to": item,
+            },
+        })
+        message_id = sent[-1]["result"]["data"]["message_id"]
+
+        frames = await read_until(
+            reader, lambda frame: f"closed {item}" in json.dumps(frame), timeout=hang_guard(), what="close notice",
+        )
+
+        notice = next(frame for frame in frames if f"closed {item}" in json.dumps(frame))
+        assert notice["params"]["event"] == "sub_agent_receipt", notice
+        record = await asyncio.to_thread(AttentionStore(session_dir, writer_epoch=20).get, item)
+        assert (record.status, record.decision) == ("resolved", "use postgres")
+        assert record.resolved_by == ResolvedBy(message_id, project_id, session_id)
+        rows = await request(reader, writer, 4, "slash_run", {"session_id": session_id, "text": "/decisions closed"})
+        assert f"session {session_id[:8]} · message {message_id[:8]} · pick a database" in (
+            rows[-1]["result"]["text"]
+        )
+    finally:
+        await close_serve(server, writer)
+
+
+def _status(app) -> str:
+    from zeta.tui.layout import status_toolbar
+
+    return "".join(text for _style, text in status_toolbar(app, 160))
+
+
+def _panel_text(app) -> str:
+    return "\n".join(
+        "".join(fragment[1] for fragment in line) for line in app._decisions_panel.render_lines()
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_tui_user_reply_closes_the_item_and_every_tui_view_shows_the_origin(tmp_path: Path) -> None:
+    # mutations: the scanner never calls the hook -> no close; the live publish removed or the
+    # harness_notice refresh trigger removed -> no notice on screen or a stale status-bar count;
+    # an unverified or closed render line removed -> the panel and /decisions closed lack it.
+    from io import StringIO
+
+    from rich.console import Console
+
+    from tests.support.fake_backend import FakeBackend
+    from tests.support.owned import await_or_fail
+    from zeta.runtime.loop import AgentLoop
+    from zeta.skills import SkillCatalog
+    from zeta.tui.app import TUIApp
+
+    scope = _env(tmp_path)
+    env = await asyncio.to_thread(scope.__enter__)
+    try:
+        owner = env.sessions["B"]
+        closed_item = await asyncio.to_thread(env.ask, "B", "pick a database")
+        open_item = await asyncio.to_thread(env.ask, "B", "pick a cache")
+        console = StringIO()
+        app = TUIApp(
+            AgentLoop(
+                FakeBackend([]), owner.store, skill_catalog=SkillCatalog.empty(),
+                root_project_id=env.project, project_registry=env.registry,
+            ),
+            provider="codex", model="fake", zeta_home=env.home,
+            console=Console(file=console, force_terminal=True, width=200),
+        )
+        app.loop.session_metadata = owner.metadata  # set by runtime composition
+        try:
+            await app._decisions_tick()
+            assert "2 decisions" in _status(app), _status(app)
+            counted = asyncio.Event()
+            app._invalidate_prompt = lambda: counted.set() if app.decisions_count == 1 else None
+
+            sent = await app.slash_inbox(
+                f"send --in-reply-to {closed_item} {env.project} reply answer -- use postgres"
+            )
+            message_id = sent.removeprefix("inbox message sent: ")
+            agent = await asyncio.to_thread(env.send, "A", open_item, "agent guess", origin="agent")
+            await app.loop._poll_project_inbox_once()
+            await await_or_fail(counted.wait(), what="the status-bar count after the close notice")
+
+            record = await asyncio.to_thread(env.record, "B", closed_item)
+            assert (record.decision, record.resolved_by) == (
+                "use postgres", ResolvedBy(message_id, env.project, env.sid("B")),
+            )
+            shown = console.getvalue()
+            assert f"closed {closed_item}" in shown and f"unverified reply to {open_item}" in shown, shown
+            assert "1 decision" in _status(app)
+
+            session = app._make_session()
+            app._active_session = session
+            app._install_full_screen_layout(session)
+            await app._open_decisions_panel()
+            panel = _panel_text(app)
+            assert f"unverified reply: agent session {env.sid('A')[:8]} · message {agent[:8]}" in panel, panel
+            assert "closed by reply" in panel
+            assert f"session {env.sid('B')[:8]} · message {message_id[:8]} · pick a database" in panel, panel
+            listed = await app.slash_decisions("closed")
+            assert f"session {env.sid('B')[:8]} · message {message_id[:8]} · pick a database" in listed, listed
+        finally:
+            stopped = app.stop_decisions_poll()
+            await asyncio.wait_for(stopped, 10)
+            await app.close()
+    finally:
+        await asyncio.to_thread(scope.__exit__, None, None, None)
+
+
+@pytest.mark.asyncio
+async def test_the_off_loop_hook_survives_cancels_without_losing_or_repeating_a_notice(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # mutations: notices not carried in _PollResult -> the first notice is never appended;
+    # reply_notices not cleared after the append -> the redelivered poll appends it again.
+    from tests.support.fake_backend import FakeBackend
+    from tests.support.owned import await_or_fail
+    from zeta.runtime.loop import AgentLoop
+    from zeta.skills import SkillCatalog
+
+    scope = _env(tmp_path)
+    env = await asyncio.to_thread(scope.__enter__)
+    loop = None
+    try:
+        first = await asyncio.to_thread(env.ask, "B", "one")
+        second = await asyncio.to_thread(env.ask, "B", "two")
+        loop = AgentLoop(
+            FakeBackend([]), env.sessions["B"].store, skill_catalog=SkillCatalog.empty(),
+            root_project_id=env.project, project_registry=env.registry,
+        )
+        appended: list[str] = []
+        held, release = asyncio.Event(), asyncio.Event()
+        real_append = loop._append_turn_message
+
+        async def append(message, *args, **kwargs):
+            if message.metadata.get("zeta_event") == "attention_reply_close" and not release.is_set():
+                held.set()
+                await release.wait()
+            entry = await real_append(message, *args, **kwargs)
+            if message.metadata.get("zeta_event") == "attention_reply_close":
+                appended.append(message.content[0].text)
+            return entry
+
+        # test-contract: seam hold the notice append so a cancel lands after the worker returned
+        monkeypatch.setattr(loop, "_append_turn_message", append)
+        await asyncio.to_thread(env.send, "A", first, "first answer")
+        poll = asyncio.create_task(loop._poll_project_inbox_once())
+        await await_or_fail(held.wait(), what="the held notice append")
+        poll.cancel()
+        await await_or_fail(asyncio.wait([poll]), what="the cancelled poll")
+        assert (await asyncio.to_thread(env.record, "B", first)).status == "resolved"
+        assert appended == []
+        release.set()
+        await await_or_fail(loop._poll_project_inbox_once(), what="the next poll")
+        assert [text for text in appended if f"closed {first}" in text] and len(appended) == 1, appended
+
+        produced, unblock = asyncio.Event(), asyncio.Event()
+        real_ensure = loop._ensure_step_delivery
+
+        async def ensure():
+            flow = await real_ensure()
+            real_produce = flow.produce
+
+            async def produce(item):
+                if not unblock.is_set():
+                    produced.set()
+                    await unblock.wait()
+                return await real_produce(item)
+
+            flow.produce = produce
+            return flow
+
+        # test-contract: seam hold the inbox delivery after the notices were appended
+        monkeypatch.setattr(loop, "_ensure_step_delivery", ensure)
+        await asyncio.to_thread(env.send, "A", second, "second answer")
+        poll = asyncio.create_task(loop._poll_project_inbox_once())
+        await await_or_fail(produced.wait(), what="the held inbox delivery")
+        poll.cancel()
+        await await_or_fail(asyncio.wait([poll]), what="the cancelled delivery")
+        unblock.set()
+        await await_or_fail(loop._poll_project_inbox_once(), what="the redelivered poll")
+
+        assert [text for text in appended if f"closed {second}" in text] == [appended[-1]]
+        assert len(appended) == 2, appended
+    finally:
+        if loop is not None:
+            await loop.close()
+        await asyncio.to_thread(scope.__exit__, None, None, None)

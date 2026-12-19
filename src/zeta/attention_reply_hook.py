@@ -18,6 +18,7 @@ from .attention_decisions import (
     dead_owner,
     item_owners,
     owner_state,
+    reply_origin,
 )
 from .attention_replies import AttentionReplies, MessageReplyOutcome, resolved_outcome
 from .core.session import SessionMetadata
@@ -127,25 +128,22 @@ class AttentionReplyHook:
     ) -> ReplyNotice | None:
         assert self._quiet is not None
         if outcome.status in _WRITES:
-            return ReplyNotice(candidate.message_id, _notice_text(candidate, outcome), True)
+            return ReplyNotice(candidate.message_id, _notice_text(candidate, outcome, self.project_id), True)
         # A no-write notice goes only to the owner, and only on first sight.
         if outcome.status in _OWNER_NOTICES and own and candidate.message_id not in self._quiet:
-            return ReplyNotice(candidate.message_id, _notice_text(candidate, outcome), False)
+            return ReplyNotice(candidate.message_id, _notice_text(candidate, outcome, self.project_id), False)
         return None
 
 
-def _notice_text(candidate: ReplyCandidate, outcome: MessageReplyOutcome) -> str:
+def _notice_text(candidate: ReplyCandidate, outcome: MessageReplyOutcome, project_id: str) -> str:
     item = f'{candidate.in_reply_to} "{outcome.title}"' if outcome.title else candidate.in_reply_to
     message = f"(message {candidate.message_id[:8]})"
     sender = f"session {candidate.from_session[:8]}"
     if outcome.status == "applied":
         return f"closed {item} by user reply from {sender} {message}"
     if outcome.status == "unverified":
-        origin = "relay" if candidate.via == "relay" else "agent"
-        return (
-            f"unverified reply to {item} from {origin} {candidate.from_project}/"
-            f"{candidate.from_session[:8]} {message}; item stays open"
-        )
+        origin = reply_origin(candidate.via, candidate.from_project, candidate.from_session, project_id)
+        return f"unverified reply to {item} from {origin} {message}; item stays open"
     if outcome.status == "already-resolved":
         return f"user reply to {item} from {sender} {message} arrived after it was resolved; not applied"
     return f"user reply to {item} from {sender} {message} was not applied: {outcome.reason}; item stays open"
