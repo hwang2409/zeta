@@ -173,6 +173,17 @@ class ErrorDescriptor(Enum):
         "login_callback_already_submitted",
         "a callback was already accepted for this login",
     )
+    MCP_AUTH_NOT_PENDING = (
+        -32005,
+        "mcp_auth_not_pending",
+        "no pending MCP authorization for this server on this connection",
+    )
+    MCP_AUTH_EXPIRED = (-32005, "mcp_auth_expired", "the MCP authorization attempt expired")
+    MCP_AUTH_CALLBACK_ALREADY_SUBMITTED = (
+        -32005,
+        "mcp_auth_callback_already_submitted",
+        "a callback was already accepted for this MCP authorization",
+    )
     OBSERVER_READ_ONLY = (
         -32008,
         "observer_read_only",
@@ -365,6 +376,7 @@ class FeatureDescriptor(StrEnum):
     AGENT_RUN_CATALOG_V1 = "agent_run_catalog_v1"
     CHILD_RUN_CONTROL_V1 = "child_run_control_v1"
     MCP_MANAGEMENT_V1 = "mcp_management_v1"
+    MCP_AUTH_COMPLETE_V1 = "mcp_auth_complete_v1", ("mcp_management_v1",)
     ACCOUNT_LIST_IDLE_V1 = "account_list_idle_v1"
     LIBRARY_READ_V1 = "library_read_v1"
     LIBRARY_WRITE_V1 = "library_write_v1"

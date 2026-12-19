@@ -227,6 +227,10 @@ FEATURE_EFFECTS: dict[FeatureDescriptor, str] = {
     FeatureDescriptor.AGENT_RUN_CATALOG_V1: 'enables the [agent run catalog](#agent-run-catalog-agent_run_catalog_v1-feature) resource family',
     FeatureDescriptor.CHILD_RUN_CONTROL_V1: 'enables the [child run control](#child-run-control-child_run_control_v1-feature) resource family',
     FeatureDescriptor.MCP_MANAGEMENT_V1: 'enables the [MCP management](#mcp-management-mcp_management_v1-feature) resource family',
+    FeatureDescriptor.MCP_AUTH_COMPLETE_V1: (
+        'enables `mcp_auth_complete` and `mcp_auth_start` `remote:true`, which returns the provider URL in the start '
+        'reply; see [remote MCP authorization](#remote-mcp-authorization-mcp_auth_complete_v1-feature)'
+    ),
     FeatureDescriptor.ACCOUNT_LIST_IDLE_V1: (
         'enables controller-only idle `account_list` and named `login_start`; adds public failed-account '
         'identity to live auth errors for controllers and observers'
