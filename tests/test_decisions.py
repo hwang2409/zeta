@@ -581,6 +581,12 @@ async def test_hung_decisions_scan_stays_single_flight_and_recovers(
         monkeypatch.setattr(panel_module, "_SCAN_TIMEOUT", 0.01, raising=False)
         app.start_decisions_poll()
         await await_or_fail(entered.wait(), what="started decision scan")
+        # The poll tick passed the shortened timeout to its read before the scan
+        # started, so it alone times out on the hung scan. Restore the seam now: a
+        # panel-open read that captured 0.01 s would outlive the release and apply
+        # it to every fresh scan it starts, flipping a recovered status back.
+        # test-contract: seam restored so every later read uses the real timeout
+        monkeypatch.setattr(panel_module, "_SCAN_TIMEOUT", real_scan_timeout)
         for _ in range(50):
             app._handle_tool_event(_resolved_event())
             app.close_decisions_panel()
@@ -591,11 +597,6 @@ async def test_hung_decisions_scan_stays_single_flight_and_recovers(
         assert calls == 1
         assert "decisions unavailable: TimeoutError" in rendered and "1 decision" not in rendered
 
-        # The shortened seam was only needed to force the one hung scan over the
-        # timeout; a poll tick or panel open that scans after the hung scan ends
-        # must not transiently time out and flip the status back to "unavailable".
-        # test-contract: seam restored so post-release scans use the real timeout
-        monkeypatch.setattr(panel_module, "_SCAN_TIMEOUT", real_scan_timeout)
         recovered.clear()
         release.set()
         await await_or_fail(recovered.wait(), what="late decision scan recovery")
