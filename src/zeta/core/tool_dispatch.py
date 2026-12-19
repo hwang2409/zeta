@@ -136,11 +136,11 @@ def _runs_in_parallel(registry: _ToolRegistry, name: str) -> bool:
     )
 
 
-def _halts_batch(registry: _ToolRegistry | None, name: str) -> bool:
+def _halt_group(registry: _ToolRegistry | None, name: str) -> str | None:
     if registry is None:
-        return False
+        return None
     definition = registry.definition_reference(name)
-    return bool(definition is not None and getattr(definition, "halts_batch", False))
+    return None if definition is None else getattr(definition, "halt_group", None)
 
 
 class _AgentLoop(Protocol):
@@ -404,8 +404,9 @@ async def dispatch_tool_calls(
 
     def record(index: int, call: ToolCall, result: ToolResult) -> ToolResult:
         recorded = batch.record(index, result)
-        if recorded.is_error and _halts_batch(loop.tool_registry, call.name):
-            halted.add(call.name)
+        group = _halt_group(loop.tool_registry, call.name)
+        if recorded.is_error and group is not None:
+            halted.add(group)
         return recorded
 
     cancelled = False
@@ -414,7 +415,7 @@ async def dispatch_tool_calls(
         call_index = 0
         while call_index < len(calls):
             tool_call = calls[call_index]
-            if tool_call.name in halted:
+            if _halt_group(loop.tool_registry, tool_call.name) in halted:
                 result = record(
                     call_index,
                     tool_call,
@@ -450,7 +451,7 @@ async def dispatch_tool_calls(
                 parallel_calls.append(calls[call_index])
                 while call_index + len(parallel_calls) < len(calls):
                     next_call = calls[call_index + len(parallel_calls)]
-                    if next_call.name in halted or not loop.plan_mode_allows(next_call):
+                    if _halt_group(registry, next_call.name) in halted or not loop.plan_mode_allows(next_call):
                         break
                     if not _runs_in_parallel(registry, next_call.name):
                         break

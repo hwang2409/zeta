@@ -28,7 +28,7 @@ from zeta.core.approval import (
     parse_approval_rule,
 )
 from zeta.core.store import ConversationStore
-from zeta.core.tool_dispatch import ToolBatchOutcome, dispatch_tool_calls
+from zeta.core.tool_dispatch import HALT_TEXT, ToolBatchOutcome, dispatch_tool_calls
 from zeta.protocol.types import (
     StreamEvent,
     StreamEventType,
@@ -262,7 +262,8 @@ async def test_fake_select_pins_target_and_next_screenshot_uses_it(
 
 @pytest.mark.asyncio
 async def test_hard_denied_and_macos_helper_lease_ops(tmp_path: Path) -> None:
-    # 1. Fake executor hard_denied reply maps to an error result even under ALLOW default.
+    # 1. A failed select halts the rest of the batch for the whole computer group, so
+    # later input never goes to the window pinned before the failed select.
     fake = FakeComputerExecutor(hard_denied={"com.apple.Terminal"})
     fake_registry = _registry(
         tmp_path,
@@ -278,27 +279,22 @@ async def test_hard_denied_and_macos_helper_lease_ops(tmp_path: Path) -> None:
         skill_catalog=SkillCatalog.empty(),
     )
     try:
-        denied_select = await _dispatch_one(
-            fake_loop,
-            ToolCall(
-                "t-hd-1",
-                "computer_target",
-                {"action": "select", "bundle_id": "com.apple.Terminal"},
-            ),
-        )
-        assert denied_select.is_error
-        assert denied_select.content.startswith("hard_denied: ")
-
-        denied_launch = await _dispatch_one(
-            fake_loop,
-            ToolCall(
-                "t-hd-2",
-                "computer_target",
-                {"action": "launch", "bundle_id": "com.apple.Terminal"},
-            ),
-        )
-        assert denied_launch.is_error
-        assert denied_launch.content.startswith("hard_denied: ")
+        await _dispatch_one(fake_loop, ToolCall("t-shot", "computer", {"action": "screenshot"}))
+        fake.actions.clear()
+        calls = [
+            ToolCall("t-hd-1", "computer_target", {"action": "select", "bundle_id": "com.apple.Terminal"}),
+            ToolCall("t-hd-2", "computer", {"action": "type", "text": "never"}),
+            ToolCall("t-hd-3", "computer_target", {"action": "list"}),
+        ]
+        batch = ToolBatchOutcome(fake_loop, calls, validated_tool_result)
+        results = [
+            event.tool_result
+            async for event in dispatch_tool_calls(batch)
+            if event.type is StreamEventType.TOOL_EXECUTION_END and event.tool_result is not None
+        ]
+        assert results[0].is_error and results[0].content.startswith("hard_denied: ")
+        assert [r.content for r in results[1:]] == [HALT_TEXT, HALT_TEXT]
+        assert [action[0] for action in fake.actions] == ["select"]
     finally:
         await fake_loop.close()
         fake_store.close()
@@ -484,6 +480,7 @@ async def test_hard_denied_and_macos_helper_lease_ops(tmp_path: Path) -> None:
         assert ["targets", "launch", "select", "capture", "select"] == [
             op for op in ops if op not in {"open_lease", "close_lease"}
         ]
+        assert next(req for req in seen_ops if req["op"] == "select")["window_title"] == "Draft"
     finally:
         await loop.close()
         store.close()

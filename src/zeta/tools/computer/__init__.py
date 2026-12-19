@@ -544,7 +544,7 @@ def register(registry: ToolRegistry) -> None:
         parallel_safe=False,
         requires_approval=True,
         client_tool=client_tool_marker,
-        halts_batch=True,
+        halt_group="computer",
     )
     registry.register_session_tool(
         "computer_target",
@@ -555,6 +555,7 @@ def register(registry: ToolRegistry) -> None:
         actions=_target.ACTIONS,
         parallel_safe=False,
         requires_approval=True,
+        halt_group="computer",
     )
 
 
