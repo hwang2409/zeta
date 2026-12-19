@@ -207,6 +207,10 @@ FEATURE_EFFECTS: dict[FeatureDescriptor, str] = {
         '`state_inbox_detail`, `state_attention`, `state_sessions`, `state_session`, `state_agents`, '
         '`state_background_tasks`, `state_settings`, `state_accounts`, `state_storage`, and `state_retention`'
     ),
+    FeatureDescriptor.MEMORY_PROFILE_KINDS: (
+        '`state_memory` and `state_memory_detail` report the real kind of entries in projects with a '
+        'non-default memory profile instead of `legacy`, and the `kind` filter accepts those kinds'
+    ),
     FeatureDescriptor.PROJECT_MEMORY_ENTRY_OPS_V1: (
         '`project_memory_update` format 2 accepts `add` and `update`; without it they return `-32602`'
     ),

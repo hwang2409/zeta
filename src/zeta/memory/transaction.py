@@ -26,20 +26,25 @@ from .entry_views import (
     inspect_value,
     render_all_kinds,
 )
+from .profiles import BUILTIN_PROFILES
 
 if TYPE_CHECKING:
     from ..project_registry import ProjectRegistry
 
 
 STATE_MEMORY_KINDS = ("brief", "decision", "state", "backlog", "changelog", "legacy")
+# with serve's memory_profile_kinds, other built-in profiles report their own kinds too
+PROFILE_MEMORY_KINDS = STATE_MEMORY_KINDS + tuple(sorted(
+    {kind.key for schema in BUILTIN_PROFILES.values() for kind in schema.kinds} - {"decisions", *STATE_MEMORY_KINDS}
+))
 
 
-def _state_kind(entry: MemoryEntry) -> str:
+def _state_kind(entry: MemoryEntry, profile_kinds: bool) -> str:
     if entry.representation == "legacy_document":
         return "legacy"
     if entry.kind == "decisions":
         return "decision"
-    return entry.kind if entry.kind in STATE_MEMORY_KINDS else "legacy"
+    return entry.kind if profile_kinds or entry.kind in STATE_MEMORY_KINDS else "legacy"
 
 
 @dataclass(frozen=True, slots=True)
@@ -128,6 +133,7 @@ class MemoryTransactions:
 
     def state_rows(
         self, project_id: str, *, kind: str | None = None, memory_id: str | None = None,
+        profile_kinds: bool = False,
     ) -> list[dict[str, object]] | dict[str, object] | None:
         """Project the current owner snapshot without taking a memory lock."""
         registry = self._registry
@@ -136,7 +142,7 @@ class MemoryTransactions:
             if not legacy:
                 snapshot = registry._entry_snapshot_locked(fd)
                 entries = (
-                    (e.id, _state_kind(e),
+                    (e.id, _state_kind(e, profile_kinds),
                      e.text, e.automatic, entry_is_accepted(e),
                      timestamp_ns(e.created_at), timestamp_ns(e.updated_at),
                      e.sources[0].session_id if e.sources else None)
