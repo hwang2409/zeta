@@ -29,9 +29,9 @@ options. Move with `↑/↓` (or `j/k`). For the selected decision:
 - Press `Esc` to close the popup. This never switches sessions.
 
 A quick answer (an option or a typed line) is staged while the popup stays open.
-The TUI delivers all staged answers in one inbox message when you answer the
-last item or close the popup, then closes those items. This reduces lag and lets
-the asking orchestrator process the answers in one turn. Quick answers work for
+The TUI delivers each staged answer as its own inbox message, naming its item
+with `in_reply_to`, when you answer the last item or close the popup, then
+closes those items. Quick answers work for
 decisions from any live session. If you answer an orchestrator's pending
 decision in the main chat, the orchestrator can call `resolve_attention` with
 the attention id and answer to close its own item without sending an inbox
