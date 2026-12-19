@@ -852,3 +852,57 @@ def computer_tool_card(event: StreamEvent, running: bool) -> RenderableType:
         safe_text(text, style=theme.BODY) if text else None,
         header=header,
     )
+
+
+def computer_target_header(call: ToolCall) -> Text:
+    raw_action = call.arguments.get("action")
+    action = (
+        strip_terminal_controls(raw_action).replace("\n", " ")
+        if isinstance(raw_action, str) and raw_action
+        else ""
+    )
+    raw_bundle = call.arguments.get("bundle_id")
+    bundle = (
+        strip_terminal_controls(raw_bundle).replace("\n", " ")
+        if isinstance(raw_bundle, str) and raw_bundle
+        else ""
+    )
+    parts: list[tuple[str, str]] = [("computer_target", theme.COMMAND)]
+    if action:
+        parts.append((f" {action}", theme.BODY))
+    if bundle:
+        parts.append((f" {bundle}", theme.DIM))
+    raw_title = call.arguments.get("window_title")
+    if action == "select" and isinstance(raw_title, str) and raw_title:
+        title = strip_terminal_controls(raw_title).replace("\n", " ")
+        preview = title if len(title) <= 32 else f"{title[:31]}…"
+        parts.append((f' "{preview}"', theme.DIM))
+    return Text.assemble(*parts)
+
+
+@register_tool_card("computer_target")
+def computer_target_tool_card(event: StreamEvent, running: bool) -> RenderableType:
+    call = event.tool_call
+    if call is None:
+        return tool_card(event, running=running)
+    if running or event.tool_result is None:
+        return Text(
+            f"⏺ {computer_target_header(call).plain} · running",
+            style=theme.RECEIPT,
+            overflow="ellipsis",
+            no_wrap=True,
+        )
+    result = event.tool_result
+    header = computer_target_header(call)
+    text = tool_content(event)
+    if result.is_error:
+        return tool_panel(
+            call,
+            safe_text(text, style=theme.ERROR) if text else None,
+            header=header_with_status(header, failure_status(result)),
+        )
+    return tool_panel(
+        call,
+        safe_text(text, style=theme.BODY) if text else None,
+        header=header,
+    )
