@@ -1471,7 +1471,7 @@ class ContextAssembler(ContextMarkerMixin):
                         legacy_pinned_seq=pinned_source_seqs.get(marker.id),
                     )
                 )
-        return project_screenshots(with_interrupted_results(items, entries), preserved_thinking=is_preserved_thinking_backend(self.backend), memo=self._screenshot_memo)
+        return project_screenshots(with_interrupted_results(items, entries), preserved_thinking=is_preserved_thinking_backend(getattr(self, "backend", None)), memo=getattr(self, "_screenshot_memo", None))
     @staticmethod
     def _branch_id(entries: Sequence[ConversationEntry]) -> str | None:
         return entries[-1].id if entries else None
