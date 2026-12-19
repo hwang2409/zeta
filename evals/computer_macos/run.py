@@ -36,6 +36,16 @@ from zeta.accounts.usage import AccountUsage, UsageState, read_usage
 from zeta.core.process_env import is_credential_env_name
 from zeta.tools.computer.executor import FailureKind
 
+from .calendar_lifecycle import (
+    CALENDAR_BUNDLE_ID,
+    CALENDAR_LIFECYCLE_MAX_TURNS,
+    CALENDAR_LIFECYCLE_TIMEOUT_S,
+    CalendarSessionOutcome,
+    CalendarSetupResult,
+    CalendarTeardownResult,
+    run_calendar_setup,
+    run_calendar_teardown,
+)
 from .checks import check_required_target_app
 from .desktop import (
     DesktopBusyError,
@@ -44,7 +54,14 @@ from .desktop import (
     check_bundle_id_allowed,
     desktop_lock,
 )
-from .tasks import TASKS, LaunchSpec, Task, TaskContext, select_tasks
+from .tasks import (
+    TASKS,
+    LaunchSpec,
+    PreparedTaskFixtures,
+    Task,
+    TaskContext,
+    select_tasks,
+)
 from .web import WebFixture, serve_web_fixture
 
 SCHEMA = 1
@@ -623,14 +640,21 @@ def classify_failure(
     return "check_failed"
 
 
-def _seed_fixture(task: Task, fixture_dir: Path) -> None:
+def _seed_fixture(
+    task: Task,
+    fixture_dir: Path,
+    *,
+    extra_dirs: Sequence[str] = (),
+    extra_files: Mapping[str, bytes] | None = None,
+) -> None:
     fixture_dir.mkdir(parents=True, exist_ok=False)
-    for rel_dir in task.dirs:
+    for rel_dir in (*task.dirs, *extra_dirs):
         target_dir = (fixture_dir / rel_dir).resolve()
         if not target_dir.is_relative_to(fixture_dir.resolve()):
             raise ValueError(f"fixture dir escapes root: {rel_dir!r}")
         target_dir.mkdir(parents=True, exist_ok=True)
-    for rel_file, content in task.files.items():
+    merged_files = {**task.files, **(extra_files or {})}
+    for rel_file, content in merged_files.items():
         target_file = (fixture_dir / rel_file).resolve()
         if not target_file.is_relative_to(fixture_dir.resolve()):
             raise ValueError(f"fixture file escapes root: {rel_file!r}")
@@ -647,6 +671,8 @@ def _resolve_launch_target(
         if web is None:
             raise ValueError("launch spec requested $URL without a web fixture")
         return web.url
+    if spec.target.startswith(("http://", "https://")):
+        return spec.target
     if spec.target == ".":
         return fixture_dir
     return fixture_dir / spec.target
@@ -682,8 +708,16 @@ def _format_one_line(
     passed: int,
     total: int,
     accounts_summary: Mapping[str, dict[str, Any]],
+    *,
+    skipped: int = 0,
 ) -> str:
-    parts = [f"run {run_id}: {passed}/{total} pass"]
+    evaluated = total - skipped
+    head = (
+        f"run {run_id}: {passed}/{evaluated} pass ({skipped} skipped)"
+        if skipped
+        else f"run {run_id}: {passed}/{total} pass"
+    )
+    parts = [head]
     for account_name, info in accounts_summary.items():
         short_name = account_name.split(":", 1)[-1]
         tokens = info["tokens"]
@@ -700,6 +734,32 @@ def _format_one_line(
     return "; ".join(parts)
 
 
+def _empty_token_counts() -> dict[str, int]:
+    return {"input": 0, "output": 0, "cache_read": 0, "cache_write": 0}
+
+
+def _add_token_counts(dest: dict[str, int], src: Mapping[str, int]) -> None:
+    for key in ("input", "output", "cache_read", "cache_write"):
+        dest[key] += src.get(key, 0)
+
+
+def _ensure_account_entry(
+    accounts: dict[str, dict[str, Any]],
+    acct_key: str,
+    account_quota_before: Mapping[str, dict[str, float | None] | None],
+    account_quota_after: Mapping[str, dict[str, float | None] | None],
+) -> dict[str, Any]:
+    return accounts.setdefault(
+        acct_key,
+        {
+            "tasks": 0,
+            "tokens": _empty_token_counts(),
+            "quota_before": account_quota_before.get(acct_key),
+            "quota_after": account_quota_after.get(acct_key),
+        },
+    )
+
+
 def build_summary(
     *,
     run_id: str,
@@ -707,48 +767,63 @@ def build_summary(
     records: Sequence[dict[str, Any]],
     account_quota_before: Mapping[str, dict[str, float | None] | None],
     account_quota_after: Mapping[str, dict[str, float | None] | None],
+    extra_account_tokens: Mapping[str, Mapping[str, int]] | None = None,
+    calendar_setup: CalendarSetupResult | None = None,
+    calendar_teardown: CalendarTeardownResult | None = None,
 ) -> dict[str, Any]:
     """Aggregate run records into ``summary.json`` payload and lane one-liner."""
     total = len(records)
     passed = sum(1 for row in records if row["passed"])
-    by_category: dict[str, dict[str, int]] = defaultdict(lambda: {"passed": 0, "total": 0})
+    skipped = sum(1 for row in records if row.get("status") == "skipped")
+    evaluated = total - skipped
+    by_category: dict[str, dict[str, int]] = defaultdict(
+        lambda: {"passed": 0, "skipped": 0, "total": 0}
+    )
     failure_classes: Counter[str] = Counter()
     accounts: dict[str, dict[str, Any]] = {}
 
     for row in records:
+        is_skipped = row.get("status") == "skipped"
         cat = by_category[row["category"]]
         cat["total"] += 1
         if row["passed"]:
             cat["passed"] += 1
+        if is_skipped:
+            cat["skipped"] += 1
         if row["failure_class"] is not None:
             failure_classes[row["failure_class"]] += 1
-        acct = row["account"] or "unknown"
-        entry = accounts.setdefault(
-            acct,
-            {
-                "tasks": 0,
-                "tokens": {"input": 0, "output": 0, "cache_read": 0, "cache_write": 0},
-                "quota_before": account_quota_before.get(acct),
-                "quota_after": account_quota_after.get(acct),
-            },
-        )
+        acct = row["account"]
+        if not acct and is_skipped:
+            continue
+        acct_key = acct or "unknown"
+        entry = _ensure_account_entry(accounts, acct_key, account_quota_before, account_quota_after)
         entry["tasks"] += 1
-        for key in ("input", "output", "cache_read", "cache_write"):
-            entry["tokens"][key] += row["tokens"].get(key, 0)
+        _add_token_counts(entry["tokens"], row["tokens"])
 
-    one_line = _format_one_line(run_id, passed, total, accounts)
-    return {
+    for acct_key, tokens in (extra_account_tokens or {}).items():
+        entry = _ensure_account_entry(accounts, acct_key, account_quota_before, account_quota_after)
+        _add_token_counts(entry["tokens"], tokens)
+
+    one_line = _format_one_line(run_id, passed, total, accounts, skipped=skipped)
+    payload: dict[str, Any] = {
         "schema": SCHEMA,
         "run_id": run_id,
         "status": status,
         "passed": passed,
+        "skipped": skipped,
         "total": total,
-        "pass_rate": round(passed / total, 4) if total else 0.0,
+        "pass_rate": round(passed / evaluated, 4) if evaluated else 0.0,
         "by_category": dict(sorted(by_category.items())),
         "failure_classes": dict(sorted(failure_classes.items())),
         "accounts": accounts,
         "one_line": one_line,
     }
+    if calendar_setup is not None:
+        payload["calendar_lifecycle"] = {
+            "setup": calendar_setup.to_summary_dict(),
+            "teardown": calendar_teardown.to_summary_dict() if calendar_teardown is not None else None,
+        }
+    return payload
 
 
 def _default_refresh_usage(store: AccountStore) -> None:
@@ -895,8 +970,76 @@ def run_suite(
     records: list[dict[str, Any]] = []
     account_quota_before: dict[str, dict[str, float | None] | None] = {}
     account_quota_after: dict[str, dict[str, float | None] | None] = {}
+    extra_account_tokens: dict[str, dict[str, int]] = {}
     accounts_seen: dict[str, AccountId] = {}
     status = "completed"
+    calendar_setup: CalendarSetupResult | None = None
+    calendar_teardown: CalendarTeardownResult | None = None
+
+    def _next_eligible_account() -> tuple[AccountId | None, bool, UsageState | None, bool]:
+        """Return ``(account, pass_flag, usage_before, quota_exhausted)``."""
+        acct, pass_flag, usage = rotator.next_account()
+        if acct is None and (config.accounts or rotator.has_held_accounts):
+            return None, pass_flag, None, True
+        if acct is None and not config.accounts:
+            try:
+                default_acct = store.resolve_account("claude")
+            except Exception:  # noqa: BLE001
+                default_acct = None
+            if default_acct is not None:
+                return None, pass_flag, None, True
+        return acct, pass_flag, usage, False
+
+    def _calendar_session_runner(
+        slug: str,
+        prompt_template: str,
+        verify_fn: Callable[[Path, str | None], str | None] | None,
+    ) -> CalendarSessionOutcome:
+        acct, pass_flag, usage_before, quota_exhausted = _next_eligible_account()
+        if quota_exhausted:
+            return CalendarSessionOutcome(
+                ok=False,
+                error="no eligible account available (quota_guard)",
+                final_message=None,
+                session_ran=False,
+            )
+        outcome = _run_calendar_session(
+            slug=slug,
+            prompt_template=prompt_template,
+            verify_fn=verify_fn,
+            run_dir=run_dir,
+            run_fixture_root=run_fixture_root,
+            eval_rules_path=eval_rules_path,
+            config=config,
+            zeta_bin=zeta_bin,
+            account_home=account_home,
+            store=store,
+            account=acct,
+            pass_account_flag=pass_flag,
+            desktop=desktop_ctrl,
+            launcher=task_launcher,
+            parent_env=base_env,
+        )
+        acct_key = outcome.account
+        if acct_key:
+            if acct_key not in account_quota_before:
+                account_quota_before[acct_key] = extract_quota(usage_before)
+            if outcome.tokens:
+                bucket = extra_account_tokens.setdefault(acct_key, _empty_token_counts())
+                _add_token_counts(bucket, outcome.tokens)
+            with contextlib.suppress(ValueError):
+                acct_id = parse_account_id(acct_key)
+                accounts_seen[acct_key] = acct_id
+                account_quota_after[acct_key] = extract_quota(
+                    read_usage(store, acct_id, now=clock())
+                )
+        if outcome.quota_hold:
+            if acct is not None:
+                rotator.mark_held(acct)
+            elif acct_key:
+                with contextlib.suppress(ValueError):
+                    rotator.mark_held(parse_account_id(acct_key))
+        return outcome
 
     with desktop_lock(runs_root / "eval.lock"):
         initial_preflight = desktop_ctrl.preflight(busy_wait_s=config.busy_wait_s)
@@ -929,19 +1072,28 @@ def run_suite(
         try:
             for trial in range(1, config.trials + 1):
                 for task in config.tasks:
-                    account, pass_flag, usage_before = rotator.next_account()
-                    if account is None and (config.accounts or rotator.has_held_accounts):
+                    if task.requires_calendar:
+                        if calendar_setup is None:
+                            check_bundle_id_allowed(CALENDAR_BUNDLE_ID)
+                            calendar_setup = run_calendar_setup(_calendar_session_runner)
+                        if not calendar_setup.ok:
+                            skip_record = _skipped_task_record(
+                                task=task,
+                                trial=trial,
+                                run_id=run_id,
+                                config=config,
+                                zeta_head=zeta_head,
+                                reason=calendar_setup.reason or "calendar setup failed",
+                                clock=clock,
+                            )
+                            append_jsonl(results_path, skip_record)
+                            records.append(skip_record)
+                            continue
+
+                    account, pass_flag, usage_before, quota_exhausted = _next_eligible_account()
+                    if quota_exhausted:
                         status = "quota_guard"
                         break
-                    if account is None and not config.accounts:
-                        # Single-default mode: distinguish quota_guard from missing store.
-                        try:
-                            default_acct = store.resolve_account("claude")
-                        except Exception:  # noqa: BLE001
-                            default_acct = None
-                        if default_acct is not None:
-                            status = "quota_guard"
-                            break
 
                     record = _run_one_task(
                         task=task,
@@ -987,6 +1139,11 @@ def run_suite(
             status = "interrupted"
             raise
         finally:
+            if calendar_setup is not None and calendar_setup.needs_teardown and status != "interrupted":
+                try:
+                    calendar_teardown = run_calendar_teardown(_calendar_session_runner)
+                except Exception as exc:  # noqa: BLE001
+                    calendar_teardown = CalendarTeardownResult(ok=False, reason=str(exc))
             if accounts_seen:
                 refresh_usage(store)
                 now = clock()
@@ -1000,6 +1157,9 @@ def run_suite(
                 records=records,
                 account_quota_before=account_quota_before,
                 account_quota_after=account_quota_after,
+                extra_account_tokens=extra_account_tokens,
+                calendar_setup=calendar_setup,
+                calendar_teardown=calendar_teardown,
             )
             atomic_json(run_dir / "summary.json", summary)
             if run_fixture_root.exists():
@@ -1007,6 +1167,193 @@ def run_suite(
                     safe_rmtree(run_fixture_root, root=fixture_root)
 
     return summary
+
+
+def _skipped_task_record(
+    *,
+    task: Task,
+    trial: int,
+    run_id: str,
+    config: SuiteConfig,
+    zeta_head: str,
+    reason: str,
+    clock: Callable[[], datetime],
+) -> dict[str, Any]:
+    return {
+        "schema": SCHEMA,
+        "run_id": run_id,
+        "task": task.id,
+        "category": task.category,
+        "trial": trial,
+        "model": config.model,
+        "account": None,
+        "zeta_head": zeta_head,
+        "status": "skipped",
+        "passed": False,
+        "skip_reason": reason,
+        "check": reason,
+        "failure_class": None,
+        "killed_hard": False,
+        "executor_failures": {},
+        "steps": {"turns": 0, "computer": 0, "computer_target": 0, "screenshots": 0},
+        "tokens": {"input": 0, "output": 0, "cache_read": 0, "cache_write": 0},
+        "duration_s": 0.0,
+        "started_at": clock().isoformat(),
+        "quota_before": None,
+        "quota_after_cached": None,
+        "transcript": None,
+    }
+
+
+def _session_error(
+    launch_result: LaunchResult,
+    stream: ParsedHeadlessStream,
+    session_account: str | None,
+    store: AccountStore,
+    *,
+    timeout_message: str,
+) -> tuple[str | None, str | None]:
+    """Return ``(kind, message)`` for a failed session launch, or ``(None, None)``."""
+    if launch_result.quota_hold or stream.saw_quota_hold:
+        return "quota_hold", "provider rate limit hold"
+    if launch_result.timed_out:
+        return "timeout", timeout_message
+    if stream.parse_error is not None:
+        return "agent_error", stream.parse_error
+    if stream.error_event is not None:
+        return (
+            "agent_error",
+            str(
+                stream.error_event.get("message")
+                or stream.error_event.get("code")
+                or "agent error"
+            ),
+        )
+    if launch_result.returncode not in (None, 0):
+        return "agent_error", f"agent exited {launch_result.returncode}"
+    if not stream.has_message:
+        return "agent_error", "agent produced no final message"
+    oauth_error = verify_registered_oauth_account(session_account, store)
+    if oauth_error is not None:
+        return "setup_error", oauth_error
+    return None, None
+
+
+def _keep_failed(
+    run_dir: Path,
+    slug: str,
+    session_dir: Path | None,
+    stderr: str,
+) -> str | None:
+    """Preserve a failed session's transcript (nlink 1) and stderr tail."""
+    failed_dir = run_dir / "failed" / slug
+    transcript_path: str | None = None
+    if session_dir is not None and session_dir.exists():
+        moved = move_failed_session(session_dir, failed_dir)
+        transcript_path = str(moved)
+    if stderr:
+        failed_dir.mkdir(parents=True, exist_ok=True)
+        (failed_dir / "stderr.txt").write_text(
+            stderr[-_STDERR_TAIL_CHARS:],
+            encoding="utf-8",
+        )
+    return transcript_path
+
+
+def _run_calendar_session(
+    *,
+    slug: str,
+    prompt_template: str,
+    verify_fn: Callable[[Path, str | None], str | None] | None,
+    run_dir: Path,
+    run_fixture_root: Path,
+    eval_rules_path: Path,
+    config: SuiteConfig,
+    zeta_bin: Path,
+    account_home: Path,
+    store: AccountStore,
+    account: AccountId | None,
+    pass_account_flag: bool,
+    desktop: DesktopController,
+    launcher: TaskLauncher,
+    parent_env: Mapping[str, str],
+) -> CalendarSessionOutcome:
+    """Run a short scripted Calendar UI setup/teardown session through the shared launcher."""
+    fixture_dir = run_fixture_root / slug
+    temp_home = run_dir / f"_home_{slug}"
+    recorded_account = str(account) if account is not None else None
+    apps_started = False
+    session_ran = False
+    try:
+        desktop.preflight(busy_wait_s=config.busy_wait_s)
+        fixture_dir.mkdir(parents=True, exist_ok=False)
+        desktop.quit_apps((CALENDAR_BUNDLE_ID,))
+        apps_started = True
+        desktop.launch_app(CALENDAR_BUNDLE_ID, None)
+        write_temp_settings(temp_home, model=config.model, executor=config.executor)
+        child_env = build_child_env(parent_env, zeta_home=temp_home, account_home=account_home)
+        prompt = prompt_template.format(fixture_dir=str(fixture_dir))
+        command = build_task_command(
+            zeta_bin=zeta_bin,
+            model=config.model,
+            account=account,
+            pass_account_flag=pass_account_flag,
+            max_turns=min(config.max_turns, CALENDAR_LIFECYCLE_MAX_TURNS),
+            eval_rules_path=eval_rules_path,
+            prompt=prompt,
+        )
+        session_ran = True
+        launch_result = launcher(
+            command=command,
+            cwd=fixture_dir,
+            env=child_env,
+            timeout_s=min(config.task_timeout_s, CALENDAR_LIFECYCLE_TIMEOUT_S),
+            grace_s=config.kill_grace_s,
+        )
+        stream = launch_result.stream
+        quota_hold = launch_result.quota_hold or stream.saw_quota_hold
+        session_account, session_dir = read_session_account(temp_home)
+        if session_account is not None:
+            recorded_account = session_account
+
+        _, error = _session_error(
+            launch_result,
+            stream,
+            session_account,
+            store,
+            timeout_message="calendar lifecycle session timed out",
+        )
+        verify_err = verify_fn(fixture_dir, stream.final_message) if error is None and verify_fn is not None else None
+        if error is not None or verify_err is not None:
+            _keep_failed(run_dir, slug, session_dir, launch_result.stderr)
+
+        return CalendarSessionOutcome(
+            ok=error is None,
+            error=error,
+            final_message=stream.final_message,
+            session_ran=True,
+            quota_hold=quota_hold,
+            account=recorded_account,
+            tokens=stream.tokens,
+        )
+    except Exception as exc:  # noqa: BLE001
+        return CalendarSessionOutcome(
+            ok=False,
+            error=str(exc),
+            final_message=None,
+            session_ran=session_ran,
+            account=recorded_account,
+        )
+    finally:
+        if apps_started:
+            with contextlib.suppress(Exception):
+                desktop.quit_apps((CALENDAR_BUNDLE_ID,))
+        if fixture_dir.exists():
+            with contextlib.suppress(OSError, ValueError):
+                safe_rmtree(fixture_dir, root=run_fixture_root)
+        if temp_home.exists():
+            with contextlib.suppress(OSError, ValueError):
+                safe_rmtree(temp_home, root=run_dir)
 
 
 def _run_one_task(
@@ -1061,12 +1408,21 @@ def _run_one_task(
                 setup_error = str(exc)
                 check_reason = setup_error
 
+            prepared = PreparedTaskFixtures()
             if not desktop_busy and setup_error is None:
                 try:
-                    _seed_fixture(task, fixture_dir)
+                    if task.prepare is not None:
+                        prepared = task.prepare(started_at)
+                    _seed_fixture(
+                        task,
+                        fixture_dir,
+                        extra_dirs=prepared.dirs,
+                        extra_files=prepared.files,
+                    )
                     web: WebFixture | None = None
-                    if task.web_pages:
-                        web = stack.enter_context(serve_web_fixture(task.web_pages))
+                    merged_web_pages = {**task.web_pages, **prepared.web_pages}
+                    if merged_web_pages:
+                        web = stack.enter_context(serve_web_fixture(merged_web_pages))
                     desktop.quit_apps(task.apps)
                     apps_started = True
                     for spec in task.launches:
@@ -1079,7 +1435,9 @@ def _run_one_task(
                         parent_env, zeta_home=temp_home, account_home=account_home
                     )
                     prompt = task.render_prompt(
-                        fixture_dir, url=web.url if web is not None else None
+                        fixture_dir,
+                        url=web.url if web is not None else None,
+                        prompt_vars=prepared.prompt_vars,
                     )
                     command = build_task_command(
                         zeta_bin=zeta_bin,
@@ -1111,42 +1469,35 @@ def _run_one_task(
                 if session_account is not None:
                     recorded_account = session_account
 
-                if not quota_hold and not timed_out:
-                    if stream.parse_error is not None:
-                        agent_error = stream.parse_error
-                    elif stream.error_event is not None:
-                        agent_error = str(
-                            stream.error_event.get("message")
-                            or stream.error_event.get("code")
-                            or "agent error"
-                        )
-                    elif launch_result.returncode not in (None, 0):
-                        agent_error = f"agent exited {launch_result.returncode}"
-                    elif not stream.has_message:
-                        agent_error = "agent produced no final message"
-
-                if not quota_hold and not timed_out and agent_error is None:
-                    oauth_error = verify_registered_oauth_account(session_account, store)
-                    if oauth_error is not None:
-                        setup_error = oauth_error
-                        check_reason = oauth_error
-
-                if not quota_hold and not timed_out and agent_error is None and setup_error is None:
+                err_kind, err_msg = _session_error(
+                    launch_result,
+                    stream,
+                    session_account,
+                    store,
+                    timeout_message=f"task timed out after {config.task_timeout_s:.0f}s",
+                )
+                if err_kind == "agent_error":
+                    agent_error = err_msg
+                    check_reason = err_msg
+                elif err_kind == "setup_error":
+                    setup_error = err_msg
+                    check_reason = err_msg
+                elif err_msg is not None:
+                    check_reason = err_msg
+                else:
                     if task.require_target_app is not None:
                         target_err = check_required_target_app(task.require_target_app, stream)
                         if target_err is not None:
                             check_reason = target_err
                     if check_reason is None:
                         check_reason = task.check(
-                            TaskContext(fixture_dir=fixture_dir, web=web, stream=stream)
+                            TaskContext(
+                                fixture_dir=fixture_dir,
+                                web=web,
+                                stream=stream,
+                                state=prepared.state,
+                            )
                         )
-                elif check_reason is None:
-                    if quota_hold:
-                        check_reason = "provider rate limit hold"
-                    elif timed_out:
-                        check_reason = f"task timed out after {config.task_timeout_s:.0f}s"
-                    elif agent_error is not None:
-                        check_reason = agent_error
 
                 passed = (
                     setup_error is None
@@ -1157,16 +1508,9 @@ def _run_one_task(
                     and check_reason is None
                 )
                 if not passed:
-                    failed_dir = run_dir / "failed" / slug
-                    if session_dir is not None and session_dir.exists():
-                        moved = move_failed_session(session_dir, failed_dir)
-                        transcript_path = str(moved)
-                    if launch_result.stderr:
-                        failed_dir.mkdir(parents=True, exist_ok=True)
-                        (failed_dir / "stderr.txt").write_text(
-                            launch_result.stderr[-_STDERR_TAIL_CHARS:],
-                            encoding="utf-8",
-                        )
+                    transcript_path = _keep_failed(
+                        run_dir, slug, session_dir, launch_result.stderr
+                    )
             else:
                 passed = False
         finally:
@@ -1208,7 +1552,9 @@ def _run_one_task(
         "model": config.model,
         "account": recorded_account,
         "zeta_head": zeta_head,
+        "status": "passed" if passed else "failed",
         "passed": passed,
+        "skip_reason": None,
         "check": "ok" if passed else (check_reason or failure_class or "failed"),
         "failure_class": failure_class,
         "killed_hard": killed_hard,

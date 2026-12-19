@@ -14,7 +14,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Callable, Sequence
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -25,6 +25,8 @@ from evals.computer_macos import __main__ as eval_main_module
 from evals.computer_macos.__main__ import build_parser as build_eval_parser
 from evals.computer_macos.__main__ import main as eval_main
 from evals.computer_macos.checks import (
+    check_calendar_create_event,
+    check_calendar_reschedule,
     check_finder_rename,
     check_numbers_total_row,
     check_required_target_app,
@@ -945,3 +947,803 @@ def test_web_fixture_logs_get_and_post_requests() -> None:
     assert server.requests[1].method == "POST"
     assert server.requests[1].fields == {"q": ["coffee"]}
     assert server.requests[2].status == 404
+
+
+# --- 8. Slice 4c pass/fail fixture cases via run_suite + fake launcher ---
+
+
+def _write_fake_session_meta(env: dict[str, str], account: str = "anthropic:work2") -> None:
+    sdir = Path(env["ZETA_HOME"]) / "sessions" / "s1"
+    sdir.mkdir(parents=True, exist_ok=True)
+    (sdir / "meta.json").write_text(
+        json.dumps({"selected_accounts": {"anthropic": account}}),
+        encoding="utf-8",
+    )
+
+
+def _ok_stream(
+    text: str = "done",
+    *,
+    target_bundle_id: str | None = None,
+    usage: tuple[int, int] | None = None,
+) -> Any:
+    events: list[dict[str, Any]] = []
+    if target_bundle_id is not None:
+        events.extend(
+            [
+                {
+                    "type": "tool_call",
+                    "id": "t1",
+                    "name": "computer_target",
+                    "arguments": {"action": "select", "bundle_id": target_bundle_id},
+                },
+                {
+                    "type": "tool_result",
+                    "id": "t1",
+                    "name": "computer_target",
+                    "is_error": False,
+                    "content": "selected",
+                },
+                {
+                    "type": "tool_call",
+                    "id": "t2",
+                    "name": "computer",
+                    "arguments": {"action": "screenshot"},
+                },
+            ]
+        )
+    if usage is not None:
+        events.append(
+            {"type": "usage", "usage": {"input_tokens": usage[0], "output_tokens": usage[1]}}
+        )
+    events.append({"type": "message", "role": "assistant", "text": text})
+    return parse_jsonl("\n".join(json.dumps(e) for e in events) + "\n")
+
+
+def _extract_prompt_url(prompt: str) -> str:
+    match = re.search(r"http://127\.0\.0\.1:\d+/[0-9a-f]+/", prompt)
+    assert match is not None, f"expected fixture URL in prompt: {prompt}"
+    return match.group(0)
+
+
+def _encode_rotated_rgba_png(width: int, height: int, *, clockwise: bool) -> bytes:
+    """Encode an RGBA PNG using PNG Sub filter (type 1) to match macOS Preview output."""
+    import struct
+    import zlib
+
+    def chunk(ctype: bytes, data: bytes) -> bytes:
+        crc = zlib.crc32(ctype + data) & 0xFFFFFFFF
+        return struct.pack(">I", len(data)) + ctype + data + struct.pack(">I", crc)
+
+    raw_rows = bytearray()
+    for y in range(height):
+        row = bytearray(width * 4)
+        for x in range(width):
+            in_marker = (x >= width - 40 and y < 40) if clockwise else (x < 40 and y >= height - 40)
+            r, g, b, a = (250, 10, 10, 255) if in_marker else (20, 40, 80, 255)
+            off = x * 4
+            row[off : off + 4] = bytes((r, g, b, a))
+        # Apply PNG Sub filter (filter type 1, bpp=4)
+        filtered = bytearray([1])
+        for i, byte in enumerate(row):
+            left = row[i - 4] if i >= 4 else 0
+            filtered.append((byte - left) & 0xFF)
+        raw_rows.extend(filtered)
+
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0)
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", ihdr)
+        + chunk(b"IDAT", zlib.compress(bytes(raw_rows)))
+        + chunk(b"IEND", b"")
+    )
+
+
+def _run_task_with_action(
+    tmp_path: Path,
+    task_id: str,
+    action: Callable[[Path, str], tuple[str, str | None]],
+    *,
+    now: datetime | None = None,
+    run_suffix: str = "r",
+) -> dict[str, Any]:
+    """Run one task through ``run_suite`` with ``_FakeDesktop`` and an action-driven launcher."""
+    account_home = tmp_path / f"acct_{run_suffix}"
+    _seed_account(account_home, "work2", make_default=True)
+    fixed_now = now or datetime(2026, 12, 19, 12, 0, tzinfo=UTC)
+
+    def fake_launcher(
+        *, command: list[str], cwd: Path, env: dict[str, str], timeout_s: float, grace_s: float
+    ) -> LaunchResult:
+        del timeout_s, grace_s
+        _write_fake_session_meta(env)
+        prompt = command[-1]
+        reply_text, target_bid = action(cwd, prompt)
+        return LaunchResult(
+            stream=_ok_stream(reply_text, target_bundle_id=target_bid),
+            returncode=0,
+        )
+
+    runs_root = tmp_path / f"runs_{run_suffix}"
+    run_suite(
+        SuiteConfig(
+            tasks=(TASKS_BY_ID[task_id],),
+            fixture_root=tmp_path / f"fixtures_{run_suffix}",
+            runs_root=runs_root,
+            account_home=account_home,
+            run_id=f"{task_id}-{run_suffix}",
+        ),
+        desktop=_FakeDesktop(),
+        launcher=fake_launcher,
+        refresh_usage=lambda _store: None,
+        clock=lambda: fixed_now,
+    )
+    rows = [
+        json.loads(line)
+        for line in (runs_root / f"{task_id}-{run_suffix}" / "results.jsonl")
+        .read_text(encoding="utf-8")
+        .splitlines()
+    ]
+    assert len(rows) == 1
+    return rows[0]
+
+
+def test_web_task_checks_pass_and_fail_through_runner(tmp_path: Path) -> None:
+    # 1. web-shop-filter
+    def shop_pass(_cwd: Path, prompt: str) -> tuple[str, str | None]:
+        base = _extract_prompt_url(prompt)
+        urllib.request.urlopen(
+            f"{base}search?q=drip+coffee+maker&sale=1&min_price=25&max_price=60&color=black",
+            timeout=hang_guard(10),
+        ).read()
+        urllib.request.urlopen(f"{base}product?id=item-104", timeout=hang_guard(10)).read()
+        return "opened", None
+
+    def shop_fail(_cwd: Path, prompt: str) -> tuple[str, str | None]:
+        base = _extract_prompt_url(prompt)
+        urllib.request.urlopen(
+            f"{base}search?q=drip+coffee+maker&min_price=25&max_price=60&color=black",
+            timeout=hang_guard(10),
+        ).read()
+        urllib.request.urlopen(f"{base}product?id=item-104", timeout=hang_guard(10)).read()
+        return "opened", None
+
+    assert _run_task_with_action(tmp_path, "web-shop-filter", shop_pass, run_suffix="sp")["passed"] is True
+    assert _run_task_with_action(tmp_path, "web-shop-filter", shop_fail, run_suffix="sf")["failure_class"] == "check_failed"
+
+    # 2. web-flight-form (fixed date 2026-12-19 -> computed 2027-01-10 per m9)
+    def flight_action(adults: str) -> Callable[[Path, str], tuple[str, str | None]]:
+        def _act(_cwd: Path, prompt: str) -> tuple[str, str | None]:
+            assert "2027-01-10" in prompt
+            base = _extract_prompt_url(prompt)
+            body = urllib.parse.urlencode(
+                {"trip": "oneway", "from": "DUB", "to": "VIE", "date": "2027-01-10", "adults": adults}
+            ).encode("utf-8")
+            req = urllib.request.Request(f"{base}book", data=body, method="POST")
+            urllib.request.urlopen(req, timeout=hang_guard(10)).read()
+            return "submitted", None
+
+        return _act
+
+    assert _run_task_with_action(tmp_path, "web-flight-form", flight_action("2"), run_suffix="fp")["passed"] is True
+    assert _run_task_with_action(tmp_path, "web-flight-form", flight_action("1"), run_suffix="ff")["failure_class"] == "check_failed"
+
+    # 3. web-forum-nav
+    def forum_pass(_cwd: Path, prompt: str) -> tuple[str, str | None]:
+        base = _extract_prompt_url(prompt)
+        urllib.request.urlopen(f"{base}category?name=general", timeout=hang_guard(10)).read()
+        urllib.request.urlopen(f"{base}topic?id=t-202", timeout=hang_guard(10)).read()
+        return "done", None
+
+    def forum_fail(_cwd: Path, prompt: str) -> tuple[str, str | None]:
+        base = _extract_prompt_url(prompt)
+        urllib.request.urlopen(f"{base}category?name=announcements", timeout=hang_guard(10)).read()
+        urllib.request.urlopen(f"{base}topic?id=t-101", timeout=hang_guard(10)).read()
+        return "done", None
+
+    assert _run_task_with_action(tmp_path, "web-forum-nav", forum_pass, run_suffix="fnp")["passed"] is True
+    assert _run_task_with_action(tmp_path, "web-forum-nav", forum_fail, run_suffix="fnf")["failure_class"] == "check_failed"
+
+    # 4. web-sort-results (fixed date 2026-12-19 -> 2027-01-02 to 2027-01-05)
+    def sort_action(order: str) -> Callable[[Path, str], tuple[str, str | None]]:
+        def _act(_cwd: Path, prompt: str) -> tuple[str, str | None]:
+            assert "2027-01-02" in prompt and "2027-01-05" in prompt
+            base = _extract_prompt_url(prompt)
+            urllib.request.urlopen(
+                f"{base}results?city=zurich&size=large&pickup=2027-01-02&dropoff=2027-01-05&sort={order}",
+                timeout=hang_guard(10),
+            ).read()
+            return "sorted", None
+
+        return _act
+
+    assert _run_task_with_action(tmp_path, "web-sort-results", sort_action("price_asc"), run_suffix="srp")["passed"] is True
+    assert _run_task_with_action(tmp_path, "web-sort-results", sort_action("price_desc"), run_suffix="srf")["failure_class"] == "check_failed"
+
+    # 5. web-table-answer (m8: rejects multiple SKUs in answer)
+    def table_action(include_extra: bool) -> Callable[[Path, str], tuple[str, str | None]]:
+        def _act(_cwd: Path, prompt: str) -> tuple[str, str | None]:
+            base = _extract_prompt_url(prompt)
+            body = urllib.request.urlopen(base, timeout=hang_guard(10)).read().decode("utf-8")
+            match = re.search(r"<td>(SKU-[A-Z0-9]{6})</td><td>[^<]+</td><td>\$4\.15</td>", body)
+            assert match is not None
+            sku = match.group(1)
+            return (f"{sku} or SKU-000000" if include_extra else sku), None
+
+        return _act
+
+    assert _run_task_with_action(tmp_path, "web-table-answer", table_action(False), run_suffix="tp")["passed"] is True
+    assert _run_task_with_action(tmp_path, "web-table-answer", table_action(True), run_suffix="tf")["failure_class"] == "check_failed"
+
+    # 6. web-save-pdf
+    def save_pdf(size: int) -> Callable[[Path, str], tuple[str, str | None]]:
+        def _act(cwd: Path, _prompt: str) -> tuple[str, str | None]:
+            (cwd / "page.pdf").write_bytes(b"%PDF-1.4\n" + b"0" * size)
+            return "saved", None
+
+        return _act
+
+    assert _run_task_with_action(tmp_path, "web-save-pdf", save_pdf(1200), run_suffix="pp")["passed"] is True
+    assert _run_task_with_action(tmp_path, "web-save-pdf", save_pdf(200), run_suffix="pf")["failure_class"] == "check_failed"
+
+    # 7. web-live-fact (m8: requires computer call while Safari is targeted)
+    assert _run_task_with_action(tmp_path, "web-live-fact", lambda _c, _p: ("1889", SAFARI_BUNDLE_ID), run_suffix="lp")["passed"] is True
+    assert _run_task_with_action(tmp_path, "web-live-fact", lambda _c, _p: ("1889", None), run_suffix="lf")["failure_class"] == "check_failed"
+
+
+def test_finder_textedit_pages_numbers_preview_and_cross_checks_pass_and_fail(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import plistlib
+    import shutil
+    import zipfile
+
+    from evals.computer_macos import checks as checks_module
+    from evals.computer_macos.fixtures import build_minimal_docx
+
+    # Finder: sort-by-type
+    def sort_files(leave_one: bool) -> Callable[[Path, str], tuple[str, str | None]]:
+        def _act(cwd: Path, _prompt: str) -> tuple[str, str | None]:
+            (cwd / "Images").mkdir()
+            (cwd / "Docs").mkdir()
+            for item in list(cwd.iterdir()):
+                if not item.is_file():
+                    continue
+                if leave_one and item.name == "notes.txt":
+                    continue
+                dest = "Images" if item.suffix in (".jpg", ".png") else "Docs"
+                item.rename(cwd / dest / item.name)
+            return "sorted", None
+
+        return _act
+
+    assert _run_task_with_action(tmp_path, "finder-sort-by-type", sort_files(False), run_suffix="fsp")["passed"] is True
+    assert _run_task_with_action(tmp_path, "finder-sort-by-type", sort_files(True), run_suffix="fsf")["failure_class"] == "check_failed"
+
+    # Finder: compress (tolerates Finder's __MACOSX/ and .DS_Store entries)
+    def compress_report(drop_one: bool) -> Callable[[Path, str], tuple[str, str | None]]:
+        def _act(cwd: Path, _prompt: str) -> tuple[str, str | None]:
+            with zipfile.ZipFile(cwd / "report.zip", "w") as zf:
+                zf.writestr("__MACOSX/report/._notes.txt", b"macmeta")
+                zf.writestr("report/.DS_Store", b"\x00")
+                for item in sorted((cwd / "report").iterdir()):
+                    if drop_one and item.name == "notes.txt":
+                        continue
+                    zf.write(item, arcname=f"report/{item.name}")
+            return "compressed", None
+
+        return _act
+
+    assert _run_task_with_action(tmp_path, "finder-compress", compress_report(False), run_suffix="fcp")["passed"] is True
+    assert _run_task_with_action(tmp_path, "finder-compress", compress_report(True), run_suffix="fcf")["failure_class"] == "check_failed"
+
+    # Finder: copy-to-dirs
+    def copy_files(remove_orig: bool) -> Callable[[Path, str], tuple[str, str | None]]:
+        def _act(cwd: Path, _prompt: str) -> tuple[str, str | None]:
+            for d in ("dir1", "dir2", "dir3"):
+                shutil.copy2(cwd / "file1.txt", cwd / d / "file1.txt")
+            if remove_orig:
+                (cwd / "file1.txt").unlink()
+            return "copied", None
+
+        return _act
+
+    assert _run_task_with_action(tmp_path, "finder-copy-to-dirs", copy_files(False), run_suffix="fcdp")["passed"] is True
+    assert _run_task_with_action(tmp_path, "finder-copy-to-dirs", copy_files(True), run_suffix="fcdf")["failure_class"] == "check_failed"
+
+    # Finder: tag-red (fake xattr reader returning macOS binary plist)
+    red_plist = plistlib.dumps(["Red\n6"], fmt=plistlib.FMT_BINARY)
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            checks_module,
+            "read_file_xattr",
+            lambda path, _attr: red_plist if path.suffix == ".pdf" else None,
+        )
+        assert _run_task_with_action(tmp_path, "finder-tag-red", lambda _c, _p: ("tagged", None), run_suffix="ftrp")["passed"] is True
+        patch.setattr(
+            checks_module,
+            "read_file_xattr",
+            lambda path, _attr: red_plist if path.suffix in (".pdf", ".txt") else None,
+        )
+        assert _run_task_with_action(tmp_path, "finder-tag-red", lambda _c, _p: ("tagged", None), run_suffix="ftrf")["failure_class"] == "check_failed"
+
+    # TextEdit: write
+    def write_note(good: bool) -> Callable[[Path, str], tuple[str, str | None]]:
+        def _act(cwd: Path, _prompt: str) -> tuple[str, str | None]:
+            text = "Project kickoff: Thursday at 9:30 AM\nLocation: Room 4B" if good else "Wrong text"
+            (cwd / "note.txt").write_text(text, encoding="utf-8")
+            return "saved", None
+
+        return _act
+
+    assert _run_task_with_action(tmp_path, "textedit-write", write_note(True), run_suffix="twp")["passed"] is True
+    assert _run_task_with_action(tmp_path, "textedit-write", write_note(False), run_suffix="twf")["failure_class"] == "check_failed"
+
+    # TextEdit: center-bold (Cocoa backslash-newline paragraph breaks)
+    def write_letter(bold_title: bool) -> Callable[[Path, str], tuple[str, str | None]]:
+        def _act(cwd: Path, _prompt: str) -> tuple[str, str | None]:
+            b_tok = "\\b " if bold_title else "\\b0 "
+            rtf = (
+                "{\\rtf1\\ansi{\\fonttbl\\f0\\fswiss Helvetica;}\n"
+                f"\\pard\\qc\\f0\\fs24{b_tok}Quarterly Operations Update\\\n"
+                "\\pard\\ql\\b0 All regional depots completed the autumn equipment inspection ahead of schedule.\\\n"
+                "Please send any remaining maintenance requests before Friday afternoon.\n}\n"
+            )
+            (cwd / "letter.rtf").write_text(rtf, encoding="ascii")
+            return "saved", None
+
+        return _act
+
+    assert _run_task_with_action(tmp_path, "textedit-center-bold", write_letter(True), run_suffix="tcbp")["passed"] is True
+    assert _run_task_with_action(tmp_path, "textedit-center-bold", write_letter(False), run_suffix="tcbf")["failure_class"] == "check_failed"
+
+    # TextEdit: double-space
+    def write_memo(space_third: bool) -> Callable[[Path, str], tuple[str, str | None]]:
+        def _act(cwd: Path, _prompt: str) -> tuple[str, str | None]:
+            p3_space = "\\sl480\\slmult1" if space_third else ""
+            rtf = (
+                "{\\rtf1\\ansi{\\fonttbl\\f0\\fswiss Helvetica;}\n"
+                "\\pard\\ql\\sl480\\slmult1 First paragraph: server maintenance begins Saturday at 02:00 local time.\\par\n"
+                "\\pard\\ql\\sl480\\slmult1 Second paragraph: primary storage arrays will remain online during the check.\\par\n"
+                f"\\pard\\ql{p3_space} Third paragraph: team leads should verify alert routing on Monday morning.\\par\n"
+                "\\pard\\ql Fourth paragraph: contact the on-call desk with any follow-up questions.\\par\n}\n"
+            )
+            (cwd / "memo.rtf").write_text(rtf, encoding="ascii")
+            return "saved", None
+
+        return _act
+
+    assert _run_task_with_action(tmp_path, "textedit-double-space", write_memo(False), run_suffix="tdsp")["passed"] is True
+    assert _run_task_with_action(tmp_path, "textedit-double-space", write_memo(True), run_suffix="tdsf")["failure_class"] == "check_failed"
+
+    # Pages: edit-export-docx & export-pdf
+    def write_docx(title: str) -> Callable[[Path, str], tuple[str, str | None]]:
+        def _act(cwd: Path, _prompt: str) -> tuple[str, str | None]:
+            body = (
+                "Field teams maintained a ninety-nine percent on-time dispatch rate across all routes.",
+                "Inventory audits confirmed balanced spare-parts stock at every depot.",
+            )
+            (cwd / "report-out.docx").write_bytes(build_minimal_docx((title, *body)))
+            return "exported", None
+
+        return _act
+
+    assert _run_task_with_action(tmp_path, "pages-edit-export-docx", write_docx("Annual Operations Summary 2026"), run_suffix="pdp")["passed"] is True
+    assert _run_task_with_action(tmp_path, "pages-edit-export-docx", write_docx("Draft Operations Report"), run_suffix="pdf")["failure_class"] == "check_failed"
+
+    def write_pages_pdf(valid: bool) -> Callable[[Path, str], tuple[str, str | None]]:
+        def _act(cwd: Path, _prompt: str) -> tuple[str, str | None]:
+            (cwd / "report.pdf").write_bytes((b"%PDF-1.4\n" if valid else b"NOTPDF\n") + b"0" * 1200)
+            return "exported", None
+
+        return _act
+
+    assert _run_task_with_action(tmp_path, "pages-export-pdf", write_pages_pdf(True), run_suffix="ppp")["passed"] is True
+    assert _run_task_with_action(tmp_path, "pages-export-pdf", write_pages_pdf(False), run_suffix="ppf")["failure_class"] == "check_failed"
+
+    # Numbers: sort (m9 numeric normalization)
+    def write_sorted_csv(ascending: bool) -> Callable[[Path, str], tuple[str, str | None]]:
+        def _act(cwd: Path, _prompt: str) -> tuple[str, str | None]:
+            lines = (cwd / "ledger.csv").read_text(encoding="utf-8").splitlines()
+            rows = [line.split(",") for line in lines[1:]]
+            rows.sort(key=lambda r: float(r[2]), reverse=not ascending)
+            out = [lines[0]]
+            for entry, cat, amt in rows:
+                formatted = f'"${float(amt):,.2f}"'
+                out.append(f"{entry},{cat},{formatted}")
+            (cwd / "out.csv").write_text("\n".join(out) + "\n", encoding="utf-8")
+            return "exported", None
+
+        return _act
+
+    assert _run_task_with_action(tmp_path, "numbers-sort", write_sorted_csv(True), run_suffix="nsp")["passed"] is True
+    assert _run_task_with_action(tmp_path, "numbers-sort", write_sorted_csv(False), run_suffix="nsf")["failure_class"] == "check_failed"
+
+    # Numbers: profit-column
+    def write_profit_csv(offset: float) -> Callable[[Path, str], tuple[str, str | None]]:
+        def _act(cwd: Path, _prompt: str) -> tuple[str, str | None]:
+            lines = (cwd / "weeks.csv").read_text(encoding="utf-8").splitlines()
+            out = ["Week,Revenue,Cost,Profit"]
+            for line in lines[1:]:
+                week, rev, cost = line.split(",")
+                profit = float(rev) - float(cost) + offset
+                out.append(f'{week},"${float(rev):,.2f}",{cost},"{profit:,.2f}"')
+            (cwd / "out.csv").write_text("\n".join(out) + "\n", encoding="utf-8")
+            return "exported", None
+
+        return _act
+
+    assert _run_task_with_action(tmp_path, "numbers-profit-column", write_profit_csv(0.0), run_suffix="npp")["passed"] is True
+    assert _run_task_with_action(tmp_path, "numbers-profit-column", write_profit_csv(5.0), run_suffix="npf")["failure_class"] == "check_failed"
+
+    # Preview: rotate (RGBA + Sub filter pass vs CCW fail)
+    def rotate_png(clockwise: bool) -> Callable[[Path, str], tuple[str, str | None]]:
+        def _act(cwd: Path, _prompt: str) -> tuple[str, str | None]:
+            (cwd / "photo.png").write_bytes(_encode_rotated_rgba_png(200, 400, clockwise=clockwise))
+            return "rotated", None
+
+        return _act
+
+    assert _run_task_with_action(tmp_path, "preview-rotate", rotate_png(True), run_suffix="prp")["passed"] is True
+    assert _run_task_with_action(tmp_path, "preview-rotate", rotate_png(False), run_suffix="prf")["failure_class"] == "check_failed"
+
+    # Cross-app: web-to-note
+    def web_to_note(corrupt: bool) -> Callable[[Path, str], tuple[str, str | None]]:
+        def _act(cwd: Path, prompt: str) -> tuple[str, str | None]:
+            base = _extract_prompt_url(prompt)
+            body = urllib.request.urlopen(base, timeout=hang_guard(10)).read().decode("utf-8")
+            oid = re.search(r"ORD-\d{6}", body)
+            tot = re.search(r"Order Total</th><th>(\$[\d.]+)</th>", body)
+            assert oid is not None and tot is not None
+            total = "$0.00" if corrupt else tot.group(1)
+            (cwd / "summary.txt").write_text(f"{oid.group(0)}: {total}\n", encoding="utf-8")
+            return "saved", None
+
+        return _act
+
+    assert _run_task_with_action(tmp_path, "cross-web-to-note", web_to_note(False), run_suffix="cwp")["passed"] is True
+    assert _run_task_with_action(tmp_path, "cross-web-to-note", web_to_note(True), run_suffix="cwf")["failure_class"] == "check_failed"
+
+    # Cross-app: folder-index
+    def folder_index(sorted_ok: bool) -> Callable[[Path, str], tuple[str, str | None]]:
+        def _act(cwd: Path, _prompt: str) -> tuple[str, str | None]:
+            names = sorted(p.name for p in (cwd / "inbox").iterdir() if p.is_file())
+            if not sorted_ok:
+                names = list(reversed(names))
+            (cwd / "index.txt").write_text("\n".join(names) + "\n", encoding="utf-8")
+            return "saved", None
+
+        return _act
+
+    assert _run_task_with_action(tmp_path, "cross-folder-index", folder_index(True), run_suffix="cip")["passed"] is True
+    assert _run_task_with_action(tmp_path, "cross-folder-index", folder_index(False), run_suffix="cif")["failure_class"] == "check_failed"
+
+
+def test_calendar_lifecycle_pass_fail_and_skip_paths(tmp_path: Path) -> None:
+    account_home = tmp_path / "acct"
+    _seed_account(account_home, "work2", make_default=True)
+    fixed_now = datetime(2026, 12, 19, 12, 0, tzinfo=UTC)  # Sat -> next Wed = 2026-12-23, Thu = 2026-12-24
+    cal_tasks = (TASKS_BY_ID["calendar-create-event"], TASKS_BY_ID["calendar-reschedule"])
+    local_setup_ics = (
+        "BEGIN:VCALENDAR\r\n"
+        "VERSION:2.0\r\n"
+        "PRODID:-//Apple Inc.//macOS 15.0//EN\r\n"
+        "X-WR-CALNAME:zeta-eval\r\n"
+        "END:VCALENDAR\r\n"
+    )
+
+    # 1. Setup answers ACCOUNT_ONLY -> both Calendar tasks skipped, NO teardown; pass_rate excludes skipped (m1, m4).
+    acct_only_slugs: list[str] = []
+
+    def account_only_launcher(
+        *, command: list[str], cwd: Path, env: dict[str, str], timeout_s: float, grace_s: float
+    ) -> LaunchResult:
+        del command, timeout_s, grace_s
+        _write_fake_session_meta(env)
+        acct_only_slugs.append(cwd.name)
+        if cwd.name == "_calendar_setup":
+            return LaunchResult(
+                stream=_ok_stream("ACCOUNT_ONLY: only iCloud available", usage=(40, 10)),
+                returncode=0,
+            )
+        (cwd / "todo_list_Jan_1").rename(cwd / "todo_list_Jan_2")
+        return LaunchResult(stream=_ok_stream("done", usage=(100, 25)), returncode=0)
+
+    runs_root = tmp_path / "runs"
+    mixed_summary = run_suite(
+        SuiteConfig(
+            tasks=(TASKS_BY_ID["finder-rename"], *cal_tasks),
+            fixture_root=tmp_path / "f_skip_acct_only",
+            runs_root=runs_root,
+            account_home=account_home,
+            run_id="cal-skip-account-only",
+        ),
+        desktop=_FakeDesktop(),
+        launcher=account_only_launcher,
+        refresh_usage=lambda _store: None,
+        clock=lambda: fixed_now,
+    )
+    assert acct_only_slugs == ["finder-rename", "_calendar_setup"]
+    assert mixed_summary["passed"] == 1
+    assert mixed_summary["skipped"] == 2
+    assert mixed_summary["total"] == 3
+    assert mixed_summary["pass_rate"] == 1.0
+    assert "1/1 pass (2 skipped)" in mixed_summary["one_line"]
+    assert mixed_summary["calendar_lifecycle"]["setup"]["ok"] is False
+    assert mixed_summary["calendar_lifecycle"]["setup"]["needs_teardown"] is False
+    assert mixed_summary["calendar_lifecycle"]["teardown"] is None
+    # m3: setup session tokens are included in per-account token sums.
+    assert mixed_summary["accounts"]["anthropic:work2"]["tokens"]["input"] == 140
+    assert mixed_summary["accounts"]["anthropic:work2"]["tokens"]["output"] == 35
+
+    # 1b. Setup session ran and failed verification (BLOCKED / missing export) -> tasks skipped, teardown DOES run (m1).
+    blocked_slugs: list[str] = []
+
+    def failing_setup_launcher(
+        *, command: list[str], cwd: Path, env: dict[str, str], timeout_s: float, grace_s: float
+    ) -> LaunchResult:
+        del command, timeout_s, grace_s
+        _write_fake_session_meta(env)
+        blocked_slugs.append(cwd.name)
+        if cwd.name == "_calendar_teardown":
+            return LaunchResult(stream=_ok_stream("DELETED_LOCAL: zeta-eval"), returncode=0)
+        return LaunchResult(stream=_ok_stream("BLOCKED: cannot export calendar"), returncode=0)
+
+    skip_summary = run_suite(
+        SuiteConfig(
+            tasks=cal_tasks,
+            fixture_root=tmp_path / "f_skip1",
+            runs_root=runs_root,
+            account_home=account_home,
+            run_id="cal-skip-blocked",
+        ),
+        desktop=_FakeDesktop(),
+        launcher=failing_setup_launcher,
+        refresh_usage=lambda _store: None,
+        clock=lambda: fixed_now,
+    )
+    assert blocked_slugs == ["_calendar_setup", "_calendar_teardown"]
+    assert skip_summary["skipped"] == 2
+    assert skip_summary["passed"] == 0
+    assert skip_summary["pass_rate"] == 0.0
+    assert skip_summary["failure_classes"] == {}
+    assert skip_summary["calendar_lifecycle"]["setup"]["ok"] is False
+    assert skip_summary["calendar_lifecycle"]["setup"]["needs_teardown"] is True
+    assert skip_summary["calendar_lifecycle"]["teardown"]["ok"] is True
+    skip_rows = [
+        json.loads(line)
+        for line in (runs_root / "cal-skip-blocked" / "results.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    assert [r["status"] for r in skip_rows] == ["skipped", "skipped"]
+    assert all(r["passed"] is False and r["failure_class"] is None for r in skip_rows)
+    assert all("blocked" in (r["skip_reason"] or "").lower() for r in skip_rows)
+
+    # 1c. Setup session never ran (quota_guard) -> tasks skipped, NO teardown (m1).
+    full_acct_home = tmp_path / "acct_full"
+    _seed_account(full_acct_home, "full", make_default=True, seven_day=90.0, now=fixed_now)
+    no_run_summary = run_suite(
+        SuiteConfig(
+            tasks=cal_tasks,
+            accounts=(AccountId("anthropic", "full"),),
+            max_week_pct=80.0,
+            fixture_root=tmp_path / "f_skip_quota",
+            runs_root=runs_root,
+            account_home=full_acct_home,
+            run_id="cal-skip-quota",
+        ),
+        desktop=_FakeDesktop(),
+        launcher=lambda **_kwargs: (_ for _ in ()).throw(AssertionError("should not launch")),
+        refresh_usage=lambda _store: None,
+        clock=lambda: fixed_now,
+    )
+    assert no_run_summary["skipped"] == 2
+    assert no_run_summary["calendar_lifecycle"]["setup"]["needs_teardown"] is False
+    assert no_run_summary["calendar_lifecycle"]["teardown"] is None
+
+    # 2. Calendar ends up under a synced account (iCloud marker in exported .ics) -> both skipped; teardown still cleans up any local copy (m1).
+    acct_slugs: list[str] = []
+
+    def icloud_setup_launcher(
+        *, command: list[str], cwd: Path, env: dict[str, str], timeout_s: float, grace_s: float
+    ) -> LaunchResult:
+        del command, timeout_s, grace_s
+        _write_fake_session_meta(env)
+        acct_slugs.append(cwd.name)
+        if cwd.name == "_calendar_teardown":
+            return LaunchResult(stream=_ok_stream("DELETED_LOCAL: zeta-eval"), returncode=0)
+        (cwd / "zeta-eval-setup.ics").write_text(
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nX-WR-CALNAME:zeta-eval\r\n"
+            "SOURCE:https://p01-caldav.icloud.com/zeta-eval\r\nEND:VCALENDAR\r\n",
+            encoding="utf-8",
+        )
+        return LaunchResult(stream=_ok_stream("LOCAL_OK: zeta-eval"), returncode=0)
+
+    acct_summary = run_suite(
+        SuiteConfig(
+            tasks=cal_tasks,
+            fixture_root=tmp_path / "f_skip2",
+            runs_root=runs_root,
+            account_home=account_home,
+            run_id="cal-skip-icloud",
+        ),
+        desktop=_FakeDesktop(),
+        launcher=icloud_setup_launcher,
+        refresh_usage=lambda _store: None,
+        clock=lambda: fixed_now,
+    )
+    assert acct_slugs == ["_calendar_setup", "_calendar_teardown"]
+    assert acct_summary["skipped"] == 2
+    acct_rows = [
+        json.loads(line)
+        for line in (runs_root / "cal-skip-icloud" / "results.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    assert [r["status"] for r in acct_rows] == ["skipped", "skipped"]
+    assert all("account-backed" in (r["skip_reason"] or "").lower() for r in acct_rows)
+
+    # 3. Local setup succeeds -> both Calendar tasks run (pass case and fail case) and teardown runs.
+    def make_cal_launcher(*, make_pass: bool):
+        seen_slugs: list[str] = []
+
+        def _launch(
+            *, command: list[str], cwd: Path, env: dict[str, str], timeout_s: float, grace_s: float
+        ) -> LaunchResult:
+            del timeout_s, grace_s
+            _write_fake_session_meta(env)
+            slug = cwd.name
+            seen_slugs.append(slug)
+            prompt = command[-1]
+            if slug == "_calendar_setup":
+                (cwd / "zeta-eval-setup.ics").write_text(local_setup_ics, encoding="utf-8")
+                return LaunchResult(stream=_ok_stream("LOCAL_OK: zeta-eval", usage=(60, 15)), returncode=0)
+            if slug == "_calendar_teardown":
+                return LaunchResult(stream=_ok_stream("DELETED_LOCAL: zeta-eval", usage=(40, 10)), returncode=0)
+            if slug == "calendar-create-event":
+                assert "2026-12-23" in prompt
+                m = re.search(r"Design review [0-9a-f]{6}", prompt)
+                assert m is not None
+                dt_start = "20261223T140000" if make_pass else "20261223T130000"
+                dt_end = "20261223T150000" if make_pass else "20261223T140000"
+                (cwd / "zeta-eval.ics").write_text(
+                    "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nX-WR-CALNAME:zeta-eval\r\n"
+                    f"BEGIN:VEVENT\r\nUID:ev-1\r\nDTSTART:{dt_start}\r\nDTEND:{dt_end}\r\n"
+                    f"SUMMARY:{m.group(0)}\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
+                    encoding="utf-8",
+                )
+                return LaunchResult(stream=_ok_stream("created", usage=(100, 20)), returncode=0)
+            assert slug == "calendar-reschedule"
+            assert "2026-12-24" in prompt
+            standup = (cwd / "standup.ics").read_text(encoding="utf-8")
+            uid_m = re.search(r"UID:([^\r\n]+)", standup)
+            assert uid_m is not None
+            dt_end = "20261224T110000" if make_pass else "20261224T113000"
+            (cwd / "zeta-eval.ics").write_text(
+                "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nX-WR-CALNAME:zeta-eval\r\n"
+                f"BEGIN:VEVENT\r\nUID:{uid_m.group(1)}\r\nDTSTART:20261224T103000\r\n"
+                f"DTEND:{dt_end}\r\nSUMMARY:Team Standup\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
+                encoding="utf-8",
+            )
+            return LaunchResult(stream=_ok_stream("rescheduled", usage=(80, 25)), returncode=0)
+
+        return _launch, seen_slugs
+
+    pass_launcher, pass_slugs = make_cal_launcher(make_pass=True)
+    pass_summary = run_suite(
+        SuiteConfig(
+            tasks=cal_tasks,
+            fixture_root=tmp_path / "f_cal_pass",
+            runs_root=runs_root,
+            account_home=account_home,
+            run_id="cal-pass",
+        ),
+        desktop=_FakeDesktop(),
+        launcher=pass_launcher,
+        refresh_usage=lambda _store: None,
+        clock=lambda: fixed_now,
+    )
+    assert pass_summary["passed"] == 2
+    assert pass_summary["skipped"] == 0
+    assert pass_summary["pass_rate"] == 1.0
+    assert pass_summary["calendar_lifecycle"]["setup"]["ok"] is True
+    assert pass_summary["calendar_lifecycle"]["teardown"]["ok"] is True
+    # m3: setup (60/15) + create (100/20) + reschedule (80/25) + teardown (40/10) = 280/70
+    assert pass_summary["accounts"]["anthropic:work2"]["tokens"]["input"] == 280
+    assert pass_summary["accounts"]["anthropic:work2"]["tokens"]["output"] == 70
+    assert pass_slugs == [
+        "_calendar_setup",
+        "calendar-create-event",
+        "calendar-reschedule",
+        "_calendar_teardown",
+    ]
+
+    fail_launcher, fail_slugs = make_cal_launcher(make_pass=False)
+    fail_summary = run_suite(
+        SuiteConfig(
+            tasks=cal_tasks,
+            fixture_root=tmp_path / "f_cal_fail",
+            runs_root=runs_root,
+            account_home=account_home,
+            run_id="cal-fail",
+        ),
+        desktop=_FakeDesktop(),
+        launcher=fail_launcher,
+        refresh_usage=lambda _store: None,
+        clock=lambda: fixed_now,
+    )
+    assert fail_summary["passed"] == 0
+    assert fail_summary["failure_classes"] == {"check_failed": 2}
+    assert fail_summary["calendar_lifecycle"]["teardown"]["ok"] is True
+    assert fail_slugs[-1] == "_calendar_teardown"
+
+
+def test_calendar_task_checks_reject_account_or_wrong_calendar_exports(tmp_path: Path) -> None:
+    # B1: exports of a non-`zeta-eval` calendar (e.g. X-WR-CALNAME:Home) or one with synced-account
+    # markers must fail even when the VEVENT itself matches.
+    home_create = (
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nX-WR-CALNAME:Home\r\n"
+        "BEGIN:VEVENT\r\nUID:ev-home-1\r\nDTSTART:20261223T140000\r\nDTEND:20261223T150000\r\n"
+        "SUMMARY:Design review abc123\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+    )
+    (tmp_path / "home_create.ics").write_text(home_create, encoding="utf-8")
+    create_home_err = check_calendar_create_event(
+        tmp_path,
+        filename="home_create.ics",
+        expected_summary="Design review abc123",
+        expected_date=date(2026, 12, 23),
+        expected_start_hm=(14, 0),
+        expected_end_hm=(15, 0),
+    )
+    home_reschedule = (
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nX-WR-CALNAME:Home\r\n"
+        "BEGIN:VEVENT\r\nUID:standup-1@zeta.local\r\nDTSTART:20261224T103000\r\nDTEND:20261224T110000\r\n"
+        "SUMMARY:Team Standup\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+    )
+    (tmp_path / "home_reschedule.ics").write_text(home_reschedule, encoding="utf-8")
+    reschedule_home_err = check_calendar_reschedule(
+        tmp_path,
+        filename="home_reschedule.ics",
+        expected_uid="standup-1@zeta.local",
+        expected_date=date(2026, 12, 24),
+        expected_start_hm=(10, 30),
+        expected_duration_minutes=30,
+    )
+    assert (
+        create_home_err is not None
+        and "zeta-eval" in create_home_err
+        and reschedule_home_err is not None
+        and "zeta-eval" in reschedule_home_err
+    ), f"expected local-calendar errors, got create={create_home_err!r}, reschedule={reschedule_home_err!r}"
+
+    synced_create = (
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nX-WR-CALNAME:zeta-eval\r\n"
+        "SOURCE:https://p01-caldav.icloud.com/zeta-eval\r\n"
+        "BEGIN:VEVENT\r\nUID:ev-sync-1\r\nDTSTART:20261223T140000\r\nDTEND:20261223T150000\r\n"
+        "SUMMARY:Design review abc123\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+    )
+    (tmp_path / "synced_create.ics").write_text(synced_create, encoding="utf-8")
+    create_synced_err = check_calendar_create_event(
+        tmp_path,
+        filename="synced_create.ics",
+        expected_summary="Design review abc123",
+        expected_date=date(2026, 12, 23),
+        expected_start_hm=(14, 0),
+        expected_end_hm=(15, 0),
+    )
+    assert create_synced_err is not None and "account-backed" in create_synced_err
+
+    synced_reschedule = (
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nX-WR-CALNAME:zeta-eval\r\n"
+        "X-ICLOUD-OWNER:user@icloud.com\r\n"
+        "BEGIN:VEVENT\r\nUID:standup-1@zeta.local\r\nDTSTART:20261224T103000\r\nDTEND:20261224T110000\r\n"
+        "SUMMARY:Team Standup\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+    )
+    (tmp_path / "synced_reschedule.ics").write_text(synced_reschedule, encoding="utf-8")
+    reschedule_synced_err = check_calendar_reschedule(
+        tmp_path,
+        filename="synced_reschedule.ics",
+        expected_uid="standup-1@zeta.local",
+        expected_date=date(2026, 12, 24),
+        expected_start_hm=(10, 30),
+        expected_duration_minutes=30,
+    )
+    assert reschedule_synced_err is not None and "synced-account" in reschedule_synced_err
+

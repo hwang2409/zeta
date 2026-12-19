@@ -162,7 +162,8 @@ def _cmd_run(args: argparse.Namespace) -> int:
     except KeyboardInterrupt:
         return 130
     print(summary["one_line"])
-    return 0 if summary["status"] == "completed" and summary["passed"] == summary["total"] else 1
+    failed = summary["total"] - summary["passed"] - summary.get("skipped", 0)
+    return 0 if summary["status"] == "completed" and failed == 0 else 1
 
 
 def main(argv: Sequence[str] | None = None) -> int:

@@ -136,8 +136,6 @@ def check(launch: LaunchInput) -> Ready | NeedsSetup:
         raise SessionError("--force-provider requires --continue or --resume")
     if launch.force_provider and launch.cli_model is None:
         raise SessionError("--force-provider requires --model")
-    if launch.cli_account is not None and resume is not None:
-        raise SessionError("--account cannot be used with --continue or --resume")
     requested_account = (
         _parse_launch_account(launch.cli_account)
         if launch.cli_account is not None
