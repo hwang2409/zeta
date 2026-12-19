@@ -117,6 +117,10 @@ MODEL_MAX_OUTPUT_TOKENS: dict[str, int] = {
     "claude-haiku-4-5-20251001": 64_000,
 }
 
+# Models whose thinking blocks are cryptographically bound to their full
+# message prefix; add ids only after probing their exact wire behavior.
+PRESERVED_THINKING_MODELS: frozenset[str] = frozenset({"claude-opus-5-5"})
+
 
 def model_output_limits(model: str) -> tuple[int, int]:
     """Return (max_tokens, thinking_budget) for a Claude model.
@@ -567,6 +571,10 @@ class AnthropicBackend(CompletionBackend):
             self._refresh_token,
             map_error,
         )
+
+    @property
+    def preserved_thinking(self) -> bool:
+        return self.model in PRESERVED_THINKING_MODELS
 
     @property
     def connection_setup_count(self) -> int:

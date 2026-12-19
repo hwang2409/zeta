@@ -142,6 +142,9 @@ def test_legacy_pinned_message_uses_original_source_order() -> None:
     )
 
     assembler = object.__new__(ContextAssembler)
+    # a bare assembler: no backend (non-preserved thinking) and no projection memo.
+    assembler.backend = None
+    assembler._screenshot_memo = None
     projected = assembler._visible_items(
         [*entries, marker], active_source_seqs={*(e.seq for e in entries), marker.seq}
     )

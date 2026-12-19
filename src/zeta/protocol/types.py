@@ -1047,6 +1047,13 @@ class ContextWindowBackend(Protocol):
         """Set the provider-side context allocation for future requests."""
 
 
+@runtime_checkable
+class ThinkingBindingBackend(Protocol):
+    @property
+    def preserved_thinking(self) -> bool:
+        """Whether thinking blocks are bound to their full message prefix."""
+
+
 class CompletionBackend(Protocol):
     def complete(
         self,
