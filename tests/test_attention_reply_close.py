@@ -640,7 +640,7 @@ async def test_a_tui_user_reply_closes_the_item_and_every_tui_view_shows_the_ori
             assert f"session {env.sid('B')[:8]} · message {message_id[:8]} · pick a database" in listed, listed
         finally:
             stopped = app.stop_decisions_poll()
-            await asyncio.wait_for(stopped, 10)
+            await await_or_fail(stopped, what="the decisions poll stop")
             await app.close()
     finally:
         await asyncio.to_thread(scope.__exit__, None, None, None)
@@ -674,7 +674,7 @@ async def test_the_off_loop_hook_survives_cancels_without_losing_or_repeating_a_
         async def append(message, *args, **kwargs):
             if message.metadata.get("zeta_event") == "attention_reply_close" and not release.is_set():
                 held.set()
-                await release.wait()
+                await await_or_fail(release.wait(), what="the released notice append")
             entry = await real_append(message, *args, **kwargs)
             if message.metadata.get("zeta_event") == "attention_reply_close":
                 appended.append(message.content[0].text)
@@ -703,7 +703,7 @@ async def test_the_off_loop_hook_survives_cancels_without_losing_or_repeating_a_
             async def produce(item):
                 if not unblock.is_set():
                     produced.set()
-                    await unblock.wait()
+                    await await_or_fail(unblock.wait(), what="the released inbox delivery")
                 return await real_produce(item)
 
             flow.produce = produce
