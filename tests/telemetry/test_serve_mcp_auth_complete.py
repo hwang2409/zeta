@@ -48,6 +48,7 @@ class _Remote:
         data = reply["result"]["data"]
         assert data["state"] == "pending", reply
         query = parse_qs(urlparse(data["authorization_url"]).query)
+        assert "redirect_uri" in query and "state" in query, "remote start must return the provider URL"
         return data["authorization_url"], query["redirect_uri"][0], query["state"][0]
 
     async def submit(self, url: str) -> dict:
@@ -70,6 +71,7 @@ def _callback(redirect_uri: str, **fields: str) -> str:
 
 
 def _error(reply: dict) -> tuple[int, str]:
+    assert "error" in reply, f"expected a refusal, got {reply}"
     error = reply["error"]
     return error["code"], error.get("data", {}).get("reason") or error.get("data", {}).get("code")
 
