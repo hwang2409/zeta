@@ -1341,7 +1341,7 @@ def _register_builtins(
         safe(
             "inbox",
             _delegate("slash_inbox"),
-            "list this project's inbox",
+            "list this project's inbox or send a message: /inbox send [--in-reply-to <attention-id>] <project> <kind> <title> -- <body>",
             serve=ServeSlash(mutates=never, runs_while_busy=_no_args),
             reason=native,
         )

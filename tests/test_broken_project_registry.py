@@ -980,8 +980,7 @@ async def test_resolve_attention_does_not_open_registry(
         resolve_attention.AttentionReplies,
         "reply",
         lambda *_args, **_kwargs: ReplyOutcome(
-            items=(ReplyItemOutcome(record.id, "applied"),),
-            message_id="message-id",
+            items=(ReplyItemOutcome(record.id, "applied", message_id="message-id"),),
         ),
     )
     monkeypatch.setattr(

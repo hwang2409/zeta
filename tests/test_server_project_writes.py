@@ -486,3 +486,48 @@ async def test_inbox_resend_below_delegation_epoch_is_idempotent(tmp_path: Path)
         assert [row["id"] for row in inbox[-1]["result"]["messages"]] == [sent[-1]["result"]["data"]["message_id"]]
     finally:
         await close_serve(server, writer)
+
+
+@pytest.mark.asyncio
+async def test_inbox_send_names_an_attention_item_only_with_inbox_reply_to(tmp_path: Path) -> None:
+    _alpha, beta = await _off_loop(_projects, tmp_path)
+    server = _server(tmp_path)
+    attention_id = "a" * 32
+    message = {"kind": "reply", "title": "t", "body": "yes", "delivery_id": "web-reply", "in_reply_to": attention_id}
+    params = {"project_id": beta, "mutation": message}
+    reader, writer = await _in_process(server, [*FEATURES, "session_cwd"])
+    try:
+        created = await _request(reader, writer, "new", "new_session", {
+            "provider": "codex", "cwd": str((tmp_path / "alpha").resolve()),
+        })
+        assert "result" in created[-1], created
+        refused = await _request(reader, writer, "ungated", "project_inbox_send", params)
+        assert refused[-1]["error"]["code"] == -32602, refused
+    finally:
+        await close_serve(server, writer)
+    (tmp_path / "gated").mkdir()
+    _alpha, beta = await _off_loop(_projects, tmp_path / "gated")
+    server = _server(tmp_path / "gated")
+    reader, writer = await _in_process(server, [*FEATURES, "session_cwd", "inbox_reply_to_v1"])
+    try:
+        created = await _request(reader, writer, "new", "new_session", {
+            "provider": "codex", "cwd": str((tmp_path / "gated" / "alpha").resolve()),
+        })
+        assert "result" in created[-1], created
+        params = {"project_id": beta, "mutation": message}
+        sent = await _request(reader, writer, "send", "project_inbox_send", params)
+        message_id = sent[-1]["result"]["data"]["message_id"]
+        inbox = await _request(reader, writer, "inbox", "project_inbox", {"project_id": beta})
+        rows = inbox[-1]["result"]["messages"]
+        assert [(row["id"], row["in_reply_to"]) for row in rows] == [(message_id, attention_id)]
+        assert (await _request(reader, writer, "retry", "project_inbox_send", params))[-1]["result"] == sent[-1]["result"]
+        changed = await _request(reader, writer, "changed", "project_inbox_send", {
+            "project_id": beta, "mutation": {**message, "in_reply_to": "b" * 32},
+        })
+        assert changed[-1]["error"]["data"] == {"code": "invalid_params", "reason": "delivery_id_reused"}, changed
+        malformed = await _request(reader, writer, "malformed", "project_inbox_send", {
+            "project_id": beta, "mutation": {**message, "delivery_id": "web-bad", "in_reply_to": "not-an-id"},
+        })
+        assert malformed[-1]["error"]["code"] == -32602, malformed
+    finally:
+        await close_serve(server, writer)

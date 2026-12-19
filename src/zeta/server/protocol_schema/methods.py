@@ -831,7 +831,7 @@ METHODS: dict[str, dict[str, dict[str, object]]] = {
     "project_inbox_send": {
         "params": _params({"project_id": _TEXT, "mutation": _params(
             {"kind": _enum(*sorted(KINDS)), "title": _TEXT, "body": STRING, "delivery_id": STRING},
-            {"to_session": STRING},
+            {"to_session": STRING, "in_reply_to": STRING},
         )}),
         "result": _data({"message_id": STRING, "pending": BOOLEAN}),
     },

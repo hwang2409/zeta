@@ -133,6 +133,9 @@ def test_resolve_attention_targets_only_original_and_resolves_record(
     assert inbox.new_ids(project.project_id, session_id=other.store.session_id) == ()
     message = inbox.list(project.project_id)["new"][0]
     assert message["origin"] == "agent"
+    # The reply names its item, and both calls report that one message.
+    assert message["in_reply_to"] == record.id
+    assert result["structuredContent"]["message_id"] == message["id"]
     assert message["authority"] == "information"
     assert "Decision: Use SQLite." in message["body"]
     resolved = AttentionStore(original.store.session_dir, writer_epoch=5).get(record.id)

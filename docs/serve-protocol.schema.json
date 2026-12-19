@@ -10489,6 +10489,12 @@
         "session_replay_seq"
       ]
     },
+    "inbox_reply_to_v1": {
+      "implies": [],
+      "requires": [
+        "project_writes_v1"
+      ]
+    },
     "library_read_v1": {
       "implies": [],
       "requires": []
@@ -14590,6 +14596,9 @@
                 "type": "string"
               },
               "delivery_id": {
+                "type": "string"
+              },
+              "in_reply_to": {
                 "type": "string"
               },
               "kind": {

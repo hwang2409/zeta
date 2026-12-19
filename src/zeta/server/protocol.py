@@ -354,6 +354,7 @@ class FeatureDescriptor(StrEnum):
     STATE_READ_V1 = "state_read_v1"
     MEMORY_PROFILE_KINDS = "memory_profile_kinds", ("state_read_v1",)
     PROJECT_MEMORY_ENTRY_OPS_V1 = "project_memory_entry_ops_v1", ("project_writes_v1",)
+    INBOX_REPLY_TO_V1 = "inbox_reply_to_v1", ("project_writes_v1",)
     # resource family features, in handlers.resources.FAMILIES order
     HOME_SETTINGS_V1 = "home_settings_v1"
     AGENT_RUN_CATALOG_V1 = "agent_run_catalog_v1"

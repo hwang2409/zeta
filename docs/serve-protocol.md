@@ -4076,6 +4076,20 @@ recipient's running sessions get the existing `project_inbox` notification.
 is saved and the attached session delivers it on a later inbox poll; do not
 resend it (a resend with the same `delivery_id` is still one message).
 
+With the `inbox_reply_to_v1` feature (it requires `project_writes_v1`),
+`mutation` also accepts `in_reply_to`: the 32-hex id of the attention item the
+message answers (the `attention_id` of a `state_attention` row). It is stored
+on the message and is part of the payload, so a retry that changes it returns
+`-32602` with `data.reason` `delivery_id_reused`. Without the feature,
+`in_reply_to` is an unknown field and returns `-32602`. `/decisions reply` and
+`/decisions batch` send one user message per item, each with `in_reply_to`
+set to that item's id. serve does not address the message for you: set
+`to_session` to the row's `session_id` only when you know that session is
+running, so only it wakes; otherwise omit `to_session`, so any session of the
+project can take the reply when the owner session is gone. `/inbox send
+--in-reply-to <attention-id>` in the TUI and in `slash_run` does this check
+itself: it addresses the owner only while the owner session is live.
+
 Inbox claim and done are not exposed: they are agent actions taken by the
 session that does the work, and the TUI has no user transition.
 
@@ -5033,7 +5047,7 @@ The shared slash registry has this order and surface availability:
 | `new` | no | start a fresh session in this window |
 | `name` | no | name the current session for the picker |
 | `project` | yes | show or initialize the current project |
-| `inbox` | yes | list this project's inbox |
+| `inbox` | yes | list this project's inbox or send a message: `/inbox send [--in-reply-to <attention-id>] <project> <kind> <title> -- <body>` |
 | `relay-authority` | yes | authorize or revoke relay requests for this session (on or off) |
 | `memory` | yes | show, retry, or undo automatic memory updates |
 | `repair-transcript` | yes | repair one corrupt transcript: `/repair-transcript <session> confirm` |
@@ -5168,6 +5182,7 @@ negotiate a feature sees the behavior from before the feature existed.
 | `state_read_v1` | none | none | enables `state_catalog`, `state_projects`, `state_memory`, `state_memory_detail`, `state_inbox`, `state_inbox_detail`, `state_attention`, `state_sessions`, `state_session`, `state_agents`, `state_background_tasks`, `state_settings`, `state_accounts`, `state_storage`, and `state_retention` |
 | `memory_profile_kinds` | `state_read_v1` | none | `state_memory` and `state_memory_detail` report the real kind of entries in projects with a non-default memory profile instead of `legacy`, and the `kind` filter accepts those kinds |
 | `project_memory_entry_ops_v1` | `project_writes_v1` | none | `project_memory_update` format 2 accepts `add` and `update`; without it they return `-32602` |
+| `inbox_reply_to_v1` | `project_writes_v1` | none | `project_inbox_send` accepts `mutation.in_reply_to`, the id of the attention item the message answers; without it the field returns `-32602` |
 | `home_settings_v1` | none | none | enables the [home settings](#home-settings-home_settings_v1-feature) resource family |
 | `agent_run_catalog_v1` | none | none | enables the [agent run catalog](#agent-run-catalog-agent_run_catalog_v1-feature) resource family |
 | `child_run_control_v1` | none | none | enables the [child run control](#child-run-control-child_run_control_v1-feature) resource family |

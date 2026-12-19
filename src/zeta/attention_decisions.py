@@ -12,10 +12,12 @@ from .attention_records import (
     AttentionStore,
     Broken,
     Loaded,
+    observed_epoch_for_session,
     state_attention_slots,
 )
 from .core.session import SessionMetadata, read_session_metadata
-from .core.session_files import SessionError
+from .core.session_execution import execution_owner_state
+from .core.session_files import SessionError, child_directory, session_root
 from .project_errors import ProjectRegistryError
 from .project_registry import ProjectRegistry
 from .runtime.project_registry_state import (
@@ -89,6 +91,31 @@ def _is_open_for_owner(record: AttentionRecord, owner: SessionMetadata) -> bool:
         and record.project_id == owner.project_id
         and record.session_id == owner.session_id
     )
+
+
+def live_item_owner(home: Path, project_id: str, attention_id: str) -> str | None:
+    """Name the session that owns an open item of the project queue, only while that session is live.
+
+    A dead owner, one being recovered, an unknown item, or several owners give None.
+    """
+    owners = []
+    for metadata, session_dir in attention_owners(home, project_id):
+        try:
+            record = AttentionStore(
+                session_dir, writer_epoch=observed_epoch_for_session(session_dir)
+            ).get(attention_id)
+        except (OSError, ValueError):
+            continue
+        if _is_open_for_owner(record, metadata):
+            owners.append(metadata.session_id)
+    if len(owners) != 1:
+        return None
+    try:
+        with session_root(home / "sessions") as root_fd, child_directory(root_fd, owners[0]) as directory_fd:
+            state = execution_owner_state(directory_fd)
+    except (OSError, SessionError):
+        return None
+    return owners[0] if state in {"owned", "external"} else None
 
 
 def session_attention_counts(sessions: Path, owner: SessionMetadata, epoch: int) -> tuple[int, int]:

@@ -40,6 +40,8 @@ class ReplyItemOutcome:
     status: ReplyStatus
     # The repair refusal for a "broken" item; batch surfaces show it.
     detail: str | None = None
+    # The item's own inbox message, on a sent or already-resolved reply.
+    message_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -48,7 +50,6 @@ class ReplyOutcome:
 
     items: tuple[ReplyItemOutcome, ...] = ()
     staged: tuple[tuple[str, str], ...] = ()
-    message_id: str | None = None
 
     @property
     def already_resolved(self) -> bool:
@@ -137,7 +138,7 @@ class AttentionReplies:
             )
 
     def _recover_locked(self) -> ReplyOutcome:
-        recovered_ids: list[str] = []
+        recovered: list[ReplyItemOutcome] = []
         journals = sorted(self.attention_dir.glob("sending-*-*"))
         recoverable = []
         for journal in journals:
@@ -148,10 +149,9 @@ class AttentionReplies:
         for journal in recoverable:
             if self._try_send_journal(journal) is not None:
                 continue
-            recovered_ids.extend(
-                path.name
-                for path in journal.iterdir()
-                if path.is_file() and not path.name.startswith(".")
+            recovered.extend(
+                ReplyItemOutcome(item_id, "applied", message_id=_item_message_id(item_id, reply))
+                for item_id, reply in self._journal_pairs(journal)
             )
             self._finish_journal_locked(journal)
         for path in self.attention_dir.glob("done-*"):
@@ -170,12 +170,7 @@ class AttentionReplies:
                     self._sync_directory(self.staged_dir)
                 elif path.is_file():
                     staged.append((path.name, path.read_text(encoding="utf-8")))
-        return ReplyOutcome(
-            items=tuple(
-                ReplyItemOutcome(item_id, "applied") for item_id in recovered_ids
-            ),
-            staged=tuple(staged),
-        )
+        return ReplyOutcome(items=tuple(recovered), staged=tuple(staged))
 
     def staged(self) -> tuple[tuple[str, str], ...]:
         """Read the staged replies without recovery or any other write."""
@@ -254,7 +249,7 @@ class AttentionReplies:
     def _send_staged_locked(
         self, staged: tuple[tuple[str, str], ...], from_session: str
     ) -> ReplyOutcome:
-        """Send staged replies in one message; keep broken ones staged."""
+        """Send staged replies, one message per item; keep broken ones staged."""
         outcomes, open_pairs = self._triage(list(staged))
         for item in outcomes:
             if item.status == "already-resolved":
@@ -272,16 +267,13 @@ class AttentionReplies:
             source=None if keep_broken else self.staged_dir,
             from_session=from_session,
         )
-        message_id = journal.name.rsplit("-", 1)[-1]
         self._send_journal(journal)
         self._finish_journal_locked(journal)
         if keep_broken:
             for item_id, _reply in open_pairs:
                 (self.staged_dir / item_id).unlink()
             self._sync_directory(self.staged_dir)
-        return ReplyOutcome(
-            items=outcomes, staged=self._staged_locked(), message_id=message_id
-        )
+        return ReplyOutcome(items=outcomes, staged=self._staged_locked())
 
     def _triage(
         self, pairs: list[tuple[str, str]]
@@ -302,10 +294,13 @@ class AttentionReplies:
                     self._raise_conflict(
                         "attention item is already resolved with a different reply"
                     )
-                outcomes.append(ReplyItemOutcome(item_id, "already-resolved"))
+                status: ReplyStatus = "already-resolved"
             else:
-                outcomes.append(ReplyItemOutcome(item_id, "applied"))
+                status = "applied"
                 open_pairs.append((item_id, reply))
+            outcomes.append(
+                ReplyItemOutcome(item_id, status, message_id=_item_message_id(item_id, reply))
+            )
         return tuple(outcomes), open_pairs
 
     def reply(self, attention_id: str, reply: str, from_session: str) -> ReplyOutcome:
@@ -316,14 +311,15 @@ class AttentionReplies:
             self._reject_staged(attention_id, recovered)
             record = self._record(attention_id)
             self._check_session(record)
-            message_id = self._message_id([(attention_id, reply)])
+            message_id = _item_message_id(attention_id, reply)
             if record.status == "resolved":
                 if record.decision != reply:
                     raise TerminalReplyConflict(record)
                 return self._outcome(
                     recovered,
-                    items=(ReplyItemOutcome(attention_id, "already-resolved"),),
-                    message_id=message_id,
+                    items=(
+                        ReplyItemOutcome(attention_id, "already-resolved", message_id=message_id),
+                    ),
                 )
             journal = self._prepare_locked(
                 [(attention_id, reply)], from_session=from_session
@@ -331,8 +327,7 @@ class AttentionReplies:
             self._send_journal(journal)
             self._finish_journal_locked(journal)
             return ReplyOutcome(
-                items=(ReplyItemOutcome(attention_id, "applied"),),
-                message_id=message_id,
+                items=(ReplyItemOutcome(attention_id, "applied", message_id=message_id),),
             )
 
     def dismiss(self, attention_id: str) -> ReplyOutcome:
@@ -369,14 +364,9 @@ class AttentionReplies:
             if not open_pairs:
                 return self._outcome(recovered, items=outcomes)
             journal = self._prepare_locked(open_pairs, from_session=from_session)
-            message_id = journal.name.rsplit("-", 1)[-1]
             self._send_journal(journal)
             self._finish_journal_locked(journal)
-            return ReplyOutcome(
-                items=outcomes,
-                staged=recovered.staged,
-                message_id=message_id,
-            )
+            return ReplyOutcome(items=outcomes, staged=recovered.staged)
 
     def _finish_journal_locked(self, journal: Path) -> None:
         done = journal.with_name(journal.name.replace("sending-", "done-", 1))
@@ -413,13 +403,8 @@ class AttentionReplies:
         recovered: ReplyOutcome,
         *,
         items: tuple[ReplyItemOutcome, ...] = (),
-        message_id: str | None = None,
     ) -> ReplyOutcome:
-        return ReplyOutcome(
-            items=items,
-            staged=recovered.staged,
-            message_id=message_id,
-        )
+        return ReplyOutcome(items=items, staged=recovered.staged)
 
     def _record(self, attention_id: str) -> AttentionRecord:
         state = self._record_state(attention_id)
@@ -513,9 +498,11 @@ class AttentionReplies:
                 sequence = max(sequence, int(path.name.split("-", 2)[1]))
             except (ValueError, IndexError):
                 raise ValueError("invalid attention journal sequence")
-        message_id = self._message_id(pairs)
         if not pairs:
             raise ValueError("attention batch must not be empty")
+        journal_key = hashlib.sha256(
+            json.dumps(sorted(pairs), separators=(",", ":")).encode()
+        ).hexdigest()[:32]
         if source is None:
             source = self.attention_dir / f".batch-{secrets.token_hex(8)}"
             source.mkdir(mode=0o700)
@@ -530,7 +517,7 @@ class AttentionReplies:
             os.chmod(path, 0o600)
             self._sync_file(path)
         self._sync_directory(source)
-        journal = self.attention_dir / f"sending-{sequence + 1:020d}-{message_id}"
+        journal = self.attention_dir / f"sending-{sequence + 1:020d}-{journal_key}"
         os.replace(source, journal)
         self._sync_directory()
         return journal
@@ -607,12 +594,6 @@ class AttentionReplies:
             origin = (journal / ".origin").read_text(encoding="utf-8")
         except FileNotFoundError:
             origin = AGENT_ORIGIN
-        first = records[0]
-        label = "Decision" if first.kind == "decision" else "Reply"
-        sections = [
-            _reply_section(record, reply)
-            for record, (_, reply) in zip(records, pairs)
-        ]
         inbox = ProjectInbox(
             state.registry,
             sessions_root=self.home / "sessions",
@@ -622,21 +603,22 @@ class AttentionReplies:
             if origin == USER_ORIGIN
             else f"Agent-authored attention decision from session {sender}. Check whether the situation has changed before acting."
         )
-        inbox.send(
-            from_project=first.project_id,
-            from_session=sender,
-            to_project=first.project_id,
-            to_session=first.session_id,
-            kind="reply",
-            title=f"{label}: {first.title}"
-            if len(records) == 1
-            else f"{label} batch ({len(records)})",
-            body=preamble + "\n\n" + "\n\n".join(sections),
-            message_id=self._message_id(pairs),
-            on_visible=self.on_inbox_visible,
-            _origin=origin,
-        )
+        # One message per item, so each names the one item it answers.
         for record, (_, reply) in zip(records, pairs):
+            label = "Decision" if record.kind == "decision" else "Reply"
+            inbox.send(
+                from_project=record.project_id,
+                from_session=sender,
+                to_project=record.project_id,
+                to_session=record.session_id,
+                kind="reply",
+                title=f"{label}: {record.title}",
+                body=preamble + "\n\n" + _reply_section(record, reply),
+                in_reply_to=record.id,
+                message_id=_item_message_id(record.id, reply),
+                on_visible=self.on_inbox_visible,
+                _origin=origin,
+            )
             current = self._record(record.id)
             if current.status == "open":
                 AttentionStore(self.session_dir, writer_epoch=observed_epoch_for_session(self.session_dir)).replace(
@@ -647,16 +629,17 @@ class AttentionReplies:
         return None
 
     @staticmethod
-    def _message_id(pairs: list[tuple[str, str]]) -> str:
-        return hashlib.sha256(
-            json.dumps(sorted(pairs), separators=(",", ":")).encode()
-        ).hexdigest()[:32]
-
-    @staticmethod
     def _cleanup(path: Path) -> None:
         for child in path.iterdir():
             child.unlink()
         path.rmdir()
+
+
+def _item_message_id(attention_id: str, reply: str) -> str:
+    """The inbox id of one item's reply; the prefix keeps it apart from an older batch id."""
+    return hashlib.sha256(
+        json.dumps(["in_reply_to_v1", attention_id, reply], separators=(",", ":")).encode()
+    ).hexdigest()[:32]
 
 
 def _reply_section(record: AttentionRecord, reply: str) -> str:

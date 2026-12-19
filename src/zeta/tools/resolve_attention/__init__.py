@@ -191,21 +191,22 @@ async def _resolve_attention(
         ).get,
         validated.record.id,
     )
+    message_id = outcome.items[0].message_id
     if outcome.already_resolved:
         return _success_result(
-            text_block(f"Decision was already delivered ({outcome.message_id})."),
+            text_block(f"Decision was already delivered ({message_id})."),
             structured_content={
-                "message_id": outcome.message_id,
+                "message_id": message_id,
                 "already_resolved": True,
                 "decision": record.decision,
             },
         )
     return _success_result(
         text_block(
-            f"Decision delivered to the original session ({outcome.message_id})."
+            f"Decision delivered to the original session ({message_id})."
         ),
         structured_content={
-            "message_id": outcome.message_id,
+            "message_id": message_id,
             "already_resolved": False,
             "decision": record.decision,
         },

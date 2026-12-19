@@ -9580,6 +9580,9 @@ async def test_serve_slash_decisions_lists_and_resolves_attention_kinds(
         )
         assert message is not None
         assert "follow up" in message["body"]
+        # The relayed reply names the attention item it answers.
+        assert message["in_reply_to"] == reply.id
+        assert (await asyncio.to_thread(store.get, reply.id)).status == "resolved"
     finally:
         await close_serve(server, writer)
 

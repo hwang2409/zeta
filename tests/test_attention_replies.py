@@ -241,6 +241,14 @@ def _assert_resolved(fixture: ReplyFixture, replies: list[str]) -> None:
     assert all(store.get(record.id).status == "resolved" for record in fixture.records)
 
 
+def _assert_one_message_per_item(fixture: ReplyFixture) -> list[dict[str, Any]]:
+    messages = fixture.inbox_messages()
+    assert sorted(message["in_reply_to"] for message in messages) == sorted(
+        record.id for record in fixture.records
+    )
+    return messages
+
+
 def _assert_no_live_journal(fixture: ReplyFixture) -> None:
     assert not list(fixture.attention_dir.glob("sending-*-*"))
     assert not list(fixture.attention_dir.glob("done-*-*"))
@@ -324,7 +332,7 @@ def test_attention_reply_behavior_on_pre_batch_surface(
     if case == "batch":
         _stage_all(fixture, ["first", "second"])
         fixture.replies.flush(fixture.session_id)
-        assert len(fixture.inbox_messages()) == 1
+        _assert_one_message_per_item(fixture)
         return
 
     record = fixture.records[0]
@@ -435,7 +443,6 @@ _FAULT_ROWS = [
         *_OPERATION_ROWS,
         *_CONCURRENT_ROWS,
         *_FAULT_ROWS,
-        "publish-body",
         "publish-record",
         "publish-tracker",
         "duplicates",
@@ -485,7 +492,7 @@ def test_attention_replies_public_table(
                 ),
             )
             outcome = failing.reply(target.id, "answer", fixture.answerer_session_id)
-            assert outcome.message_id is not None
+            assert outcome.items[0].message_id is not None
             assert len(fixture.inbox_messages()) == 1
             return
         if case in {"publication-exception-after", "publication-cancel-after"}:
@@ -645,10 +652,12 @@ def test_attention_replies_public_table(
     if case == "success":
         values = _stage_all(fixture)
         replies.flush(fixture.session_id)
-        assert len(publications) == 1
-        messages = fixture.inbox_messages()
-        assert len(messages) == 1
-        assert all(value in messages[0]["body"] for value in values)
+        assert len(publications) == len(values)
+        messages = {message["in_reply_to"]: message for message in _assert_one_message_per_item(fixture)}
+        assert all(
+            value in messages[record.id]["body"]
+            for record, value in zip(fixture.records, values, strict=True)
+        )
         _assert_resolved(fixture, values)
         assert not replies.recover().staged
         _assert_no_live_journal(fixture)
@@ -704,7 +713,7 @@ def test_attention_replies_public_table(
         restarted = fixture.replies
         recovery = restarted.recover()
         if after:
-            assert len(fixture.inbox_messages()) == 1
+            _assert_one_message_per_item(fixture)
             _assert_resolved(fixture, values)
             assert recovery.staged == ()
             _assert_no_live_journal(fixture)
@@ -787,28 +796,18 @@ def test_attention_replies_public_table(
         restarted = fixture.replies
         restarted.recover()
         messages = fixture.inbox_messages()
-        assert len(messages) == 1
-        assert len({message["id"] for message in messages}) == 1
+        # Recovery resends each item under its own id, so a published item is not duplicated.
+        assert sorted(message["in_reply_to"] for message in messages) == sorted(
+            record.id for record in fixture.records
+        )
         _assert_resolved(fixture, values)
         _assert_no_live_journal(fixture)
         return
 
     if case.startswith("publish-"):
-        values = (
-            ["x" * 30_000 for _ in fixture.records]
-            if case == "publish-body"
-            else _stage_all(fixture)
-        )
-        if case == "publish-body":
-            _stage_all(fixture, values)
-            real_publish = ProjectInbox._publish_once
-
-            def fail_body(*args: Any, **kwargs: Any) -> None:
-                raise RuntimeError("injected body publication failure")
-
-            # test-contract: seam fail the optional large-body atomic publication
-            monkeypatch.setattr(ProjectInbox, "_publish_once", staticmethod(fail_body))
-        elif case == "publish-record":
+        # A reply is at most 32,000 bytes and a message holds one item, so no body file spills.
+        values = _stage_all(fixture)
+        if case == "publish-record":
             real_publish = ProjectInbox._publish_record
 
             def fail_record(*args: Any, **kwargs: Any) -> None:
@@ -828,9 +827,8 @@ def test_attention_replies_public_table(
             replies.flush(fixture.answerer_session_id)
         monkeypatch.undo()
         fixture.replies.recover()
-        messages = fixture.inbox_messages()
-        assert len(messages) == 1
-        assert messages[0]["from"]["session"] == fixture.answerer_session_id
+        messages = _assert_one_message_per_item(fixture)
+        assert {message["from"]["session"] for message in messages} == {fixture.answerer_session_id}
         _assert_resolved(fixture, values)
         _assert_no_live_journal(fixture)
         assert real_publish is not None
@@ -847,7 +845,7 @@ def test_attention_replies_public_table(
         second = fixture.replies.recover()
         outcome = fixture.replies.reply(record.id, "same", fixture.session_id)
         assert outcome.already_resolved
-        assert outcome.message_id == fixture.inbox_messages()[0]["id"]
+        assert outcome.items[0].message_id == fixture.inbox_messages()[0]["id"]
         assert first.staged == second.staged == ()
         assert len(fixture.inbox_messages()) == 1
         return
@@ -957,22 +955,20 @@ def test_attention_replies_public_table(
             ):
                 with pytest.raises(RuntimeError, match="crash after seal"):
                     replies.stage_and_flush([(record.id, value)], fixture.session_id)
-        journal_ids = []
         for sequence, held_path in enumerate(held, 1):
             item = next(
                 path for path in held_path.iterdir() if not path.name.startswith(".")
             )
-            message_id = hashlib.sha256(
+            journal_key = hashlib.sha256(
                 json.dumps(
                     [(item.name, item.read_text(encoding="utf-8"))],
                     separators=(",", ":"),
                 ).encode()
             ).hexdigest()[:32]
             destination = (
-                fixture.attention_dir / f"sending-{sequence:020d}-{message_id}"
+                fixture.attention_dir / f"sending-{sequence:020d}-{journal_key}"
             )
             held_path.rename(destination)
-            journal_ids.append(message_id)
         real_send = ProjectInbox.send
         sends: list[str] = []
 
@@ -988,9 +984,12 @@ def test_attention_replies_public_table(
             with pytest.raises(RuntimeError, match="between journals"):
                 fixture.replies.recover()
         fixture.replies.recover()
-        assert sends == journal_ids
-        assert {message["id"] for message in fixture.inbox_messages()} == set(
-            journal_ids
+        # The crashed second send is retried under the same item id: one message per item.
+        assert len(sends) == 2
+        messages = fixture.inbox_messages()
+        assert {message["id"] for message in messages} == set(sends)
+        assert sorted(message["in_reply_to"] for message in messages) == sorted(
+            record.id for record in fixture.records[:2]
         )
         store = AttentionStore(fixture.home / "sessions" / fixture.session_id, writer_epoch=5)
         assert store.get(fixture.records[0].id).decision == "first"
@@ -1026,22 +1025,24 @@ def _section(record: AttentionRecord, value: str) -> str:
     )
 
 
-def test_batch_reply_message_names_each_question(tmp_path: Path) -> None:
+def test_batch_reply_sends_one_message_per_item(tmp_path: Path) -> None:
     fixture = _fixture(tmp_path, count=2)
     values = _stage_all(fixture, ["yes", "no"])
-    fixture.replies.flush(fixture.answerer_session_id)
-    [message] = fixture.inbox_messages()
-    # sections follow the journal order, which sorts by item id
-    ordered = sorted(
-        zip(fixture.records, values, strict=True), key=lambda pair: pair[0].id
-    )
-    assert message["body"] == "\n\n".join(
-        [
-            _RELAY_PREAMBLE.format(sender=fixture.answerer_session_id),
-            *(_section(record, value) for record, value in ordered),
-        ]
-    )
-    assert message["title"] == "Decision batch (2)"
+    outcome = fixture.replies.flush(fixture.answerer_session_id)
+    messages = {message["in_reply_to"]: message for message in fixture.inbox_messages()}
+    assert sorted(messages) == sorted(record.id for record in fixture.records)
+    for record, value in zip(fixture.records, values, strict=True):
+        message = messages[record.id]
+        assert message["body"] == (
+            _RELAY_PREAMBLE.format(sender=fixture.answerer_session_id)
+            + "\n\n"
+            + _section(record, value)
+        )
+        assert message["title"] == f"Decision: {record.title}"
+    assert {item.attention_id: item.message_id for item in outcome.items} == {
+        item_id: message["id"] for item_id, message in messages.items()
+    }
+    _assert_resolved(fixture, values)
 
 
 def test_single_reply_message_names_its_question(tmp_path: Path) -> None:
@@ -1078,7 +1079,9 @@ def test_flush_sends_good_staged_reply_and_keeps_broken_one(tmp_path: Path) -> N
         outcome = fixture.replies.flush(fixture.answerer_session_id)
     # Capture the old failure so fail-first reaches the behavior assertion.
     except attention_replies.ReplyConflict as exc:
-        outcome = ReplyOutcome(items=(), message_id=repr(exc))
+        outcome = ReplyOutcome(
+            items=(attention_replies.ReplyItemOutcome(good.id, "broken", detail=repr(exc)),)
+        )
 
     messages = fixture.inbox_messages()
     assert len(messages) == 1, f"broken staged record blocked the batch: {outcome}"

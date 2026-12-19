@@ -406,7 +406,7 @@ async def test_tui_popup_waits_for_recovery_before_input(
 
 
 @pytest.mark.asyncio
-async def test_tui_batches_three_answers_only_on_last_enter_and_wakes_once(
+async def test_tui_batches_three_answers_only_on_last_enter_and_wakes_the_owner(
     tmp_path: Path,
 ) -> None:
     manager = SessionManager(tmp_path)
@@ -461,9 +461,9 @@ async def test_tui_batches_three_answers_only_on_last_enter_and_wakes_once(
         new_ids = await asyncio.to_thread(
             inbox.new_ids, project.project_id, session_id=owner.store.session_id
         )
-        assert len(new_ids) == 1
+        assert len(new_ids) == len(records)  # one message per item
         await await_or_fail(wake_event.wait(), what="same-session wake")
-        assert len(wakes) == 1
+        assert wakes
     finally:
         owner.store.close()
         answerer.store.close()
@@ -556,9 +556,9 @@ async def test_tui_escape_flushes_two_answers_and_dismisses_non_decision(
         new_ids = await asyncio.to_thread(
             inbox.new_ids, project.project_id, session_id=owner.store.session_id
         )
-        assert len(new_ids) == 1
+        assert len(new_ids) == 2  # one message per flushed item
         await await_or_fail(wake_event.wait(), what="same-session wake")
-        assert len(wakes) == 1
+        assert wakes
     finally:
         owner.store.close()
         answerer.store.close()
