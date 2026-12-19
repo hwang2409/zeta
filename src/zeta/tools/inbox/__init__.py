@@ -347,7 +347,13 @@ def register(registry: ToolRegistry) -> None:
                 "kind": {"type": "string", "enum": sorted(KINDS)},
                 "title": {"type": "string"},
                 "body": {"type": "string"},
-                "in_reply_to": {"type": "string"},
+                "in_reply_to": {
+                    "type": "string",
+                    "description": (
+                        "the message id this answers; naming an attention item id from an agent "
+                        "shows the user an unverified reply and does not close the item"
+                    ),
+                },
                 "id": {"type": "string"},
                 "status": {"type": "string", "enum": ["new", "claimed", "done"]},
                 "outcome": {"type": "string"},

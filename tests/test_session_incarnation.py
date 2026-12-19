@@ -29,7 +29,9 @@ def test_native_create_and_resume_share_one_root_owner(tmp_path):
 @pytest.mark.platform
 @pytest.mark.parametrize("point", ["before_create", "after_sidecar_sync", "before_manifest", "after_manifest"])
 def test_incarnation_advance_crash_and_retry(tmp_path, monkeypatch, point):
-    storage.advance(tmp_path, expected_epoch=0, target_epoch=18)
+    before_incarnation = storage.FEATURE_EPOCHS[storage.StorageFeature.SESSION_INCARNATION] - 1
+    target = storage.WRITER_EPOCH
+    storage.advance(tmp_path, expected_epoch=0, target_epoch=before_incarnation)
     roots = [tmp_path / "sessions" / name for name in ("a", "b")]
     for root in roots:
         root.mkdir(parents=True)
@@ -66,14 +68,14 @@ def test_incarnation_advance_crash_and_retry(tmp_path, monkeypatch, point):
             # test-contract: durability simulate a crash at the manifest commit point
             patch.setattr(storage, "_publish_manifest", crash_manifest)
         with pytest.raises(RuntimeError, match="simulated crash"):
-            storage.advance(tmp_path, expected_epoch=18)
+            storage.advance(tmp_path, expected_epoch=before_incarnation)
     previous = [identity.current_owner(tmp_path, root.name) for root in roots]
     with storage.open_reader(tmp_path) as epoch:
         # test-contract: durability manifest visibility at the simulated crash point
-        assert epoch == (19 if point == "after_manifest" else 18)
-    storage.advance(tmp_path, expected_epoch=18)
+        assert epoch == (target if point == "after_manifest" else before_incarnation)
+    storage.advance(tmp_path, expected_epoch=before_incarnation)
     with storage.open_reader(tmp_path) as epoch:
-        assert epoch == 19
+        assert epoch == target
     for before, root in zip(previous, roots, strict=True):
         owner = identity.current_owner(tmp_path, root.name)
         assert owner is not None

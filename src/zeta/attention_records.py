@@ -92,6 +92,80 @@ def _now() -> str:
     return datetime.now(UTC).isoformat(timespec="microseconds").replace("+00:00", "Z")
 
 
+MAX_UNVERIFIED_REPLIES = 5
+
+
+def _is_hex_id(value: object) -> bool:
+    return isinstance(value, str) and len(value) == 32 and all(
+        character in "0123456789abcdef" for character in value
+    )
+
+
+def _nonempty_texts(value: dict[str, Any], names: tuple[str, ...]) -> None:
+    if any(not isinstance(value.get(name), str) or not value[name] for name in names):
+        raise ValueError("invalid attention reply origin")
+
+
+@dataclass(frozen=True, slots=True)
+class ResolvedBy:
+    """The user inbox message that closed an item."""
+
+    message_id: str
+    from_project: str
+    from_session: str
+
+    @classmethod
+    def from_dict(cls, value: object) -> ResolvedBy:
+        if not isinstance(value, dict):
+            raise TypeError("resolved_by must be an object")
+        reject_unknown_keys(value, "attention_resolved_by")
+        _nonempty_texts(value, ("from_project", "from_session"))
+        if not _is_hex_id(value.get("message_id")):
+            raise ValueError("invalid resolved_by message id")
+        return cls(value["message_id"], value["from_project"], value["from_session"])
+
+    def to_dict(self) -> dict[str, str]:
+        return {
+            "message_id": self.message_id,
+            "from_project": self.from_project,
+            "from_session": self.from_session,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class UnverifiedReply:
+    """Metadata of a reply that named an item but could not close it; no body or title."""
+
+    message_id: str
+    via: str
+    from_project: str
+    from_session: str
+    received_at: str
+
+    @classmethod
+    def from_dict(cls, value: object) -> UnverifiedReply:
+        if not isinstance(value, dict):
+            raise TypeError("an unverified reply must be an object")
+        reject_unknown_keys(value, "attention_unverified_reply")
+        _nonempty_texts(value, ("from_project", "from_session", "received_at"))
+        require_closed_variant("attention.unverified_via", value.get("via"))
+        if not _is_hex_id(value.get("message_id")):
+            raise ValueError("invalid unverified reply message id")
+        return cls(
+            value["message_id"], value["via"], value["from_project"],
+            value["from_session"], value["received_at"],
+        )
+
+    def to_dict(self) -> dict[str, str]:
+        return {
+            "message_id": self.message_id,
+            "via": self.via,
+            "from_project": self.from_project,
+            "from_session": self.from_session,
+            "received_at": self.received_at,
+        }
+
+
 @dataclass(frozen=True, slots=True)
 class AttentionRecord:
     id: str
@@ -110,6 +184,8 @@ class AttentionRecord:
     fork_session_id: str | None = None
     decision: str | None = None
     kind: AttentionKind = "decision"
+    resolved_by: ResolvedBy | None = None
+    unverified_replies: tuple[UnverifiedReply, ...] = ()
 
     @property
     def requires_action(self) -> bool:
@@ -125,6 +201,13 @@ class AttentionRecord:
         normalized["kind"] = value.get("kind", "decision")
         require_closed_variant("attention.kind", normalized["kind"])
         normalized["options"] = tuple(value.get("options", ()))
+        if "resolved_by" in value:
+            normalized["resolved_by"] = ResolvedBy.from_dict(value["resolved_by"])
+        if "unverified_replies" in value:
+            replies = value["unverified_replies"]
+            if not isinstance(replies, list) or not replies or len(replies) > MAX_UNVERIFIED_REPLIES:
+                raise ValueError("unverified_replies must hold 1 to 5 entries")
+            normalized["unverified_replies"] = tuple(UnverifiedReply.from_dict(item) for item in replies)
         record = cls(**normalized)
         try:
             created_at = datetime.fromisoformat(record.created_at)
@@ -151,13 +234,18 @@ class AttentionRecord:
     def state_row(self) -> dict[str, Any]:
         from .state_snapshot import timestamp_ns
 
-        return {
+        row: dict[str, Any] = {
             "attention_id": self.id, "project_id": self.project_id, "session_id": self.session_id,
             "kind": self.kind, "requires_action": self.requires_action,
             "status": "open" if self.status == "open" else "done",
             "title": self.title, "created_ns": timestamp_ns(self.created_at),
             "updated_ns": timestamp_ns(self.resolved_at or self.created_at),
         }
+        if self.resolved_by is not None:
+            row["resolved_by"] = self.resolved_by.to_dict()
+        if self.unverified_replies:
+            row["unverified_replies"] = [item.to_dict() for item in self.unverified_replies]
+        return row
 
     def to_dict(self) -> dict[str, Any]:
         result = {
@@ -179,7 +267,15 @@ class AttentionRecord:
         }
         if self.kind != "decision":
             result["kind"] = self.kind
+        if self.resolved_by is not None:
+            result["resolved_by"] = self.resolved_by.to_dict()
+        if self.unverified_replies:
+            result["unverified_replies"] = [item.to_dict() for item in self.unverified_replies]
         return result
+
+    @property
+    def has_message_reply_keys(self) -> bool:
+        return self.resolved_by is not None or bool(self.unverified_replies)
 
 
 class AttentionStore:
@@ -315,6 +411,14 @@ class AttentionStore:
             reason = "too_large" if str(exc) == "too large" else "invalid_schema"
         return self._broken(path, reason, raw)
 
+    def _check_epoch(self, record: AttentionRecord) -> None:
+        # Only a writer at the feature epoch stores these keys, so a home below
+        # it never holds them; readers need no epoch.
+        if record.has_message_reply_keys and not feature_enabled(
+            self.writer_epoch, StorageFeature.ATTENTION_MESSAGE_REPLY
+        ):
+            raise ValueError("attention reply origin needs a newer storage epoch")
+
     def _relative_path(self, path: Path) -> str:
         return path.relative_to(self.session_dir).as_posix()
 
@@ -411,6 +515,7 @@ class AttentionStore:
     def replace(
         self, record: AttentionRecord, *, create_directory: bool = False
     ) -> None:
+        self._check_epoch(record)
         with (
             session_directory(self.session_dir.parent, record.session_id) as (
                 _,

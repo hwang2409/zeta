@@ -514,8 +514,12 @@ async def test_a_child_view_shows_and_answers_only_its_own_approval(
             await _wait_until(lambda: app.pending_approvals, what="the asker's approval")
             first = app.pending_approvals[0]
             assert first.tool_call.id == "one"
+            # A row can be listed before its description is on disk: wait on the labels.
             await _wait_until(
-                lambda: len(navigation.entries) == 3, what="both children in the agent list"
+                lambda: {"asker", "quiet"} <= {
+                    word for entry in navigation.entries for word in entry.label.split()
+                },
+                what="both children in the agent list",
             )
             asker = next(e.path.name for e in navigation.entries if "asker" in e.label)
             quiet = next(e.path.name for e in navigation.entries if "quiet" in e.label)

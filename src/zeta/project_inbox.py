@@ -38,6 +38,7 @@ from .project_inbox_sent.scanner import ProjectInboxScanner  # noqa: F401
 from .project_registry import Project, ProjectRegistry, ProjectRegistryError
 from .relay.message import MESSAGE_FIELDS, address_project, is_timestamp
 from .session_liveness import session_is_live
+from .state_snapshot import timestamp_ns
 from .storage_format import (
     CLOSED_VARIANTS,
     FEATURE_EPOCHS,
@@ -763,7 +764,7 @@ class ProjectInbox:
         self, project_id: str, *, status: str | None = None, message_id: str | None = None,
     ) -> list[dict[str, Any]] | dict[str, Any] | None:
         """Read metadata or one explicit body without claim recovery or locks."""
-        from .state_snapshot import BODY_BYTES, clip, timestamp_ns
+        from .state_snapshot import BODY_BYTES, clip
 
         if message_id is not None:
             _id(message_id)
@@ -808,6 +809,26 @@ class ProjectInbox:
         except _InboxNotFound:
             return [] if message_id is None else None
 
+    def message(
+        self, project: str, message_id: str, *, resolve_body: bool = True
+    ) -> tuple[str, dict[str, Any]] | None:
+        """Find one message of a project id in new, claimed, or done; None once it is gone."""
+        name = f"{_id(message_id)}.json"
+        with _storage_errors(), self._lock(project, exclusive=False) as project_fd:
+            try:
+                with self._directory_handles(project_fd, create=False) as dirs:
+                    for index, status in enumerate(("new", "claimed", "done")):
+                        try:
+                            record = self._read_record(
+                                dirs[index], name, dirs[3], resolve_body=resolve_body
+                            )
+                        except FileNotFoundError:
+                            continue
+                        return status, record
+            except _InboxNotFound:
+                pass
+        return None
+
     def _read_tracked_message(
         self,
         source_project: str,
@@ -815,67 +836,22 @@ class ProjectInbox:
         target_project: str,
         message_id: str,
     ) -> tuple[str, dict[str, Any]] | None:
-        name = f"{_id(message_id)}.json"
-
-        def read(project_fd: int) -> tuple[str, dict[str, Any]] | None:
-            try:
-                with self._directory_handles(
-                    project_fd, create=False
-                ) as dirs:
-                    for index, status in enumerate(("new", "claimed", "done")):
-                        try:
-                            record = self._read_record(
-                                dirs[index], name, dirs[3], resolve_body=False
-                            )
-                        except FileNotFoundError:
-                            continue
-                        sender = record.get("from")
-                        if not isinstance(sender, dict) or sender != {
-                            "project": source_project,
-                            "session": source_session,
-                        }:
-                            raise InboxError("tracked sent message has another sender")
-                        return status, record
-                    return None
-            except _InboxNotFound:
-                return None
-
-        with _storage_errors(), self._lock(target_project, exclusive=False) as project_fd:
-            return read(project_fd)
+        found = self.message(target_project, message_id, resolve_body=False)
+        if found is not None and found[1].get("from") != {
+            "project": source_project,
+            "session": source_session,
+        }:
+            raise InboxError("tracked sent message has another sender")
+        return found
 
     def new_ids(
         self, project: str, *, session_id: str | None = None
     ) -> tuple[str, ...]:
-        return tuple(message["message_id"] for message in self.new_message_senders(
-            project, session_id=session_id
-        ))
+        from .project_inbox_replies import poll_snapshot
 
-    def new_message_senders(
-        self, project: str, *, session_id: str | None = None
-    ) -> tuple[InboxMessageSender, ...]:
-        """Snapshot new-message identities without loading spilled bodies."""
-        target = self._resolve_project(project)
-        self._ensure_directories(target.project_id)
-        invalid: list[dict[str, str]] = []
-        with self._directories(target.project_id, create=True) as dirs:
-            self._recover_stale(
-                *dirs[:3], bodies_fd=dirs[3], inbox_fd=dirs[5], invalid=invalid
-            )
-            records = self._read_directory(
-                dirs[0], dirs[3], status="new", invalid=invalid, resolve_body=False
-            )
-        if session_id is not None:
-            session_id = _id(session_id, "session id")
-            records = [
-                record
-                for record in records
-                if record.get("to_session") in {None, session_id}
-            ]
         return tuple(
-            {"message_id": record["id"], "sender": {
-                "project": record["from"]["project"], "session": record["from"]["session"],
-            }}
-            for record in records
+            message["message_id"]
+            for message in poll_snapshot(self, project, session_id=session_id).messages
         )
 
     def claim_wake(self, project: str, message_ids: tuple[str, ...]) -> bool:

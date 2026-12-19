@@ -83,6 +83,7 @@ _KEY_SET_CHECK_ALLOWLIST: tuple[tuple[str, str, str], ...] = (
     ("zeta.tools._validation", "_reject_context_placeholder", "tool arguments"),
     ("zeta.tools.inbox.__init__", "_validate_action", "tool arguments"),
     ("zeta.project_inbox", "_directory_handles", "in-memory value"),
+    ("zeta.project_inbox_replies.__init__", "_cached_reply_candidates", "in-memory value"),
     ("zeta.tools.todo.__init__", "_todo", "tool arguments"),
 )
 

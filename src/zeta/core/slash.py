@@ -1407,7 +1407,7 @@ def _register_builtins(
         safe(
             "decisions",
             _delegate("slash_decisions"),
-            "read, reply, dismiss, or batch-reply to attention items",
+            "read, reply, dismiss, or batch-reply to attention items; /decisions closed lists items a reply closed",
             serve=ServeSlash(mutates=_decisions_mutates),
             reason=native,
         )

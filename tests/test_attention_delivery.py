@@ -592,16 +592,16 @@ def test_resolve_attention_refuses_owner_that_starts_after_lookup(
     )
     from zeta.tools import resolve_attention as resolve_module
 
-    real_matches = resolve_module._foreign_matches
+    real_owner = resolve_module.foreign_owner
 
-    def start_owner_after_lookup(registry, attention_id):
-        matches = real_matches(registry, attention_id)
+    def start_owner_after_lookup(*args, **kwargs):
+        matches = real_owner(*args, **kwargs)
         process.start()
         wait_ready(ready, what="restarted predecessor")
         return matches
 
     # test-contract: seam force the predecessor startup after exact-id lookup
-    monkeypatch.setattr(resolve_module, "_foreign_matches", start_owner_after_lookup)
+    monkeypatch.setattr(resolve_module, "foreign_owner", start_owner_after_lookup)
     registry = ToolRegistry(
         tmp_path,
         session_store=current.store,
