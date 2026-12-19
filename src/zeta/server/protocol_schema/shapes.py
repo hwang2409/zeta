@@ -486,6 +486,7 @@ ERROR_DATA_FIELDS: dict[str, tuple[dict[str, object], dict[str, object]]] = {
     "CORRUPT_STATE": ({"resource": STRING}, {}),
     "TRACE_NOT_FOUND": ({"id": STRING}, {}),
     "TELEMETRY_OPERATION_NOT_FOUND": ({"operation_id": STRING}, {}),
+    "TELEMETRY_EVIDENCE_NOT_FOUND": ({"operation_id": STRING, "relation": STRING, "series_id": STRING}, {}),
     "STALE_REVISION": ({}, {"current_revision": STRING}),
     "TELEMETRY_UNAVAILABLE": ({}, {"detail": STRING}),
     # no declared data code: code and reason are both stale_<family>_revision

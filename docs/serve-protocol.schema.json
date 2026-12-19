@@ -3215,6 +3215,98 @@
       ],
       "type": "object"
     },
+    "telemetry_receiver_version": {
+      "additionalProperties": false,
+      "properties": {
+        "action": {
+          "anyOf": [
+            {
+              "enum": [
+                "wait_idle",
+                "stop_receiver",
+                "restart_session"
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "producer_protocol": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "receiver_protocol": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "relaunched": {
+          "type": "boolean"
+        },
+        "stale_producers": {
+          "items": {
+            "additionalProperties": false,
+            "properties": {
+              "first_seen_ns": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "kind": {
+                "enum": [
+                  "zeta",
+                  "subscription_proxy",
+                  "subscription_proxy_codex",
+                  "session_sync"
+                ]
+              },
+              "pid": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "producer_protocol": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "unsent": {
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "first_seen_ns",
+              "kind",
+              "pid",
+              "producer_protocol",
+              "unsent"
+            ],
+            "type": "object"
+          },
+          "maxItems": 16,
+          "type": "array"
+        },
+        "stale_producers_omitted": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "state": {
+          "enum": [
+            "compatible",
+            "replacing",
+            "receiver_version_mismatch"
+          ]
+        }
+      },
+      "required": [
+        "action",
+        "producer_protocol",
+        "receiver_protocol",
+        "relaunched",
+        "stale_producers",
+        "stale_producers_omitted",
+        "state"
+      ],
+      "type": "object"
+    },
     "telemetry_volume_7d": {
       "properties": {
         "covered_days": {
@@ -6981,6 +7073,34 @@
       "data_code": null,
       "meaning": "requested turn or account state is unavailable"
     },
+    "telemetry_evidence_not_found": {
+      "code": -32602,
+      "data": {
+        "properties": {
+          "code": {
+            "const": "telemetry_evidence_not_found"
+          },
+          "operation_id": {
+            "type": "string"
+          },
+          "relation": {
+            "type": "string"
+          },
+          "series_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "operation_id",
+          "relation",
+          "series_id"
+        ],
+        "type": "object"
+      },
+      "data_code": "telemetry_evidence_not_found",
+      "meaning": "the requested content is not readable evidence of the operation"
+    },
     "telemetry_off": {
       "code": -32005,
       "data": {
@@ -10693,6 +10813,12 @@
     "state_read_v1": {
       "implies": [],
       "requires": []
+    },
+    "telemetry_content_v1": {
+      "implies": [],
+      "requires": [
+        "telemetry_read_v1"
+      ]
     },
     "telemetry_read_v1": {
       "implies": [],
@@ -17426,13 +17552,24 @@
                     "type": "null"
                   }
                 ]
+              },
+              "receiver_version": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/telemetry_receiver_version"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               }
             },
             "required": [
               "health",
               "last_export",
               "last_export_ns",
-              "receiver"
+              "receiver",
+              "receiver_version"
             ],
             "type": "object"
           },
@@ -17666,6 +17803,178 @@
       },
       "since": "1.0"
     },
+    "telemetry_content": {
+      "access": "read",
+      "control_lane": false,
+      "feature": "telemetry_content_v1",
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "limit": {
+            "maximum": 262144,
+            "minimum": 1024,
+            "type": "integer"
+          },
+          "offset": {
+            "maximum": 9223372036854775807,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "operation_id": {
+            "pattern": "^[0-9a-f]{32}$",
+            "type": "string"
+          },
+          "relation": {
+            "enum": [
+              "request",
+              "output",
+              "activity",
+              "effect",
+              "child_process",
+              "child_prompt"
+            ]
+          },
+          "series_id": {
+            "pattern": "^[A-Za-z0-9_-]{1,128}$",
+            "type": "string"
+          },
+          "session_id": {
+            "pattern": "^[0-9a-f]{32}$",
+            "type": "string"
+          },
+          "unit": {
+            "maximum": 9223372036854775807,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "operation_id",
+          "relation",
+          "series_id",
+          "session_id"
+        ],
+        "type": "object"
+      },
+      "result": {
+        "properties": {
+          "next_offset": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "offset": {
+            "type": "integer"
+          },
+          "operation_id": {
+            "pattern": "^[0-9a-f]{32}$",
+            "type": "string"
+          },
+          "owner_state": {
+            "enum": [
+              "live",
+              "deleted"
+            ]
+          },
+          "relation": {
+            "enum": [
+              "request",
+              "output",
+              "activity",
+              "effect",
+              "child_process",
+              "child_prompt"
+            ]
+          },
+          "representation": {
+            "anyOf": [
+              {
+                "enum": [
+                  "canonical_v2"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "schema": {
+            "const": "telemetry_content.v1"
+          },
+          "series_id": {
+            "type": "string"
+          },
+          "session_id": {
+            "pattern": "^[0-9a-f]{32}$",
+            "type": "string"
+          },
+          "state": {
+            "enum": [
+              "available",
+              "missing",
+              "corrupt",
+              "deleted"
+            ]
+          },
+          "text": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "total_bytes": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "unit": {
+            "type": "integer"
+          },
+          "units": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "next_offset",
+          "offset",
+          "operation_id",
+          "owner_state",
+          "relation",
+          "representation",
+          "schema",
+          "series_id",
+          "session_id",
+          "state",
+          "text",
+          "total_bytes",
+          "unit",
+          "units"
+        ],
+        "type": "object"
+      },
+      "since": "1.0"
+    },
     "telemetry_errors": {
       "access": "read",
       "control_lane": false,
@@ -17866,6 +18175,290 @@
       },
       "since": "1.0"
     },
+    "telemetry_operation_evidence": {
+      "access": "read",
+      "control_lane": false,
+      "feature": "telemetry_content_v1",
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "cursor": {
+            "type": "string"
+          },
+          "limit": {
+            "maximum": 100,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "operation_id": {
+            "pattern": "^[0-9a-f]{32}$",
+            "type": "string"
+          },
+          "session_id": {
+            "pattern": "^[0-9a-f]{32}$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "operation_id",
+          "session_id"
+        ],
+        "type": "object"
+      },
+      "result": {
+        "properties": {
+          "items": {
+            "items": {
+              "properties": {
+                "child_run_id": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "opened_ns": {
+                  "anyOf": [
+                    {
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "reason": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "reclaim_may_affect": {
+                  "type": "boolean"
+                },
+                "relation": {
+                  "enum": [
+                    "request",
+                    "output",
+                    "activity",
+                    "effect",
+                    "child_process",
+                    "child_prompt"
+                  ]
+                },
+                "series_id": {
+                  "type": "string"
+                },
+                "state": {
+                  "enum": [
+                    "pending",
+                    "missing",
+                    "kind_conflict",
+                    "open",
+                    "process_lost",
+                    "receipt_only",
+                    "incomplete",
+                    "complete",
+                    "reclaimed"
+                  ]
+                },
+                "terminal": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "units": {
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "child_run_id",
+                "opened_ns",
+                "reason",
+                "reclaim_may_affect",
+                "relation",
+                "series_id",
+                "state",
+                "terminal",
+                "units"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "join_coverage": {
+            "anyOf": [
+              {
+                "enum": [
+                  "linked",
+                  "before_join_identity"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "next_cursor": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "operation_id": {
+            "pattern": "^[0-9a-f]{32}$",
+            "type": "string"
+          },
+          "operation_kind": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "owner_state": {
+            "enum": [
+              "live",
+              "deleted"
+            ]
+          },
+          "primary": {
+            "items": {
+              "properties": {
+                "child_run_id": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "opened_ns": {
+                  "anyOf": [
+                    {
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "reason": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "reclaim_may_affect": {
+                  "type": "boolean"
+                },
+                "relation": {
+                  "enum": [
+                    "request",
+                    "output",
+                    "activity",
+                    "effect",
+                    "child_process",
+                    "child_prompt"
+                  ]
+                },
+                "series_id": {
+                  "type": "string"
+                },
+                "state": {
+                  "enum": [
+                    "pending",
+                    "missing",
+                    "kind_conflict",
+                    "open",
+                    "process_lost",
+                    "receipt_only",
+                    "incomplete",
+                    "complete",
+                    "reclaimed"
+                  ]
+                },
+                "terminal": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "units": {
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "child_run_id",
+                "opened_ns",
+                "reason",
+                "reclaim_may_affect",
+                "relation",
+                "series_id",
+                "state",
+                "terminal",
+                "units"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "reclaim_may_affect": {
+            "type": "boolean"
+          },
+          "schema": {
+            "const": "telemetry_operation_evidence.v1"
+          },
+          "session_id": {
+            "pattern": "^[0-9a-f]{32}$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "items",
+          "join_coverage",
+          "next_cursor",
+          "operation_id",
+          "operation_kind",
+          "owner_state",
+          "primary",
+          "reclaim_may_affect",
+          "schema",
+          "session_id"
+        ],
+        "type": "object"
+      },
+      "since": "1.0"
+    },
     "telemetry_overview": {
       "access": "read",
       "control_lane": false,
@@ -18029,6 +18622,16 @@
                   }
                 ]
               },
+              "receiver_version": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/telemetry_receiver_version"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "rollup_days": {
                 "type": "integer"
               },
@@ -18065,6 +18668,7 @@
               "over_cap",
               "raw_days",
               "receiver",
+              "receiver_version",
               "rollup_days",
               "used_bytes",
               "volume_7d"
@@ -18638,6 +19242,16 @@
               }
             ]
           },
+          "receiver_version": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/telemetry_receiver_version"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "rollup_days": {
             "type": "integer"
           },
@@ -18674,6 +19288,7 @@
           "over_cap",
           "raw_days",
           "receiver",
+          "receiver_version",
           "rollup_days",
           "used_bytes",
           "volume_7d"

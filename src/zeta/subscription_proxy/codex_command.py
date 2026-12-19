@@ -18,6 +18,7 @@ from ..accounts.registry import AccountId
 from ..config.settings import SettingsError, load_settings
 from ..core.session import env_home
 from ..runtime.offload import await_joined_offload
+from ..telemetry.receiver.process import set_producer_kind
 from .codex_child import (
     CodexChildOwner,
     CodexStartupError,
@@ -163,6 +164,7 @@ async def run_codex(argv: list[str], *, _platform=platform_identity, _child=Code
         platform = _platform()
         require_platform(platform)
         home = env_home()
+        set_producer_kind("subscription_proxy_codex")
         cwd, config = await await_joined_offload(_load_configuration, home, args.directory)
         child = _child(config, platform)
         await await_joined_offload(admit_executable, config, platform)

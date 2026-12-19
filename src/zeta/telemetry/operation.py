@@ -16,7 +16,7 @@ from uuid import uuid4
 from ..storage_format import release_later
 from .attempt_output import _FACTS, _QUEUED, _birth, _dispatch, _exchange
 from .capture_client import FrameType, encode_frame
-from .capture_sender import sender_for
+from .capture_sender import count_unavailable, sender_for
 from .facts import (
     MAX_RECORD_BYTES,
     MAX_RECORDS,
@@ -240,10 +240,12 @@ class OperationHandle:
                 if reason != 'facts_idempotence_conflict':
                     self._disable()
                 return
-            if reason == 'receiver_unavailable' and self._on_unavailable is not None:
+            if reason != 'receiver_unavailable':
+                sender_for(self._home).count(reason)
+            elif self._on_unavailable is not None:
                 self._on_unavailable()
             else:
-                sender_for(self._home).count(reason)
+                count_unavailable(self._home)
             if reason == 'receiver_unavailable':
                 # A second exchange reports uncertainty, never a guessed record. If this
                 # receipt is lost too, the next task covers the same range idempotently.

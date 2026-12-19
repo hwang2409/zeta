@@ -43,6 +43,7 @@ from ..core.process_env import external_subprocess_env
 from ..runtime.cleanup import DeferredCancellation
 from ..runtime.offload import await_joined_offload
 from ..telemetry.attempt_output import observe_record
+from ..telemetry.capture_client import SeriesJoin
 from ..telemetry.recorder import Activity, ObservationRecorder
 from ..tools._shared.tool_process_record import (
     ExternalLaunch,
@@ -85,7 +86,7 @@ class ACPSession:
     ) -> None:
         self.directory = directory
         self._recorder = recorder
-        self._process_activity = Activity(None, "acp_process", None)
+        self._process_activity = Activity.disabled()
         self._identity: dict[str, object] = {}
         self._request_approval = request_approval
         self._permission_work: dict[asyncio.Task, AbortSignal] = {}
@@ -107,7 +108,7 @@ class ACPSession:
         selected_model: str | None = None,
     ) -> None:
         self._identity = {"child_run_id": run_id, "harness": harness}
-        self._process_activity = Activity(self._recorder, "acp_process", self._identity)
+        self._process_activity = Activity(self._recorder, SeriesJoin("acp_process", child_run_id=run_id), self._identity)
         try:
             async with asyncio.timeout(client.STARTUP_SECONDS):
                 await self._spawn(config, cwd, run_id, harness, commit)
@@ -162,7 +163,7 @@ class ACPSession:
     ) -> str:
         """Run one prompt; ``on_tool`` gets each vendor operation's title once and ``on_text`` each kept text chunk, live."""
         assert self.connection is not None
-        with Activity(self._recorder, "acp_prompt", {
+        with Activity(self._recorder, SeriesJoin("acp_prompt", child_run_id=self._identity["child_run_id"]), {
             **self._identity, "process_activity": self._process_activity.id, "prompt_sequence": sequence,
         }) as activity:
             try:

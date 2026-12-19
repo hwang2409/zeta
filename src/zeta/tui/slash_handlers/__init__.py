@@ -73,7 +73,7 @@ from ..render import render_event
 from .accounts_picker import AccountsPicker
 from .model_picker import ModelPicker
 from .permissions import publish_permissions
-from .telemetry_panel import TelemetryPanelMixin
+from .telemetry_panel import TelemetryPanelMixin, version_notes
 
 
 def _validate_model_name(provider: str, model: str) -> None:
@@ -210,9 +210,19 @@ class SlashHandlerMixin(TelemetryPanelMixin):
         if receiver is None:
             return None
         state = receiver.state if receiver.error is None else f"{receiver.state} ({receiver.error})"
+        version = receiver.version
+        if version is not None and version["state"] != "compatible":
+            theirs, ours = version["receiver_protocol"], version["producer_protocol"]
+            if version["state"] == "replacing":
+                state = f"{receiver.state} (replacing receiver protocol {theirs})"
+            else:
+                state = f"{receiver.state} ({receiver.error}: receiver protocol {theirs}, this build {ours})"
+        notes = version_notes(version)
         lost = (receiver.capture or {}).get("receiver_down_unrecorded_attempts")
         # An upper bound: the receiver that restarted counted what its predecessor left behind.
-        lost_text = f" · up to {lost} captures lost at receiver restart" if lost else ""
+        if lost:
+            notes.append(f"up to {lost} captures lost at receiver restart")
+        lost_text = "".join(f" · {note}" for note in notes)
         if live["last_export_ns"] is None:
             return f"{OTLP_URL} {state}, no export yet{lost_text}"
         age = max(0, (time.time_ns() - live["last_export_ns"]) // 1_000_000_000)
