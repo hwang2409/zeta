@@ -14,7 +14,7 @@ from contextlib import suppress
 from pathlib import Path
 from typing import Any, get_args
 
-from ...computer_paths import DEFAULT_SOCKET_PATH
+from ...config.computer_paths import DEFAULT_SOCKET_PATH
 from .executor import ExecutorFailure, FailureKind, Frame, Point
 
 logger = logging.getLogger(__name__)

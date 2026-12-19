@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from ..computer_paths import DEFAULT_SOCKET_PATH, DEFAULT_STATE_DIR
+from ..config.computer_paths import DEFAULT_SOCKET_PATH, DEFAULT_STATE_DIR
 
 HELPER_BUNDLE_ID = "dev.zeta.computer-helper"
 DEFAULT_SIGNING_IDENTITY = "Zeta Local Code Signing"
