@@ -22,6 +22,7 @@ from tests.support.serve_contract import ServeClient, ServeContract
 from tests.test_server import _connect, _request
 from tests.test_server_projects import _server
 from zeta import storage_format
+from zeta.memory.entry_store import AddOperation, MemoryEntry, MemorySource
 from zeta.memory.entry_views import active_entries
 from zeta.project_errors import ProjectRegistryBusyError
 from zeta.project_inbox import ProjectInbox
@@ -63,7 +64,7 @@ def _registry_write(root: Path, call) -> None:
         registry._storage_lease.close()
 
 
-def _active_kind_entries(root: Path, project_id: str, kind: str) -> dict[str, object]:
+def _active_kind_entries(root: Path, project_id: str, kind: str) -> dict[str, MemoryEntry]:
     registry = ProjectRegistry(root / "home" / "projects")
     try:
         state = registry.memory_transactions.read(project_id).snapshot.state
@@ -263,6 +264,32 @@ async def test_format_two_entry_add_and_update_are_undoable(tmp_path: Path) -> N
 @pytest.mark.asyncio
 async def test_format_two_entry_update_keeps_other_entries_and_is_compare_and_set(tmp_path: Path) -> None:
     _alpha, beta = await _off_loop(_projects, tmp_path, entry_memory=True)
+    source_a = (MemorySource("session-a", 1, 1, ("user",), "2026-10-08T12:00:00Z", 2),)
+    source_b = (MemorySource("session-b", 2, 2, ("user",), "2026-10-08T12:05:00Z", 2),)
+
+    def seed_entries(registry: ProjectRegistry) -> None:
+        digest = registry.memory_transactions.read(beta).snapshot.digest
+        registry._compare_and_swap_entries(
+            beta,
+            expected_digest=digest,
+            operations=(
+                AddOperation("decisions", "initial alpha", source_a),
+                AddOperation("decisions", "keep beta", source_b),
+            ),
+            reconciliation_key=None,
+            automatic=False,
+        )
+
+    await _off_loop(_registry_write, tmp_path, seed_entries)
+    before_entries = await _off_loop(_active_kind_entries, tmp_path, beta, "decisions")
+    by_text = {entry.text: entry for entry in before_entries.values()}
+    assert set(by_text) == {"initial alpha", "keep beta"}
+    before_a, before_b = by_text["initial alpha"], by_text["keep beta"]
+    assert before_a.id != before_b.id
+    assert before_a.kind == before_b.kind == "decisions"
+    assert before_a.sources and before_b.sources
+    assert before_a.sources != before_b.sources
+
     contract = await ServeContract.start(tmp_path, "websocket")
     try:
         controller = await _client(contract, [*FEATURES, "projects-memory-v2", "project_memory_entry_ops_v1"])
@@ -281,26 +308,18 @@ async def test_format_two_entry_update_keeps_other_entries_and_is_compare_and_se
         def decisions_kind(memory: dict) -> dict:
             return {kind["key"]: kind for kind in memory["kinds"]}["decisions"]
 
-        first = await _memory(controller, beta)
-        added_a = await mutate("add-a", first["digest"], {"op": "add", "kind": "decisions", "content": "initial alpha"})
-        assert "result" in added_a, added_a
-        [wire_a] = await version_entries("log-a", added_a["result"]["data"]["version_id"])
+        before_update = await _memory(controller, beta)
+        wire_seeded = {
+            entry["id"]: entry for entry in await version_entries("log-seed", before_update["version_id"])
+        }
+        assert set(wire_seeded) == {before_a.id, before_b.id}
+        wire_a = wire_seeded[before_a.id]
+        assert wire_a["sources"] and wire_seeded[before_b.id]["sources"]
+        assert wire_a["sources"] != wire_seeded[before_b.id]["sources"]
 
-        added_b = await mutate("add-b", added_a["result"]["revision"], {
-            "op": "add", "kind": "decisions", "content": "keep beta",
-        })
-        assert "result" in added_b, added_b
-        [wire_b] = await version_entries("log-b", added_b["result"]["data"]["version_id"])
-        assert wire_a["id"] != wire_b["id"]
-        assert wire_a["kind"] == wire_b["kind"] == "decisions"
-
-        before_entries = await _off_loop(_active_kind_entries, tmp_path, beta, "decisions")
-        assert set(before_entries) == {wire_a["id"], wire_b["id"]}
-        before_a, before_b = before_entries[wire_a["id"]], before_entries[wire_b["id"]]
-
-        before_update_revision = added_b["result"]["revision"]
+        before_update_revision = before_update["digest"]
         updated = await mutate("update-a", before_update_revision, {
-            "op": "update", "target": wire_a["id"], "content": "revised alpha",
+            "op": "update", "target": before_a.id, "content": "revised alpha",
         })
         assert "result" in updated, updated
         after_update = await _memory(controller, beta)
@@ -310,8 +329,8 @@ async def test_format_two_entry_update_keeps_other_entries_and_is_compare_and_se
         }
 
         [wire_a_after] = await version_entries("log-update", updated["result"]["data"]["version_id"])
-        assert wire_a_after["id"] == wire_a["id"]
-        assert wire_a_after["kind"] == wire_a["kind"] == "decisions"
+        assert wire_a_after["id"] == before_a.id
+        assert wire_a_after["kind"] == before_a.kind == "decisions"
         assert wire_a_after["sources"] == wire_a["sources"]
         assert wire_a_after["text"] == "revised alpha"
 
@@ -322,15 +341,15 @@ async def test_format_two_entry_update_keeps_other_entries_and_is_compare_and_se
         assert "keep beta" in decisions["rendered"]
 
         after_entries = await _off_loop(_active_kind_entries, tmp_path, beta, "decisions")
-        assert set(after_entries) == {wire_a["id"], wire_b["id"]}
-        after_a, after_b = after_entries[wire_a["id"]], after_entries[wire_b["id"]]
+        assert set(after_entries) == {before_a.id, before_b.id}
+        after_a, after_b = after_entries[before_a.id], after_entries[before_b.id]
         assert (after_a.id, after_a.kind, after_a.sources, after_a.text) == (
             before_a.id, before_a.kind, before_a.sources, "revised alpha",
         )
         assert after_b == before_b
 
         stale = await mutate("stale-update", before_update_revision, {
-            "op": "update", "target": wire_b["id"], "content": "lost beta",
+            "op": "update", "target": before_b.id, "content": "lost beta",
         })
         assert stale["error"] == STALE, stale
         assert (await _memory(controller, beta))["digest"] == after_update["digest"]
