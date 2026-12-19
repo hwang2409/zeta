@@ -10,15 +10,14 @@ FailureKind = Literal[
     "unsupported",
     "not_allowed",
     "hard_denied",
-    "prompt_visible",
     "killed",
     "locked",
     "secure_input",
     "not_permitted",
     "stale",
-    "focus_changed",
     "bad_request",
     "internal",
+    "aborted",
 ]
 
 Point = tuple[float, float]
@@ -115,7 +114,9 @@ class ComputerExecutor(Protocol):
     async def close(self) -> None: ...
 
 
-def build_executor(name: str | None) -> ComputerExecutor | None:
+def build_executor(
+    name: str | None, *, session_id: str | None = None
+) -> ComputerExecutor | None:
     """Instantiate a configured computer executor by name."""
 
     if name is None:
@@ -124,6 +125,10 @@ def build_executor(name: str | None) -> ComputerExecutor | None:
         from .fake import FakeComputerExecutor
 
         return FakeComputerExecutor()
+    if name == "macos":
+        from .macos import MacOSComputerExecutor
+
+        return MacOSComputerExecutor(session_id=session_id)
     raise ValueError(f"unsupported computer executor: {name!r}")
 
 

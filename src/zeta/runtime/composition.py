@@ -311,7 +311,9 @@ def compose_runtime(
         if max_turns is not None and max_turns > 0:
             loop_kwargs["max_turns"] = max_turns
         composition_notices: list[str] = []
-        computer_executor = build_computer_executor(config.computer_executor)
+        computer_executor = build_computer_executor(
+            config.computer_executor, session_id=metadata.session_id
+        )
         if computer_executor is not None and (
             provider != "claude" or computer_wire(selected_model) is None
         ):
