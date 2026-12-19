@@ -1909,7 +1909,9 @@ Entries of a project with a non-default memory profile (for example
 `messaging`) report `legacy` unless the connection negotiated
 `memory_profile_kinds`; then they report their own kind (`commitments`,
 `people`, `preferences`, `routines`, or `threads`), and the `kind` filter
-accepts those values too. Without the feature such a filter is invalid. Inbox
+accepts those values too. Without the feature such a filter is invalid. A
+whole-kind document written with a memory `set` reports `legacy` in every
+profile. Inbox
 `status` is `new`, `claimed`, or `done`; attention `status` is `open` or `done`.
 The page shape is `{items, next_cursor, as_of_ns}`. `limit` defaults to 50
 (range 1–200). Omit `cursor` or use `null` on the first page. Continue with
