@@ -11,11 +11,14 @@ from types import SimpleNamespace
 
 import pytest
 
+from tests.support.credentials import named_account_credentials
 from tests.support.owned import hang_guard
 from tests.support.processes import SPAWN_DEADLINE_SECONDS, wait_readable
 from zeta import decisions
+from zeta.accounts import AccountId
 from zeta.cli import main as cli
 from zeta.codex import CodexHTTPError
+from zeta.oauth import OAuthTokens
 
 _INPUT = "private input: café\n"
 _INPUT_LIMIT = 10_485_760
@@ -36,10 +39,11 @@ _QUESTIONS = [
 
 @pytest.fixture
 def fake_client(monkeypatch):
-    fake = SimpleNamespace(requests=[], error=None, response=None)
+    fake = SimpleNamespace(requests=[], accounts=[], error=None, response=None)
 
-    async def decide(request):
+    async def decide(request, *, account=None):
         fake.requests.append(request)
+        fake.accounts.append(account)
         if fake.error is not None:
             raise fake.error
         return fake.response
@@ -83,6 +87,34 @@ def test_decisions_prints_typed_answers(from_file, tmp_path, monkeypatch, capsys
     assert decoded == answers
     assert decoded[1]["choice"] is True
     assert out.err == ""
+
+
+def test_decisions_account_flag_selects_named_codex_account(tmp_path, monkeypatch, capsys, fake_client):
+    home = tmp_path / "home"
+    monkeypatch.setenv("ZETA_HOME", str(home))
+    monkeypatch.delenv("ZETA_ACCOUNT_HOME", raising=False)
+    named_account_credentials(home, "codex", "work").save(OAuthTokens("access", "refresh", 9_999_999_999.0))
+    fake_client.response = {"answers": []}
+    question = ["--question", json.dumps(_QUESTIONS[0])]
+
+    def run(*args):
+        monkeypatch.setattr(sys, "stdin", io.StringIO(_INPUT))
+        try:
+            return cli.main(["decisions", *args, *question])
+        except SystemExit as exc:  # argparse rejects an unknown flag by exiting
+            return exc.code
+
+    assert run("--account", "work") == 0, capsys.readouterr().err
+    assert fake_client.accounts == [AccountId("codex", "work")]
+    assert capsys.readouterr() == ("[]\n", "")
+
+    assert run() == 0
+    assert fake_client.accounts[-1] is None, "without --account the library default must stay in effect"
+    capsys.readouterr()
+
+    assert run("--account", "missing") == 1
+    assert capsys.readouterr() == ("", "zeta decisions: account codex:missing does not exist\n")
+    assert len(fake_client.requests) == 2, "an unknown account must fail before any request"
 
 
 @pytest.mark.parametrize("from_file", [True, False], ids=["file", "stdin"])
