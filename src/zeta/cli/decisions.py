@@ -20,6 +20,7 @@ def add_subcommand(commands: argparse._SubParsersAction) -> None:
         epilog=(
             "examples:\n"
             "  zeta decisions --input note.txt --questions questions.json\n"
+            "  zeta decisions --account work --input note.txt --questions questions.json\n"
             "  printf '%s\\n' 'The sky is blue.' | zeta decisions \\\n"
             "    --question '{\"type\":\"predicate\",\"instructions\":\"Is the sky blue?\"}'\n\n"
             "Put each JSON object in a single shell argument. For example:\n"
@@ -29,6 +30,9 @@ def add_subcommand(commands: argparse._SubParsersAction) -> None:
     )
     parser.add_argument(
         "--input", default="-", metavar="FILE", help="UTF-8 text file; - for stdin (default)"
+    )
+    parser.add_argument(
+        "--account", metavar="NAME", help="Codex account name or label (default: the Codex default account)"
     )
     questions = parser.add_mutually_exclusive_group(required=True)
     questions.add_argument("--questions", metavar="FILE", help="UTF-8 JSON file containing a question array")
@@ -49,8 +53,18 @@ def _read_input(stream: TextIO, max_chars: int) -> str | None:
 
 def run(args: argparse.Namespace) -> int:
     try:
+        from ..accounts import AccountError, AccountStore
         from ..codex import CodexBackendError
+        from ..core.session import account_home, env_home
         from ..decisions import MAX_INPUT_TEXT_CHARS, DecisionsRequest, decide
+
+        account = None
+        if args.account is not None:
+            try:
+                account = AccountStore(account_home(env_home())).resolve_reference("codex", args.account)
+            except (AccountError, ValueError) as exc:
+                print(f"zeta decisions: {exc}", file=sys.stderr)
+                return 1
 
         try:
             if args.input == "-":
@@ -79,7 +93,7 @@ def run(args: argparse.Namespace) -> int:
             if text is None:
                 raise ValueError("input text exceeds the character limit")
             request: DecisionsRequest = {"input": text, "questions": questions}
-            response = asyncio.run(decide(request))
+            response = asyncio.run(decide(request, account=account))
         except ValueError:
             print("zeta decisions: invalid input or questions; see zeta decisions --help", file=sys.stderr)
             return 2
