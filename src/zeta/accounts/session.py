@@ -18,12 +18,13 @@ from ..core.session import account_home
 from ..oauth import OAUTH_REFRESH_TIMEOUT_SECONDS
 from ..protocol.types import is_owned_completion_backend
 from .availability import AccountDisplay
-from .exhaustion import classify_subscription_limit, recovery_alternatives
+from .exhaustion import classify_subscription_limit
 from .home import AccountHome
 from .status import (
     AccountStatus,
     account_status,
     pick_child_account,
+    recovery_alternatives,
     spawn_hold_refusal,
 )
 from .store import AccountCredentials, AccountError, AccountId, AccountStore
@@ -876,7 +877,8 @@ class SessionAccountContext:
         return until if until is not None and until > now else None
 
     def clear_limit_hold(self, account: AccountId) -> bool:
-        """The account served a request; return whether it was held."""
+        """The account served a request; return whether it was held. Memory only."""
+        self.store.extra_usage_rejections.clear(account)
         return self._limit_holds.pop(account, None) is not None
 
     @staticmethod
@@ -905,11 +907,8 @@ class SessionAccountContext:
         now = datetime.now(UTC)
         state = limit.usage_state(now)
         assert state.snapshot is not None
+        if limit.extra_usage:
+            self.store.extra_usage_rejections.reject(self.store, account)
         record_usage_snapshot(self.store, account, state.snapshot, now)
-        states = {
-            item: read_usage(self.store, item, now=now)
-            for item in self.store.list()
-            if item.provider == provider
-        }
-        alternatives = recovery_alternatives(account, states, now)
+        alternatives = recovery_alternatives(account, self.store.list_display(), now)
         return limit.recovery_event(frozen=self._frozen, alternatives=alternatives)

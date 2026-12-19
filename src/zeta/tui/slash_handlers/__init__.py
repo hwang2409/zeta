@@ -29,6 +29,7 @@ from ...accounts.login import (
     login_failure_message,
     login_named_account,
     no_accounts_message,
+    same_identity_warning,
 )
 from ...accounts.store import rename_account_command
 from ...config.settings import load_settings
@@ -370,7 +371,9 @@ class SlashHandlerMixin(TelemetryPanelMixin):
             )
         except Exception as exc:
             return login_failure_message(exc)
-        return f"logged in as {requested[1]}:{requested[2].lower()}"
+        account = AccountId(requested[1], requested[2])
+        warning = await asyncio.to_thread(same_identity_warning, context.home, account)
+        return f"logged in as {account}" + (f"\n{warning}" if warning else "")
 
     @property
     def account_switch_pending(self) -> bool:

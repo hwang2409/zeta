@@ -18,9 +18,8 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 from ...accounts.session import SessionAccountContext, account_provider, api_key_mode
-from ...accounts.status import AccountStatus
+from ...accounts.status import AccountStatus, failover_target_blocked
 from ...accounts.store import AccountError
-from ...accounts.usage import read_usage
 from ...core.child_lifecycle import SWITCH_REASONS
 from ...core.store._async_writes import (
     _RecordProviderSwitchCommand,
@@ -259,7 +258,8 @@ class ChildFailover:
             if api_key_mode(provider) or account is None:
                 return None, None, "no_target_account"
             context.store.require_available(account)
-            if read_usage(context.store, account).known_exhausted():
+            # a pick of None keeps the parent pin; that pin can be spent, rejected, or share a spent login
+            if failover_target_blocked(context.store.list_display(), account, datetime.now(UTC)):
                 return None, account, "target_account_held"
         except (AccountError, OSError, ValueError):
             return None, None, "no_target_account"

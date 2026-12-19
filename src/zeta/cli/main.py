@@ -536,10 +536,12 @@ def _login_label(args: argparse.Namespace) -> str:
 
 
 def _handle_login(args: argparse.Namespace) -> int:
-    from ..accounts.login import login_failure_message
+    from ..accounts import AccountId
+    from ..accounts.login import login_failure_message, same_identity_warning
 
     try:
-        handle = _run_login(args.provider, _login_label(args), args.replace)
+        label = _login_label(args)
+        handle = _run_login(args.provider, label, args.replace)
     except KeyboardInterrupt:
         print("login cancelled", file=sys.stderr)
         return 1
@@ -549,6 +551,8 @@ def _handle_login(args: argparse.Namespace) -> int:
         print(login_failure_message(exc), file=sys.stderr)
         return 1
     print(f"logged in as {handle}" if handle else "ok")
+    if (warning := same_identity_warning(env_home(), AccountId(args.provider, label))) is not None:
+        print(warning, file=sys.stderr)
     return 0
 
 

@@ -2786,6 +2786,11 @@ cached limit windows; a known active exhaustion can still show 100 when the
 cache is stale. The server does not refresh usage to produce this row. A count
 of zero means no alternatives are known from the cache, not that the provider
 is exhausted. Rows without a snapshot and terminal rows omit `account_status`.
+This count, `account_limit.alternative`, and automatic child moves and provider
+switches skip an account that the provider rejected for spent extra usage
+until a request on that login succeeds, and an account that signs in to the
+same provider login as a spent or rejected account. The server keeps the
+rejection in memory only, so a restart forgets it.
 
 `accepts_send` is a boolean. It is `true` when `child_run_send` with valid
 `text` from a controller is accepted for this run now, and `false` when it
@@ -3411,7 +3416,11 @@ additive and older clients can ignore the unknown `kind` and continue normally.
 background child waits more than 15 minutes on a provider rate limit or a
 subscription limit; its data has `reason` (`rate_limit` or
 `subscription_limit`), `until` (ISO 8601), `provider`, `account` (string or
-null), and `retry_after` (seconds). The child stays running.
+null), and `retry_after` (seconds). The child stays running. When the provider
+gave no reset time for a subscription limit (an Anthropic extra-usage
+rejection with no overage-reset header), `until` is only the next check time,
+not a reset, and the notice `text` says "no reset time from the provider"
+instead of "resets <time>".
 A subscription hold of a native child also carries `provider_switch`, an object
 with `state` (`moved`, `switched`, or `not_switched`), `reason`, `from_model`,
 `from_account`, `to_model`, `to_account`, and `detail` (string or null, at most
@@ -3918,6 +3927,16 @@ A malformed or unknown account, unsupported provider or unknown param returns
 with `data.code: "state_unavailable"`. An observer receives `-32008` with
 `data.code` and `data.reason` set to `observer_read_only` and
 `data.method: "login_start"` before params are validated.
+
+A `succeeded` login result (from `login_status`, `login_cancel`, or
+`login_start`) can carry an optional `warning` string, for example
+`{"state":"succeeded","warning":"warning: anthropic:work signs in to the same
+provider account as anthropic:default; they share one usage limit, so
+switching between them does not help"}`. It is present only when the signed-in
+account, default or named, uses the same provider login as another account; it
+is absent otherwise. The warning is advisory: the login is saved either way,
+and a failed check omits the field. `login_complete` still returns
+`{"state":"pending"}`; the warning arrives on the `succeeded` result.
 
 When a named subscription account fails authentication, the live `error`
 event adds `params.data.auth_account: {account, label, provider}` for each
@@ -4552,13 +4571,19 @@ credential/account changes. This kind can include these fields:
 | `reason` | string | reason for the hold; `"subscription_limit"` for a subscription limit |
 | `limit` | string | `"rate"` for a provider Retry-After hold, `"subscription"` for a subscription limit |
 | `account` | string | `provider:name` of the limited account; only when `limit` is `"subscription"` |
-| `until` | number, Unix timestamp in seconds | wall-clock time when the provider-requested hold ends, emitted as the numeric epoch value from `time.time()`; for a subscription limit, the provider's reset time |
+| `until` | number, Unix timestamp in seconds | wall-clock time when the provider-requested hold ends, emitted as the numeric epoch value from `time.time()`; for a subscription limit, the provider's reset time, or the next check time when `reset_known` is false |
+| `reset_known` | boolean | only when `limit` is `"subscription"`; false when the provider gave no reset time, so `until` is only the next check time and must not be shown as a reset |
 | `text` | string | human-readable hold status |
 
 A subscription limit (Codex HTTP 429 with `error.type: "usage_limit_reached"`)
 uses the same kind with `limit: "subscription"`. The turn holds until the
 reset time instead of ending, and `text` reads `<account> subscription limit
-until <local reset>; switch account or log in to resume`. A re-login or a user
+until <local reset>; switch account or log in to resume`. An Anthropic
+extra-usage rejection (HTTP 400) with no overage-reset header has no known
+reset: the hold probes again after five minutes, `reset_known` is false, and
+`text` reads `<account> subscription limit with no reset time from the
+provider; checking again at <local time>; switch account or log in to resume
+(<provider hint>)`. `reset_known` is additive. A re-login or a user
 account switch wakes the hold at once and probes again. The runtime never
 switches accounts by itself: an `account_limit` event with the recovery
 suggestion follows the `retry` event, and only the client or user acts on it.
@@ -4743,6 +4768,9 @@ tools, approvals, and background agents with `-32004`.
 Session fallback metadata is storage-only and never appears in wire responses.
 For foreground provider failures, 1.1 error events use `model_access_error` when
 HTTP 400/401/403/404 or a model-access code identifies a rejected completion.
+A `subscription_limit` error (an account out of usage, which can be an HTTP 400)
+is not a model-access failure: it keeps its code and does not restore a pending
+model fallback. `session_history` `failed_turn` rows use the same rule.
 Provider login failures retain `auth_error` so clients can request a new login instead
 of opening model settings. Other access failures use `model_reverted` after restoring
 a pending model fallback. The frontend client offers Open Settings for the model-access
@@ -4898,6 +4926,22 @@ error code and message. Provider status and origin remain internal.
   response. Without `session_history_fidelity`, tool-use arguments keep their
   legacy empty object and tool results keep their legacy projection.
 
+  An assistant row for a failed provider request also has `failed_turn`:
+  `{code, message, provider_error}`. `code` uses the model-access rule above;
+  `message` is at most 1,000 characters. A turn the client stops while an
+  account is held (a `subscription_limit` code, or the provider's code for a
+  long rate-limit hold) keeps one such row per hold episode, not one per probe.
+  Its `message` names the account, the number of held attempts and their UTC
+  time span, how the hold ended (`stopped during the hold` or `account switched
+  during the hold`), and the latest attempt's redacted provider error, with
+  that attempt's request id when the provider sent one. The attempt count
+  includes the attempt whose wait was stopped. The row exists only in history;
+  live clients already received the `retry` hold notice and `account_limit`.
+  When such a row is followed by a `served_turn_end` with reason `user_stop`,
+  the row records the provider failure, and the turn outcome is still the turn
+  end (`last_turn_outcome` reports `user_stop`). An account switch during a
+  hold leaves the row before the reply from the new account.
+
   With `session_history_fidelity`, tool-use `tool_call` adds the stored
   `arguments` and required `arguments_truncated` boolean. Each string leaf is
   limited to 8,000 UTF-8 bytes. Tool results add retained `structured_content`
@@ -4960,7 +5004,12 @@ error code and message. Provider status and origin remain internal.
   `windows` fields documented in `accounts.md`, plus `model_windows`: per-model
   weekly windows (`seven_day_opus`, `seven_day_sonnet`) with the same window
   fields, or `[]` when the provider reports none. A spent `model_windows` entry
-  does not mark the account exhausted. This request is lock-free and
+  does not mark the account exhausted. A window can also carry
+  `reset_known: false` (never `true`; absent means the reset is the
+  provider's): the provider rejected the account with no reset time (an
+  Anthropic extra-usage rejection with no overage-reset header), so
+  `resets_at` is only the next check time and clients must not present it as
+  a reset. The field is additive and optional. This request is lock-free and
   never calls a provider endpoint.
 - `account_logout`: takes `session_id` and `account` (`provider:name`) and
   requires an idle session. It removes only Zeta's local credentials and catalog
@@ -4984,8 +5033,14 @@ error code and message. Provider status and origin remain internal.
   boundary. Its response contains the selected `account` and `replay: false`.
   The client uses this after an `account_limit` event; Zeta never retries the
   failed request. `account_limit.data` contains `account`, UTC `resets_at`,
-  absolute local `reset_local`, `window_minutes`, `action` (`switch`,
-  `accounts`, or `none`), and an optional single `alternative`.
+  absolute local `reset_local`, `window_minutes`, `reset_known` (boolean),
+  `action` (`switch`, `accounts`, or `none`), an optional single
+  `alternative`, and `detail` (string) only when the provider gave a recovery
+  hint: its own text on one printable line, at most 300 characters. When
+  `reset_known` is false the provider gave no reset time, and `resets_at` and
+  `reset_local` carry the next check time instead; clients must not present
+  them as a reset then. `reset_known` and `detail` are additive: older clients
+  still receive both reset strings and can ignore the new fields.
 - `set_settings`: takes `model` from that catalog and `approval_mode` (`ask`,
   `allow`, or `deny`). Both persist atomically in session metadata and apply to
   future completions. Explicit approval tool rules retain precedence. Invalid

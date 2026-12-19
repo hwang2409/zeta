@@ -817,6 +817,44 @@ async def test_serve_login_clears_the_accounts_old_auth_error(tmp_path, monkeypa
         await close_serve(server, writer)
 
 
+@pytest.mark.parametrize("same", [True, False])
+async def test_serve_login_warns_when_the_account_is_another_name_for_one_login(tmp_path, monkeypatch, same):
+    from tests.support.credentials import named_account_credentials
+    email, workspace = "same.person@example.test", "Same Org"
+    captured = {}
+    def build(state, challenge, redirect):
+        captured.update(state=state, redirect=redirect)
+        return "https://authorize.invalid/?" + urlencode({"state": state})
+    async def exchange(client, code, state, verifier, redirect):
+        return OAuthTokens("new", "new-refresh", 4_000_000_000, email if same else "other@example.test", workspace)
+    monkeypatch.setattr(providers, "build_anthropic_authorization_url", build)
+    monkeypatch.setattr(providers, "exchange_anthropic_authorization_code", exchange)
+    server, reader, writer, _ = await connect(tmp_path, features=["account_list_idle_v1"])
+    try:
+        await asyncio.to_thread(
+            named_account_credentials(server.home, "anthropic").save,
+            OAuthTokens("old", "old-refresh", 4_000_000_000, email, workspace),
+        )
+        await asyncio.to_thread(
+            named_account_credentials(server.home, "anthropic", "work").save, _TOKENS,
+        )
+        result = (await rpc(reader, writer, "login_start", provider="claude", account="anthropic:work"))["result"]
+        assert result["state"] == "pending"
+        assert await callback(captured["redirect"], {"code": "code", "state": captured["state"]}) == 200
+        await await_or_fail(next(iter(server.connections.clients())).logins.tasks["claude"], what="claude login task")
+        status = (await rpc(reader, writer, "login_status", provider="claude"))["result"]
+        expected = {"state": "succeeded"}
+        if same:
+            expected["warning"] = (
+                "warning: anthropic:work signs in to the same provider account as "
+                "anthropic:default; they share one usage limit, so switching between them "
+                "does not help"
+            )
+        assert status == expected
+    finally:
+        await close_serve(server, writer)
+
+
 SUBMIT = "login_callback_submit_v1"
 _TOKENS = OAuthTokens("access", "refresh", 4_000_000_000)
 
