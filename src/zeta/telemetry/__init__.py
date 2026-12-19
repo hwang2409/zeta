@@ -44,6 +44,8 @@ class ReceiverState:
     health: dict[str, Any] | None = None
     storage: dict[str, Any] | None = None
     capture: dict[str, Any] | None = None
+    # The capture protocol check (``receiver.process.receiver_version``); None before the first health check.
+    version: dict[str, Any] | None = None
 
 
 class TelemetryError(RuntimeError):

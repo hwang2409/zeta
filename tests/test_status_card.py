@@ -1,5 +1,6 @@
 import asyncio
 import contextlib
+import sys
 import time
 from io import StringIO
 
@@ -560,6 +561,65 @@ async def test_status_card_renders_the_receiver_line(tmp_path, lost, suffix) -> 
         card = " ".join(row.strip(" │") for row in rows[receiver_rows[0]:])
         assert ("captures lost" in card) == bool(suffix), rows
         assert " ".join(suffix.split()) in " ".join(card.split()), rows
+    finally:
+        await app.close()
+
+
+def _version(state: str, action: str | None, *, relaunched: bool = False, stale: int = 0) -> dict:
+    return {
+        "state": state, "producer_protocol": 1, "receiver_protocol": 0 if action == "stop_receiver" else 2,
+        "action": action, "relaunched": relaunched,
+        "stale_producers": [
+            {"pid": 4000 + index, "kind": "subscription_proxy", "producer_protocol": 0, "first_seen_ns": index,
+             "unsent": 3}
+            for index in range(stale)
+        ],
+        "stale_producers_omitted": 0,
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("receiver", "expected"), [
+    (ReceiverState("error", "receiver_version_mismatch", version=_version("receiver_version_mismatch", "stop_receiver")),
+     ("error (receiver_version_mismatch: receiver protocol 0, this build 1), last export ok",
+      "· captures are not recorded; stop `zeta otel receiver` and a zeta session restarts it from the installed build")),
+    (ReceiverState("error", "receiver_version_mismatch", version=_version("receiver_version_mismatch", "wait_idle")),
+     ("· captures are not recorded; replaces it when older sessions are idle",)),
+    (ReceiverState("error", "receiver_version_mismatch", version=_version("receiver_version_mismatch", "restart_session")),
+     ("· captures from this session are not recorded; restart this session",)),
+    (ReceiverState("error", "receiver_version_mismatch",
+                   version=_version("receiver_version_mismatch", "restart_session", relaunched=True)),
+     (f"· the receiver this process launched ({sys.executable}) still speaks protocol 2; restart this session",)),
+    (ReceiverState("starting", version=_version("replacing", None)), ("starting (replacing receiver protocol 2), last export",)),
+    (ReceiverState("ready", version=_version("compatible", None, stale=1)),
+     ("ready, last export ok", "· at least 3 captures not recorded by subscription_proxy pid 4000 (protocol 0); restart it")),
+])
+async def test_status_card_renders_the_receiver_version(tmp_path, receiver, expected) -> None:
+    exported = TelemetryStatus(True, "healthy", None, time.time_ns() - 5 * 10**9)
+    store = ConversationStore(tmp_path / "sessions")
+    app = TUIApp(
+        AgentLoop(FakeBackend([]), store, skill_catalog=SkillCatalog.empty()),
+        provider="codex",
+        model="offline",
+        console=Console(file=StringIO(), force_terminal=True),
+        telemetry=Telemetry(_StatusOnlyTelemetry(exported), _FixedReceiver(receiver)),
+        otel_endpoint="http://127.0.0.1:4323/v1/traces",
+    )
+    try:
+        session = app._make_session()
+        app._active_session = session
+        app._install_full_screen_layout(session)
+        app.open_status_card(app.slash_status())
+
+        screen = await _render_status(session, 160, 40)
+        rows = [
+            "".join(screen.data_buffer[y][x].char for x in range(160)) for y in range(40)
+        ]
+        start = next(index for index, row in enumerate(rows) if "otel receiver:" in row)
+        # The card wraps a long value (and the interpreter path) anywhere: compare without whitespace.
+        card = "".join("".join(row.strip(" │") for row in rows[start:]).split())
+        for fragment in expected:
+            assert "".join(fragment.split()) in card, rows
     finally:
         await app.close()
 

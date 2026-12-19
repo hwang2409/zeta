@@ -36,6 +36,7 @@ from ..project_registry import Project, ProjectRegistry, ProjectRegistryError
 from .protocol import ErrorDescriptor, ProtocolError, resource_error
 
 if TYPE_CHECKING:
+    from ..core.session import SessionManager
     from ..core.session_metadata import SessionMetadata
     from .runtime import ServerRuntime
     from .server import ZetaServer
@@ -261,8 +262,20 @@ async def require_stored_visible(
     bytes are corrupt passes (its project cannot be known); one that fails validation but
     still holds a cwd or a registered project_id is checked by them, and a missing meta.json,
     an unreadable directory, or a newer metadata version is refused."""
-    scope = read_scope(runtime)
-    manager = runtime.manager
+    await _require_stored(read_scope(runtime), runtime.manager, session_id, resident=resident, corrupt_ok=corrupt_ok)
+
+
+async def require_session_visible(server: ZetaServer, session_id: str) -> None:
+    """The same check for a sessionless read by id (telemetry evidence): serve's launch scope and
+    manager. The resident exemption is decided here, per request: a session attached to, or parked
+    in, this serve is visible."""
+    resident = server.controllers.resident(session_id) is not None
+    await _require_stored(server.read_scope(), server.manager, session_id, resident=resident, corrupt_ok=False)
+
+
+async def _require_stored(
+    scope: ReadScope, manager: SessionManager, session_id: str, *, resident: bool, corrupt_ok: bool,
+) -> None:
     try:
         metadata = await asyncio.to_thread(manager.read_metadata, session_id)
     except SessionNotFoundError as exc:

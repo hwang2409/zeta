@@ -32,6 +32,7 @@ from zeta.telemetry.receiver import _capture_ipc, _capture_worker
 from zeta.telemetry.receiver.capture import CaptureServer
 from zeta.telemetry.receiver.paths import database_path
 from zeta.telemetry.receiver.store import Writer
+from zeta.telemetry.spool import CAPTURE_SOCKET_NAME
 
 
 @pytest.mark.platform
@@ -141,7 +142,7 @@ raise SystemExit(process.run_receiver(home))
     # A short real home works with both Linux and macOS sockaddr_un limits.
     with TemporaryDirectory(prefix="zcap-", dir="/tmp") as home_name:
         home = Path(home_name)
-        path = home / "telemetry" / "capture-v2.sock"
+        path = home / "telemetry" / CAPTURE_SOCKET_NAME
         (home / "settings.toml").write_text('[otel]\nendpoint = "http://127.0.0.1:4323/v1/traces"\n')
         root = home / "sessions" / "session"
         root.mkdir(parents=True)

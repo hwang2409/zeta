@@ -617,6 +617,8 @@ ordinary request on the same connection runs (see "ordering and lifecycle rules"
 | `process_status` | `1.0` | `process_status_v1` | `read` | no |
 | `login_complete` | `1.1` | `login_callback_submit_v1` | `controller_write` | no |
 | `notification_context_register` | `1.2` | `notification_context_v1` | `session_mutation` | no |
+| `telemetry_operation_evidence` | `1.0` | `telemetry_content_v1` | `read` | no |
+| `telemetry_content` | `1.0` | `telemetry_content_v1` | `read` | no |
 <!-- /generated:methods -->
 
 ## common JSON-RPC shapes
@@ -1435,16 +1437,37 @@ integer Unix nanoseconds; ids are lowercase hex strings; absent values are
 `telemetry_status` takes `{}` and returns:
 
 ```json
-{"enabled":true,"receiver":"ready","endpoint":"builtin","last_export":null,"last_export_ns":null,"raw_days":14,"rollup_days":90,"max_bytes":1073741824,"used_bytes":0,"oldest_raw_ns":null,"oldest_rollup_ns":null,"over_cap":false,"volume_7d":null,"health":{"receiver":null,"exporter":null,"storage":null,"capture":null}}
+{"enabled":true,"receiver":"ready","receiver_version":null,"endpoint":"builtin","last_export":null,"last_export_ns":null,"raw_days":14,"rollup_days":90,"max_bytes":1073741824,"used_bytes":0,"oldest_raw_ns":null,"oldest_rollup_ns":null,"over_cap":false,"volume_7d":null,"health":{"receiver":null,"exporter":null,"storage":null,"capture":null}}
 ```
 
-- `enabled`: `[otel].endpoint` is configured and the database exists.
+- `enabled`: `[otel].endpoint` is configured and the database exists. It is
+  also `false`, with no stored part (`oldest_raw_ns` and `oldest_rollup_ns`
+  `null`), while `receiver_version.state` is not `compatible` and the database
+  schema differs from the one this zeta reads: the receiver of the other
+  protocol owns that database, and `receiver_version.action` says what fixes it.
 - `receiver`: when this serve process uses the built-in endpoint, its
   supervisor's latest state: `starting` while it launches a receiver, `ready`
   when the receiver on `127.0.0.1:4323` reports this home's id, `stopped`
   between failed launches, `error` after five failed launches in a row or
-  while another zeta home's receiver holds the port.
+  while another zeta home's receiver holds the port, or `error` while the
+  receiver's capture protocol differs from this build's (see `receiver_version`).
   Otherwise `ready` when that receiver reports this home's id, else `stopped`.
+- `receiver_version`: `null` until a receiver of this home answered, else
+  `{state, producer_protocol, receiver_protocol, action, relaunched,
+  stale_producers, stale_producers_omitted}`. `state` is `compatible`,
+  `replacing` (this process asked an older, idle, auto-started receiver to exit
+  and starts its own; `receiver` is `starting`), or `receiver_version_mismatch`
+  (`receiver` is `error`; captures of this build are not recorded). `action`
+  says what fixes a mismatch: `wait_idle` (it replaces the receiver when older
+  producers are idle), `stop_receiver` (stop the receiver; a session restarts it
+  from the installed build), or `restart_session` (this session is older than
+  the receiver; `relaunched` is true when this process already replaced the
+  receiver once). `stale_producers` lists, oldest first, at most 16 running
+  processes of this home without a supervisor (`kind` is `zeta`,
+  `subscription_proxy`, `subscription_proxy_codex`, or `session_sync`) whose
+  captures this receiver does not record: `{pid, kind, producer_protocol,
+  first_seen_ns, unsent}`, where `unsent` is a lower bound;
+  `stale_producers_omitted` counts the rest.
 - `endpoint`: `builtin` for exactly `http://127.0.0.1:4323/v1/traces`,
   `external` for another configured endpoint, or `null`.
 - `last_export`: `ok` or `error` for this serve process's latest export
@@ -1675,7 +1698,9 @@ Errors:
   `{"code":-32005,"message":"state unavailable","data":{"code":"telemetry_off","retryable":true}}`
 - a database file whose `user_version` or `viewer_meta.schema_version` is not
   5, the one this zeta reads (including a schema-1, schema-2, schema-3, or schema-4 file
-  the receiver has not migrated yet, or a missing `viewer_meta` table), any method:
+  the receiver has not migrated yet, or a missing `viewer_meta` table), any method
+  (`telemetry_status` and `telemetry_overview` answer instead while
+  `receiver_version.state` is not `compatible`; see `enabled`):
   `{"code":-32000,"message":"telemetry schema is unsupported","data":{"code":"telemetry_schema_mismatch"}}`
 - one span alone larger than the frame: `{"code":-32007,"message":"result exceeds frame limit","data":{"code":"result_too_large"}}`
 
@@ -1729,7 +1754,7 @@ Params: `{"start_ns":null,"end_ns":null,"bucket":"hour","limit":200,"cursor":nul
 `bucket` is `hour` or `day`; `limit` is 1 to 200. Result:
 
 ```json
-{"status":{"enabled":true,"receiver":"ready","endpoint":"builtin","last_export":null,"last_export_ns":null,"raw_days":14,"rollup_days":90,"max_bytes":1073741824,"used_bytes":0,"oldest_raw_ns":null,"oldest_rollup_ns":null,"over_cap":false},"totals":{"start_ns":0,"end_ns":0,"sessions":0,"traces":0,"spans":0,"errors":0,"model_calls":0,"tool_calls":0,"input_tokens":0,"output_tokens":0,"total_tokens":0,"duration_ns":0},"series":[{"start_ns":0,"end_ns":0,"sessions":0,"traces":0,"spans":0,"errors":0,"model_calls":0,"tool_calls":0,"input_tokens":0,"output_tokens":0,"total_tokens":0,"duration_ns":0}],"active_models":0,"active_tools":0,"next_cursor":null}
+{"status":{"enabled":true,"receiver":"ready","receiver_version":null,"endpoint":"builtin","last_export":null,"last_export_ns":null,"raw_days":14,"rollup_days":90,"max_bytes":1073741824,"used_bytes":0,"oldest_raw_ns":null,"oldest_rollup_ns":null,"over_cap":false},"totals":{"start_ns":0,"end_ns":0,"sessions":0,"traces":0,"spans":0,"errors":0,"model_calls":0,"tool_calls":0,"input_tokens":0,"output_tokens":0,"total_tokens":0,"duration_ns":0},"series":[{"start_ns":0,"end_ns":0,"sessions":0,"traces":0,"spans":0,"errors":0,"model_calls":0,"tool_calls":0,"input_tokens":0,"output_tokens":0,"total_tokens":0,"duration_ns":0}],"active_models":0,"active_tools":0,"next_cursor":null}
 ```
 
 `status` is `telemetry_status`. `totals` is one point for the whole range
@@ -1737,6 +1762,8 @@ Params: `{"start_ns":null,"end_ns":null,"bucket":"hour","limit":200,"cursor":nul
 buckets ordered by `start_ns`; every page repeats `status`, `totals`, and the
 counts. At most 2,208 points come back over all pages. `active_models` and
 `active_tools` count distinct model and tool keys with calls in the range.
+When `status` has no stored part because of a receiver version mismatch (see
+`enabled`), `totals` and the counts are 0 and `series` is empty.
 
 #### `telemetry_models` and `telemetry_tools`
 
@@ -1850,6 +1877,152 @@ Read-only scalar operation detail for one current root session owner. Params sel
 ```
 
 `owner_state` is `"live"` or `"deleted"`. An absent or replaced session owner returns a successful page with `owner_state: "deleted"`, `as_of_sequence: null`, `items: []`, and `next_cursor: null`. A missing direct `operation_id` under a live owner returns `telemetry_operation_not_found`. `fact_completeness` is `"open"`, `"complete"`, `"telemetry_loss"`, or `"process_loss"`. Cursors bind to `session_id`, filter, snapshot ceiling (`as_of_sequence`), and owner identity; reusing a cursor across filters or after owner replacement returns `invalid_params`. Only scalar metadata facts are returned.
+
+### telemetry evidence (`telemetry_content_v1` feature)
+
+`telemetry_content_v1` requires `telemetry_read_v1`. Negotiate both in a
+protocol 1.2 `hello`. Without it, `telemetry_operation_evidence` and
+`telemetry_content` return `-32601`. Both methods have the same read rules as
+the `telemetry_read_v1` methods: no session, no lock, no events, and one
+read-only snapshot in the read executor. `telemetry_operation_evidence` lists
+the stored evidence of one operation and its capture state; its values are ids,
+states, counts, and timestamps. `telemetry_content` returns one bounded slice of
+one listed series. No value of either method is a content digest or a content
+address.
+
+#### `telemetry_operation_evidence`
+
+Params (unknown fields are rejected; `cursor` must be a non-null string when
+present; `limit` is an integer 1 to 100, default 50):
+
+```json
+{"session_id":"0123456789abcdef0123456789abcdef","operation_id":"11111111111111111111111111111111","limit":50}
+```
+
+Result:
+
+```json
+{"schema":"telemetry_operation_evidence.v1","session_id":"0123456789abcdef0123456789abcdef","owner_state":"live","operation_id":"11111111111111111111111111111111","operation_kind":"tool","join_coverage":"linked","reclaim_may_affect":false,"primary":[{"relation":"activity","series_id":"22222222222222222222222222222222","child_run_id":null,"state":"receipt_only","terminal":"success","reason":"output_active_limit","units":0,"opened_ns":1734400000000000000,"reclaim_may_affect":false}],"items":[],"next_cursor":null}
+```
+
+Relations, each joined by an exact producer id (a tool call id is never a
+join key):
+
+- `provider_attempt` operations: `request` (the redacted request body) and
+  `output` (the output series; not for websearch attempts), both by the
+  operation's `attempt` link.
+- `tool` operations: `activity` (the native tool activity) by the `activity`
+  link, and `effect` series of that activity.
+- `child` operations: `child_process` and `child_prompt` (the ACP child's
+  series) of the run in the `child` link. Every child operation of one run
+  lists the same series.
+
+`primary` holds the direct relations (`request`, `output`, `activity`) on
+every page. `items` is a keyset page of the indexed relations (`effect`,
+`child_process`, `child_prompt`), ordered by `opened_ns` then `series_id`,
+and lists stored rows only. `units` is the number of stored content units
+(request: 1 when stored; series: the stored batch count). `opened_ns` is when
+the receiver stored the series' first unit (`null` when no row exists).
+
+`state` is a read-time state:
+
+- `pending`: no row yet, and capture may still arrive. This is not loss.
+- `missing`: no row, and the producer has had time to send it, or a reclaim
+  may have removed it.
+- `kind_conflict`: the stored row has a series kind that does not belong to
+  the relation.
+- `open`: the series has no terminal yet.
+- `process_lost`: the producer process died during the series.
+- `receipt_only`: the series ended with no stored unit; `reason` says why.
+- `incomplete`: some units are stored; `reason` says why the rest are not.
+  For `request`, the capture was refused and `reason` is its status.
+- `complete`: every unit is stored.
+- `reclaimed` (`request` only): the request was stored, then the soft cap
+  reclaimed it.
+
+An operation is settled when its producer is dead (`process_loss`), 60
+seconds after its terminal, or, for a `telemetry_loss` operation with no
+terminal, 60 seconds after its last stored fact. Before that, a relation with
+no row is `pending`. A `missing` relation can, rarely, become present on a
+later read when a late frame commits (a long request-transform backlog, or
+frames still queued in the producer). A present row becomes absent only
+through reclaim or deletion.
+
+`reclaim_may_affect` (per item, and on the page) is `true` when the soft cap
+reclaimed content that may include the series. The reclaim floor is compared
+with the relation's start minus a 60-second margin. For `child_*`, the start
+is that of the run's accepted spawn operation. A run with no such operation
+(for example a child started through `child_run_spawn`) has an unknown start,
+so the flag is `true` after any reclaim. A reclaimed series is absent from
+`items`, so a `true` page flag can be the only sign of it. The rule assumes the
+host clock does not step back by more than the margin. A relation with no row
+and `reclaim_may_affect: true` is `missing`, never `pending`.
+
+`join_coverage` is `before_join_identity` for an operation recorded before
+the database stored join identities; only `request` and `output` are listed
+for it.
+
+The session must be visible to the connection, with the same rule as `resume`.
+It is in the connection's read scope, or it is resident in this serve
+(attached, or parked in its reconnect grace). Precedence: params
+(`invalid_params`), visibility (`session_not_found`, `session_out_of_scope`,
+`state_unavailable`), database (`telemetry_off`,
+`telemetry_schema_mismatch`), owner, operation
+(`telemetry_operation_not_found`), page, and frame (`result_too_large`). A
+session deleted before the request returns `session_not_found`. A successful
+page with `owner_state: "deleted"` (and no evidence) is returned only when the
+session is deleted or replaced between the visibility check and the read.
+Cursors bind to the session, the operation, and the owner identity. After
+owner replacement, a cursor returns `invalid_params`.
+
+#### `telemetry_content`
+
+Params (`unit`, `offset`, and `limit` are optional; defaults `0`, `0`, and
+`65536`; `limit` is `1024` to `262144` bytes):
+
+```json
+{"session_id":"0123456789abcdef0123456789abcdef","operation_id":"11111111111111111111111111111111","relation":"activity","series_id":"22222222222222222222222222222222","unit":0,"offset":0,"limit":65536}
+```
+
+Result:
+
+```json
+{"schema":"telemetry_content.v1","session_id":"0123456789abcdef0123456789abcdef","owner_state":"live","operation_id":"11111111111111111111111111111111","relation":"activity","series_id":"22222222222222222222222222222222","unit":0,"units":1,"state":"available","representation":"canonical_v2","total_bytes":36,"offset":0,"text":"[\"a\",[[\"o\",[[0,\"value\",\"opened\"]]]]]","next_offset":null}
+```
+
+A content reference is the tuple `(session_id, operation_id, relation,
+series_id, unit)`, taken from a `telemetry_operation_evidence` item with
+`units > 0`. There is no token: each read derives the series again from the
+operation's stored links, the same way the evidence listing does, so a client
+can read only a series that the listing of that operation shows. A unit is the
+request body (`request`, one unit) or one stored batch of a series (`unit` is
+`0` to `units - 1`).
+
+`text` is the exact stored canonical text, already redacted: UTF-8 JSON in
+which an object is `["o",[[index,key,value],...]]` and an array is
+`["a",[...]]`. There is no unredacted form. `offset` and `next_offset` count
+bytes of the canonical UTF-8. A slice ends on a character boundary at most
+`limit` bytes after `offset`; `next_offset` is where the next slice starts,
+or `null` at the end of the unit. An `offset` inside a character or past the
+end returns `invalid_params`. The server checks the whole unit's integrity on
+every read, before it returns a slice.
+
+`state` is `available` (with `text`), `missing` (the stored unit is gone, for
+example reclaimed after the listing), `corrupt` (the stored unit fails its
+integrity check), or `deleted`. `text`, `representation`, and `next_offset`
+are `null` unless `state` is `available`; `total_bytes` is also `null` when the
+unit is `missing`.
+
+Precedence is the same as for `telemetry_operation_evidence`: params,
+visibility, database, owner, then the content reference, then the frame. Every
+refusal of the reference returns one error, `telemetry_evidence_not_found`
+with `data` `{operation_id, relation, series_id}`: an absent operation, a
+series the operation's listing does not show (another operation's, another
+owner's, or a different relation), a series with no stored unit or a
+`kind_conflict`, and `unit >= units`. A session deleted before the request
+returns `session_not_found`; a deletion between the visibility check and the
+end of the read returns `owner_state: "deleted"` and `state: "deleted"` with
+no text.
 
 ### state catalog (`state_read_v1` feature)
 
@@ -2877,12 +3050,12 @@ first. `state` uses the same values as the top-level `state`, and
 is not listed. Without the feature, the key is omitted.
 
 With `telemetry_read_v1`, the result also has `telemetry`:
-`{"receiver": "ready" | "starting" | "stopped" | "error" | null, "last_export": "ok" | "error" | null, "last_export_ns": integer | null, "health": TelemetryHealth}`.
+`{"receiver": "ready" | "starting" | "stopped" | "error" | null, "receiver_version": object | null, "last_export": "ok" | "error" | null, "last_export_ns": integer | null, "health": TelemetryHealth}`.
 `receiver` is this serve process's latest view of the built-in receiver, or
 `null` when its `[otel].endpoint` is not the built-in one. `last_export` is the
 result of this process's latest export batch and `last_export_ns` when it
-finished; both are `null` before the first batch. `health` has the shape
-described under `telemetry_status`, but carries cached values only. `status`
+finished; both are `null` before the first batch. `receiver_version` and
+`health` have the shapes described under `telemetry_status`, but hold cached values only. `status`
 never reads the receiver or disk for telemetry; `telemetry_status` may also
 measure local storage and check an unsupervised receiver off-loop. Without the feature, the key is
 omitted.
@@ -4290,6 +4463,7 @@ Error descriptors are:
 | `stale_state_snapshot` | `-32009` | `stale_state_snapshot` | the stored state changed during the read |
 | `trace_not_found` | `-32602` | `trace_not_found` | the requested trace does not exist |
 | `telemetry_operation_not_found` | `-32602` | `telemetry_operation_not_found` | the requested operation does not exist for the live session owner |
+| `telemetry_evidence_not_found` | `-32602` | `telemetry_evidence_not_found` | the requested content is not readable evidence of the operation |
 | `telemetry_off` | `-32005` | `telemetry_off` | no telemetry database exists |
 | `telemetry_schema_mismatch` | `-32000` | `telemetry_schema_mismatch` | the telemetry database schema is not the one this zeta reads |
 | `result_too_large` | `-32007` | `result_too_large` | not even one item fits one frame |
@@ -5252,6 +5426,7 @@ negotiate a feature sees the behavior from before the feature existed.
 | `shared_session_interaction` | `multi_controller`, `session_replay_seq` | none | enables exact-id [shared session interaction](#shared_session_interaction) through `session_interaction_join` |
 | `process_status_v1` | none | none | enables the independent live `process_status` snapshot |
 | `login_callback_submit_v1` | none | none | enables the [login callback submission](#login-callback-submission-login_callback_submit_v1-feature) resource family |
+| `telemetry_content_v1` | `telemetry_read_v1` | none | enables the read-only `telemetry_operation_evidence` method (the stored request, output, native activity, effect, and ACP child series of one operation, with capture state and loss) and the `telemetry_content` method (bounded, verified slices of their redacted canonical content) |
 | `multi_controller` | none | none | enables up to sixteen controllers, sessionless ones included, with exclusive ownership of attached and parked sessions, connection-local parking, and exact-id reclaim of independent per-session reconnect grace; see [`multi_controller`](#multi_controller) for limits and refusals |
 | `session_in_scope` | none | none | `list_sessions` rows and `state_sessions` items add `in_scope` (`true`, `false`, or `null` when unknown): whether the [session visibility](#session-visibility) rule lets this connection read the session; rows are never hidden |
 <!-- /generated:features -->

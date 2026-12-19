@@ -126,6 +126,19 @@ def status(home: Path, endpoint: str | None, live: Mapping[str, Any]) -> dict[st
         return _snapshot(home, lambda connection: _status(home, endpoint, live, connection))
     except Unavailable:
         return _status(home, endpoint, live, None)
+    except SchemaMismatch:
+        if not _version_differs(live):
+            raise
+        return _status(home, endpoint, live, None)
+
+
+def _version_differs(live: Mapping[str, Any]) -> bool:
+    """A receiver of another capture protocol owns the database, so its schema can differ from this build's.
+
+    The status then carries the live fields and ``receiver_version`` (which says what fixes it), and no stored part.
+    """
+    version = live["receiver_version"]
+    return version is not None and version["state"] != "compatible"
 
 
 def sessions(home: Path, params: dict[str, Any], fits: Fits) -> dict[str, Any]:
@@ -237,7 +250,15 @@ def overview(home: Path, params: dict[str, Any], fits: Fits, endpoint: str | Non
             },
         )
 
-    return _snapshot(home, read)
+    try:
+        return _snapshot(home, read)
+    except SchemaMismatch:
+        if not _version_differs(live):
+            raise
+        return {
+            "status": _status(home, endpoint, live, None), "totals": _point(None, begin, end), "series": [],
+            "active_models": 0, "active_tools": 0, "next_cursor": None,
+        }
 
 
 def models(home: Path, params: dict[str, Any], fits: Fits) -> dict[str, Any]:
@@ -577,7 +598,7 @@ def with_receiver_health(home: Path, live: Mapping[str, Any]) -> Mapping[str, An
     receiver = home_health(home)
     if receiver is None:
         return {**live, "receiver": "stopped"}
-    return {**live, "receiver": receiver.state, "health": {
+    return {**live, "receiver": receiver.state, "receiver_version": receiver.version, "health": {
         **live["health"], "receiver": receiver.health, "storage": receiver.storage, "capture": receiver.capture,
     }}
 
@@ -671,6 +692,7 @@ def _status(home: Path, endpoint: str | None, live: Mapping[str, Any], connectio
     return {
         "enabled": connection is not None and endpoint is not None,
         "receiver": live["receiver"],
+        "receiver_version": live["receiver_version"],
         "endpoint": None if endpoint is None else "builtin" if endpoint == OTLP_URL else "external",
         "last_export": live["last_export"],
         "last_export_ns": live["last_export_ns"],

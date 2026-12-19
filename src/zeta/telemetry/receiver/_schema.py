@@ -225,6 +225,30 @@ V11_SCHEMA = (
 ) STRICT""",
 )
 
+_SERIES_KINDS_SQL = "'provider_attempt','native_tool','effect','acp_process','acp_prompt'"
+
+# Join projection of each output series (written only from the producer-validated
+# series header) and the viewer's coverage and reclaim floors.
+V12_SCHEMA = (
+    f"""ALTER TABLE output_attempts ADD COLUMN series_kind TEXT
+  CHECK (series_kind IS NULL OR series_kind IN ({_SERIES_KINDS_SQL}))""",
+    "ALTER TABLE output_attempts ADD COLUMN child_run_id TEXT",
+    """ALTER TABLE output_attempts ADD COLUMN tool_activity_id TEXT
+  CHECK ((series_kind IS NULL AND child_run_id IS NULL AND tool_activity_id IS NULL)
+      OR (series_kind IS NOT NULL
+          AND (series_kind IN ('acp_process','acp_prompt')) = (child_run_id IS NOT NULL)
+          AND (series_kind = 'effect') = (tool_activity_id IS NOT NULL)))""",
+    """CREATE INDEX output_child_run ON output_attempts
+  (source_session_id, source_incarnation_id, child_run_id) WHERE child_run_id IS NOT NULL""",
+    """CREATE INDEX output_tool_activity ON output_attempts
+  (source_session_id, source_incarnation_id, tool_activity_id) WHERE tool_activity_id IS NOT NULL""",
+    """ALTER TABLE viewer_meta ADD COLUMN join_identity_since_sequence INTEGER NOT NULL DEFAULT 0
+  CHECK (join_identity_since_sequence >= 0)""",
+    "UPDATE viewer_meta SET join_identity_since_sequence = committed_sequence",
+    """ALTER TABLE viewer_meta ADD COLUMN content_reclaimed_through_ns INTEGER NOT NULL DEFAULT 0
+  CHECK (content_reclaimed_through_ns >= 0)""",
+)
+
 
 def _set_v3_tables(connection: sqlite3.Connection) -> None:
     for statement in V3_SCHEMA:

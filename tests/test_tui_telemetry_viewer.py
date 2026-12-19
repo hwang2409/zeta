@@ -8,6 +8,7 @@ import shutil
 import sqlite3
 import threading
 from contextlib import closing
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -29,7 +30,7 @@ from zeta.runtime.loop import AgentLoop
 from zeta.session_incarnation import create_incarnation, current_owner
 from zeta.skills import SkillCatalog
 from zeta.storage_format import advance
-from zeta.telemetry import facts
+from zeta.telemetry import ReceiverState, Telemetry, facts
 from zeta.telemetry.receiver import facts as fact_projection
 from zeta.telemetry.receiver import reader, store
 from zeta.tui.app import TUIApp
@@ -370,6 +371,65 @@ async def test_telemetry_below_incarnation_epoch_names_the_advance(tmp_path: Pat
         await app.close()
 
 
+class _FixedReceiver:
+    def __init__(self, state: ReceiverState) -> None:
+        self._state = state
+
+    def snapshot(self) -> ReceiverState:
+        return self._state
+
+    def stop(self) -> None:
+        return None
+
+
+@pytest.mark.asyncio
+async def test_telemetry_schema_mismatch_under_a_legacy_receiver_names_the_receiver_stop(tmp_path: Path) -> None:
+    app, home = _make_app(tmp_path)
+    version = {
+        "state": "receiver_version_mismatch", "producer_protocol": 1, "receiver_protocol": 0,
+        "action": "stop_receiver", "relaunched": False, "stale_producers": [], "stale_producers_omitted": 0,
+    }
+    app.telemetry = Telemetry(None, _FixedReceiver(ReceiverState("error", "receiver_version_mismatch", version=version)))
+    try:
+        with closing(sqlite3.connect(_init_db(home))) as db:
+            db.execute("PRAGMA user_version = 11")  # the legacy receiver keeps its own schema
+            db.commit()
+        assert await await_or_fail(app._slash_commands.dispatch_async(app, "/telemetry"), what="mismatch") == ""
+        screen = " ".join(" ".join(line.strip(" │") for line in _paint_rows(app, 80, 24)).split())
+        assert "telemetry schema mismatch" in screen
+        assert "restart zeta" not in screen, screen
+        # the card wraps the hint anywhere: compare without whitespace
+        action = "captures are not recorded; stop `zeta otel receiver` and a zeta session restarts it from the installed build"
+        assert "".join(action.split()) in "".join(screen.split()), screen
+    finally:
+        await app.close()
+
+
+@pytest.mark.asyncio
+async def test_telemetry_detail_renders_native_activity_link(tmp_path: Path) -> None:
+    app, home = _make_app(tmp_path)
+    activity = "a" * 32
+    try:
+        db_path = _init_db(home)
+        _seed_op(
+            home, db_path, app.loop.store.session_id, OP_5,
+            facts.Operation(facts.Kind.TOOL, turn_id="turn-1"),
+            facts.LinkFact("tool", "call-1"),
+            facts.LinkFact("activity", activity),
+        )
+        assert await await_or_fail(
+            app._slash_commands.dispatch_async(app, f"/telemetry {OP_5}"), what="activity link",
+        ) == ""
+        # The overlay wraps long facts; join its rows to read each fact whole.
+        screen = "".join(row.strip().strip("│").rstrip() for row in _paint_rows(app, 80, 40))
+        assert (
+            '  links:    #1 tool (+1ns) {"identity":"call-1","kind":"tool"}'
+            f'    #2 activity (+2ns) {{"identity":"{activity}","kind":"activity"}}  other facts:'
+        ) in screen
+    finally:
+        await app.close()
+
+
 @pytest.mark.asyncio
 async def test_telemetry_normal_narrow_scroll_and_continuation(tmp_path: Path) -> None:
     app, home = _make_app(tmp_path)
@@ -548,3 +608,289 @@ async def test_status_telemetry_health_coexists_with_distinct_telemetry_panel(
             assert f"logical_call {OP_1[:8]}" in telemetry_screen
         finally:
             await app.close()
+
+
+@pytest.mark.asyncio
+async def test_telemetry_evidence_grammar_does_no_read_on_usage_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from zeta.telemetry.receiver.evidence import TelemetryEvidenceReader
+
+    app, _home = _make_app(tmp_path)
+    reads: list[object] = []
+    monkeypatch.setattr(TelemetryEvidenceReader, "operation_evidence", lambda self, params, fits: reads.append(params))
+    monkeypatch.setattr(TelemetryEvidenceReader, "content", lambda self, params, fits: reads.append(params))
+    try:
+        for text in (
+            "/telemetry evidence", "/telemetry evidence --limit 5", "/telemetry evidence not-hex",
+            f"/telemetry evidence {OP_1} --turn t1", f"/telemetry evidence {OP_1} --limit 0",
+            f"/telemetry evidence {OP_1} --limit", f"/telemetry evidence {OP_1} --cursor not-a-cursor",
+            f"/telemetry evidence {OP_1} {OP_2}", "/telemetry content", f"/telemetry content {OP_1} activity",
+            f"/telemetry content {OP_1} body x", f"/telemetry content {OP_1} activity bad.id",
+            f"/telemetry content {OP_1} activity x --limit 1023", f"/telemetry content {OP_1} activity x --unit -1",
+            f"/telemetry content {OP_1} activity x --cursor c", f"/telemetry content {OP_1} activity --unit 1 x",
+        ):
+            result = await await_or_fail(app._slash_commands.dispatch_async(app, text), what=text)
+            assert result == telemetry_card.TELEMETRY_USAGE, text
+            assert not app.telemetry_panel_active
+        assert reads == [], "invalid /telemetry evidence and content forms must never touch storage"
+    finally:
+        await app.close()
+
+
+def _fragments(app: TUIApp) -> list[tuple[str, str]]:
+    return [(style, text) for line in app._telemetry_panel_control._lines for style, text, *_ in line]
+
+
+@pytest.mark.asyncio
+async def test_telemetry_evidence_card_paints_states_off_loop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from zeta.telemetry.receiver.evidence import TelemetryEvidenceReader
+    from zeta.tui import theme
+    from zeta.tui.cards import telemetry_evidence
+
+    app, home = _make_app(tmp_path)
+    db_path = _init_db(home)
+    session_id = app.loop.store.session_id
+    activity = "a" * 32
+    # Running: the activity may still arrive (pending). Finished long ago: it is loss (missing).
+    _seed_op(home, db_path, session_id, OP_1, facts.Operation(facts.Kind.TOOL), facts.LinkFact("activity", activity))
+    _seed_op(home, db_path, session_id, OP_2, facts.Operation(facts.Kind.TOOL), facts.LinkFact("activity", "b" * 32),
+             facts.OperationOutcome(facts.Kind.TOOL, facts.Result.SUCCESS))
+    loop_thread = threading.get_ident()
+    threads: dict[str, int] = {}
+    real_read = TelemetryEvidenceReader.operation_evidence
+    real_render = telemetry_evidence.render_evidence_page
+
+    def tracked_read(self, params, fits):
+        threads["reader"] = threading.get_ident()
+        return real_read(self, params, fits)
+
+    def tracked_render(page, scope, *, width):
+        threads["render"] = threading.get_ident()
+        return real_render(page, scope, width=width)
+
+    from zeta.tui.slash_handlers import telemetry_panel
+
+    monkeypatch.setattr(TelemetryEvidenceReader, "operation_evidence", tracked_read)
+    monkeypatch.setattr(telemetry_panel, "render_evidence_page", tracked_render)
+    try:
+        # The single-operation detail card names the evidence command.
+        assert await await_or_fail(app._slash_commands.dispatch_async(app, f"/telemetry {OP_1}"), what="detail") == ""
+        screen = "".join(row.strip().strip("│").rstrip() for row in _paint_rows(app, 100, 40))
+        assert f"evidence: /telemetry evidence {OP_1}" in screen
+
+        assert await await_or_fail(
+            app._slash_commands.dispatch_async(app, f"/telemetry evidence {OP_1}"), what="pending evidence",
+        ) == ""
+        assert threads["reader"] != loop_thread and threads["render"] != loop_thread
+        rows = _paint_rows(app, 80, 24)
+        screen = "\n".join(rows)
+        assert f"evidence · tool {OP_1[:8]} · linked" in screen
+        assert "activity      aaaaaaaa pending · terminal none · units 0" in screen
+        assert any(text == "pending" and theme.ACCENT in style for style, text in _fragments(app))
+
+        def forbid(*_args, **_kwargs):
+            raise AssertionError("DB/JSON work must not run on paint, scroll, or close")
+
+        with monkeypatch.context() as patched:
+            patched.setattr(sqlite3, "connect", forbid)
+            patched.setattr(json, "dumps", forbid)
+            for width in (80, 36):
+                narrow = _paint_rows(app, width, 24)
+                assert all(cell_len(row) <= width for row in narrow)
+            _press_key(app, Keys.Escape)
+
+        _paint_rows(app, 80, 24)  # Set the terminal size before opening the overlay.
+        assert await await_or_fail(
+            app._slash_commands.dispatch_async(app, f"/telemetry evidence {OP_2}"), what="missing evidence",
+        ) == ""
+        assert "activity      bbbbbbbb missing · terminal none · units 0" in "\n".join(_paint_rows(app, 80, 24))
+        assert any(text == "missing" and theme.WARNING in style for style, text in _fragments(app))
+        _press_key(app, Keys.Escape)
+
+        # The TUI has no visibility step: a deleted owner is a deleted page, not an error.
+        sidecar = app.loop.store.session_dir / ".session-incarnation"
+        hidden = sidecar.with_name("hidden-incarnation")
+        sidecar.rename(hidden)
+        try:
+            assert await await_or_fail(
+                app._slash_commands.dispatch_async(app, f"/telemetry evidence {OP_1}"), what="deleted owner",
+            ) == ""
+            assert "owner: deleted" in "\n".join(_paint_rows(app, 80, 24))
+        finally:
+            hidden.rename(sidecar)
+    finally:
+        await app.close()
+
+
+def test_evidence_card_keeps_full_continuation_ids() -> None:
+    from types import MappingProxyType
+
+    from zeta.telemetry.viewer.evidence import STATES
+    from zeta.tui.cards.telemetry_evidence import render_evidence_page
+
+    cursor = "c" * 120
+    scope = telemetry_card.TelemetryViewScope(
+        root_session_id="e" * 32, viewed_path=Path("/x"), child_view_active=False, view_generation=0,
+        method=telemetry_card.EVIDENCE_METHOD,
+        params=MappingProxyType({"session_id": "e" * 32, "operation_id": OP_3, "limit": 4}),
+    )
+    items = [{"relation": "child_prompt", "series_id": f"{index:032x}", "child_run_id": "e" * 32 + ":1", "state": state,
+              "terminal": None, "reason": None, "units": 0, "opened_ns": 1, "reclaim_may_affect": state == "missing"}
+             for index, state in enumerate(STATES)]
+    page = {"schema": "telemetry_operation_evidence.v1", "session_id": "e" * 32, "owner_state": "live",
+            "operation_id": OP_3, "operation_kind": "child", "join_coverage": "linked", "reclaim_may_affect": True,
+            "primary": [], "items": items, "next_cursor": cursor}
+    plain = telemetry_card.plain_lines_text(render_evidence_page(page, scope, width=40)).splitlines()
+    assert any("reclaim may have removed evidence" in row for row in plain)
+    assert any("reclaim may affect" in row for row in plain)
+    assert _command_after(plain, "next page:") == f"/telemetry evidence {OP_3} --cursor {cursor} --limit 4"
+
+
+def _command_after(plain: list[str], label: str) -> str:
+    """The copyable command under ``label``, joined back from its wrapped rows."""
+    start = plain.index(label) + 1
+    chunks = []
+    for row in plain[start:]:
+        if not row.startswith("  "):
+            break
+        chunks.append(row.removeprefix("  "))
+    return "".join(chunks)
+
+
+ACTIVITY = "a" * 32
+
+
+def _seed_series(home: Path, db_path: Path, session_id: str, *values: object) -> list[bytes]:
+    """A stored native activity series of one unit per value; returns each unit's canonical bytes."""
+    import os
+
+    from zeta.telemetry.attempt_output import _birth
+    from zeta.telemetry.capture_client import SeriesJoin
+    from zeta.telemetry.receiver import content
+    from zeta.telemetry.redaction import canonicalize
+
+    owner = current_owner(home, session_id)
+    units = []
+    with closing(store._connect(db_path)) as db:
+        for ordinal, value in enumerate(values):
+            canonical = canonicalize(value)
+            terminal = "success" if ordinal == len(values) - 1 else None
+            batch = content.OutputBatch(owner, ACTIVITY, ordinal, terminal, os.getpid(), _birth(os.getpid()), canonical,
+                                        content._stream_compress_bytes(canonical.data), SeriesJoin("native_tool"))
+            assert content.insert_output(db, home, batch, 1).accepted
+            units.append(canonical.data)
+    return units
+
+
+@pytest.mark.asyncio
+async def test_telemetry_content_card_pages_every_unit_to_the_end_off_loop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from zeta.telemetry.receiver.evidence import TelemetryEvidenceReader
+    from zeta.tui.cards import telemetry_evidence
+    from zeta.tui.slash_handlers import telemetry_panel
+
+    app, home = _make_app(tmp_path)
+    db_path = _init_db(home)
+    session_id = app.loop.store.session_id
+    _seed_op(home, db_path, session_id, OP_1, facts.Operation(facts.Kind.TOOL), facts.LinkFact("activity", ACTIVITY))
+    # The first unit spans three 16 KiB TUI slices, with multibyte characters across the cuts.
+    units = _seed_series(home, db_path, session_id, ["é漢🙂 " * 4_000], ["done"])
+    loop_thread = threading.get_ident()
+    threads: set[int] = set()
+    chunks: list[dict] = []
+    real_read = TelemetryEvidenceReader.content
+    real_render = telemetry_evidence.render_content_chunk
+
+    def tracked_read(self, params, fits):
+        threads.add(threading.get_ident())
+        return real_read(self, params, fits)
+
+    def tracked_render(chunk, scope, *, width):
+        threads.add(threading.get_ident())
+        chunks.append(chunk)
+        return real_render(chunk, scope, width=width)
+
+    monkeypatch.setattr(TelemetryEvidenceReader, "content", tracked_read)
+    monkeypatch.setattr(telemetry_panel, "render_content_chunk", tracked_render)
+
+    def plain() -> list[str]:
+        return telemetry_card.plain_lines_text(app._telemetry_panel_control._lines).splitlines()
+
+    try:
+        _paint_rows(app, 80, 24)
+        assert await await_or_fail(app._slash_commands.dispatch_async(app, f"/telemetry evidence {OP_1}"), what="evidence") == ""
+        start = [row for row in plain() if row.startswith("  activity")]
+        assert start and "complete" in start[0] and "units 2" in start[0]
+        command = "".join(row.strip() for row in plain()[plain().index(start[0]) + 1:] if row.startswith("    "))
+        assert command == f"/telemetry content {OP_1} activity {ACTIVITY}"
+        _press_key(app, Keys.Escape)
+
+        seen: list[bytes] = [b"", b""]
+        labels = []
+        while command:
+            _paint_rows(app, 80, 24)
+            assert await await_or_fail(app._slash_commands.dispatch_async(app, command), what=command) == ""
+            chunk = chunks[-1]
+            seen[chunk["unit"]] += chunk["text"].encode()
+            rows = plain()
+            assert any(row.startswith(f"content · activity aaaaaaaa · unit {chunk['unit'] + 1} of 2 · available")
+                       for row in rows)
+            label = next((row for row in rows if row in ("next slice:", "next unit:")), None)
+            labels.append(label)
+            command = _command_after(rows, label) if label else ""
+            if label is None:
+                for width in (80, 36):  # the last card fits narrow terminals too
+                    assert all(cell_len(row) <= width for row in _paint_rows(app, width, 24))
+            _press_key(app, Keys.Escape)
+        assert seen == units
+        assert labels == ["next slice:", "next slice:", "next unit:", None]
+        assert loop_thread not in threads
+
+        # A reference the listing does not show: one error row with recovery.
+        assert await await_or_fail(app._slash_commands.dispatch_async(
+            app, f"/telemetry content {OP_1} effect {ACTIVITY}"), what="not found") == ""
+        assert "evidence not found" in "\n".join(_paint_rows(app, 100, 24))
+        assert f"run /telemetry evidence {OP_1} to list readable evidence" in "".join(plain())
+        _press_key(app, Keys.Escape)
+
+        # Not full screen: the same worker returns the plain-text card.
+        prepared = app.prepare_slash_telemetry(f"content {OP_1} activity {ACTIVITY} --unit 1")
+        output = await asyncio.to_thread(replace(prepared, full_screen=False).run)
+        assert '["done"]' in output.plain_text and "unit 2 of 2" in output.plain_text and "next" not in output.plain_text
+    finally:
+        await app.close()
+
+
+@pytest.mark.asyncio
+async def test_telemetry_content_discards_a_stale_result(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from zeta.telemetry.receiver.evidence import TelemetryEvidenceReader
+
+    app, home = _make_app(tmp_path)
+    db_path = _init_db(home)
+    session_id = app.loop.store.session_id
+    _seed_op(home, db_path, session_id, OP_1, facts.Operation(facts.Kind.TOOL), facts.LinkFact("activity", ACTIVITY))
+    _seed_series(home, db_path, session_id, ["text"])
+    entered = threading.Event()
+    release = threading.Event()
+    real_read = TelemetryEvidenceReader.content
+
+    def blocking_read(self, params, fits):
+        entered.set()
+        assert release.wait(hang_guard(10)), "test did not release the blocked content read"
+        return real_read(self, params, fits)
+
+    monkeypatch.setattr(TelemetryEvidenceReader, "content", blocking_read)
+    try:
+        task = asyncio.create_task(app._slash_commands.dispatch_async(app, f"/telemetry content {OP_1} activity {ACTIVITY}"))
+        assert await asyncio.to_thread(entered.wait, hang_guard(10))
+        _enter_child_view(app, "child-a")
+        release.set()
+        assert await await_or_fail(task, what="stale content") == STALE_RESULT_MESSAGE
+        assert not app.telemetry_panel_active
+    finally:
+        release.set()
+        await app.close()
