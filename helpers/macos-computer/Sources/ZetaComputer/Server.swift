@@ -3,7 +3,7 @@ import Foundation
 import ZetaComputerCore
 
 /// The unix socket: `~/.zeta/computer/helper.sock`, directory 0700, same-uid peers only,
-/// one JSON object per line each way. `status`, `stop`, `release_all`, and `arm` are served
+/// one JSON object per line each way. `status`, `stop`, `start`, and `release_all` are served
 /// at once on the connection's thread, also while an op runs; lease ops run on one serial
 /// action queue. A closed connection aborts its op and closes its lease.
 final class Server {

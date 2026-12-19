@@ -6,11 +6,8 @@ import Foundation
 import ZetaComputerCore
 
 /// The real macOS behind the core's `Platform`. AX members are called by the engine only
-/// for the pinned, lease-listed pid. Files read: the arm token and `~/.zeta/computer/`.
+/// for the pinned pid. The only files it touches are under `~/.zeta/computer/`.
 final class MacPlatform: Platform {
-    static let tokenDirectory = "/Library/Application Support/dev.zeta.computer"
-    static let tokenPath = tokenDirectory + "/arm.json"
-
     /// The user's home from the password database (the helper reads no environment).
     static let home: String = {
         guard let entry = getpwuid(getuid()), let dir = entry.pointee.pw_dir else { return "/var/empty" }
@@ -18,13 +15,8 @@ final class MacPlatform: Platform {
     }()
     static let stateDirectory = home + "/.zeta/computer"
     static var socketPath: String { stateDirectory + "/helper.sock" }
-    static var ledgerPath: String { stateDirectory + "/arm-ledger.json" }
-
-    private let systemWide: AXUIElement = {
-        let element = AXUIElementCreateSystemWide()
-        AXUIElementSetMessagingTimeout(element, 0.25)
-        return element
-    }()
+    /// The kill switch: while this file exists every action fails with `killed`.
+    static var stopPath: String { stateDirectory + "/stopped" }
 
     func now() -> Double { Date().timeIntervalSince1970 }
 
@@ -81,38 +73,17 @@ final class MacPlatform: Platform {
                             screenCapturePermitted: CGPreflightScreenCaptureAccess())
     }
 
-    func focusSample() -> FocusSample {
-        let front = NSWorkspace.shared.frontmostApplication?.processIdentifier
-        let focused = Accessibility.element(systemWide, kAXFocusedApplicationAttribute).flatMap(Accessibility.pid)
-        let cursor = CGEvent(source: nil)?.location ?? .zero
-        return FocusSample(frontmostPID: front, focusedPID: focused, cursor: Point(cursor.x, cursor.y))
-    }
+    // MARK: kill switch
 
-    // MARK: arm token and ledger
+    func isStopped() -> Bool { access(Self.stopPath, F_OK) == 0 }
 
-    func armToken() -> Arm.TokenFacts? {
-        guard let directory = Self.facts(Self.tokenDirectory), let file = Self.facts(Self.tokenPath) else { return nil }
-        // O_NOFOLLOW: a symlink is refused by `Arm` from lstat and never opened
-        let fd = open(Self.tokenPath, O_RDONLY | O_NOFOLLOW)
-        guard fd >= 0 else { return nil }
-        defer { close(fd) }
-        let contents = FileHandle(fileDescriptor: fd, closeOnDealloc: false).readData(ofLength: 4096)
-        return Arm.TokenFacts(directory: directory, file: file, contents: contents)
-    }
-
-    static func facts(_ path: String) -> Arm.FileFacts? {
-        var info = stat()
-        guard lstat(path, &info) == 0 else { return nil }
-        let mtime = Double(info.st_mtimespec.tv_sec) + Double(info.st_mtimespec.tv_nsec) / 1e9
-        return Arm.FileFacts(ownerUID: info.st_uid, mode: UInt16(info.st_mode & 0o7777),
-                             isSymlink: (info.st_mode & S_IFMT) == S_IFLNK, mtime: mtime)
-    }
-
-    func readArmLedger() -> Data? { FileManager.default.contents(atPath: Self.ledgerPath) }
-
-    func writeArmLedger(_ data: Data) {
-        try? Self.ensureStateDirectory()
-        try? data.write(to: URL(fileURLWithPath: Self.ledgerPath), options: .atomic)
+    func setStopped(_ stopped: Bool) {
+        if stopped {
+            try? Self.ensureStateDirectory()
+            FileManager.default.createFile(atPath: Self.stopPath, contents: Data())
+        } else {
+            unlink(Self.stopPath)
+        }
     }
 
     static func ensureStateDirectory() throws {
@@ -132,7 +103,7 @@ final class MacPlatform: Platform {
     // MARK: effects
 
     /// Launch without activation (`activates = false`). Apps that bring themselves forward
-    /// anyway trip the focus watch, which stops and disarms.
+    /// anyway are allowed.
     func launch(bundleID: String) throws -> AppInfo {
         guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) else {
             throw HelperFailure(.unsupported, "\(bundleID) is not installed")
