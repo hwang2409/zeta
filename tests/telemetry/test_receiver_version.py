@@ -553,7 +553,14 @@ def test_retire_waits_for_a_quiet_period_after_the_last_capture() -> None:
     with _capture_server(lambda: retired.append(1)) as (home, server):
         with closing(socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)) as conn:
             conn.connect(str(home / "telemetry" / CAPTURE_SOCKET_NAME))
-        _until(lambda: server.health_snapshot["active_streams"] == 0, "the capture connection closed")
+
+        def closed() -> bool:
+            # test-contract: seam zero active streams is also the state before the accept; only the
+            # handler's recorded close shows the receiver took and closed this connection
+            with server._lock:
+                return server._last_capture_close != float("-inf")
+
+        _until(closed, "the receiver recorded the capture close")
         results = []
         for age in (1, 4, 7):
             # test-contract: seam stands in for a clock: the last capture closed ``age`` seconds ago
