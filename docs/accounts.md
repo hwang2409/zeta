@@ -34,6 +34,16 @@ throwaway zeta home share the canonical account store without copying refresh
 tokens. sessions, projects, and settings remain under `ZETA_HOME`. an empty or
 relative `ZETA_ACCOUNT_HOME` is an error.
 
+## per-session account pin
+
+pass `--account <provider:label>` (accepts either the immutable id or display
+label, for example `zeta --provider claude --account anthropic:work2 -p "..."`)
+to pin a new session to that account without changing the global default in
+`accounts.json` or `settings.toml`. it works with `-p` / `--print`,
+`--no-session`, and the TUI, and is rejected when combined with `--resume` or
+`--continue` or when the account does not exist or does not match the active
+provider.
+
 ## problem and v1 outcome
 
 henry has several claude and chatgpt/codex subscriptions. zeta currently has one
