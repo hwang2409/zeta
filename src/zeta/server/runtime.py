@@ -175,6 +175,7 @@ class SessionState:
     project_dir: Path
     repo_root: Path
     project_registry_busy: bool = False
+    notices: tuple[str, ...] = ()
     usage: dict[str, Any] = field(default_factory=dict)
     usage_tracker: UsageTracker = field(init=False)
     status: str = "idle"
@@ -193,6 +194,7 @@ class SessionState:
             project_dir=composition.project_dir,
             repo_root=composition.repo_root,
             project_registry_busy=composition.project_registry_busy,
+            notices=composition.notices,
         )
 
     @property
@@ -437,6 +439,10 @@ class ServerRuntime:
     @property
     def project_registry_busy(self) -> bool:
         return self._state is not None and self._state.project_registry_busy
+
+    @property
+    def notices(self) -> tuple[str, ...]:
+        return () if self._state is None else self._state.notices
 
     @property
     def project_dir(self) -> Path:

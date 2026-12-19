@@ -190,12 +190,17 @@ class ToolDefinition:
     call_preparer: Callable[[ToolCall], Awaitable[ToolCall]] | None = None
     actions: Mapping[str, ToolAction] | None = None
     code_only: bool = False  # callable only inside `code`; never in the top-level tool list
+    client_tool: Callable[[], Mapping[str, Any]] | None = None
+    halts_batch: bool = False
     def schema(self) -> ToolSchema:
-        return {
+        schema: ToolSchema = {
             "name": self.name,
             "description": self.description,
             "parameters": copy.deepcopy(self.parameters),
         }
+        if self.client_tool is not None:
+            schema["client_tool"] = dict(self.client_tool())
+        return schema
 def _copy_definition(
     definition: ToolDefinition, registry: ToolRegistry | None = None
 ) -> ToolDefinition:
@@ -254,6 +259,7 @@ class ToolRegistry(_RegistryPolicyMixin, _CallPreparationMixin, _LiveConfigRegis
         image_policy: ImagePolicy = ANTHROPIC_IMAGE_POLICY,
         account_context: Any = None,
         mcp_limits: Any = None,
+        computer_executor: Any = None,
     ) -> None:
         """Create a registry with a shared tool-output limit.
         ``max_output_chars`` bounds ordinary tool results. Terminal agent
@@ -284,6 +290,7 @@ class ToolRegistry(_RegistryPolicyMixin, _CallPreparationMixin, _LiveConfigRegis
         self.project_registry_state: ProjectRegistryState | None = None
         self.inbox_enabled = inbox_enabled
         self.code_mode_enabled = code_mode_enabled
+        self.computer_executor = computer_executor
         self.inbox_target_ids: frozenset[str] | None = None
         cwd_fd, self._cwd_identity = _open_directory_fd(self.cwd)
         self._cwd_fd = cwd_fd
@@ -474,6 +481,8 @@ class ToolRegistry(_RegistryPolicyMixin, _CallPreparationMixin, _LiveConfigRegis
         approval_subject_resolver: Callable[[Mapping[str, object]], str | None] | None = None,
         call_preparer: Callable[[ToolCall], Awaitable[ToolCall]] | None = None,
         code_only: bool = False,
+        client_tool: Callable[[], Mapping[str, Any]] | None = None,
+        halts_batch: bool = False,
     ) -> ToolDefinition:
         if type(name) is not str or not name:
             raise ValueError("tool name must be a nonempty string")
@@ -552,6 +561,8 @@ class ToolRegistry(_RegistryPolicyMixin, _CallPreparationMixin, _LiveConfigRegis
             call_preparer=call_preparer,
             actions=normalized_actions,
             code_only=code_only,
+            client_tool=client_tool,
+            halts_batch=halts_batch,
         )
         self._tools[name] = definition
         self._mcp_owned.pop(name, None)
@@ -704,6 +715,7 @@ class ToolRegistry(_RegistryPolicyMixin, _CallPreparationMixin, _LiveConfigRegis
         clone = copy.copy(self)
         clone._delivery_policy = self.delivery_policy
         clone._owns_approval_policy = False
+        clone.computer_executor = None
         clone._tool_starts = {}
         # Descendant sessions charge the root session's spill budget.
         clone._owns_spill_budget = False
@@ -881,8 +893,13 @@ class ToolRegistry(_RegistryPolicyMixin, _CallPreparationMixin, _LiveConfigRegis
     async def _close(self, background_task_cause: str) -> tuple[str, ...]:
         if self._owns_approval_policy and self.approval_policy is not None:
             self.approval_policy.close_authorizations()
+        executor, self.computer_executor = self.computer_executor, None
         try:
-            await self.web_clients.close()
+            try:
+                if executor is not None:
+                    await executor.close()
+            finally:
+                await self.web_clients.close()
         finally:
             killed = await self._close_background_resources(background_task_cause)
         return killed

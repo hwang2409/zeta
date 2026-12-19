@@ -3237,6 +3237,28 @@ With `tool_timing_v1`:
 {"jsonrpc":"2.0","method":"event","params":{"event":"tool_end","session_id":"abc123","tool_call":{"id":"tool-call-1","name":"read","arguments":{"path":"README.md"}},"tool_result":{"tool_call_id":"tool-call-1","content":"ok","is_error":false,"started_at":"2026-12-18T10:00:00.000000+00:00","ended_at":"2026-12-18T10:00:01.250000+00:00"},"data":{}}}
 ```
 
+### Computer tool
+
+The `computer` tool is off by default and is enabled only by the trusted global
+`settings.toml` setting `[computer] executor = "fake"` (slice 1). It is
+available only in the root session and is never inherited by child sessions.
+When enabled on a starting provider or model without an Anthropic computer wire
+mapping, session start and resume emit a `harness_notice` event explaining that
+the computer tool stays hidden for that model.
+
+No new serve events, fields, or schema types are added. Live `tool_start` and
+`tool_end` events and history reads carry the canonical call shape
+`tool_call.name = "computer"` with `tool_call.arguments = {"action": <member>, ...}`.
+`screenshot` and `zoom` results return the standard `tool_result` image
+`content_blocks` entry (`type: "image"`, `mimeType: "image/png"`, `width`,
+`height`, `size`, with `data_omitted: true` stubs on history reads) alongside
+`structured_content` with keys
+`{"format": "png", "width": <returned W>, "height": <returned H>, "original": {"width": <frame W>, "height": <frame H>}}`.
+When a `computer` action fails in a multi-call batch, each subsequent `computer`
+call in that turn receives an error `tool_result` with content
+`Not executed: an earlier computer action in this turn failed.`; other tools in
+the same batch still run.
+
 An agent profile with `harness: agy` selects the enabled `agy` entry in the trusted
 home-level `$ZETA_HOME/acp.json`. It runs as a background child and uses the same
 child list, send, cancel, and completion paths as native children. It requires an

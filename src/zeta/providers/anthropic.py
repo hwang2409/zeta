@@ -23,6 +23,7 @@ from ..oauth import OAuthTokens, _display_metadata
 from .anthropic_payload import (
     _validate_thinking_parameters,
     build_messages_payload as _build_messages_payload,
+    request_betas,
 )
 from ..protocol.harness_data import is_harness_notification, marked
 from ..oauth import (
@@ -462,6 +463,7 @@ class _BlockState:
     signature_parts: list[str] = field(default_factory=list)
     call_id: str = ""
     name: str = ""
+    toolset: str | None = None
     input_json_parts: list[str] = field(default_factory=list)
     initial_input: dict[str, Any] | None = None
     redacted_data: str = ""
@@ -651,9 +653,18 @@ class AnthropicBackend(CompletionBackend):
                         {"type": "text", "text": billing_header},
                         *payload.get("system", []),
                     ]
+            beta_header = self.token_store.beta_header()
+            extra_betas = () if probe else request_betas(payload)
+            if extra_betas:
+                existing = set(beta_header.split(",")) if beta_header else set()
+                additions = [beta for beta in extra_betas if beta not in existing]
+                if additions:
+                    beta_header = ",".join(
+                        (beta_header, *additions) if beta_header else additions
+                    )
             headers = {
                 "accept": "text/event-stream",
-                "anthropic-beta": self.token_store.beta_header(),
+                "anthropic-beta": beta_header,
                 "anthropic-version": "2023-06-01",
                 "content-type": "application/json",
                 "user-agent": (
@@ -1041,10 +1052,19 @@ def _translate_event(
                 raise AnthropicStreamError("Anthropic tool call id is invalid")
             if type(name) is not str or not name:
                 raise AnthropicStreamError("Anthropic tool call name is invalid")
+            toolset_name: str | None = None
+            if "toolset_name" in block:
+                raw_toolset = block["toolset_name"]
+                if type(raw_toolset) is not str or not raw_toolset:
+                    raise AnthropicStreamError(
+                        "Anthropic tool call toolset_name is invalid"
+                    )
+                toolset_name = raw_toolset
             blocks[index] = _BlockState(
                 "tool_use",
                 call_id=call_id,
                 name=name,
+                toolset=toolset_name,
                 initial_input=(
                     dict(initial_input)
                     if isinstance(initial_input, Mapping)
@@ -1061,6 +1081,8 @@ def _translate_event(
                 public_block["text"] = ""
             elif kind == "tool_use":
                 public_block.update(id=block_state.call_id, name=block_state.name, input=block_state.initial_input or {})
+                if block_state.toolset is not None:
+                    public_block["toolset_name"] = block_state.toolset
             return MessagesEvent(StreamEventType.MESSAGE_UPDATE, frame={
                 "type": "content_block_start", "index": index, "content_block": public_block,
             })
@@ -1128,7 +1150,7 @@ def _translate_event(
                 )
             partial = _required_string(delta, "partial_json")
             block.input_json_parts.append(partial)
-            call = ToolCall(block.call_id, block.name, {})
+            call = ToolCall(block.call_id, block.toolset or block.name, {})
             if messages_events:
                 return MessagesEvent(
                     StreamEventType.MESSAGE_UPDATE,
@@ -1241,7 +1263,19 @@ def _finish_message(
                 arguments = block.initial_input or {}
             if not block.call_id or not block.name:
                 raise AnthropicStreamError("Anthropic tool call is incomplete")
-            content.append(ToolUseContent(ToolCall(block.call_id, block.name, arguments)))
+            if block.toolset is not None:
+                canonical_args: dict[str, Any] = (
+                    {"action": block.name, "wire_input": arguments}
+                    if "action" in arguments
+                    else {"action": block.name, **arguments}
+                )
+                content.append(
+                    ToolUseContent(
+                        ToolCall(block.call_id, block.toolset, canonical_args)
+                    )
+                )
+            else:
+                content.append(ToolUseContent(ToolCall(block.call_id, block.name, arguments)))
     data: dict[str, Any] = {}
     if truncated:
         data["truncated"] = True
