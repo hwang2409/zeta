@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Literal
 
 from .._unix_permissions import Absent, UnsafeDirectory, UnsafeKind, private_dir
+from ..accounts import AccountId, AccountStore
 from ..accounts.inspection import (
     AccountProvider,
     AccountRow,
@@ -57,6 +58,7 @@ class LaunchInput:
     user_home: Path | None = None
     cli_provider: str | None = None
     cli_model: str | None = None
+    cli_account: str | None = None
     cli_yolo: bool | None = None
     enforce_approvals: bool | None = None
     require_account: bool = True
@@ -75,6 +77,7 @@ class Ready:
     loaded_settings: LoadedSettings
     discovery: ProjectDiscovery
     provider_model_override: bool
+    selected_account: AccountId | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -133,6 +136,13 @@ def check(launch: LaunchInput) -> Ready | NeedsSetup:
         raise SessionError("--force-provider requires --continue or --resume")
     if launch.force_provider and launch.cli_model is None:
         raise SessionError("--force-provider requires --model")
+    if launch.cli_account is not None and resume is not None:
+        raise SessionError("--account cannot be used with --continue or --resume")
+    requested_account = (
+        _parse_launch_account(launch.cli_account)
+        if launch.cli_account is not None
+        else None
+    )
     if resume is None:
         homes: tuple[tuple[HomeRole, Path], ...] = (("zeta", launch.home), ("account", launch.account_home))
         for role, path in homes:
@@ -178,13 +188,35 @@ def check(launch: LaunchInput) -> Ready | NeedsSetup:
     if resume is not None:
         config, override = _resolve_resume(launch, resume, loaded, config)
     provider = config.provider
-    if launch.require_account and provider in ("claude", "codex") and not api_key_mode(provider) and not (
+    selected_account: AccountId | None = None
+    if requested_account is not None:
+        canonical = account_provider(provider)
+        if canonical is None:
+            raise SessionError(
+                f"account {requested_account} cannot be used with provider {provider!r} "
+                "(provider does not use named accounts)"
+            )
+        if requested_account.provider != canonical:
+            raise SessionError(
+                f"account {requested_account} does not match provider {provider!r}"
+            )
+        if api_key_mode(provider):
+            raise SessionError("--account cannot be used with API-key authentication")
+        resolved = _resolve_launch_account(
+            launch.account_home,
+            "claude" if provider == "claude" else "codex",
+            requested_account,
+        )
+        if isinstance(resolved, NeedsSetup):
+            return resolved
+        selected_account = resolved
+    elif launch.require_account and provider in ("claude", "codex") and not api_key_mode(provider) and not (
         resume is not None and account_provider(provider) in resume.selected_accounts
     ):
         setup = _check_accounts(launch.account_home, "claude" if provider == "claude" else "codex")
         if setup is not None:
             return setup
-    return Ready(config, loaded, discovery, override)
+    return Ready(config, loaded, discovery, override, selected_account)
 
 
 def _resolve_resume(
@@ -220,6 +252,44 @@ def _unsafe(role: HomeRole, exc: UnsafeDirectory) -> NeedsSetup:
     return NeedsSetup("home_unsafe", action=action, home=HomeEvidence(
         role, exc.kind, exc.component_index, exc.component, exc.reason, command,
     ))
+
+
+def _parse_launch_account(value: str) -> AccountId:
+    provider, sep, label = value.partition(":")
+    if not sep:
+        raise SessionError(
+            f"invalid account {value!r}; expected provider:label (for example anthropic:work)"
+        )
+    try:
+        return AccountId(provider, label)
+    except ValueError as exc:
+        raise SessionError(
+            f"invalid account {value!r}; expected provider:label (anthropic or codex)"
+        ) from exc
+
+
+def _resolve_launch_account(
+    home: Path, provider: AccountProvider, requested: AccountId
+) -> AccountId | NeedsSetup:
+    try:
+        inventory = inspect(home, provider)
+    except UnsafeDirectory as exc:
+        return _unsafe("account", exc)
+    if inventory.registry_state in ("missing_with_account_dirs", "corrupt_or_conflicting"):
+        return NeedsSetup(
+            "account_registry_conflict"
+            if inventory.registry_state == "missing_with_account_dirs"
+            else "account_registry_corrupt",
+            provider,
+            action="manually restore accounts.json from backup or relocate the account home for inspection",
+            registry=RegistryEvidence(
+                inventory.registry_state, inventory.evidence, inventory.evidence_truncated
+            ),
+        )
+    resolved = AccountStore(home).registered_reference(requested)
+    if resolved is None:
+        raise SessionError(f"account {requested} does not exist")
+    return resolved
 
 
 def _check_accounts(home: Path, provider: AccountProvider | None) -> NeedsSetup | None:

@@ -248,12 +248,15 @@ def create_app(
     launch = LaunchInput(
         home=home, account_home=account_home(home), cwd=Path.cwd(), user_home=session_paths.login_home(),
         cli_provider=getattr(args, "provider", None), cli_model=getattr(args, "model", None),
+        cli_account=getattr(args, "launch_account", None),
         cli_yolo=getattr(args, "yolo", None), cli_token_budget=getattr(args, "token_budget", None),
         cli_tools=getattr(args, "tools", None), cli_disallowed_tools=getattr(args, "disallowed_tools", None),
         cli_allow_hooks=getattr(args, "allow_hooks", None), cli_auto_memory=getattr(args, "auto_memory", None),
         force_provider=getattr(args, "force_provider", False),
     )
     resuming = getattr(args, "continue_session", False) or getattr(args, "resume", None) is not None
+    if launch.cli_account is not None and resuming:
+        raise SessionError("--account cannot be used with --continue or --resume")
     ready = None if resuming else _ready(launch, guide)
     if before_writers is not None:
         before_writers(home)
@@ -596,6 +599,7 @@ def _create_app_with_root(
         project_context=project_context,
         backend_builder=_app.build_backend,
         account_homes=account_homes,
+        selected_account=ready.selected_account,
         opened=opened,
         on_completion_success=completion_success,
         on_plan_mode_change=plan_mode_changed,

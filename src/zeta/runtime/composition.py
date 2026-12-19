@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from ..accounts import SessionAccountContext, account_provider
+from ..accounts import AccountError, AccountId, SessionAccountContext, account_provider
 from ..accounts.home import AccountHome, AccountHomes
 from ..agent.recovery_lease import bootstrap_agent_children
 from ..config.settings import ResolvedConfig
@@ -114,6 +114,7 @@ def compose_runtime(
     project_context: ProjectContext,
     backend_builder: BackendBuilder,
     account_homes: AccountHomes | None = None,
+    selected_account: AccountId | None = None,
     opened: OpenedSession | None = None,
     on_completion_success: Callable[[], Awaitable[None] | None] | None = None,
     on_plan_mode_change: Callable[[bool], Awaitable[None] | None] | None = None,
@@ -163,6 +164,17 @@ def compose_runtime(
             "token_budget": effective_budget,
         }
         selected_model = session_model or default_model(provider) or "unknown"
+        homes = account_homes if account_homes is not None else AccountHomes()
+        account_runtime = homes.open(account_home(home))
+        if selected_account is not None and not resuming:
+            if account_provider(provider) != selected_account.provider:
+                raise ValueError(
+                    f"account {selected_account} does not match provider {provider!r}"
+                )
+            if not account_runtime.store.contains(selected_account):
+                raise AccountError(f"account {selected_account} does not exist")
+            if require_selected_account:
+                account_runtime.store.require_available(selected_account)
         if opened is None:
             opened = manager.create(
                 provider=provider,
@@ -194,15 +206,21 @@ def compose_runtime(
             )
             cleanup.enter_context(opened.store)
         metadata = opened.metadata
+        if selected_account is not None and not resuming:
+            with account_runtime.store.pin_guard(
+                {selected_account.provider: selected_account}
+            ):
+                manager.record_account_selection(
+                    metadata, selected_account, boundary=0
+                )
         capture_home = telemetry.capture_home() if telemetry is not None else None
         capture_recorder = (
             ObservationRecorder.capture(capture_home, metadata.session_id)
             if capture_home is not None
             else None
         )
-        homes = account_homes if account_homes is not None else AccountHomes()
         account_context = SessionAccountContext.load(
-            home, manager, metadata, account_runtime=homes.open(account_home(home))
+            home, manager, metadata, account_runtime=account_runtime
         )
         if require_selected_account:
             account_context.require_active_available(provider, recorder=capture_recorder)

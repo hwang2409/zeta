@@ -176,6 +176,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="completion provider",
     )
     parser.add_argument("--model", help="provider model override")
+    parser.add_argument(
+        "--account",
+        dest="launch_account",
+        metavar="PROVIDER:LABEL",
+        help="pin a new session to a named account without changing the global default",
+    )
     session_group = parser.add_mutually_exclusive_group()
     session_group.add_argument(
         "--continue",
@@ -1082,6 +1088,14 @@ def _restart_argv(entrypoint: str, argv: list[str], session_id: str) -> list[str
             if index < len(argv) and not argv[index].startswith("-"):
                 index += 1
             continue
+        if token.startswith("--account="):
+            index += 1
+            continue
+        if token == "--account":
+            index += 1
+            if index < len(argv) and not argv[index].startswith("-"):
+                index += 1
+            continue
         rewritten.append(token)
         index += 1
     return [entrypoint, *rewritten, "--resume", session_id]
@@ -1137,6 +1151,7 @@ async def _run_tui(app: object, args: argparse.Namespace) -> tuple[bool, bool]:
         fork_args = copy.copy(args)
         fork_args.resume = fork_id
         fork_args.continue_session = False
+        fork_args.launch_account = None
         fork_args.prompt = None
         fork_args.no_session = False
         return create_app(fork_args, account_homes=app._account_homes)
