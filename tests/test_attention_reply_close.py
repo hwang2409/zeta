@@ -17,6 +17,7 @@ from typing import Any
 
 import pytest
 
+from tests.support.owned import hang_guard
 from zeta import attention_reply_hook, storage_format
 from zeta.attention_decisions import format_open_decisions, open_decisions
 from zeta.attention_records import (
@@ -427,7 +428,9 @@ def test_a_reply_addressed_to_a_dead_owner_reaches_its_successor(tmp_path: Path)
         assert reply in {record["id"] for record in env.inbox.list(env.project)["new"]}
 
 
-def test_the_owner_waits_for_a_journal_that_holds_the_lock_at_epoch_19(tmp_path: Path) -> None:
+def test_the_owner_waits_for_a_journal_that_holds_the_lock_at_epoch_19(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     # mutation: classification before journal recovery -> the owner's poll sees the open item and refuses.
     with _env(tmp_path, epoch=19) as env:
         item = env.ask("B")
@@ -435,16 +438,31 @@ def test_the_owner_waits_for_a_journal_that_holds_the_lock_at_epoch_19(tmp_path:
         owner.poll()
         results: list[tuple] = []
         polls: list[threading.Thread] = []
+        waiting = threading.Event()
+        real_lock = AttentionReplies._lock
+
+        def lock(self):
+            if threading.current_thread() in polls:
+                waiting.set()  # the poll now waits for the journal's lock
+            return real_lock(self)
+
+        # test-contract: seam observe the poll reaching the owner's attention lock
+        monkeypatch.setattr(AttentionReplies, "_lock", lock)
 
         def poll_now() -> None:
             # The owner polls at publish time, while the journal still holds the lock.
-            thread = threading.Thread(target=lambda: results.append(owner.poll()))
-            polls.append(thread)
-            thread.start()
-            thread.join(1.0)
+            def run() -> None:
+                try:
+                    results.append(owner.poll())
+                finally:
+                    waiting.set()
+
+            polls.append(threading.Thread(target=run))
+            polls[0].start()
+            assert waiting.wait(hang_guard()), "the owner poll neither waited nor finished"
 
         AttentionReplies(env.home, env.sid("B"), on_inbox_visible=poll_now).reply(item, "journal answer", env.sid("A"))
-        polls[0].join(10)
+        polls[0].join(hang_guard())
         assert not polls[0].is_alive()
 
         assert env.record("B", item).status == "resolved"
