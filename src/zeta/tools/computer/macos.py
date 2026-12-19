@@ -14,7 +14,7 @@ from contextlib import suppress
 from pathlib import Path
 from typing import Any, get_args
 
-from ...cli.computer import DEFAULT_SOCKET_PATH, DEFAULT_STATE_DIR
+from ...computer_paths import DEFAULT_SOCKET_PATH
 from .executor import ExecutorFailure, FailureKind, Frame, Point
 
 logger = logging.getLogger(__name__)
@@ -479,8 +479,6 @@ class MacOSComputerExecutor:
 
 
 __all__ = [
-    "DEFAULT_SOCKET_PATH",
-    "DEFAULT_STATE_DIR",
     "INITIAL_IMAGE_SIZE",
     "MacOSComputerExecutor",
     "send_helper_request",

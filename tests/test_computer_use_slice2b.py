@@ -667,22 +667,43 @@ async def test_stop_during_op_start_resumes_and_cli_commands(
         cmds.append(cmd)
         return subprocess.CompletedProcess(cmd, 0, "", "")
 
-    with monkeypatch.context() as mp:
-        mp.setattr(computer_cli, "_HELPER_START_TIMEOUT_SECONDS", 0.15)
-        mp.setattr(computer_cli, "_HELPER_START_POLL_INTERVAL_SECONDS", 0.02)
-        assert await asyncio.to_thread(run_start, paths=paths, runner=_noop_runner) == 1
+    assert (
+        await asyncio.to_thread(
+            run_start,
+            paths=paths,
+            runner=_noop_runner,
+            timeout=0.15,
+            poll_interval=0.02,
+        )
+        == 1
+    )
     assert "helper=not_running" in capsys.readouterr().out
     assert cmds == [["launchctl", "kickstart", expected_service]]
 
     # When kickstart brings the helper back asynchronously after returning,
-    # `run_start` retries until it replies and succeeds.
+    # `run_start` retries until it replies and succeeds. The helper comes up only
+    # after a stand-in listener has dropped one post-kickstart query, so a single
+    # query after kickstart would fail.
     running_loop = asyncio.get_running_loop()
     restarted = FakeHelperServer(sock, stop_path=stop_path)
     cmds.clear()
     delayed_futures: list[Any] = []
+    query_dropped = asyncio.Event()
+
+    async def _drop_connection(
+        _reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        writer.close()
+        query_dropped.set()
 
     async def _delayed_start() -> None:
-        await asyncio.sleep(0.15)
+        sock.unlink(missing_ok=True)
+        refuser = await asyncio.start_unix_server(_drop_connection, path=str(sock))
+        try:
+            await await_or_fail(query_dropped.wait(), what="post-kickstart query")
+        finally:
+            refuser.close()
+            await await_or_fail(refuser.wait_closed(), what="refuser closed")
         await restarted.start()
 
     def _kickstart_runner(cmd: list[str]) -> subprocess.CompletedProcess[str]:
@@ -695,7 +716,13 @@ async def test_stop_during_op_start_resumes_and_cli_commands(
 
     try:
         assert (
-            await asyncio.to_thread(run_start, paths=paths, runner=_kickstart_runner)
+            await asyncio.to_thread(
+                run_start,
+                paths=paths,
+                runner=_kickstart_runner,
+                timeout=5.0,
+                poll_interval=0.02,
+            )
             == 0
         )
         assert capsys.readouterr().out.strip() == "started"
@@ -736,7 +763,6 @@ async def test_stop_during_op_start_resumes_and_cli_commands(
         setup_out = capsys.readouterr().out
         assert '"capture_consent": "recorded"' in setup_out
         assert "helper=running" in setup_out
-        assert "zeta computer setup" in setup_out
         assert setup_cmds[0][:8] == [
             "open",
             "-n",

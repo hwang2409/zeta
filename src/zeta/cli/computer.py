@@ -17,8 +17,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-DEFAULT_STATE_DIR = Path.home() / ".zeta" / "computer"
-DEFAULT_SOCKET_PATH = DEFAULT_STATE_DIR / "helper.sock"
+from ..computer_paths import DEFAULT_SOCKET_PATH, DEFAULT_STATE_DIR
 
 HELPER_BUNDLE_ID = "dev.zeta.computer-helper"
 DEFAULT_SIGNING_IDENTITY = "Zeta Local Code Signing"
@@ -113,23 +112,15 @@ def _wait_for_helper(
     socket_path: Path,
     op: str,
     *,
-    timeout: float | None = None,
-    poll_interval: float | None = None,
+    timeout: float = _HELPER_START_TIMEOUT_SECONDS,
+    poll_interval: float = _HELPER_START_POLL_INTERVAL_SECONDS,
 ) -> tuple[dict[str, Any] | None, str | None]:
-    resolved_timeout = (
-        _HELPER_START_TIMEOUT_SECONDS if timeout is None else timeout
-    )
-    resolved_interval = (
-        _HELPER_START_POLL_INTERVAL_SECONDS
-        if poll_interval is None
-        else poll_interval
-    )
-    deadline = time.monotonic() + max(0.0, resolved_timeout)
+    deadline = time.monotonic() + max(0.0, timeout)
     last_error: str | None = None
     while True:
         remaining = deadline - time.monotonic()
         per_call_timeout = (
-            min(2.0, max(0.1, remaining)) if resolved_timeout > 0 else 2.0
+            min(2.0, max(0.1, remaining)) if timeout > 0 else 2.0
         )
         reply, error = _query_helper(socket_path, op, timeout=per_call_timeout)
         if reply is not None:
@@ -138,7 +129,7 @@ def _wait_for_helper(
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             return None, last_error
-        time.sleep(min(resolved_interval, remaining))
+        time.sleep(min(poll_interval, remaining))
 
 
 def _run_cmd(cmd: list[str]) -> subprocess.CompletedProcess[str]:
@@ -242,6 +233,8 @@ def run_start(
     *,
     paths: ComputerPaths | None = None,
     runner: Callable[[list[str]], subprocess.CompletedProcess[str]] = _run_cmd,
+    timeout: float = _HELPER_START_TIMEOUT_SECONDS,
+    poll_interval: float = _HELPER_START_POLL_INTERVAL_SECONDS,
 ) -> int:
     """Remove the stop file and tell the helper to resume, kickstarting it on macOS if down."""
 
@@ -250,7 +243,9 @@ def run_start(
     reply, _ = _query_helper(resolved.socket_path, "start", timeout=2.0)
     if reply is None and sys.platform == "darwin":
         _kickstart_helper(runner)
-        reply, _ = _wait_for_helper(resolved.socket_path, "start")
+        reply, _ = _wait_for_helper(
+            resolved.socket_path, "start", timeout=timeout, poll_interval=poll_interval
+        )
     if reply is None:
         print("helper=not_running")
         return 1
@@ -552,8 +547,6 @@ def _handle_uninstall(_args: argparse.Namespace) -> int:
 
 
 __all__ = [
-    "DEFAULT_SOCKET_PATH",
-    "DEFAULT_STATE_DIR",
     "ComputerPaths",
     "add_computer_parser",
     "default_paths",
