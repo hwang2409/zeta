@@ -24,7 +24,8 @@ from .attention_records import (
     broken_record_refusal,
     observed_epoch_for_session,
 )
-from .project_inbox import AGENT_ORIGIN, USER_ORIGIN, ProjectInbox, ReplyCandidate
+from .project_inbox import AGENT_ORIGIN, USER_ORIGIN, ProjectInbox
+from .project_inbox_replies import ReplyCandidate
 from .runtime.project_registry_state import (
     ProjectRegistryState,
     available_project_registry,

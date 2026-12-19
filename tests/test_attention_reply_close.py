@@ -19,9 +19,9 @@ from typing import Any
 
 import pytest
 
-from tests.support.owned import hang_guard
+from tests.support.owned import await_or_fail, hang_guard
 from tests.support.serve_close import close_serve
-from zeta import attention_reply_hook, storage_format
+from zeta import storage_format
 from zeta.attention_decisions import format_open_decisions, open_decisions
 from zeta.attention_records import (
     AttentionRecord,
@@ -31,11 +31,13 @@ from zeta.attention_records import (
     state_attention_rows,
 )
 from zeta.attention_replies import AttentionReplies
-from zeta.attention_reply_hook import AttentionReplyHook
 from zeta.core.session import SessionManager
 from zeta.core.session_execution import OwnerHint, SessionExecutionLease
 from zeta.core.session_files import child_directory, session_root
 from zeta.project_inbox import AGENT_ORIGIN, ProjectInbox, ProjectInboxScanner
+from zeta.project_inbox_replies import hook as attention_reply_hook
+from zeta.project_inbox_replies import poll_snapshot
+from zeta.project_inbox_replies.hook import AttentionReplyHook
 from zeta.runtime.project_registry_state import ProjectRegistryState
 
 
@@ -192,7 +194,7 @@ def test_an_agent_reply_is_recorded_unverified_and_the_item_stays_open(tmp_path:
 
         if case == "authorless":
             # A record with no author (written below the delegation epoch) never closes.
-            [candidate] = env.inbox.poll_snapshot(env.project).candidates
+            [candidate] = poll_snapshot(env.inbox, env.project).candidates
             hook = env.scanner("B").reply_hook
             notices, transient = hook.handle([dataclasses.replace(candidate, author=None)])
             assert not transient
@@ -550,9 +552,11 @@ def test_reply_keys_round_trip_and_are_refused_below_the_epoch(tmp_path: Path) -
 @pytest.mark.asyncio
 async def test_a_serve_user_reply_closes_the_item_and_the_notice_reaches_the_client(tmp_path: Path) -> None:
     # mutation: the scanner never calls the hook -> the item stays open and no notice event arrives.
+    from tests.support.fake_backend import FakeBackend, ScriptedTurn
     from tests.support.server_client import read_until, request
     from tests.test_server import _connect
     from zeta.project_registry import ProjectRegistry
+    from zeta.protocol.types import TextContent
     from zeta.server import ZetaServer
 
     home, cwd = tmp_path / "home", tmp_path / "work"
@@ -566,7 +570,13 @@ async def test_a_serve_user_reply_closes_the_item_and_the_notice_reaches_the_cli
             registry._storage_lease.close()
 
     project_id = await asyncio.to_thread(create_project)
-    server = ZetaServer(home=home, cwd=cwd, port=0, provider="codex")
+    server = ZetaServer(
+        home=home,
+        cwd=cwd,
+        port=0,
+        provider="codex",
+        backend_factory=lambda *_: (FakeBackend([ScriptedTurn(content=[TextContent("noted")])]), "offline"),
+    )
     reader, writer = await _connect(server)
     try:
         features = ["projects", "project_writes_v1", "inbox_reply_to_v1"]
@@ -600,7 +610,19 @@ async def test_a_serve_user_reply_closes_the_item_and_the_notice_reaches_the_cli
         record = await asyncio.to_thread(AttentionStore(session_dir, writer_epoch=20).get, item)
         assert (record.status, record.decision) == ("resolved", "use postgres")
         assert record.resolved_by == ResolvedBy(message_id, project_id, session_id)
+        # The inbox reply also wakes the session; wait for that turn to settle before /decisions.
+        await read_until(
+            reader,
+            lambda frame: frame.get("params", {}).get("event") == "agent_end",
+            timeout=hang_guard(),
+            what="inbox wake turn",
+        )
+        # test-contract: seam no public event signals post-agent_end turn-task teardown
+        turn_task = server.controllers.attached().control._turn_task
+        if turn_task is not None:
+            await await_or_fail(asyncio.shield(turn_task), what="inbox wake turn cleanup")
         rows = await request(reader, writer, 4, "slash_run", {"session_id": session_id, "text": "/decisions closed"})
+        assert "result" in rows[-1], rows
         assert f"session {session_id[:8]} · message {message_id[:8]} · pick a database" in (
             rows[-1]["result"]["text"]
         )

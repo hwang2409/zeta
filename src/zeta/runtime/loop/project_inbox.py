@@ -8,13 +8,13 @@ from dataclasses import dataclass
 from typing import Any
 
 from ...agent.pending_delivery import NotificationInput
-from ...attention_reply_hook import AttentionReplyHook, ReplyNotice
 from ...project_inbox import (
     SENT_STATUS_EVENT,
     InboxError,
     InboxMessageSender,
     ProjectInboxScanner,
 )
+from ...project_inbox_replies.hook import AttentionReplyHook, ReplyNotice
 from ...project_inbox_sent import SentMessageTracker
 from ...project_inbox_sent.notifications import NEUTRAL_INBOX_TEXT
 from ...project_registry import ProjectRegistryError

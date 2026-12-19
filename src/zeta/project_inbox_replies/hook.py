@@ -12,7 +12,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 
-from .attention_decisions import (
+from ..attention_decisions import (
     ItemOwner,
     attention_owners,
     dead_owner,
@@ -20,10 +20,10 @@ from .attention_decisions import (
     owner_state,
     reply_origin,
 )
-from .attention_replies import AttentionReplies, MessageReplyOutcome, resolved_outcome
-from .core.session import SessionMetadata
-from .project_inbox import ReplyCandidate
-from .runtime.project_registry_state import ProjectRegistryState
+from ..attention_replies import AttentionReplies, MessageReplyOutcome, resolved_outcome
+from ..core.session import SessionMetadata
+from ..runtime.project_registry_state import ProjectRegistryState
+from . import ReplyCandidate
 
 _WRITES = frozenset({"applied", "unverified"})
 _OWNER_NOTICES = frozenset({"already-resolved", "refused"})

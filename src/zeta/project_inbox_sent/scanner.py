@@ -10,8 +10,9 @@ from ..project_registry import ProjectRegistry
 from . import SentLedgerOutcome, SentMessageTracker
 
 if TYPE_CHECKING:
-    from ..attention_reply_hook import AttentionReplyHook, ReplyNotice
-    from ..project_inbox import InboxMessageSender, InboxSnapshot, ReplyCandidate
+    from ..project_inbox import InboxMessageSender
+    from ..project_inbox_replies import InboxSnapshot, ReplyCandidate
+    from ..project_inbox_replies.hook import AttentionReplyHook, ReplyNotice
 
 _Signature = tuple[int, tuple[tuple[str, int], ...]]
 _Poll = tuple[
@@ -101,8 +102,10 @@ class ProjectInboxScanner:
         return snapshot.messages, sent, self._apply_replies(snapshot)
 
     def _snapshot(self) -> InboxSnapshot:
-        return self.inbox.poll_snapshot(
-            self.project_id, session_id=self.session_id, known=self._known_replies
+        from ..project_inbox_replies import poll_snapshot
+
+        return poll_snapshot(
+            self.inbox, self.project_id, session_id=self.session_id, known=self._known_replies
         )
 
     def _apply_replies(self, snapshot: InboxSnapshot | None) -> tuple[ReplyNotice, ...]:
