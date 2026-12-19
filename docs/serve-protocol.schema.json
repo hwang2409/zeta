@@ -10641,6 +10641,12 @@
       "implies": [],
       "requires": []
     },
+    "memory_profile_kinds": {
+      "implies": [],
+      "requires": [
+        "state_read_v1"
+      ]
+    },
     "memory_updated": {
       "implies": [],
       "requires": []
@@ -10686,6 +10692,12 @@
     "project_init_v1": {
       "implies": [],
       "requires": []
+    },
+    "project_memory_entry_ops_v1": {
+      "implies": [],
+      "requires": [
+        "project_writes_v1"
+      ]
     },
     "project_writes_v1": {
       "implies": [],
@@ -14934,7 +14946,9 @@
                   "set",
                   "accept",
                   "undo",
-                  "resolve"
+                  "resolve",
+                  "add",
+                  "update"
                 ]
               },
               "target": {
@@ -16928,7 +16942,12 @@
                   "state",
                   "backlog",
                   "changelog",
-                  "legacy"
+                  "legacy",
+                  "commitments",
+                  "people",
+                  "preferences",
+                  "routines",
+                  "threads"
                 ]
               },
               {

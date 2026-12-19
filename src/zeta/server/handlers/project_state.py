@@ -8,7 +8,7 @@ from typing import Any
 from ... import attention_records, storage_format
 from ...attention_decisions import open_attention_items
 from ...attention_records import AttentionRecord
-from ...memory.transaction import STATE_MEMORY_KINDS
+from ...memory.transaction import PROFILE_MEMORY_KINDS, STATE_MEMORY_KINDS
 from ...project_inbox import ProjectInbox
 from ...project_inbox import is_message_id as _valid_message_id
 from ...project_registry import ProjectRegistry
@@ -25,14 +25,14 @@ _ORDER = {
 }
 _STATUSES = ("new", "claimed", "done")
 _FILTERS = {
-    "memory": ("kind", STATE_MEMORY_KINDS),
+    "memory": ("kind", PROFILE_MEMORY_KINDS),
     "inbox": ("status", _STATUSES),
     "attention": ("status", ("open", "done")),
 }
 _DETAILS = {"memory_detail": "memory_id", "inbox_detail": "message_id"}
 
 
-def request(collection: str, params: dict[str, Any]) -> tuple[tuple, Resume | None, int]:
+def request(collection: str, params: dict[str, Any], profile_kinds: bool) -> tuple[tuple, Resume | None, int]:
     project_id = params.get("project_id")
     allowed = {"project_id"} if collection != "projects" else set()
     if (collection not in {"projects", "attention"} or project_id is not None) and (
@@ -52,6 +52,8 @@ def request(collection: str, params: dict[str, Any]) -> tuple[tuple, Resume | No
         field, variants = _FILTERS[collection]
         allowed.add(field)
         value = params.get(field)
+        if collection == "memory" and not profile_kinds:
+            variants = STATE_MEMORY_KINDS
         if value is not None and value not in variants:
             raise InvalidParams("invalid filter")
     attention_list = None
@@ -86,7 +88,7 @@ def page(collection, snapshot, start, limit, fits):
     )
 
 
-def snapshot(home: Path, scope: tuple, stable: Callable) -> Any:
+def snapshot(home: Path, scope: tuple, stable: Callable, profile_kinds: bool) -> Any:
     collection, project_id, selector, *attention_list = scope
     resource = collection.removesuffix("_detail")
     manifest = home / "storage-format.json"
@@ -122,9 +124,9 @@ def snapshot(home: Path, scope: tuple, stable: Callable) -> Any:
                 return [_project_row(project, count, registry, inbox)
                         for project, count in registry.state_projects_read_only()]
             if collection == "memory":
-                return memory.state_rows(project_id, kind=selector)
+                return memory.state_rows(project_id, kind=selector, profile_kinds=profile_kinds)
             if collection == "memory_detail":
-                return memory.state_rows(project_id, memory_id=selector)
+                return memory.state_rows(project_id, memory_id=selector, profile_kinds=profile_kinds)
             if collection == "inbox":
                 return inbox.state_rows(project_id, status=selector)
             if collection == "inbox_detail":

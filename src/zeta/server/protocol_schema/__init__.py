@@ -212,6 +212,13 @@ FEATURE_EFFECTS: dict[FeatureDescriptor, str] = {
         '`state_inbox_detail`, `state_attention`, `state_sessions`, `state_session`, `state_agents`, '
         '`state_background_tasks`, `state_settings`, `state_accounts`, `state_storage`, and `state_retention`'
     ),
+    FeatureDescriptor.MEMORY_PROFILE_KINDS: (
+        '`state_memory` and `state_memory_detail` report the real kind of entries in projects with a '
+        'non-default memory profile instead of `legacy`, and the `kind` filter accepts those kinds'
+    ),
+    FeatureDescriptor.PROJECT_MEMORY_ENTRY_OPS_V1: (
+        '`project_memory_update` format 2 accepts `add` and `update`; without it they return `-32602`'
+    ),
     FeatureDescriptor.HOME_SETTINGS_V1: 'enables the [home settings](#home-settings-home_settings_v1-feature) resource family',
     FeatureDescriptor.AGENT_RUN_CATALOG_V1: 'enables the [agent run catalog](#agent-run-catalog-agent_run_catalog_v1-feature) resource family',
     FeatureDescriptor.CHILD_RUN_CONTROL_V1: 'enables the [child run control](#child-run-control-child_run_control_v1-feature) resource family',
