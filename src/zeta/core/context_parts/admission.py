@@ -27,6 +27,7 @@ from ...telemetry.facts import (
 from ...telemetry.final_body import current_logical_call, logical_call_scope
 from ...telemetry.owner import SessionOwner
 from ..session_tree_budget import BudgetPurpose, BudgetSource, SessionTreeBudget
+from .screenshot_retention import is_preserved_thinking_backend
 
 if TYPE_CHECKING:
     from ...telemetry import SpanHandle
@@ -169,6 +170,10 @@ class SessionRequestAdmission:
                 if operation is not None:
                     operation.phase(PhaseFact('dispatch', start, operation.offset_ns()))
                     operation.finish(OperationOutcome(Kind.CONTEXT, outcome, estimated_tokens))
+
+    @property
+    def preserved_thinking(self) -> bool:
+        return is_preserved_thinking_backend(self._backend)
 
     def update_backend(self, backend: CompletionBackend) -> None:
         """Replace the backend used by admitted compaction requests."""

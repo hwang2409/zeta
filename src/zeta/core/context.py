@@ -11,6 +11,7 @@ from .context_parts.budget import ContextRequestBudget
 from .context_parts.markers import ContextMarkerMixin
 from .context_parts.preparation import ContextPreparation
 from .context_parts.pressure import CompactionPressure, measure_compaction_pressure
+from .context_parts.screenshot_retention import ScreenshotMemo, is_preserved_thinking_backend, project_screenshots
 from .context_parts.types import (
     AssembledContext,
     _AssemblyPreparation,
@@ -183,6 +184,7 @@ class ContextAssembler(ContextMarkerMixin):
             lambda: self.estimator_token_budget,
             self._prompt_state,
         )
+        self._screenshot_memo = ScreenshotMemo()
         self._display_tokens = self._stored_display_tokens()
 
     @property
@@ -273,6 +275,7 @@ class ContextAssembler(ContextMarkerMixin):
         self._request_admission.update_backend(backend)
         self.compaction_policy.backend = self._request_admission
         self._preparation_owner.invalidate()
+        self._screenshot_memo.clear()
 
     def estimate_messages(self, messages: Sequence[Message]) -> int:
         """Count messages with the production context estimator."""
@@ -1089,16 +1092,16 @@ class ContextAssembler(ContextMarkerMixin):
             ([] if floor_plan.message is None else [floor_plan.message]),
             pinned_seq=pinned_seq,
         )
-        result_seqs = {
-            id(m): int(m.metadata["source_seq"])
-            for m in view_messages
-            if m.tool_result is not None
-        }
         # Interrupted results have no source row. Recreate them in the provider
         # projection with the same repair used when replaying the marker.
-        repaired = with_interrupted_results(
+        repaired = project_screenshots(with_interrupted_results(
             [_ContextItem(None, message) for message in view_messages], branch
-        )
+        ), preserved_thinking=is_preserved_thinking_backend(self.backend))
+        result_seqs = {
+            id(item.message): int(item.message.metadata["source_seq"])
+            for item in repaired
+            if item.message.tool_result is not None and "source_seq" in item.message.metadata
+        }
         proposed = floor_plan.proposed_messages(
             system_messages, [item.message for item in repaired]
         )
@@ -1469,7 +1472,7 @@ class ContextAssembler(ContextMarkerMixin):
                         legacy_pinned_seq=pinned_source_seqs.get(marker.id),
                     )
                 )
-        return with_interrupted_results(items, entries)
+        return project_screenshots(with_interrupted_results(items, entries), preserved_thinking=is_preserved_thinking_backend(self.backend), memo=self._screenshot_memo)
     @staticmethod
     def _branch_id(entries: Sequence[ConversationEntry]) -> str | None:
         return entries[-1].id if entries else None
