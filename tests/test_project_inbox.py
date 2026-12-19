@@ -1056,7 +1056,7 @@ def test_generation_gates_scan_and_each_mutation_advances_it(
     # test-contract: seam count message/body opens behind the scanner interface
     with mock.patch.object(scanner.inbox, "_read_record", counted_read):
         results = [scanner.poll() for _ in range(10)]
-    assert results == [(None, ())] * 10
+    assert results == [(None, (), ())] * 10
     assert reads == 0
 
 

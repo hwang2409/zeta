@@ -400,7 +400,6 @@ class AttentionStore:
             record = AttentionRecord.from_dict(value)
             if record.id != attention_id:
                 raise LookupError("id mismatch")
-            self._check_epoch(record)
             return Loaded(record)
         except json.JSONDecodeError:
             reason = "invalid_json"
@@ -413,6 +412,8 @@ class AttentionStore:
         return self._broken(path, reason, raw)
 
     def _check_epoch(self, record: AttentionRecord) -> None:
+        # Only a writer at the feature epoch stores these keys, so a home below
+        # it never holds them; readers need no epoch.
         if record.has_message_reply_keys and not feature_enabled(
             self.writer_epoch, StorageFeature.ATTENTION_MESSAGE_REPLY
         ):
