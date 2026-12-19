@@ -13,7 +13,8 @@ from ...protocol.types import StructuredToolResult, ToolImageBlock
 from .._action_metadata import ToolAction
 from .._results import _error_result, _success_result, text_block
 from ..registry import ToolRegistry
-from .executor import ComputerExecutor, ExecutorFailure, Point
+from . import target as _target
+from .executor import ComputerExecutor, ExecutorFailure, Point, format_failure
 from .scaling import (
     OutOfBounds,
     ScreenGeometry,
@@ -246,10 +247,7 @@ def _image_result(
 
 
 def _failure_result(exc: ExecutorFailure) -> StructuredToolResult:
-    text = f"{exc.kind}: {exc.message}"
-    if exc.completed:
-        text = f"{text}; the action was performed"
-    return _error_result(text)
+    return _error_result(format_failure(exc))
 
 
 def _optional_point(
@@ -546,7 +544,18 @@ def register(registry: ToolRegistry) -> None:
         parallel_safe=False,
         requires_approval=True,
         client_tool=client_tool_marker,
-        halts_batch=True,
+        halt_group="computer",
+    )
+    registry.register_session_tool(
+        "computer_target",
+        _target.make_handler(executor),
+        binding="loop",
+        description=_target.DESCRIPTION,
+        parameters=_target.PARAMETERS,
+        actions=_target.ACTIONS,
+        parallel_safe=False,
+        requires_approval=True,
+        halt_group="computer",
     )
 
 

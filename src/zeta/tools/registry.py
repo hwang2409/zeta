@@ -191,7 +191,7 @@ class ToolDefinition:
     actions: Mapping[str, ToolAction] | None = None
     code_only: bool = False  # callable only inside `code`; never in the top-level tool list
     client_tool: Callable[[], Mapping[str, Any]] | None = None
-    halts_batch: bool = False
+    halt_group: str | None = None  # an error halts later calls of every tool in this group
     def schema(self) -> ToolSchema:
         return {"name": self.name, "description": self.description, "parameters": copy.deepcopy(self.parameters), **({"client_tool": dict(self.client_tool())} if self.client_tool else {})}
 def _copy_definition(
@@ -473,7 +473,7 @@ class ToolRegistry(_RegistryPolicyMixin, _CallPreparationMixin, _LiveConfigRegis
         approval_subject_resolver: Callable[[Mapping[str, object]], str | None] | None = None,
         call_preparer: Callable[[ToolCall], Awaitable[ToolCall]] | None = None,
         code_only: bool = False,
-        client_tool: Callable[[], Mapping[str, Any]] | None = None, halts_batch: bool = False,
+        client_tool: Callable[[], Mapping[str, Any]] | None = None, halt_group: str | None = None,
     ) -> ToolDefinition:
         if type(name) is not str or not name:
             raise ValueError("tool name must be a nonempty string")
@@ -552,7 +552,7 @@ class ToolRegistry(_RegistryPolicyMixin, _CallPreparationMixin, _LiveConfigRegis
             call_preparer=call_preparer,
             actions=normalized_actions,
             code_only=code_only,
-            client_tool=client_tool, halts_batch=halts_batch,
+            client_tool=client_tool, halt_group=halt_group,
         )
         self._tools[name] = definition
         self._mcp_owned.pop(name, None)

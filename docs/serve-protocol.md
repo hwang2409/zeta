@@ -3262,6 +3262,27 @@ tool batches within an agent turn and released via `release_all()` at agent turn
 end and on abort/cancel; `release_all()` failures are logged and swallowed so
 they never replace a batch or turn outcome.
 
+### Computer target tool
+
+The `computer_target` tool is registered alongside `computer` whenever a root
+session has a configured `[computer]` executor (`"fake"` or `"macos"`), and is
+never inherited by child sessions.
+
+No new serve events, fields, or schema types are added. Live `tool_start` and
+`tool_end` events and history reads carry `tool_call.name = "computer_target"`
+with `tool_call.arguments` set to `{"action": "list"}`,
+`{"action": "select", "bundle_id": <bundle_id>}` (with optional
+`"window_title"`), or `{"action": "launch", "bundle_id": <bundle_id>}`.
+`select` and `launch` declare `bundle_id` as their approval subject, so rules
+such as `computer_target(select com.apple.TextEdit)` apply through the standard
+approval flow. Successful results carry a summary text block and
+`structured_content` (`{"targets": [...]}` for `list`,
+`{"target": ..., "title": ...}` for `select`, or
+`{"bundle_id": ..., "pid": ...}` for `launch`). Executor failures map to error
+`tool_result` entries with `<kind>: <message>` content (such as `hard_denied`,
+`not_allowed`, `stale`, or `unsupported`); after a successful `select`, the
+next `computer` `screenshot` captures the pinned window.
+
 An agent profile with `harness: agy` selects the enabled `agy` entry in the trusted
 home-level `$ZETA_HOME/acp.json`. It runs as a background child and uses the same
 child list, send, cancel, and completion paths as native children. It requires an

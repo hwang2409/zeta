@@ -2138,6 +2138,12 @@ def _tool_contract_events(name: str) -> tuple[StreamEvent, StreamEvent, StreamEv
             **({"handle": "sample"} if name == "agent_status" else {}),
             # computer header renders its action and text/coordinate summary.
             **({"action": "type", "text": "sample"} if name == "computer" else {}),
+            # computer_target header renders its action and bundle_id.
+            **(
+                {"action": "select", "bundle_id": "com.example.sample"}
+                if name == "computer_target"
+                else {}
+            ),
         },
     )
     start = StreamEvent(StreamEventType.TOOL_EXECUTION_START, tool_call=call)
