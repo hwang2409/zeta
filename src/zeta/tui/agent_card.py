@@ -1261,13 +1261,11 @@ class AgentNavigation:
         self, path: Path, fallback: dict[str, Any] | None = None
     ) -> dict[str, Any]:
         lifecycle_path = path / "agent_lifecycle.json"
-        key: tuple[object, ...]
         try:
             stat = lifecycle_path.stat()
-            key = (1, stat.st_mtime_ns, stat.st_size, stat.st_ino)
+            key: tuple[object, ...] = (1, stat.st_mtime_ns, stat.st_size, stat.st_ino)
         except OSError:
-            # Without a lifecycle the parent's marker supplies the label, and the parent
-            # can write it after the child's state: a new marker must refresh the entry.
+            # No lifecycle yet: the parent's marker, written later, supplies the label.
             try:
                 stat = (path / "session_state.json").stat()
                 key = (0, stat.st_mtime_ns, stat.st_size, stat.st_ino, fallback)
