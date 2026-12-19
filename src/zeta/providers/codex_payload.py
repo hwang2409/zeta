@@ -223,6 +223,8 @@ def build_responses_payload(
 
     tools: list[dict[str, Any]] = []
     for schema in tool_schemas:
+        if "client_tool" in schema:
+            continue
         name = schema.get("name")
         if type(name) is not str or not name:
             raise CodexHTTPError("tool schema name must be a nonempty string")

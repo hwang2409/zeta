@@ -92,6 +92,7 @@ from .cards.shared import tool_duration
 from .cards.tool import (
     TOOL_CARD_REGISTRY,
     code_label,
+    computer_header,
     is_image_read,
     read_content,
     read_header,
@@ -807,6 +808,8 @@ def tool_summary(event: StreamEvent, scan: _BoundedToolOutput | None = None) -> 
         line = "tool"
     elif name == "read":
         line = read_header(call, read_content(event)[0], result, is_image_read(result)).plain
+    elif name == "computer":
+        line = computer_header(call, result).plain
     elif name in {"bash", "exec"}:
         lines = (command(call.arguments) or "").strip("\n").split("\n", 1)
         line = f"{call.name} {_strip_terminal_controls(lines[0])}".rstrip() + (" …" if len(lines) > 1 else "")

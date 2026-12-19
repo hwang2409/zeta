@@ -109,6 +109,18 @@ async def _publish_project_registry_notice(self, controller: SessionUse | Sessio
             ),
             session_id=runtime.session_id,
         )
+    for index, text in enumerate(runtime.notices):
+        await controller.control._event(
+            StreamEvent(
+                StreamEventType.AGENT_NOTIFICATION,
+                data={
+                    "notification_id": f"session-notice:{runtime.session_id}:{index}",
+                    "kind": "harness_notice",
+                    "text": text,
+                },
+            ),
+            session_id=runtime.session_id,
+        )
 
 
 @dataclass(frozen=True, slots=True)

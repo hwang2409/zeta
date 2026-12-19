@@ -111,6 +111,7 @@ _TOP_KEYS = frozenset(
         "otel",
         "voice",
         "subscription_proxy",
+        "computer",
     }
 )
 _PROJECT_SAFE_KEYS = frozenset(
@@ -132,6 +133,8 @@ _ANTHROPIC_KEYS = frozenset({"oauth_compat"})
 _COMMAND_KEYS = frozenset({"command_niceness"})
 _VOICE_KEYS = frozenset({"engine", "model"})
 _AGENTS_KEYS = frozenset({"explicit_finish", "max_depth", "stall_notice_minutes"})
+_COMPUTER_KEYS = frozenset({"executor"})
+_COMPUTER_EXECUTORS = frozenset({"fake"})
 _EMPTY_MAPPING: Mapping[str, Any] = MappingProxyType({})
 
 
@@ -209,6 +212,7 @@ class Settings:
     otel_endpoint: str | None = None
     voice_engine: str = DEFAULT_VOICE_ENGINE
     voice_model: str = DEFAULT_VOICE_MODEL
+    computer_executor: str | None = None
     redacted_keys: tuple[str, ...] = ()
 
 
@@ -253,6 +257,7 @@ class ResolvedConfig:
     codex_proxy_configured: bool = False
     voice_engine: str = DEFAULT_VOICE_ENGINE
     voice_model: str = DEFAULT_VOICE_MODEL
+    computer_executor: str | None = None
     configured_model: str | None = None
 
 
@@ -495,6 +500,7 @@ def resolve(
         codex_proxy_configured=settings.codex_proxy is not None,
         voice_engine=settings.voice_engine,
         voice_model=settings.voice_model,
+        computer_executor=settings.computer_executor,
         configured_model=settings.model,
     )
 
@@ -689,6 +695,22 @@ def _validated_voice(voice: object) -> tuple[str, str]:
     return voice_engine, voice_model
 
 
+def _validated_computer(data: Mapping[str, Any]) -> str | None:
+    if "computer" not in data:
+        return None
+    table = data["computer"]
+    if not isinstance(table, Mapping) or set(table) - _COMPUTER_KEYS:
+        raise SettingsError("invalid [computer] settings")
+    if "executor" not in table:
+        return None
+    executor = table["executor"]
+    if type(executor) is not str or executor not in _COMPUTER_EXECUTORS:
+        raise SettingsError(
+            f"computer.executor must be one of {sorted(_COMPUTER_EXECUTORS)}"
+        )
+    return executor
+
+
 def _validate(
     data: Mapping[str, Any], notices: list[str], warnings: list[str]
 ) -> Settings:
@@ -786,6 +808,7 @@ def _validate(
         except TelemetryError as exc:
             raise SettingsError(str(exc)) from None
     voice_engine, voice_model = _validated_voice(data.get("voice", {}))
+    computer_executor = _validated_computer(data)
     mcp = data.get("mcp", {})
     mcp_limits = _validated_mcp_limits(mcp)
     mcp = cast(Mapping[str, Any], mcp)
@@ -838,6 +861,7 @@ def _validate(
         otel_endpoint=otel_endpoint,
         voice_engine=voice_engine,
         voice_model=voice_model,
+        computer_executor=computer_executor,
     )
 
 

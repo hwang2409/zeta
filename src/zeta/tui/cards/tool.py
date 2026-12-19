@@ -12,6 +12,7 @@ from rich.syntax import Syntax
 from rich.text import Text
 
 from ...core.context_parts.code_audit import code_projection
+from ...core.tool_dispatch import HALT_TEXT
 from ...protocol.types import StreamEvent, ToolCall, flatten_tool_content
 from .. import theme
 from ..hyperlinks import linked_lines
@@ -749,4 +750,105 @@ def skill_tool_card(event: StreamEvent, running: bool) -> RenderableType:
         call,
         Text("prompt loaded", style=theme.DIM),
         header=Text.assemble(("skill", theme.COMMAND), (f" {label}", theme.BODY)),
+    )
+
+
+def _safe_tuple(values: list[Any]) -> str:
+    return f"({', '.join(strip_terminal_controls(str(v)) for v in values)})"
+
+
+def _computer_arg_summary(arguments: dict[str, Any]) -> str:
+    action = arguments.get("action")
+    if action == "scroll":
+        direction = arguments.get("scroll_direction")
+        amount = arguments.get("scroll_amount")
+        if isinstance(direction, str) and type(amount) is int:
+            return f"{strip_terminal_controls(direction)} {amount}"
+    if action == "left_click_drag":
+        start = arguments.get("start_coordinate")
+        end = arguments.get("coordinate")
+        if (
+            isinstance(start, list)
+            and len(start) == 2
+            and isinstance(end, list)
+            and len(end) == 2
+        ):
+            return f"{_safe_tuple(start)} → {_safe_tuple(end)}"
+    coordinate = arguments.get("coordinate")
+    if isinstance(coordinate, list) and len(coordinate) == 2:
+        return _safe_tuple(coordinate)
+    if action == "zoom":
+        region = arguments.get("region")
+        if isinstance(region, list) and len(region) == 4:
+            return _safe_tuple(region)
+    if action in {"type", "key", "hold_key"} and isinstance(arguments.get("text"), str):
+        raw = strip_terminal_controls(arguments["text"]).replace("\n", " ")
+        preview = raw if len(raw) <= 32 else f"{raw[:31]}…"
+        if action == "hold_key" and arguments.get("duration") is not None:
+            return f'"{preview}" {strip_terminal_controls(str(arguments["duration"]))}s'
+        return f'"{preview}"'
+    if action == "wait" and arguments.get("duration") is not None:
+        return f"{strip_terminal_controls(str(arguments['duration']))}s"
+    return ""
+
+
+def computer_header(call: ToolCall, result: Any | None = None) -> Text:
+    raw_action = call.arguments.get("action")
+    action = (
+        strip_terminal_controls(raw_action)
+        if isinstance(raw_action, str) and raw_action
+        else ""
+    )
+    summary = _computer_arg_summary(call.arguments)
+    parts: list[tuple[str, str]] = [("computer", theme.COMMAND)]
+    if action:
+        parts.append((f" {action}", theme.BODY))
+    if summary:
+        parts.append((f" {summary}", theme.DIM))
+    if result is not None and is_image_read(result):
+        structured = result.structured_content
+        width = structured.get("width")
+        height = structured.get("height")
+        span = (
+            f"image {width}x{height}"
+            if type(width) is int and type(height) is int
+            else "image"
+        )
+        parts.append((f" · {span}", theme.DIM))
+    return Text.assemble(*parts)
+
+
+@register_tool_card("computer")
+def computer_tool_card(event: StreamEvent, running: bool) -> RenderableType:
+    call = event.tool_call
+    if call is None:
+        return tool_card(event, running=running)
+    if running or event.tool_result is None:
+        return Text(
+            f"⏺ {computer_header(call).plain} · running",
+            style=theme.RECEIPT,
+            overflow="ellipsis",
+            no_wrap=True,
+        )
+    result = event.tool_result
+    header = computer_header(call, result)
+    text = tool_content(event)
+    if result.is_error:
+        if text == HALT_TEXT:
+            return tool_panel(call, safe_text(text, style=theme.DIM), header=header)
+        return tool_panel(
+            call,
+            safe_text(text, style=theme.ERROR) if text else None,
+            header=header_with_status(header, failure_status(result)),
+        )
+    if is_image_read(result):
+        return tool_panel(
+            call,
+            safe_text(text, style=theme.DIM) if text else None,
+            header=header,
+        )
+    return tool_panel(
+        call,
+        safe_text(text, style=theme.BODY) if text else None,
+        header=header,
     )

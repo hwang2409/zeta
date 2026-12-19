@@ -32,6 +32,7 @@ from ..memory.provider import complete_reconciliation
 from ..memory.reconciler import ReconciliationResponse
 from ..models.catalog import default_model, provider_for_model
 from ..protocol.types import CompletionBackend, StreamEvent
+from ..providers.anthropic_payload import computer_wire
 from ..providers.completion import CompletionRetryBudget
 from ..providers.rate_limit_hold import credential_fingerprint
 from ..skills import SkillCatalog
@@ -44,6 +45,7 @@ from ..telemetry.recorder import ObservationRecorder
 from ..tools._shared import tool_process_record
 from ..tools._shared.user_discovery import ExternalToolDiscovery, apply_external_tools
 from ..tools.code._guest import missing_runtime_notice
+from ..tools.computer.executor import build_executor as build_computer_executor
 from ..tools.registry import ToolRegistry
 from ..tools.relay import register_relay
 from .loop import AgentLoop
@@ -98,6 +100,7 @@ class RuntimeComposition:
     account_homes: AccountHomes
     memory_reconciler: AutoMemoryReconciler | None = None
     project_registry_busy: bool = False
+    notices: tuple[str, ...] = ()
 
 
 def compose_runtime(
@@ -307,6 +310,15 @@ def compose_runtime(
             loop_kwargs["runtime_prompt"] = runtime_prompt
         if max_turns is not None and max_turns > 0:
             loop_kwargs["max_turns"] = max_turns
+        composition_notices: list[str] = []
+        computer_executor = build_computer_executor(config.computer_executor)
+        if computer_executor is not None and (
+            provider != "claude" or computer_wire(selected_model) is None
+        ):
+            composition_notices.append(
+                f"computer use is not available on {selected_model}; "
+                "the computer tool stays hidden for this model"
+            )
         registry = ToolRegistry(
             opened.store.cwd,
             approval_policy=policy,
@@ -317,6 +329,7 @@ def compose_runtime(
             project_registry=project_registry,
             inbox_enabled=config.inbox_enabled and project_registry is not None,
             code_mode_enabled=config.code_mode_enabled and missing_runtime_notice() is None,
+            computer_executor=computer_executor,
             command_niceness=config.command_niceness,
             tool_allow=tool_policy.allow,
             tool_deny=tool_policy.deny,
@@ -545,6 +558,7 @@ def compose_runtime(
                 if project_discovery is not None
                 else False
             ),
+            notices=tuple(composition_notices),
         )
         cleanup.pop_all()
         if capture_recorder is not None:
