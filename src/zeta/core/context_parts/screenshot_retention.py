@@ -14,7 +14,6 @@ from ...protocol.types import (
     ThinkingContent,
     ToolContentBlock,
     ToolImageBlock,
-    ToolResult,
     ToolTextBlock,
     ToolUseContent,
     flatten_tool_content,
@@ -68,17 +67,6 @@ def _has_thinking(message: Message) -> bool:
     )
 
 
-def _has_stored_screenshot_stub(result: ToolResult) -> bool:
-    if SCREENSHOT_STUB_PREFIX in result.content:
-        return True
-    if result.content_blocks is None:
-        return False
-    return any(
-        block["type"] == "text" and SCREENSHOT_STUB_PREFIX in block["text"]
-        for block in result.content_blocks
-    )
-
-
 def _stub_computer_images(message: Message) -> Message:
     result = message.tool_result
     if result is None or result.content_blocks is None:
@@ -111,6 +99,79 @@ def _strip_thinking(message: Message) -> Message:
     return replace(message, content=content)
 
 
+def _plan(
+    items: Sequence[_ContextItem],
+    *,
+    preserved_thinking: bool,
+) -> tuple[dict[int, tuple[int, ...]], int | None] | None:
+    """Identify computer screenshot results to stub and the thinking cutoff index."""
+    computer_ids = {
+        block.tool_call.id
+        for item in items
+        for block in item.message.content
+        if isinstance(block, ToolUseContent)
+        and block.tool_call.name == COMPUTER_TOOL_NAME
+    }
+    if not computer_ids:
+        return None
+
+    with_images: list[tuple[int, tuple[int, ...]]] = []
+    for index, item in enumerate(items):
+        result = item.message.tool_result
+        if (
+            item.message.role is not MessageRole.TOOL_RESULT
+            or result is None
+            or result.tool_call_id not in computer_ids
+            or result.content_blocks is None
+        ):
+            continue
+        image_indexes = tuple(
+            i for i, block in enumerate(result.content_blocks) if block["type"] == "image"
+        )
+        if image_indexes:
+            with_images.append((index, image_indexes))
+
+    to_stub = with_images[:-KEEP_LATEST] if KEEP_LATEST > 0 else with_images
+    stub_map = dict(to_stub)
+    oldest_invalidating = min(stub_map) if preserved_thinking and stub_map else None
+    return stub_map, oldest_invalidating
+
+
+def _project_item(
+    item: _ContextItem,
+    decision: _Decision,
+    prior_memo: dict[tuple[int, _Decision], _MemoEntry],
+    next_memo: dict[tuple[int, _Decision], _MemoEntry],
+    *,
+    use_memo: bool,
+) -> _ContextItem:
+    stub_indexes, strip_thinking = decision
+    if not stub_indexes and not strip_thinking:
+        return item
+
+    source = item.count_source
+    if use_memo and source is not None:
+        key = (id(source), decision)
+        cached = prior_memo.get(key)
+        if cached is not None and cached.source is source:
+            next_memo[key] = cached
+            return replace(item, message=cached.message, count_source=cached.sentinel)
+
+    new_message = item.message
+    if stub_indexes:
+        new_message = _stub_computer_images(new_message)
+    if strip_thinking:
+        new_message = _strip_thinking(new_message)
+
+    if use_memo and source is not None:
+        sentinel = object()
+        next_memo[(id(source), decision)] = _MemoEntry(
+            source=source, message=new_message, sentinel=sentinel
+        )
+        return replace(item, message=new_message, count_source=sentinel)
+    return replace(item, message=new_message, count_source=None)
+
+
 def project_screenshots(
     items: Sequence[_ContextItem],
     *,
@@ -120,109 +181,37 @@ def project_screenshots(
     """Keep only the newest computer screenshot as an image; stub older ones.
 
     On preserved-thinking backends, strip thinking blocks from every assistant
-    item after the oldest stubbed or evicted computer screenshot result so no
-    thinking block is sent with a modified prefix.
+    item after the oldest stubbed computer screenshot result so no thinking
+    block is sent with a modified prefix.
     """
-    computer_ids = {
-        block.tool_call.id
-        for item in items
-        for block in item.message.content
-        if isinstance(block, ToolUseContent)
-        and block.tool_call.name == COMPUTER_TOOL_NAME
-    }
-    if not computer_ids:
+    plan = _plan(items, preserved_thinking=preserved_thinking)
+    if plan is None:
         if memo is not None:
             memo.clear()
         return list(items)
 
-    computer_results: list[tuple[int, tuple[int, ...]]] = []
-    for index, item in enumerate(items):
-        result = item.message.tool_result
-        if (
-            item.message.role is not MessageRole.TOOL_RESULT
-            or result is None
-            or result.tool_call_id not in computer_ids
-        ):
-            continue
-        blocks = result.content_blocks
-        image_indexes = (
-            tuple(i for i, block in enumerate(blocks) if block["type"] == "image")
-            if blocks is not None
-            else ()
-        )
-        computer_results.append((index, image_indexes))
-
-    with_images = [index for index, image_indexes in computer_results if image_indexes]
-    live_indexes = set(with_images[-KEEP_LATEST:]) if KEEP_LATEST > 0 else set()
-    stub_map = {
-        index: image_indexes
-        for index, image_indexes in computer_results
-        if image_indexes and index not in live_indexes
-    }
-
-    oldest_invalidating: int | None = None
-    if preserved_thinking:
-        for index, _image_indexes in computer_results:
-            if index in live_indexes:
-                continue
-            item = items[index]
-            result = item.message.tool_result
-            if (
-                index in stub_map
-                or item.message.metadata.get("context_evicted") is True
-                or (result is not None and _has_stored_screenshot_stub(result))
-            ):
-                oldest_invalidating = index
-                break
-
+    stub_map, oldest_invalidating = plan
     prior_memo = memo.entries if memo is not None else {}
     next_memo: dict[tuple[int, _Decision], _MemoEntry] = {}
-    projected: list[_ContextItem] = []
+    use_memo = memo is not None
 
-    for index, item in enumerate(items):
-        stub_indexes = stub_map.get(index, ())
-        strip_thinking = (
-            preserved_thinking
-            and oldest_invalidating is not None
-            and index > oldest_invalidating
-            and item.message.role is MessageRole.ASSISTANT
-            and _has_thinking(item.message)
+    projected = [
+        _project_item(
+            item,
+            (
+                stub_map.get(index, ()),
+                preserved_thinking
+                and oldest_invalidating is not None
+                and index > oldest_invalidating
+                and item.message.role is MessageRole.ASSISTANT
+                and _has_thinking(item.message),
+            ),
+            prior_memo,
+            next_memo,
+            use_memo=use_memo,
         )
-        if not stub_indexes and not strip_thinking:
-            projected.append(item)
-            continue
-
-        decision: _Decision = (stub_indexes, strip_thinking)
-        source = item.count_source
-        if memo is not None and source is not None:
-            key = (id(source), decision)
-            cached = prior_memo.get(key)
-            if cached is not None and cached.source is source:
-                next_memo[key] = cached
-                projected.append(
-                    replace(
-                        item, message=cached.message, count_source=cached.sentinel
-                    )
-                )
-                continue
-
-        new_message = item.message
-        if stub_indexes:
-            new_message = _stub_computer_images(new_message)
-        if strip_thinking:
-            new_message = _strip_thinking(new_message)
-
-        if memo is not None and source is not None:
-            sentinel = object()
-            entry = _MemoEntry(
-                source=source, message=new_message, sentinel=sentinel
-            )
-            next_memo[(id(source), decision)] = entry
-            projected.append(
-                replace(item, message=new_message, count_source=sentinel)
-            )
-        else:
-            projected.append(replace(item, message=new_message, count_source=None))
+        for index, item in enumerate(items)
+    ]
 
     if memo is not None:
         memo.entries = next_memo

@@ -19,6 +19,7 @@ from PIL import Image
 
 import zeta
 import zeta.core.context as context_module
+from tests.support.screenshot_retention import thinking_wire_prefix_hashes
 from zeta.context_accounting import message_token_count
 from zeta.context_eviction import EVICTION_KIND, valid_eviction_view
 from zeta.core.context import ContextAssembler
@@ -108,18 +109,6 @@ def _all_images_in_message(message: Message) -> list[str]:
     return images
 
 
-def _strip_cache_control(value: Any) -> Any:
-    if isinstance(value, dict):
-        return {
-            k: _strip_cache_control(v)
-            for k, v in value.items()
-            if k != "cache_control"
-        }
-    if isinstance(value, list):
-        return [_strip_cache_control(item) for item in value]
-    return value
-
-
 def _thinking_prefix_hashes(messages: Sequence[Message]) -> dict[str, str]:
     payload = build_messages_payload(
         messages,
@@ -128,26 +117,7 @@ def _thinking_prefix_hashes(messages: Sequence[Message]) -> dict[str, str]:
         max_tokens=16_384,
         thinking_budget=8_192,
     )
-    hashes: dict[str, str] = {}
-    wire_messages = payload["messages"]
-    for idx, msg in enumerate(wire_messages):
-        if msg["role"] != "assistant" or not isinstance(msg["content"], list):
-            continue
-        keys: list[str] = []
-        for block in msg["content"]:
-            if block.get("type") == "thinking":
-                keys.append(f"sig:{block['signature']}")
-            elif block.get("type") == "redacted_thinking":
-                keys.append(f"redacted:{block['data']}")
-        if not keys:
-            continue
-        prefix = _strip_cache_control(wire_messages[:idx])
-        digest = hashlib.sha256(
-            json.dumps(prefix, sort_keys=True, separators=(",", ":")).encode("utf-8")
-        ).hexdigest()
-        for key in keys:
-            hashes[key] = digest
-    return hashes
+    return thinking_wire_prefix_hashes(payload)
 
 
 def _measure_floor_tokens(
@@ -477,7 +447,7 @@ async def test_repeated_eviction_with_screenshots(
                 "project_screenshots",
                 lambda items, *, preserved_thinking=False, memo=None: list(items),
             )
-            off_keys, _ = await _run_pass(
+            off_keys, off_all = await _run_pass(
                 store,
                 label="off",
                 preserved_thinking=False,
@@ -488,7 +458,7 @@ async def test_repeated_eviction_with_screenshots(
 
         # Pass 2a: projection ON, non-preserved backend, forked from original head.
         store.append_fork("screenshot-replay-base")
-        on_std_keys, _ = await _run_pass(
+        on_std_keys, on_std_all = await _run_pass(
             store,
             label="on_std",
             preserved_thinking=False,
@@ -499,7 +469,7 @@ async def test_repeated_eviction_with_screenshots(
 
         # Pass 2b: projection ON, preserved backend, forked from original head.
         store.append_fork("screenshot-replay-base")
-        on_pres_keys, _ = await _run_pass(
+        on_pres_keys, on_pres_all = await _run_pass(
             store,
             label="on_pres",
             preserved_thinking=True,
@@ -508,10 +478,10 @@ async def test_repeated_eviction_with_screenshots(
             original_images=original_images,
         )
 
-    for pass_name, keys in (
-        ("off", off_keys),
-        ("on_std", on_std_keys),
-        ("on_pres", on_pres_keys),
+    for pass_name, keys, all_snaps in (
+        ("off", off_keys, off_all),
+        ("on_std", on_std_keys, on_std_all),
+        ("on_pres", on_pres_keys, on_pres_all),
     ):
         for step in ("ev20", "r21", "ev40", "r41", "ev60", "r61", "r62"):
             s = keys[step]
@@ -521,6 +491,14 @@ async def test_repeated_eviction_with_screenshots(
                 f"view_comp_imgs={s.view_comp_images} raw_comp_imgs={s.raw_comp_images} "
                 f"req_comp_imgs={s.req_comp_images} req_total_imgs={s.req_total_images}"
             )
+        peak_imgs = max(all_snaps, key=lambda s: (s.req_comp_images, s.total_tokens))
+        peak_toks = max(all_snaps, key=lambda s: s.total_tokens)
+        print(
+            f"peak pass={pass_name} max_req_comp_imgs={peak_imgs.req_comp_images} "
+            f"(at {peak_imgs.label}, total={peak_imgs.total_tokens}) "
+            f"max_total_tokens={peak_toks.total_tokens} "
+            f"(at {peak_toks.label}, req_comp_imgs={peak_toks.req_comp_images})"
+        )
 
     off_d1 = off_keys["ev40"].floor_tokens - off_keys["ev20"].floor_tokens
     off_d2 = off_keys["ev60"].floor_tokens - off_keys["ev40"].floor_tokens

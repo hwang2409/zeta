@@ -275,7 +275,6 @@ class ContextAssembler(ContextMarkerMixin):
         self._request_admission.update_backend(backend)
         self.compaction_policy.backend = self._request_admission
         self._preparation_owner.invalidate()
-        self._screenshot_memo.clear()
 
     def estimate_messages(self, messages: Sequence[Message]) -> int:
         """Count messages with the production context estimator."""
@@ -1092,16 +1091,16 @@ class ContextAssembler(ContextMarkerMixin):
             ([] if floor_plan.message is None else [floor_plan.message]),
             pinned_seq=pinned_seq,
         )
+        result_seqs = {
+            id(m): int(m.metadata["source_seq"])
+            for m in view_messages
+            if m.tool_result is not None
+        }
         # Interrupted results have no source row. Recreate them in the provider
         # projection with the same repair used when replaying the marker.
-        repaired = project_screenshots(with_interrupted_results(
+        repaired = with_interrupted_results(
             [_ContextItem(None, message) for message in view_messages], branch
-        ), preserved_thinking=is_preserved_thinking_backend(self.backend))
-        result_seqs = {
-            id(item.message): int(item.message.metadata["source_seq"])
-            for item in repaired
-            if item.message.tool_result is not None and "source_seq" in item.message.metadata
-        }
+        )
         proposed = floor_plan.proposed_messages(
             system_messages, [item.message for item in repaired]
         )

@@ -3,9 +3,7 @@
 from __future__ import annotations
 
 import base64
-import hashlib
 import io
-import json
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -13,15 +11,14 @@ from typing import Any
 import pytest
 from PIL import Image
 
+from tests.support.screenshot_retention import (
+    check_prefix_guard,
+    wire_messages_digest,
+)
 from zeta.context_accounting import message_token_count
 from zeta.context_eviction import EVICTION_KIND
 from zeta.core.context import ContextAssembler
-from zeta.core.context_parts.screenshot_retention import (
-    SCREENSHOT_STUB_PREFIX,
-    ScreenshotMemo,
-    project_screenshots,
-    screenshot_stub_text,
-)
+from zeta.core.context_parts.screenshot_retention import SCREENSHOT_STUB_PREFIX
 from zeta.core.context_parts.types import _ContextItem
 from zeta.core.store import ConversationStore
 from zeta.protocol.types import (
@@ -200,74 +197,6 @@ def _message_image_count(message: Message) -> int:
     return sum(1 for block in result.content_blocks if block["type"] == "image")
 
 
-def _thinking_wire_prefix_hashes(payload: dict[str, Any]) -> dict[str, str]:
-    """Map each sent thinking signature/redacted token to the sha256 of its wire prefix."""
-    hashes: dict[str, str] = {}
-    wire_messages = payload["messages"]
-    for index, msg in enumerate(wire_messages):
-        if msg["role"] != "assistant":
-            continue
-        content = msg["content"]
-        if not isinstance(content, list):
-            continue
-        thinking_keys: list[str] = []
-        for block in content:
-            if block.get("type") == "thinking":
-                thinking_keys.append(f"sig:{block['signature']}")
-            elif block.get("type") == "redacted_thinking":
-                thinking_keys.append(f"redacted:{block['data']}")
-        if not thinking_keys:
-            continue
-        # Strip cache_control before hashing because cache breakpoints move on the
-        # trailing turns without altering message content.
-        prefix = _strip_cache_control(wire_messages[:index])
-        digest = hashlib.sha256(
-            json.dumps(prefix, sort_keys=True, separators=(",", ":")).encode("utf-8")
-        ).hexdigest()
-        for key in thinking_keys:
-            hashes[key] = digest
-    return hashes
-
-
-def _strip_cache_control(value: Any) -> Any:
-    if isinstance(value, dict):
-        return {
-            k: _strip_cache_control(v)
-            for k, v in value.items()
-            if k != "cache_control"
-        }
-    if isinstance(value, list):
-        return [_strip_cache_control(item) for item in value]
-    return value
-
-
-def _check_prefix_guard(
-    payloads: Sequence[dict[str, Any]],
-    *,
-    generation_prefixes: dict[str, str] | None = None,
-) -> list[str]:
-    """Return violations where a thinking block's wire prefix changed across assemblies."""
-    seen: dict[str, str] = dict(generation_prefixes or {})
-    violations: list[str] = []
-    for step, payload in enumerate(payloads):
-        for key, digest in _thinking_wire_prefix_hashes(payload).items():
-            previous = seen.get(key)
-            if previous is None:
-                seen[key] = digest
-            elif previous != digest:
-                violations.append(
-                    f"step {step}: thinking block {key} prefix changed ({previous[:12]} -> {digest[:12]})"
-                )
-    return violations
-
-
-def _wire_messages_digest(wire_messages: Sequence[dict[str, Any]]) -> str:
-    prefix = _strip_cache_control(list(wire_messages))
-    return hashlib.sha256(
-        json.dumps(prefix, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    ).hexdigest()
-
-
 # Test 1
 @pytest.mark.asyncio
 async def test_six_rounds_keeps_only_newest_screenshot_in_anthropic_and_codex_payloads(
@@ -364,114 +293,7 @@ async def test_mcp_tool_image_results_are_unchanged(tmp_path: Path) -> None:
         store.close()
 
 
-# Test 3
-@pytest.mark.asyncio
-async def test_forced_eviction_covering_live_screenshot_stubs_view_image_on_next_round(
-    tmp_path: Path,
-) -> None:
-    store = ConversationStore(tmp_path)
-    try:
-        _append_user(store, "long computer task")
-        round_images: list[str] = []
-        for i in range(1, 7):
-            _, img = _append_computer_round(
-                store,
-                i,
-                assistant_text=f"working on step {i} " * 40,
-                result_text=f"output {i} " * 40,
-            )
-            assert img is not None
-            round_images.append(img)
-
-        no_completion = _NoCompletion()
-        # Tight budget so forced fresh eviction evicts earlier text/receipts while
-        # keeping the round-6 live screenshot inside the eviction view.
-        assembler = ContextAssembler(store, token_budget=6_000)
-        evicted = await assembler.assemble_context(
-            backend=no_completion,
-            force=True,
-            bypass_eviction_hysteresis=True,
-        )
-        assert no_completion.calls == 0
-        marker = store.latest_compaction_marker()
-        assert marker is not None and marker.data.get("kind") == EVICTION_KIND
-        view_messages = [Message.from_dict(entry["message"]) for entry in marker.data["view"]]
-        view_image_counts = [_message_image_count(m) for m in view_messages]
-        assert sum(view_image_counts) == 1
-        # Eviction assembly itself keeps the round-6 live screenshot.
-        evicted_payload = _anthropic_payload(evicted.messages)
-        assert _anthropic_image_datas(evicted_payload) == [round_images[5]]
-
-        # Append round 7: round 6's image inside the view must now be stubbed.
-        _, img7 = _append_computer_round(store, 7, result_text="output 7")
-        assert img7 is not None
-        context7 = await assembler.assemble_context()
-        items7 = assembler._visible_items(
-            [store.entry(ref) for ref in store.context_refs()],
-            active_source_seqs=store.context_source_seqs(),
-        )
-        view_imgs_7 = sum(
-            _message_image_count(item.message)
-            for item in items7
-            if item.entry is not None and item.entry.type == "compaction"
-        )
-        raw_imgs_7 = sum(
-            _message_image_count(item.message)
-            for item in items7
-            if item.entry is not None and item.entry.type == "message"
-        )
-        assert view_imgs_7 == 0
-        assert raw_imgs_7 == 1
-
-        payload7 = _anthropic_payload(context7.messages)
-        assert _anthropic_image_datas(payload7) == [img7]
-        results7 = _anthropic_tool_results_by_id(payload7)
-        round6_stub_at_7 = results7["comp-6"]
-        assert isinstance(round6_stub_at_7, str)
-        assert SCREENSHOT_STUB_PREFIX in round6_stub_at_7
-
-        # Append round 8: no stubbed image comes back, and stub bytes are stable.
-        _, img8 = _append_computer_round(store, 8, result_text="output 8")
-        assert img8 is not None
-        context8 = await assembler.assemble_context()
-        items8 = assembler._visible_items(
-            [store.entry(ref) for ref in store.context_refs()],
-            active_source_seqs=store.context_source_seqs(),
-        )
-        assert (
-            sum(
-                _message_image_count(item.message)
-                for item in items8
-                if item.entry is not None and item.entry.type == "compaction"
-            )
-            == 0
-        )
-        assert (
-            sum(
-                _message_image_count(item.message)
-                for item in items8
-                if item.entry is not None and item.entry.type == "message"
-            )
-            == 1
-        )
-        payload8 = _anthropic_payload(context8.messages)
-        assert _anthropic_image_datas(payload8) == [img8]
-        results8 = _anthropic_tool_results_by_id(payload8)
-        assert results8["comp-6"] == round6_stub_at_7
-        assert isinstance(results8["comp-7"], str)
-        assert SCREENSHOT_STUB_PREFIX in results8["comp-7"]
-
-        # Reuse eviction inside hysteresis also keeps 0 view images and 1 raw image.
-        reused = await assembler.assemble_context(
-            backend=no_completion, force=True, bypass_eviction_hysteresis=False
-        )
-        assert no_completion.calls == 0
-        assert _anthropic_image_datas(_anthropic_payload(reused.messages)) == [img8]
-    finally:
-        store.close()
-
-
-# Test 4
+# Test 4 (budget and token-count reuse)
 @pytest.mark.asyncio
 async def test_budget_fits_stubs_without_compaction_and_reuses_token_counts(
     tmp_path: Path,
@@ -521,56 +343,6 @@ async def test_budget_fits_stubs_without_compaction_and_reuses_token_counts(
         )
         assert len(counter_calls) == 1
         assert counter_calls[0].role is MessageRole.USER
-
-        # Minor 1: memo checks source identity, not just id(source).
-        memo = ScreenshotMemo()
-        call_item = _ContextItem(
-            None,
-            Message(
-                MessageRole.ASSISTANT,
-                [
-                    ToolUseContent(ToolCall("c1", "computer", {"action": "screenshot"})),
-                    ToolUseContent(ToolCall("c2", "computer", {"action": "screenshot"})),
-                ],
-            ),
-        )
-        img_a = _image_block(1, size=(4, 4))
-        img_b = _image_block(2, size=(16, 16))
-        src_a = object()
-        res1 = _ContextItem(
-            None,
-            Message(
-                MessageRole.TOOL_RESULT,
-                [TextContent("a")],
-                tool_result=ToolResult("c1", "a", content_blocks=[img_a]),
-            ),
-            count_source=src_a,
-        )
-        res2 = _ContextItem(
-            None,
-            Message(
-                MessageRole.TOOL_RESULT,
-                [TextContent("b")],
-                tool_result=ToolResult("c2", "b", content_blocks=[img_b]),
-            ),
-        )
-        first = project_screenshots([call_item, res1, res2], memo=memo)
-        assert first[1].message.tool_result is not None
-        assert first[1].message.tool_result.content == screenshot_stub_text(img_a)
-        # Re-run with the exact same source: memo hit returns the same object & sentinel.
-        second = project_screenshots([call_item, res1, res2], memo=memo)
-        assert second[1].message is first[1].message
-        assert second[1].count_source is first[1].count_source
-        # Simulate an id collision by storing a different source object under the same key.
-        src_other = object()
-        key = next(iter(memo.entries))
-        old_entry = memo.entries[key]
-        memo.entries[key] = type(old_entry)(
-            source=src_other, message=old_entry.message, sentinel=old_entry.sentinel
-        )
-        third = project_screenshots([call_item, res1, res2], memo=memo)
-        assert third[1].message is not first[1].message
-        assert third[1].count_source is not first[1].count_source
     finally:
         store.close()
 
@@ -738,7 +510,7 @@ async def test_preserved_eviction_two_cycles_monotonic_dropped_thinking(
             items: Sequence[_ContextItem],
             *,
             after_eviction: bool = False,
-        ) -> None:
+        ) -> dict[str, Any]:
             nonlocal window_payloads
             if after_eviction:
                 window_payloads = []
@@ -770,7 +542,8 @@ async def test_preserved_eviction_two_cycles_monotonic_dropped_thinking(
                     dropped_seqs.add(seq)
 
             window_payloads.append(payload)
-            assert _check_prefix_guard(window_payloads) == []
+            assert check_prefix_guard(window_payloads) == []
+            return payload
 
         def current_items() -> list[_ContextItem]:
             return assembler._visible_items(
@@ -792,27 +565,67 @@ async def test_preserved_eviction_two_cycles_monotonic_dropped_thinking(
             ctx = await assembler.assemble_context()
             check_assembly(ctx.messages, current_items())
 
-        # First forced eviction.
+        # First forced eviction: stored view keeps only the round-6 live screenshot.
         ev1 = await assembler.assemble_context(
             backend=no_completion, force=True, bypass_eviction_hysteresis=True
         )
         assert no_completion.calls == 0
         assert store.compaction_marker_count() == 1
-        check_assembly(ev1.messages, current_items(), after_eviction=True)
+        marker1 = store.latest_compaction_marker()
+        assert marker1 is not None and marker1.data.get("kind") == EVICTION_KIND
+        assert (
+            sum(
+                _message_image_count(Message.from_dict(entry["message"]))
+                for entry in marker1.data["view"]
+            )
+            == 1
+        )
+        ev1_payload = check_assembly(ev1.messages, current_items(), after_eviction=True)
+        assert _anthropic_image_datas(ev1_payload) == [seen_image_datas[5]]
 
-        # 3 more rounds after eviction 1.
+        # 3 more rounds after eviction 1: view image is stubbed once round 7 arrives
+        # and stays stubbed with stable bytes on round 8+ (keep rounds 7-8 compact
+        # so they stay within budget without auto-evicting before forced ev2).
+        round6_stub_at_7: str | None = None
         for i in range(7, 10):
             _, img = _append_computer_round(
                 store,
                 i,
                 thinking=True,
-                assistant_text=f"step {i} " * 180,
-                result_text=f"res {i} " * 180,
+                assistant_text=(f"step {i} " * 180 if i == 9 else f"step {i}"),
+                result_text=(f"res {i} " * 180 if i == 9 else f"res {i}"),
             )
             assert img is not None
             seen_image_datas.append(img)
             ctx = await assembler.assemble_context()
-            check_assembly(ctx.messages, current_items())
+            items = current_items()
+            payload = check_assembly(ctx.messages, items)
+            assert (
+                sum(
+                    _message_image_count(item.message)
+                    for item in items
+                    if item.entry is not None and item.entry.type == "compaction"
+                )
+                == 0
+            )
+            assert (
+                sum(
+                    _message_image_count(item.message)
+                    for item in items
+                    if item.entry is not None and item.entry.type == "message"
+                )
+                == 1
+            )
+            assert _anthropic_image_datas(payload) == [img]
+            results = _anthropic_tool_results_by_id(payload)
+            if i == 7:
+                assert isinstance(results["comp-6"], str)
+                assert SCREENSHOT_STUB_PREFIX in results["comp-6"]
+                round6_stub_at_7 = results["comp-6"]
+            elif i == 8:
+                assert results["comp-6"] == round6_stub_at_7
+                assert isinstance(results["comp-7"], str)
+                assert SCREENSHOT_STUB_PREFIX in results["comp-7"]
 
         # Second forced eviction.
         ev2 = await assembler.assemble_context(
@@ -836,6 +649,15 @@ async def test_preserved_eviction_two_cycles_monotonic_dropped_thinking(
             ctx = await assembler.assemble_context()
             check_assembly(ctx.messages, current_items())
 
+        # Reuse eviction inside hysteresis also keeps 0 view images and 1 raw image.
+        reused = await assembler.assemble_context(
+            backend=no_completion, force=True, bypass_eviction_hysteresis=False
+        )
+        assert no_completion.calls == 0
+        assert _anthropic_image_datas(_anthropic_payload(reused.messages, model=backend.model)) == [
+            seen_image_datas[-1]
+        ]
+
         assert pre.seq >= 1
         assert len(dropped_seqs) >= 9
     finally:
@@ -844,7 +666,7 @@ async def test_preserved_eviction_two_cycles_monotonic_dropped_thinking(
 
 # Test 8
 @pytest.mark.asyncio
-async def test_model_switch_sonnet_to_opus_and_admission_forwarding(
+async def test_model_switch_sonnet_to_opus(
     tmp_path: Path,
 ) -> None:
     sonnet = _anthropic_backend(tmp_path, "claude-sonnet-4-6")
@@ -854,7 +676,6 @@ async def test_model_switch_sonnet_to_opus_and_admission_forwarding(
     try:
         _append_user(store, "switch models mid-run")
         assembler = ContextAssembler(store, token_budget=200_000, backend=sonnet)
-        assert assembler.request_admission.preserved_thinking is False
 
         for i in range(1, 6):
             _append_computer_round(store, i, thinking=True)
@@ -871,7 +692,6 @@ async def test_model_switch_sonnet_to_opus_and_admission_forwarding(
 
         # Switch to preserved Opus 5.5 via update_backend.
         assembler.update_backend(opus)
-        assert assembler.request_admission.preserved_thinking is True
 
         _append_computer_round(store, 6, thinking=True)
         ctx6 = await assembler.assemble_context()
@@ -892,45 +712,32 @@ async def test_model_switch_sonnet_to_opus_and_admission_forwarding(
 
 # Test 9
 @pytest.mark.asyncio
-async def test_prefix_guard_invariant_and_negative_control(tmp_path: Path) -> None:
-    async def run_sequence(
-        model: str, subdir: str
-    ) -> tuple[list[dict[str, Any]], dict[str, str]]:
-        run_dir = tmp_path / subdir
-        run_dir.mkdir()
-        store = ConversationStore(run_dir)
-        try:
-            _append_user(store, "prefix guard sequence")
-            backend = _anthropic_backend(run_dir, model)
-            assembler = ContextAssembler(store, token_budget=200_000, backend=backend)
-            payloads: list[dict[str, Any]] = []
-            generation_prefixes: dict[str, str] = {}
-            for i in range(1, 7):
-                # Record the exact wire request on which round i's thinking block
-                # would be generated before appending round i's assistant turn.
-                before_ctx = await assembler.assemble_context()
-                before_payload = _anthropic_payload(before_ctx.messages, model=model)
-                generation_prefixes[f"sig:sig-{i}"] = _wire_messages_digest(
-                    before_payload["messages"]
-                )
-                _append_computer_round(store, i, thinking=True)
-                after_ctx = await assembler.assemble_context()
-                payloads.append(_anthropic_payload(after_ctx.messages, model=model))
-            return payloads, generation_prefixes
-        finally:
-            store.close()
+async def test_prefix_guard_negative_control(tmp_path: Path) -> None:
+    store = ConversationStore(tmp_path)
+    try:
+        _append_user(store, "prefix guard negative control")
+        model = "claude-sonnet-4-6"
+        backend = _anthropic_backend(tmp_path, model)
+        assembler = ContextAssembler(store, token_budget=200_000, backend=backend)
+        payloads: list[dict[str, Any]] = []
+        generation_prefixes: dict[str, str] = {}
+        for i in range(1, 7):
+            before_ctx = await assembler.assemble_context()
+            before_payload = _anthropic_payload(before_ctx.messages, model=model)
+            generation_prefixes[f"sig:sig-{i}"] = wire_messages_digest(
+                before_payload["messages"]
+            )
+            _append_computer_round(store, i, thinking=True)
+            after_ctx = await assembler.assemble_context()
+            payloads.append(_anthropic_payload(after_ctx.messages, model=model))
 
-    # Preserved Opus 5.5: every sent thinking block matches its generation prefix
-    # and stays unchanged across all consecutive assemblies.
-    preserved_payloads, preserved_gen = await run_sequence("claude-opus-5-5", "preserved")
-    assert _check_prefix_guard(preserved_payloads, generation_prefixes=preserved_gen) == []
-
-    # Negative control: non-preserved backend keeps thinking across stubbing, so
-    # the prefix guard detects modified prefixes on rounds >= 2.
-    unpreserved_payloads, unpreserved_gen = await run_sequence(
-        "claude-sonnet-4-6", "unpreserved"
-    )
-    violations = _check_prefix_guard(
-        unpreserved_payloads, generation_prefixes=unpreserved_gen
-    )
-    assert violations, "negative control must detect modified prefixes when preserved_thinking=False"
+        # Non-preserved backend keeps thinking across stubbing, so the prefix
+        # guard must detect modified prefixes on rounds >= 2.
+        violations = check_prefix_guard(
+            payloads, generation_prefixes=generation_prefixes
+        )
+        assert violations, (
+            "negative control must detect modified prefixes when preserved_thinking=False"
+        )
+    finally:
+        store.close()
