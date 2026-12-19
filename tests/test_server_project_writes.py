@@ -22,6 +22,7 @@ from tests.support.serve_contract import ServeClient, ServeContract
 from tests.test_server import _connect, _request
 from tests.test_server_projects import _server
 from zeta import storage_format
+from zeta.memory.entry_views import active_entries
 from zeta.project_errors import ProjectRegistryBusyError
 from zeta.project_inbox import ProjectInbox
 from zeta.project_registry import ProjectRegistry
@@ -58,6 +59,15 @@ def _registry_write(root: Path, call) -> None:
     registry = ProjectRegistry(root / "home" / "projects")
     try:
         call(registry)
+    finally:
+        registry._storage_lease.close()
+
+
+def _active_kind_entries(root: Path, project_id: str, kind: str) -> dict[str, object]:
+    registry = ProjectRegistry(root / "home" / "projects")
+    try:
+        state = registry.memory_transactions.read(project_id).snapshot.state
+        return {entry.id: entry for entry in active_entries(state, kind=kind)}
     finally:
         registry._storage_lease.close()
 
@@ -246,6 +256,85 @@ async def test_format_two_entry_add_and_update_are_undoable(tmp_path: Path) -> N
         emptied = await _memory(controller, beta)
         assert undo_add["revision"] == emptied["digest"]
         assert rendered(emptied) == rendered(first)
+    finally:
+        await contract.close()
+
+
+@pytest.mark.asyncio
+async def test_format_two_entry_update_keeps_other_entries_and_is_compare_and_set(tmp_path: Path) -> None:
+    _alpha, beta = await _off_loop(_projects, tmp_path, entry_memory=True)
+    contract = await ServeContract.start(tmp_path, "websocket")
+    try:
+        controller = await _client(contract, [*FEATURES, "projects-memory-v2", "project_memory_entry_ops_v1"])
+
+        async def mutate(request_id: str, revision: str, mutation: dict) -> dict:
+            return await controller.request(request_id, "project_memory_update", {
+                "project_id": beta, "revision": revision, "mutation": {"format": 2, **mutation},
+            })
+
+        async def version_entries(request_id: str, version_id: str) -> list[dict]:
+            reply = await controller.request(request_id, "project_memory_log", {
+                "project_id": beta, "version_id": version_id,
+            })
+            return reply["result"]["version"]["after_entries"]
+
+        def decisions_kind(memory: dict) -> dict:
+            return {kind["key"]: kind for kind in memory["kinds"]}["decisions"]
+
+        first = await _memory(controller, beta)
+        added_a = await mutate("add-a", first["digest"], {"op": "add", "kind": "decisions", "content": "initial alpha"})
+        assert "result" in added_a, added_a
+        [wire_a] = await version_entries("log-a", added_a["result"]["data"]["version_id"])
+
+        added_b = await mutate("add-b", added_a["result"]["revision"], {
+            "op": "add", "kind": "decisions", "content": "keep beta",
+        })
+        assert "result" in added_b, added_b
+        [wire_b] = await version_entries("log-b", added_b["result"]["data"]["version_id"])
+        assert wire_a["id"] != wire_b["id"]
+        assert wire_a["kind"] == wire_b["kind"] == "decisions"
+
+        before_entries = await _off_loop(_active_kind_entries, tmp_path, beta, "decisions")
+        assert set(before_entries) == {wire_a["id"], wire_b["id"]}
+        before_a, before_b = before_entries[wire_a["id"]], before_entries[wire_b["id"]]
+
+        before_update_revision = added_b["result"]["revision"]
+        updated = await mutate("update-a", before_update_revision, {
+            "op": "update", "target": wire_a["id"], "content": "revised alpha",
+        })
+        assert "result" in updated, updated
+        after_update = await _memory(controller, beta)
+        assert updated["result"] == {
+            "revision": after_update["digest"],
+            "data": {"format": 2, "version_id": after_update["version_id"]},
+        }
+
+        [wire_a_after] = await version_entries("log-update", updated["result"]["data"]["version_id"])
+        assert wire_a_after["id"] == wire_a["id"]
+        assert wire_a_after["kind"] == wire_a["kind"] == "decisions"
+        assert wire_a_after["sources"] == wire_a["sources"]
+        assert wire_a_after["text"] == "revised alpha"
+
+        decisions = decisions_kind(after_update)
+        assert decisions["active_count"] == 2
+        assert "revised alpha" in decisions["rendered"]
+        assert "initial alpha" not in decisions["rendered"]
+        assert "keep beta" in decisions["rendered"]
+
+        after_entries = await _off_loop(_active_kind_entries, tmp_path, beta, "decisions")
+        assert set(after_entries) == {wire_a["id"], wire_b["id"]}
+        after_a, after_b = after_entries[wire_a["id"]], after_entries[wire_b["id"]]
+        assert (after_a.id, after_a.kind, after_a.sources, after_a.text) == (
+            before_a.id, before_a.kind, before_a.sources, "revised alpha",
+        )
+        assert after_b == before_b
+
+        stale = await mutate("stale-update", before_update_revision, {
+            "op": "update", "target": wire_b["id"], "content": "lost beta",
+        })
+        assert stale["error"] == STALE, stale
+        assert (await _memory(controller, beta))["digest"] == after_update["digest"]
+        assert await _off_loop(_active_kind_entries, tmp_path, beta, "decisions") == after_entries
     finally:
         await contract.close()
 
