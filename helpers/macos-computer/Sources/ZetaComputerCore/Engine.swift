@@ -1,50 +1,37 @@
 import Foundation
 
-/// The helper's whole policy and protocol (design §5-§9). One instance per helper process.
+/// The helper's whole policy and protocol (design r3). One instance per helper process.
 ///
-/// Threads: `handle` for lease ops runs on one serial action queue; `stop`, `status`,
-/// `release_all`, and `arm` (`isAlwaysServed`) run on the socket queue at any time, also
-/// while an op runs; `applicationActivated` comes from the main thread and `focusTick`
-/// from the sampler. All state is behind `lock`; slow platform calls run outside it.
+/// Threads: `handle` for lease ops runs on one serial action queue; `status`, `stop`,
+/// `start`, and `release_all` (`isAlwaysServed`) run on the socket queue at any time, also
+/// while an op runs. All state is behind `lock`; slow platform calls run outside it.
 public final class Engine {
     let platform: Platform
-    let rule: Arm.Rule
     private let lock = NSLock()
 
-    private var ceiling: Arm.Token?
-    private var history: Arm.History
-    /// Why the helper is disarmed, when a stop or safety rule did it (`killed`, `focus_changed`).
-    private var disarmReason: HelperFailure?
     private var lease: Lease?
     var ledger = HeldLedger()
     private var inFlight: CancelToken?
     private var denyTable: (time: Double, table: [ProcInfo])?
 
+    /// One client at a time holds the desktop; its pin and last capture live here.
     struct Lease {
         let id: String
         let connection: Int
         let session: String
-        let apps: Set<String>
-        var watch: FocusWatch
         var pin: Pin?
         var record: CaptureRecord?
         var pointer: Point?
         var title: String?
     }
 
-    public init(platform: Platform, rule: Arm.Rule = Arm.rule) {
-        self.platform = platform
-        self.rule = rule
-        history = Arm.History(helperStart: platform.now())
-        if let token = Arm.restoreAtStart(platform.armToken(), ledger: platform.readArmLedger(), rule: rule) {
-            ceiling = token
-            history.usedNonces.insert(token.nonce)
-        }
-    }
+    public init(platform: Platform) { self.platform = platform }
 
     public static func isAlwaysServed(_ op: String) -> Bool {
-        ["status", "stop", "release_all", "arm"].contains(op)
+        ["status", "stop", "start", "release_all"].contains(op)
     }
+
+    static let stoppedFailure = HelperFailure(.killed, "computer use is stopped; run zeta computer start to resume")
 
     func locked<T>(_ body: () throws -> T) rethrows -> T {
         lock.lock(); defer { lock.unlock() }
@@ -83,33 +70,16 @@ public final class Engine {
         postReleases(releases)
     }
 
-    /// From `NSWorkspace.didActivateApplicationNotification` (main thread). Never blocks.
-    public func applicationActivated(pid: Int32, name: String) {
-        let releases: [(InputEvent, Route)] = locked {
-            guard var current = lease else { return [] }
-            current.watch.applicationActivated(pid: pid, name: name)
-            lease = current
-            guard let reason = current.watch.latched else { return [] }
-            return trip(reason)
-        }
-        postReleases(releases)
-    }
-
-    /// The 4 Hz sampler (off main, AX messaging timeout set by the platform).
-    public func focusTick() {
-        guard locked({ lease != nil }) else { return }
-        let sample = platform.focusSample()
-        checkFocus(sample)
-    }
-
     // MARK: - dispatch
 
     private func dispatch(_ op: String, _ args: Args, connection: Int) throws -> [String: Any] {
         switch op {
         case "status": return status()
         case "stop": return stop()
+        case "start":
+            platform.setStopped(false)
+            return [:]
         case "release_all": return releaseAll()
-        case "arm": return try arm(args.string("nonce"))
         case "open_lease": return try openLease(args.string("session_id"), connection: connection)
         case "close_lease":
             let releases: [(InputEvent, Route)] = locked {
@@ -128,30 +98,25 @@ public final class Engine {
 
     private func status() -> [String: Any] {
         let session = platform.session()
-        let sample = platform.focusSample()
+        let stopped = platform.isStopped()
         return locked {
-            var reply: [String: Any] = [
-                "armed": ceiling != nil,
-                "apps": ceiling?.apps ?? [],
+            [
+                "stopped": stopped,
                 "lease": lease.map { ["id": $0.id, "session_id": $0.session] as [String: Any] } ?? NSNull(),
                 "busy": inFlight != nil,
                 "locked": session.locked,
                 "secure_input": session.secureInputPID.map { Int($0) } ?? NSNull(),
                 "accessibility": session.accessibilityTrusted,
                 "screen_recording": session.screenCapturePermitted,
-                "frontmost": sample.frontmostPID.map { Int($0) } ?? NSNull(),
-                "cursor": [sample.cursor.x, sample.cursor.y],
             ]
-            if let disarmReason { reply["disarmed"] = "\(disarmReason.kind.rawValue): \(disarmReason.message)" }
-            return reply
         }
     }
 
+    /// The kill switch: writes the stop file and stops the in-flight op at its next event.
+    /// Anyone, the agent included, may clear it with `start`.
     private func stop() -> [String: Any] {
-        let releases: [(InputEvent, Route)] = locked {
-            disarm(.userStop, HelperFailure(.killed, "stopped by the user; run zeta computer arm to resume"))
-        }
-        postReleases(releases)
+        platform.setStopped(true)
+        postReleases(locked { cancelOrDrain(Engine.stoppedFailure) })
         return [:]
     }
 
@@ -160,54 +125,16 @@ public final class Engine {
         return [:]
     }
 
-    private func arm(_ nonce: String) throws -> [String: Any] {
-        let facts = platform.armToken()
-        let now = platform.now()
-        let token = try locked { () throws -> Arm.Token in
-            let token = try Arm.accept(facts, nonce: nonce, history: history, now: now).get()
-            history.usedNonces.insert(token.nonce)
-            ceiling = token
-            disarmReason = nil
-            return token
-        }
-        platform.writeArmLedger(Arm.Ledger(nonce: token.nonce, armed: true).encoded())
-        return ["apps": token.apps]
-    }
-
     private func openLease(_ session: String, connection: Int) throws -> [String: Any] {
-        let baseline = platform.focusSample()
-        return try locked {
-            guard let ceiling else { throw disarmedFailure() }
+        try locked {
             if let lease { throw HelperFailure(.notAllowed, "busy (lease held by \(lease.session))") }
-            let apps = ceiling.apps.filter { HardDeny.staticOwner(bundleID: $0) == nil }
             let id = UUID().uuidString
-            lease = Lease(id: id, connection: connection, session: session, apps: Set(apps),
-                          watch: FocusWatch(baseline: baseline))
-            return ["lease_id": id, "apps": apps]
+            lease = Lease(id: id, connection: connection, session: session)
+            return ["lease_id": id]
         }
     }
 
-    // MARK: - disarm and cancel (call with lock held)
-
-    private func disarmedFailure() -> HelperFailure {
-        disarmReason ?? HelperFailure(.notAllowed, "not armed; run zeta computer arm")
-    }
-
-    /// Disarms, closes the lease, and cancels or releases. Returns releases to post.
-    private func disarm(_ event: Arm.Event, _ failure: HelperFailure) -> [(InputEvent, Route)] {
-        if let nonce = ceiling?.nonce, Arm.needsSudoRearm(event, rule: rule) {
-            platform.writeArmLedger(Arm.Ledger(nonce: nonce, armed: false).encoded())
-        }
-        ceiling = nil
-        disarmReason = failure
-        history.lastDisarm = platform.now()
-        lease = nil
-        return cancelOrDrain(failure)
-    }
-
-    private func trip(_ reason: String) -> [(InputEvent, Route)] {
-        disarm(.safetyStop(reason), HelperFailure(.focusChanged, "\(reason); stopped and disarmed, run zeta computer arm to resume"))
-    }
+    // MARK: - cancel (call with lock held)
 
     /// Cancels the in-flight op (it releases its own input at the next event boundary), or
     /// drains the ledger now when no op runs.
@@ -223,14 +150,6 @@ public final class Engine {
         for (event, route) in releases { _ = platform.post(event, route: route) }
     }
 
-    private func checkFocus(_ sample: FocusSample) {
-        let releases: [(InputEvent, Route)] = locked {
-            guard let reason = lease?.watch.change(sample) else { return [] }
-            return trip(reason)
-        }
-        postReleases(releases)
-    }
-
     // MARK: - lease ops
 
     /// State of one running op.
@@ -244,7 +163,6 @@ public final class Engine {
 
     private func leaseOp(_ op: String, _ args: Args, connection: Int) throws -> [String: Any] {
         let (state, current) = try locked { () throws -> (Op, Lease) in
-            guard ceiling != nil else { throw disarmedFailure() }
             guard let lease, lease.connection == connection else {
                 throw HelperFailure(.notAllowed, "no lease; open one first")
             }
@@ -289,7 +207,7 @@ public final class Engine {
         switch op {
         case "targets": return try targets(lease)
         case "select": return try select(args, state, lease)
-        case "launch": return try launch(args.string("bundle_id"), state, lease)
+        case "launch": return try launch(args.string("bundle_id"), state)
         default: break
         }
         let ctx = try gate(lease, state)
@@ -303,10 +221,6 @@ public final class Engine {
         default: break
         }
         let action = try actionContext(ctx, lease)
-        if let change = lease.watch.change(platform.focusSample()) {
-            postReleases(locked { trip(change) })
-            throw HelperFailure(.focusChanged, change)
-        }
         let effect: String
         switch op {
         case "pointer": effect = try pointer(args, action, state)
@@ -315,12 +229,6 @@ public final class Engine {
         case "key": effect = try key(args, action, state)
         case "hold_key": effect = try holdKey(args, action, state)
         default: throw HelperFailure(.badRequest, "unknown op: \(op)")
-        }
-        if let cancelled = state.token.wait(FocusWatch.actionSettle) { throw cancelled }
-        let sample = platform.focusSample()
-        if let change = lease.watch.change(sample) {
-            postReleases(locked { trip(change) })
-            throw HelperFailure(.focusChanged, change, completed: true)
         }
         var reply: [String: Any] = ["effect": effect]
         if let title = platform.title(pid: ctx.pin.app.pid, window: ctx.pin.windowID), title != lease.title {
@@ -343,9 +251,7 @@ public final class Engine {
     private func targets(_ lease: Lease) throws -> [String: Any] {
         let table = processTable()
         let windows = platform.windows()
-        let apps = platform.runningApps().filter {
-            lease.apps.contains($0.bundleID) && HardDeny.reason(for: $0, table: table) == nil
-        }
+        let apps = platform.runningApps().filter { HardDeny.reason(for: $0, table: table) == nil }
         let rows: [[String: Any]] = apps.map { app in
             let own = windows.filter { $0.pid == app.pid && $0.layer == 0 }
             return ["bundle_id": app.bundleID, "pid": Int(app.pid), "windows": own.map { window in
@@ -355,14 +261,11 @@ public final class Engine {
         return ["targets": rows]
     }
 
-    /// Rule 1 and the lease list, from the bundle id string alone: no platform call.
-    private func checkBundle(_ bundleID: String, _ lease: Lease) throws {
-        guard Arm.isBundleID(bundleID) else { throw HelperFailure(.badRequest, "not a bundle id: \(bundleID)") }
+    /// Rule 1 from the bundle id string alone: no platform call.
+    private func checkBundle(_ bundleID: String) throws {
+        guard HardDeny.isBundleID(bundleID) else { throw HelperFailure(.badRequest, "not a bundle id: \(bundleID)") }
         if let reason = HardDeny.staticOwner(bundleID: bundleID) {
             throw HelperFailure(.hardDenied, "\(bundleID) is never allowed (\(reason))")
-        }
-        guard lease.apps.contains(bundleID) else {
-            throw HelperFailure(.notAllowed, "\(bundleID) is not on this task's app list")
         }
     }
 
@@ -374,7 +277,7 @@ public final class Engine {
 
     private func select(_ args: Args, _ state: Op, _ lease: Lease) throws -> [String: Any] {
         let bundleID = try args.string("bundle_id")
-        try checkBundle(bundleID, lease)
+        try checkBundle(bundleID)
         guard let app = platform.runningApps().first(where: { $0.bundleID == bundleID }) else {
             throw HelperFailure(.notAllowed, "\(bundleID) is not running; launch it first")
         }
@@ -397,17 +300,18 @@ public final class Engine {
         return ["target": pin.target, "title": title ?? ""]
     }
 
-    private func launch(_ bundleID: String, _ state: Op, _ lease: Lease) throws -> [String: Any] {
-        try checkBundle(bundleID, lease)
+    /// Launches without activation. An app that brings itself forward anyway is allowed.
+    private func launch(_ bundleID: String, _ state: Op) throws -> [String: Any] {
+        try checkBundle(bundleID)
+        try checkStopped()
         let app = try platform.launch(bundleID: bundleID)
         state.sent += 1
-        if let cancelled = state.token.wait(FocusWatch.launchSettle) { throw cancelled }
-        if let change = lease.watch.change(platform.focusSample()) {
-            postReleases(locked { trip(change) })
-            throw HelperFailure(.focusChanged, change, completed: true)
-        }
         try checkTree(app)
         return ["bundle_id": bundleID, "pid": Int(app.pid)]
+    }
+
+    func checkStopped() throws {
+        if platform.isStopped() { throw Engine.stoppedFailure }
     }
 
     // MARK: - gates
@@ -420,18 +324,13 @@ public final class Engine {
         let pinned: WindowInfo
     }
 
-    /// The checks every capture and action passes, in order: pin, lease list, deny, prompt,
+    /// The checks every capture and action passes, in order: stop switch, pin, hard deny,
     /// lock, secure input, live target.
     private func gate(_ lease: Lease, _ state: Op) throws -> Gate {
+        try checkStopped()
         guard let pin = lease.pin else { throw HelperFailure(.notAllowed, "no target selected; use computer_target select") }
-        guard lease.apps.contains(pin.app.bundleID) else {
-            throw HelperFailure(.notAllowed, "\(pin.app.bundleID) is not on this task's app list")
-        }
         try checkTree(pin.app)
         let windows = platform.windows()
-        if let prompt = HardDeny.visiblePrompt(in: windows) {
-            throw HelperFailure(.promptVisible, "a system prompt is visible (\(prompt.bundleID ?? "pid \(prompt.pid)")); the user must handle it")
-        }
         let session = platform.session()
         if session.locked { throw HelperFailure(.locked, "the screen is locked") }
         if let owner = session.secureInputPID {

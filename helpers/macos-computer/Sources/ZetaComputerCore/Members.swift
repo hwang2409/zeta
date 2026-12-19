@@ -3,10 +3,12 @@ import Foundation
 /// The computer members and their ladder (design §6): R1 Accessibility where the table has
 /// a route, else R2 pid-routed events, else a typed failure.
 extension Engine {
-    /// Sends events one at a time, checking the cancel flag before each (review A1).
+    /// Sends events one at a time, checking the cancel flag and the stop file before each
+    /// (review A1).
     func send(_ events: [InputEvent], _ action: Action, _ state: Op) throws {
         for event in events {
             if let cancelled = state.token.cancellation { throw cancelled }
+            try checkStopped()
             guard platform.post(event, route: action.route) else {
                 throw HelperFailure(.unsupported, "the event transport refused the event")
             }
@@ -184,7 +186,13 @@ extension Engine {
         let seconds = min(Engine.maxHold, max(0, args.optionalDouble("seconds") ?? 0))
         try requireKeyWindow(action, state, "holding a key")
         try send([.keyDown(combo.code, flags: combo.flags)], action, state)
-        if let cancelled = state.token.wait(seconds) { throw cancelled }
+        // the stop file can appear at any time: look at it four times a second
+        var left = seconds
+        while left > 0 {
+            if let cancelled = state.token.wait(min(left, 0.25)) { throw cancelled }
+            try checkStopped()
+            left -= 0.25
+        }
         try send([.keyUp(combo.code, flags: combo.flags)], action, state)
         return Engine.unverified
     }

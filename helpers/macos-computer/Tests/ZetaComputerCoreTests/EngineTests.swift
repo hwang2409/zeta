@@ -68,7 +68,7 @@ func mouseLocation(_ event: InputEvent) -> Point? {
     /// pin is live; never another pid or a sibling layer-0 window.
     @Test func hitSetAcceptsAttachedWindowsOnly() {
         let fake = FakePlatform()
-        let (engine, _) = armedEngine(fake)
+        let (engine, _) = leasedEngine(fake)
         let oldPopup = WindowInfo(id: 11, pid: 100, bundleID: "com.apple.TextEdit", layer: 3, bounds: Rect(700, 600, 50, 50))
         fake.onScreen = [docWindow, oldPopup]
         #expect(engine.handle(["id": 1, "op": "select", "bundle_id": "com.apple.TextEdit"], connection: 1).ok)
@@ -94,56 +94,11 @@ func mouseLocation(_ event: InputEvent) -> Point? {
         #expect(otherHit.kind == "hard_denied" && otherHit.message.contains("another app"))
         let preexisting = click(engine, 610, 560)
         #expect(preexisting.kind == "hard_denied")
-    }
-}
-
-// MARK: - focus watch
-
-@Suite struct FocusWatchTests {
-    @Test func lateActivationDisarmsAndTheNextCallReportsIt() {
-        let (engine, fake) = capturedEngine()
-        engine.applicationActivated(pid: 50, name: "Finder") // the baseline frontmost: no change
-        #expect(engine.handle(["id": 1, "op": "status"], connection: 1)["armed"] as? Bool == true)
-        engine.applicationActivated(pid: 777, name: "Safari")
-        let status = engine.handle(["id": 2, "op": "status"], connection: 1)
-        #expect(status["armed"] as? Bool == false)
-        let next = click(engine, 10, 10)
-        #expect(next.kind == "focus_changed")
-        #expect(next.message.contains("Safari (pid 777)") && next.message.contains("zeta computer arm"))
-        #expect(Arm.Ledger.decode(fake.ledger)?.armed == false)
-        // only a fresh token re-arms; a new lease before that is refused the same way
-        #expect(engine.handle(["id": 3, "op": "open_lease", "session_id": "s"], connection: 1).kind == "focus_changed")
-    }
-
-    @Test func launchSelfActivationIsCaught() {
-        let (engine, fake) = armedEngine()
-        let notes = AppInfo(pid: 400, bundleID: "com.apple.Notes", executableName: "Notes", startTime: 9)
-        fake.launched = notes
-        fake.onLaunch = { engine.applicationActivated(pid: 400, name: "Notes") }
-        let started = Date()
-        let reply = engine.handle(["id": 1, "op": "launch", "bundle_id": "com.apple.Notes"], connection: 1)
-        #expect(reply.kind == "focus_changed")
-        #expect(reply.completed == true)
-        #expect(Date().timeIntervalSince(started) < 1.5) // the trip ends the 2 s settle early
-    }
-
-    @Test func keyboardFocusChangeOnTheSamplerDisarms() {
-        let (engine, fake) = capturedEngine()
-        engine.focusTick()
-        #expect(engine.handle(["id": 1, "op": "status"], connection: 1)["armed"] as? Bool == true)
-        fake.focus = FocusSample(frontmostPID: 50, focusedPID: 200, cursor: Point(10, 10))
-        engine.focusTick()
-        #expect(engine.handle(["id": 2, "op": "status"], connection: 1)["armed"] as? Bool == false)
-        #expect(click(engine, 10, 10).message.contains("keyboard focus moved to pid 200"))
-    }
-
-    @Test func cursorMoveAfterAnActionIsFocusChangedWithCompleted() {
-        let (engine, fake) = capturedEngine()
-        fake.afterPost = { _ in fake.focus = FocusSample(frontmostPID: 50, focusedPID: 50, cursor: Point(400, 300)) }
-        let reply = click(engine, 10, 10, modifiers: ["shift"])
-        #expect(reply.kind == "focus_changed")
-        #expect(reply.completed == true)
-        #expect(reply.message.contains("real cursor"))
+        // a credential dialog over the target is never clicked, and the reply names it
+        fake.onScreen.insert(WindowInfo(id: 40, pid: 500, bundleID: "com.apple.SecurityAgent", ownerName: "SecurityAgent",
+                                        layer: 1000, bounds: Rect(300, 200, 300, 200)), at: 0)
+        let dialog = click(engine, 300, 200)
+        #expect(dialog.kind == "hard_denied" && dialog.message.contains("SecurityAgent dialog"))
     }
 }
 
@@ -238,7 +193,7 @@ func mouseLocation(_ event: InputEvent) -> Point? {
     @Test func chromiumClassScrollHasNoEventRoute() {
         let chrome = AppInfo(pid: 100, bundleID: "com.google.Chrome", executableName: "Google Chrome", startTime: 5)
         let fake = FakePlatform()
-        let (engine, _) = armedEngine(fake, apps: ["com.google.Chrome"])
+        let (engine, _) = leasedEngine(fake)
         fake.apps = [chrome]
         #expect(engine.handle(["id": 1, "op": "select", "bundle_id": "com.google.Chrome"], connection: 1).ok)
         #expect(engine.handle(["id": 2, "op": "capture"], connection: 1).ok)
@@ -287,6 +242,29 @@ func mouseLocation(_ event: InputEvent) -> Point? {
         #expect(fake.posted.map(\.0) == [.keyDown(0, flags: .shift), .keyUp(0, flags: .shift)])
         #expect(fake.posted[1].1 == fake.posted[0].1)
         #expect(engine.handle(["id": "x", "op": "capture"], connection: 1).kind == "killed")
+        // anyone may clear the switch, the agent's own connection included
+        #expect(engine.handle(["id": "y", "op": "start"], connection: 1).ok)
+        #expect(engine.handle(["id": "z", "op": "capture"], connection: 1).ok)
+    }
+
+    /// The stop file is checked before every event, so creating it by hand stops an op.
+    @Test func stopFileStopsAnOpBetweenEvents() {
+        let (engine, fake) = capturedEngine()
+        fake.afterPost = { count in if count == 2 { fake.stopped = true } }
+        let reply = engine.handle(["id": "t", "op": "type", "text": "abcdef"], connection: 1)
+        #expect(reply.kind == "killed" && reply.completed == true)
+        #expect(reply.message.contains("zeta computer start"))
+        #expect(fake.posted.count == 2)
+    }
+
+    @Test func stopFileBlocksLaunchBeforeTheLaunchCall() {
+        let (engine, fake) = leasedEngine()
+        fake.stopped = true
+        fake.launched = AppInfo(pid: 400, bundleID: "com.apple.Notes", executableName: "Notes", startTime: 9)
+        #expect(engine.handle(["id": 1, "op": "launch", "bundle_id": "com.apple.Notes"], connection: 1).kind == "killed")
+        #expect(!fake.calls.contains("launch"))
+        fake.stopped = false
+        #expect(engine.handle(["id": 2, "op": "launch", "bundle_id": "com.apple.Notes"], connection: 1).ok)
     }
 
     @Test func stopWhileIdleReleasesAHeldButton() {

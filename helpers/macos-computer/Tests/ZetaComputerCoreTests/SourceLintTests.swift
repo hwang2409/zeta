@@ -36,7 +36,7 @@ enum SourceLint {
 
     @Test func helperSourcesHaveNoBannedCall() throws {
         let files = try SourceLint.swiftFiles()
-        #expect(files.count >= 8, "found \(files.count) files under \(SourceLint.sourcesDirectory.path)")
+        #expect(files.count >= 7, "found \(files.count) files under \(SourceLint.sourcesDirectory.path)")
         for file in files {
             let found = SourceLint.violations(in: try String(contentsOf: file, encoding: .utf8))
             #expect(found.isEmpty, "\(file.lastPathComponent): \(found)")

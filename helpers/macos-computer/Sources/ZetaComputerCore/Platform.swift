@@ -67,10 +67,10 @@ public protocol Platform: AnyObject {
     /// The display that contains most of `rect`: its bounds in points and pixel scale.
     func display(containing rect: Rect) -> (bounds: Rect, scale: Double)?
     func session() -> SessionState
-    func focusSample() -> FocusSample
-    func armToken() -> Arm.TokenFacts?
-    func readArmLedger() -> Data?
-    func writeArmLedger(_ data: Data)
+
+    /// The kill switch: the stop file `~/.zeta/computer/stopped` exists.
+    func isStopped() -> Bool
+    func setStopped(_ stopped: Bool)
 
     // Accessibility on the pinned pid
     func focusedWindows(pid: Int32) -> (focused: UInt32?, main: UInt32?)

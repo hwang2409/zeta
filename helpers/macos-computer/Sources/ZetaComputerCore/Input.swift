@@ -207,8 +207,8 @@ public struct HeldLedger: Equatable {
     }
 }
 
-/// The cancel flag of one op. `release_all`, `stop`, a closed socket, and the focus watch
-/// set it from other threads; the op checks it between events and in its waits.
+/// The cancel flag of one op. `release_all`, `stop`, and a closed socket set it from other
+/// threads; the op checks it between events and in its waits.
 public final class CancelToken: @unchecked Sendable {
     private let condition = NSCondition()
     private var reason: HelperFailure?
