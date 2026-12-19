@@ -1925,6 +1925,15 @@ Inbox     {message_id, project_id, kind, status, sender, summary, created_ns, up
 Attention {attention_id, project_id, session_id, kind, requires_action, status, title, created_ns, updated_ns}
 ```
 
+An Attention row has two optional fields. `resolved_by`
+`{message_id, from_project, from_session}` is present when a user inbox
+message whose `in_reply_to` names the item closed it; it names that message.
+`unverified_replies` is a list of at most 5 entries
+`{message_id, via, from_project, from_session, received_at}`, newest kept: an
+agent (`via: "inbox"`) or relay (`via: "relay"`) message named the item but
+could not close it, so the item stays open. Neither field carries a message
+body or title. Only a message the local user sent closes an item.
+
 Project `path` is the canonical integration root, or `null` when there is none.
 `memory_count` counts all listed memory rows, including legacy files whose
 only content is a heading. These rows have `has_body: false`.
@@ -3234,6 +3243,10 @@ rows may omit it even when failed.
 Relay status changes use the existing `sub_agent_receipt` event. Their `data`
 has `kind: "harness_notice"`, `notification_id` (the transcript entry ID),
 and `text`. History shows the same notice as a harness-authored system
+message. An attention reply notice uses the same shape: when an inbox poll
+closes one of the session's attention items from a user reply, or records an
+agent or relay reply as unverified, the session gets one `sub_agent_receipt`
+with `kind: "harness_notice"` whose `text` names the item, the sender, and the
 message. The top-level project session's `relay` tool uses the ordinary
 `tool_start` and `tool_end` events with no relay-specific event fields. The
 `status` tool result contains `state`, `address` (or null), and `text`, a fixed
@@ -5076,7 +5089,9 @@ and include only valid records. Without `list`, omit `status` for all stored
 records or use `status: "done"` for resolved history.
 
 `/decisions action` and `/decisions fyi` select the corresponding open list
-for the attached session's project. Bare `/decisions` still lists both over
+for the attached session's project. `/decisions closed` lists the items of
+that project that a user reply message closed, newest first, with the
+session and message that closed each one. Bare `/decisions` still lists both over
 serve. Reading does not acknowledge an FYI note; `/decisions dismiss <id>`
 resolves it in the owning session.
 
