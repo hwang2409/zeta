@@ -5929,6 +5929,54 @@
       "data_code": "login_not_pending",
       "meaning": "no pending login for this provider on this connection"
     },
+    "mcp_auth_callback_already_submitted": {
+      "code": -32005,
+      "data": {
+        "properties": {
+          "code": {
+            "const": "mcp_auth_callback_already_submitted"
+          }
+        },
+        "required": [
+          "code"
+        ],
+        "type": "object"
+      },
+      "data_code": "mcp_auth_callback_already_submitted",
+      "meaning": "a callback was already accepted for this MCP authorization"
+    },
+    "mcp_auth_expired": {
+      "code": -32005,
+      "data": {
+        "properties": {
+          "code": {
+            "const": "mcp_auth_expired"
+          }
+        },
+        "required": [
+          "code"
+        ],
+        "type": "object"
+      },
+      "data_code": "mcp_auth_expired",
+      "meaning": "the MCP authorization attempt expired"
+    },
+    "mcp_auth_not_pending": {
+      "code": -32005,
+      "data": {
+        "properties": {
+          "code": {
+            "const": "mcp_auth_not_pending"
+          }
+        },
+        "required": [
+          "code"
+        ],
+        "type": "object"
+      },
+      "data_code": "mcp_auth_not_pending",
+      "meaning": "no pending MCP authorization for this server on this connection"
+    },
     "mcp_tool_refresh_failed": {
       "code": -32005,
       "data": {
@@ -10633,6 +10681,12 @@
       "implies": [],
       "requires": []
     },
+    "mcp_auth_complete_v1": {
+      "implies": [],
+      "requires": [
+        "mcp_management_v1"
+      ]
+    },
     "mcp_management_v1": {
       "implies": [],
       "requires": []
@@ -13396,6 +13450,49 @@
       },
       "since": "1.0"
     },
+    "mcp_auth_complete": {
+      "access": "controller_write",
+      "control_lane": false,
+      "feature": "mcp_auth_complete_v1",
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "callback_url": {
+            "maxLength": 4096,
+            "type": "string"
+          },
+          "name": {
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "callback_url",
+          "name"
+        ],
+        "type": "object"
+      },
+      "result": {
+        "properties": {
+          "data": {
+            "properties": {
+              "state": {
+                "const": "pending"
+              }
+            },
+            "required": [
+              "state"
+            ],
+            "type": "object"
+          }
+        },
+        "required": [
+          "data"
+        ],
+        "type": "object"
+      },
+      "since": "1.0"
+    },
     "mcp_auth_logout": {
       "access": "controller_write",
       "control_lane": false,
@@ -13455,6 +13552,9 @@
           "name": {
             "minLength": 1,
             "type": "string"
+          },
+          "remote": {
+            "type": "boolean"
           },
           "revision": {
             "pattern": "^[0-9a-f]{64}$",
