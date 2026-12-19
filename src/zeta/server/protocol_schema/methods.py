@@ -123,7 +123,7 @@ def _mcp_write(mutation: dict[str, object]) -> dict[str, object]:
 
 
 _MEMORY_MUTATION = _params(
-    {"format": _enum(1, 2), "op": _enum("set", "accept", "undo", "resolve")},
+    {"format": _enum(1, 2), "op": _enum("set", "accept", "undo", "resolve", "add", "update")},
     {
         "file": STRING, "kind": STRING, "content": STRING, "target": STRING,
         "entry_ids": {**STRINGS, "minItems": 1, "maxItems": 64},
