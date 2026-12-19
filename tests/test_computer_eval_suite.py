@@ -21,6 +21,7 @@ from typing import Any
 import pytest
 
 from evals._headless import parse_jsonl
+from evals.computer_macos import __main__ as eval_main_module
 from evals.computer_macos.__main__ import build_parser as build_eval_parser
 from evals.computer_macos.__main__ import main as eval_main
 from evals.computer_macos.checks import (
@@ -854,7 +855,7 @@ def test_safe_rmtree_and_desktop_lock_and_env_scrub(tmp_path: Path) -> None:
 
 
 def test_failed_task_writes_stderr_tail_and_accounts_flag_preflight(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     # m2: failed task with no session dir writes last 4096 chars of stderr to failed/<slug>/stderr.txt
     account_home = tmp_path / "acct"
@@ -910,6 +911,7 @@ def test_failed_task_writes_stderr_tail_and_accounts_flag_preflight(
     run_help = build_eval_parser()._subparsers._group_actions[0].choices["run"].format_help()
     assert "--account" in run_help
 
+    monkeypatch.setattr(eval_main_module, "zeta_supports_account_flag", lambda _bin: False)
     rc = eval_main(["run", "--accounts", "anthropic:work2", "--runs-root", str(runs_root)])
     captured = capsys.readouterr()
     assert rc == 1
