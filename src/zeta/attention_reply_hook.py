@@ -73,12 +73,17 @@ class AttentionReplyHook:
         owners = tuple(attention_owners(self.home, self.project_id))
         notices: list[ReplyNotice] = []
         transient = False
+        # An item whose earlier reply failed transiently takes no later reply this poll.
+        blocked: set[str] = set()
         for candidate in pending:
+            if candidate.in_reply_to in blocked:
+                continue
             try:
                 outcome, own = self._route(candidate, owners)
             except (OSError, RuntimeError, ValueError):
                 # Includes SessionOwnedError: another recoverer won the lease.
                 transient = True
+                blocked.add(candidate.in_reply_to)
                 continue
             self.seen.add(candidate.message_id)
             notice = self._notice(candidate, outcome, own)

@@ -29,6 +29,7 @@ from .runtime.project_registry_state import (
     ProjectRegistryState,
     available_project_registry,
 )
+from .state_snapshot import timestamp_ns
 from .storage_format import StorageFeature, feature_enabled, storage_upgrade
 
 _MAX_REPLY_BYTES = 32_000
@@ -242,9 +243,17 @@ class AttentionReplies:
         if any(item.message_id == candidate.message_id for item in record.unverified_replies):
             return MessageReplyOutcome("duplicate", record.title)
         entry = UnverifiedReply(
-            candidate.message_id, candidate.via, candidate.from_project, candidate.from_session, _now()
+            candidate.message_id, candidate.via, candidate.from_project, candidate.from_session,
+            candidate.created_at,
         )
-        kept = (*record.unverified_replies, entry)[-MAX_UNVERIFIED_REPLIES:]
+        # Keep the newest by arrival, as the inbox orders candidates; a reply older
+        # than every kept one was evicted before (a restart sees it again).
+        kept = tuple(sorted(
+            (*record.unverified_replies, entry),
+            key=lambda item: (timestamp_ns(item.received_at), item.message_id),
+        ))[-MAX_UNVERIFIED_REPLIES:]
+        if entry not in kept:
+            return MessageReplyOutcome("duplicate", record.title)
         store.replace(replace(record, unverified_replies=kept))
         return MessageReplyOutcome("unverified", record.title)
 

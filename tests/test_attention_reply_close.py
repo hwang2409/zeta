@@ -253,6 +253,12 @@ def test_unverified_replies_dedupe_by_message_and_keep_the_newest_five(tmp_path:
         kept = [entry.message_id for entry in env.record("B", item).unverified_replies]
         assert sorted(kept) == sorted(later) and first not in kept
 
+        # mutation: the evicted oldest reply re-enters after a restart -> six notices and a rewrite per restart.
+        full = env.record_bytes("B", item)
+        for _restart in range(2):
+            _messages, _sent, notices = env.scanner("B").poll()
+            assert notices == () and env.record_bytes("B", item) == full
+
 
 def test_the_earlier_of_two_user_replies_seen_in_one_poll_closes_the_item(tmp_path: Path) -> None:
     # mutation: candidates routed in message-id order -> the later reply, whose id sorts first, closes it.
@@ -414,7 +420,8 @@ def test_a_restart_repeats_no_notice_and_other_sessions_never_speak_for_a_dead_o
 def test_a_failed_lease_is_retried_by_a_forced_rescan_without_a_generation_move(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # mutations: the transient outcome added to seen, or the forced rescan removed -> the item stays open.
+    # mutations: the transient outcome added to seen, or the forced rescan removed -> the item stays open;
+    # a forced rescan after every failure -> a lasting failure rescans every poll.
     with _env(tmp_path, ("A", "B", "C")) as env:
         item = env.ask("B")
         env.kill("B")
@@ -423,15 +430,19 @@ def test_a_failed_lease_is_retried_by_a_forced_rescan_without_a_generation_move(
         reply = env.send("A", item, "user answer")
         # test-contract: seam the probe saw no holder; a recoverer then takes the lease first
         monkeypatch.setattr(attention_reply_hook, "owner_state", lambda home, owner: None)
-        with session_root(env.home / "sessions") as root_fd, child_directory(root_fd, env.sid("B")) as fd:
-            lease = SessionExecutionLease.acquire(
-                fd, session_id=env.sid("B"), owner=OwnerHint("headless"), recovery=True,
-                require_unowned=True, home=env.home,
-            )
-            try:
-                assert successor.poll()[2] == ()
-            finally:
-                lease.close()
+
+        def held(polls: int) -> list[object]:
+            with session_root(env.home / "sessions") as root_fd, child_directory(root_fd, env.sid("B")) as fd:
+                lease = SessionExecutionLease.acquire(
+                    fd, session_id=env.sid("B"), owner=OwnerHint("headless"), recovery=True,
+                    require_unowned=True, home=env.home,
+                )
+                try:
+                    return [successor.poll() for _ in range(polls)]
+                finally:
+                    lease.close()
+
+        assert held(1)[0][2] == ()
         assert env.record("B", item).status == "open"
         assert reply not in successor.reply_hook.seen
 
@@ -439,6 +450,13 @@ def test_a_failed_lease_is_retried_by_a_forced_rescan_without_a_generation_move(
 
         assert env.record("B", item).resolved_by == ResolvedBy(reply, env.project, env.sid("A"))
         assert [notice.message_id for notice in notices] == [reply]
+
+        # A failure that lasts gets one forced rescan, then waits for a generation move.
+        second = env.ask("B")
+        env.send("A", second, "user answer")
+        failed, forced, idle = held(3)
+        assert (failed[0] is not None, forced[0] is not None, idle[0]) == (True, True, None)
+        assert env.record("B", second).status == "open"
 
 
 def test_a_reply_addressed_to_a_dead_owner_reaches_its_successor(tmp_path: Path) -> None:

@@ -2105,7 +2105,7 @@ the item: a user inbox message whose `in_reply_to` names it, or the message an
 authorized close sent (a `/decisions` reply or `resolve_attention`). Do not
 label it a user reply from this field alone. `unverified_replies` is a list of
 at most 5 entries `{message_id, via, from_project, from_session, received_at}`,
-newest kept: an agent (`via: "inbox"`) or relay (`via: "relay"`) message named
+newest by `received_at` (the message's send time) kept: an agent (`via: "inbox"`) or relay (`via: "relay"`) message named
 the item but could not close it, so the item stays open. Neither field carries
 a message body or title. An inbox message closes an item only when the local
 user sent it; agent and relay messages never do.
@@ -3423,7 +3423,9 @@ message. An attention reply notice uses the same shape: when an inbox poll
 closes one of the session's attention items from a user reply, or records an
 agent or relay reply as unverified, the session gets one `sub_agent_receipt`
 with `kind: "harness_notice"` whose `text` names the item, the sender, and the
-message. The top-level project session's `relay` tool uses the ordinary
+message. The owner session also gets one such notice, with no change to the
+item, for a user reply that arrived after the item was resolved, or that was
+not applied (the `text` gives the reason, and the item stays open). The top-level project session's `relay` tool uses the ordinary
 `tool_start` and `tool_end` events with no relay-specific event fields. The
 `status` tool result contains `state`, `address` (or null), and `text`, a fixed
 message for that state. Failed calls report their errors in their own results.
