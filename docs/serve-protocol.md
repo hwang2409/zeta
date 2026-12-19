@@ -5342,7 +5342,11 @@ that project that a reply message closed (a user inbox reply or an authorized
 close, as `resolved_by` above), newest first, with the session and message
 that closed each one. Bare `/decisions` still lists both over
 serve. Reading does not acknowledge an FYI note; `/decisions dismiss <id>`
-resolves it in the owning session.
+resolves it in the owning session. Over serve, `/decisions` has
+`runs_while_busy: "read_forms"`: the read forms (`/decisions`,
+`/decisions action`, `/decisions fyi`, `/decisions closed`) run while a turn
+is running, while every other form (`reply`, `dismiss`, `batch`, and any
+other argument) is refused with `-32004`.
 
 The `/decisions` action list includes broken attention records instead of hiding them. A
 broken item is additive: it has `id`, `path`, and `reason` fields in attention

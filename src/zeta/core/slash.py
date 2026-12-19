@@ -1167,7 +1167,7 @@ def _mcp_mutates(args: str) -> bool:
 
 
 def _decisions_mutates(args: str) -> bool:
-    return args.strip().partition(" ")[0] in {"dismiss", "reply"}
+    return args.strip() not in {"", "action", "fyi", "closed"}
 
 
 def create_slash_registry(
@@ -1408,7 +1408,7 @@ def _register_builtins(
             "decisions",
             _delegate("slash_decisions"),
             "read, reply, dismiss, or batch-reply to attention items; /decisions closed lists items a reply closed",
-            serve=ServeSlash(mutates=_decisions_mutates),
+            serve=ServeSlash(mutates=_decisions_mutates, runs_while_busy=lambda args: not _decisions_mutates(args)),
             reason=native,
         )
     )
