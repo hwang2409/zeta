@@ -19,8 +19,10 @@ from .run import (
     default_account_home,
     default_fixture_root,
     default_runs_root,
+    default_zeta_bin,
     parse_account_id,
     run_suite,
+    zeta_supports_account_flag,
 )
 from .tasks import TASKS, select_tasks
 
@@ -59,7 +61,8 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help=(
             "optional comma-separated provider:label accounts to rotate across "
-            "(omit to use the account store default without --account)"
+            "(requires top-level `zeta --account` CLI support; omit to use the "
+            "account store default without --account)"
         ),
     )
     run_parser.add_argument(
@@ -135,6 +138,11 @@ def _cmd_run(args: argparse.Namespace) -> int:
         if args.accounts
         else ()
     )
+    if accounts and not zeta_supports_account_flag(default_zeta_bin()):
+        raise ValueError(
+            "--accounts requires top-level `--account` support in the installed zeta CLI "
+            "(omit --accounts to use the account store default)"
+        )
     config = SuiteConfig(
         tasks=tasks,
         model=args.model,

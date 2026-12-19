@@ -21,6 +21,8 @@ from typing import Any
 import pytest
 
 from evals._headless import parse_jsonl
+from evals.computer_macos.__main__ import build_parser as build_eval_parser
+from evals.computer_macos.__main__ import main as eval_main
 from evals.computer_macos.checks import (
     check_finder_rename,
     check_numbers_total_row,
@@ -44,6 +46,7 @@ from evals.computer_macos.run import (
     run_suite,
     safe_rmtree,
     terminate_process_group,
+    zeta_supports_account_flag,
 )
 from evals.computer_macos.tasks import (
     SAFARI_BUNDLE_ID,
@@ -463,6 +466,7 @@ def test_runner_end_to_end_with_fake_executor_and_isolation(
         "ANTHROPIC_API_KEY": "sk-ant-never-allowed",
         "ZETA_ALLOW_API_KEY": "1",
         "CUSTOM_API_KEY": "nope",
+        "CLAUDE_CONFIG_DIR": str(tmp_path / "claude_cfg"),
     }
 
     summary = run_suite(
@@ -509,6 +513,8 @@ def test_runner_end_to_end_with_fake_executor_and_isolation(
     assert r0["tokens"]["cache_read"] > 0
     assert r0["tokens"]["cache_write"] > 0
     assert r0["transcript"] is None
+    assert "quota_after_cached" in r0
+    assert "quota_after" not in r0
     assert (run_dir / "outputs" / "finder-rename" / "todo_list_Jan_2" / "groceries.txt").is_file()
 
     # Records 2 & 3: injected executor failures mapped to failure_class, transcripts preserved with nlink == 1
@@ -532,6 +538,7 @@ def test_runner_end_to_end_with_fake_executor_and_isolation(
         assert "ANTHROPIC_API_KEY" not in child_env
         assert "ZETA_ALLOW_API_KEY" not in child_env
         assert "CUSTOM_API_KEY" not in child_env
+        assert "CLAUDE_CONFIG_DIR" not in child_env
         assert child_env["ZETA_ACCOUNT_HOME"] == str(account_home.resolve())
 
     # Isolation: fixture dir deleted, temp homes deleted, global settings byte-identical
@@ -783,10 +790,18 @@ def test_deny_list_mirror_matches_hard_deny_swift() -> None:
 
     # Finder must never be quit even when present in task apps.
     killed: list[int] = []
-    ctrl = DesktopController(
-        run_cmd=lambda argv, _t: subprocess.CompletedProcess(argv, 0, stdout="ASN:0x0-0x1:\n", stderr=""),
-        kill_pid=lambda pid, _sig: killed.append(pid),
-    )
+
+    def fake_lsappinfo(argv: list[str], _t: float) -> subprocess.CompletedProcess[str]:
+        if "info" in argv:
+            return subprocess.CompletedProcess(argv, 0, stdout='"pid"=4242\n', stderr="")
+        return subprocess.CompletedProcess(argv, 0, stdout="ASN:0x0-0x1:\n", stderr="")
+
+    def fake_kill(pid: int, sig: int) -> None:
+        if sig == 0:
+            raise ProcessLookupError
+        killed.append(pid)
+
+    ctrl = DesktopController(run_cmd=fake_lsappinfo, kill_pid=fake_kill)
     ctrl.quit_apps([FINDER_BUNDLE_ID])
     assert killed == []
 
@@ -817,7 +832,7 @@ def test_safe_rmtree_and_desktop_lock_and_env_scrub(tmp_path: Path) -> None:
     ):
         pass
 
-    # Env scrub strips all API-key vars
+    # Env scrub strips all API-key vars and CLAUDE_CONFIG_DIR
     cleaned = build_child_env(
         {
             "PATH": "/usr/bin",
@@ -825,6 +840,7 @@ def test_safe_rmtree_and_desktop_lock_and_env_scrub(tmp_path: Path) -> None:
             "ZETA_ALLOW_API_KEY": "1",
             "OPENAI_API_KEY": "secret",
             "MY_API_KEY": "secret",
+            "CLAUDE_CONFIG_DIR": "/tmp/claude-config",
         },
         zeta_home=tmp_path / "zh",
         account_home=tmp_path / "ah",
@@ -833,7 +849,71 @@ def test_safe_rmtree_and_desktop_lock_and_env_scrub(tmp_path: Path) -> None:
     assert "ZETA_ALLOW_API_KEY" not in cleaned
     assert "OPENAI_API_KEY" not in cleaned
     assert "MY_API_KEY" not in cleaned
+    assert "CLAUDE_CONFIG_DIR" not in cleaned
     assert cleaned["ZETA_ACCOUNT_HOME"] == str((tmp_path / "ah").resolve())
+
+
+def test_failed_task_writes_stderr_tail_and_accounts_flag_preflight(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # m2: failed task with no session dir writes last 4096 chars of stderr to failed/<slug>/stderr.txt
+    account_home = tmp_path / "acct"
+    _seed_account(account_home, "work2", make_default=True)
+    long_stderr = ("x" * 5000) + "unrecognized arguments: --account\n"
+
+    def failing_launcher(
+        *, command: list[str], cwd: Path, env: dict[str, str], timeout_s: float, grace_s: float
+    ) -> LaunchResult:
+        del command, cwd, env, timeout_s, grace_s
+        return LaunchResult(stream=parse_jsonl(""), returncode=2, stderr=long_stderr)
+
+    runs_root = tmp_path / "runs"
+    res = run_suite(
+        SuiteConfig(
+            tasks=(TASKS_BY_ID["finder-rename"],),
+            fixture_root=tmp_path / "fixtures",
+            runs_root=runs_root,
+            account_home=account_home,
+            run_id="stderr-check",
+        ),
+        desktop=_FakeDesktop(),
+        launcher=failing_launcher,
+        refresh_usage=lambda _store: None,
+    )
+    assert res["passed"] == 0
+    assert res["failure_classes"] == {"agent_error": 1}
+    stderr_file = runs_root / "stderr-check" / "failed" / "finder-rename" / "stderr.txt"
+    assert stderr_file.is_file()
+    saved_stderr = stderr_file.read_text(encoding="utf-8")
+    assert len(saved_stderr) == 4096
+    assert saved_stderr.endswith("unrecognized arguments: --account\n")
+
+    # m4: zeta_supports_account_flag distinguishes top-level --account, and CLI refuses --accounts early
+    assert (
+        zeta_supports_account_flag(
+            Path("zeta"),
+            run_cmd=lambda argv, _t: subprocess.CompletedProcess(
+                argv, 0, stdout="usage: zeta [--model MODEL] COMMAND\n  accounts  manage accounts\n", stderr=""
+            ),
+        )
+        is False
+    )
+    assert (
+        zeta_supports_account_flag(
+            Path("zeta"),
+            run_cmd=lambda argv, _t: subprocess.CompletedProcess(
+                argv, 0, stdout="usage: zeta [--account ACCOUNT] COMMAND\n", stderr=""
+            ),
+        )
+        is True
+    )
+    run_help = build_eval_parser()._subparsers._group_actions[0].choices["run"].format_help()
+    assert "--account" in run_help
+
+    rc = eval_main(["run", "--accounts", "anthropic:work2", "--runs-root", str(runs_root)])
+    captured = capsys.readouterr()
+    assert rc == 1
+    assert "--account" in captured.err
 
 
 # --- 7. Loopback web fixture ---

@@ -8,6 +8,7 @@ import json
 import os
 import platform
 import queue
+import re
 import secrets
 import shutil
 import signal
@@ -55,6 +56,8 @@ DEFAULT_BUSY_WAIT_S = 300
 DEFAULT_KILL_GRACE_S = 12.0
 MAX_OUTPUT_COPY_BYTES = 5 * 1024 * 1024
 _MAX_STDERR_CHARS = 65_536
+_STDERR_TAIL_CHARS = 4096
+_TOP_LEVEL_ACCOUNT_FLAG_RE = re.compile(r"(?:^|[\s\[,])--account(?:\s|=|,|\]|$)", re.MULTILINE)
 
 EXECUTOR_FAILURE_KINDS: frozenset[str] = frozenset(get_args(FailureKind))
 
@@ -148,7 +151,12 @@ def safe_rmtree(path: Path, *, root: Path) -> None:
 
 def _should_scrub_env_key(key: str) -> bool:
     upper = key.upper()
-    if upper in {"ANTHROPIC_API_KEY", "ZETA_ALLOW_API_KEY", "OPENAI_API_KEY"}:
+    if upper in {
+        "ANTHROPIC_API_KEY",
+        "ZETA_ALLOW_API_KEY",
+        "OPENAI_API_KEY",
+        "CLAUDE_CONFIG_DIR",
+    }:
         return True
     if "API_KEY" in upper or "APIKEY" in upper:
         return True
@@ -176,16 +184,17 @@ def build_child_env(
 
 
 def assert_child_env_safe(env: Mapping[str, str], *, account_home: Path) -> None:
-    """Enforce at runtime (even under -O) that no API-key variable reaches the child."""
+    """Enforce at runtime (even under -O) that no API-key or Claude-config var reaches the child."""
     forbidden = sorted(
         key
         for key in env
-        if key in {"ANTHROPIC_API_KEY", "ZETA_ALLOW_API_KEY", "OPENAI_API_KEY"}
+        if key.upper()
+        in {"ANTHROPIC_API_KEY", "ZETA_ALLOW_API_KEY", "OPENAI_API_KEY", "CLAUDE_CONFIG_DIR"}
         or "API_KEY" in key.upper()
         or "APIKEY" in key.upper()
     )
     if forbidden:
-        raise RuntimeError(f"forbidden API-key env vars present: {', '.join(forbidden)}")
+        raise RuntimeError(f"forbidden env vars present: {', '.join(forbidden)}")
     actual_account_home = env.get("ZETA_ACCOUNT_HOME")
     if actual_account_home != str(account_home.resolve()):
         raise RuntimeError(
@@ -772,6 +781,30 @@ def _empty_stream() -> ParsedHeadlessStream:
     return HeadlessStreamParser().finalize()
 
 
+def zeta_supports_account_flag(
+    zeta_bin: Path,
+    *,
+    run_cmd: Callable[[list[str], float], subprocess.CompletedProcess[str]] | None = None,
+) -> bool:
+    """Return True when ``zeta --help`` advertises a top-level ``--account`` option."""
+    runner = run_cmd or (
+        lambda argv, timeout: subprocess.run(
+            argv,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    )
+    try:
+        proc = runner([str(zeta_bin), "--help"], 10.0)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    if proc.returncode != 0:
+        return False
+    return _TOP_LEVEL_ACCOUNT_FLAG_RE.search(proc.stdout) is not None
+
+
 def build_task_command(
     *,
     zeta_bin: Path,
@@ -833,6 +866,11 @@ def run_suite(
     runs_root = (config.runs_root or default_runs_root()).expanduser()
     account_home = (config.account_home or default_account_home()).expanduser().resolve()
     zeta_bin = config.zeta_bin or default_zeta_bin()
+    if config.accounts and launcher is None and not zeta_supports_account_flag(zeta_bin):
+        raise ValueError(
+            "--accounts requires top-level `--account` support in the installed zeta CLI "
+            "(omit --accounts to use the account store default)"
+        )
     desktop_ctrl = desktop or DesktopController(zeta_bin=zeta_bin)
     task_launcher = launcher or SubprocessLauncher()
     base_env = os.environ if parent_env is None else parent_env
@@ -933,7 +971,7 @@ def run_suite(
                     if acct_key:
                         if acct_key not in account_quota_before:
                             account_quota_before[acct_key] = record["quota_before"]
-                        account_quota_after[acct_key] = record["quota_after"]
+                        account_quota_after[acct_key] = record["quota_after_cached"]
                         with contextlib.suppress(ValueError):
                             accounts_seen[acct_key] = parse_account_id(acct_key)
 
@@ -1118,9 +1156,17 @@ def _run_one_task(
                     and agent_error is None
                     and check_reason is None
                 )
-                if not passed and session_dir is not None and session_dir.exists():
-                    moved = move_failed_session(session_dir, run_dir / "failed" / slug)
-                    transcript_path = str(moved)
+                if not passed:
+                    failed_dir = run_dir / "failed" / slug
+                    if session_dir is not None and session_dir.exists():
+                        moved = move_failed_session(session_dir, failed_dir)
+                        transcript_path = str(moved)
+                    if launch_result.stderr:
+                        failed_dir.mkdir(parents=True, exist_ok=True)
+                        (failed_dir / "stderr.txt").write_text(
+                            launch_result.stderr[-_STDERR_TAIL_CHARS:],
+                            encoding="utf-8",
+                        )
             else:
                 passed = False
         finally:
@@ -1136,11 +1182,11 @@ def _run_one_task(
                 with contextlib.suppress(OSError, ValueError):
                     safe_rmtree(temp_home, root=run_dir)
 
-    quota_after: dict[str, float | None] | None = None
+    quota_after_cached: dict[str, float | None] | None = None
     if recorded_account:
         with contextlib.suppress(ValueError):
             acct_id = parse_account_id(recorded_account)
-            quota_after = extract_quota(read_usage(store, acct_id, now=clock()))
+            quota_after_cached = extract_quota(read_usage(store, acct_id, now=clock()))
 
     failure_class = classify_failure(
         passed=passed,
@@ -1177,7 +1223,7 @@ def _run_one_task(
         "duration_s": round(duration_s, 2),
         "started_at": started_at.isoformat(),
         "quota_before": quota_before,
-        "quota_after": quota_after,
+        "quota_after_cached": quota_after_cached,
         "transcript": transcript_path,
     }
 
@@ -1220,4 +1266,5 @@ __all__ = [
     "terminate_process_group",
     "verify_registered_oauth_account",
     "write_temp_settings",
+    "zeta_supports_account_flag",
 ]
