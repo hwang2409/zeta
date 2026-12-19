@@ -47,6 +47,7 @@ class CalendarSessionOutcome:
     ok: bool
     error: str | None
     final_message: str | None
+    session_ran: bool = True
     quota_hold: bool = False
     account: str | None = None
     tokens: dict[str, int] | None = None
@@ -58,15 +59,14 @@ class CalendarSetupResult:
 
     ok: bool
     reason: str | None
-    created_local: bool
-    quota_hold: bool = False
+    needs_teardown: bool
     account: str | None = None
 
     def to_summary_dict(self) -> dict[str, Any]:
         return {
             "ok": self.ok,
             "reason": self.reason,
-            "created_local": self.created_local,
+            "needs_teardown": self.needs_teardown,
             "account": self.account,
         }
 
@@ -77,7 +77,6 @@ class CalendarTeardownResult:
 
     ok: bool
     reason: str | None
-    quota_hold: bool = False
     account: str | None = None
 
     def to_summary_dict(self) -> dict[str, Any]:
@@ -94,6 +93,12 @@ def _clean_prefix(message: str | None) -> str:
     return message.strip().lstrip("`").strip()
 
 
+def is_account_only_reply(final_message: str | None) -> bool:
+    """Return True when the setup session replied ``ACCOUNT_ONLY``."""
+    upper = _clean_prefix(final_message).upper()
+    return upper == "ACCOUNT_ONLY" or upper.startswith("ACCOUNT_ONLY:")
+
+
 def verify_calendar_setup(
     final_message: str | None,
     ics_path: Path,
@@ -105,9 +110,9 @@ def verify_calendar_setup(
     upper = cleaned.upper()
     if not cleaned:
         return "calendar setup produced no confirmation message"
-    if upper.startswith("ACCOUNT_ONLY:"):
-        detail = cleaned.split(":", 1)[1].strip() or "On My Mac calendar unavailable"
-        return f"calendar would be account-backed: {detail}"
+    if is_account_only_reply(final_message):
+        detail = cleaned.split(":", 1)[1].strip() if ":" in cleaned else ""
+        return f"calendar would be account-backed: {detail or 'On My Mac calendar unavailable'}"
     if upper.startswith("BLOCKED:"):
         detail = cleaned.split(":", 1)[1].strip() or "blocked during setup"
         return f"calendar setup blocked: {detail}"
@@ -158,25 +163,25 @@ def run_calendar_setup(session_runner: SessionRunnerFn) -> CalendarSetupResult:
         CALENDAR_SETUP_PROMPT_TEMPLATE,
         _verify_in_fixture,
     )
+    needs_teardown = outcome.session_ran and not is_account_only_reply(outcome.final_message)
     if not outcome.ok:
         return CalendarSetupResult(
             ok=False,
             reason=f"calendar setup failed: {outcome.error or 'unknown error'}",
-            created_local=False,
-            quota_hold=outcome.quota_hold,
+            needs_teardown=needs_teardown,
             account=outcome.account,
         )
     if verify_error:
         return CalendarSetupResult(
             ok=False,
             reason=verify_error[0],
-            created_local=False,
+            needs_teardown=needs_teardown,
             account=outcome.account,
         )
     return CalendarSetupResult(
         ok=True,
         reason=None,
-        created_local=True,
+        needs_teardown=True,
         account=outcome.account,
     )
 
@@ -188,7 +193,6 @@ def run_calendar_teardown(session_runner: SessionRunnerFn) -> CalendarTeardownRe
         return CalendarTeardownResult(
             ok=False,
             reason=f"calendar teardown failed: {outcome.error or 'unknown error'}",
-            quota_hold=outcome.quota_hold,
             account=outcome.account,
         )
     err = verify_calendar_teardown(outcome.final_message)

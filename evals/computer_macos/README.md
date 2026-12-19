@@ -42,7 +42,7 @@ Mail and System Settings are excluded from v1.
 
 ## Calendar setup & safety
 
-When a run includes Calendar tasks, the runner first executes a short scripted computer-use setup session (through the same launcher and OAuth isolation as tasks, without AppleScript/JXA/EventKit or `~/Library` reads) to create a local `"On My Mac"` calendar named `zeta-eval` and export it to `zeta-eval-setup.ics` for verification. If creation fails or the calendar would end up under a synced account (iCloud, Google, etc.), both Calendar tasks are recorded with `status: "skipped"` and the reason, and neither task runs. When local creation succeeds, a matching scripted teardown session deletes `zeta-eval` after the run.
+When a run includes Calendar tasks, the runner first executes a short scripted computer-use setup session (through the same launcher and OAuth isolation as tasks, without AppleScript/JXA/EventKit or `~/Library` reads) to create a local `"On My Mac"` calendar named `zeta-eval` and export it to `zeta-eval-setup.ics` for verification. Because setup is UI-only and cannot inspect Calendar account stores, detecting whether a calendar would land under a synced account (iCloud, Google, etc.) relies mostly on the model's `ACCOUNT_ONLY:` reply plus synced-account markers in the exported `.ics` (an exported synced calendar named `zeta-eval` may carry no such markers on its own). If creation or verification fails or the model replies `ACCOUNT_ONLY:`, both Calendar tasks are recorded with `status: "skipped"` and the reason, and neither task runs. Whenever the setup session ran and did not answer `ACCOUNT_ONLY:`, a matching scripted teardown session deletes any local `zeta-eval` calendar under `"On My Mac"` after the run.
 
 ## Outputs
 
@@ -51,7 +51,7 @@ Each run writes under `~/.zeta/scratch/computer-use/runs/<run_id>/`:
 - `run.json`: arguments, `zeta` path and git head, macOS version, initial helper status.
 - `eval-rules.md`: safety rules appended via `--append-system-prompt`.
 - `results.jsonl`: one fsynced JSON object per task trial (`status`, `passed`, `skip_reason`, `failure_class`, `killed_hard`, executor failure counts, turns/tool/screenshot steps, tokens, `quota_before`/`quota_after_cached`, failed transcript path).
-- `summary.json`: pass rate overall and per category, skipped count, failure classes, optional `calendar_lifecycle` setup/teardown results, per-account token sums and quota deltas, and a one-line summary.
+- `summary.json`: pass rate overall (`passed / (total - skipped)`, with `skipped` recorded separately) and per category, failure classes, optional `calendar_lifecycle` setup/teardown results, per-account token sums (including Calendar setup/teardown) and quota deltas, and a one-line summary.
 - `outputs/<task>/`: small fixture outputs (< 5 MB) copied before fixture cleanup.
 - `failed/<task>/`: moved session transcript (link count stays 1) and child stderr tail (`stderr.txt`) for failed tasks.
 

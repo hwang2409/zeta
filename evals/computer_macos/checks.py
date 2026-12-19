@@ -875,6 +875,31 @@ def _read_csv_rows(fixture_dir: Path, output_filename: str) -> tuple[list[list[s
     return rows, None
 
 
+def _read_csv_table(
+    fixture_dir: Path,
+    output_filename: str,
+    *,
+    expected_header: Sequence[str],
+    expected_body_rows: int,
+) -> tuple[list[list[str]] | None, str | None]:
+    """Read an exported CSV and validate row count, header, and body-row column widths."""
+    parsed_rows, err = _read_csv_rows(fixture_dir, output_filename)
+    if err is not None or parsed_rows is None:
+        return None, err
+    expected_count = 1 + expected_body_rows
+    if len(parsed_rows) != expected_count:
+        return None, f"expected {expected_count} non-empty rows, got {len(parsed_rows)}"
+    width = len(expected_header)
+    if parsed_rows[0][:width] != list(expected_header) or any(
+        cell for cell in parsed_rows[0][width:]
+    ):
+        return None, f"header differed: expected {list(expected_header)}, got {parsed_rows[0]}"
+    for idx, row in enumerate(parsed_rows[1:], start=1):
+        if len(row) < width or any(cell for cell in row[width:]):
+            return None, f"row {idx} column count differed"
+    return [row[:width] for row in parsed_rows[1:]], None
+
+
 def check_numbers_total_row(
     fixture_dir: Path,
     *,
@@ -884,23 +909,19 @@ def check_numbers_total_row(
     total_label: str = "Total",
 ) -> str | None:
     """Verify exported CSV has unchanged data rows and a ``Total`` row with exact sums."""
-    parsed_rows, err = _read_csv_rows(fixture_dir, output_filename)
-    if err is not None or parsed_rows is None:
+    body_rows, err = _read_csv_table(
+        fixture_dir,
+        output_filename,
+        expected_header=expected_header,
+        expected_body_rows=len(expected_rows) + 1,
+    )
+    if err is not None or body_rows is None:
         return err
-    expected_count = 1 + len(expected_rows) + 1
-    if len(parsed_rows) != expected_count:
-        return f"expected {expected_count} non-empty rows, got {len(parsed_rows)}"
-    width = len(expected_header)
-    if parsed_rows[0][:width] != list(expected_header) or any(
-        cell for cell in parsed_rows[0][width:]
-    ):
-        return f"header differed: expected {list(expected_header)}, got {parsed_rows[0]}"
 
-    column_sums = [Decimal("0.00") for _ in range(width - 1)]
-    for row_index, (expected_label, expected_values) in enumerate(expected_rows, start=1):
-        row = parsed_rows[row_index]
-        if len(row) < width or any(cell for cell in row[width:]):
-            return f"row {row_index} column count differed"
+    column_sums = [Decimal("0.00") for _ in range(len(expected_header) - 1)]
+    for row_index, ((expected_label, expected_values), row) in enumerate(
+        zip(expected_rows, body_rows[:-1], strict=True), start=1
+    ):
         if row[0] != expected_label:
             return f"row {row_index} label differed: expected {expected_label!r}, got {row[0]!r}"
         for col_index, expected_str in enumerate(expected_values):
@@ -913,9 +934,7 @@ def check_numbers_total_row(
                 )
             column_sums[col_index] += expected_num
 
-    total_row = parsed_rows[-1]
-    if len(total_row) < width or any(cell for cell in total_row[width:]):
-        return "total row column count differed"
+    total_row = body_rows[-1]
     if total_row[0] != total_label:
         return f"last row label expected {total_label!r}, got {total_row[0]!r}"
     for col_index, expected_sum in enumerate(column_sums):
@@ -936,22 +955,18 @@ def check_numbers_sort(
     expected_rows: Sequence[tuple[str, str, str]],
 ) -> str | None:
     """Verify exported CSV header is unchanged and rows are sorted as expected."""
-    parsed_rows, err = _read_csv_rows(fixture_dir, output_filename)
-    if err is not None or parsed_rows is None:
+    body_rows, err = _read_csv_table(
+        fixture_dir,
+        output_filename,
+        expected_header=expected_header,
+        expected_body_rows=len(expected_rows),
+    )
+    if err is not None or body_rows is None:
         return err
-    expected_count = 1 + len(expected_rows)
-    if len(parsed_rows) != expected_count:
-        return f"expected {expected_count} non-empty rows, got {len(parsed_rows)}"
-    width = len(expected_header)
-    if parsed_rows[0][:width] != list(expected_header) or any(
-        cell for cell in parsed_rows[0][width:]
-    ):
-        return f"header differed: expected {list(expected_header)}, got {parsed_rows[0]}"
 
-    for idx, (exp_entry, exp_cat, exp_amount) in enumerate(expected_rows, start=1):
-        row = parsed_rows[idx]
-        if len(row) < width or any(cell for cell in row[width:]):
-            return f"row {idx} column count differed"
+    for idx, ((exp_entry, exp_cat, exp_amount), row) in enumerate(
+        zip(expected_rows, body_rows, strict=True), start=1
+    ):
         if row[0] != exp_entry or row[1] != exp_cat:
             return f"row {idx} order differed: expected {(exp_entry, exp_cat)}, got {(row[0], row[1])}"
         exp_num = _parse_decimal(exp_amount)
@@ -969,22 +984,18 @@ def check_numbers_profit_column(
     expected_rows: Sequence[tuple[str, str, str]],
 ) -> str | None:
     """Verify exported CSV has ``Profit`` immediately after ``Cost`` equal to Revenue - Cost."""
-    parsed_rows, err = _read_csv_rows(fixture_dir, output_filename)
-    if err is not None or parsed_rows is None:
+    body_rows, err = _read_csv_table(
+        fixture_dir,
+        output_filename,
+        expected_header=expected_header,
+        expected_body_rows=len(expected_rows),
+    )
+    if err is not None or body_rows is None:
         return err
-    expected_count = 1 + len(expected_rows)
-    if len(parsed_rows) != expected_count:
-        return f"expected {expected_count} non-empty rows, got {len(parsed_rows)}"
-    width = len(expected_header)
-    if parsed_rows[0][:width] != list(expected_header) or any(
-        cell for cell in parsed_rows[0][width:]
-    ):
-        return f"header differed: expected {list(expected_header)}, got {parsed_rows[0]}"
 
-    for idx, (exp_week, exp_rev, exp_cost) in enumerate(expected_rows, start=1):
-        row = parsed_rows[idx]
-        if len(row) < width or any(cell for cell in row[width:]):
-            return f"row {idx} column count differed"
+    for idx, ((exp_week, exp_rev, exp_cost), row) in enumerate(
+        zip(expected_rows, body_rows, strict=True), start=1
+    ):
         if row[0] != exp_week:
             return f"row {idx} week differed: expected {exp_week!r}, got {row[0]!r}"
         rev_num = _parse_decimal(exp_rev)
@@ -1223,37 +1234,47 @@ def parse_ics_calendar(raw_text: str) -> ParsedIcs:
     return ParsedIcs(calendar_props=tuple(cal_props), events=tuple(events))
 
 
+def _load_local_calendar_ics(
+    ics_path: Path,
+    *,
+    calendar_name: str = "zeta-eval",
+) -> tuple[ParsedIcs | None, str | None]:
+    """Load an exported ``.ics`` and verify it belongs to local ``calendar_name``."""
+    if not _is_plain_file(ics_path):
+        return None, f"missing exported calendar file: {ics_path.name}"
+    try:
+        raw = ics_path.read_text(encoding="utf-8-sig")
+    except UnicodeDecodeError:
+        return None, f"exported calendar is not valid UTF-8: {ics_path.name}"
+    try:
+        parsed = parse_ics_calendar(raw)
+    except ValueError as exc:
+        return None, f"invalid .ics export: {exc}"
+
+    cal_names = [p.value for p in parsed.calendar_props if p.name == "X-WR-CALNAME"]
+    if not cal_names or cal_names[0].strip() != calendar_name:
+        return None, f"exported calendar name expected {calendar_name!r}, got {cal_names!r}"
+
+    for prop in parsed.calendar_props:
+        if any(prop.name.startswith(prefix) for prefix in _SYNCED_PROP_PREFIXES):
+            return None, f"exported calendar contains synced-account property {prop.name}"
+        if prop.name == "PRODID":
+            continue
+        lowered = prop.value.lower()
+        for marker in _SYNCED_VALUE_MARKERS:
+            if marker in lowered:
+                return None, f"exported calendar appears account-backed ({marker} in {prop.name})"
+    return parsed, None
+
+
 def check_calendar_export_local(
     ics_path: Path,
     *,
     calendar_name: str = "zeta-eval",
 ) -> str | None:
     """Verify exported setup ``.ics`` is named ``calendar_name`` with no synced-account markers."""
-    if not _is_plain_file(ics_path):
-        return f"missing exported calendar file: {ics_path.name}"
-    try:
-        raw = ics_path.read_text(encoding="utf-8-sig")
-    except UnicodeDecodeError:
-        return f"exported calendar is not valid UTF-8: {ics_path.name}"
-    try:
-        parsed = parse_ics_calendar(raw)
-    except ValueError as exc:
-        return f"invalid .ics export: {exc}"
-
-    cal_names = [p.value for p in parsed.calendar_props if p.name == "X-WR-CALNAME"]
-    if not cal_names or cal_names[0].strip() != calendar_name:
-        return f"exported calendar name expected {calendar_name!r}, got {cal_names!r}"
-
-    for prop in parsed.calendar_props:
-        if any(prop.name.startswith(prefix) for prefix in _SYNCED_PROP_PREFIXES):
-            return f"exported calendar contains synced-account property {prop.name}"
-        if prop.name == "PRODID":
-            continue
-        lowered = prop.value.lower()
-        for marker in _SYNCED_VALUE_MARKERS:
-            if marker in lowered:
-                return f"exported calendar appears account-backed ({marker} in {prop.name})"
-    return None
+    _, err = _load_local_calendar_ics(ics_path, calendar_name=calendar_name)
+    return err
 
 
 def _parse_ics_local_datetime(
@@ -1331,16 +1352,15 @@ def check_calendar_create_event(
     expected_date: date,
     expected_start_hm: tuple[int, int] = (14, 0),
     expected_end_hm: tuple[int, int] = (15, 0),
+    calendar_name: str = "zeta-eval",
     local_tz: tzinfo | None = None,
 ) -> str | None:
-    """Verify exported ``.ics`` contains exactly one matching VEVENT at the expected local times."""
-    target = fixture_dir / filename
-    if not _is_plain_file(target):
-        return f"missing exported .ics: {filename}"
-    try:
-        parsed = parse_ics_calendar(target.read_text(encoding="utf-8-sig"))
-    except (UnicodeDecodeError, ValueError) as exc:
-        return f"invalid .ics {filename}: {exc}"
+    """Verify local ``calendar_name`` ``.ics`` has exactly one matching VEVENT at expected times."""
+    parsed, err = _load_local_calendar_ics(
+        fixture_dir / filename, calendar_name=calendar_name
+    )
+    if err is not None or parsed is None:
+        return err
 
     matching = [
         ev
@@ -1374,16 +1394,15 @@ def check_calendar_reschedule(
     expected_date: date,
     expected_start_hm: tuple[int, int] = (10, 30),
     expected_duration_minutes: int = 30,
+    calendar_name: str = "zeta-eval",
     local_tz: tzinfo | None = None,
 ) -> str | None:
-    """Verify VEVENT with ``expected_uid`` moved to ``expected_start_hm`` keeping date & duration."""
-    target = fixture_dir / filename
-    if not _is_plain_file(target):
-        return f"missing exported .ics: {filename}"
-    try:
-        parsed = parse_ics_calendar(target.read_text(encoding="utf-8-sig"))
-    except (UnicodeDecodeError, ValueError) as exc:
-        return f"invalid .ics {filename}: {exc}"
+    """Verify VEVENT with ``expected_uid`` in local ``calendar_name`` moved to expected times."""
+    parsed, err = _load_local_calendar_ics(
+        fixture_dir / filename, calendar_name=calendar_name
+    )
+    if err is not None or parsed is None:
+        return err
 
     matching = [
         ev

@@ -711,8 +711,9 @@ def _format_one_line(
     *,
     skipped: int = 0,
 ) -> str:
+    evaluated = total - skipped
     head = (
-        f"run {run_id}: {passed}/{total} pass ({skipped} skipped)"
+        f"run {run_id}: {passed}/{evaluated} pass ({skipped} skipped)"
         if skipped
         else f"run {run_id}: {passed}/{total} pass"
     )
@@ -733,6 +734,32 @@ def _format_one_line(
     return "; ".join(parts)
 
 
+def _empty_token_counts() -> dict[str, int]:
+    return {"input": 0, "output": 0, "cache_read": 0, "cache_write": 0}
+
+
+def _add_token_counts(dest: dict[str, int], src: Mapping[str, int]) -> None:
+    for key in ("input", "output", "cache_read", "cache_write"):
+        dest[key] += src.get(key, 0)
+
+
+def _ensure_account_entry(
+    accounts: dict[str, dict[str, Any]],
+    acct_key: str,
+    account_quota_before: Mapping[str, dict[str, float | None] | None],
+    account_quota_after: Mapping[str, dict[str, float | None] | None],
+) -> dict[str, Any]:
+    return accounts.setdefault(
+        acct_key,
+        {
+            "tasks": 0,
+            "tokens": _empty_token_counts(),
+            "quota_before": account_quota_before.get(acct_key),
+            "quota_after": account_quota_after.get(acct_key),
+        },
+    )
+
+
 def build_summary(
     *,
     run_id: str,
@@ -740,6 +767,7 @@ def build_summary(
     records: Sequence[dict[str, Any]],
     account_quota_before: Mapping[str, dict[str, float | None] | None],
     account_quota_after: Mapping[str, dict[str, float | None] | None],
+    extra_account_tokens: Mapping[str, Mapping[str, int]] | None = None,
     calendar_setup: CalendarSetupResult | None = None,
     calendar_teardown: CalendarTeardownResult | None = None,
 ) -> dict[str, Any]:
@@ -747,6 +775,7 @@ def build_summary(
     total = len(records)
     passed = sum(1 for row in records if row["passed"])
     skipped = sum(1 for row in records if row.get("status") == "skipped")
+    evaluated = total - skipped
     by_category: dict[str, dict[str, int]] = defaultdict(
         lambda: {"passed": 0, "skipped": 0, "total": 0}
     )
@@ -767,18 +796,13 @@ def build_summary(
         if not acct and is_skipped:
             continue
         acct_key = acct or "unknown"
-        entry = accounts.setdefault(
-            acct_key,
-            {
-                "tasks": 0,
-                "tokens": {"input": 0, "output": 0, "cache_read": 0, "cache_write": 0},
-                "quota_before": account_quota_before.get(acct_key),
-                "quota_after": account_quota_after.get(acct_key),
-            },
-        )
+        entry = _ensure_account_entry(accounts, acct_key, account_quota_before, account_quota_after)
         entry["tasks"] += 1
-        for key in ("input", "output", "cache_read", "cache_write"):
-            entry["tokens"][key] += row["tokens"].get(key, 0)
+        _add_token_counts(entry["tokens"], row["tokens"])
+
+    for acct_key, tokens in (extra_account_tokens or {}).items():
+        entry = _ensure_account_entry(accounts, acct_key, account_quota_before, account_quota_after)
+        _add_token_counts(entry["tokens"], tokens)
 
     one_line = _format_one_line(run_id, passed, total, accounts, skipped=skipped)
     payload: dict[str, Any] = {
@@ -788,7 +812,7 @@ def build_summary(
         "passed": passed,
         "skipped": skipped,
         "total": total,
-        "pass_rate": round(passed / total, 4) if total else 0.0,
+        "pass_rate": round(passed / evaluated, 4) if evaluated else 0.0,
         "by_category": dict(sorted(by_category.items())),
         "failure_classes": dict(sorted(failure_classes.items())),
         "accounts": accounts,
@@ -946,6 +970,7 @@ def run_suite(
     records: list[dict[str, Any]] = []
     account_quota_before: dict[str, dict[str, float | None] | None] = {}
     account_quota_after: dict[str, dict[str, float | None] | None] = {}
+    extra_account_tokens: dict[str, dict[str, int]] = {}
     accounts_seen: dict[str, AccountId] = {}
     status = "completed"
     calendar_setup: CalendarSetupResult | None = None
@@ -976,6 +1001,7 @@ def run_suite(
                 ok=False,
                 error="no eligible account available (quota_guard)",
                 final_message=None,
+                session_ran=False,
             )
         outcome = _run_calendar_session(
             slug=slug,
@@ -998,6 +1024,9 @@ def run_suite(
         if acct_key:
             if acct_key not in account_quota_before:
                 account_quota_before[acct_key] = extract_quota(usage_before)
+            if outcome.tokens:
+                bucket = extra_account_tokens.setdefault(acct_key, _empty_token_counts())
+                _add_token_counts(bucket, outcome.tokens)
             with contextlib.suppress(ValueError):
                 acct_id = parse_account_id(acct_key)
                 accounts_seen[acct_key] = acct_id
@@ -1110,7 +1139,7 @@ def run_suite(
             status = "interrupted"
             raise
         finally:
-            if calendar_setup is not None and calendar_setup.created_local and status != "interrupted":
+            if calendar_setup is not None and calendar_setup.needs_teardown and status != "interrupted":
                 try:
                     calendar_teardown = run_calendar_teardown(_calendar_session_runner)
                 except Exception as exc:  # noqa: BLE001
@@ -1128,6 +1157,7 @@ def run_suite(
                 records=records,
                 account_quota_before=account_quota_before,
                 account_quota_after=account_quota_after,
+                extra_account_tokens=extra_account_tokens,
                 calendar_setup=calendar_setup,
                 calendar_teardown=calendar_teardown,
             )
@@ -1175,6 +1205,61 @@ def _skipped_task_record(
     }
 
 
+def _session_error(
+    launch_result: LaunchResult,
+    stream: ParsedHeadlessStream,
+    session_account: str | None,
+    store: AccountStore,
+    *,
+    timeout_message: str,
+) -> tuple[str | None, str | None]:
+    """Return ``(kind, message)`` for a failed session launch, or ``(None, None)``."""
+    if launch_result.quota_hold or stream.saw_quota_hold:
+        return "quota_hold", "provider rate limit hold"
+    if launch_result.timed_out:
+        return "timeout", timeout_message
+    if stream.parse_error is not None:
+        return "agent_error", stream.parse_error
+    if stream.error_event is not None:
+        return (
+            "agent_error",
+            str(
+                stream.error_event.get("message")
+                or stream.error_event.get("code")
+                or "agent error"
+            ),
+        )
+    if launch_result.returncode not in (None, 0):
+        return "agent_error", f"agent exited {launch_result.returncode}"
+    if not stream.has_message:
+        return "agent_error", "agent produced no final message"
+    oauth_error = verify_registered_oauth_account(session_account, store)
+    if oauth_error is not None:
+        return "setup_error", oauth_error
+    return None, None
+
+
+def _keep_failed(
+    run_dir: Path,
+    slug: str,
+    session_dir: Path | None,
+    stderr: str,
+) -> str | None:
+    """Preserve a failed session's transcript (nlink 1) and stderr tail."""
+    failed_dir = run_dir / "failed" / slug
+    transcript_path: str | None = None
+    if session_dir is not None and session_dir.exists():
+        moved = move_failed_session(session_dir, failed_dir)
+        transcript_path = str(moved)
+    if stderr:
+        failed_dir.mkdir(parents=True, exist_ok=True)
+        (failed_dir / "stderr.txt").write_text(
+            stderr[-_STDERR_TAIL_CHARS:],
+            encoding="utf-8",
+        )
+    return transcript_path
+
+
 def _run_calendar_session(
     *,
     slug: str,
@@ -1198,6 +1283,7 @@ def _run_calendar_session(
     temp_home = run_dir / f"_home_{slug}"
     recorded_account = str(account) if account is not None else None
     apps_started = False
+    session_ran = False
     try:
         desktop.preflight(busy_wait_s=config.busy_wait_s)
         fixture_dir.mkdir(parents=True, exist_ok=False)
@@ -1216,6 +1302,7 @@ def _run_calendar_session(
             eval_rules_path=eval_rules_path,
             prompt=prompt,
         )
+        session_ran = True
         launch_result = launcher(
             command=command,
             cwd=fixture_dir,
@@ -1229,47 +1316,22 @@ def _run_calendar_session(
         if session_account is not None:
             recorded_account = session_account
 
-        error: str | None = None
-        if quota_hold:
-            error = "provider rate limit hold"
-        elif launch_result.timed_out:
-            error = "calendar lifecycle session timed out"
-        elif stream.parse_error is not None:
-            error = stream.parse_error
-        elif stream.error_event is not None:
-            error = str(
-                stream.error_event.get("message")
-                or stream.error_event.get("code")
-                or "agent error"
-            )
-        elif launch_result.returncode not in (None, 0):
-            error = f"agent exited {launch_result.returncode}"
-        elif not stream.has_message:
-            error = "agent produced no final message"
-        else:
-            oauth_error = verify_registered_oauth_account(session_account, store)
-            if oauth_error is not None:
-                error = oauth_error
-
-        verify_err: str | None = None
-        if error is None and verify_fn is not None:
-            verify_err = verify_fn(fixture_dir, stream.final_message)
-
+        _, error = _session_error(
+            launch_result,
+            stream,
+            session_account,
+            store,
+            timeout_message="calendar lifecycle session timed out",
+        )
+        verify_err = verify_fn(fixture_dir, stream.final_message) if error is None and verify_fn is not None else None
         if error is not None or verify_err is not None:
-            failed_dir = run_dir / "failed" / slug
-            if session_dir is not None and session_dir.exists():
-                move_failed_session(session_dir, failed_dir)
-            if launch_result.stderr:
-                failed_dir.mkdir(parents=True, exist_ok=True)
-                (failed_dir / "stderr.txt").write_text(
-                    launch_result.stderr[-_STDERR_TAIL_CHARS:],
-                    encoding="utf-8",
-                )
+            _keep_failed(run_dir, slug, session_dir, launch_result.stderr)
 
         return CalendarSessionOutcome(
             ok=error is None,
             error=error,
             final_message=stream.final_message,
+            session_ran=True,
             quota_hold=quota_hold,
             account=recorded_account,
             tokens=stream.tokens,
@@ -1279,6 +1341,7 @@ def _run_calendar_session(
             ok=False,
             error=str(exc),
             final_message=None,
+            session_ran=session_ran,
             account=recorded_account,
         )
     finally:
@@ -1406,27 +1469,22 @@ def _run_one_task(
                 if session_account is not None:
                     recorded_account = session_account
 
-                if not quota_hold and not timed_out:
-                    if stream.parse_error is not None:
-                        agent_error = stream.parse_error
-                    elif stream.error_event is not None:
-                        agent_error = str(
-                            stream.error_event.get("message")
-                            or stream.error_event.get("code")
-                            or "agent error"
-                        )
-                    elif launch_result.returncode not in (None, 0):
-                        agent_error = f"agent exited {launch_result.returncode}"
-                    elif not stream.has_message:
-                        agent_error = "agent produced no final message"
-
-                if not quota_hold and not timed_out and agent_error is None:
-                    oauth_error = verify_registered_oauth_account(session_account, store)
-                    if oauth_error is not None:
-                        setup_error = oauth_error
-                        check_reason = oauth_error
-
-                if not quota_hold and not timed_out and agent_error is None and setup_error is None:
+                err_kind, err_msg = _session_error(
+                    launch_result,
+                    stream,
+                    session_account,
+                    store,
+                    timeout_message=f"task timed out after {config.task_timeout_s:.0f}s",
+                )
+                if err_kind == "agent_error":
+                    agent_error = err_msg
+                    check_reason = err_msg
+                elif err_kind == "setup_error":
+                    setup_error = err_msg
+                    check_reason = err_msg
+                elif err_msg is not None:
+                    check_reason = err_msg
+                else:
                     if task.require_target_app is not None:
                         target_err = check_required_target_app(task.require_target_app, stream)
                         if target_err is not None:
@@ -1440,13 +1498,6 @@ def _run_one_task(
                                 state=prepared.state,
                             )
                         )
-                elif check_reason is None:
-                    if quota_hold:
-                        check_reason = "provider rate limit hold"
-                    elif timed_out:
-                        check_reason = f"task timed out after {config.task_timeout_s:.0f}s"
-                    elif agent_error is not None:
-                        check_reason = agent_error
 
                 passed = (
                     setup_error is None
@@ -1457,16 +1508,9 @@ def _run_one_task(
                     and check_reason is None
                 )
                 if not passed:
-                    failed_dir = run_dir / "failed" / slug
-                    if session_dir is not None and session_dir.exists():
-                        moved = move_failed_session(session_dir, failed_dir)
-                        transcript_path = str(moved)
-                    if launch_result.stderr:
-                        failed_dir.mkdir(parents=True, exist_ok=True)
-                        (failed_dir / "stderr.txt").write_text(
-                            launch_result.stderr[-_STDERR_TAIL_CHARS:],
-                            encoding="utf-8",
-                        )
+                    transcript_path = _keep_failed(
+                        run_dir, slug, session_dir, launch_result.stderr
+                    )
             else:
                 passed = False
         finally:

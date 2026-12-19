@@ -14,7 +14,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Callable, Sequence
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -25,6 +25,8 @@ from evals.computer_macos import __main__ as eval_main_module
 from evals.computer_macos.__main__ import build_parser as build_eval_parser
 from evals.computer_macos.__main__ import main as eval_main
 from evals.computer_macos.checks import (
+    check_calendar_create_event,
+    check_calendar_reschedule,
     check_finder_rename,
     check_numbers_total_row,
     check_required_target_app,
@@ -959,7 +961,12 @@ def _write_fake_session_meta(env: dict[str, str], account: str = "anthropic:work
     )
 
 
-def _ok_stream(text: str = "done", *, target_bundle_id: str | None = None) -> Any:
+def _ok_stream(
+    text: str = "done",
+    *,
+    target_bundle_id: str | None = None,
+    usage: tuple[int, int] | None = None,
+) -> Any:
     events: list[dict[str, Any]] = []
     if target_bundle_id is not None:
         events.extend(
@@ -984,6 +991,10 @@ def _ok_stream(text: str = "done", *, target_bundle_id: str | None = None) -> An
                     "arguments": {"action": "screenshot"},
                 },
             ]
+        )
+    if usage is not None:
+        events.append(
+            {"type": "usage", "usage": {"input_tokens": usage[0], "output_tokens": usage[1]}}
         )
     events.append({"type": "message", "role": "assistant", "text": text})
     return parse_jsonl("\n".join(json.dumps(e) for e in events) + "\n")
@@ -1421,18 +1432,63 @@ def test_calendar_lifecycle_pass_fail_and_skip_paths(tmp_path: Path) -> None:
         "END:VCALENDAR\r\n"
     )
 
-    # 1. Creation fails (missing export / blocked) -> both Calendar tasks skipped with reason, no teardown.
-    launched_prompts: list[str] = []
+    # 1. Setup answers ACCOUNT_ONLY -> both Calendar tasks skipped, NO teardown; pass_rate excludes skipped (m1, m4).
+    acct_only_slugs: list[str] = []
+
+    def account_only_launcher(
+        *, command: list[str], cwd: Path, env: dict[str, str], timeout_s: float, grace_s: float
+    ) -> LaunchResult:
+        del command, timeout_s, grace_s
+        _write_fake_session_meta(env)
+        acct_only_slugs.append(cwd.name)
+        if cwd.name == "_calendar_setup":
+            return LaunchResult(
+                stream=_ok_stream("ACCOUNT_ONLY: only iCloud available", usage=(40, 10)),
+                returncode=0,
+            )
+        (cwd / "todo_list_Jan_1").rename(cwd / "todo_list_Jan_2")
+        return LaunchResult(stream=_ok_stream("done", usage=(100, 25)), returncode=0)
+
+    runs_root = tmp_path / "runs"
+    mixed_summary = run_suite(
+        SuiteConfig(
+            tasks=(TASKS_BY_ID["finder-rename"], *cal_tasks),
+            fixture_root=tmp_path / "f_skip_acct_only",
+            runs_root=runs_root,
+            account_home=account_home,
+            run_id="cal-skip-account-only",
+        ),
+        desktop=_FakeDesktop(),
+        launcher=account_only_launcher,
+        refresh_usage=lambda _store: None,
+        clock=lambda: fixed_now,
+    )
+    assert acct_only_slugs == ["finder-rename", "_calendar_setup"]
+    assert mixed_summary["passed"] == 1
+    assert mixed_summary["skipped"] == 2
+    assert mixed_summary["total"] == 3
+    assert mixed_summary["pass_rate"] == 1.0
+    assert "1/1 pass (2 skipped)" in mixed_summary["one_line"]
+    assert mixed_summary["calendar_lifecycle"]["setup"]["ok"] is False
+    assert mixed_summary["calendar_lifecycle"]["setup"]["needs_teardown"] is False
+    assert mixed_summary["calendar_lifecycle"]["teardown"] is None
+    # m3: setup session tokens are included in per-account token sums.
+    assert mixed_summary["accounts"]["anthropic:work2"]["tokens"]["input"] == 140
+    assert mixed_summary["accounts"]["anthropic:work2"]["tokens"]["output"] == 35
+
+    # 1b. Setup session ran and failed verification (BLOCKED / missing export) -> tasks skipped, teardown DOES run (m1).
+    blocked_slugs: list[str] = []
 
     def failing_setup_launcher(
         *, command: list[str], cwd: Path, env: dict[str, str], timeout_s: float, grace_s: float
     ) -> LaunchResult:
-        del cwd, timeout_s, grace_s
+        del command, timeout_s, grace_s
         _write_fake_session_meta(env)
-        launched_prompts.append(command[-1])
-        return LaunchResult(stream=_ok_stream("BLOCKED: cannot create calendar"), returncode=0)
+        blocked_slugs.append(cwd.name)
+        if cwd.name == "_calendar_teardown":
+            return LaunchResult(stream=_ok_stream("DELETED_LOCAL: zeta-eval"), returncode=0)
+        return LaunchResult(stream=_ok_stream("BLOCKED: cannot export calendar"), returncode=0)
 
-    runs_root = tmp_path / "runs"
     skip_summary = run_suite(
         SuiteConfig(
             tasks=cal_tasks,
@@ -1446,12 +1502,14 @@ def test_calendar_lifecycle_pass_fail_and_skip_paths(tmp_path: Path) -> None:
         refresh_usage=lambda _store: None,
         clock=lambda: fixed_now,
     )
-    assert len(launched_prompts) == 1  # only setup ran; neither task nor teardown ran
+    assert blocked_slugs == ["_calendar_setup", "_calendar_teardown"]
     assert skip_summary["skipped"] == 2
     assert skip_summary["passed"] == 0
+    assert skip_summary["pass_rate"] == 0.0
     assert skip_summary["failure_classes"] == {}
     assert skip_summary["calendar_lifecycle"]["setup"]["ok"] is False
-    assert skip_summary["calendar_lifecycle"]["teardown"] is None
+    assert skip_summary["calendar_lifecycle"]["setup"]["needs_teardown"] is True
+    assert skip_summary["calendar_lifecycle"]["teardown"]["ok"] is True
     skip_rows = [
         json.loads(line)
         for line in (runs_root / "cal-skip-blocked" / "results.jsonl").read_text(encoding="utf-8").splitlines()
@@ -1460,15 +1518,39 @@ def test_calendar_lifecycle_pass_fail_and_skip_paths(tmp_path: Path) -> None:
     assert all(r["passed"] is False and r["failure_class"] is None for r in skip_rows)
     assert all("blocked" in (r["skip_reason"] or "").lower() for r in skip_rows)
 
-    # 2. Calendar ends up under a synced account (iCloud marker in exported .ics) -> both skipped.
-    acct_prompts: list[str] = []
+    # 1c. Setup session never ran (quota_guard) -> tasks skipped, NO teardown (m1).
+    full_acct_home = tmp_path / "acct_full"
+    _seed_account(full_acct_home, "full", make_default=True, seven_day=90.0, now=fixed_now)
+    no_run_summary = run_suite(
+        SuiteConfig(
+            tasks=cal_tasks,
+            accounts=(AccountId("anthropic", "full"),),
+            max_week_pct=80.0,
+            fixture_root=tmp_path / "f_skip_quota",
+            runs_root=runs_root,
+            account_home=full_acct_home,
+            run_id="cal-skip-quota",
+        ),
+        desktop=_FakeDesktop(),
+        launcher=lambda **_kwargs: (_ for _ in ()).throw(AssertionError("should not launch")),
+        refresh_usage=lambda _store: None,
+        clock=lambda: fixed_now,
+    )
+    assert no_run_summary["skipped"] == 2
+    assert no_run_summary["calendar_lifecycle"]["setup"]["needs_teardown"] is False
+    assert no_run_summary["calendar_lifecycle"]["teardown"] is None
+
+    # 2. Calendar ends up under a synced account (iCloud marker in exported .ics) -> both skipped; teardown still cleans up any local copy (m1).
+    acct_slugs: list[str] = []
 
     def icloud_setup_launcher(
         *, command: list[str], cwd: Path, env: dict[str, str], timeout_s: float, grace_s: float
     ) -> LaunchResult:
-        del timeout_s, grace_s
+        del command, timeout_s, grace_s
         _write_fake_session_meta(env)
-        acct_prompts.append(command[-1])
+        acct_slugs.append(cwd.name)
+        if cwd.name == "_calendar_teardown":
+            return LaunchResult(stream=_ok_stream("DELETED_LOCAL: zeta-eval"), returncode=0)
         (cwd / "zeta-eval-setup.ics").write_text(
             "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nX-WR-CALNAME:zeta-eval\r\n"
             "SOURCE:https://p01-caldav.icloud.com/zeta-eval\r\nEND:VCALENDAR\r\n",
@@ -1489,7 +1571,7 @@ def test_calendar_lifecycle_pass_fail_and_skip_paths(tmp_path: Path) -> None:
         refresh_usage=lambda _store: None,
         clock=lambda: fixed_now,
     )
-    assert len(acct_prompts) == 1
+    assert acct_slugs == ["_calendar_setup", "_calendar_teardown"]
     assert acct_summary["skipped"] == 2
     acct_rows = [
         json.loads(line)
@@ -1512,9 +1594,9 @@ def test_calendar_lifecycle_pass_fail_and_skip_paths(tmp_path: Path) -> None:
             prompt = command[-1]
             if slug == "_calendar_setup":
                 (cwd / "zeta-eval-setup.ics").write_text(local_setup_ics, encoding="utf-8")
-                return LaunchResult(stream=_ok_stream("LOCAL_OK: zeta-eval"), returncode=0)
+                return LaunchResult(stream=_ok_stream("LOCAL_OK: zeta-eval", usage=(60, 15)), returncode=0)
             if slug == "_calendar_teardown":
-                return LaunchResult(stream=_ok_stream("DELETED_LOCAL: zeta-eval"), returncode=0)
+                return LaunchResult(stream=_ok_stream("DELETED_LOCAL: zeta-eval", usage=(40, 10)), returncode=0)
             if slug == "calendar-create-event":
                 assert "2026-12-23" in prompt
                 m = re.search(r"Design review [0-9a-f]{6}", prompt)
@@ -1527,7 +1609,7 @@ def test_calendar_lifecycle_pass_fail_and_skip_paths(tmp_path: Path) -> None:
                     f"SUMMARY:{m.group(0)}\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
                     encoding="utf-8",
                 )
-                return LaunchResult(stream=_ok_stream("created"), returncode=0)
+                return LaunchResult(stream=_ok_stream("created", usage=(100, 20)), returncode=0)
             assert slug == "calendar-reschedule"
             assert "2026-12-24" in prompt
             standup = (cwd / "standup.ics").read_text(encoding="utf-8")
@@ -1540,7 +1622,7 @@ def test_calendar_lifecycle_pass_fail_and_skip_paths(tmp_path: Path) -> None:
                 f"DTEND:{dt_end}\r\nSUMMARY:Team Standup\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
                 encoding="utf-8",
             )
-            return LaunchResult(stream=_ok_stream("rescheduled"), returncode=0)
+            return LaunchResult(stream=_ok_stream("rescheduled", usage=(80, 25)), returncode=0)
 
         return _launch, seen_slugs
 
@@ -1560,8 +1642,12 @@ def test_calendar_lifecycle_pass_fail_and_skip_paths(tmp_path: Path) -> None:
     )
     assert pass_summary["passed"] == 2
     assert pass_summary["skipped"] == 0
+    assert pass_summary["pass_rate"] == 1.0
     assert pass_summary["calendar_lifecycle"]["setup"]["ok"] is True
     assert pass_summary["calendar_lifecycle"]["teardown"]["ok"] is True
+    # m3: setup (60/15) + create (100/20) + reschedule (80/25) + teardown (40/10) = 280/70
+    assert pass_summary["accounts"]["anthropic:work2"]["tokens"]["input"] == 280
+    assert pass_summary["accounts"]["anthropic:work2"]["tokens"]["output"] == 70
     assert pass_slugs == [
         "_calendar_setup",
         "calendar-create-event",
@@ -1587,4 +1673,77 @@ def test_calendar_lifecycle_pass_fail_and_skip_paths(tmp_path: Path) -> None:
     assert fail_summary["failure_classes"] == {"check_failed": 2}
     assert fail_summary["calendar_lifecycle"]["teardown"]["ok"] is True
     assert fail_slugs[-1] == "_calendar_teardown"
+
+
+def test_calendar_task_checks_reject_account_or_wrong_calendar_exports(tmp_path: Path) -> None:
+    # B1: exports of a non-`zeta-eval` calendar (e.g. X-WR-CALNAME:Home) or one with synced-account
+    # markers must fail even when the VEVENT itself matches.
+    home_create = (
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nX-WR-CALNAME:Home\r\n"
+        "BEGIN:VEVENT\r\nUID:ev-home-1\r\nDTSTART:20261223T140000\r\nDTEND:20261223T150000\r\n"
+        "SUMMARY:Design review abc123\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+    )
+    (tmp_path / "home_create.ics").write_text(home_create, encoding="utf-8")
+    create_home_err = check_calendar_create_event(
+        tmp_path,
+        filename="home_create.ics",
+        expected_summary="Design review abc123",
+        expected_date=date(2026, 12, 23),
+        expected_start_hm=(14, 0),
+        expected_end_hm=(15, 0),
+    )
+    home_reschedule = (
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nX-WR-CALNAME:Home\r\n"
+        "BEGIN:VEVENT\r\nUID:standup-1@zeta.local\r\nDTSTART:20261224T103000\r\nDTEND:20261224T110000\r\n"
+        "SUMMARY:Team Standup\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+    )
+    (tmp_path / "home_reschedule.ics").write_text(home_reschedule, encoding="utf-8")
+    reschedule_home_err = check_calendar_reschedule(
+        tmp_path,
+        filename="home_reschedule.ics",
+        expected_uid="standup-1@zeta.local",
+        expected_date=date(2026, 12, 24),
+        expected_start_hm=(10, 30),
+        expected_duration_minutes=30,
+    )
+    assert (
+        create_home_err is not None
+        and "zeta-eval" in create_home_err
+        and reschedule_home_err is not None
+        and "zeta-eval" in reschedule_home_err
+    ), f"expected local-calendar errors, got create={create_home_err!r}, reschedule={reschedule_home_err!r}"
+
+    synced_create = (
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nX-WR-CALNAME:zeta-eval\r\n"
+        "SOURCE:https://p01-caldav.icloud.com/zeta-eval\r\n"
+        "BEGIN:VEVENT\r\nUID:ev-sync-1\r\nDTSTART:20261223T140000\r\nDTEND:20261223T150000\r\n"
+        "SUMMARY:Design review abc123\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+    )
+    (tmp_path / "synced_create.ics").write_text(synced_create, encoding="utf-8")
+    create_synced_err = check_calendar_create_event(
+        tmp_path,
+        filename="synced_create.ics",
+        expected_summary="Design review abc123",
+        expected_date=date(2026, 12, 23),
+        expected_start_hm=(14, 0),
+        expected_end_hm=(15, 0),
+    )
+    assert create_synced_err is not None and "account-backed" in create_synced_err
+
+    synced_reschedule = (
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nX-WR-CALNAME:zeta-eval\r\n"
+        "X-ICLOUD-OWNER:user@icloud.com\r\n"
+        "BEGIN:VEVENT\r\nUID:standup-1@zeta.local\r\nDTSTART:20261224T103000\r\nDTEND:20261224T110000\r\n"
+        "SUMMARY:Team Standup\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+    )
+    (tmp_path / "synced_reschedule.ics").write_text(synced_reschedule, encoding="utf-8")
+    reschedule_synced_err = check_calendar_reschedule(
+        tmp_path,
+        filename="synced_reschedule.ics",
+        expected_uid="standup-1@zeta.local",
+        expected_date=date(2026, 12, 24),
+        expected_start_hm=(10, 30),
+        expected_duration_minutes=30,
+    )
+    assert reschedule_synced_err is not None and "synced-account" in reschedule_synced_err
 

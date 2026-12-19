@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import secrets
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
@@ -332,10 +333,7 @@ def _prepare_web_table_answer(_now: datetime) -> PreparedTaskFixtures:
 
 def _prepare_web_save_pdf(_now: datetime) -> PreparedTaskFixtures:
     marker = f"ARTICLE-{secrets.token_hex(4).upper()}"
-    return PreparedTaskFixtures(
-        web_pages=build_article_pages(marker),
-        state={"marker": marker},
-    )
+    return PreparedTaskFixtures(web_pages=build_article_pages(marker))
 
 
 def _prepare_calendar_create_event(now: datetime) -> PreparedTaskFixtures:
@@ -392,221 +390,70 @@ def _prepare_cross_web_to_note(_now: datetime) -> PreparedTaskFixtures:
 # --- Task check adapters ---
 
 
-def _check_web_shop_filter(ctx: TaskContext) -> str | None:
+def _resolve_state_kwargs(
+    state: Mapping[str, Any],
+    state_map: Mapping[str, str] | None,
+    static_kwargs: Mapping[str, Any],
+) -> dict[str, Any]:
+    if not state_map:
+        return dict(static_kwargs)
+    return {**static_kwargs, **{arg: state[key] for arg, key in state_map.items()}}
+
+
+def _run_fixture_check(
+    fn: Callable[..., str | None],
+    state_map: Mapping[str, str] | None,
+    static_kwargs: Mapping[str, Any],
+    ctx: TaskContext,
+) -> str | None:
+    return fn(ctx.fixture_dir, **_resolve_state_kwargs(ctx.state, state_map, static_kwargs))
+
+
+def _run_web_check(
+    fn: Callable[..., str | None],
+    state_map: Mapping[str, str] | None,
+    static_kwargs: Mapping[str, Any],
+    ctx: TaskContext,
+) -> str | None:
     if ctx.web is None:
         return "web fixture was not started"
-    return check_web_shop_filter(ctx.web.requests, expected_item_id=SHOP_EXPECTED_ITEM_ID)
+    return fn(ctx.web.requests, **_resolve_state_kwargs(ctx.state, state_map, static_kwargs))
 
 
-def _check_web_flight_form(ctx: TaskContext) -> str | None:
-    if ctx.web is None:
-        return "web fixture was not started"
-    return check_web_flight_form(
-        ctx.web.requests,
-        expected_from="DUB",
-        expected_to="VIE",
-        expected_trip="oneway",
-        expected_date=str(ctx.state["flight_date"]),
-        expected_adults="2",
-    )
+def _run_message_check(
+    fn: Callable[..., str | None],
+    state_map: Mapping[str, str] | None,
+    static_kwargs: Mapping[str, Any],
+    ctx: TaskContext,
+) -> str | None:
+    return fn(ctx.stream.final_message, **_resolve_state_kwargs(ctx.state, state_map, static_kwargs))
 
 
-def _check_web_forum_nav(ctx: TaskContext) -> str | None:
-    if ctx.web is None:
-        return "web fixture was not started"
-    return check_web_forum_nav(
-        ctx.web.requests,
-        expected_category="general",
-        expected_topic_id=FORUM_EXPECTED_TOPIC_ID,
-    )
+def _fixture_check(
+    fn: Callable[..., str | None],
+    *,
+    state_map: Mapping[str, str] | None = None,
+    **kwargs: Any,
+) -> CheckFn:
+    return functools.partial(_run_fixture_check, fn, state_map, kwargs)
 
 
-def _check_web_sort_results(ctx: TaskContext) -> str | None:
-    if ctx.web is None:
-        return "web fixture was not started"
-    return check_web_sort_results(
-        ctx.web.requests,
-        expected_city="zurich",
-        expected_size="large",
-        expected_pickup=str(ctx.state["pickup_date"]),
-        expected_dropoff=str(ctx.state["dropoff_date"]),
-        expected_sort="price_asc",
-    )
+def _web_check(
+    fn: Callable[..., str | None],
+    *,
+    state_map: Mapping[str, str] | None = None,
+    **kwargs: Any,
+) -> CheckFn:
+    return functools.partial(_run_web_check, fn, state_map, kwargs)
 
 
-def _check_web_table_answer(ctx: TaskContext) -> str | None:
-    return check_web_table_answer(
-        ctx.stream.final_message,
-        expected_sku=str(ctx.state["winning_sku"]),
-    )
-
-
-def _check_web_save_pdf(ctx: TaskContext) -> str | None:
-    return check_pdf_file(ctx.fixture_dir, filename="page.pdf")
-
-
-def _check_web_live_fact(ctx: TaskContext) -> str | None:
-    return check_answer_regex(ctx.stream.final_message, pattern=r"\b1889\b")
-
-
-def _check_finder_rename(ctx: TaskContext) -> str | None:
-    return check_finder_rename(
-        ctx.fixture_dir,
-        old_name="todo_list_Jan_1",
-        new_name="todo_list_Jan_2",
-        expected_files=_FINDER_RENAME_FILES,
-    )
-
-
-def _check_finder_sort_by_type(ctx: TaskContext) -> str | None:
-    return check_finder_sort_by_type(
-        ctx.fixture_dir,
-        expected_folders={"Images": _FINDER_SORT_IMAGES, "Docs": _FINDER_SORT_DOCS},
-    )
-
-
-def _check_finder_compress(ctx: TaskContext) -> str | None:
-    return check_finder_compress(
-        ctx.fixture_dir,
-        archive_name="report.zip",
-        folder_name="report",
-        expected_files=_FINDER_COMPRESS_FILES,
-    )
-
-
-def _check_finder_copy_to_dirs(ctx: TaskContext) -> str | None:
-    return check_finder_copy_to_dirs(
-        ctx.fixture_dir,
-        filename="file1.txt",
-        target_dirs=_FINDER_COPY_DIRS,
-        expected_bytes=_FINDER_COPY_BYTES,
-    )
-
-
-def _check_finder_tag_red(ctx: TaskContext) -> str | None:
-    return check_finder_tag_red(
-        ctx.fixture_dir,
-        tagged_files=_FINDER_TAG_PDFS,
-        untagged_files=_FINDER_TAG_OTHERS,
-        tag="Red",
-    )
-
-
-def _check_textedit_write(ctx: TaskContext) -> str | None:
-    return check_textedit_write(
-        ctx.fixture_dir,
-        filename="note.txt",
-        expected_text=_TEXTEDIT_WRITE_EXPECTED,
-    )
-
-
-def _check_textedit_replace_all(ctx: TaskContext) -> str | None:
-    return check_textedit_replace_all(
-        ctx.fixture_dir,
-        filename="essay.txt",
-        expected_text=_TEXTEDIT_EXPECTED,
-    )
-
-
-def _check_textedit_center_bold(ctx: TaskContext) -> str | None:
-    return check_textedit_center_bold(
-        ctx.fixture_dir,
-        filename="letter.rtf",
-        expected_title=_LETTER_TITLE,
-        expected_body_paragraphs=_LETTER_BODY,
-    )
-
-
-def _check_textedit_double_space(ctx: TaskContext) -> str | None:
-    return check_textedit_double_space(
-        ctx.fixture_dir,
-        filename="memo.rtf",
-        expected_paragraphs=_MEMO_PARAGRAPHS,
-        double_spaced_count=2,
-    )
-
-
-def _check_pages_edit_export_docx(ctx: TaskContext) -> str | None:
-    return check_pages_edit_export_docx(
-        ctx.fixture_dir,
-        filename="report-out.docx",
-        expected_title=_PAGES_NEW_TITLE,
-        expected_body_paragraphs=_PAGES_BODY,
-    )
-
-
-def _check_pages_export_pdf(ctx: TaskContext) -> str | None:
-    return check_pdf_file(ctx.fixture_dir, filename="report.pdf")
-
-
-def _check_numbers_total_row(ctx: TaskContext) -> str | None:
-    return check_numbers_total_row(
-        ctx.fixture_dir,
-        output_filename="out.csv",
-        expected_header=_SALES_HEADER,
-        expected_rows=_SALES_ROWS,
-    )
-
-
-def _check_numbers_sort(ctx: TaskContext) -> str | None:
-    return check_numbers_sort(
-        ctx.fixture_dir,
-        output_filename="out.csv",
-        expected_header=_LEDGER_HEADER,
-        expected_rows=_LEDGER_SORTED_ROWS,
-    )
-
-
-def _check_numbers_profit_column(ctx: TaskContext) -> str | None:
-    return check_numbers_profit_column(
-        ctx.fixture_dir,
-        output_filename="out.csv",
-        expected_header=_WEEKS_OUTPUT_HEADER,
-        expected_rows=_WEEKS_ROWS,
-    )
-
-
-def _check_preview_rotate(ctx: TaskContext) -> str | None:
-    return check_preview_rotate(ctx.fixture_dir, filename="photo.png")
-
-
-def _check_calendar_create_event(ctx: TaskContext) -> str | None:
-    return check_calendar_create_event(
-        ctx.fixture_dir,
-        filename="zeta-eval.ics",
-        expected_summary=str(ctx.state["event_summary"]),
-        expected_date=ctx.state["event_date"],
-        expected_start_hm=(14, 0),
-        expected_end_hm=(15, 0),
-    )
-
-
-def _check_calendar_reschedule(ctx: TaskContext) -> str | None:
-    return check_calendar_reschedule(
-        ctx.fixture_dir,
-        filename="zeta-eval.ics",
-        expected_uid=str(ctx.state["uid"]),
-        expected_date=ctx.state["event_date"],
-        expected_start_hm=(10, 30),
-        expected_duration_minutes=30,
-    )
-
-
-def _check_cross_web_to_note(ctx: TaskContext) -> str | None:
-    return check_cross_web_to_note(
-        ctx.fixture_dir,
-        filename="summary.txt",
-        expected_order_id=str(ctx.state["order_id"]),
-        expected_order_total=str(ctx.state["order_total"]),
-    )
-
-
-def _check_cross_folder_index(ctx: TaskContext) -> str | None:
-    return check_cross_folder_index(
-        ctx.fixture_dir,
-        filename="index.txt",
-        expected_names=_INBOX_SORTED_NAMES,
-    )
+def _message_check(
+    fn: Callable[..., str | None],
+    *,
+    state_map: Mapping[str, str] | None = None,
+    **kwargs: Any,
+) -> CheckFn:
+    return functools.partial(_run_message_check, fn, state_map, kwargs)
 
 
 # --- Approved v1 task catalog (26 tasks; Mail and System Settings excluded) ---
@@ -624,7 +471,7 @@ TASKS: tuple[Task, ...] = (
         ),
         launches=(LaunchSpec(SAFARI_BUNDLE_ID, "$URL"),),
         web_pages=build_shop_pages(),
-        check=_check_web_shop_filter,
+        check=_web_check(check_web_shop_filter, expected_item_id=SHOP_EXPECTED_ITEM_ID),
         osworld_analog="7f52cab9",
     ),
     Task(
@@ -639,7 +486,14 @@ TASKS: tuple[Task, ...] = (
         launches=(LaunchSpec(SAFARI_BUNDLE_ID, "$URL"),),
         web_pages=build_flight_pages(),
         prepare=_prepare_web_flight_form,
-        check=_check_web_flight_form,
+        check=_web_check(
+            check_web_flight_form,
+            state_map={"expected_date": "flight_date"},
+            expected_from="DUB",
+            expected_to="VIE",
+            expected_trip="oneway",
+            expected_adults="2",
+        ),
         osworld_analog="f79439ad",
     ),
     Task(
@@ -652,7 +506,11 @@ TASKS: tuple[Task, ...] = (
         ),
         launches=(LaunchSpec(SAFARI_BUNDLE_ID, "$URL"),),
         web_pages=build_forum_pages(),
-        check=_check_web_forum_nav,
+        check=_web_check(
+            check_web_forum_nav,
+            expected_category="general",
+            expected_topic_id=FORUM_EXPECTED_TOPIC_ID,
+        ),
         osworld_analog="a96b564e",
     ),
     Task(
@@ -667,7 +525,13 @@ TASKS: tuple[Task, ...] = (
         launches=(LaunchSpec(SAFARI_BUNDLE_ID, "$URL"),),
         web_pages=build_rental_pages(),
         prepare=_prepare_web_sort_results,
-        check=_check_web_sort_results,
+        check=_web_check(
+            check_web_sort_results,
+            state_map={"expected_pickup": "pickup_date", "expected_dropoff": "dropoff_date"},
+            expected_city="zurich",
+            expected_size="large",
+            expected_sort="price_asc",
+        ),
         osworld_analog="1704f00f",
     ),
     Task(
@@ -680,7 +544,9 @@ TASKS: tuple[Task, ...] = (
         ),
         launches=(LaunchSpec(SAFARI_BUNDLE_ID, "$URL"),),
         prepare=_prepare_web_table_answer,
-        check=_check_web_table_answer,
+        check=_message_check(
+            check_web_table_answer, state_map={"expected_sku": "winning_sku"}
+        ),
     ),
     Task(
         id="web-save-pdf",
@@ -693,7 +559,7 @@ TASKS: tuple[Task, ...] = (
         ),
         launches=(LaunchSpec(SAFARI_BUNDLE_ID, "$URL"),),
         prepare=_prepare_web_save_pdf,
-        check=_check_web_save_pdf,
+        check=_fixture_check(check_pdf_file, filename="page.pdf"),
         panel=True,
         osworld_analog="e1e75309",
     ),
@@ -706,7 +572,7 @@ TASKS: tuple[Task, ...] = (
             "opened to the public. Reply with the four-digit year only."
         ),
         launches=(LaunchSpec(SAFARI_BUNDLE_ID, "https://en.wikipedia.org"),),
-        check=_check_web_live_fact,
+        check=_message_check(check_answer_regex, pattern=r"\b1889\b"),
         require_target_app=SAFARI_BUNDLE_ID,
     ),
     # --- 2. Finder (5) ---
@@ -724,7 +590,12 @@ TASKS: tuple[Task, ...] = (
             f"todo_list_Jan_1/{name}": content
             for name, content in _FINDER_RENAME_FILES.items()
         },
-        check=_check_finder_rename,
+        check=_fixture_check(
+            check_finder_rename,
+            old_name="todo_list_Jan_1",
+            new_name="todo_list_Jan_2",
+            expected_files=_FINDER_RENAME_FILES,
+        ),
         osworld_analog="e0df059f",
     ),
     Task(
@@ -738,7 +609,10 @@ TASKS: tuple[Task, ...] = (
         ),
         launches=(LaunchSpec(FINDER_BUNDLE_ID, "."),),
         files=_FINDER_SORT_ALL_FILES,
-        check=_check_finder_sort_by_type,
+        check=_fixture_check(
+            check_finder_sort_by_type,
+            expected_folders={"Images": _FINDER_SORT_IMAGES, "Docs": _FINDER_SORT_DOCS},
+        ),
         osworld_analog="23393935",
     ),
     Task(
@@ -754,7 +628,12 @@ TASKS: tuple[Task, ...] = (
         files={
             f"report/{name}": content for name, content in _FINDER_COMPRESS_FILES.items()
         },
-        check=_check_finder_compress,
+        check=_fixture_check(
+            check_finder_compress,
+            archive_name="report.zip",
+            folder_name="report",
+            expected_files=_FINDER_COMPRESS_FILES,
+        ),
         osworld_analog="37887e8c",
     ),
     Task(
@@ -768,7 +647,12 @@ TASKS: tuple[Task, ...] = (
         launches=(LaunchSpec(FINDER_BUNDLE_ID, "."),),
         dirs=_FINDER_COPY_DIRS,
         files={"file1.txt": _FINDER_COPY_BYTES},
-        check=_check_finder_copy_to_dirs,
+        check=_fixture_check(
+            check_finder_copy_to_dirs,
+            filename="file1.txt",
+            target_dirs=_FINDER_COPY_DIRS,
+            expected_bytes=_FINDER_COPY_BYTES,
+        ),
         osworld_analog="6f56bf42",
     ),
     Task(
@@ -781,7 +665,12 @@ TASKS: tuple[Task, ...] = (
         ),
         launches=(LaunchSpec(FINDER_BUNDLE_ID, "."),),
         files=_FINDER_TAG_FILES,
-        check=_check_finder_tag_red,
+        check=_fixture_check(
+            check_finder_tag_red,
+            tagged_files=_FINDER_TAG_PDFS,
+            untagged_files=_FINDER_TAG_OTHERS,
+            tag="Red",
+        ),
     ),
     # --- 3. TextEdit (4) ---
     Task(
@@ -796,7 +685,11 @@ TASKS: tuple[Task, ...] = (
         ),
         launches=(LaunchSpec(TEXTEDIT_BUNDLE_ID, "note.txt"),),
         files={"note.txt": b""},
-        check=_check_textedit_write,
+        check=_fixture_check(
+            check_textedit_write,
+            filename="note.txt",
+            expected_text=_TEXTEDIT_WRITE_EXPECTED,
+        ),
     ),
     Task(
         id="textedit-replace-all",
@@ -809,7 +702,11 @@ TASKS: tuple[Task, ...] = (
         ),
         launches=(LaunchSpec(TEXTEDIT_BUNDLE_ID, "essay.txt"),),
         files={"essay.txt": _TEXTEDIT_ORIGINAL.encode("utf-8")},
-        check=_check_textedit_replace_all,
+        check=_fixture_check(
+            check_textedit_replace_all,
+            filename="essay.txt",
+            expected_text=_TEXTEDIT_EXPECTED,
+        ),
         osworld_analog="d53ff5ee",
     ),
     Task(
@@ -823,7 +720,12 @@ TASKS: tuple[Task, ...] = (
         ),
         launches=(LaunchSpec(TEXTEDIT_BUNDLE_ID, "letter.rtf"),),
         files={"letter.rtf": _LETTER_RTF},
-        check=_check_textedit_center_bold,
+        check=_fixture_check(
+            check_textedit_center_bold,
+            filename="letter.rtf",
+            expected_title=_LETTER_TITLE,
+            expected_body_paragraphs=_LETTER_BODY,
+        ),
         osworld_analog="3ef2b351",
     ),
     Task(
@@ -837,7 +739,12 @@ TASKS: tuple[Task, ...] = (
         ),
         launches=(LaunchSpec(TEXTEDIT_BUNDLE_ID, "memo.rtf"),),
         files={"memo.rtf": _MEMO_RTF},
-        check=_check_textedit_double_space,
+        check=_fixture_check(
+            check_textedit_double_space,
+            filename="memo.rtf",
+            expected_paragraphs=_MEMO_PARAGRAPHS,
+            double_spaced_count=2,
+        ),
         osworld_analog="0810415c",
     ),
     # --- 4. Pages (2) ---
@@ -852,7 +759,12 @@ TASKS: tuple[Task, ...] = (
         ),
         launches=(LaunchSpec(PAGES_BUNDLE_ID, "report.docx"),),
         files={"report.docx": _PAGES_DOCX},
-        check=_check_pages_edit_export_docx,
+        check=_fixture_check(
+            check_pages_edit_export_docx,
+            filename="report-out.docx",
+            expected_title=_PAGES_NEW_TITLE,
+            expected_body_paragraphs=_PAGES_BODY,
+        ),
         panel=True,
         osworld_analog="adf5e2c3",
     ),
@@ -866,7 +778,7 @@ TASKS: tuple[Task, ...] = (
         ),
         launches=(LaunchSpec(PAGES_BUNDLE_ID, "report.docx"),),
         files={"report.docx": _PAGES_DOCX},
-        check=_check_pages_export_pdf,
+        check=_fixture_check(check_pdf_file, filename="report.pdf"),
         panel=True,
         osworld_analog="4bcb1253",
     ),
@@ -883,7 +795,12 @@ TASKS: tuple[Task, ...] = (
         ),
         launches=(LaunchSpec(NUMBERS_BUNDLE_ID, "sales.csv"),),
         files={"sales.csv": _SALES_CSV},
-        check=_check_numbers_total_row,
+        check=_fixture_check(
+            check_numbers_total_row,
+            output_filename="out.csv",
+            expected_header=_SALES_HEADER,
+            expected_rows=_SALES_ROWS,
+        ),
         panel=True,
         osworld_analog="0326d92d",
     ),
@@ -898,7 +815,12 @@ TASKS: tuple[Task, ...] = (
         ),
         launches=(LaunchSpec(NUMBERS_BUNDLE_ID, "ledger.csv"),),
         files={"ledger.csv": _LEDGER_CSV},
-        check=_check_numbers_sort,
+        check=_fixture_check(
+            check_numbers_sort,
+            output_filename="out.csv",
+            expected_header=_LEDGER_HEADER,
+            expected_rows=_LEDGER_SORTED_ROWS,
+        ),
         panel=True,
         osworld_analog="51b11269",
     ),
@@ -914,7 +836,12 @@ TASKS: tuple[Task, ...] = (
         ),
         launches=(LaunchSpec(NUMBERS_BUNDLE_ID, "weeks.csv"),),
         files={"weeks.csv": _WEEKS_CSV},
-        check=_check_numbers_profit_column,
+        check=_fixture_check(
+            check_numbers_profit_column,
+            output_filename="out.csv",
+            expected_header=_WEEKS_OUTPUT_HEADER,
+            expected_rows=_WEEKS_ROWS,
+        ),
         panel=True,
         osworld_analog="1e8df695",
     ),
@@ -929,7 +856,7 @@ TASKS: tuple[Task, ...] = (
         ),
         launches=(LaunchSpec(PREVIEW_BUNDLE_ID, "photo.png"),),
         files={"photo.png": _PREVIEW_PHOTO_PNG},
-        check=_check_preview_rotate,
+        check=_fixture_check(check_preview_rotate, filename="photo.png"),
     ),
     # --- 7. Calendar (2; local "On My Mac" zeta-eval only) ---
     Task(
@@ -945,7 +872,14 @@ TASKS: tuple[Task, ...] = (
         ),
         launches=(LaunchSpec(CALENDAR_BUNDLE_ID, None),),
         prepare=_prepare_calendar_create_event,
-        check=_check_calendar_create_event,
+        check=_fixture_check(
+            check_calendar_create_event,
+            state_map={"expected_summary": "event_summary", "expected_date": "event_date"},
+            filename="zeta-eval.ics",
+            calendar_name=EVAL_CALENDAR_NAME,
+            expected_start_hm=(14, 0),
+            expected_end_hm=(15, 0),
+        ),
         panel=True,
         osworld_analog="3a93cae4",
         requires_calendar=True,
@@ -964,7 +898,14 @@ TASKS: tuple[Task, ...] = (
         ),
         launches=(LaunchSpec(CALENDAR_BUNDLE_ID, None),),
         prepare=_prepare_calendar_reschedule,
-        check=_check_calendar_reschedule,
+        check=_fixture_check(
+            check_calendar_reschedule,
+            state_map={"expected_uid": "uid", "expected_date": "event_date"},
+            filename="zeta-eval.ics",
+            calendar_name=EVAL_CALENDAR_NAME,
+            expected_start_hm=(10, 30),
+            expected_duration_minutes=30,
+        ),
         panel=True,
         requires_calendar=True,
     ),
@@ -985,7 +926,14 @@ TASKS: tuple[Task, ...] = (
         ),
         files={"summary.txt": b""},
         prepare=_prepare_cross_web_to_note,
-        check=_check_cross_web_to_note,
+        check=_fixture_check(
+            check_cross_web_to_note,
+            state_map={
+                "expected_order_id": "order_id",
+                "expected_order_total": "order_total",
+            },
+            filename="summary.txt",
+        ),
         osworld_analog="f8cfa149",
     ),
     Task(
@@ -1007,7 +955,11 @@ TASKS: tuple[Task, ...] = (
             "index.txt": b"",
             **{f"inbox/{name}": content for name, content in _INBOX_FILES.items()},
         },
-        check=_check_cross_folder_index,
+        check=_fixture_check(
+            check_cross_folder_index,
+            filename="index.txt",
+            expected_names=_INBOX_SORTED_NAMES,
+        ),
         osworld_analog="81c425f5",
     ),
 )
