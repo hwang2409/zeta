@@ -279,7 +279,7 @@ public final class Engine {
     private func select(_ args: Args, _ state: Op, _ lease: Lease) throws -> [String: Any] {
         let bundleID = try args.string("bundle_id")
         try checkBundle(bundleID)
-        guard let app = platform.runningApps().first(where: { $0.bundleID == bundleID }) else {
+        guard let app = platform.runningApps().first(where: { HardDeny.normalizeBundleID($0.bundleID) == HardDeny.normalizeBundleID(bundleID) }) else {
             throw HelperFailure(.notAllowed, "\(bundleID) is not running; launch it first")
         }
         try checkTree(app)
@@ -308,7 +308,7 @@ public final class Engine {
         let app = try platform.launch(bundleID: bundleID)
         state.sent += 1
         try checkTree(app)
-        return ["bundle_id": bundleID, "pid": Int(app.pid)]
+        return ["bundle_id": app.bundleID, "pid": Int(app.pid)]
     }
 
     func checkStopped() throws {

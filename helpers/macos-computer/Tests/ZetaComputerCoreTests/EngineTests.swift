@@ -64,6 +64,14 @@ func mouseLocation(_ event: InputEvent) -> Point? {
         #expect(click(engine, 800, 10).kind == "bad_request")
     }
 
+    /// Bundle ids match without case, as LaunchServices does: a lowercased id selects the app.
+    @Test func selectMatchesBundleIDWithoutCase() {
+        let fake = FakePlatform()
+        let (engine, _) = leasedEngine(fake)
+        fake.onScreen = [docWindow]
+        #expect(engine.handle(["id": 1, "op": "select", "bundle_id": "com.apple.textedit"], connection: 1).ok)
+    }
+
     /// Review A2: the pinned window plus same-pid sheets and menus that appeared while the
     /// pin is live; never another pid or a sibling layer-0 window.
     @Test func hitSetAcceptsAttachedWindowsOnly() {
