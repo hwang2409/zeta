@@ -885,7 +885,7 @@ class AgentNavigation:
         self._external_view_container: Any = None
         self._external_view_transcript: Any = None
         self._todo_control = AgentTodoControl(cwd=self.store.cwd)
-        self._metadata_cache: dict[Path, tuple[tuple[int, ...], dict[str, Any]]] = {}
+        self._metadata_cache: dict[Path, tuple[tuple[object, ...], dict[str, Any]]] = {}
         self._refresh_signature: tuple[object, ...] | None = None
         self._last_refresh_at = float("-inf")
         self._refresh_handle: asyncio.TimerHandle | None = None
@@ -1261,15 +1261,18 @@ class AgentNavigation:
         self, path: Path, fallback: dict[str, Any] | None = None
     ) -> dict[str, Any]:
         lifecycle_path = path / "agent_lifecycle.json"
+        key: tuple[object, ...]
         try:
             stat = lifecycle_path.stat()
             key = (1, stat.st_mtime_ns, stat.st_size, stat.st_ino)
         except OSError:
+            # Without a lifecycle the parent's marker supplies the label, and the parent
+            # can write it after the child's state: a new marker must refresh the entry.
             try:
                 stat = (path / "session_state.json").stat()
-                key = (0, stat.st_mtime_ns, stat.st_size, stat.st_ino)
+                key = (0, stat.st_mtime_ns, stat.st_size, stat.st_ino, fallback)
             except OSError:
-                key = (0, 0, 0, 0)
+                key = (0, 0, 0, 0, fallback)
         cached = self._metadata_cache.get(path)
         if cached is None or cached[0] != key:
             cached = (key, _durable_agent_metadata(path, fallback))
