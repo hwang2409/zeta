@@ -10567,6 +10567,12 @@
       "implies": [],
       "requires": []
     },
+    "project_memory_entry_ops_v1": {
+      "implies": [],
+      "requires": [
+        "project_writes_v1"
+      ]
+    },
     "project_writes_v1": {
       "implies": [],
       "requires": []
@@ -14808,7 +14814,9 @@
                   "set",
                   "accept",
                   "undo",
-                  "resolve"
+                  "resolve",
+                  "add",
+                  "update"
                 ]
               },
               "target": {

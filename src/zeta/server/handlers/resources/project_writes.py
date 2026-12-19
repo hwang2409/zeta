@@ -7,6 +7,7 @@ import re
 from collections.abc import Callable
 from typing import Any
 
+from ....memory.entry_store import AddOperation, MemoryOperation, UpdateOperation
 from ....memory.user_authorization import MemoryMutationAuthorization
 from ....project_errors import (
     MemoryDigestMismatchError,
@@ -120,7 +121,9 @@ def _owner_call(registry, project_id: str, write: Callable[[], Any]) -> Any:
         raise invalid_resource_params(reason="operation_rejected") from None
 
 
-def _memory_write(registry, project_id: str, revision: str, mutation: object) -> Callable[[], dict]:
+def _memory_write(
+    registry, project_id: str, revision: str, mutation: object, *, entry_ops: bool,
+) -> Callable[[], dict]:
     """Validate one format-specific user operation and bind it to its owner method."""
     from ...protocol import invalid_resource_params, stale_resource_revision
 
@@ -135,6 +138,13 @@ def _memory_write(registry, project_id: str, revision: str, mutation: object) ->
 
     def entry_result(result) -> dict:
         return {"revision": result.digest, "data": {"format": 2, "version_id": result.version}}
+
+    def entry_operation(operation: MemoryOperation) -> Callable[[], dict]:
+        # The same user-accepted transaction path as reconciliation, so the store validates and undo applies.
+        return lambda: entry_result(registry._compare_and_swap_entries(
+            project_id, expected_digest=revision, operations=(operation,),
+            reconciliation_key=None, automatic=False,
+        ))
 
     if memory_format == 1 and op == "set" and fields == {"file", "content"}:
         name, content = mutation["file"], _text(mutation["content"], empty=True)
@@ -162,6 +172,14 @@ def _memory_write(registry, project_id: str, revision: str, mutation: object) ->
             project_id, kind, content, expected_digest=revision,
         ))
         action, target = "set", kind
+    elif entry_ops and memory_format == 2 and op == "add" and fields == {"kind", "content"}:
+        target = _entry_id(mutation["kind"])
+        call = entry_operation(AddOperation(target, _text(mutation["content"]), ()))
+        action = "add"
+    elif entry_ops and memory_format == 2 and op == "update" and fields == {"target", "content"}:
+        target = _entry_id(mutation["target"])
+        call = entry_operation(UpdateOperation(target, (), text=_text(mutation["content"])))
+        action = "update"
     elif memory_format == 2 and op == "accept" and fields == {"target"}:
         entry = _entry_id(mutation["target"])
         call = lambda: entry_result(registry._accept_memory_entry(project_id, entry, expected_digest=revision))
@@ -199,11 +217,14 @@ def _memory_write(registry, project_id: str, revision: str, mutation: object) ->
 
 
 async def project_memory_update(client, request_id, params, controller):
+    from ...protocol import FeatureDescriptor
+
     require_params(params, "project_id", "revision", "mutation")
     require_revision(params["revision"])
     registry = _projects(client).registry
     project_id = _project_id(params)
-    write = _memory_write(registry, project_id, params["revision"], params["mutation"])
+    entry_ops = FeatureDescriptor.PROJECT_MEMORY_ENTRY_OPS_V1 in client.features
+    write = _memory_write(registry, project_id, params["revision"], params["mutation"], entry_ops=entry_ops)
     return await client.connections.run_blocking(lambda: _owner_call(registry, project_id, write))
 
 
