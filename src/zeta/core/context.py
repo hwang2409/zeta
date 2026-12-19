@@ -11,6 +11,7 @@ from .context_parts.budget import ContextRequestBudget
 from .context_parts.markers import ContextMarkerMixin
 from .context_parts.preparation import ContextPreparation
 from .context_parts.pressure import CompactionPressure, measure_compaction_pressure
+from .context_parts.screenshot_retention import ScreenshotMemo, is_preserved_thinking_backend, project_screenshots
 from .context_parts.types import (
     AssembledContext,
     _AssemblyPreparation,
@@ -183,6 +184,7 @@ class ContextAssembler(ContextMarkerMixin):
             lambda: self.estimator_token_budget,
             self._prompt_state,
         )
+        self._screenshot_memo = ScreenshotMemo()
         self._display_tokens = self._stored_display_tokens()
 
     @property
@@ -1469,7 +1471,7 @@ class ContextAssembler(ContextMarkerMixin):
                         legacy_pinned_seq=pinned_source_seqs.get(marker.id),
                     )
                 )
-        return with_interrupted_results(items, entries)
+        return project_screenshots(with_interrupted_results(items, entries), preserved_thinking=is_preserved_thinking_backend(self.backend), memo=self._screenshot_memo)
     @staticmethod
     def _branch_id(entries: Sequence[ConversationEntry]) -> str | None:
         return entries[-1].id if entries else None
