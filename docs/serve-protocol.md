@@ -4008,6 +4008,9 @@ and the client reads again. Each memory format keeps its own operations;
   `{format: 1, op: "undo", target?}` undoes the latest update or import
   (`target` is the version id it must be).
 - format 2: `{format: 2, op: "set", kind, content}` replaces one kind;
+  `{format: 2, op: "add", kind, content}` adds one accepted entry to a kind;
+  `{format: 2, op: "update", target, content}` replaces the text of one
+  active entry (`target` is its entry id, as for `accept`);
   `{format: 2, op: "accept", target}` accepts one entry;
   `{format: 2, op: "resolve", entry_ids}` resolves 1 to 64 entries;
   `{format: 2, op: "undo", target?}` undoes the latest, an entry's, or a
@@ -4022,8 +4025,16 @@ returns the same `-32009 stale_project_memory_revision` as a stale digest.
 
 The result is `{revision, data: {format}}` (format 2 adds `version_id`).
 `revision` is the digest of the state this write produced. An owner rejection
-(unknown entry, empty history) returns `-32602` with `data.reason`
-`operation_rejected`. When serve itself runs inside a Zeta tool subprocess
+(unknown entry or kind, empty history) returns `-32602` with `data.reason`
+`operation_rejected`. `add` and `update` refuse blank `content` with
+`-32602 invalid_params`; an add or update is undone like any format-2
+transaction. The result does not name the new entry; read it from
+`project_memory_log` with the returned `version_id` (`after_entries`).
+`add` and `update` are additive ops of `project_writes_v1` and need no new
+feature: only the client that sends one gets its result. A server that
+predates them returns `-32602 invalid_params` without `data.reason` and
+writes nothing. When
+serve itself runs inside a Zeta tool subprocess
 (`ZETA_TOOL_SUBPROCESS` is set), every otherwise valid memory write returns
 this `operation_rejected`; start serve from a terminal. Content that holds a
 secret (the shared memory secret check) returns `-32602` with `data.reason`

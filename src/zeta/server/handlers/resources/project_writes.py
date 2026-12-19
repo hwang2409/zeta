@@ -7,6 +7,7 @@ import re
 from collections.abc import Callable
 from typing import Any
 
+from ....memory.entry_store import AddOperation, MemoryOperation, UpdateOperation
 from ....memory.user_authorization import MemoryMutationAuthorization
 from ....project_errors import (
     MemoryDigestMismatchError,
@@ -136,6 +137,13 @@ def _memory_write(registry, project_id: str, revision: str, mutation: object) ->
     def entry_result(result) -> dict:
         return {"revision": result.digest, "data": {"format": 2, "version_id": result.version}}
 
+    def entry_operation(operation: MemoryOperation) -> Callable[[], dict]:
+        # The same user-accepted transaction path as reconciliation, so the store validates and undo applies.
+        return lambda: entry_result(registry._compare_and_swap_entries(
+            project_id, expected_digest=revision, operations=(operation,),
+            reconciliation_key=None, automatic=False,
+        ))
+
     if memory_format == 1 and op == "set" and fields == {"file", "content"}:
         name, content = mutation["file"], _text(mutation["content"], empty=True)
         if name not in PROJECT_MEMORY_FILES:
@@ -162,6 +170,14 @@ def _memory_write(registry, project_id: str, revision: str, mutation: object) ->
             project_id, kind, content, expected_digest=revision,
         ))
         action, target = "set", kind
+    elif memory_format == 2 and op == "add" and fields == {"kind", "content"}:
+        target = _entry_id(mutation["kind"])
+        call = entry_operation(AddOperation(target, _text(mutation["content"]), ()))
+        action = "add"
+    elif memory_format == 2 and op == "update" and fields == {"target", "content"}:
+        target = _entry_id(mutation["target"])
+        call = entry_operation(UpdateOperation(target, (), text=_text(mutation["content"])))
+        action = "update"
     elif memory_format == 2 and op == "accept" and fields == {"target"}:
         entry = _entry_id(mutation["target"])
         call = lambda: entry_result(registry._accept_memory_entry(project_id, entry, expected_digest=revision))

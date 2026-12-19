@@ -178,6 +178,69 @@ async def test_format_two_memory_compare_and_set(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
+async def test_format_two_entry_add_and_update_are_undoable(tmp_path: Path) -> None:
+    _alpha, beta = await _off_loop(_projects, tmp_path, entry_memory=True)
+    contract = await ServeContract.start(tmp_path, "websocket")
+    try:
+        controller = await _client(contract, [*FEATURES, "projects-memory-v2"])
+
+        async def update(request_id: str, revision: str, mutation: dict) -> dict:
+            return await controller.request(request_id, "project_memory_update", {
+                "project_id": beta, "revision": revision, "mutation": {"format": 2, **mutation},
+            })
+
+        def rendered(memory: dict) -> str:
+            return {kind["key"]: kind["rendered"] for kind in memory["kinds"]}["decisions"]
+
+        first = await _memory(controller, beta)
+        added = await update("add", first["digest"], {"op": "add", "kind": "decisions", "content": "use serve adds"})
+        assert "result" in added, added
+        after_add = await _memory(controller, beta)
+        assert added["result"] == {"revision": after_add["digest"], "data": {"format": 2, "version_id": after_add["version_id"]}}
+        assert "use serve adds" in rendered(after_add)
+        version = (await controller.request("version", "project_memory_log", {
+            "project_id": beta, "version_id": added["result"]["data"]["version_id"],
+        }))["result"]["version"]
+        [entry] = version["after_entries"]
+        assert entry["kind"] == "decisions" and entry["text"] == "use serve adds"
+
+        updated = await update("update", added["result"]["revision"], {
+            "op": "update", "target": entry["id"], "content": "use serve updates",
+        })
+        assert "result" in updated, updated
+        after_update = await _memory(controller, beta)
+        assert updated["result"]["revision"] == after_update["digest"]
+        assert "use serve updates" in rendered(after_update) and "use serve adds" not in rendered(after_update)
+
+        bad_kind = await update("bad-kind", after_update["digest"], {"op": "add", "kind": "nope", "content": "x"})
+        assert bad_kind["error"]["data"] == {"code": "invalid_params", "reason": "operation_rejected"}
+        for request_id, mutation in (
+            ("kind-shape", {"op": "add", "kind": "../decisions", "content": "x"}),
+            ("blank-add", {"op": "add", "kind": "decisions", "content": "  "}),
+            ("blank-update", {"op": "update", "target": entry["id"], "content": ""}),
+            ("no-target", {"op": "update", "content": "x"}),
+        ):
+            invalid = await update(request_id, after_update["digest"], mutation)
+            assert invalid["error"]["data"] == {"code": "invalid_params"}, (request_id, invalid)
+        unknown = await update("unknown", after_update["digest"], {
+            "op": "update", "target": "m_" + "0" * 32, "content": "x",
+        })
+        assert unknown["error"]["data"] == {"code": "invalid_params", "reason": "operation_rejected"}
+        assert (await _memory(controller, beta))["digest"] == after_update["digest"]
+
+        undo_update = (await update("undo-update", after_update["digest"], {"op": "undo"}))["result"]
+        restored = await _memory(controller, beta)
+        assert undo_update["revision"] == restored["digest"]
+        assert "use serve adds" in rendered(restored)
+        undo_add = (await update("undo-add", restored["digest"], {"op": "undo"}))["result"]
+        emptied = await _memory(controller, beta)
+        assert undo_add["revision"] == emptied["digest"]
+        assert rendered(emptied) == rendered(first)
+    finally:
+        await contract.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("memory_format", [1, 2])
 async def test_memory_set_with_a_secret_is_refused_and_writes_nothing(tmp_path: Path, memory_format: int) -> None:
     alpha, beta = await _off_loop(_projects, tmp_path, entry_memory=True)

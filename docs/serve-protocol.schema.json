@@ -14808,7 +14808,9 @@
                   "set",
                   "accept",
                   "undo",
-                  "resolve"
+                  "resolve",
+                  "add",
+                  "update"
                 ]
               },
               "target": {
