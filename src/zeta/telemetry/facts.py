@@ -8,7 +8,7 @@ from dataclasses import asdict, dataclass
 from enum import StrEnum
 from typing import Literal, get_args
 
-from .capture_client import _unique_fields
+from .capture_client import CHILD_RUN_ID, _unique_fields
 from .owner import CaptureOwner, HomeOwner, SessionOwner, owner_from_wire, owner_to_wire
 
 MAX_RECORDS = 256
@@ -317,7 +317,7 @@ class VersionFact:
 
 @dataclass(frozen=True, slots=True)
 class LinkFact:
-    kind: Literal['call', 'attempt', 'predecessor', 'successor', 'tool', 'effect', 'child', 'notification', 'delivery', 'source', 'target']
+    kind: Literal['call', 'attempt', 'predecessor', 'successor', 'tool', 'activity', 'effect', 'child', 'notification', 'delivery', 'source', 'target']
     identity: str
 
 
@@ -376,7 +376,6 @@ _TAGS = {cls: tag for tag, cls in _TYPES.items()}
 _HOME_KINDS = {Kind.RETENTION, Kind.RECLAIM, Kind.PUBLICATION, Kind.OWNER_TRANSITION}
 _HEX = re.compile('[0-9a-f]{32}')
 _KEY = re.compile('[a-zA-Z0-9_-]{1,128}')
-_CHILD_KEY = re.compile('[a-zA-Z0-9_-]+:[1-9][0-9]*')
 _DIGEST = re.compile('[0-9a-f]{64}')
 _VERSION = re.compile('[a-zA-Z0-9][a-zA-Z0-9_.+:-]{0,95}')
 
@@ -551,9 +550,9 @@ def _validate_version(fact: VersionFact) -> None:
 def _validate_link(fact: LinkFact) -> None:
     kind = fact.kind
     key = fact.identity
-    if kind not in ('call', 'attempt', 'predecessor', 'successor', 'tool', 'effect', 'child', 'notification', 'delivery', 'source', 'target'):
+    if kind not in ('call', 'attempt', 'predecessor', 'successor', 'tool', 'activity', 'effect', 'child', 'notification', 'delivery', 'source', 'target'):
         raise ValueError('unknown link')
-    token(key, _CHILD_KEY if kind == 'child' and isinstance(key, str) and ':' in key else _KEY)
+    token(key, CHILD_RUN_ID if kind == 'child' and isinstance(key, str) and ':' in key else _KEY)
 
 
 def _validate_outcome(fact: OperationOutcome) -> None:

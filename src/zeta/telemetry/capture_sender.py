@@ -215,3 +215,11 @@ def sender_for(home: Path) -> ControlSender:
         if sender is None:
             sender = _senders[home] = ControlSender()
         return sender
+
+
+def count_unavailable(home: Path) -> None:
+    """Count one capture that found no receiver of this protocol, and let an unsupervised process show why."""
+    sender_for(home).count("receiver_unavailable")
+    from .receiver.process import note_unavailable
+
+    note_unavailable(home)

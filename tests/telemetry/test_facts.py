@@ -152,6 +152,12 @@ def test_v9_migration_keeps_observation_sequence_and_starts_with_empty_facts(ope
             'fact_records', 'fact_operations', 'fact_generations',
         ):
             db.execute(f'DROP TABLE {table}')
+        for statement in ('DROP INDEX output_child_run', 'DROP INDEX output_tool_activity',
+                          *(f'ALTER TABLE output_attempts DROP COLUMN {column}'
+                            for column in ('tool_activity_id', 'child_run_id', 'series_kind')),
+                          *(f'ALTER TABLE viewer_meta DROP COLUMN {column}'
+                            for column in ('join_identity_since_sequence', 'content_reclaimed_through_ns'))):
+            db.execute(statement)
         db.execute('PRAGMA user_version=9')
         db.execute('UPDATE viewer_meta SET committed_sequence=37, schema_version=9')
     path = home / 'telemetry' / 'telemetry.sqlite3'
@@ -195,6 +201,20 @@ def test_provider_terminal_vocabulary_mirrors_attempts():
     from zeta.telemetry.capture_client import ATTEMPT_TERMINALS
 
     assert {terminal.value for terminal in facts.ProviderTerminal} == ATTEMPT_TERMINALS | {'other'}
+
+
+@pytest.mark.parametrize(('identity', 'valid'), [
+    ('root:1', True), ('root:1:2', True), ('r' * 64 + ':1' * 16, True),
+    ('root:0', False), (':1', False), ('root:1:0', False), ('root:1' + ':1' * 16, False),
+])
+def test_child_link_accepts_nested_run_ids_only(identity, valid):
+    # A nested child's run id is "<root>:<n>:<m>"; its child operations must keep their link.
+    link = facts.LinkFact('child', identity)
+    if valid:
+        facts.validate(link)
+    else:
+        with pytest.raises(ValueError):
+            facts.validate(link)
 
 
 @pytest.mark.parametrize('value', ['with whitespace', 'p' * 65, 'AKIA0000000000000000'])

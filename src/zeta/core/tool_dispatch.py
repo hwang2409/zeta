@@ -19,6 +19,7 @@ from ..protocol.types import (
     ToolResult,
 )
 from ..telemetry import SpanHandle, Telemetry
+from ..telemetry.capture_client import SeriesJoin
 from ..telemetry.facts import (
     Kind,
     LinkFact,
@@ -258,9 +259,11 @@ async def _traced_execute(
         if operation is not None:
             operation.link(LinkFact('tool', tool_call.id))
         started = operation.offset_ns() if operation is not None else 0
-        with Activity(recorder, "native_tool", {
+        with Activity(recorder, SeriesJoin("native_tool"), {
             "call_id": tool_call.id, "name": name, "conversation_id": loop.conversation_id,
         }) as activity, tool_observation_scope(recorder, activity.id, tool_call.id):
+            if operation is not None and activity.id is not None:
+                operation.link(LinkFact('activity', activity.id))
             activity.observe("arguments", tool_call.arguments)
             try:
                 result = await registry.execute(tool_call, _span=span, **options)

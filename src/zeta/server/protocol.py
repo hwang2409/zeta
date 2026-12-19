@@ -229,6 +229,11 @@ class ErrorDescriptor(Enum):
         "telemetry_operation_not_found",
         "the requested operation does not exist for the live session owner",
     )
+    TELEMETRY_EVIDENCE_NOT_FOUND = (
+        -32602,
+        "telemetry_evidence_not_found",
+        "the requested content is not readable evidence of the operation",
+    )
     TELEMETRY_OFF = (-32005, "telemetry_off", "no telemetry database exists")
     TELEMETRY_SCHEMA_MISMATCH = (
         -32000,
@@ -369,6 +374,7 @@ class FeatureDescriptor(StrEnum):
     SHARED_SESSION_INTERACTION = "shared_session_interaction", ("multi_controller", "session_replay_seq")
     PROCESS_STATUS_V1 = "process_status_v1"
     LOGIN_CALLBACK_SUBMIT_V1 = "login_callback_submit_v1"
+    TELEMETRY_CONTENT_V1 = "telemetry_content_v1", ("telemetry_read_v1",)
     MULTI_CONTROLLER = "multi_controller"
     SESSION_IN_SCOPE = "session_in_scope"
 

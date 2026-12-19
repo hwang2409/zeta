@@ -102,6 +102,8 @@ _RAW_PUBLICATION = {
     ("attention_replies.py", "stage", "os.replace"),
     ("attention_replies.py", "_finish_journal_locked", "os.replace"),
     ("attention_replies.py", "_prepare_locked", "os.replace"),
+    # Per-process runtime marker of a producer whose captures no receiver records; lives with the process.
+    ("telemetry/receiver/process.py", "_write_marker", "os.replace"),
 }
 
 _RAW_DELETION = {
@@ -144,7 +146,9 @@ _RAW_DELETION = {
     ("tui/stderr_capture.py", "_open_capture", "unlink"),
     ("tui/stderr_capture.py", "_retain_logs", "unlink"),
     ("telemetry/receiver/process.py", "_home_id", "unlink"),
-    # Ephemeral capture-v2 socket and receiver-owned 0600 spool files only.
+    # Producer markers: own temp and files at exit, and a dead producer's files (free lock) by readers.
+    ("telemetry/receiver/process.py", "_unlink", "unlink"),
+    # Ephemeral capture socket and receiver-owned 0600 spool files only.
     ("telemetry/receiver/capture.py", "_bind_socket", "unlink"),
     ("telemetry/receiver/capture.py", "close", "unlink"),
     ("telemetry/spool.py", "open_and_cleanup", "unlink"),

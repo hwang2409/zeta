@@ -27,6 +27,7 @@ from zeta.telemetry import OTLP_URL, ReceiverState, Telemetry
 from zeta.telemetry.health import live_view
 from zeta.telemetry.receiver import autostart, process
 from zeta.telemetry.receiver.process import receiver_ready
+from zeta.telemetry.spool import CAPTURE_PROTOCOL
 
 
 class Checks:
@@ -187,7 +188,7 @@ def test_status_reads_never_check_health_on_the_caller(tmp_path: Path, monkeypat
 
     def health(host: str, port: int) -> dict:
         callers.append(threading.get_ident())
-        return {"home_id": home_id}
+        return {"home_id": home_id, "capture_protocol": CAPTURE_PROTOCOL}
 
     # test-contract: seam the /health request is the I/O a status read must never do
     monkeypatch.setattr(process, "running_health", health)
@@ -196,7 +197,7 @@ def test_status_reads_never_check_health_on_the_caller(tmp_path: Path, monkeypat
     checks = Checks(monkeypatch)
     instance = Telemetry.configure(OTLP_URL, tmp_path)
     try:
-        checks.until(lambda: instance.receiver() == ReceiverState("ready"), "the supervisor sees the receiver")
+        checks.until(lambda: instance.receiver().state == "ready", "the supervisor sees the receiver")
         reads = [instance.receiver(), live_view(instance), instance.receiver()]
 
         assert threading.get_ident() not in callers, "a status read checked health on the caller's thread"
@@ -245,6 +246,53 @@ async def test_serve_status_and_telemetry_status_show_the_same_receiver(tmp_path
     assert exporter["queue_byte_high_water"] is None
     assert exporter["version"]
     assert read["health"]["receiver"] is None
+
+
+_STALE = {"pid": 4000, "kind": "session_sync", "producer_protocol": 0, "first_seen_ns": 7, "unsent": 2}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("state", "version"), [
+    ("error", {"state": "receiver_version_mismatch", "action": "stop_receiver", "receiver_protocol": 0}),
+    ("error", {"state": "receiver_version_mismatch", "action": "wait_idle", "receiver_protocol": 0}),
+    ("error", {"state": "receiver_version_mismatch", "action": "restart_session", "receiver_protocol": 2,
+               "relaunched": True}),
+    ("starting", {"state": "replacing", "action": None, "receiver_protocol": 0}),
+    ("ready", {"state": "compatible", "action": None, "receiver_protocol": CAPTURE_PROTOCOL,
+               "stale_producers": [_STALE]}),
+])
+async def test_serve_shows_the_receiver_version(tmp_path: Path, traced, monkeypatch: pytest.MonkeyPatch, state: str, version: dict) -> None:  # noqa: F811
+    from tests.support.serve_contract import validate_reply
+    from zeta.telemetry.receiver import store
+    from zeta.telemetry.receiver.paths import database_path
+
+    configured, _memory = traced
+    (tmp_path / "settings.toml").write_text(f'[otel]\nendpoint = "{OTLP_URL}"\n')
+    (tmp_path / "telemetry").mkdir(mode=0o700)
+    writer = store.Writer(database_path(tmp_path))
+    writer.start()
+    writer.close()
+    full = {"producer_protocol": CAPTURE_PROTOCOL, "relaunched": False, "stale_producers": [],
+            "stale_producers_omitted": 0, **version}
+    error = "receiver_version_mismatch" if state == "error" else None
+    telemetry = Telemetry(configured._implementation, _Fixed(ReceiverState(state, error, version=full)))
+    server = _server(tmp_path, "websocket", telemetry, monkeypatch)
+    wire = Wire(server, "websocket")
+    await wire.open()
+    replies = {}
+    try:
+        await wire.rpc("hello", "hello", {"protocol_version": "1.2", "features": ["telemetry_read_v1"]})
+        for method in ("status", "telemetry_status", "telemetry_overview"):
+            replies[method] = json.loads(await wire.rpc(method, method))
+    finally:
+        await close_serve(server, wire.writer)
+
+    for method, reply in replies.items():
+        validate_reply(method, {}, reply)
+    assert replies["status"]["result"]["telemetry"]["receiver_version"] == full
+    assert replies["telemetry_status"]["result"]["receiver_version"] == full
+    assert replies["telemetry_status"]["result"]["receiver"] == state
+    assert replies["telemetry_overview"]["result"]["status"]["receiver_version"] == full
 
 
 def test_a_foreign_home_receiver_is_reported_and_gets_no_spans(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -344,7 +392,7 @@ def test_launched_receivers_that_exit_while_the_starter_lives_are_reaped(tmp_pat
 
     monkeypatch.setattr(autostart, "Popen", launch)
     starters = [autostart.supervisor_for(home, OTLP_URL), autostart.supervisor_for(home, OTLP_URL)]
-    checks = Checks(monkeypatch, health=lambda: {"home_id": starters[0].home_id} if len(children) == 2 else None)
+    checks = Checks(monkeypatch, health=lambda: {"home_id": starters[0].home_id, "capture_protocol": CAPTURE_PROTOCOL} if len(children) == 2 else None)
     try:
         for starter in starters:
             starter.start()

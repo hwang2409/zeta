@@ -15,6 +15,7 @@ from . import (
     project_init,
     project_writes,
     session_read,
+    telemetry_evidence,
 )
 
 FAMILIES = (
@@ -32,4 +33,5 @@ FAMILIES = (
     process_status,
     login_callback,
     notification_context,
+    telemetry_evidence,
 )

@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+import sys
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
+from typing import Any
 
 from prompt_toolkit.document import Document
 
@@ -14,7 +16,11 @@ from ...protocol import MAX_FRAME_BYTES
 from ...protocol.framing import result_fits
 from ...read_page import InvalidParams, TooLarge
 from ...storage_format import StorageFeature, feature_enabled, storage_upgrade
+from ...telemetry.health import freeze_live
 from ..cards.telemetry import (
+    CONTENT_METHOD,
+    DETAIL_METHOD,
+    EVIDENCE_METHOD,
     TelemetryCommandOutput,
     TelemetryViewScope,
     parse_telemetry_args,
@@ -22,11 +28,44 @@ from ..cards.telemetry import (
     render_telemetry_error,
     render_telemetry_page,
 )
+from ..cards.telemetry_evidence import render_content_chunk, render_evidence_page
 from ..composer import FullScreenPromptSession
 from ..layout import STATUS_CARD_MAX_WIDTH, status_card_frame_limit
 from ..overlay import FragmentLine, OverlayControl
 
 STALE_RESULT_MESSAGE = "telemetry result discarded: viewed session changed"
+
+_VERSION_ACTIONS = {
+    "stop_receiver": "captures are not recorded; stop `zeta otel receiver` and a zeta session restarts it from the installed build",
+    "wait_idle": "captures are not recorded; replaces it when older sessions are idle",
+    "restart_session": "captures from this session are not recorded; restart this session",
+}
+
+
+def version_action(version: Mapping[str, Any] | None) -> str | None:
+    """What fixes a receiver of another capture protocol, or None when there is no mismatch."""
+    if version is None or version["state"] in ("compatible", "replacing"):
+        return None
+    if version["relaunched"]:
+        theirs = version["receiver_protocol"]
+        return f"the receiver this process launched ({sys.executable}) still speaks protocol {theirs}; restart this session"
+    return _VERSION_ACTIONS[version["action"]]
+
+
+def version_notes(version: Mapping[str, Any] | None) -> list[str]:
+    """What the operator must do about a receiver of another protocol and stale producers."""
+    if version is None:
+        return []
+    action = version_action(version)
+    notes = [] if action is None else [action]
+    for producer in version["stale_producers"]:
+        notes.append(
+            f"at least {producer['unsent']} captures not recorded by {producer['kind']} pid {producer['pid']} "
+            f"(protocol {producer['producer_protocol']}); restart it"
+        )
+    if version["stale_producers_omitted"]:
+        notes.append(f"{version['stale_producers_omitted']} more stale producers")
+    return notes
 
 
 @dataclass(frozen=True, slots=True)
@@ -38,6 +77,7 @@ class TelemetryCommandInput:
     scope: TelemetryViewScope
     full_screen: bool
     width: int
+    receiver_version: Mapping[str, Any] | None = None
     usage_error: str | None = None
 
     def run(self) -> TelemetryCommandOutput:
@@ -45,7 +85,7 @@ class TelemetryCommandInput:
 
 
 def _run_telemetry_worker(inputs: TelemetryCommandInput) -> TelemetryCommandOutput:
-    """Read scalar session detail and format overlay lines off the TUI event loop."""
+    """Read scalar detail, operation evidence, or content and format overlay lines off the TUI event loop."""
 
     if inputs.usage_error is not None:
         return TelemetryCommandOutput(
@@ -53,18 +93,32 @@ def _run_telemetry_worker(inputs: TelemetryCommandInput) -> TelemetryCommandOutp
         )
 
     from ...telemetry.receiver import reader
+    from ...telemetry.receiver.evidence import TelemetryEvidenceReader
+    from ...telemetry.viewer.evidence import EvidenceNotFound
 
     def fits(result: object) -> bool:
         return result_fits("tui", result, MAX_FRAME_BYTES)
 
     try:
-        page = reader.TelemetryDetailReader(inputs.home).session_detail(
-            inputs.scope.params, fits
-        )
+        if inputs.scope.method == EVIDENCE_METHOD:
+            page = TelemetryEvidenceReader(inputs.home).operation_evidence(inputs.scope.params, fits)
+        elif inputs.scope.method == CONTENT_METHOD:
+            page = TelemetryEvidenceReader(inputs.home).content(inputs.scope.params, fits)
+        else:
+            page = reader.TelemetryDetailReader(inputs.home).session_detail(
+                inputs.scope.params, fits
+            )
     except reader.OperationNotFound as exc:
         lines = render_telemetry_error(
             f"operation not found: {exc.operation_id[:8]}",
             "run /telemetry to list retained operations for this source root",
+            inputs.scope,
+            width=inputs.width,
+        )
+    except EvidenceNotFound as exc:
+        lines = render_telemetry_error(
+            "evidence not found",
+            f"run /telemetry evidence {exc.operation_id} to list readable evidence",
             inputs.scope,
             width=inputs.width,
         )
@@ -77,9 +131,10 @@ def _run_telemetry_worker(inputs: TelemetryCommandInput) -> TelemetryCommandOutp
             warning=True,
         )
     except reader.SchemaMismatch:
+        # a receiver of another capture protocol keeps its own schema; restarting zeta does not migrate it
         lines = render_telemetry_error(
             "telemetry schema mismatch: database schema is unsupported",
-            "restart zeta so the built-in receiver migrates the database",
+            version_action(inputs.receiver_version) or "restart zeta so the built-in receiver migrates the database",
             inputs.scope,
             width=inputs.width,
         )
@@ -110,6 +165,10 @@ def _run_telemetry_worker(inputs: TelemetryCommandInput) -> TelemetryCommandOutp
                 width=inputs.width,
                 warning=True,
             )
+        elif inputs.scope.method == EVIDENCE_METHOD:
+            lines = render_evidence_page(page, inputs.scope, width=inputs.width)
+        elif inputs.scope.method == CONTENT_METHOD:
+            lines = render_content_chunk(page, inputs.scope, width=inputs.width)
         else:
             lines = render_telemetry_page(page, inputs.scope, width=inputs.width)
 
@@ -145,7 +204,8 @@ class TelemetryPanelMixin:
         root_session_id, viewed_path, child_view_active, view_generation = (
             self._telemetry_scope_tuple()
         )
-        params, usage_error = parse_telemetry_args(args, root_session_id)
+        query, usage_error = parse_telemetry_args(args, root_session_id)
+        method, params = query if query is not None else (DETAIL_METHOD, MappingProxyType({}))
         session = self._active_session
         full_screen = isinstance(session, FullScreenPromptSession)
         frame_width = (
@@ -159,13 +219,17 @@ class TelemetryPanelMixin:
             viewed_path=viewed_path,
             child_view_active=child_view_active,
             view_generation=view_generation,
-            params=params if params is not None else MappingProxyType({}),
+            method=method,
+            params=params,
         )
         home = Path(self._zeta_home or env_home())
+        receiver = self.telemetry.receiver()
         return TelemetryCommandInput(
             home=home, home_epoch=self.loop.store.observed_storage_epoch,
             scope=scope, full_screen=full_screen,
-            width=max(1, frame_width - 2), usage_error=usage_error,
+            width=max(1, frame_width - 2),
+            receiver_version=None if receiver is None or receiver.version is None else freeze_live(receiver.version),
+            usage_error=usage_error,
         )
 
     def publish_slash_telemetry(self, output: object) -> str:

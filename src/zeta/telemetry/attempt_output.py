@@ -22,11 +22,12 @@ from .capture_client import (
     ATTEMPT_TERMINALS,
     OUTPUT_RECEIPT_REASONS,
     FrameType,
+    SeriesJoin,
     encode_frame,
     recv_frame,
 )
 from .capture_path import capture_address
-from .capture_sender import sender_for
+from .capture_sender import count_unavailable, sender_for
 from .facts import MAX_RECORD_BYTES
 from .owner import CaptureOwner, SessionOwner, owner_to_wire
 from .redaction import canonicalize
@@ -239,8 +240,9 @@ class AttemptOutput:
 
     def __init__(self, home: Path, owner: CaptureOwner, attempt_id: str, opening: object,
                  socket_path: Path | None, on_unavailable: Callable[[], None] | None, *,
-                 activity: bool = False) -> None:
-        self._activity = activity
+                 series: SeriesJoin) -> None:
+        self._series = series
+        self._activity = series.kind != "provider_attempt"
         self._operation: OperationHandle | None = None
         self._admitted = self._live = _LIVE_OUTPUTS.acquire(blocking=False)
         if self._admitted:
@@ -535,6 +537,7 @@ class AttemptOutput:
         return json.dumps({
             **owner_to_wire(self._owner), "attempt_id": self.attempt_id,
             "terminal": terminal, "pid": pid, "birth": _birth(pid), **detail,
+            "series": self._series.to_wire(),
         }, separators=(",", ":")).encode()
 
     def _send(self, rows: list[bytes | _Digest], terminal: str | None) -> str | None:
@@ -610,7 +613,7 @@ def outage_counter(home: Path) -> Callable[[], None]:
         nonlocal counted
         with lock:
             if not counted:
-                sender_for(home).count("receiver_unavailable")
+                count_unavailable(home)
                 counted = True
 
     return count

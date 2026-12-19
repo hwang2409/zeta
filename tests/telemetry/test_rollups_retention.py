@@ -12,6 +12,7 @@ from typing import Any
 import pytest
 
 from tests.support.owned import await_or_fail
+from zeta.telemetry.capture_client import SeriesJoin
 from zeta.telemetry.health import health_view
 from zeta.telemetry.receiver import _schema, reader, store
 from zeta.telemetry.receiver.capacity import measure_retained_files
@@ -67,7 +68,7 @@ def test_rollups_survive_raw_age_pruning_and_duplicates_do_not_change_them(tmp_p
     with sqlite3.connect(path) as db:
         assert db.execute("SELECT count(*) FROM spans").fetchone()[0] == 1
         assert db.execute("SELECT sum(spans), sum(duration_ns) FROM hourly_series WHERE group_by='operation'").fetchone() == before
-    status = reader.status(home, None, {"receiver": None, "last_export": None, "last_export_ns": None, "health": health_view()})
+    status = reader.status(home, None, {"receiver": None, "receiver_version": None, "last_export": None, "last_export_ns": None, "health": health_view()})
     assert status["oldest_raw_ns"] == recent["start_ns"]
     assert status["oldest_rollup_ns"] is not None
 
@@ -718,7 +719,7 @@ def test_v11_volume_accounting_matrix(case_id: str, tmp_path: Path, monkeypatch)
 
         open_database(path, lambda: t0)
         with contextlib.closing(sqlite3.connect(path)) as db:
-            assert db.execute("PRAGMA user_version").fetchone() == (11,)
+            assert db.execute("PRAGMA user_version").fetchone() == (store.SCHEMA_VERSION,)
             assert db.execute("SELECT schema_version FROM viewer_meta").fetchone() == (10,)
             assert db.execute(
                 "SELECT singleton, segment_started_ns, last_sample_ns, first_fully_covered_hour_ns FROM volume_coverage"
@@ -954,7 +955,7 @@ def test_v11_volume_accounting_matrix(case_id: str, tmp_path: Path, monkeypatch)
             # 3. OutputBatch insert + exact replay -> replay increments nothing.
             out_canon = canonicalize(["a", [{"text": "chunk"}]])
             out_comp = content._stream_compress_bytes(out_canon.data)
-            batch = content.OutputBatch(owner, "out-1", 0, "success", 123, (1,), out_canon, out_comp)
+            batch = content.OutputBatch(owner, "out-1", 0, "success", 123, (1,), out_canon, out_comp, SeriesJoin("provider_attempt"))
             writer.commit_output(batch)
             after_out = dict(writer.storage_status["volume_7d"]["current_partial"]["content"])
             assert after_out["accepted_observations"] == 3
