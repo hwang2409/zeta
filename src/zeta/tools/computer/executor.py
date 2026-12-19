@@ -68,7 +68,10 @@ class ComputerExecutor(Protocol):
     """Backend contract for the ``computer`` tool.
 
     Executor calls must release any held input on ``asyncio.CancelledError``.
-    Zeta also calls ``release_all()`` at the end of each tool batch.
+    Zeta calls ``release_all()`` at agent turn end and on abort/cancel; held
+    input is not released between tool batches within a turn. Failures raised
+    by ``release_all()`` are logged and swallowed so they never replace a batch
+    or turn outcome.
     """
 
     def initial_image_size(self) -> tuple[int, int]: ...

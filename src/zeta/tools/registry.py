@@ -193,14 +193,7 @@ class ToolDefinition:
     client_tool: Callable[[], Mapping[str, Any]] | None = None
     halts_batch: bool = False
     def schema(self) -> ToolSchema:
-        schema: ToolSchema = {
-            "name": self.name,
-            "description": self.description,
-            "parameters": copy.deepcopy(self.parameters),
-        }
-        if self.client_tool is not None:
-            schema["client_tool"] = dict(self.client_tool())
-        return schema
+        return {"name": self.name, "description": self.description, "parameters": copy.deepcopy(self.parameters), **({"client_tool": dict(self.client_tool())} if self.client_tool else {})}
 def _copy_definition(
     definition: ToolDefinition, registry: ToolRegistry | None = None
 ) -> ToolDefinition:
@@ -258,8 +251,7 @@ class ToolRegistry(_RegistryPolicyMixin, _CallPreparationMixin, _LiveConfigRegis
         required_tool_names: Sequence[str] | None = None,
         image_policy: ImagePolicy = ANTHROPIC_IMAGE_POLICY,
         account_context: Any = None,
-        mcp_limits: Any = None,
-        computer_executor: Any = None,
+        mcp_limits: Any = None, computer_executor: Any = None,
     ) -> None:
         """Create a registry with a shared tool-output limit.
         ``max_output_chars`` bounds ordinary tool results. Terminal agent
@@ -481,8 +473,7 @@ class ToolRegistry(_RegistryPolicyMixin, _CallPreparationMixin, _LiveConfigRegis
         approval_subject_resolver: Callable[[Mapping[str, object]], str | None] | None = None,
         call_preparer: Callable[[ToolCall], Awaitable[ToolCall]] | None = None,
         code_only: bool = False,
-        client_tool: Callable[[], Mapping[str, Any]] | None = None,
-        halts_batch: bool = False,
+        client_tool: Callable[[], Mapping[str, Any]] | None = None, halts_batch: bool = False,
     ) -> ToolDefinition:
         if type(name) is not str or not name:
             raise ValueError("tool name must be a nonempty string")
@@ -561,8 +552,7 @@ class ToolRegistry(_RegistryPolicyMixin, _CallPreparationMixin, _LiveConfigRegis
             call_preparer=call_preparer,
             actions=normalized_actions,
             code_only=code_only,
-            client_tool=client_tool,
-            halts_batch=halts_batch,
+            client_tool=client_tool, halts_batch=halts_batch,
         )
         self._tools[name] = definition
         self._mcp_owned.pop(name, None)

@@ -3257,7 +3257,10 @@ No new serve events, fields, or schema types are added. Live `tool_start` and
 When a `computer` action fails in a multi-call batch, each subsequent `computer`
 call in that turn receives an error `tool_result` with content
 `Not executed: an earlier computer action in this turn failed.`; other tools in
-the same batch still run.
+the same batch still run. Held input (such as `left_mouse_down`) is kept across
+tool batches within an agent turn and released via `release_all()` at agent turn
+end and on abort/cancel; `release_all()` failures are logged and swallowed so
+they never replace a batch or turn outcome.
 
 An agent profile with `harness: agy` selects the enabled `agy` entry in the trusted
 home-level `$ZETA_HOME/acp.json`. It runs as a background child and uses the same

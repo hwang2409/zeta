@@ -753,6 +753,10 @@ def skill_tool_card(event: StreamEvent, running: bool) -> RenderableType:
     )
 
 
+def _safe_tuple(values: list[Any]) -> str:
+    return f"({', '.join(strip_terminal_controls(str(v)) for v in values)})"
+
+
 def _computer_arg_summary(arguments: dict[str, Any]) -> str:
     action = arguments.get("action")
     if action == "scroll":
@@ -769,22 +773,22 @@ def _computer_arg_summary(arguments: dict[str, Any]) -> str:
             and isinstance(end, list)
             and len(end) == 2
         ):
-            return f"({start[0]}, {start[1]}) → ({end[0]}, {end[1]})"
+            return f"{_safe_tuple(start)} → {_safe_tuple(end)}"
     coordinate = arguments.get("coordinate")
     if isinstance(coordinate, list) and len(coordinate) == 2:
-        return f"({coordinate[0]}, {coordinate[1]})"
+        return _safe_tuple(coordinate)
     if action == "zoom":
         region = arguments.get("region")
         if isinstance(region, list) and len(region) == 4:
-            return f"({region[0]}, {region[1]}, {region[2]}, {region[3]})"
+            return _safe_tuple(region)
     if action in {"type", "key", "hold_key"} and isinstance(arguments.get("text"), str):
         raw = strip_terminal_controls(arguments["text"]).replace("\n", " ")
         preview = raw if len(raw) <= 32 else f"{raw[:31]}…"
         if action == "hold_key" and arguments.get("duration") is not None:
-            return f'"{preview}" {arguments["duration"]}s'
+            return f'"{preview}" {strip_terminal_controls(str(arguments["duration"]))}s'
         return f'"{preview}"'
     if action == "wait" and arguments.get("duration") is not None:
-        return f"{arguments['duration']}s"
+        return f"{strip_terminal_controls(str(arguments['duration']))}s"
     return ""
 
 

@@ -6,6 +6,8 @@ import asyncio
 import base64
 import io
 import json
+import logging
+from contextlib import aclosing
 from io import StringIO
 from pathlib import Path
 from typing import Any
@@ -23,6 +25,7 @@ from tests.support.server_client import frames_until_event, read_until, request,
 from zeta.agent.plan_mode import plan_mode_tool_schemas
 from zeta.agent.tool_results import validated_tool_result
 from zeta.config.settings import SettingsError, load_settings, resolve
+from zeta.core.abort import AbortSignal
 from zeta.core.approval import ApprovalDecision, ApprovalPolicy
 from zeta.core.project_context import ProjectContext
 from zeta.core.session import SessionManager
@@ -30,6 +33,7 @@ from zeta.core.store import ConversationStore
 from zeta.core.tool_dispatch import HALT_TEXT, ToolBatchOutcome, dispatch_tool_calls
 from zeta.protocol.types import (
     Message,
+    MessageOrigin,
     MessageRole,
     StreamEvent,
     StreamEventType,
@@ -538,10 +542,103 @@ async def test_7_batch_halt_stops_later_computer_calls_and_runs_other_tools(tmp_
         assert results[3].is_error is True and results[3].content == HALT_TEXT
         assert results[4].is_error is False and "still-ran" in results[4].content
         assert len(fake.actions) == 2
-        assert fake.released_count == 1
+        assert fake.released_count == 0
     finally:
         await loop.close()
         store.close()
+
+
+# Test 7b: held input persists across tool batches, releases at agent turn end and on abort/cancel,
+# and release_all() failures are logged and swallowed without replacing turn or batch outcomes.
+@pytest.mark.asyncio
+async def test_7b_release_all_at_turn_end_and_abort_swallows_errors(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    fake = FakeComputerExecutor()
+    registry = _registry(tmp_path, computer_executor=fake)
+    backend = FakeBackend([
+        ScriptedTurn(tool_calls=[
+            ToolCall("s-1", "computer", {"action": "screenshot"}),
+            ToolCall("d-1", "computer", {"action": "left_mouse_down", "coordinate": [10, 20]}),
+        ]),
+        ScriptedTurn(tool_calls=[
+            ToolCall("m-1", "computer", {"action": "mouse_move", "coordinate": [30, 40]}),
+        ]),
+        ScriptedTurn([TextContent("drag finished")]),
+    ])
+    store = ConversationStore(tmp_path / "turn-session", cwd=tmp_path)
+    loop = AgentLoop(backend, store, registry=registry, skill_catalog=SkillCatalog.empty())
+    turn_end_states: list[tuple[bool, int]] = []
+    agent_end_state: tuple[bool, int] | None = None
+    try:
+        async for event in loop.run_turn("drag it", origin=MessageOrigin.USER):
+            if event.type is StreamEventType.TURN_END:
+                turn_end_states.append((fake.mouse_down, fake.released_count))
+            elif event.type is StreamEventType.AGENT_END:
+                agent_end_state = (fake.mouse_down, fake.released_count)
+        # Held across batch 1 and batch 2; released once at agent turn end.
+        assert turn_end_states[:2] == [(True, 0), (True, 0)]
+        assert agent_end_state == (False, 1)
+
+        # Abort during computer(wait) cancels via run_handler_with_abort and calls release_all().
+        fake.released_count = 0
+        await _dispatch_batch(loop, [ToolCall("d-2", "computer", {"action": "left_mouse_down", "coordinate": [10, 20]})])
+        assert fake.mouse_down is True and fake.released_count == 0
+
+        abort_signal = AbortSignal()
+        batch = ToolBatchOutcome(loop, [ToolCall("w-1", "computer", {"action": "wait", "duration": 30})], validated_tool_result)
+        wait_results: list[ToolResult] = []
+        async for event in dispatch_tool_calls(batch, abort_signal=abort_signal):
+            if event.type is StreamEventType.TOOL_EXECUTION_START:
+                abort_signal.abort()
+            elif event.type is StreamEventType.TOOL_EXECUTION_END and event.tool_result is not None:
+                wait_results.append(event.tool_result)
+        assert len(wait_results) == 1 and wait_results[0].is_canceled is True
+        assert fake.mouse_down is False and fake.released_count == 1
+    finally:
+        await loop.close()
+        store.close()
+
+    # Failing release_all() is logged and swallowed: never replaces a turn or cancelled batch outcome.
+    class FailingReleaseExecutor(FakeComputerExecutor):
+        async def release_all(self) -> None:
+            self.released_count += 1
+            raise RuntimeError("release fault")
+
+    bad_fake = FailingReleaseExecutor()
+    bad_cwd = tmp_path / "bad-rel"
+    bad_cwd.mkdir()
+    bad_registry = _registry(bad_cwd, computer_executor=bad_fake)
+    bad_backend = FakeBackend([ScriptedTurn([TextContent("ok anyway")])])
+    bad_store = ConversationStore(tmp_path / "bad-rel-session", cwd=bad_cwd)
+    bad_loop = AgentLoop(bad_backend, bad_store, registry=bad_registry, skill_catalog=SkillCatalog.empty())
+    try:
+        caplog.clear()
+        with caplog.at_level(logging.WARNING):
+            events = [event async for event in bad_loop.run_turn("hi", origin=MessageOrigin.USER)]
+        assert any(event.type is StreamEventType.AGENT_END for event in events)
+        assert bad_fake.released_count == 1
+        assert any("release_all failed" in rec.message for rec in caplog.records)
+
+        # Cancelled batch still raises CancelledError, not RuntimeError from release_all().
+        caplog.clear()
+        batch = ToolBatchOutcome(bad_loop, [ToolCall("w-2", "computer", {"action": "wait", "duration": 30})], validated_tool_result)
+
+        async def run_and_cancel() -> None:
+            async with aclosing(dispatch_tool_calls(batch)) as stream:
+                async for event in stream:
+                    if event.type is StreamEventType.TOOL_EXECUTION_START:
+                        raise asyncio.CancelledError
+
+        with caplog.at_level(logging.WARNING), pytest.raises(asyncio.CancelledError):
+            await run_and_cancel()
+        assert bad_fake.released_count == 2
+        assert any("release_all failed" in rec.message for rec in caplog.records)
+    finally:
+        # close() calls release_all(); swallow expected fault in test teardown.
+        bad_fake.release_all = FakeComputerExecutor.release_all.__get__(bad_fake, FakeComputerExecutor)
+        await bad_loop.close()
+        bad_store.close()
 
 
 # Test 8: scaling + target + N1 title stability + N4 structured_content + N5 zoom stale
@@ -708,6 +805,22 @@ def test_11_tui_render_computer_screenshot_folded_summary_wait_and_halt() -> Non
     assert not isinstance(rendered_halt, Fold)
     halt_plain = _render_plain(rendered_halt)
     assert "computer left_click (10, 20)" in halt_plain and HALT_TEXT in halt_plain
+
+    # Running card strips unsafe terminal control sequences from raw coordinate/region elements.
+    for args in (
+        {"action": "left_click", "coordinate": ["\x1b[2J10", 20]},
+        {"action": "left_click_drag", "start_coordinate": ["\x1b]0;pwn\x071", 2], "coordinate": [3, "\x1b[2J4"]},
+        {"action": "zoom", "region": [0, "\x1b]0;title\x071", 2, 3]},
+    ):
+        running_plain = _render_plain(
+            render_event(
+                StreamEvent(
+                    StreamEventType.TOOL_EXECUTION_START,
+                    tool_call=ToolCall("t-ctrl", "computer", args),
+                )
+            )
+        )
+        assert "\x1b" not in running_plain and "\x07" not in running_plain
 
 
 # Test 12: serve via the TCP harness (scripted provider stream): tool_end and session_read match image block

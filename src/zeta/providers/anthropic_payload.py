@@ -23,6 +23,7 @@ from ..protocol.types import (
     RedactedThinkingContent,
     TextContent,
     ThinkingContent,
+    ToolCall,
     ToolImageBlock,
     ToolResult,
     ToolSchema,
@@ -154,6 +155,27 @@ def _image_wire_block(
     )
 
 
+def _toolset_tool_use(call: ToolCall) -> dict[str, Any] | None:
+    if call.name != "computer":
+        return None
+    action = call.arguments.get("action")
+    if type(action) is not str or not action:
+        return None
+    raw_wire_input = call.arguments.get("wire_input")
+    wire_input = (
+        dict(raw_wire_input)
+        if isinstance(raw_wire_input, Mapping)
+        else {key: value for key, value in call.arguments.items() if key != "action"}
+    )
+    return {
+        "type": "tool_use",
+        "id": call.id,
+        "name": action,
+        "toolset_name": "computer",
+        "input": wire_input,
+    }
+
+
 def _wire_content(
     blocks: Sequence[ContentBlock],
     *,
@@ -190,31 +212,14 @@ def _wire_content(
             result.append({"type": "redacted_thinking", "data": block.data})
         elif isinstance(block, ToolUseContent):
             call = block.tool_call
-            if computer_shape == "toolset" and call.name == "computer":
-                action = call.arguments.get("action")
-                if type(action) is str and action:
-                    raw_wire_input = call.arguments.get("wire_input")
-                    wire_input = (
-                        dict(raw_wire_input)
-                        if isinstance(raw_wire_input, Mapping)
-                        else {
-                            key: value
-                            for key, value in call.arguments.items()
-                            if key != "action"
-                        }
-                    )
-                    result.append(
-                        {
-                            "type": "tool_use",
-                            "id": call.id,
-                            "name": action,
-                            "toolset_name": "computer",
-                            "input": wire_input,
-                        }
-                    )
-                    if toolset_call_ids is not None:
-                        toolset_call_ids.add(call.id)
-                    continue
+            toolset_block = (
+                _toolset_tool_use(call) if computer_shape == "toolset" else None
+            )
+            if toolset_block is not None:
+                result.append(toolset_block)
+                if toolset_call_ids is not None:
+                    toolset_call_ids.add(call.id)
+                continue
             result.append(
                 {
                     "type": "tool_use",

@@ -5,15 +5,15 @@ from __future__ import annotations
 import asyncio
 import base64
 import io
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
 from ...protocol.types import StructuredToolResult, ToolImageBlock
 from .._action_metadata import ToolAction
 from .._results import _error_result, _success_result, text_block
-from ..registry import ToolAbortSignal, ToolRegistry
-from .executor import ComputerExecutor, ExecutorFailure
+from ..registry import ToolRegistry
+from .executor import ComputerExecutor, ExecutorFailure, Point
 from .scaling import (
     OutOfBounds,
     ScreenGeometry,
@@ -252,154 +252,261 @@ def _failure_result(exc: ExecutorFailure) -> StructuredToolResult:
     return _error_result(text)
 
 
+def _optional_point(
+    geometry: ScreenGeometry, arguments: Mapping[str, Any]
+) -> Point | None:
+    coord = arguments.get("coordinate")
+    return to_local(geometry, coord[0], coord[1]) if coord is not None else None
+
+
+def _ok(effect: str | None) -> StructuredToolResult:
+    return _success_result(text_block("OK" if effect is None else effect))
+
+
+async def _act_wait(
+    _executor: ComputerExecutor,
+    _state: ComputerState,
+    _geometry: ScreenGeometry | None,
+    arguments: Mapping[str, Any],
+) -> StructuredToolResult:
+    duration = float(arguments["duration"])
+    if duration > 0:
+        await asyncio.sleep(duration)
+    return _ok(None)
+
+
+async def _act_screenshot(
+    executor: ComputerExecutor,
+    state: ComputerState,
+    _geometry: ScreenGeometry | None,
+    _arguments: Mapping[str, Any],
+) -> StructuredToolResult:
+    frame = await executor.capture()
+    target_w, target_h = fit(frame.width, frame.height)
+    png_bytes, ret_w, ret_h = await asyncio.to_thread(
+        _resize_png, frame.image, target_w, target_h
+    )
+    state.last_geometry = ScreenGeometry(
+        frame_width=frame.width,
+        frame_height=frame.height,
+        scale=frame.scale,
+        image_width=ret_w,
+        image_height=ret_h,
+        target=frame.target,
+    )
+    state.last_image_size = (ret_w, ret_h)
+    return _image_result(
+        "screenshot",
+        png_bytes,
+        ret_w,
+        ret_h,
+        original_width=frame.width,
+        original_height=frame.height,
+    )
+
+
+async def _act_zoom(
+    executor: ComputerExecutor,
+    _state: ComputerState,
+    geometry: ScreenGeometry | None,
+    arguments: Mapping[str, Any],
+) -> StructuredToolResult:
+    assert geometry is not None
+    box = region_to_frame_box(geometry, arguments["region"])
+    frame = await executor.capture()
+    if (
+        frame.target != geometry.target
+        or frame.width != geometry.frame_width
+        or frame.height != geometry.frame_height
+    ):
+        return _error_result("stale: target or frame size changed; take a screenshot")
+    png_bytes, ret_w, ret_h = await asyncio.to_thread(
+        _crop_and_resize_png, frame.image, box
+    )
+    return _image_result(
+        "zoom",
+        png_bytes,
+        ret_w,
+        ret_h,
+        original_width=box[2] - box[0],
+        original_height=box[3] - box[1],
+    )
+
+
+async def _act_cursor_position(
+    executor: ComputerExecutor,
+    _state: ComputerState,
+    geometry: ScreenGeometry | None,
+    _arguments: Mapping[str, Any],
+) -> StructuredToolResult:
+    assert geometry is not None
+    target, point = await executor.cursor_position()
+    if target != geometry.target:
+        return _error_result("stale: take a screenshot")
+    mx, my = to_model(geometry, point)
+    return _success_result(text_block(f"{mx}, {my}"))
+
+
+async def _act_pointer_click(
+    executor: ComputerExecutor,
+    _state: ComputerState,
+    geometry: ScreenGeometry | None,
+    arguments: Mapping[str, Any],
+) -> StructuredToolResult:
+    assert geometry is not None
+    effect = await executor.pointer(
+        arguments["action"],
+        geometry.target,
+        _optional_point(geometry, arguments),
+        modifiers=_parse_modifiers(arguments.get("text")),
+    )
+    return _ok(effect)
+
+
+async def _act_left_click_drag(
+    executor: ComputerExecutor,
+    _state: ComputerState,
+    geometry: ScreenGeometry | None,
+    arguments: Mapping[str, Any],
+) -> StructuredToolResult:
+    assert geometry is not None
+    start = arguments["start_coordinate"]
+    end = arguments["coordinate"]
+    effect = await executor.pointer(
+        "left_click_drag",
+        geometry.target,
+        to_local(geometry, start[0], start[1]),
+        end=to_local(geometry, end[0], end[1]),
+        modifiers=_parse_modifiers(arguments.get("text")),
+    )
+    return _ok(effect)
+
+
+async def _act_mouse_move(
+    executor: ComputerExecutor,
+    _state: ComputerState,
+    geometry: ScreenGeometry | None,
+    arguments: Mapping[str, Any],
+) -> StructuredToolResult:
+    assert geometry is not None
+    coord = arguments["coordinate"]
+    effect = await executor.pointer(
+        "mouse_move",
+        geometry.target,
+        to_local(geometry, coord[0], coord[1]),
+    )
+    return _ok(effect)
+
+
+async def _act_mouse_button(
+    executor: ComputerExecutor,
+    _state: ComputerState,
+    geometry: ScreenGeometry | None,
+    arguments: Mapping[str, Any],
+) -> StructuredToolResult:
+    assert geometry is not None
+    effect = await executor.pointer(
+        arguments["action"],
+        geometry.target,
+        _optional_point(geometry, arguments),
+    )
+    return _ok(effect)
+
+
+async def _act_scroll(
+    executor: ComputerExecutor,
+    _state: ComputerState,
+    geometry: ScreenGeometry | None,
+    arguments: Mapping[str, Any],
+) -> StructuredToolResult:
+    assert geometry is not None
+    effect = await executor.scroll(
+        geometry.target,
+        _optional_point(geometry, arguments),
+        arguments["scroll_direction"],
+        arguments["scroll_amount"],
+        modifiers=_parse_modifiers(arguments.get("text")),
+    )
+    return _ok(effect)
+
+
+async def _act_type(
+    executor: ComputerExecutor,
+    _state: ComputerState,
+    geometry: ScreenGeometry | None,
+    arguments: Mapping[str, Any],
+) -> StructuredToolResult:
+    assert geometry is not None
+    return _ok(await executor.type_text(geometry.target, arguments["text"]))
+
+
+async def _act_key(
+    executor: ComputerExecutor,
+    _state: ComputerState,
+    geometry: ScreenGeometry | None,
+    arguments: Mapping[str, Any],
+) -> StructuredToolResult:
+    assert geometry is not None
+    effect = await executor.key(
+        geometry.target,
+        arguments["text"],
+        repeat=arguments.get("repeat", 1),
+    )
+    return _ok(effect)
+
+
+async def _act_hold_key(
+    executor: ComputerExecutor,
+    _state: ComputerState,
+    geometry: ScreenGeometry | None,
+    arguments: Mapping[str, Any],
+) -> StructuredToolResult:
+    assert geometry is not None
+    effect = await executor.key(
+        geometry.target,
+        arguments["text"],
+        hold_seconds=float(arguments["duration"]),
+    )
+    return _ok(effect)
+
+
+_ActionHandler = Callable[
+    [ComputerExecutor, ComputerState, ScreenGeometry | None, Mapping[str, Any]],
+    Awaitable[StructuredToolResult],
+]
+
+_ACTION_DISPATCH: dict[str, tuple[bool, _ActionHandler]] = {
+    "wait": (False, _act_wait),
+    "screenshot": (False, _act_screenshot),
+    "zoom": (True, _act_zoom),
+    "cursor_position": (True, _act_cursor_position),
+    **{member: (True, _act_pointer_click) for member in _POINTER_CLICK_MEMBERS},
+    "left_click_drag": (True, _act_left_click_drag),
+    "mouse_move": (True, _act_mouse_move),
+    "left_mouse_down": (True, _act_mouse_button),
+    "left_mouse_up": (True, _act_mouse_button),
+    "scroll": (True, _act_scroll),
+    "type": (True, _act_type),
+    "key": (True, _act_key),
+    "hold_key": (True, _act_hold_key),
+}
+
+
 def _make_handler(executor: ComputerExecutor, state: ComputerState):
     async def _computer(
         _registry: ToolRegistry,
         arguments: dict[str, Any],
-        abort_signal: ToolAbortSignal | None = None,
     ) -> StructuredToolResult:
         action = arguments["action"]
-        if action == "wait":
-            duration = float(arguments["duration"])
-            if duration > 0:
-                if abort_signal is not None:
-                    try:
-                        await asyncio.wait_for(abort_signal.wait(), timeout=duration)
-                    except TimeoutError:
-                        pass
-                    else:
-                        raise asyncio.CancelledError
-                else:
-                    await asyncio.sleep(duration)
-            return _success_result(text_block("OK"))
-
+        entry = _ACTION_DISPATCH.get(action)
+        if entry is None:
+            return _error_result(f"bad_request: unsupported action {action!r}")
+        needs_geometry, handler = entry
+        geometry = state.last_geometry
+        if needs_geometry and geometry is None:
+            return _error_result("bad_request: take a screenshot first")
         try:
-            if action == "screenshot":
-                frame = await executor.capture()
-                target_w, target_h = fit(frame.width, frame.height)
-                png_bytes, ret_w, ret_h = await asyncio.to_thread(
-                    _resize_png, frame.image, target_w, target_h
-                )
-                state.last_geometry = ScreenGeometry(
-                    frame_width=frame.width,
-                    frame_height=frame.height,
-                    scale=frame.scale,
-                    image_width=ret_w,
-                    image_height=ret_h,
-                    target=frame.target,
-                )
-                state.last_image_size = (ret_w, ret_h)
-                return _image_result(
-                    "screenshot",
-                    png_bytes,
-                    ret_w,
-                    ret_h,
-                    original_width=frame.width,
-                    original_height=frame.height,
-                )
-
-            geometry = state.last_geometry
-            if geometry is None:
-                return _error_result("bad_request: take a screenshot first")
-
-            if action == "zoom":
-                box = region_to_frame_box(geometry, arguments["region"])
-                frame = await executor.capture()
-                if (
-                    frame.target != geometry.target
-                    or frame.width != geometry.frame_width
-                    or frame.height != geometry.frame_height
-                ):
-                    return _error_result(
-                        "stale: target or frame size changed; take a screenshot"
-                    )
-                png_bytes, ret_w, ret_h = await asyncio.to_thread(
-                    _crop_and_resize_png, frame.image, box
-                )
-                return _image_result(
-                    "zoom",
-                    png_bytes,
-                    ret_w,
-                    ret_h,
-                    original_width=box[2] - box[0],
-                    original_height=box[3] - box[1],
-                )
-
-            if action == "cursor_position":
-                target, point = await executor.cursor_position()
-                if target != geometry.target:
-                    return _error_result("stale: take a screenshot")
-                mx, my = to_model(geometry, point)
-                return _success_result(text_block(f"{mx}, {my}"))
-
-            if action in _POINTER_CLICK_MEMBERS:
-                coord = arguments.get("coordinate")
-                point = (
-                    to_local(geometry, coord[0], coord[1])
-                    if coord is not None
-                    else None
-                )
-                effect = await executor.pointer(
-                    action,
-                    geometry.target,
-                    point,
-                    modifiers=_parse_modifiers(arguments.get("text")),
-                )
-            elif action == "left_click_drag":
-                start = arguments["start_coordinate"]
-                end = arguments["coordinate"]
-                effect = await executor.pointer(
-                    action,
-                    geometry.target,
-                    to_local(geometry, start[0], start[1]),
-                    end=to_local(geometry, end[0], end[1]),
-                    modifiers=_parse_modifiers(arguments.get("text")),
-                )
-            elif action == "mouse_move":
-                coord = arguments["coordinate"]
-                effect = await executor.pointer(
-                    action,
-                    geometry.target,
-                    to_local(geometry, coord[0], coord[1]),
-                )
-            elif action in {"left_mouse_down", "left_mouse_up"}:
-                coord = arguments.get("coordinate")
-                point = (
-                    to_local(geometry, coord[0], coord[1])
-                    if coord is not None
-                    else None
-                )
-                effect = await executor.pointer(action, geometry.target, point)
-            elif action == "scroll":
-                coord = arguments.get("coordinate")
-                point = (
-                    to_local(geometry, coord[0], coord[1])
-                    if coord is not None
-                    else None
-                )
-                effect = await executor.scroll(
-                    geometry.target,
-                    point,
-                    arguments["scroll_direction"],
-                    arguments["scroll_amount"],
-                    modifiers=_parse_modifiers(arguments.get("text")),
-                )
-            elif action == "type":
-                effect = await executor.type_text(geometry.target, arguments["text"])
-            elif action == "key":
-                effect = await executor.key(
-                    geometry.target,
-                    arguments["text"],
-                    repeat=arguments.get("repeat", 1),
-                )
-            elif action == "hold_key":
-                effect = await executor.key(
-                    geometry.target,
-                    arguments["text"],
-                    hold_seconds=float(arguments["duration"]),
-                )
-            else:
-                return _error_result(f"bad_request: unsupported action {action!r}")
+            return await handler(executor, state, geometry, arguments)
         except asyncio.CancelledError:
             raise
         except OutOfBounds as exc:
@@ -408,8 +515,6 @@ def _make_handler(executor: ComputerExecutor, state: ComputerState):
             return _failure_result(exc)
         except Exception as exc:  # noqa: BLE001 - executor boundary maps unexpected errors to internal
             return _error_result(f"internal: {type(exc).__name__}")
-
-        return _success_result(text_block("OK" if effect is None else effect))
 
     return _computer
 

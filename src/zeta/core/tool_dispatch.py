@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 from collections import deque
 from collections.abc import AsyncIterator, Callable, Coroutine, Mapping, Sequence
 from contextlib import asynccontextmanager
@@ -38,6 +39,23 @@ if TYPE_CHECKING:
 
 TaskResult = TypeVar("TaskResult")
 HALT_TEXT = "Not executed: an earlier computer action in this turn failed."
+logger = logging.getLogger(__name__)
+
+
+async def release_computer_input(registry: Any) -> None:
+    """Release held computer input without replacing a batch or turn outcome."""
+
+    executor = (
+        getattr(registry, "computer_executor", None)
+        if registry is not None
+        else None
+    )
+    if executor is None:
+        return
+    try:
+        await executor.release_all()
+    except Exception:  # release_all never replaces a batch or turn outcome
+        logger.warning("computer executor release_all failed", exc_info=True)
 
 
 class ToolDispatchCoordinator:
@@ -384,14 +402,24 @@ async def dispatch_tool_calls(
     coordinator = ToolDispatchCoordinator(max_parallel=max(1, len(calls)))
     halted: set[str] = set()
 
+    def record(index: int, call: ToolCall, result: ToolResult) -> ToolResult:
+        recorded = batch.record(index, result)
+        if recorded.is_error and _halts_batch(loop.tool_registry, call.name):
+            halted.add(call.name)
+        return recorded
+
+    cancelled = False
     update_task: asyncio.Task[StreamEvent] | None = None
     try:
         call_index = 0
         while call_index < len(calls):
             tool_call = calls[call_index]
             if tool_call.name in halted:
-                result = ToolResult(tool_call.id, HALT_TEXT, is_error=True)
-                result = batch.record(call_index, result)
+                result = record(
+                    call_index,
+                    tool_call,
+                    ToolResult(tool_call.id, HALT_TEXT, is_error=True),
+                )
                 yield StreamEvent(
                     StreamEventType.TOOL_EXECUTION_END,
                     tool_call=tool_call,
@@ -400,14 +428,15 @@ async def dispatch_tool_calls(
                 call_index += 1
                 continue
             if not loop.plan_mode_allows(tool_call):
-                result = ToolResult(
-                    tool_call.id,
-                    f"tool execution denied in plan mode: {tool_call.name} is not allowed",
-                    is_error=True,
+                result = record(
+                    call_index,
+                    tool_call,
+                    ToolResult(
+                        tool_call.id,
+                        f"tool execution denied in plan mode: {tool_call.name} is not allowed",
+                        is_error=True,
+                    ),
                 )
-                result = batch.record(call_index, result)
-                if result.is_error and _halts_batch(loop.tool_registry, tool_call.name):
-                    halted.add(tool_call.name)
                 yield StreamEvent(
                     StreamEventType.TOOL_EXECUTION_END,
                     tool_call=tool_call,
@@ -474,9 +503,7 @@ async def dispatch_tool_calls(
                         )
                         # durable as each call ends, so a crash keeps every
                         # finished result; context assembly restores call order
-                        result = batch.record(index, result)
-                        if result.is_error and _halts_batch(loop.tool_registry, tool_call.name):
-                            halted.add(tool_call.name)
+                        result = record(index, tool_call, result)
                         finished.append((tool_call, result))
                     if finished:
                         while not stream_updates.empty():
@@ -535,22 +562,18 @@ async def dispatch_tool_calls(
                 result = active_task.result()
             except Exception as exc:
                 result = ToolResult(tool_call.id, str(exc), is_error=True)
-            result = batch.record(call_index, result)
-            if result.is_error and _halts_batch(loop.tool_registry, tool_call.name):
-                halted.add(tool_call.name)
+            result = record(call_index, tool_call, result)
             yield StreamEvent(
                 StreamEventType.TOOL_EXECUTION_END,
                 tool_call=tool_call,
                 tool_result=result,
             )
             call_index += 1
+    except (asyncio.CancelledError, GeneratorExit):
+        cancelled = True
+        raise
     finally:
         if update_task is not None:
             update_task.cancel()
-        executor = (
-            getattr(loop.tool_registry, "computer_executor", None)
-            if loop.tool_registry is not None
-            else None
-        )
-        if executor is not None:
-            await executor.release_all()
+        if cancelled or (abort_signal is not None and abort_signal.aborted):
+            await release_computer_input(loop.tool_registry)
