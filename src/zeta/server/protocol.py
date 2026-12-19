@@ -352,6 +352,7 @@ class FeatureDescriptor(StrEnum):
     TOOL_TIMING_V1 = "tool_timing_v1"
     TELEMETRY_READ_V1 = "telemetry_read_v1"
     STATE_READ_V1 = "state_read_v1"
+    MEMORY_PROFILE_KINDS = "memory_profile_kinds", ("state_read_v1",)
     # resource family features, in handlers.resources.FAMILIES order
     HOME_SETTINGS_V1 = "home_settings_v1"
     AGENT_RUN_CATALOG_V1 = "agent_run_catalog_v1"

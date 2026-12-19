@@ -264,3 +264,51 @@ async def test_project_generation_retry(tmp_path, monkeypatch, repeat):
             assert calls == 2
     finally:
         await await_or_fail(server.close(), what="serve close")
+
+
+def seed_messaging(home):
+    home.mkdir(mode=0o700, exist_ok=True)
+    advance(home, expected_epoch=0)
+    registry = project_registry.ProjectRegistry(home / "projects")
+    try:
+        return registry.create_project("messaging-0", "synthetic scope", memory_profile="messaging").project_id
+    finally:
+        registry._storage_lease.close()
+
+
+async def test_state_memory_profile_kinds(tmp_path):
+    project_id = await await_or_fail(asyncio.to_thread(seed_messaging, tmp_path / "home"), what="seed state")
+    params = {"project_id": project_id}
+    contract = await ServeContract.start(tmp_path, "websocket")
+    try:
+        writer = await contract.connect()
+        base = ["state_read_v1", "projects", "projects-memory-v2", "project_writes_v1"]
+        assert "result" in await writer.request("hello", "hello", {
+            "protocol_version": "1.2", "features": [*base, "memory_profile_kinds"],
+        })
+        show = (await writer.request("show", "project_show", params))["result"]
+        assert "result" in await writer.request("set", "project_memory_update", {
+            **params, "revision": show["memory"]["digest"],
+            "mutation": {"format": 2, "op": "set", "kind": "people", "content": "synthetic person"},
+        })
+        rows = (await writer.request("list", "state_memory", params))["result"]["items"]
+        assert [row["kind"] for row in rows] == ["people"], "messaging memory must report its real kind"
+        detail = (await writer.request("detail", "state_memory_detail", {
+            **params, "memory_id": rows[0]["memory_id"],
+        }))["result"]
+        assert detail["memory"] == rows[0]
+        people = (await writer.request("filter", "state_memory", {**params, "kind": "people"}))["result"]["items"]
+        assert people == rows
+        threads = (await writer.request("empty", "state_memory", {**params, "kind": "threads"}))["result"]["items"]
+        assert threads == []
+
+        old = await contract.connect("observer")
+        assert "result" in await old.request("hello", "hello", {
+            "protocol_version": "1.2", "features": ["state_read_v1", "serve_observers"], "role": "observer",
+        })
+        legacy = (await old.request("old-list", "state_memory", params))["result"]["items"]
+        assert [row["kind"] for row in legacy] == ["legacy"], "a client without the feature keeps the closed kind set"
+        refused = await old.request("old-filter", "state_memory", {**params, "kind": "people"})
+        assert refused["error"]["code"] == -32602
+    finally:
+        await contract.close()
