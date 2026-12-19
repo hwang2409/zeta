@@ -18,15 +18,8 @@ from .executor import ExecutorFailure, FailureKind, Frame, Point
 
 logger = logging.getLogger(__name__)
 
-HELPER_BUNDLE_ID = "dev.zeta.computer-helper"
-DEFAULT_SIGNING_IDENTITY = "Zeta Local Code Signing"
 DEFAULT_STATE_DIR = Path.home() / ".zeta" / "computer"
 DEFAULT_SOCKET_PATH = DEFAULT_STATE_DIR / "helper.sock"
-DEFAULT_STOP_PATH = DEFAULT_STATE_DIR / "stopped"
-DEFAULT_APP_PATH = Path.home() / "Applications" / "ZetaComputer.app"
-DEFAULT_LAUNCH_AGENT_PATH = (
-    Path.home() / "Library" / "LaunchAgents" / f"{HELPER_BUNDLE_ID}.plist"
-)
 
 INITIAL_IMAGE_SIZE: tuple[int, int] = (1280, 800)
 _SOCKET_READ_LIMIT = 32 * 1024 * 1024  # Retina PNG replies in base64 can exceed 64 KiB.
@@ -48,7 +41,7 @@ _SCROLL_DIRECTIONS: dict[str, tuple[int, int]] = {
 }
 
 
-def map_failure_kind(raw: object) -> FailureKind:
+def _map_failure_kind(raw: object) -> FailureKind:
     """Map a helper wire failure kind to a valid ``FailureKind``."""
 
     if isinstance(raw, str) and raw in _VALID_FAILURE_KINDS:
@@ -57,7 +50,7 @@ def map_failure_kind(raw: object) -> FailureKind:
 
 
 def _failure_from_reply(reply: Mapping[str, Any]) -> ExecutorFailure:
-    kind = map_failure_kind(reply.get("kind"))
+    kind = _map_failure_kind(reply.get("kind"))
     raw_message = reply.get("message")
     message = (
         raw_message
@@ -95,6 +88,21 @@ def _decode_reply(line: bytes, expected_id: str) -> dict[str, Any]:
 def _optional_effect(reply: Mapping[str, Any]) -> str | None:
     effect = reply.get("effect")
     return effect if isinstance(effect, str) else None
+
+
+def _parse_cursor(reply: Mapping[str, Any]) -> tuple[str, Point]:
+    target = reply.get("target")
+    x = reply.get("x")
+    y = reply.get("y")
+    if (
+        not isinstance(target, str)
+        or not isinstance(x, int | float)
+        or isinstance(x, bool)
+        or not isinstance(y, int | float)
+        or isinstance(y, bool)
+    ):
+        raise ExecutorFailure("internal", "invalid cursor_position reply")
+    return (target, (float(x), float(y)))
 
 
 async def send_helper_request(
@@ -253,21 +261,14 @@ class MacOSComputerExecutor:
         if point is not None:
             return point
         reply = await self._exchange_locked("cursor_position")
-        cur_target = reply.get("target")
-        x = reply.get("x")
-        y = reply.get("y")
-        if (
-            not isinstance(cur_target, str)
-            or not isinstance(x, int | float)
-            or isinstance(x, bool)
-            or not isinstance(y, int | float)
-            or isinstance(y, bool)
-        ):
+        try:
+            cur_target, resolved = _parse_cursor(reply)
+        except ExecutorFailure:
             self._drop_connection()
-            raise ExecutorFailure("internal", "invalid cursor_position reply")
+            raise
         if cur_target != target:
             raise ExecutorFailure("stale", "target changed; take a screenshot")
-        return (float(x), float(y))
+        return resolved
 
     async def capture(self) -> Frame:
         reply = await self._call_lease_op("capture")
@@ -434,19 +435,14 @@ class MacOSComputerExecutor:
         return _optional_effect(reply)
 
     async def cursor_position(self) -> tuple[str, Point]:
-        reply = await self._call_lease_op("cursor_position")
-        target = reply.get("target")
-        x = reply.get("x")
-        y = reply.get("y")
-        if (
-            not isinstance(target, str)
-            or not isinstance(x, int | float)
-            or isinstance(x, bool)
-            or not isinstance(y, int | float)
-            or isinstance(y, bool)
-        ):
-            raise ExecutorFailure("internal", "invalid cursor_position reply")
-        return (target, (float(x), float(y)))
+        async with self._lock:
+            await self._ensure_connected_locked()
+            reply = await self._exchange_locked("cursor_position")
+            try:
+                return _parse_cursor(reply)
+            except ExecutorFailure:
+                self._drop_connection()
+                raise
 
     async def release_all(self) -> None:
         if self._writer is None or self._writer.is_closing():
@@ -485,15 +481,9 @@ class MacOSComputerExecutor:
 
 
 __all__ = [
-    "DEFAULT_APP_PATH",
-    "DEFAULT_LAUNCH_AGENT_PATH",
-    "DEFAULT_SIGNING_IDENTITY",
     "DEFAULT_SOCKET_PATH",
     "DEFAULT_STATE_DIR",
-    "DEFAULT_STOP_PATH",
-    "HELPER_BUNDLE_ID",
     "INITIAL_IMAGE_SIZE",
     "MacOSComputerExecutor",
-    "map_failure_kind",
     "send_helper_request",
 ]

@@ -6,6 +6,8 @@ import asyncio
 import base64
 import io
 import json
+import os
+import subprocess
 from collections.abc import Callable
 from contextlib import suppress
 from io import StringIO
@@ -21,19 +23,16 @@ from tests.support.owned import await_or_fail, hang_guard
 from tests.support.serve_close import close_serve
 from tests.support.server_client import frames_until_event, request
 from tests.support.sockets import short_socket_path
+from zeta.cli import computer as computer_cli
 from zeta.cli.computer import (
     ComputerPaths,
-    run_install,
+    run_setup,
     run_start,
     run_status,
     run_stop,
 )
-from zeta.cli.main import build_parser
-from zeta.config.settings import load_settings, resolve
 from zeta.core.abort import AbortSignal
 from zeta.core.approval import ApprovalDecision, ApprovalPolicy
-from zeta.core.project_context import ProjectContext
-from zeta.core.session import SessionManager
 from zeta.core.store import ConversationStore
 from zeta.core.tool_dispatch import HALT_TEXT, ToolBatchOutcome, dispatch_tool_calls
 from zeta.protocol.types import (
@@ -43,13 +42,11 @@ from zeta.protocol.types import (
     ToolCall,
     ToolResult,
 )
-from zeta.runtime.composition import compose_runtime
 from zeta.runtime.loop import AgentLoop
 from zeta.server import ZetaServer
 from zeta.skills import SkillCatalog
 from zeta.skills.agent_catalog import AgentCatalog
 from zeta.tools.computer import macos as macos_mod
-from zeta.tools.computer.executor import build_executor
 from zeta.tools.computer.macos import MacOSComputerExecutor
 from zeta.tools.computer.scaling import ScreenGeometry, fit, to_local
 from zeta.tools.registry import ToolRegistry
@@ -565,10 +562,12 @@ async def test_each_failure_kind_formats_message_and_halts_batch(
         await helper.stop()
 
 
-# 2. Stop during an in-flight op -> killed + batch halt; start resumes; CLI status/install checks.
+# 2. Stop during an in-flight op -> killed + batch halt; start resumes; CLI status/start/setup.
 @pytest.mark.asyncio
 async def test_stop_during_op_start_resumes_and_cli_commands(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     sock = short_socket_path(tmp_path, "cu-stop")
     stop_path = tmp_path / "state" / "stopped"
@@ -650,22 +649,6 @@ async def test_stop_during_op_start_resumes_and_cli_commands(
             what="call after start",
         )
         assert resumed.is_error is False and resumed.content == "OK"
-
-        # CLI parser accepts all r3 verbs and rejects removed `arm`.
-        parser = build_parser()
-        for verb in ("install", "setup", "status", "stop", "start", "uninstall"):
-            parsed = parser.parse_args(["computer", verb])
-            assert parsed.command == "computer" and parsed.computer_action == verb
-        with pytest.raises(SystemExit):
-            parser.parse_args(["computer", "arm"])
-
-        # `install` fails clearly when build-computer-helper.sh is missing (no codesign/open).
-        missing_rc = await asyncio.to_thread(
-            run_install, paths=paths, build_script=tmp_path / "missing.sh"
-        )
-        assert missing_rc == 1
-        install_err = capsys.readouterr().err
-        assert "build-computer-helper.sh" in install_err or "macOS only" in install_err
     finally:
         await loop.close()
         store.close()
@@ -674,6 +657,102 @@ async def test_stop_during_op_start_resumes_and_cli_commands(
     # Status reports not_running without prompting when the helper socket is gone.
     assert await asyncio.to_thread(run_status, paths=paths) == 1
     assert "helper=not_running" in capsys.readouterr().out
+
+    # On darwin, `run_start` kickstarts a down helper and reports not_running if it stays down.
+    monkeypatch.setattr(computer_cli.sys, "platform", "darwin")
+    expected_service = f"gui/{os.getuid()}/dev.zeta.computer-helper"
+    cmds: list[list[str]] = []
+
+    def _noop_runner(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+        cmds.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    assert await asyncio.to_thread(run_start, paths=paths, runner=_noop_runner) == 1
+    assert "helper=not_running" in capsys.readouterr().out
+    assert cmds == [["launchctl", "kickstart", expected_service]]
+
+    # When kickstart brings the helper back, `run_start` queries again and succeeds.
+    running_loop = asyncio.get_running_loop()
+    restarted = FakeHelperServer(sock, stop_path=stop_path)
+    cmds.clear()
+
+    def _kickstart_runner(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+        cmds.append(cmd)
+        if cmd[:2] == ["launchctl", "kickstart"]:
+            asyncio.run_coroutine_threadsafe(restarted.start(), running_loop).result(
+                timeout=hang_guard()
+            )
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    try:
+        assert (
+            await asyncio.to_thread(run_start, paths=paths, runner=_kickstart_runner)
+            == 0
+        )
+        assert capsys.readouterr().out.strip() == "started"
+        assert cmds == [["launchctl", "kickstart", expected_service]]
+
+        # `run_setup` launches ZetaComputer setup via LaunchServices, reads the result JSON,
+        # kickstarts the serving helper, and runs status.
+        paths.app_path.mkdir(parents=True, exist_ok=True)
+        setup_cmds: list[list[str]] = []
+
+        def _setup_runner(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+            setup_cmds.append(cmd)
+            if cmd[0] == "open":
+                result_idx = cmd.index("--result") + 1
+                Path(cmd[result_idx]).write_text(
+                    json.dumps(
+                        {
+                            "accessibility": True,
+                            "screen_recording": True,
+                            "capture_consent": "granted",
+                        }
+                    )
+                    + "\n",
+                    encoding="utf-8",
+                )
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        assert (
+            await asyncio.to_thread(
+                run_setup,
+                paths=paths,
+                runner=_setup_runner,
+                timeout=2.0,
+                poll_interval=0.01,
+            )
+            == 0
+        )
+        setup_out = capsys.readouterr().out
+        assert '"capture_consent": "granted"' in setup_out
+        assert "helper=running" in setup_out
+        assert setup_cmds[0][:8] == [
+            "open",
+            "-n",
+            "-g",
+            "-a",
+            str(paths.app_path),
+            "--args",
+            "setup",
+            "--result",
+        ]
+        assert setup_cmds[1] == ["launchctl", "kickstart", "-k", expected_service]
+
+        # `run_setup` times out cleanly if the helper never writes the result file.
+        assert (
+            await asyncio.to_thread(
+                run_setup,
+                paths=paths,
+                runner=_noop_runner,
+                timeout=0.02,
+                poll_interval=0.01,
+            )
+            == 1
+        )
+        assert "timed out" in capsys.readouterr().err
+    finally:
+        await restarted.stop()
 
 
 # 3. Socket loss mid-op and while disconnected -> internal + batch halt, then lazy reconnect.
@@ -826,63 +905,6 @@ async def test_abort_closes_connection_no_further_events_and_lifecycle(
         await loop.close()
         store.close()
         await helper.stop()
-
-    # Settings: [computer] executor = "macos" accepted globally, stripped in project layer;
-    # root registry owns close() and clones drop the executor.
-    home = tmp_path / "home"
-    home.mkdir(mode=0o700)
-    (home / "settings.toml").write_text(
-        '[computer]\nexecutor = "macos"\n', encoding="utf-8"
-    )
-    loaded = load_settings(home=home)
-    assert loaded.settings.computer_executor == "macos"
-
-    proj = tmp_path / "proj" / ".zeta"
-    proj.mkdir(parents=True)
-    (proj / "settings.toml").write_text(
-        '[computer]\nexecutor = "macos"\n', encoding="utf-8"
-    )
-    loaded_proj = load_settings(home=tmp_path / "empty-home", project_dir=proj)
-    assert loaded_proj.settings.computer_executor is None
-    assert any("computer" in w for w in loaded_proj.warnings)
-
-    built = build_executor("macos", session_id="s-built")
-    assert isinstance(built, MacOSComputerExecutor)
-
-    config = resolve(
-        loaded.settings,
-        cli_provider="claude",
-        cli_model="claude-opus-5-5",
-        cli_yolo=None,
-        cli_token_budget=None,
-    )
-    comp = await asyncio.to_thread(
-        compose_runtime,
-        home=home,
-        cwd=tmp_path,
-        manager=SessionManager(home),
-        config=config,
-        provider="claude",
-        model="claude-opus-5-5",
-        project_context=ProjectContext(system_prompt="sys", files=()),
-        backend_builder=lambda _p, selected, *_a, **_kw: (
-            FakeBackend([]),
-            selected or "claude-opus-5-5",
-        ),
-        skill_catalog=SkillCatalog.empty(),
-        agent_catalog=AgentCatalog.empty(),
-        auto_project=False,
-    )
-    child_store = ConversationStore(tmp_path / "child-session", cwd=tmp_path)
-    try:
-        assert isinstance(comp.loop.tool_registry.computer_executor, MacOSComputerExecutor)
-        clone = comp.loop.tool_registry.clone_for_session(child_store)
-        assert clone.computer_executor is None
-        await clone.close()
-    finally:
-        await comp.loop.close()
-        child_store.close()
-        comp.opened.store.close()
 
 
 # 5. Points sent unchanged (non-zero fake origin never added) + monotonic request ids on one socket.

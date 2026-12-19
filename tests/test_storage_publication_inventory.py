@@ -112,6 +112,9 @@ _RAW_DELETION = {
     ("worktrees/__init__.py", "remove", "unlink"),
     # Private temporary executable alias; not stored session or project data.
     ("cli/process_name.py", "_name_darwin_process", "unlink"),
+    # Helper stop file, LaunchAgent plist, and socket under ~/.zeta/computer and ~/Library/LaunchAgents; not session or project data.
+    ("cli/computer.py", "run_start", "unlink"),
+    ("cli/computer.py", "run_uninstall", "unlink"),
     ("accounts/logout.py", "_remove_directory_files", "unlink"),
     ("accounts/publication.py", "atomic_publish", "unlink"),
     # Stale unpublished credential temps only; the canonical file is untouched.

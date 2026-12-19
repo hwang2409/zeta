@@ -11,26 +11,30 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from ..tools.computer import macos as _macos_mod
+from ..tools.computer.macos import DEFAULT_SOCKET_PATH, DEFAULT_STATE_DIR
+
 HELPER_BUNDLE_ID = "dev.zeta.computer-helper"
 DEFAULT_SIGNING_IDENTITY = "Zeta Local Code Signing"
-DEFAULT_STATE_DIR = Path.home() / ".zeta" / "computer"
-DEFAULT_SOCKET_PATH = DEFAULT_STATE_DIR / "helper.sock"
 DEFAULT_STOP_PATH = DEFAULT_STATE_DIR / "stopped"
 DEFAULT_APP_PATH = Path.home() / "Applications" / "ZetaComputer.app"
 DEFAULT_LAUNCH_AGENT_PATH = (
     Path.home() / "Library" / "LaunchAgents" / f"{HELPER_BUNDLE_ID}.plist"
 )
 
-_PRIVACY_ACCESSIBILITY_URL = (
-    "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
-)
-_PRIVACY_SCREEN_CAPTURE_URL = (
-    "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"
+_SETUP_TIMEOUT_SECONDS = 300.0
+_SETUP_POLL_INTERVAL_SECONDS = 0.25
+_SETUP_INSTRUCTIONS = (
+    "Opening ZetaComputer setup. Approve the macOS prompts as they appear:\n"
+    "1. Accessibility: click Open System Settings, then turn on ZetaComputer.\n"
+    "2. Screen & System Audio Recording: click Open System Settings, then turn on ZetaComputer.\n"
+    "3. Screen capture consent: click Allow to let ZetaComputer capture windows directly."
 )
 
 
@@ -46,27 +50,16 @@ class ComputerPaths:
 
 
 def default_paths() -> ComputerPaths:
-    return ComputerPaths()
+    return ComputerPaths(socket_path=_macos_mod.DEFAULT_SOCKET_PATH)
 
 
-def find_build_script(search_roots: tuple[Path, ...] | None = None) -> Path | None:
+def find_build_script() -> Path | None:
     """Locate ``scripts/build-computer-helper.sh`` if present in the repo checkout."""
 
-    candidates: list[Path] = []
-    if search_roots is not None:
-        candidates.extend(root / "scripts" / "build-computer-helper.sh" for root in search_roots)
-    else:
-        here = Path(__file__).resolve()
-        for parent in here.parents:
-            candidates.append(parent / "scripts" / "build-computer-helper.sh")
-        candidates.append(Path.cwd() / "scripts" / "build-computer-helper.sh")
-    seen: set[Path] = set()
-    for path in candidates:
-        if path in seen:
-            continue
-        seen.add(path)
-        if path.is_file():
-            return path
+    for parent in Path(__file__).resolve().parents:
+        candidate = parent / "scripts" / "build-computer-helper.sh"
+        if candidate.is_file():
+            return candidate
     return None
 
 
@@ -116,6 +109,18 @@ def _query_helper(
 
 def _run_cmd(cmd: list[str]) -> subprocess.CompletedProcess[str]:
     return subprocess.run(cmd, capture_output=True, text=True, check=False)
+
+
+def _kickstart_helper(
+    runner: Callable[[list[str]], subprocess.CompletedProcess[str]],
+    *,
+    kill: bool = False,
+) -> subprocess.CompletedProcess[str]:
+    cmd = ["launchctl", "kickstart"]
+    if kill:
+        cmd.append("-k")
+    cmd.append(_gui_service())
+    return runner(cmd)
 
 
 def _format_status(data: dict[str, Any], *, as_json: bool) -> str:
@@ -199,12 +204,22 @@ def run_stop(
     return 0
 
 
-def run_start(*, paths: ComputerPaths | None = None) -> int:
-    """Remove the stop file and tell any running helper to resume."""
+def run_start(
+    *,
+    paths: ComputerPaths | None = None,
+    runner: Callable[[list[str]], subprocess.CompletedProcess[str]] = _run_cmd,
+) -> int:
+    """Remove the stop file and tell the helper to resume, kickstarting it on macOS if down."""
 
     resolved = default_paths() if paths is None else paths
     resolved.stop_path.unlink(missing_ok=True)
-    _query_helper(resolved.socket_path, "start", timeout=2.0)
+    reply, _ = _query_helper(resolved.socket_path, "start", timeout=2.0)
+    if reply is None and sys.platform == "darwin":
+        _kickstart_helper(runner)
+        reply, _ = _query_helper(resolved.socket_path, "start", timeout=2.0)
+    if reply is None:
+        print("helper=not_running")
+        return 1
     print("started")
     return 0
 
@@ -269,7 +284,7 @@ def run_install(
             f"zeta computer install: warning: launchctl bootstrap failed: {detail}",
             file=sys.stderr,
         )
-    runner(["launchctl", "kickstart", "-k", _gui_service()])
+    _kickstart_helper(runner, kill=True)
 
     print(f"installed {resolved.app_path}")
     if requirement:
@@ -277,13 +292,61 @@ def run_install(
     return 0
 
 
+def _read_setup_result(result_path: Path) -> dict[str, Any] | None:
+    if not result_path.is_file():
+        return None
+    try:
+        text = result_path.read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    if not text:
+        return None
+    try:
+        parsed = json.loads(text.splitlines()[0])
+    except json.JSONDecodeError:
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def _wait_for_setup_result(
+    result_path: Path,
+    *,
+    timeout: float,
+    poll_interval: float,
+) -> dict[str, Any] | None:
+    deadline = time.monotonic() + max(0.0, timeout)
+    while True:
+        result = _read_setup_result(result_path)
+        if result is not None:
+            return result
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return None
+        time.sleep(min(poll_interval, remaining))
+
+
+def _setup_succeeded(result: dict[str, Any]) -> bool:
+    if not (
+        result.get("accessibility") is True
+        and result.get("screen_recording") is True
+    ):
+        return False
+    consent = result.get("capture_consent")
+    if isinstance(consent, bool):
+        return consent
+    if isinstance(consent, str):
+        return consent in {"granted", "ok", "allowed"}
+    return True
+
+
 def run_setup(
     *,
     paths: ComputerPaths | None = None,
     runner: Callable[[list[str]], subprocess.CompletedProcess[str]] = _run_cmd,
-    prompt_user: Callable[[str], str] | None = None,
+    timeout: float = _SETUP_TIMEOUT_SECONDS,
+    poll_interval: float = _SETUP_POLL_INTERVAL_SECONDS,
 ) -> int:
-    """Open macOS Privacy & Security panes and verify Accessibility and Screen Recording."""
+    """Launch ZetaComputer setup via LaunchServices, wait for grants, and verify status."""
 
     if sys.platform != "darwin":
         print("zeta computer setup: macOS only", file=sys.stderr)
@@ -297,54 +360,52 @@ def run_setup(
         )
         return 1
 
-    reply, _ = _query_helper(resolved.socket_path, "status", timeout=2.0)
-    if reply is None:
-        runner(["launchctl", "kickstart", "-k", _gui_service()])
-        reply, _ = _query_helper(resolved.socket_path, "status", timeout=2.0)
-
-    def _granted(status: dict[str, Any] | None) -> tuple[bool, bool]:
-        if status is None:
-            return False, False
-        return (
-            bool(status.get("accessibility", False)),
-            bool(status.get("screen_recording", False)),
+    print(_SETUP_INSTRUCTIONS)
+    with tempfile.TemporaryDirectory(prefix="zeta-computer-setup-") as tmp:
+        result_path = Path(tmp) / "result.json"
+        launched = runner(
+            [
+                "open",
+                "-n",
+                "-g",
+                "-a",
+                str(resolved.app_path),
+                "--args",
+                "setup",
+                "--result",
+                str(result_path),
+            ]
+        )
+        if launched.returncode != 0:
+            detail = (
+                (launched.stderr or launched.stdout).strip()
+                or f"exit {launched.returncode}"
+            )
+            print(
+                f"zeta computer setup: failed to launch helper: {detail}",
+                file=sys.stderr,
+            )
+            return 1
+        result = _wait_for_setup_result(
+            result_path, timeout=timeout, poll_interval=poll_interval
         )
 
-    ax_ok, sr_ok = _granted(reply)
-    if not (ax_ok and sr_ok):
-        if not ax_ok:
-            runner(["open", _PRIVACY_ACCESSIBILITY_URL])
-        if not sr_ok:
-            runner(["open", _PRIVACY_SCREEN_CAPTURE_URL])
+    if result is None:
         print(
-            "Enable ZetaComputer in System Settings -> Privacy & Security -> "
-            "Accessibility and Screen & System Audio Recording."
+            f"zeta computer setup: timed out after {int(timeout)}s waiting for setup result",
+            file=sys.stderr,
         )
-        wait_fn = prompt_user
-        if wait_fn is None and sys.stdin.isatty():
-            wait_fn = input
-        if wait_fn is not None:
-            try:
-                wait_fn("Press Enter once permissions are enabled: ")
-            except (EOFError, KeyboardInterrupt):
-                return 1
-        runner(["launchctl", "kickstart", "-k", _gui_service()])
-        reply, _ = _query_helper(resolved.socket_path, "status", timeout=2.0)
-        ax_ok, sr_ok = _granted(reply)
-
-    if ax_ok and sr_ok:
-        print("ready")
-        return 0
-    missing = []
-    if not ax_ok:
-        missing.append("accessibility")
-    if not sr_ok:
-        missing.append("screen_recording")
-    print(
-        f"zeta computer setup: permissions still missing: {', '.join(missing)}",
-        file=sys.stderr,
-    )
-    return 1
+        return 1
+    print(json.dumps(result, sort_keys=True))
+    _kickstart_helper(runner, kill=True)
+    status_rc = run_status(paths=resolved)
+    if not _setup_succeeded(result):
+        print(
+            "zeta computer setup: permissions or capture consent incomplete",
+            file=sys.stderr,
+        )
+        return 1
+    return status_rc
 
 
 def run_uninstall(
@@ -391,7 +452,7 @@ def add_computer_parser(commands: argparse._SubParsersAction) -> None:
 
     setup_p = sub.add_parser(
         "setup",
-        help="open System Settings to grant Accessibility and Screen Recording",
+        help="request Accessibility, Screen Recording, and capture consent via ZetaComputer",
     )
     setup_p.set_defaults(computer_handler=_handle_setup)
 
