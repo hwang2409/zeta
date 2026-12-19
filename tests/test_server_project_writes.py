@@ -182,10 +182,12 @@ async def test_format_two_entry_add_and_update_are_undoable(tmp_path: Path) -> N
     _alpha, beta = await _off_loop(_projects, tmp_path, entry_memory=True)
     contract = await ServeContract.start(tmp_path, "websocket")
     try:
-        controller = await _client(contract, [*FEATURES, "projects-memory-v2"])
+        shared = [*FEATURES, "projects-memory-v2", "multi_controller"]
+        controller = await _client(contract, [*shared, "project_memory_entry_ops_v1"])
+        legacy = await _client(contract, shared)
 
-        async def update(request_id: str, revision: str, mutation: dict) -> dict:
-            return await controller.request(request_id, "project_memory_update", {
+        async def update(request_id: str, revision: str, mutation: dict, client: ServeClient = controller) -> dict:
+            return await client.request(request_id, "project_memory_update", {
                 "project_id": beta, "revision": revision, "mutation": {"format": 2, **mutation},
             })
 
@@ -193,6 +195,11 @@ async def test_format_two_entry_add_and_update_are_undoable(tmp_path: Path) -> N
             return {kind["key"]: kind["rendered"] for kind in memory["kinds"]}["decisions"]
 
         first = await _memory(controller, beta)
+        unnegotiated = await update("legacy-add", first["digest"], {
+            "op": "add", "kind": "decisions", "content": "x",
+        }, legacy)
+        assert unnegotiated["error"]["data"] == {"code": "invalid_params"}, unnegotiated
+        assert (await _memory(controller, beta))["digest"] == first["digest"]
         added = await update("add", first["digest"], {"op": "add", "kind": "decisions", "content": "use serve adds"})
         assert "result" in added, added
         after_add = await _memory(controller, beta)

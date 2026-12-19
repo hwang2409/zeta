@@ -4030,10 +4030,12 @@ The result is `{revision, data: {format}}` (format 2 adds `version_id`).
 `-32602 invalid_params`; an add or update is undone like any format-2
 transaction. The result does not name the new entry; read it from
 `project_memory_log` with the returned `version_id` (`after_entries`).
-`add` and `update` are additive ops of `project_writes_v1` and need no new
-feature: only the client that sends one gets its result. A server that
-predates them returns `-32602 invalid_params` without `data.reason` and
-writes nothing. When
+`add` and `update` need the `project_memory_entry_ops_v1` feature (it requires
+`project_writes_v1`); a client sees in `hello` whether it can edit entries.
+Without the feature, and on a server that predates them, they return
+`-32602 invalid_params` without `data.reason` and write nothing. `update` on
+an automatic entry does not accept it: the entry stays pending, and a later
+automatic reconciliation can replace the edit. Send `accept` to keep it. When
 serve itself runs inside a Zeta tool subprocess
 (`ZETA_TOOL_SUBPROCESS` is set), every otherwise valid memory write returns
 this `operation_rejected`; start serve from a terminal. Content that holds a
@@ -5157,6 +5159,7 @@ negotiate a feature sees the behavior from before the feature existed.
 | `tool_timing_v1` | none | none | adds `started_at` to live `tool_start` and `started_at`/`ended_at` to `tool_result` on live `tool_end` and history rows (needs an advanced storage epoch) |
 | `telemetry_read_v1` | none | none | enables the read-only `telemetry_status`, `telemetry_sessions`, `telemetry_trace`, `telemetry_overview`, `telemetry_models`, `telemetry_tools`, `telemetry_errors`, `telemetry_series`, `telemetry_agent_tree`, and `telemetry_session_detail` methods |
 | `state_read_v1` | none | none | enables `state_catalog`, `state_projects`, `state_memory`, `state_memory_detail`, `state_inbox`, `state_inbox_detail`, `state_attention`, `state_sessions`, `state_session`, `state_agents`, `state_background_tasks`, `state_settings`, `state_accounts`, `state_storage`, and `state_retention` |
+| `project_memory_entry_ops_v1` | `project_writes_v1` | none | `project_memory_update` format 2 accepts `add` and `update`; without it they return `-32602` |
 | `home_settings_v1` | none | none | enables the [home settings](#home-settings-home_settings_v1-feature) resource family |
 | `agent_run_catalog_v1` | none | none | enables the [agent run catalog](#agent-run-catalog-agent_run_catalog_v1-feature) resource family |
 | `child_run_control_v1` | none | none | enables the [child run control](#child-run-control-child_run_control_v1-feature) resource family |
