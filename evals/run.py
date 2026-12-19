@@ -17,6 +17,11 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+try:
+    from ._headless import parse_jsonl
+except ImportError:
+    from _headless import parse_jsonl
+
 TASKS = Path(__file__).with_name("tasks.jsonl")
 
 
@@ -120,83 +125,14 @@ def run_task(
                 os.killpg(process.pid, signal.SIGKILL)
             stdout, stderr = process.communicate()
 
-        events = []
-        parse_error = None
-        saw_child_usage = False
-        lines = stdout.split("\n")
-        if lines[-1] == "":
-            lines.pop()
-        for line_number, line in enumerate(lines, start=1):
-            try:
-                event = json.loads(line)
-            except json.JSONDecodeError:
-                parse_error = f"agent emitted invalid JSONL line {line_number}"
-                break
-            if not isinstance(event, dict):
-                parse_error = f"agent emitted non-object JSONL line {line_number}"
-                break
-            if event.get("type") == "tool_call" and (
-                type(event.get("name")) is not str or not event["name"]
-                or ("agent_instance_id" in event and (
-                    type(event["agent_instance_id"]) is not str
-                    or not event["agent_instance_id"]
-                ))
-            ):
-                parse_error = f"agent emitted malformed tool_call JSONL line {line_number}"
-                break
-            if event.get("type") in ("usage", "child_usage") and type(event.get("usage")) is not dict:
-                parse_error = f"agent emitted malformed usage JSONL line {line_number}"
-                break
-            if event.get("type") == "child_usage":
-                if saw_child_usage:
-                    parse_error = f"agent emitted duplicate child_usage JSONL line {line_number}"
-                    break
-                saw_child_usage = True
-                by_model = event.get("by_model", {})
-                if type(by_model) is not dict or any(
-                    type(model) is not str or not model or type(counts) is not dict
-                    or any(type(value) is not int or value < 0 for value in counts.values())
-                    for model, counts in by_model.items()
-                ):
-                    parse_error = f"agent emitted malformed child_usage JSONL line {line_number}"
-                    break
-                if "by_model" in event and any(
-                    sum(counts.get(name, 0) for counts in by_model.values())
-                    != event["usage"].get(name, 0)
-                    for name in (
-                        "input_tokens", "output_tokens",
-                        "cache_read_input_tokens", "cache_creation_input_tokens",
-                    )
-                ):
-                    parse_error = f"agent emitted inconsistent child_usage JSONL line {line_number}"
-                    break
-            events.append(event)
-        usage: dict[str, int] = {}
-        child_usage: dict[str, int] = {}
-        child_usage_by_model: dict[str, dict[str, int]] = {}
-        for event in events:
-            if event.get("type") in ("usage", "child_usage"):
-                target = child_usage if event["type"] == "child_usage" else usage
-                for name, value in event["usage"].items():
-                    if type(value) is int and value >= 0:
-                        target[name] = target.get(name, 0) + value
-                if event["type"] == "child_usage":
-                    child_usage_by_model = event.get("by_model", {})
-        total_usage = usage.copy()
-        for name, value in child_usage.items():
-            total_usage[name] = total_usage.get(name, 0) + value
-        if "total_tokens" in total_usage:
-            total_usage["total_tokens"] += sum(
-                child_usage.get(name, 0) for name in (
-                    "input_tokens", "cache_read_input_tokens",
-                    "cache_creation_input_tokens", "output_tokens",
-                )
-            )
-        tool_calls_by_agent: dict[str, int] = {}
-        for event in events:
-            if event.get("type") == "tool_call":
-                agent = event.get("agent_instance_id", "root")
-                tool_calls_by_agent[agent] = tool_calls_by_agent.get(agent, 0) + 1
+        parsed = parse_jsonl(stdout)
+        events = parsed.events
+        parse_error = parsed.parse_error
+        usage = parsed.usage
+        child_usage = parsed.child_usage
+        child_usage_by_model = parsed.child_usage_by_model
+        total_usage = parsed.total_usage
+        tool_calls_by_agent = parsed.tool_calls_by_agent
         failures = [
             failure
             for check in task["checks"]
@@ -208,7 +144,7 @@ def run_task(
             run_error = parse_error
         elif process.returncode != 0:
             run_error = f"agent exited {process.returncode}"
-        elif not any(event.get("type") == "message" for event in events):
+        elif not parsed.has_message:
             run_error = "agent produced no final message"
         else:
             run_error = None
