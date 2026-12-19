@@ -122,7 +122,8 @@ final class MacPlatform: Platform {
         }
         guard done.wait(timeout: .now() + 15) == .success else { throw HelperFailure(.internal, "launch timed out") }
         if let failure { throw HelperFailure(.unsupported, "launch failed: \(failure.localizedDescription)") }
-        guard let launched, let info = appInfo(launched), info.bundleID == bundleID else {
+        guard let launched, let info = appInfo(launched),
+              HardDeny.normalizeBundleID(info.bundleID) == HardDeny.normalizeBundleID(bundleID) else {
             throw HelperFailure(.internal, "launch returned no app")
         }
         return info
