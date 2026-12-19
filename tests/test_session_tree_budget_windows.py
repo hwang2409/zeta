@@ -451,8 +451,10 @@ async def _window_drain_with_resident_races(tmp_path, races: int):
     loop._publish_background_event = loop.live.append
     loop._closed = False
     loop._create_task = asyncio.create_task
+    loop.clock = clock
     main = asyncio.get_running_loop()
     loop.raced = 0
+    loop.races = races
 
     def resident_append(done: threading.Event) -> None:
         try:
@@ -464,7 +466,7 @@ async def _window_drain_with_resident_races(tmp_path, races: int):
 
     def race() -> None:
         # Worker thread: the durable writer already compared its cursor.
-        if loop.raced < races:
+        if loop.raced < loop.races:
             done = threading.Event()
             main.call_soon_threadsafe(resident_append, done)
             assert done.wait(hang_guard())
@@ -532,6 +534,62 @@ async def test_failed_window_drain_schedules_its_own_redrain(tmp_path, caplog):
         assert not await owner._pending_window_events()
     finally:
         go.set()
+        redrain = getattr(loop, "_budget_window_redrain", None)
+        if redrain is not None and not redrain.done():
+            redrain.cancel()
+            await asyncio.wait_for(asyncio.gather(redrain, return_exceptions=True), hang_guard())
+        await asyncio.to_thread(store.close)
+
+
+@pytest.mark.platform
+@pytest.mark.asyncio
+async def test_redrain_delivers_event_whose_drain_failed_during_older_pass(tmp_path):
+    store, owner, loop = await _window_drain_with_resident_races(tmp_path, races=3)
+    delivering_first = asyncio.Event()
+    release_first = asyncio.Event()
+    delays = []
+    real_ack = owner._ack_window_event
+
+    async def wait(delay):
+        delays.append(delay)
+
+    # test-contract: seam drive the redrain backoff without wall-clock sleeps.
+    loop._budget_window_redrain_wait = wait
+    try:
+        pending = await owner._pending_window_events()
+        (first,) = pending
+
+        async def ack(event_id):
+            if event_id == first["event_id"]:
+                delivering_first.set()
+                await await_or_fail(release_first.wait(), what="release first redrain pass")
+            await real_ack(event_id)
+
+        # test-contract: seam pause the redrain while it is delivering the older snapshot.
+        owner._ack_window_event = ack
+        await await_or_fail(loop._drain_budget_window_events(pending), what="drain first window event")
+        await await_or_fail(delivering_first.wait(), what="redrain delivering older snapshot")
+        redrain = loop._budget_window_redrain
+        assert redrain is not None and not redrain.done()
+
+        loop.clock.now = _MIDNIGHT + _DAY
+        pending_after = await owner._pending_window_events()
+        first_again, second = pending_after
+        assert first_again == first
+        loop.races = 6
+        await await_or_fail(loop._drain_budget_window_events((second,)), what="drain second window event")
+        assert loop._budget_window_redrain is redrain and not redrain.done()
+
+        release_first.set()
+        # test-contract: durability a failed drain during an active redrain still delivers without another budget update.
+        await await_or_fail(redrain, what="same redrain delivers new event")
+        assert loop._budget_window_redrain is redrain
+        assert _window_rows(store) == [first, second]
+        assert [entry.data for entry in loop.live] == [first, second]
+        assert not await owner._pending_window_events()
+        assert delays == [1.0, 2.0] and loop.raced == 6
+    finally:
+        release_first.set()
         redrain = getattr(loop, "_budget_window_redrain", None)
         if redrain is not None and not redrain.done():
             redrain.cancel()

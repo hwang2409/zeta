@@ -126,12 +126,12 @@ class SessionStartupMixin:
             await self._budget_window_redrain_wait(_WINDOW_REDRAIN_DELAYS[min(attempt, len(_WINDOW_REDRAIN_DELAYS) - 1)])
             try:
                 pending = await owner._pending_window_events()
+                if not pending or (
+                    await self._deliver_budget_window_events(pending) and not await owner._pending_window_events()
+                ):
+                    return
             except BudgetError:
                 logger.warning("could not read session tree budget window outbox", exc_info=True)
-                continue
-            try:
-                if await self._deliver_budget_window_events(pending):
-                    return
             except ConversationDedupeConflict:
                 # A different row holds this event id; retrying cannot resolve it.
                 logger.warning("session tree budget window event conflicts with its stored row", exc_info=True)

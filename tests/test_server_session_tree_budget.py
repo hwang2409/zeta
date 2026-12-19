@@ -49,7 +49,7 @@ async def _hello(reader, writer, features):
 
 async def _root_settled(control) -> None:
     async with asyncio.timeout(hang_guard()):
-        while control.holds_work():
+        while control.holds_work() or control._background_wake_pending is not None:
             await asyncio.sleep(0)
 
 
