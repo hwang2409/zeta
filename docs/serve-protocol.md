@@ -1904,7 +1904,14 @@ requested method. Without feature negotiation the methods return `-32601`.
 | `state_attention` | `project_id?`, `status?`, `list?`, `limit?`, `cursor?` | Page of Attention | `created_ns`, `attention_id` |
 
 Ids are strings. Use `null` or omit a filter to include all values. Memory
-`kind` is `brief`, `decision`, `state`, `backlog`, `changelog`, or `legacy`; inbox
+`kind` is `brief`, `decision`, `state`, `backlog`, `changelog`, or `legacy`.
+Entries of a project with a non-default memory profile (for example
+`messaging`) report `legacy` unless the connection negotiated
+`memory_profile_kinds`; then they report their own kind (`commitments`,
+`people`, `preferences`, `routines`, or `threads`), and the `kind` filter
+accepts those values too. Without the feature such a filter is invalid. A
+whole-kind document written with a memory `set` reports `legacy` in every
+profile. Inbox
 `status` is `new`, `claimed`, or `done`; attention `status` is `open` or `done`.
 The page shape is `{items, next_cursor, as_of_ns}`. `limit` defaults to 50
 (range 1–200). Omit `cursor` or use `null` on the first page. Continue with
@@ -5159,6 +5166,7 @@ negotiate a feature sees the behavior from before the feature existed.
 | `tool_timing_v1` | none | none | adds `started_at` to live `tool_start` and `started_at`/`ended_at` to `tool_result` on live `tool_end` and history rows (needs an advanced storage epoch) |
 | `telemetry_read_v1` | none | none | enables the read-only `telemetry_status`, `telemetry_sessions`, `telemetry_trace`, `telemetry_overview`, `telemetry_models`, `telemetry_tools`, `telemetry_errors`, `telemetry_series`, `telemetry_agent_tree`, and `telemetry_session_detail` methods |
 | `state_read_v1` | none | none | enables `state_catalog`, `state_projects`, `state_memory`, `state_memory_detail`, `state_inbox`, `state_inbox_detail`, `state_attention`, `state_sessions`, `state_session`, `state_agents`, `state_background_tasks`, `state_settings`, `state_accounts`, `state_storage`, and `state_retention` |
+| `memory_profile_kinds` | `state_read_v1` | none | `state_memory` and `state_memory_detail` report the real kind of entries in projects with a non-default memory profile instead of `legacy`, and the `kind` filter accepts those kinds |
 | `project_memory_entry_ops_v1` | `project_writes_v1` | none | `project_memory_update` format 2 accepts `add` and `update`; without it they return `-32602` |
 | `home_settings_v1` | none | none | enables the [home settings](#home-settings-home_settings_v1-feature) resource family |
 | `agent_run_catalog_v1` | none | none | enables the [agent run catalog](#agent-run-catalog-agent_run_catalog_v1-feature) resource family |

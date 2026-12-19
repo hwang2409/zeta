@@ -28,6 +28,7 @@ def _project_state_handler(collection):
         try:
             return await client.connections.state_reader.project_state(
                 client.server.home, collection, params, lambda result: client.codec.response_fits(request_id, result),
+                profile_kinds="memory_profile_kinds" in client.features,
             )
         except InvalidParams:
             raise ProtocolError(ErrorDescriptor.INVALID_STATE_PARAMS, "invalid params") from None

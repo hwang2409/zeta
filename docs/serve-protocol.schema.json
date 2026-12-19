@@ -10521,6 +10521,12 @@
       "implies": [],
       "requires": []
     },
+    "memory_profile_kinds": {
+      "implies": [],
+      "requires": [
+        "state_read_v1"
+      ]
+    },
     "memory_updated": {
       "implies": [],
       "requires": []
@@ -16810,7 +16816,12 @@
                   "state",
                   "backlog",
                   "changelog",
-                  "legacy"
+                  "legacy",
+                  "commitments",
+                  "people",
+                  "preferences",
+                  "routines",
+                  "threads"
                 ]
               },
               {
