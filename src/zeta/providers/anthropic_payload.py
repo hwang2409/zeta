@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from typing import Any
+from typing import Any, Literal
 
 from ..media.image_policy import ANTHROPIC_IMAGE_POLICY
 from ..media.images import (
@@ -23,6 +23,7 @@ from ..protocol.types import (
     RedactedThinkingContent,
     TextContent,
     ThinkingContent,
+    ToolCall,
     ToolImageBlock,
     ToolResult,
     ToolSchema,
@@ -37,6 +38,68 @@ from .payload_common import (
 ANTHROPIC_MAX_BASE64_CHARACTERS = ANTHROPIC_IMAGE_POLICY.max_wire_size
 ANTHROPIC_MAX_IMAGE_DIMENSION = ANTHROPIC_IMAGE_POLICY.max_dimension
 _CACHEABLE_BLOCK_TYPES = {"text", "tool_use", "tool_result", "image"}
+
+COMPUTER_TOOLSET_TYPE = "computer_toolset_20260801"
+COMPUTER_LEGACY_TYPE = "computer_20251124"
+COMPUTER_LEGACY_BETA = "computer-use-2025-11-24"
+
+TOOLSET_MODELS: frozenset[str] = frozenset(
+    {
+        "claude-opus-5-5",
+        "claude-opus-5",
+        "claude-sonnet-5",
+        "claude-opus-4-8",
+        "claude-fable-5",
+    }
+)
+LEGACY_MODELS: frozenset[str] = frozenset(
+    {
+        "claude-sonnet-4-6",
+        "claude-opus-4-7",
+        "claude-opus-4-6",
+        "claude-opus-4-5",
+    }
+)
+COMPUTER_MEMBERS: tuple[str, ...] = (
+    "screenshot",
+    "zoom",
+    "left_click",
+    "right_click",
+    "middle_click",
+    "double_click",
+    "triple_click",
+    "left_click_drag",
+    "mouse_move",
+    "left_mouse_down",
+    "left_mouse_up",
+    "cursor_position",
+    "scroll",
+    "type",
+    "key",
+    "hold_key",
+    "wait",
+)
+
+
+def computer_wire(model: str) -> Literal["toolset", "legacy"] | None:
+    """Return the Anthropic computer wire shape for an exact model id, or None."""
+
+    if model in TOOLSET_MODELS:
+        return "toolset"
+    if model in LEGACY_MODELS:
+        return "legacy"
+    return None
+
+
+def request_betas(payload: Mapping[str, Any]) -> tuple[str, ...]:
+    """Return extra Anthropic beta flags required by the built request payload."""
+
+    tools = payload.get("tools")
+    if isinstance(tools, Sequence):
+        for tool in tools:
+            if isinstance(tool, Mapping) and tool.get("type") == COMPUTER_LEGACY_TYPE:
+                return (COMPUTER_LEGACY_BETA,)
+    return ()
 
 
 def _image_block_from_content(content: ImageContent) -> ToolImageBlock:
@@ -92,7 +155,33 @@ def _image_wire_block(
     )
 
 
-def _wire_content(blocks: Sequence[ContentBlock]) -> list[dict[str, Any]]:
+def _toolset_tool_use(call: ToolCall) -> dict[str, Any] | None:
+    if call.name != "computer":
+        return None
+    action = call.arguments.get("action")
+    if type(action) is not str or not action:
+        return None
+    raw_wire_input = call.arguments.get("wire_input")
+    wire_input = (
+        dict(raw_wire_input)
+        if isinstance(raw_wire_input, Mapping)
+        else {key: value for key, value in call.arguments.items() if key != "action"}
+    )
+    return {
+        "type": "tool_use",
+        "id": call.id,
+        "name": action,
+        "toolset_name": "computer",
+        "input": wire_input,
+    }
+
+
+def _wire_content(
+    blocks: Sequence[ContentBlock],
+    *,
+    computer_shape: Literal["toolset", "legacy", "plain"] = "plain",
+    toolset_call_ids: set[str] | None = None,
+) -> list[dict[str, Any]]:
     result: list[dict[str, Any]] = []
     for block in blocks:
         if isinstance(block, TextContent):
@@ -122,12 +211,21 @@ def _wire_content(blocks: Sequence[ContentBlock]) -> list[dict[str, Any]]:
         elif isinstance(block, RedactedThinkingContent):
             result.append({"type": "redacted_thinking", "data": block.data})
         elif isinstance(block, ToolUseContent):
+            call = block.tool_call
+            toolset_block = (
+                _toolset_tool_use(call) if computer_shape == "toolset" else None
+            )
+            if toolset_block is not None:
+                result.append(toolset_block)
+                if toolset_call_ids is not None:
+                    toolset_call_ids.add(call.id)
+                continue
             result.append(
                 {
                     "type": "tool_use",
-                    "id": block.tool_call.id,
-                    "name": block.tool_call.name,
-                    "input": block.tool_call.arguments,
+                    "id": call.id,
+                    "name": call.name,
+                    "input": call.arguments,
                 }
             )
         else:
@@ -186,6 +284,8 @@ def build_messages_payload(
     # The proxy already validates client history; it is not zeta session history.
     if normalize_history:
         messages = provider_messages(complete_tool_batches(messages))
+    tools, computer_shape = _wire_tools(tool_schemas, model=model)
+    toolset_call_ids: set[str] = set()
     system: list[dict[str, Any]] = []
     wire_messages: list[dict[str, Any]] = []
     system_at_head = True
@@ -220,17 +320,17 @@ def build_messages_payload(
         if message.role is MessageRole.TOOL_RESULT:
             if message.tool_result is None:
                 raise ValueError("tool result message is missing its result")
-            content = [
-                {
-                    "type": "tool_result",
-                    "tool_use_id": message.tool_result.tool_call_id,
-                    "content": _wire_tool_result_content(
-                        message.tool_result, preserve_text_blocks=not normalize_history,
-                    ),
-                    "is_error": message.tool_result.is_error,
-                }
-            ]
-            wire_messages.append({"role": "user", "content": content})
+            tool_result_block: dict[str, Any] = {
+                "type": "tool_result",
+                "tool_use_id": message.tool_result.tool_call_id,
+                "content": _wire_tool_result_content(
+                    message.tool_result, preserve_text_blocks=not normalize_history,
+                ),
+                "is_error": message.tool_result.is_error,
+            }
+            if message.tool_result.tool_call_id in toolset_call_ids:
+                tool_result_block["toolset_name"] = "computer"
+            wire_messages.append({"role": "user", "content": [tool_result_block]})
             previous_message_was_nudge = False
             continue
         role = "assistant" if message.role is MessageRole.ASSISTANT else "user"
@@ -239,7 +339,11 @@ def build_messages_payload(
             if message.role is MessageRole.USER
             else message.content
         )
-        content = _wire_content(blocks)
+        content = _wire_content(
+            blocks,
+            computer_shape=computer_shape,
+            toolset_call_ids=toolset_call_ids,
+        )
         message_was_appended = bool(content or role != "assistant" or not normalize_history)
         if message_was_appended:
             wire_messages.append({"role": role, "content": content})
@@ -251,7 +355,6 @@ def build_messages_payload(
 
     if system:
         system[-1]["cache_control"] = {"type": "ephemeral", "ttl": "1h"}
-    tools = [_wire_tool_schema(schema) for schema in tool_schemas]
     if tools:
         tools[-1]["cache_control"] = {"type": "ephemeral", "ttl": "1h"}
     payload: dict[str, Any] = {
@@ -318,6 +421,78 @@ def _validate_thinking_parameters(max_tokens: int, thinking_budget: int) -> None
         raise ValueError("max_tokens must exceed thinking_budget")
 
 
+def _allowed_computer_actions(schema: ToolSchema) -> set[str] | None:
+    parameters = schema.get("input_schema", schema.get("parameters"))
+    if not isinstance(parameters, Mapping):
+        return None
+    properties = parameters.get("properties")
+    if not isinstance(properties, Mapping):
+        return None
+    action_schema = properties.get("action")
+    if not isinstance(action_schema, Mapping):
+        return None
+    enum = action_schema.get("enum")
+    if isinstance(enum, list) and all(type(item) is str for item in enum):
+        return set(enum)
+    return None
+
+
+def _wire_computer_tool(
+    schema: ToolSchema,
+    marker: Mapping[str, Any],
+    *,
+    model: str,
+) -> tuple[dict[str, Any] | None, Literal["toolset", "legacy", "plain"]]:
+    wire = computer_wire(model)
+    if wire is None:
+        return None, "plain"
+    zoom_enabled = bool(marker.get("zoom", True))
+    if wire == "toolset":
+        entry: dict[str, Any] = {"type": COMPUTER_TOOLSET_TYPE}
+        allowed = _allowed_computer_actions(schema)
+        configs: dict[str, dict[str, Any]] = {}
+        for member in COMPUTER_MEMBERS:
+            if (allowed is not None and member not in allowed) or (
+                member == "zoom" and not zoom_enabled
+            ):
+                configs[member] = {"enabled": False}
+        if configs:
+            entry["configs"] = configs
+        return entry, "toolset"
+    return (
+        {
+            "type": COMPUTER_LEGACY_TYPE,
+            "name": "computer",
+            "display_width_px": int(marker["image_width"]),
+            "display_height_px": int(marker["image_height"]),
+            "enable_zoom": zoom_enabled,
+        },
+        "legacy",
+    )
+
+
+def _wire_tools(
+    tool_schemas: Sequence[ToolSchema],
+    *,
+    model: str,
+) -> tuple[list[dict[str, Any]], Literal["toolset", "legacy", "plain"]]:
+    computer_entry: dict[str, Any] | None = None
+    computer_shape: Literal["toolset", "legacy", "plain"] = "plain"
+    ordinary: list[dict[str, Any]] = []
+    for schema in tool_schemas:
+        marker = schema.get("client_tool")
+        if isinstance(marker, Mapping):
+            if marker.get("kind") == "computer":
+                computer_entry, computer_shape = _wire_computer_tool(
+                    schema, marker, model=model
+                )
+            continue
+        ordinary.append(_wire_tool_schema(schema))
+    if computer_entry is not None:
+        return [computer_entry, *ordinary], computer_shape
+    return ordinary, computer_shape
+
+
 def _wire_tool_schema(schema: ToolSchema) -> dict[str, Any]:
     name = schema.get("name")
     if type(name) is not str or not name:
@@ -327,7 +502,7 @@ def _wire_tool_schema(schema: ToolSchema) -> dict[str, Any]:
         input_schema = {
             key: value
             for key, value in schema.items()
-            if key not in {"name", "description", "cache_control"}
+            if key not in {"name", "description", "cache_control", "client_tool"}
         }
     result: dict[str, Any] = {"name": name, "input_schema": dict(input_schema)}
     description = schema.get("description")
@@ -339,5 +514,13 @@ def _wire_tool_schema(schema: ToolSchema) -> dict[str, Any]:
 __all__ = [
     "ANTHROPIC_MAX_BASE64_CHARACTERS",
     "ANTHROPIC_MAX_IMAGE_DIMENSION",
+    "COMPUTER_LEGACY_BETA",
+    "COMPUTER_LEGACY_TYPE",
+    "COMPUTER_MEMBERS",
+    "COMPUTER_TOOLSET_TYPE",
+    "LEGACY_MODELS",
+    "TOOLSET_MODELS",
     "build_messages_payload",
+    "computer_wire",
+    "request_betas",
 ]

@@ -633,6 +633,7 @@ def _create_app_with_root(
         tuple(loaded_settings.notices)
         + project_context.notices
         + project_registry_notice
+        + composition.notices
         + external_tools.notices
         + theme_notices
         + tuple(filter(None, (missing_runtime_notice(),)))

@@ -228,6 +228,8 @@ def model_context_window(model: str, base_url: str) -> int:
 def _tools(schemas: Sequence[ToolSchema]) -> list[dict[str, Any]]:
     tools = []
     for schema in schemas:
+        if "client_tool" in schema:
+            continue
         name = schema.get("name")
         if type(name) is not str or not name:
             raise OllamaError("tool schema name must be a nonempty string")

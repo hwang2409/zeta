@@ -2136,6 +2136,8 @@ def _tool_contract_events(name: str) -> tuple[StreamEvent, StreamEvent, StreamEv
             "description": f"{name} sample",
             # agent_status without a handle is the list view, which names no child.
             **({"handle": "sample"} if name == "agent_status" else {}),
+            # computer header renders its action and text/coordinate summary.
+            **({"action": "type", "text": "sample"} if name == "computer" else {}),
         },
     )
     start = StreamEvent(StreamEventType.TOOL_EXECUTION_START, tool_call=call)
@@ -2181,6 +2183,7 @@ async def test_every_session_mode_tool_renders_start_and_end(
 ) -> None:
     from zeta.agent.explicit_finish import register_handoff
     from zeta.tools.ask_parent import register_ask_parent
+    from zeta.tools.computer.executor import build_executor
     from zeta.tools.finish import register as register_finish
     from zeta.tools.relay import register_relay
     from zeta.tools.resolve_attention import register_fork
@@ -2196,6 +2199,7 @@ async def test_every_session_mode_tool_renders_start_and_end(
         tmp_path,
         session_store=stores[0],
         code_mode_enabled=True,
+        computer_executor=build_executor("fake"),
         skill_catalog=SkillCatalog.empty(),
         project_id="project-1",
         project_registry=SimpleNamespace(),
@@ -2290,7 +2294,14 @@ async def test_every_session_mode_tool_renders_start_and_end(
 async def test_tool_card_registry_only_names_real_or_supported_alias_tools(
     tmp_path: Path,
 ) -> None:
-    registry = ToolRegistry(tmp_path, skill_catalog=SkillCatalog.empty(), code_mode_enabled=True)
+    from zeta.tools.computer.executor import build_executor
+
+    registry = ToolRegistry(
+        tmp_path,
+        skill_catalog=SkillCatalog.empty(),
+        code_mode_enabled=True,
+        computer_executor=build_executor("fake"),
+    )
     try:
         assert set(TOOL_CARD_REGISTRY) <= registry.registered_names | {
             "exec",

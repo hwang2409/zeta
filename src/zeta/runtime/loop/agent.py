@@ -60,6 +60,7 @@ from ...core.tool_dispatch import (
     ToolBatchOutcome,
     dispatch_tool_calls,
     execute_owned_tool,
+    release_computer_input,
 )
 from ...mcp import MCPManagementService, MCPMount
 from ...memory.auto import AutoMemoryReconciler
@@ -733,6 +734,7 @@ class AgentLoop(
             try:
                 await batch.stop()
             finally:
+                await release_computer_input(self.tool_registry)
                 emit_end(batch.results[0])
             raise
         except Exception as exc:  # noqa: BLE001 - report execution failures

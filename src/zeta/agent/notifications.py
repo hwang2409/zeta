@@ -13,6 +13,7 @@ from typing import Any, Literal
 from ..core.abort import AbortSignal as ToolAbortSignal
 from ..core.store import ConversationStore
 from ..core.store._child_runs import run_row_identity
+from ..core.tool_dispatch import release_computer_input
 from ..protocol.types import (
     Message,
     MessageOrigin,
@@ -311,6 +312,7 @@ class AgentNotificationMixin:
         run_id = self.agent_instance_id
         outcome = "finished"
         failure: object | None = None
+        computer_released = False
 
         def settle(span: SpanHandle, span_outcome: str) -> None:
             span.set_outcome(span_outcome)
@@ -384,6 +386,8 @@ class AgentNotificationMixin:
                             failure = event.error
                             outcome = "turn_limit" if getattr(failure, "code", None) == "max_turns" else "failed"
                         elif event.type is StreamEventType.AGENT_END:
+                            await release_computer_input(self.tool_registry)
+                            computer_released = True
                             event = await self._complete_inbox_delivery(
                                 event, turn_id, outcome, receipt, defer_turn_end=inbox_delivery is not None,
                             )
@@ -393,6 +397,8 @@ class AgentNotificationMixin:
                         await stream.aclose()
                     except BaseException:  # noqa: BLE001, S110 - preserve turn cleanup
                         pass
+                    if not computer_released:
+                        await release_computer_input(self.tool_registry)
                     if self.child_turn_control is not None:
                         self.child_turn_control.abandon_completion()
                     self.store.retire_terminal_approval_executions()
