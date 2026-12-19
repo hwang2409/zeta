@@ -241,19 +241,24 @@ def _sender(runtime) -> tuple[str, str, Any]:
 
 
 async def project_inbox_send(client, request_id, params, controller):
-    from ...protocol import invalid_resource_params
+    from ...protocol import FeatureDescriptor, invalid_resource_params
 
     require_params(params, "project_id", "mutation")
     to_project = _project_id(params)
     mutation = params["mutation"]
-    require_params(mutation, "kind", "title", "body", "delivery_id", optional=("to_session",))
+    reply_to = FeatureDescriptor.INBOX_REPLY_TO_V1 in client.features
+    require_params(
+        mutation, "kind", "title", "body", "delivery_id",
+        optional=("to_session", "in_reply_to") if reply_to else ("to_session",),
+    )
     kind, delivery_id = mutation["kind"], mutation["delivery_id"]
-    to_session = mutation.get("to_session")
+    to_session, in_reply_to = mutation.get("to_session"), mutation.get("in_reply_to")
     if (
         kind not in KINDS
         or type(delivery_id) is not str
         or _DELIVERY_ID.fullmatch(delivery_id) is None
         or (to_session is not None and not is_message_id(to_session))
+        or (in_reply_to is not None and not is_message_id(in_reply_to))
     ):
         raise invalid_resource_params()
     title, body = _text(mutation["title"]), _text(mutation["body"], empty=True)
@@ -276,6 +281,7 @@ async def project_inbox_send(client, request_id, params, controller):
                 body=body,
                 message_id=message_id,
                 to_session=to_session,
+                in_reply_to=in_reply_to,
             )
         except InboxDeliveryPendingError:
             # Saved as a durable intent: the sender republishes it, so the client must not resend.

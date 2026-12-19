@@ -843,13 +843,13 @@ def test_quick_answer_delivers_to_asking_session_and_closes(tmp_path: Path) -> N
         record.id, "Use SQLite.", from_session=answerer.store.session_id
     )
     assert not outcome.already_resolved
-    assert outcome.message_id is not None
+    assert outcome.items[0].message_id is not None
 
     inbox = ProjectInbox(manager.project_registry, sessions_root=tmp_path / "sessions")
     new = inbox.new_ids(project.project_id, session_id=asker.store.session_id)
-    assert new == (outcome.message_id,)
+    assert new == (outcome.items[0].message_id,)
     message = inbox.claim(
-        project.project_id, outcome.message_id, asker.store.session_id
+        project.project_id, outcome.items[0].message_id, asker.store.session_id
     )
     assert "Use SQLite." in message["body"]
     assert AttentionStore(asker.store.session_dir, writer_epoch=5).get(record.id).status == "resolved"

@@ -986,7 +986,7 @@ def test_p06_6_attention_resolution_commits_message_and_record_or_neither(
         competed.result(10)
 
     final = store.get(attention_id)
-    delivered_message = outcome.message_id in _inbox_ids(manager, project.project_id)
+    delivered_message = outcome.items[0].message_id in _inbox_ids(manager, project.project_id)
     assert delivered_message == (
         final.status == "resolved" and final.decision == "popup answer"
     ), "attention resolution committed only one of message and record"
@@ -1086,13 +1086,13 @@ def test_p06_8_attention_resolution_process_progress(tmp_path: Path) -> None:
         retried = AttentionReplies(tmp_path, other_session).reply(
             other_attention, "opponent answer", other_session
         )
-        assert (retried.message_id in published) is (outcome[0] == "delivered"), (
+        assert (retried.items[0].message_id in published) is (outcome[0] == "delivered"), (
             "a refused attention resolution left its message behind"
         )
         # A refused send leaves its sealed journal; the retry's recovery
         # finishes it first, so the item is already resolved either way.
         assert [item.status for item in retried.items] == ["already-resolved"]
-        assert retried.message_id in _inbox_ids(manager, project.project_id)
+        assert retried.items[0].message_id in _inbox_ids(manager, project.project_id)
         assert AttentionStore(manager.sessions_dir / other_session, writer_epoch=5).get(
             other_attention
         ).decision == "opponent answer"

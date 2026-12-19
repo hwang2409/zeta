@@ -219,6 +219,10 @@ FEATURE_EFFECTS: dict[FeatureDescriptor, str] = {
     FeatureDescriptor.PROJECT_MEMORY_ENTRY_OPS_V1: (
         '`project_memory_update` format 2 accepts `add` and `update`; without it they return `-32602`'
     ),
+    FeatureDescriptor.INBOX_REPLY_TO_V1: (
+        '`project_inbox_send` accepts `mutation.in_reply_to`, the id of the attention item the message '
+        'answers; without it the field returns `-32602`'
+    ),
     FeatureDescriptor.HOME_SETTINGS_V1: 'enables the [home settings](#home-settings-home_settings_v1-feature) resource family',
     FeatureDescriptor.AGENT_RUN_CATALOG_V1: 'enables the [agent run catalog](#agent-run-catalog-agent_run_catalog_v1-feature) resource family',
     FeatureDescriptor.CHILD_RUN_CONTROL_V1: 'enables the [child run control](#child-run-control-child_run_control_v1-feature) resource family',

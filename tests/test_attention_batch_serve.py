@@ -208,7 +208,7 @@ async def test_serve_decisions_lists_broken_record_without_body(tmp_path: Path) 
 
 
 @pytest.mark.asyncio
-async def test_serve_decisions_batch_is_one_message_and_rejects_conflicts(
+async def test_serve_decisions_batch_is_one_message_per_item_and_rejects_conflicts(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     async def defer_inbox_activation(_loop):
@@ -263,8 +263,11 @@ async def test_serve_decisions_batch_is_one_message_and_rejects_conflicts(
         assert response["text"] == "replied to 3 attention item(s)"
         assert all(store.get(record.id).status == "resolved" for record in records)
         inbox = ProjectInbox(registry, sessions_root=tmp_path / "home" / "sessions")
-        new_ids = await asyncio.to_thread(inbox.new_ids, project_id, session_id=session_id)
-        assert len(new_ids) == 1
+        messages = (await asyncio.to_thread(inbox.list, project_id, session_id=session_id))["new"]
+        # One message per item: each names its own item and carries only its own section.
+        assert sorted(message["in_reply_to"] for message in messages) == sorted(record.id for record in records)
+        for message in messages:
+            assert [record.id for record in records if record.id in message["body"]] == [message["in_reply_to"]]
 
         broken_id = "e" * 32
         broken_path = opened.store.session_dir / "attention" / f"{broken_id}.json"

@@ -13,6 +13,7 @@ from tests.test_project_inbox import _projects
 from tests.test_server import _connect, _request
 from tests.test_server_projects import _hello, _server
 from zeta.agent.pending_delivery import DeliveryPublications
+from zeta.attention_records import AttentionStore
 from zeta.core.session import SessionManager
 from zeta.project_inbox import ProjectInbox
 from zeta.project_registry import ProjectRegistry
@@ -426,3 +427,66 @@ async def test_session_history_neutralizes_legacy_inbox_wake_text(tmp_path: Path
         assert row["notification"]["messages"] == [{"id": "m"}]
     finally:
         await close_serve(server, writer)
+
+
+@pytest.mark.asyncio
+async def test_inbox_send_in_reply_to_addresses_only_a_live_item_owner(tmp_path: Path) -> None:
+    home = tmp_path / ".zeta"
+
+    def create() -> tuple[SessionManager, object, object, list, dict]:
+        manager = SessionManager(home)
+        registry = manager.project_registry
+        sender = registry.create_project("alpha", "alpha work")
+        recipient = registry.create_project("beta", "beta work")
+        owners = [
+            manager.create(provider="codex", model="fake", cwd=home, project_id=recipient.project_id, auto_project=False)
+            for _ in range(3)
+        ]
+        items = {
+            label: AttentionStore(owner.store.session_dir, writer_epoch=5).request(
+                session_id=owner.store.session_id, project_id=recipient.project_id,
+                entry_id=None, entry_seq=None, title=f"{label} choice", why="pick one",
+            ).id
+            for label, owner in (("live", owners[0]), ("dead", owners[1]))
+        }
+        owners[1].store.close()  # the dead owner's lease is released; nobody holds it
+        return manager, sender, recipient, owners, items
+
+    manager, sender, recipient, owners, items = await asyncio.to_thread(create)
+    live, _dead, bystander = (owner.store.session_id for owner in owners)
+    items["unknown"] = "c" * 32
+    registry = manager.project_registry
+    metadata = SimpleNamespace(project_id=sender.project_id, session_id="b" * 32)
+    tui = SimpleNamespace(loop=SimpleNamespace(project_registry=registry, session_metadata=metadata))
+    serve = ServerSlashSession(SimpleNamespace(
+        manager=SimpleNamespace(project_registry=registry),
+        opened=SimpleNamespace(metadata=metadata),
+        loop=SimpleNamespace(project_registry=registry),
+    ))
+    inbox = ProjectInbox(registry, sessions_root=home / "sessions")
+    try:
+        for surface in ("tui", "serve"):
+            for label, attention_id in items.items():
+                args = f"send --in-reply-to {attention_id} {recipient.project_id} reply '{surface} {label}' -- yes"
+                result = await (
+                    SlashHandlerMixin.slash_inbox(tui, args) if surface == "tui" else serve.slash_inbox(args)
+                )
+                assert result.startswith("inbox message sent: "), result
+                message_id = result.removeprefix("inbox message sent: ")
+                stored = json.loads(
+                    (home / "projects" / recipient.project_id / "inbox" / "new" / f"{message_id}.json").read_text()
+                )
+                assert (stored["in_reply_to"], stored["origin"]) == (attention_id, "user"), (surface, label)
+                # Only a live owner is addressed; a dead or unknown owner's reply stays claimable by any session.
+                assert stored["to_session"] == (live if label == "live" else None), (surface, label)
+                woken = await asyncio.to_thread(inbox.new_ids, recipient.project_id, session_id=bystander)
+                assert (message_id in woken) is (label != "live"), (surface, label)
+        malformed = await SlashHandlerMixin.slash_inbox(
+            tui, f"send --in-reply-to nope {recipient.project_id} reply t -- yes"
+        )
+        assert malformed == "project inbox unavailable: invalid in_reply_to"
+    finally:
+        for owner in owners:
+            await asyncio.to_thread(owner.store.close)
+        registry._storage_lease.close()
+        manager._storage_lease.close()
