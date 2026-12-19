@@ -1408,10 +1408,7 @@ def _register_builtins(
             "decisions",
             _delegate("slash_decisions"),
             "read, reply, dismiss, or batch-reply to attention items; /decisions closed lists items a reply closed",
-            serve=ServeSlash(
-                mutates=_decisions_mutates,
-                runs_while_busy=lambda args: not _decisions_mutates(args),
-            ),
+            serve=ServeSlash(mutates=_decisions_mutates, runs_while_busy=lambda args: not _decisions_mutates(args)),
             reason=native,
         )
     )
