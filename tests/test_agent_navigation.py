@@ -173,6 +173,37 @@ def test_agent_metadata_cache_reads_only_changed_lifecycle(
     assert next(entry for entry in navigation.entries if entry.path == second).label == "second"
 
 
+def test_a_listed_child_takes_its_description_when_the_parent_marker_appears(
+    tmp_path: Path,
+) -> None:
+    # Child setup writes the child's own state before the parent's marker that names it.
+    root = ConversationStore(tmp_path / "sessions", session_id="root")
+    child = ConversationStore(root.session_dir / "agents", session_id="1")
+    child.mark_agent_parent("child-1", agent_type="general")
+    navigation = AgentNavigation(root)
+    try:
+        navigation._last_refresh_at = float("-inf")
+        assert navigation.refresh()
+        assert any("child 1 · general · running" in line for line in _list_lines(navigation))
+
+        root.register_agent_child(
+            ToolCall("child-1", "agent", {"prompt": "work"}),
+            child_session_path=str(child.session_dir),
+            description="quiet",
+            agent_type="general",
+        )
+        navigation._last_refresh_at = float("-inf")
+        navigation.refresh()
+
+        lines = _list_lines(navigation)
+        assert any("quiet · general · running" in line for line in lines), (
+            f"the parent marker's description did not replace the fallback label: {lines}"
+        )
+    finally:
+        child.close()
+        root.close()
+
+
 def test_agent_signature_avoids_per_child_stats_for_terminal_children(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
