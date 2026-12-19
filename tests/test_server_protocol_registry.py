@@ -568,6 +568,7 @@ def test_builtin_busy_policy_is_explicit_and_read_only() -> None:
     }
     assert safe == {
         "accounts",
+        "decisions",
         "help",
         "inbox",
         "memory",
@@ -585,6 +586,13 @@ def test_builtin_busy_policy_is_explicit_and_read_only() -> None:
     )
     assert registry.command_for("memory").serve.can_run_while_busy("")
     assert not registry.command_for("memory").serve.can_run_while_busy("undo")
+    assert registry.command_for("decisions").serve.can_run_while_busy("")
+    assert registry.command_for("decisions").serve.can_run_while_busy("action")
+    assert registry.command_for("decisions").serve.can_run_while_busy("fyi")
+    assert registry.command_for("decisions").serve.can_run_while_busy("closed")
+    assert not registry.command_for("decisions").serve.can_run_while_busy("dismiss x")
+    assert not registry.command_for("decisions").serve.can_run_while_busy("reply x ok")
+    assert not registry.command_for("decisions").serve.can_run_while_busy("batch []")
     assert not registry.command_for("relay-authority").serve.can_run_while_busy("off")
     assert not registry.command_for("plan").serve.can_run_while_busy("")
     assert not registry.command_for("plan").serve.can_run_while_busy("on")
