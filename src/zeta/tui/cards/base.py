@@ -16,7 +16,13 @@ from rich.syntax import Syntax
 from rich.table import Table
 from rich.text import Text
 
-from ...protocol.types import StreamEvent, ToolCall, ToolResult, flatten_tool_content
+from ...protocol.types import (
+    StreamEvent,
+    ToolCall,
+    ToolResult,
+    flatten_tool_content,
+    memory_exclusion_summary,
+)
 from .. import theme
 from ..hyperlinks import linkify
 from .shared import PARTIAL_ESC_RE, BoundedToolOutput, scan_tool_output
@@ -312,6 +318,7 @@ def tool_card(
         {},
     )
     marker: Text | None = None
+    exclusion_marker: Text | None = None
     if running:
         body: RenderableType | None = Text("running…", style=theme.DIM)
     else:
@@ -321,10 +328,34 @@ def tool_card(
             # dedicated status line, so surface the outcome in the header
             # instead of with a red frame.
             marker = failure_status(event.tool_result)
+            exclusion_marker = memory_exclusion_status(event.tool_result)
     header = tool_header(call)
     if marker is not None:
         header = header_with_status(header, marker)
+    if exclusion_marker is not None:
+        header = header_with_status(header, exclusion_marker)
     return tool_panel(call, body, header=header)
+
+
+def memory_exclusion_label(result: ToolResult) -> str | None:
+    """Return the narrow auto-memory exclusion suffix label for a completed tool result."""
+    summary = memory_exclusion_summary(
+        result.content_blocks,
+        has_structured_content=result.structured_content is not None,
+    )
+    if summary is None:
+        return None
+    count = summary["excluded_items"]
+    noun = "span" if count == 1 else "spans"
+    return f"auto-memory excluded: {count} {noun}"
+
+
+def memory_exclusion_status(result: ToolResult) -> Text | None:
+    """Return the dim header status marker for MCP auto-memory excluded spans."""
+    label = memory_exclusion_label(result)
+    if label is None:
+        return None
+    return Text(f"· {label}", style=theme.DIM)
 
 
 def error_kind(result: ToolResult) -> str | None:

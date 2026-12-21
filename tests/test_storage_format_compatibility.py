@@ -406,3 +406,133 @@ def test_p06_4_public_cutover_excludes_archived_writer(
     finally:
         registry._release_storage_lease()
     assert _manifest_epoch(home) == WRITER_EPOCH
+
+
+@pytest.mark.platform
+def test_epoch_21_mcp_memory_exclusion_round_trips_and_epoch_20_writer_refuses(
+    tmp_path: Path,
+) -> None:
+    from zeta.core.store import ConversationStore
+    from zeta.protocol.types import (
+        Message,
+        MessageRole,
+        TextContent,
+        ToolResult,
+    )
+    from zeta.storage_format import open_writer
+
+    home = tmp_path / "home"
+    home.mkdir(mode=0o700)
+    advance(home, expected_epoch=0, target_epoch=20)
+    assert _manifest_epoch(home) == 20
+
+    png_b64 = (
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNg+M8AAAAEAAEBouDEsAAAAABJRU5ErkJggg=="
+    )
+    meta = {"io.github.hwang2409.zeta/memory": "exclude"}
+    old_unmarked = Message(
+        MessageRole.TOOL_RESULT,
+        [TextContent("legacy unmarked")],
+        tool_result=ToolResult(
+            "call-old",
+            "legacy unmarked",
+            content_blocks=[
+                {
+                    "type": "text",
+                    "text": "legacy unmarked",
+                    "truncated": False,
+                    "full_size": 15,
+                }
+            ],
+        ),
+    )
+    # The repository fixture otherwise holds its own lease across the advance.
+    with (
+        open_writer(home) as lease,
+        ConversationStore(
+            home / "sessions", session_id="compat-e21", _storage_lease=lease
+        ) as store_20,
+    ):
+        store_20.append_message(old_unmarked)
+
+    # Advance home from epoch 20 to epoch 21: epoch-21 writer reads old unmarked rows
+    # and round-trips marked text/image/resource blocks across close/reopen.
+    advance(home, expected_epoch=20, target_epoch=21)
+    assert _manifest_epoch(home) == 21
+    assert WRITER_EPOCH == 21
+
+    marked_blocks = [
+        {
+            "type": "text",
+            "text": "marked-compat-text",
+            "truncated": False,
+            "full_size": 18,
+            "_meta": dict(meta),
+        },
+        {
+            "type": "image",
+            "data": png_b64,
+            "mimeType": "image/png",
+            "caption": "marked-compat-img",
+            "_meta": dict(meta),
+        },
+        {
+            "type": "resource",
+            "resource": {"uri": "file:///compat/res.txt", "text": "marked-compat-res"},
+            "_meta": dict(meta),
+        },
+    ]
+    with (
+        open_writer(home) as lease,
+        ConversationStore(
+            home / "sessions", session_id="compat-e21", _storage_lease=lease
+        ) as store_21,
+    ):
+        loaded = [
+            Message.from_dict(store_21.entry(ref).data["message"])
+            for ref in store_21.branch_refs()
+        ]
+        assert len(loaded) == 1
+        assert loaded[0].tool_result is not None
+        assert loaded[0].tool_result.content == "legacy unmarked"
+        assert loaded[0].tool_result.content_blocks is not None
+        assert "_meta" not in loaded[0].tool_result.content_blocks[0]
+
+        store_21.append_message(
+            Message(
+                MessageRole.TOOL_RESULT,
+                [TextContent("marked-compat-text")],
+                tool_result=ToolResult(
+                    "call-marked",
+                    "marked-compat-text",
+                    content_blocks=marked_blocks,
+                ),
+            )
+        )
+
+    with (
+        open_writer(home) as lease,
+        ConversationStore(
+            home / "sessions", session_id="compat-e21", _storage_lease=lease
+        ) as reopened,
+    ):
+        messages = [
+            Message.from_dict(reopened.entry(ref).data["message"])
+            for ref in reopened.branch_refs()
+        ]
+        assert len(messages) == 2
+        assert messages[0].tool_result is not None
+        assert messages[0].tool_result.content == "legacy unmarked"
+        assert messages[1].tool_result is not None
+        blocks = messages[1].tool_result.content_blocks
+        assert blocks is not None
+        assert [block["_meta"] for block in blocks] == [meta, meta, meta]
+        assert blocks[0]["text"] == "marked-compat-text"
+        assert blocks[1]["data"] == png_b64
+        assert blocks[2]["resource"]["text"] == "marked-compat-res"
+
+    # An epoch-20 writer refuses the epoch-21 home without mutating or dropping state.
+    before_refusal = _digest_tree(home)
+    with pytest.raises(StorageFormatError, match="newer than writer capability 20"):
+        open_writer(home, capability=20)
+    assert _digest_tree(home) == before_refusal

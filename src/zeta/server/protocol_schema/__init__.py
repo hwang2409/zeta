@@ -112,8 +112,8 @@ FEATURE_EFFECTS: dict[FeatureDescriptor, str] = {
     ),
     FeatureDescriptor.SESSION_HISTORY_FIDELITY: (
         'preserves bounded tool arguments and structured results in live tool events and `session_history`; '
-        'with `delivery_id`, adds dropped-steer `delivery_status` events; adds terminal steer history rows and '
-        'tool-result image metadata stubs'
+        'with `delivery_id`, adds dropped-steer `delivery_status` events; adds terminal steer history rows, '
+        'tool-result image metadata stubs, and bounded `memory_exclusion` summaries for MCP memory-excluded spans'
     ),
     FeatureDescriptor.SESSION_REPLAY_SEQ: (
         'enables the atomic `session_history_and_subscribe` join; its result includes `replay.stream_id` and '

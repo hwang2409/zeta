@@ -18,7 +18,13 @@ from ..core.session_tree_budget import (
     parse_crossing,
     parse_window_event,
 )
-from ..protocol.types import Message, StreamEvent, StreamEventType, without_tool_timing
+from ..protocol.types import (
+    Message,
+    StreamEvent,
+    StreamEventType,
+    memory_exclusion_summary,
+    without_tool_timing,
+)
 from .handlers.resources.account_list import FEATURE as ACCOUNT_FEATURE
 from .protocol import TOOL_OUTPUT_MAX_BYTES, EventDescriptor, bounded
 
@@ -379,9 +385,48 @@ def shape_history_rows(
     return shaped
 
 
+def project_tool_result_metadata_for_serve(
+    result: Mapping[str, object],
+    *,
+    include_memory_exclusion: bool,
+) -> dict[str, object]:
+    """Strip internal zeta block metadata and optionally attach the bounded exclusion summary.
+
+    Operates on one complete normalized tool-result mapping before live or history
+    wire transforms. Never mutates input, bounds content, projects structured_content,
+    creates image stubs or handles, or removes or reorders content blocks.
+    """
+    projected = dict(result)
+    raw_blocks = result.get("content_blocks")
+    summary = None
+    if isinstance(raw_blocks, list):
+        summary = memory_exclusion_summary(
+            raw_blocks,
+            has_structured_content=result.get("structured_content") is not None,
+        )
+        cleaned_blocks: list[object] = []
+        for block in raw_blocks:
+            if isinstance(block, Mapping):
+                cleaned_blocks.append(
+                    {key: value for key, value in block.items() if key != "_meta"}
+                )
+            else:
+                cleaned_blocks.append(block)
+        projected["content_blocks"] = cleaned_blocks
+    if include_memory_exclusion and summary is not None:
+        projected["memory_exclusion"] = summary
+    else:
+        projected.pop("memory_exclusion", None)
+    return projected
+
+
 def tool_end(event: StreamEvent, *, fidelity: bool = False) -> dict[str, object]:
     tool_call = _tool_call(event)
     result = event.tool_result.to_dict() if event.tool_result else None
+    if result is not None:
+        result = project_tool_result_metadata_for_serve(
+            result, include_memory_exclusion=fidelity
+        )
     if fidelity:
         tool_call = _project_tool_call(tool_call)
         if result is not None:

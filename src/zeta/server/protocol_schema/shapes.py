@@ -118,6 +118,24 @@ DEFS: dict[str, dict[str, object]] = {
         _object({"type": {"const": "redacted_thinking"}, "data": STRING}),
         _object({"type": {"const": "tool_use"}, "tool_call": _ref("ToolCall")}),
     ]},
+    "ToolMemoryExclusion": _object(
+        {
+            "excluded_items": {"type": "integer", "minimum": 1},
+            "types": {
+                **_object(
+                    optional={
+                        "text": {"type": "integer", "minimum": 1},
+                        "image": {"type": "integer", "minimum": 1},
+                        "resource": {"type": "integer", "minimum": 1},
+                    },
+                    closed=True,
+                ),
+                "minProperties": 1,
+            },
+            "structured_content_omitted": BOOLEAN,
+        },
+        closed=True,
+    ),
     "ToolResult": _object(
         {"tool_call_id": STRING, "content": STRING, "is_error": BOOLEAN},
         {
@@ -125,6 +143,8 @@ DEFS: dict[str, dict[str, object]] = {
             "content_blocks": {"type": "array"},
             "structured_content": True,
             "structured_content_truncated": _nullable(BOOLEAN),
+            # with session_history_fidelity: bounded summary when MCP excluded spans exist
+            "memory_exclusion": _ref("ToolMemoryExclusion"),
             # with tool_timing_v1: UTC ISO-8601 dispatch and result times, both or neither
             "started_at": STRING,
             "ended_at": STRING,

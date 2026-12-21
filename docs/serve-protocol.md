@@ -5084,6 +5084,27 @@ error code and message. Provider status and origin remain internal.
   and `data_omitted: true`. Optional fields are `caption`, `width`, `height`, and
   `size`; unknown image size is omitted.
 
+  MCP servers may mark individual `text`, `image`, or embedded `resource` tool-result
+  content items with the extension map
+  `"_meta": {"io.github.hwang2409.zeta/memory": "exclude"}` to exclude those items
+  from automatic project-memory reconciliation. Unknown `_meta` keys and other values
+  have no effect and are not persisted; a non-object `_meta` container makes the MCP
+  result malformed. Exclusion applies only to automatic-memory input: when any item in
+  a tool result is marked, automatic-memory request preparation removes each marked
+  item, rebuilds flattened content copies from only unmarked items, omits the entire
+  `structured_content` value (because MCP provides no item-to-structured-content
+  mapping), and attaches only a bounded non-reconstructable `memory_exclusion` receipt
+  (`excluded_items`, nonzero `types` counts from `text`/`image`/`resource`, and
+  `structured_content_omitted`). The marker does not suppress the current-turn model
+  payload, durable transcript storage, transcript search, telemetry, context replay, or
+  user-visible tool output; it is not a general retention or provider-disclosure
+  control. Over `zeta serve`, internal `_meta` is always stripped from projected
+  `content_blocks` on both live `tool_end` events and `session_history` rows. Clients
+  that negotiate `session_history_fidelity` receive the bounded
+  `tool_result.memory_exclusion` summary on live `tool_end` and `session_history` when
+  at least one item was marked; clients without `session_history_fidelity` receive
+  neither `_meta` nor `memory_exclusion`.
+
   The feature also adds terminal steer `delivery_status` rows as described
   above. Original dropped-steer text and durable served-turn reasons are
   deferred until the stored-format gate can register new row types. History
@@ -5424,7 +5445,7 @@ negotiate a feature sees the behavior from before the feature existed.
 | `session_history_backward` | none | none | enables newest-first `session_history` paging with `before`, `next_before`, and `history_validator` |
 | `session_host_commands` | none | none | allows controllers to bind validated session-scoped host commands on `new_session` and `resume` |
 | `session_mcp_bindings` | none | none | allows controllers to bind transient headers for trusted global MCP servers on `new_session` and `resume` |
-| `session_history_fidelity` | none | none | preserves bounded tool arguments and structured results in live tool events and `session_history`; with `delivery_id`, adds dropped-steer `delivery_status` events; adds terminal steer history rows and tool-result image metadata stubs |
+| `session_history_fidelity` | none | none | preserves bounded tool arguments and structured results in live tool events and `session_history`; with `delivery_id`, adds dropped-steer `delivery_status` events; adds terminal steer history rows, tool-result image metadata stubs, and bounded `memory_exclusion` summaries for MCP memory-excluded spans |
 | `session_replay_seq` | none | `session_history_backward`, `session_history_fidelity`, `user_message_event` | enables the atomic `session_history_and_subscribe` join; its result includes `replay.stream_id` and `replay.history_seq`, visible live events include `stream_id` and `seq`, an ended stream gets one `replay_stream_ended` event, and its implied features let a replay client receive the live `user_message` echo its history already includes |
 | `child_run_history` | none | none | enables read-only paging of a selected child run's backward transcript history |
 | `child_run_events` | `child_run_history`, `child_runs`, `session_replay_seq` | none | enables the atomic newest-page and live child lifecycle join |

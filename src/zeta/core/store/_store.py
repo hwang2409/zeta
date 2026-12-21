@@ -20,6 +20,7 @@ from ...protocol.types import (
     MessageRole,
     ToolResult,
     ToolUseContent,
+    memory_excluded,
     require_new_message_origin,
 )
 from ...storage_format import (
@@ -642,11 +643,24 @@ class ConversationStore(
                     if not feature_enabled(self._storage_lease.observed_epoch, StorageFeature.STAGED_NOTIFICATION_CONTEXT):
                         raise ValueError("notification context claim requires an advanced storage epoch")
                     NotificationContextRegistry(self).validate_staged(entry, payload)
-            return payload
         except (KeyError, TypeError, ValueError) as exc:
             raise ConversationIntegrityError(
                 f"invalid payload for conversation entry {entry.id}"
             ) from exc
+        if (
+            isinstance(payload, Message)
+            and payload.tool_result is not None
+            and payload.tool_result.content_blocks is not None
+            and any(memory_excluded(block) for block in payload.tool_result.content_blocks)
+            and not feature_enabled(
+                self._storage_lease.observed_epoch,
+                StorageFeature.MCP_MEMORY_EXCLUSION,
+            )
+        ):
+            raise StorageFormatError(
+                "MCP memory exclusion requires an advanced storage epoch"
+            )
+        return payload
 
     def _require_budget_window_epoch(self) -> None:
         if not feature_enabled(

@@ -44,6 +44,7 @@ from .cards.base import (
     MAX_TOOL_LINES,
     Fold,
     command,
+    memory_exclusion_label,
 )
 from .cards.base import (
     arguments as _arguments,
@@ -837,6 +838,9 @@ def fold_tool_result(
     if isinstance(card, Fold) or name in UNFOLDED_TOOLS or name in {"write", "edit"} or tool_stays_open(event):
         return card
     summary = tool_summary(event, scan)
+    exclusion = memory_exclusion_label(event.tool_result)
+    if exclusion is not None:
+        summary.append(f" · {exclusion}", style=theme.DIM)
     if duration is not None:
         # Same line, same wrapping as the summary, so the outcome text is never cut for the duration.
         summary.append(f" {duration}", style=theme.DIM)

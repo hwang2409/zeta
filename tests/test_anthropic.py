@@ -4463,6 +4463,46 @@ def test_anthropic_falls_back_for_images_over_many_image_limit() -> None:
     assert "limit is 3000x3000" in content
 
 
+def test_anthropic_current_turn_keeps_memory_excluded_content_without_meta() -> None:
+    meta = {"io.github.hwang2409.zeta/memory": "exclude"}
+    image_block = {**png_block(), "caption": "private-shot", "_meta": meta}
+    blocks = [
+        {
+            "type": "text",
+            "text": "MARKED_ANTHROPIC_TEXT",
+            "truncated": False,
+            "full_size": 21,
+            "_meta": meta,
+        },
+        image_block,
+        {
+            "type": "resource",
+            "resource": {"uri": "file:///marked/anthropic.txt", "text": "body"},
+            "_meta": meta,
+        },
+    ]
+    payload = build_messages_payload(
+        [
+            Message(
+                MessageRole.TOOL_RESULT,
+                tool_result=ToolResult("call-1", "stale", content_blocks=blocks),
+            )
+        ],
+        [],
+        model="claude-test",
+        max_tokens=4096,
+        thinking_budget=2048,
+    )
+
+    serialized = json.dumps(payload)
+    assert "MARKED_ANTHROPIC_TEXT" in serialized
+    assert "private-shot" in serialized
+    assert image_block["data"] in serialized
+    assert "file:///marked/anthropic.txt" in serialized
+    assert "io.github.hwang2409.zeta/memory" not in serialized
+    assert "_meta" not in serialized
+
+
 MAX_TOKENS_MID_WRITE = """event: message_start
 data: {"type":"message_start","message":{"id":"msg-limit","model":"claude-test","role":"assistant","usage":{"input_tokens":12}}}
 
