@@ -1876,6 +1876,43 @@
       ],
       "type": "object"
     },
+    "ToolMemoryExclusion": {
+      "additionalProperties": false,
+      "properties": {
+        "excluded_items": {
+          "minimum": 1,
+          "type": "integer"
+        },
+        "structured_content_omitted": {
+          "type": "boolean"
+        },
+        "types": {
+          "additionalProperties": false,
+          "minProperties": 1,
+          "properties": {
+            "image": {
+              "minimum": 1,
+              "type": "integer"
+            },
+            "resource": {
+              "minimum": 1,
+              "type": "integer"
+            },
+            "text": {
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          "type": "object"
+        }
+      },
+      "required": [
+        "excluded_items",
+        "structured_content_omitted",
+        "types"
+      ],
+      "type": "object"
+    },
     "ToolResult": {
       "properties": {
         "content": {
@@ -1892,6 +1929,9 @@
         },
         "is_error": {
           "type": "boolean"
+        },
+        "memory_exclusion": {
+          "$ref": "#/$defs/ToolMemoryExclusion"
         },
         "started_at": {
           "type": "string"

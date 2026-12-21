@@ -67,6 +67,7 @@ from zeta.protocol.types import (
     _validate_image_block,
     _validate_resource_block,
     _validate_text_block,
+    _validate_tool_content_meta,
 )
 from zeta.remote_sync.memory import (
     _valid_entry_sync_state,
@@ -1337,6 +1338,7 @@ def test_strict_production_validators_are_bound_to_registry(
                 "next_offset": 1,
                 "spill_path": "/x",
                 "annotations": {},
+                "_meta": {"io.github.hwang2409.zeta/memory": "exclude"},
             },
             frozenset({"type", "text", "truncated", "full_size"}),
         ),
@@ -1353,6 +1355,7 @@ def test_strict_production_validators_are_bound_to_registry(
                 "height": 1,
                 "size": 1,
                 "annotations": {},
+                "_meta": {"io.github.hwang2409.zeta/memory": "exclude"},
             },
             frozenset({"type", "data", "mimeType"}),
         ),
@@ -1363,6 +1366,7 @@ def test_strict_production_validators_are_bound_to_registry(
                 "type": "resource",
                 "resource": {"uri": "x", "text": "x"},
                 "annotations": {},
+                "_meta": {"io.github.hwang2409.zeta/memory": "exclude"},
             },
             frozenset({"type", "resource"}),
         ),
@@ -1379,6 +1383,12 @@ def test_strict_production_validators_are_bound_to_registry(
             lambda value: _validate_annotations("x", value),
             {"audience": ["user"], "priority": 1.0, "lastModified": timestamp},
             frozenset(),
+        ),
+        ShapeCase(
+            "tool_result_meta",
+            lambda value: _validate_tool_content_meta("x", value),
+            {"io.github.hwang2409.zeta/memory": "exclude"},
+            frozenset({"io.github.hwang2409.zeta/memory"}),
         ),
         ShapeCase(
             "attention_record",
@@ -1702,3 +1712,79 @@ def test_registry_delta_requires_epoch_and_names_the_fix() -> None:
         ValueError, match="bump the epoch in src/zeta/storage_format.py"
     ):
         compare_registry_dumps(predecessor, candidate)
+
+
+def test_tool_result_meta_registry_shape_is_closed_and_epoch_gated() -> None:
+    recognized = {"io.github.hwang2409.zeta/memory": "exclude"}
+    for name in ("tool_result_text", "tool_result_image", "tool_result_resource"):
+        assert "_meta" in ACCEPTED_KEY_SETS[name]
+    assert ACCEPTED_KEY_SETS["tool_result_meta"] == frozenset(
+        {"io.github.hwang2409.zeta/memory"}
+    )
+    assert storage_format.CLOSED_VARIANTS["tool_result_meta.memory"] == frozenset(
+        {"exclude"}
+    )
+
+    png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+    validators: tuple[tuple[str, Callable[[dict[str, object]], object], dict[str, object]], ...] = (
+        (
+            "text",
+            lambda value: _validate_text_block("x", value),
+            {"type": "text", "text": "x", "truncated": False, "full_size": 1},
+        ),
+        (
+            "image",
+            lambda value: _validate_image_block("x", value, complete_image=False),
+            {"type": "image", "data": png, "mimeType": "image/png"},
+        ),
+        (
+            "resource",
+            lambda value: _validate_resource_block("x", value),
+            {"type": "resource", "resource": {"uri": "file:///x", "text": "x"}},
+        ),
+    )
+    for label, validator, base in validators:
+        accepted = validator({**base, "_meta": dict(recognized)})
+        assert isinstance(accepted, dict) and accepted["_meta"] == recognized
+        for bad_meta in (
+            {},
+            {"other.server/flag": True},
+            {"io.github.hwang2409.zeta/memory": "keep"},
+            {**recognized, "extra": 1},
+            "exclude",
+            None,
+        ):
+            _assert_invalid(
+                validator,
+                {**base, "_meta": bad_meta},
+                f"{label} invalid _meta {bad_meta!r}",
+            )
+
+    current = storage_format.registry_dump()
+    pre_meta_keys = {
+        name: sorted(keys - {"_meta"})
+        if name in {"tool_result_text", "tool_result_image", "tool_result_resource"}
+        else sorted(keys)
+        for name, keys in ACCEPTED_KEY_SETS.items()
+        if name != "tool_result_meta"
+    }
+    pre_meta_variants = {
+        name: sorted(values, key=repr)
+        for name, values in storage_format.CLOSED_VARIANTS.items()
+        if name != "tool_result_meta.memory"
+    }
+    same_epoch_predecessor = {
+        **current,
+        "accepted_key_sets": pre_meta_keys,
+        "closed_variants": pre_meta_variants,
+    }
+    with pytest.raises(
+        ValueError, match="bump the epoch in src/zeta/storage_format.py"
+    ):
+        compare_registry_dumps(same_epoch_predecessor, current)
+    prior_epoch_predecessor = {
+        **same_epoch_predecessor,
+        "writer_epoch": 20,
+    }
+    assert current["writer_epoch"] == 21
+    compare_registry_dumps(prior_epoch_predecessor, current)

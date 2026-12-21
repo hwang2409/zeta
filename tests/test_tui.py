@@ -19972,3 +19972,118 @@ def test_orphaned_notice_label_renders(kind: str, payload: dict[str, object]) ->
 
     plain_unlabeled = _assert_readable_notification(payload)
     assert "orphaned from" not in plain_unlabeled
+
+
+@pytest.mark.platform
+def test_generic_mcp_card_and_checkpoint_replay_show_auto_memory_exclusion(
+    tmp_path: Path,
+) -> None:
+    meta = {"io.github.hwang2409.zeta/memory": "exclude"}
+    png_b64 = (
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNg+M8AAAAEAAEBouDEsAAAAABJRU5ErkJggg=="
+    )
+    call = ToolCall("mcp-excl-1", "vault__read_note", {"id": "n-1"})
+    blocks = [
+        {
+            "type": "text",
+            "text": "visible normal output",
+            "truncated": False,
+            "full_size": 21,
+            "_meta": dict(meta),
+        },
+        {
+            "type": "image",
+            "data": png_b64,
+            "mimeType": "image/png",
+            "caption": "private diagram",
+            "_meta": dict(meta),
+        },
+    ]
+    result = ToolResult(
+        call.id,
+        "visible normal output\n[image: image/png]",
+        content_blocks=blocks,
+        structured_content={"note": "visible normal output"},
+    )
+    event = StreamEvent(
+        StreamEventType.TOOL_EXECUTION_END, tool_call=call, tool_result=result
+    )
+
+    # Real live render_event path: both folded summary and expanded card show suffix & normal output.
+    rendered = render_event(event)
+    assert rendered is not None
+    assert "auto-memory excluded: 2 spans" in renderable_plain(rendered)
+    unfolded = renderable_plain(_unfolded(rendered))
+    assert "auto-memory excluded: 2 spans" in unfolded
+    assert "visible normal output" in unfolded
+
+    # Single span uses singular "1 span"; unmarked omits suffix; error card keeps both markers.
+    single = render_event(
+        StreamEvent(
+            StreamEventType.TOOL_EXECUTION_END,
+            tool_call=call,
+            tool_result=ToolResult(
+                call.id, "visible normal output", content_blocks=[blocks[0]], is_error=True
+            ),
+        )
+    )
+    assert single is not None
+    single_plain = renderable_plain(_unfolded(single))
+    assert "· error" in single_plain
+    assert "auto-memory excluded: 1 span" in single_plain
+    assert "visible normal output" in single_plain
+
+    unmarked = render_event(
+        StreamEvent(
+            StreamEventType.TOOL_EXECUTION_END,
+            tool_call=call,
+            tool_result=ToolResult(call.id, "plain output"),
+        )
+    )
+    assert unmarked is not None
+    assert "auto-memory excluded" not in renderable_plain(unmarked)
+    assert "auto-memory excluded" not in renderable_plain(_unfolded(unmarked))
+
+    # Real checkpoint replay path after store close/reopen.
+    store = ConversationStore(tmp_path / "sessions", session_id="tui-mcp-excl")
+    try:
+        store.append_message(
+            Message(MessageRole.ASSISTANT, [ToolUseContent(call)])
+        )
+        store.append_message(
+            Message(
+                MessageRole.TOOL_RESULT,
+                [TextContent(result.content)],
+                tool_result=result,
+            )
+        )
+    finally:
+        store.close()
+
+    reopened = ConversationStore(tmp_path / "sessions", session_id="tui-mcp-excl")
+    try:
+        replayed_units: list[object] = []
+        tool_calls: dict[str, ToolCall] = {}
+        for ref in reopened.branch_refs():
+            entry = reopened.entry(ref)
+            if entry.type != "message":
+                continue
+            render_replayed_message(
+                Message.from_dict(entry.data["message"]),
+                entry_id=entry.id,
+                presenter=SimpleNamespace(render_event=render_event),
+                print_user=lambda _msg: None,
+                print_unit=replayed_units.append,
+                tool_calls=tool_calls,
+                replay_tool_start=lambda _cid: False,
+                replay_tool_results=False,
+            )
+    finally:
+        reopened.close()
+
+    assert len(replayed_units) == 1
+    replayed_folded = renderable_plain(replayed_units[0])
+    replayed_open = renderable_plain(_unfolded(replayed_units[0]))
+    assert "auto-memory excluded: 2 spans" in replayed_folded
+    assert "auto-memory excluded: 2 spans" in replayed_open
+    assert "visible normal output" in replayed_open

@@ -1373,6 +1373,43 @@ def test_ollama_rejects_orphan_tool_result() -> None:
         )
 
 
+def test_ollama_current_turn_keeps_memory_excluded_content_without_meta() -> None:
+    from zeta.protocol.types import flatten_tool_content
+    from zeta.providers.ollama import _messages
+
+    meta = {"io.github.hwang2409.zeta/memory": "exclude"}
+    blocks = [
+        {
+            "type": "text",
+            "text": "MARKED_OLLAMA_TEXT",
+            "truncated": False,
+            "full_size": 18,
+            "_meta": meta,
+        },
+        {
+            "type": "resource",
+            "resource": {"uri": "file:///marked/ollama.txt", "text": "body"},
+            "_meta": meta,
+        },
+    ]
+    call = ToolCall("call-ollama-1", "srv__fetch", {})
+    result = ToolResult(
+        call.id, flatten_tool_content(blocks), content_blocks=blocks
+    )
+    payload_messages = _messages(
+        [
+            Message(MessageRole.ASSISTANT, [ToolUseContent(call)]),
+            Message(MessageRole.TOOL_RESULT, [], tool_result=result),
+        ]
+    )
+
+    serialized = json.dumps(payload_messages)
+    assert "MARKED_OLLAMA_TEXT" in serialized
+    assert "file:///marked/ollama.txt" in serialized
+    assert "io.github.hwang2409.zeta/memory" not in serialized
+    assert "_meta" not in serialized
+
+
 @pytest.mark.asyncio
 
 

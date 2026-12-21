@@ -62,6 +62,7 @@ class StorageFeature(StrEnum):
     TOOL_TIMING = "tool_timing"
     ATTENTION_MESSAGE_REPLY = "attention_message_reply"
     RELAY_ASSIGNMENT_SENDERS = "relay_assignment_senders"
+    MCP_MEMORY_EXCLUSION = "mcp_memory_exclusion"
     GOOGLE_ACCOUNT = "google_account"  # stored google entries stay readable; no writer
 
 
@@ -91,6 +92,7 @@ FEATURE_EPOCHS: Final[dict[StorageFeature, int]] = {
     StorageFeature.TOOL_TIMING: 18,
     StorageFeature.ATTENTION_MESSAGE_REPLY: 20,
     StorageFeature.RELAY_ASSIGNMENT_SENDERS: 21,
+    StorageFeature.MCP_MEMORY_EXCLUSION: 21,
     StorageFeature.DELIVERY_TOOL_POLICY_CHILD: 16,  # child resume lower bound and non-replayable approvals
     StorageFeature.CHILD_QUESTION_HOLD: 13,
     StorageFeature.PROVIDER_RECOVERY: 13,
@@ -313,11 +315,12 @@ ACCEPTED_KEY_SETS: Final[dict[str, frozenset[str]]] = {
     'client_delivery_queued_steer_acceptance_message': frozenset({'accepted_message', 'delivery_id', 'method', 'outcome', 'status', "delivery_tool_policy", "policy_request_digest"}),
     'client_delivery_delivered_transition': frozenset({'delivery_id', 'method', 'status'}),
     'client_delivery_dropped_transition': frozenset({'delivery_id', 'method', 'reason', 'status'}),
-    'tool_result_text': frozenset({'annotations', 'full_size', 'full_size_chars', 'next_offset', 'spill_path', 'text', 'truncated', 'type'}),
-    'tool_result_image': frozenset({'annotations', 'caption', 'data', 'height', 'mimeType', 'path', 'size', 'type', 'width'}),
-    'tool_result_resource': frozenset({'annotations', 'resource', 'type'}),
+    'tool_result_text': frozenset({'_meta', 'annotations', 'full_size', 'full_size_chars', 'next_offset', 'spill_path', 'text', 'truncated', 'type'}),
+    'tool_result_image': frozenset({'_meta', 'annotations', 'caption', 'data', 'height', 'mimeType', 'path', 'size', 'type', 'width'}),
+    'tool_result_resource': frozenset({'_meta', 'annotations', 'resource', 'type'}),
     'tool_result_resource_contents': frozenset({'blob', 'mimeType', 'text', 'uri'}),
     'tool_result_annotations': frozenset({'audience', 'lastModified', 'priority'}),
+    'tool_result_meta': frozenset({'io.github.hwang2409.zeta/memory'}),
     'attention_record': frozenset({'created_at', 'kind', 'decision', 'entry_id', 'entry_seq', 'fork_session_id', 'id', 'lane', 'options', 'project_id', 'recommendation', 'resolved_at', 'resolved_by', 'session_id', 'status', 'title', 'unverified_replies', 'why'}),
     'attention_resolved_by': frozenset({'from_project', 'from_session', 'message_id'}),
     'attention_unverified_reply': frozenset({'from_project', 'from_session', 'message_id', 'received_at', 'via'}),
@@ -462,6 +465,7 @@ CLOSED_VARIANTS: Final[dict[str, frozenset[object]]] = {
         {"not_required", "review_pending", "resumed"}
     ),
     "warning.transcript_recovery.kind": frozenset({"transcript_recovery"}),
+    "tool_result_meta.memory": frozenset({"exclude"}),
 }
 
 RECOVERY_STATE_MEMORY_PAIRS: Final[frozenset[tuple[str, str]]] = frozenset(

@@ -1059,3 +1059,301 @@ async def test_history_without_fidelity_keeps_legacy_empty_arguments(
         assert "arguments_truncated" not in rows[0]["content"][0]["tool_call"]
     finally:
         await close_serve(server, writer)
+
+
+_EXCLUDED_META = {"io.github.hwang2409.zeta/memory": "exclude"}
+_EXCLUDED_PNG = (
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNg+M8AAAAEAAEBouDEsAAAAABJRU5ErkJggg=="
+)
+
+
+def test_project_tool_result_metadata_for_serve_contract() -> None:
+    import copy
+
+    from zeta.server.event_contract import project_tool_result_metadata_for_serve
+
+    long_text = "x" * 10_000
+    original: dict[str, object] = {
+        "tool_call_id": "mcp-helper-1",
+        "content": long_text,
+        "is_error": False,
+        "content_blocks": [
+            {
+                "type": "text",
+                "text": "marked-before",
+                "truncated": False,
+                "full_size": 13,
+                "_meta": dict(_EXCLUDED_META),
+            },
+            {
+                "type": "image",
+                "data": _EXCLUDED_PNG,
+                "mimeType": "image/png",
+                "caption": "mid-img",
+            },
+            {
+                "type": "resource",
+                "resource": {"uri": "file:///after.txt", "text": "marked-after"},
+                "_meta": dict(_EXCLUDED_META),
+            },
+        ],
+        "structured_content": {"big": "y" * 10_000},
+    }
+    snapshot = copy.deepcopy(original)
+
+    with_summary = project_tool_result_metadata_for_serve(
+        original, include_memory_exclusion=True
+    )
+    # Input is never mutated.
+    assert original == snapshot
+    # Summary is derived before stripping _meta; blocks keep exact order/count and no _meta.
+    assert with_summary["memory_exclusion"] == {
+        "excluded_items": 2,
+        "types": {"text": 1, "resource": 1},
+        "structured_content_omitted": True,
+    }
+    projected_blocks = with_summary["content_blocks"]
+    assert isinstance(projected_blocks, list) and len(projected_blocks) == 3
+    assert [b["type"] for b in projected_blocks] == ["text", "image", "resource"]
+    assert all("_meta" not in b for b in projected_blocks)
+    # Helper does not bound content, project structured_content, or create image stubs/handles.
+    assert with_summary["content"] == long_text
+    assert with_summary["structured_content"] == {"big": "y" * 10_000}
+    assert projected_blocks[1]["data"] == _EXCLUDED_PNG
+    assert "data_omitted" not in projected_blocks[1]
+    assert "handle" not in projected_blocks[1]
+
+    without_summary = project_tool_result_metadata_for_serve(
+        original, include_memory_exclusion=False
+    )
+    assert original == snapshot
+    assert "memory_exclusion" not in without_summary
+    assert all("_meta" not in b for b in without_summary["content_blocks"])
+    assert without_summary["content_blocks"] == projected_blocks
+
+    # Unmarked result produces no summary even when include_memory_exclusion=True.
+    unmarked = copy.deepcopy(without_summary)
+    assert (
+        project_tool_result_metadata_for_serve(unmarked, include_memory_exclusion=True)
+        == unmarked
+    )
+
+
+@pytest.mark.asyncio
+async def test_serve_live_and_history_mcp_memory_exclusion_negotiation_and_handles(
+    tmp_path: Path,
+) -> None:
+    import base64
+    import json
+
+    from tests.support.serve_contract import check_schema
+
+    def make_blocks(*, marked: bool) -> list[dict[str, object]]:
+        meta_field = {"_meta": dict(_EXCLUDED_META)} if marked else {}
+        return [
+            {
+                "type": "text",
+                "text": "before-image-text",
+                "truncated": False,
+                "full_size": 17,
+                **meta_field,
+            },
+            {
+                "type": "image",
+                "data": _EXCLUDED_PNG,
+                "mimeType": "image/png",
+                "caption": "center-image",
+            },
+            {
+                "type": "text",
+                "text": "after-image-text",
+                "truncated": False,
+                "full_size": 16,
+                **meta_field,
+            },
+        ]
+
+    expected_summary = {
+        "excluded_items": 2,
+        "types": {"text": 2},
+        "structured_content_omitted": True,
+    }
+
+    async def run_live_and_history(
+        sub_dir: Path,
+        *,
+        marked: bool,
+        live_features: list[str],
+    ) -> tuple[dict[str, object], dict[str, object], dict[str, object], dict[str, object]]:
+        backend = FakeBackend(
+            [
+                ScriptedTurn(
+                    tool_calls=[ToolCall("mcp-call-1", "vault__fetch", {"id": "k1"})]
+                ),
+                ScriptedTurn([TextContent("done")]),
+            ]
+        )
+        server = ZetaServer(
+            provider="codex",
+            home=sub_dir,
+            socket_path=_socket_path(sub_dir),
+            backend_factory=lambda provider, model, home: (backend, model or "offline"),
+            approval_reconnect_grace=0,
+        )
+        await server.start()
+        reader, writer = await asyncio.open_unix_connection(str(server.socket_path))
+        try:
+            await request(
+                reader,
+                writer,
+                1,
+                "hello",
+                {"protocol_version": "1.2", "features": live_features},
+            )
+            session_id = (
+                await request(reader, writer, 2, "new_session", {"provider": "codex"})
+            )[-1]["result"]["session"]["session_id"]
+            registry = server.controllers.attached().runtime.loop.tool_registry
+            policy = registry.approval_policy
+            assert policy is not None
+            policy.default = ApprovalDecision.ALLOW
+            registry.register(
+                "vault__fetch",
+                lambda arguments: {
+                    "content": make_blocks(marked=marked),
+                    "isError": False,
+                    "structuredContent": {"k": "v"},
+                },
+            )
+
+            await request(reader, writer, 3, "send", {"text": "fetch"})
+            live_tool_end = await event(reader, "tool_end")
+            await event(reader, "agent_end")
+
+            # Query session_history with negotiated fidelity + content_read.
+            writer.close()
+            await writer.wait_closed()
+            reader, writer = await asyncio.open_unix_connection(str(server.socket_path))
+            await request(
+                reader,
+                writer,
+                10,
+                "hello",
+                {
+                    "protocol_version": "1.2",
+                    "features": ["session_history_fidelity", "content_read"],
+                },
+            )
+            fidelity_history = (
+                await request(
+                    reader, writer, 11, "session_history", {"session_id": session_id}
+                )
+            )[-1]["result"]
+
+            # Verify content_read handle resolves to original stored block index 1.
+            tool_row = next(
+                row for row in fidelity_history["messages"] if row.get("tool_result") is not None
+            )
+            img_stubs = tool_row["tool_result"]["content_blocks"]
+            assert len(img_stubs) == 1
+            handle = img_stubs[0]["handle"]
+            assert handle == f"r1.{tool_row['id']}.tc.1"
+            content_reply = (
+                await request(reader, writer, 12, "content_read", {"handle": handle})
+            )[-1]["result"]
+            assert base64.b64decode(content_reply["data"]) == base64.b64decode(_EXCLUDED_PNG)
+
+            # Query session_history as a legacy client (no fidelity feature).
+            writer.close()
+            await writer.wait_closed()
+            reader, writer = await asyncio.open_unix_connection(str(server.socket_path))
+            await request(
+                reader,
+                writer,
+                20,
+                "hello",
+                {"protocol_version": "1.2", "features": []},
+            )
+            legacy_history = (
+                await request(
+                    reader, writer, 21, "session_history", {"session_id": session_id}
+                )
+            )[-1]["result"]
+
+            return live_tool_end, fidelity_history, legacy_history, tool_row
+        finally:
+            await close_serve(server, writer)
+
+    # 1. Marked result: fidelity client gets summary; legacy client gets none; neither leaks _meta.
+    live_fid_marked, hist_fid_marked, hist_leg_marked, row_fid_marked = await run_live_and_history(
+        tmp_path / "marked-fid",
+        marked=True,
+        live_features=["session_history_fidelity"],
+    )
+    live_leg_marked, _, _, _ = await run_live_and_history(
+        tmp_path / "marked-leg",
+        marked=True,
+        live_features=[],
+    )
+
+    # Generated protocol schema accepts both negotiated live tool_end and session_history.
+    check_schema(live_fid_marked, "/events/tool_end/params")
+    check_schema(hist_fid_marked, "/methods/session_history/result")
+
+    for wire_payload in (live_fid_marked, live_leg_marked, hist_fid_marked, hist_leg_marked):
+        encoded = json.dumps(wire_payload)
+        assert "_meta" not in encoded
+        assert "io.github.hwang2409.zeta/memory" not in encoded
+
+    assert live_fid_marked["tool_result"]["memory_exclusion"] == expected_summary
+    assert row_fid_marked["tool_result"]["memory_exclusion"] == expected_summary
+    assert all("_meta" not in b for b in live_fid_marked["tool_result"]["content_blocks"])
+    assert all("_meta" not in b for b in live_leg_marked["tool_result"]["content_blocks"])
+    assert "memory_exclusion" not in live_leg_marked["tool_result"]
+
+    leg_tool_row_marked = next(
+        row for row in hist_leg_marked["messages"] if row.get("tool_result") is not None
+    )
+    assert "memory_exclusion" not in leg_tool_row_marked["tool_result"]
+    assert leg_tool_row_marked["tool_result"]["content_blocks"] == []
+
+    # 2. Unmarked baseline: legacy marked output matches unmarked legacy output (shape & content);
+    # unmarked fidelity and legacy outputs omit memory_exclusion and match cleanly.
+    live_fid_unmarked, _hist_fid_unmarked, hist_leg_unmarked, row_fid_unmarked = (
+        await run_live_and_history(
+            tmp_path / "unmarked-fid",
+            marked=False,
+            live_features=["session_history_fidelity"],
+        )
+    )
+    live_leg_unmarked, _, _, _ = await run_live_and_history(
+        tmp_path / "unmarked-leg",
+        marked=False,
+        live_features=[],
+    )
+
+    assert "memory_exclusion" not in live_fid_unmarked["tool_result"]
+    assert "memory_exclusion" not in row_fid_unmarked["tool_result"]
+    assert "memory_exclusion" not in live_leg_unmarked["tool_result"]
+    assert live_leg_marked["tool_result"] == live_leg_unmarked["tool_result"]
+
+    leg_tool_row_unmarked = next(
+        row for row in hist_leg_unmarked["messages"] if row.get("tool_result") is not None
+    )
+    assert leg_tool_row_marked["tool_result"] == leg_tool_row_unmarked["tool_result"]
+
+    # Fidelity marked vs unmarked history tool_result differs ONLY by memory_exclusion
+    # (and session-specific entry id in handle).
+    fid_tr_marked_no_summary = {
+        k: v for k, v in row_fid_marked["tool_result"].items() if k != "memory_exclusion"
+    }
+    fid_tr_marked_no_summary["content_blocks"] = [
+        {k: v for k, v in b.items() if k != "handle"}
+        for b in fid_tr_marked_no_summary["content_blocks"]
+    ]
+    fid_tr_unmarked_norm = dict(row_fid_unmarked["tool_result"])
+    fid_tr_unmarked_norm["content_blocks"] = [
+        {k: v for k, v in b.items() if k != "handle"}
+        for b in fid_tr_unmarked_norm["content_blocks"]
+    ]
+    assert fid_tr_marked_no_summary == fid_tr_unmarked_norm

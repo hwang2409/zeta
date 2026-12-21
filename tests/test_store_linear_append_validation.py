@@ -27,9 +27,11 @@ from zeta.protocol.types import (
     MessageRole,
     TextContent,
     ToolCall,
+    ToolResult,
     ToolUseContent,
     with_message_origin,
 )
+from zeta.storage_format import StorageFormatError, advance, open_writer
 
 
 def _user(text: str) -> Message:
@@ -595,3 +597,166 @@ def test_in_batch_id_collision_is_rejected_before_the_write(
         assert store.path.read_bytes() == before
     finally:
         store.close()
+
+
+@pytest.mark.platform
+def test_mcp_memory_exclusion_epoch_gate_in_single_and_batch_append(
+    tmp_path: Path,
+) -> None:
+    home = tmp_path / "home"
+    home.mkdir(mode=0o700)
+    advance(home, expected_epoch=0, target_epoch=20)
+    sessions_root = home / "sessions"
+    meta = {"io.github.hwang2409.zeta/memory": "exclude"}
+    png_b64 = (
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNg+M8AAAAEAAEBouDEsAAAAABJRU5ErkJggg=="
+    )
+
+    unmarked_single = Message(
+        MessageRole.TOOL_RESULT,
+        [TextContent("plain-single")],
+        tool_result=ToolResult(
+            "call-plain-1",
+            "plain-single",
+            content_blocks=[
+                {
+                    "type": "text",
+                    "text": "plain-single",
+                    "truncated": False,
+                    "full_size": 12,
+                }
+            ],
+        ),
+    )
+    unmarked_batch = Message(
+        MessageRole.TOOL_RESULT,
+        [TextContent("plain-batch")],
+        tool_result=ToolResult(
+            "call-plain-2",
+            "plain-batch",
+            content_blocks=[
+                {
+                    "type": "text",
+                    "text": "plain-batch",
+                    "truncated": False,
+                    "full_size": 11,
+                }
+            ],
+        ),
+    )
+    marked_single = Message(
+        MessageRole.TOOL_RESULT,
+        [TextContent("secret-single")],
+        tool_result=ToolResult(
+            "call-marked-1",
+            "secret-single",
+            content_blocks=[
+                {
+                    "type": "text",
+                    "text": "secret-single",
+                    "truncated": False,
+                    "full_size": 13,
+                    "_meta": dict(meta),
+                }
+            ],
+        ),
+    )
+    marked_batch = Message(
+        MessageRole.TOOL_RESULT,
+        [TextContent("secret-batch")],
+        tool_result=ToolResult(
+            "call-marked-2",
+            "secret-batch",
+            content_blocks=[
+                {
+                    "type": "image",
+                    "data": png_b64,
+                    "mimeType": "image/png",
+                    "caption": "secret-img",
+                    "_meta": dict(meta),
+                },
+                {
+                    "type": "resource",
+                    "resource": {"uri": "file:///secret/r.txt", "text": "secret-res"},
+                    "_meta": dict(meta),
+                },
+            ],
+        ),
+    )
+
+    # At observed epoch 20: unmarked appends pass; marked single and batch appends
+    # fail with StorageFormatError before any bytes or rows are published.
+    # Own the lease explicitly; the repository fixture otherwise keeps a writer
+    # open until test teardown even after the store closes.
+    with (
+        open_writer(home) as lease,
+        ConversationStore(
+            sessions_root, session_id="epoch-gate", _storage_lease=lease
+        ) as store_20,
+    ):
+        store_20.append_message(_user("start"))
+        store_20.append_message(unmarked_single)
+        store_20.append_many([("message", {"message": unmarked_batch.to_dict()})])
+        before_bytes = store_20.path.read_bytes()
+        before_refs = [ref.id for ref in store_20.branch_refs()]
+
+        with pytest.raises(
+            StorageFormatError,
+            match="MCP memory exclusion requires an advanced storage epoch",
+        ):
+            store_20.append_message(marked_single)
+        assert store_20.path.read_bytes() == before_bytes
+        assert [ref.id for ref in store_20.branch_refs()] == before_refs
+
+        with pytest.raises(
+            StorageFormatError,
+            match="MCP memory exclusion requires an advanced storage epoch",
+        ):
+            store_20.append_many(
+                [
+                    ("message", {"message": _assistant("paired").to_dict()}),
+                    ("message", {"message": marked_batch.to_dict()}),
+                ]
+            )
+        assert store_20.path.read_bytes() == before_bytes
+        assert [ref.id for ref in store_20.branch_refs()] == before_refs
+
+    # After advancing the observed home to epoch 21, both single and batch marked
+    # appends succeed and survive close/reopen intact.
+    advance(home, expected_epoch=20, target_epoch=21)
+    store_21 = ConversationStore(sessions_root, session_id="epoch-gate")
+    try:
+        store_21.append_message(marked_single)
+        store_21.append_many(
+            [
+                ("message", {"message": _assistant("paired").to_dict()}),
+                ("message", {"message": marked_batch.to_dict()}),
+            ]
+        )
+    finally:
+        store_21.close()
+
+    reopened = ConversationStore(sessions_root, session_id="epoch-gate")
+    try:
+        tool_results = [
+            Message.from_dict(reopened.entry(ref).data["message"]).tool_result
+            for ref in reopened.branch_refs()
+            if reopened.entry(ref).type == "message"
+        ]
+        results = [tr for tr in tool_results if tr is not None]
+        assert [tr.tool_call_id for tr in results] == [
+            "call-plain-1",
+            "call-plain-2",
+            "call-marked-1",
+            "call-marked-2",
+        ]
+        assert results[2].content_blocks is not None
+        assert results[2].content_blocks[0]["_meta"] == meta
+        assert results[2].content_blocks[0]["text"] == "secret-single"
+        assert results[3].content_blocks is not None
+        assert results[3].content_blocks[0]["_meta"] == meta
+        assert results[3].content_blocks[0]["data"] == png_b64
+        assert results[3].content_blocks[1]["_meta"] == meta
+        assert results[3].content_blocks[1]["resource"]["text"] == "secret-res"
+    finally:
+        reopened.close()

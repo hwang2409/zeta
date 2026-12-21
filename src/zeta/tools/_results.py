@@ -307,6 +307,8 @@ async def _normalize_result_async(
         normalized = text_block(shown, full_size=full_size)
         if "annotations" in block:
             normalized["annotations"] = block["annotations"]
+        if "_meta" in block:
+            normalized["_meta"] = dict(block["_meta"])
         normalized["truncated"] = block["truncated"] or shown != original
         if "full_size_chars" in block:
             normalized["full_size_chars"] = block["full_size_chars"]

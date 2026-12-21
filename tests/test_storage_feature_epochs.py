@@ -190,8 +190,9 @@ async def test_main_epoch_16_advances_all_final_shapes_to_17(tmp_path):
 
     predecessor, port = 16, 17
     # main's tool timing took port + 1; the telemetry port (port + 2) owns SESSION_INCARNATION only;
-    # attention message replies took port + 3.
-    assert storage_format.writer_epoch() >= port + 3
+    # attention message replies took port + 3; shared epoch 21 (port + 4) owns
+    # RELAY_ASSIGNMENT_SENDERS and MCP_MEMORY_EXCLUSION.
+    assert storage_format.writer_epoch() == port + 4
     feature = storage_format.StorageFeature
     shipped = {
         feature.SESSION_TREE_BUDGET,
@@ -208,10 +209,13 @@ async def test_main_epoch_16_advances_all_final_shapes_to_17(tmp_path):
         feature.IDEMPOTENT_NEW_SESSION,
         feature.SESSION_TREE_BUDGET_WINDOWS,
     }
-    assert {key: epoch for key, epoch in storage_format.FEATURE_EPOCHS.items() if port < epoch <= port + 3} == {
+    post_port = {key: epoch for key, epoch in storage_format.FEATURE_EPOCHS.items() if epoch > port}
+    assert post_port == {
         feature.TOOL_TIMING: port + 1,
         feature.SESSION_INCARNATION: port + 2,
         feature.ATTENTION_MESSAGE_REPLY: port + 3,
+        feature.RELAY_ASSIGNMENT_SENDERS: port + 4,
+        feature.MCP_MEMORY_EXCLUSION: port + 4,
     }
     limits, policy = BudgetLimits(5, 100, 5), BudgetWindowPolicy((70, 90))
     wire = {"session_tree_budget": asdict(limits), "session_tree_budget_window": policy.to_wire()}
@@ -384,3 +388,90 @@ def test_epoch20_writer_refuses_relay_assignment_sender_epoch(tmp_path):
         open_writer(tmp_path, capability=20),
     ):
         pytest.fail("epoch-20 writer opened an epoch-21 home")
+
+
+def test_mcp_memory_exclusion_is_fixed_at_shared_epoch_21() -> None:
+    path = Path(__file__).resolve().parents[1] / "src" / "zeta" / "storage_format.py"
+    tree = ast.parse(path.read_text(), filename=str(path))
+    feature_epochs = next(
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.AnnAssign)
+        and isinstance(node.target, ast.Name)
+        and node.target.id == "FEATURE_EPOCHS"
+    )
+    assert isinstance(feature_epochs.value, ast.Dict)
+    literal_epochs = {
+        ast.unparse(key): value.value
+        for key, value in zip(feature_epochs.value.keys, feature_epochs.value.values)
+        if isinstance(value, ast.Constant) and type(value.value) is int
+    }
+    assert literal_epochs["StorageFeature.RELAY_ASSIGNMENT_SENDERS"] == 21
+    assert literal_epochs["StorageFeature.MCP_MEMORY_EXCLUSION"] == 21
+    assert storage_format.FEATURE_EPOCHS[storage_format.StorageFeature.RELAY_ASSIGNMENT_SENDERS] == 21
+    assert storage_format.FEATURE_EPOCHS[storage_format.StorageFeature.MCP_MEMORY_EXCLUSION] == 21
+    assert storage_format.writer_epoch() == 21
+    assert not storage_format.feature_enabled(20, storage_format.StorageFeature.RELAY_ASSIGNMENT_SENDERS)
+    assert storage_format.feature_enabled(21, storage_format.StorageFeature.RELAY_ASSIGNMENT_SENDERS)
+    assert not storage_format.feature_enabled(20, storage_format.StorageFeature.MCP_MEMORY_EXCLUSION)
+    assert storage_format.feature_enabled(21, storage_format.StorageFeature.MCP_MEMORY_EXCLUSION)
+
+
+def test_epoch21_combined_home_persists_both_features_and_epoch20_reader_and_writer_refuse(tmp_path: Path) -> None:
+    from zeta.core.session import SessionManager
+    from zeta.protocol.types import Message, MessageRole, TextContent, ToolResult
+
+    advance(tmp_path, expected_epoch=0, target_epoch=20)
+    advance(tmp_path, expected_epoch=20, target_epoch=21)
+    registry = ProjectRegistry(tmp_path / "projects")
+    manager = SessionManager(tmp_path)
+    meta = {"io.github.hwang2409.zeta/memory": "exclude"}
+    try:
+        project = registry.create_project("combo", "epoch 21 combo", tmp_path).project_id
+        opened = manager.create(provider="codex", model="offline", cwd=tmp_path, project_id=project)
+        try:
+            sender = f"remote/{project}/peer"
+            assert manager.set_relay_assignment_senders(opened.metadata, [sender]) is None
+            opened.store.append_message(
+                Message(
+                    MessageRole.TOOL_RESULT,
+                    [TextContent("marked")],
+                    tool_result=ToolResult(
+                        "call-combo",
+                        "marked",
+                        content_blocks=[
+                            {
+                                "type": "text",
+                                "text": "marked",
+                                "truncated": False,
+                                "full_size": 6,
+                                "_meta": dict(meta),
+                            }
+                        ],
+                    ),
+                )
+            )
+            sid = opened.metadata.session_id
+        finally:
+            opened.store.close()
+        reloaded = manager.open(sid)
+        try:
+            assert reloaded.metadata.relay_assignment_senders == (sender,)
+            messages = [
+                Message.from_dict(reloaded.store.entry(ref).data["message"])
+                for ref in reloaded.store.branch_refs()
+            ]
+            assert len(messages) == 1
+            assert messages[0].tool_result is not None
+            assert messages[0].tool_result.content_blocks is not None
+            assert messages[0].tool_result.content_blocks[0]["_meta"] == meta
+        finally:
+            reloaded.store.close()
+    finally:
+        manager._storage_lease.close()
+        registry._storage_lease.close()
+
+    with pytest.raises(StorageFormatError, match="stored format 21 is newer than writer capability 20"):
+        storage_format.verify(tmp_path, capability=20)
+    with pytest.raises(StorageFormatError, match="stored format 21 is newer than writer capability 20"):
+        open_writer(tmp_path, capability=20)

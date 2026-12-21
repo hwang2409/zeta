@@ -12,6 +12,7 @@ from enum import StrEnum
 from typing import (
     TYPE_CHECKING,
     Any,
+    Final,
     Literal,
     NotRequired,
     Protocol,
@@ -33,7 +34,7 @@ from ..media.images import (
     image_signature_matches,
     image_validation_status,
 )
-from ..storage_format import reject_unknown_keys
+from ..storage_format import reject_unknown_keys, require_closed_variant
 
 
 class MessageRole(StrEnum):
@@ -211,6 +212,21 @@ RedactedThinkingBlock = RedactedThinkingContent
 ToolUseBlock = ToolUseContent
 
 
+MEMORY_EXCLUSION_META_KEY: Final = "io.github.hwang2409.zeta/memory"
+MEMORY_EXCLUSION_VALUE: Final = "exclude"
+
+ToolContentMeta = TypedDict(
+    "ToolContentMeta",
+    {"io.github.hwang2409.zeta/memory": Literal["exclude"]},
+)
+
+
+class ToolMemoryExclusionSummary(TypedDict):
+    excluded_items: int
+    types: dict[Literal["text", "image", "resource"], int]
+    structured_content_omitted: bool
+
+
 class ToolAnnotations(TypedDict, total=False):
     audience: list[Literal["user", "assistant"]]
     priority: float
@@ -228,6 +244,7 @@ class ToolTextBlock(TypedDict):
     next_offset: NotRequired[int]
     spill_path: NotRequired[str]
     annotations: NotRequired[ToolAnnotations]
+    _meta: NotRequired[ToolContentMeta]
 
 
 type StructuredContentValue = (
@@ -250,6 +267,7 @@ class ToolImageBlock(TypedDict):
     path: NotRequired[str]
     size: NotRequired[int]
     annotations: NotRequired[ToolAnnotations]
+    _meta: NotRequired[ToolContentMeta]
 
 
 class ToolTextResource(TypedDict):
@@ -268,12 +286,14 @@ class ToolTextResourceBlock(TypedDict):
     type: Literal["resource"]
     resource: ToolTextResource
     annotations: NotRequired[ToolAnnotations]
+    _meta: NotRequired[ToolContentMeta]
 
 
 class ToolBlobResourceBlock(TypedDict):
     type: Literal["resource"]
     resource: ToolBlobResource
     annotations: NotRequired[ToolAnnotations]
+    _meta: NotRequired[ToolContentMeta]
 
 
 ToolResourceBlock = ToolTextResourceBlock | ToolBlobResourceBlock
@@ -354,6 +374,8 @@ def _validate_text_block(prefix: str, block: dict[str, Any]) -> ToolTextBlock:
         normalized["spill_path"] = block["spill_path"]
     if "annotations" in block:
         normalized["annotations"] = _validate_annotations(prefix, block["annotations"])
+    if "_meta" in block:
+        normalized["_meta"] = _validate_tool_content_meta(prefix, block["_meta"])
     return normalized
 
 
@@ -408,6 +430,8 @@ def _validate_image_block(
         normalized_image["annotations"] = _validate_annotations(
             prefix, block["annotations"]
         )
+    if "_meta" in block:
+        normalized_image["_meta"] = _validate_tool_content_meta(prefix, block["_meta"])
     return normalized_image
 
 
@@ -456,6 +480,8 @@ def _validate_resource_block(prefix: str, block: dict[str, Any]) -> ToolResource
         normalized_block["annotations"] = _validate_annotations(
             prefix, block["annotations"]
         )
+    if "_meta" in block:
+        normalized_block["_meta"] = _validate_tool_content_meta(prefix, block["_meta"])
     return normalized_block
 
 
@@ -495,6 +521,72 @@ def _validate_annotations(prefix: str, value: object) -> ToolAnnotations:
             raise ValueError(f"{prefix}.annotations.lastModified must be a string")
         normalized["lastModified"] = last_modified
     return normalized
+
+
+def _validate_tool_content_meta(prefix: str, value: object) -> ToolContentMeta:
+    if type(value) is not dict:
+        raise ValueError(f"{prefix}._meta must be an object")
+    try:
+        reject_unknown_keys(value, "tool_result_meta")
+    except ValueError:
+        raise ValueError(f"{prefix}._meta has unsupported fields") from None
+    marker = value.get(MEMORY_EXCLUSION_META_KEY)
+    if type(marker) is not str:
+        raise ValueError(
+            f"{prefix}._meta.{MEMORY_EXCLUSION_META_KEY} must be {MEMORY_EXCLUSION_VALUE!r}"
+        )
+    try:
+        require_closed_variant("tool_result_meta.memory", marker)
+    except ValueError:
+        raise ValueError(
+            f"{prefix}._meta.{MEMORY_EXCLUSION_META_KEY} must be {MEMORY_EXCLUSION_VALUE!r}"
+        ) from None
+    return {MEMORY_EXCLUSION_META_KEY: MEMORY_EXCLUSION_VALUE}
+
+
+def memory_excluded(block: object) -> bool:
+    """Return whether a tool content block carries the recognized auto-memory exclusion marker."""
+    if not isinstance(block, Mapping):
+        return False
+    meta = block.get("_meta")
+    if not isinstance(meta, Mapping):
+        return False
+    marker = meta.get(MEMORY_EXCLUSION_META_KEY)
+    return type(marker) is str and marker == MEMORY_EXCLUSION_VALUE
+
+
+def memory_exclusion_summary(
+    blocks: Sequence[Mapping[str, Any]] | None,
+    *,
+    has_structured_content: bool = False,
+) -> ToolMemoryExclusionSummary | None:
+    """Return the bounded non-reconstructable summary for excluded spans, or None."""
+    if not blocks:
+        return None
+    counts: dict[Literal["text", "image", "resource"], int] = {}
+    excluded = 0
+    for block in blocks:
+        if not memory_excluded(block):
+            continue
+        excluded += 1
+        block_type = block.get("type")
+        if block_type == "text":
+            counts["text"] = counts.get("text", 0) + 1
+        elif block_type == "image":
+            counts["image"] = counts.get("image", 0) + 1
+        elif block_type == "resource":
+            counts["resource"] = counts.get("resource", 0) + 1
+    if excluded == 0:
+        return None
+    ordered_types: dict[Literal["text", "image", "resource"], int] = {}
+    for kind in ("text", "image", "resource"):
+        if kind in counts:
+            ordered_types[kind] = counts[kind]
+    return {
+        "excluded_items": excluded,
+        "types": ordered_types,
+        "structured_content_omitted": bool(has_structured_content),
+    }
 
 
 def flatten_tool_content(

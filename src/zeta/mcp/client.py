@@ -15,8 +15,11 @@ from typing import Protocol
 
 from ..core.abort import AbortSignal
 from ..protocol.types import (
+    MEMORY_EXCLUSION_META_KEY,
+    MEMORY_EXCLUSION_VALUE,
     StructuredToolResult,
     ToolContentBlock,
+    ToolContentMeta,
     _validate_json_value,
     validate_tool_content_block,
 )
@@ -312,6 +315,24 @@ def canceled_result() -> StructuredToolResult:
     return result
 
 
+def _normalize_mcp_item_meta(
+    index: int, item: Mapping[str, object]
+) -> ToolContentMeta | None:
+    if "_meta" not in item:
+        return None
+    raw_meta = item["_meta"]
+    if type(raw_meta) is not dict:
+        raise MCPProtocolError(f"invalid MCP content[{index}]._meta: must be an object")
+    if any(type(key) is not str for key in raw_meta):
+        raise MCPProtocolError(
+            f"invalid MCP content[{index}]._meta: keys must be strings"
+        )
+    marker = raw_meta.get(MEMORY_EXCLUSION_META_KEY)
+    if type(marker) is str and marker == MEMORY_EXCLUSION_VALUE:
+        return {MEMORY_EXCLUSION_META_KEY: MEMORY_EXCLUSION_VALUE}
+    return None
+
+
 def translate_call_result(value: object) -> StructuredToolResult:
     if type(value) is not dict:
         raise MCPProtocolError("MCP response result must be an object")
@@ -322,21 +343,26 @@ def translate_call_result(value: object) -> StructuredToolResult:
     for index, item in enumerate(content_value):
         if type(item) is not dict:
             raise MCPProtocolError(f"MCP content[{index}] must be an object")
+        meta = _normalize_mcp_item_meta(index, item)
         if item.get("type") == "text":
             if type(item.get("text")) is not str:
                 raise MCPProtocolError(
                     f"invalid MCP content[{index}].text: must be a string"
                 )
-            blocks.append(text_block(item["text"]))
+            block = text_block(item["text"])
+            if meta is not None:
+                block["_meta"] = meta
+            blocks.append(block)
             continue
+        prepared = item
+        if "_meta" in item:
+            prepared = {key: val for key, val in item.items() if key != "_meta"}
+            if meta is not None:
+                prepared["_meta"] = meta
         try:
-            block = validate_tool_content_block(index, item)
+            blocks.append(validate_tool_content_block(index, prepared))
         except ValueError as exc:
             raise MCPProtocolError(f"invalid MCP content[{index}]: {exc}") from exc
-        if block["type"] == "text":
-            blocks.append(text_block(block["text"]))
-        else:
-            blocks.append(block)
     is_error = value.get("isError", False)
     if type(is_error) is not bool:
         raise MCPProtocolError("MCP tool result isError must be a boolean")
