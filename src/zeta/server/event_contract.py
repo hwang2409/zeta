@@ -417,6 +417,7 @@ def project_tool_result_metadata_for_serve(
         projected["memory_exclusion"] = summary
     else:
         projected.pop("memory_exclusion", None)
+    projected.pop("visible_response", None)
     return projected
 
 
@@ -440,6 +441,13 @@ def tool_end(event: StreamEvent, *, fidelity: bool = False) -> dict[str, object]
                         structured, wire_truncated=wire_truncated
                     )
                 )
+            if (
+                event.tool_result is not None
+                and event.tool_result.visible_response
+                and not event.tool_result.is_error
+                and not event.tool_result.is_canceled
+            ):
+                projected["visible_response"] = True
             result = projected
     return {
         "tool_call": tool_call,

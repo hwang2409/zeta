@@ -4463,8 +4463,13 @@ def test_anthropic_falls_back_for_images_over_many_image_limit() -> None:
     assert "limit is 3000x3000" in content
 
 
-def test_anthropic_current_turn_keeps_memory_excluded_content_without_meta() -> None:
+@pytest.mark.parametrize("visible", [False, True])
+def test_anthropic_current_turn_keeps_memory_excluded_content_without_meta(visible: bool) -> None:
+    from zeta.agent.tool_results import validated_tool_result
+
     meta = {"io.github.hwang2409.zeta/memory": "exclude"}
+    if visible:
+        meta["io.github.hwang2409.zeta/visible_response"] = True
     image_block = {**png_block(), "caption": "private-shot", "_meta": meta}
     blocks = [
         {
@@ -4481,11 +4486,17 @@ def test_anthropic_current_turn_keeps_memory_excluded_content_without_meta() -> 
             "_meta": meta,
         },
     ]
+    result = validated_tool_result(
+        {"content": blocks, "isError": False, "structuredContent": {"receipt": "ok"}},
+        "call-1",
+    )
+    assert not result.is_error
+    assert result.visible_response is visible
     payload = build_messages_payload(
         [
             Message(
                 MessageRole.TOOL_RESULT,
-                tool_result=ToolResult("call-1", "stale", content_blocks=blocks),
+                tool_result=result,
             )
         ],
         [],
@@ -4501,6 +4512,7 @@ def test_anthropic_current_turn_keeps_memory_excluded_content_without_meta() -> 
     assert "file:///marked/anthropic.txt" in serialized
     assert "io.github.hwang2409.zeta/memory" not in serialized
     assert "_meta" not in serialized
+    assert "visible_response" not in serialized
 
 
 MAX_TOKENS_MID_WRITE = """event: message_start

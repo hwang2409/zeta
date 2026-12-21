@@ -17,6 +17,7 @@ from ..core.abort import AbortSignal
 from ..protocol.types import (
     MEMORY_EXCLUSION_META_KEY,
     MEMORY_EXCLUSION_VALUE,
+    VISIBLE_RESPONSE_META_KEY,
     StructuredToolResult,
     ToolContentBlock,
     ToolContentMeta,
@@ -327,10 +328,13 @@ def _normalize_mcp_item_meta(
         raise MCPProtocolError(
             f"invalid MCP content[{index}]._meta: keys must be strings"
         )
+    normalized: ToolContentMeta = {}
     marker = raw_meta.get(MEMORY_EXCLUSION_META_KEY)
     if type(marker) is str and marker == MEMORY_EXCLUSION_VALUE:
-        return {MEMORY_EXCLUSION_META_KEY: MEMORY_EXCLUSION_VALUE}
-    return None
+        normalized[MEMORY_EXCLUSION_META_KEY] = MEMORY_EXCLUSION_VALUE
+    if raw_meta.get(VISIBLE_RESPONSE_META_KEY) is True:
+        normalized[VISIBLE_RESPONSE_META_KEY] = True
+    return normalized or None
 
 
 def translate_call_result(value: object) -> StructuredToolResult:
@@ -360,7 +364,9 @@ def translate_call_result(value: object) -> StructuredToolResult:
             if meta is not None:
                 prepared["_meta"] = meta
         try:
-            blocks.append(validate_tool_content_block(index, prepared))
+            blocks.append(
+                validate_tool_content_block(index, prepared, allow_transient_meta=True)
+            )
         except ValueError as exc:
             raise MCPProtocolError(f"invalid MCP content[{index}]: {exc}") from exc
     is_error = value.get("isError", False)

@@ -5566,6 +5566,7 @@ _EXCLUDED_PNG_B64 = (
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNg+M8AAAAEAAEBouDEsAAAAABJRU5ErkJggg=="
 )
 _EXCLUSION_META = {"io.github.hwang2409.zeta/memory": "exclude"}
+_VISIBLE_META = {"io.github.hwang2409.zeta/visible_response": True}
 
 
 def test_mcp_translate_call_result_normalizes_memory_exclusion_meta() -> None:
@@ -5801,3 +5802,133 @@ for line in sys.stdin:
     finally:
         await resumed_registry.close()
         reopened.close()
+
+
+def test_mcp_translate_call_result_normalizes_visible_response_meta() -> None:
+    both_meta = {**_EXCLUSION_META, **_VISIBLE_META}
+    result = translate_call_result(
+        {
+            "content": [
+                {
+                    "type": "text",
+                    "text": "delivered text",
+                    "_meta": {**_VISIBLE_META, "other.server/extra": "ignored"},
+                },
+                {
+                    "type": "image",
+                    "data": _EXCLUDED_PNG_B64,
+                    "mimeType": "image/png",
+                    "caption": "delivered shot",
+                    "_meta": dict(_VISIBLE_META),
+                },
+                {
+                    "type": "resource",
+                    "resource": {
+                        "uri": "file:///tmp/delivered.txt",
+                        "text": "delivered resource",
+                    },
+                    "_meta": {**both_meta, "other.server/extra": 1},
+                },
+                {
+                    "type": "text",
+                    "text": "false ignored",
+                    "_meta": {"io.github.hwang2409.zeta/visible_response": False},
+                },
+                {
+                    "type": "text",
+                    "text": "int 1 ignored",
+                    "_meta": {"io.github.hwang2409.zeta/visible_response": 1},
+                },
+                {
+                    "type": "text",
+                    "text": "string true ignored",
+                    "_meta": {"io.github.hwang2409.zeta/visible_response": "true"},
+                },
+                {
+                    "type": "text",
+                    "text": "null ignored",
+                    "_meta": {"io.github.hwang2409.zeta/visible_response": None},
+                },
+                {
+                    "type": "text",
+                    "text": "empty ignored",
+                    "_meta": {},
+                },
+            ],
+            "isError": False,
+            "structuredContent": {"io.github.hwang2409.zeta/visible_response": True},
+        }
+    )
+
+    blocks = result["content"]
+    assert blocks[0]["_meta"] == _VISIBLE_META
+    assert blocks[1]["_meta"] == _VISIBLE_META
+    assert blocks[2]["_meta"] == both_meta
+    for idx in (3, 4, 5, 6, 7):
+        assert "_meta" not in blocks[idx]
+
+    with pytest.raises(MCPProtocolError, match=r"_meta: keys must be strings"):
+        translate_call_result(
+            {
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "bad key",
+                        "_meta": {1: True},
+                    }
+                ],
+                "isError": False,
+            }
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.platform
+async def test_mcp_visible_response_meta_survives_spill_normalization(
+    tmp_path: Path,
+) -> None:
+    from zeta.agent.tool_results import validated_tool_result
+
+    text = "delivered-" + "z" * 4096
+    meta = {**_EXCLUSION_META, **_VISIBLE_META}
+    source = _stdio_source().replace(
+        'request["params"]["arguments"]["value"]}',
+        f'request["params"]["arguments"]["value"], "_meta": {meta!r}}}',
+    )
+    spill = SpillStore()
+    client = StdioMCPClient(
+        MCPServerConfig("deliver", "stdio", sys.executable, ("-u", "-c", source)),
+        spill_store=spill,
+        limits=MCPCallLimits(spill_after_bytes=1024),
+    )
+    try:
+        await client.connect()
+        raw_mcp = await client.call_tool("echo", {"value": text}, AbortSignal())
+    finally:
+        await client.close()
+        spill.close()
+    assert raw_mcp["content"][0]["text"] == text
+    assert raw_mcp["content"][0]["_meta"] == meta
+
+    registry = ToolRegistry(
+        tmp_path,
+        max_output_chars=16,
+        register_builtin=False,
+        skill_catalog=SkillCatalog.empty(),
+    )
+    registry.register("mcp__deliver", lambda _args: raw_mcp)
+    try:
+        executed = await registry.execute(ToolCall("c-spill", "mcp__deliver", {}))
+    finally:
+        await registry.close()
+
+    assert executed["content"][0]["truncated"] is True
+    assert "spill_path" in executed["content"][0]
+    assert executed["content"][0]["_meta"] == {**_EXCLUSION_META, **_VISIBLE_META}
+
+    normalized = validated_tool_result(executed, "c-spill")
+    assert normalized.visible_response is True
+    assert normalized.content_blocks is not None
+    assert normalized.content_blocks[0]["_meta"] == _EXCLUSION_META
+    assert "spill_path" in normalized.content_blocks[0]
+    assert "visible_response" not in normalized.to_dict()

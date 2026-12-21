@@ -152,6 +152,8 @@ DEFS: dict[str, dict[str, object]] = {
             "structured_content_truncated": _nullable(BOOLEAN),
             # with session_history_fidelity: bounded summary when MCP excluded spans exist
             "memory_exclusion": _ref("ToolMemoryExclusion"),
+            # with session_history_fidelity: live-only receipt when a successful MCP result marked visible_response
+            "visible_response": {"const": True},
             # with tool_timing_v1: UTC ISO-8601 dispatch and result times, both or neither
             "started_at": STRING,
             "ended_at": STRING,
