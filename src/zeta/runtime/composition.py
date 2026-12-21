@@ -98,6 +98,9 @@ class RuntimeComposition:
     account_homes: AccountHomes
     memory_reconciler: AutoMemoryReconciler | None = None
     project_registry_busy: bool = False
+    home_instruction_revision: str | None = None
+    project_discovery: ProjectDiscovery | None = None
+    inbox_enabled: bool = True
 
 
 def compose_runtime(
@@ -545,6 +548,13 @@ def compose_runtime(
                 if project_discovery is not None
                 else False
             ),
+            home_instruction_revision=(
+                project_context.home_instruction_revision
+                if project_context.prompt_recipe == "default"
+                else None
+            ),
+            project_discovery=project_discovery,
+            inbox_enabled=config.inbox_enabled,
         )
         cleanup.pop_all()
         if capture_recorder is not None:

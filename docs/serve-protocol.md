@@ -609,6 +609,10 @@ ordinary request on the same connection runs (see "ordering and lifecycle rules"
 | `skill_delete` | `1.0` | `library_write_v1` | `controller_write` | no |
 | `agent_profile_write` | `1.0` | `library_write_v1` | `controller_write` | no |
 | `agent_profile_delete` | `1.0` | `library_write_v1` | `controller_write` | no |
+| `home_instruction_read` | `1.0` | `home_instruction_v1` | `read` | no |
+| `home_instruction_write` | `1.0` | `home_instruction_v1` | `controller_write` | no |
+| `home_instruction_delete` | `1.0` | `home_instruction_v1` | `controller_write` | no |
+| `home_instruction_refresh` | `1.0` | `home_instruction_v1` | `controller_write` | no |
 | `session_history_read` | `1.0` | `session_history_read_v1` | `read` | no |
 | `project_memory_update` | `1.0` | `project_writes_v1` | `controller_write` | no |
 | `project_inbox_send` | `1.0` | `project_writes_v1` | `controller_write` | no |
@@ -4213,6 +4217,69 @@ stale revision or a create that lost a race; `-32005 state_unavailable` for
 another writer holds the root's lock longer than 250 ms; `-32008
 observer_read_only` for an observer. Unexpected failures return `-32000`.
 
+### home instructions (`home_instruction_v1` feature)
+
+Requires `live_config_changed`. Manages the fixed user-owned home instruction
+file `$ZETA_HOME/AGENTS.md` with exact-byte lowercase SHA-256 compare-and-set
+revisions and idle resident session prompt refresh.
+
+`home_instruction_read {}` (`read`, observer-view resolution) strictly reads
+`$ZETA_HOME/AGENTS.md` through a pinned home directory descriptor using
+`O_NOFOLLOW`, requiring a regular single-link file of at most 128 KiB of valid
+UTF-8. It does not seed an absent file. It returns
+`{revision, document?, redacted, active_revision?}`: `document` is included only
+when shared secret redaction makes no replacement (otherwise `redacted: true`
+and `document` is omitted; no masked body is returned). `active_revision` is
+included only when the attached or viewed resident session has a known active
+default base revision derived from the exact `AGENTS.md` bytes used to compose
+its base prompt.
+
+`home_instruction_write {revision?, mutation: {document}}` (`controller_write`)
+creates `$ZETA_HOME/AGENTS.md` when `revision` is omitted and replaces only the
+exact matching `revision` when present. `document` must be valid UTF-8, at most
+128 KiB, and must not contain `[secret omitted]`. Writes take
+`$ZETA_HOME/.home-instruction.lock` (250 ms deadline), reread under the lock,
+verify the revision, and publish atomically with mode `0600` (never inheriting
+an unsafe old mode). The result is `{revision, redacted}` and never echoes
+`document`. Mutations update only the durable file and do not alter a resident
+session or emit an event.
+
+`home_instruction_delete {revision}` (`controller_write`) deletes
+`$ZETA_HOME/AGENTS.md` under `.home-instruction.lock` only when its exact
+revision matches, returning `{}`.
+
+`home_instruction_refresh {session_id}` (`controller_write`) refreshes the
+connection's currently owned resident session while idle (`session_id` must
+equal the full active session ID). It serializes against turn admission, wakes,
+and live-config updates without waiting for or interrupting a running or
+admitted turn. Both the persisted current `prompt_recipe` and the newly composed
+candidate recipe must be `default`; if `SYSTEM.md` or `APPEND_SYSTEM.md` is
+present, candidate composition becomes `custom` and refresh fails before
+persistence. Refresh reads (or atomically seeds packaged identity if absent)
+exact bytes through the same strict fixed-file owner, injects those exact bytes
+into default composition, persists only the existing prompt snapshot fields
+off the event loop in one cancellation-draining transaction, installs the exact
+committed base through the plan-mode-aware installer (preserving plan mode and
+`_plan_mode_prior_prompt`), updates the in-memory `active_revision`, publishes
+the existing `config_changed` event with optional
+`changes.home_instruction: {active_revision}` (stripped for connections that did
+not negotiate `home_instruction_v1`) and `message: "home instructions refreshed"`,
+and returns `{active_revision}`.
+
+Errors: `-32602` (`data.code: invalid_params`) with `data.reason` set to
+`resource_not_found`, `contains_redaction_marker`, `document_too_large`, or
+`invalid_document`; `-32000` (`data.code` and `data.reason` equal to
+`unsafe_path`) for symlinks, hard links, non-regular files, or invalid UTF-8
+(identical across read, write, delete, and refresh); `-32007 result_too_large`
+for files exceeding 128 KiB or oversized frames; `-32009
+stale_home_instruction_revision` (both `data.code` and `data.reason`) for CAS
+mismatch or lost create races; `-32004 operation_busy` for lock contention;
+`-32004 home_instruction_refresh_busy` when a turn or admitted wake is active;
+`-32005 home_instruction_not_applicable` when the current or candidate prompt
+recipe is not `default`; `-32003 no_active_session` or `session_mismatch` when
+`session_id` does not match the owned resident session; `-32008
+observer_read_only` for observer mutations; `-32601` when unnegotiated.
+
 ### session history read (`session_history_read_v1` feature)
 
 `session_history_read {session_id, cursor?, direction?, limit?, max_bytes?}`
@@ -4507,6 +4574,9 @@ Error descriptors are:
 | `home_unsafe` | `-32000` | `home_unsafe` | the zeta or account home is unsafe |
 | `settings_malformed` | `-32000` | `settings_malformed` | settings.toml does not parse or validate |
 | `settings_unsafe` | `-32000` | `settings_unsafe` | settings.toml is a link or not a regular, unshared file |
+| `home_instruction_unsafe` | `-32000` | `unsafe_path` | home instruction file is unsafe or invalid |
+| `home_instruction_refresh_busy` | `-32004` | `home_instruction_refresh_busy` | session is busy and cannot refresh home instructions |
+| `home_instruction_not_applicable` | `-32005` | `home_instruction_not_applicable` | session prompt recipe is not eligible for home instruction refresh |
 | `telemetry_unavailable` | `-32602` | `telemetry_unavailable` | telemetry cannot start in this zeta install or environment |
 <!-- /generated:errors -->
 
@@ -5405,7 +5475,7 @@ negotiate a feature sees the behavior from before the feature existed.
 | `send_images_delivery_id` | none | none | with `delivery_id`, lets `send_images` accept durable idempotency IDs; matching echoes and history rows use `user_message_delivery_id` |
 | `list_sessions_paging` | none | none | `list_sessions` accepts `offset` and `limit` and always returns `next_offset` |
 | `memory_updated` | none | none | automatic reconciliation emits `memory_updated` with a short `message` |
-| `live_config_changed` | none | none | live skill and agent-profile reloads emit `config_changed` |
+| `live_config_changed` | none | none | live skill, agent-profile, and home-instruction reloads emit `config_changed` |
 | `ping` | none | none | the `ping` request exists and appears in `capabilities.requests` |
 | `assistant_reset` | none | none | enables post-stream provider retry and the `assistant_reset` event, which removes failed attempt output before replacement deltas |
 | `model_input_ids` | none | none | `slash_run` stores generated model input server-side and returns a single-use `input_id` accepted by `send` |
@@ -5459,6 +5529,7 @@ negotiate a feature sees the behavior from before the feature existed.
 | `account_list_idle_v1` | none | none | enables controller-only idle `account_list` and named `login_start`; adds public failed-account identity to live auth errors for controllers and observers |
 | `library_read_v1` | none | none | enables the [skills and agent profiles](#skills-and-agent-profiles-library_read_v1-feature) resource family |
 | `library_write_v1` | none | none | enables the [skill and agent profile writes](#skill-and-agent-profile-writes-library_write_v1-feature) resource family |
+| `home_instruction_v1` | `live_config_changed` | none | enables the [home instructions](#home-instructions-home_instruction_v1-feature) resource family and `config_changed` `changes.home_instruction` |
 | `session_history_read_v1` | none | none | enables the [session history read](#session-history-read-session_history_read_v1-feature) resource family |
 | `project_writes_v1` | none | none | enables the [project writes](#project-writes-project_writes_v1-feature) resource family |
 | `project_init_v1` | none | none | enables the [project init](#project-init-project_init_v1-feature) resource family |

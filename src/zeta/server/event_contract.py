@@ -165,6 +165,22 @@ def config_changed_wire_fields(event: StreamEvent) -> dict[str, object]:
     return {"data": event.data}
 
 
+def config_changed_for_features(
+    fields: Mapping[str, object], *, include_home_instruction: bool
+) -> dict[str, object]:
+    """Strip ``data.changes.home_instruction`` unless the connection negotiated ``home_instruction_v1``."""
+    if include_home_instruction:
+        return dict(fields)
+    data = fields.get("data")
+    if not isinstance(data, dict):
+        return dict(fields)
+    changes = data.get("changes")
+    if not isinstance(changes, dict) or "home_instruction" not in changes:
+        return dict(fields)
+    reduced = {key: value for key, value in changes.items() if key != "home_instruction"}
+    return {**fields, "data": {**data, "changes": reduced}}
+
+
 def project_tool_value(value: object) -> tuple[object, bool]:
     """Bound string leaves in tool wire data."""
     if isinstance(value, str):

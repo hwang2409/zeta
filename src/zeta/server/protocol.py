@@ -261,6 +261,13 @@ class ErrorDescriptor(Enum):
     HOME_UNSAFE = (-32000, "home_unsafe", "the zeta or account home is unsafe")
     SETTINGS_MALFORMED = (-32000, "settings_malformed", "settings.toml does not parse or validate")
     SETTINGS_UNSAFE = (-32000, "settings_unsafe", "settings.toml is a link or not a regular, unshared file")
+    HOME_INSTRUCTION_UNSAFE = (-32000, "unsafe_path", "home instruction file is unsafe or invalid")
+    HOME_INSTRUCTION_REFRESH_BUSY = (
+        -32004, "home_instruction_refresh_busy", "session is busy and cannot refresh home instructions",
+    )
+    HOME_INSTRUCTION_NOT_APPLICABLE = (
+        -32005, "home_instruction_not_applicable", "session prompt recipe is not eligible for home instruction refresh",
+    )
     TELEMETRY_UNAVAILABLE = (-32602, "telemetry_unavailable", "telemetry cannot start in this zeta install or environment")
 
     def __init__(self, code: int, data_code: str | None, meaning: str) -> None:
@@ -380,6 +387,7 @@ class FeatureDescriptor(StrEnum):
     ACCOUNT_LIST_IDLE_V1 = "account_list_idle_v1"
     LIBRARY_READ_V1 = "library_read_v1"
     LIBRARY_WRITE_V1 = "library_write_v1"
+    HOME_INSTRUCTION_V1 = "home_instruction_v1", ("live_config_changed",)
     SESSION_HISTORY_READ_V1 = "session_history_read_v1"
     PROJECT_WRITES_V1 = "project_writes_v1"
     PROJECT_INIT_V1 = "project_init_v1"

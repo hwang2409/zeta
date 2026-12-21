@@ -5555,6 +5555,66 @@
       "data_code": "stale_history_snapshot",
       "meaning": "session history snapshot is stale"
     },
+    "home_instruction_not_applicable": {
+      "code": -32005,
+      "data": {
+        "properties": {
+          "code": {
+            "const": "home_instruction_not_applicable"
+          },
+          "reason": {
+            "const": "home_instruction_not_applicable"
+          }
+        },
+        "required": [
+          "code",
+          "reason"
+        ],
+        "type": "object"
+      },
+      "data_code": "home_instruction_not_applicable",
+      "meaning": "session prompt recipe is not eligible for home instruction refresh"
+    },
+    "home_instruction_refresh_busy": {
+      "code": -32004,
+      "data": {
+        "properties": {
+          "code": {
+            "const": "home_instruction_refresh_busy"
+          },
+          "reason": {
+            "const": "home_instruction_refresh_busy"
+          }
+        },
+        "required": [
+          "code",
+          "reason"
+        ],
+        "type": "object"
+      },
+      "data_code": "home_instruction_refresh_busy",
+      "meaning": "session is busy and cannot refresh home instructions"
+    },
+    "home_instruction_unsafe": {
+      "code": -32000,
+      "data": {
+        "properties": {
+          "code": {
+            "const": "unsafe_path"
+          },
+          "reason": {
+            "const": "unsafe_path"
+          }
+        },
+        "required": [
+          "code",
+          "reason"
+        ],
+        "type": "object"
+      },
+      "data_code": "unsafe_path",
+      "meaning": "home instruction file is unsafe or invalid"
+    },
     "home_unsafe": {
       "code": -32000,
       "data": {
@@ -8474,6 +8534,19 @@
                   "agents": {
                     "type": "object"
                   },
+                  "home_instruction": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "active_revision": {
+                        "pattern": "^[0-9a-f]{64}$",
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "active_revision"
+                    ],
+                    "type": "object"
+                  },
                   "skills": {
                     "type": "object"
                   }
@@ -10643,6 +10716,12 @@
       "implies": [],
       "requires": []
     },
+    "home_instruction_v1": {
+      "implies": [],
+      "requires": [
+        "live_config_changed"
+      ]
+    },
     "home_settings_v1": {
       "implies": [],
       "requires": []
@@ -12680,6 +12759,139 @@
         "type": "object"
       },
       "since": "1.1"
+    },
+    "home_instruction_delete": {
+      "access": "controller_write",
+      "control_lane": false,
+      "feature": "home_instruction_v1",
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "revision": {
+            "pattern": "^[0-9a-f]{64}$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "revision"
+        ],
+        "type": "object"
+      },
+      "result": {
+        "type": "object"
+      },
+      "since": "1.0"
+    },
+    "home_instruction_read": {
+      "access": "read",
+      "control_lane": false,
+      "feature": "home_instruction_v1",
+      "params": {
+        "additionalProperties": false,
+        "type": "object"
+      },
+      "result": {
+        "properties": {
+          "active_revision": {
+            "pattern": "^[0-9a-f]{64}$",
+            "type": "string"
+          },
+          "document": {
+            "type": "string"
+          },
+          "redacted": {
+            "type": "boolean"
+          },
+          "revision": {
+            "pattern": "^[0-9a-f]{64}$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "redacted",
+          "revision"
+        ],
+        "type": "object"
+      },
+      "since": "1.0"
+    },
+    "home_instruction_refresh": {
+      "access": "controller_write",
+      "control_lane": false,
+      "feature": "home_instruction_v1",
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "session_id": {
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "session_id"
+        ],
+        "type": "object"
+      },
+      "result": {
+        "properties": {
+          "active_revision": {
+            "pattern": "^[0-9a-f]{64}$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "active_revision"
+        ],
+        "type": "object"
+      },
+      "since": "1.0"
+    },
+    "home_instruction_write": {
+      "access": "controller_write",
+      "control_lane": false,
+      "feature": "home_instruction_v1",
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "mutation": {
+            "additionalProperties": false,
+            "properties": {
+              "document": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "document"
+            ],
+            "type": "object"
+          },
+          "revision": {
+            "pattern": "^[0-9a-f]{64}$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "mutation"
+        ],
+        "type": "object"
+      },
+      "result": {
+        "properties": {
+          "redacted": {
+            "type": "boolean"
+          },
+          "revision": {
+            "pattern": "^[0-9a-f]{64}$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "redacted",
+          "revision"
+        ],
+        "type": "object"
+      },
+      "since": "1.0"
     },
     "home_settings_get": {
       "access": "read",

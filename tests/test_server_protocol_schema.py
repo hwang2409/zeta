@@ -85,6 +85,32 @@ _CHILD = {"child_instance_id": "c1", "child_session_path": "agents/1", "descript
         }],
         "next_cursor": None,
     }),
+    # ZETA-558: home_instruction_v1 methods and config_changed optional home_instruction delta
+    ("/methods/home_instruction_read/params", {}),
+    ("/methods/home_instruction_read/result", {
+        "revision": "a" * 64, "document": "be helpful\n", "redacted": False, "active_revision": "b" * 64,
+    }),
+    ("/methods/home_instruction_read/result", {"revision": "a" * 64, "redacted": True}),
+    ("/methods/home_instruction_write/params", {"mutation": {"document": "be helpful\n"}}),
+    ("/methods/home_instruction_write/params", {"revision": "a" * 64, "mutation": {"document": "be helpful\n"}}),
+    ("/methods/home_instruction_write/result", {"revision": "a" * 64, "redacted": False}),
+    ("/methods/home_instruction_delete/params", {"revision": "a" * 64}),
+    ("/methods/home_instruction_delete/result", {}),
+    ("/methods/home_instruction_refresh/params", {"session_id": _HEX}),
+    ("/methods/home_instruction_refresh/result", {"active_revision": "a" * 64}),
+    ("/events/config_changed/params", {
+        "event": "config_changed",
+        "session_id": "s",
+        "data": {
+            "changes": {
+                "skills": {"added_count": 0, "added": [], "removed_count": 0, "removed": [], "updated_count": 0, "updated": []},
+                "agents": {"added_count": 0, "added": [], "removed_count": 0, "removed": [], "updated_count": 0, "updated": []},
+                "home_instruction": {"active_revision": "a" * 64},
+            },
+            "diagnostics": [],
+            "message": "home instructions refreshed",
+        },
+    }),
 ])
 def test_schema_accepts_real_wire_payloads(pointer: str, value: dict[str, object]) -> None:
     from tests.support.serve_contract import check_schema

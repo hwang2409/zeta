@@ -78,6 +78,9 @@ _EXPECTED_OWNERSHIP = {
         home_settings_v1:home_settings_update library_write_v1:skill_write
         library_write_v1:skill_delete library_write_v1:agent_profile_write
         library_write_v1:agent_profile_delete
+        home_instruction_v1:home_instruction_write
+        home_instruction_v1:home_instruction_delete
+        home_instruction_v1:home_instruction_refresh
         mcp_management_v1:mcp_server_add mcp_management_v1:mcp_server_remove
         mcp_management_v1:mcp_server_set_enabled mcp_management_v1:mcp_server_set_trusted
         mcp_management_v1:mcp_server_test mcp_management_v1:mcp_auth_start
@@ -90,6 +93,7 @@ _EXPECTED_OWNERSHIP = {
         status content_read model_catalog session_settings delivery_status session_grants
         library_read_v1:skill_catalog library_read_v1:skill_read
         library_read_v1:agent_profile_catalog library_read_v1:agent_profile_read
+        home_instruction_v1:home_instruction_read
         mcp_management_v1:mcp_server_list session_history_read_v1:session_history_read
     """,
     Resolve.INTERACTION_JOIN: "shared_session_interaction:session_interaction_join",
@@ -225,6 +229,17 @@ _OWNER_FAILURE_CASES = {
     "agent_profile_delete": (
         "zeta.skills.resource_store.delete", {"name": "test", "scope": "project", "revision": _REVISION},
     ),
+    "home_instruction_read": ("zeta.config.home_instruction.read", {}),
+    "home_instruction_write": (
+        "zeta.config.home_instruction.write", {"mutation": {"document": "x"}},
+    ),
+    "home_instruction_delete": (
+        "zeta.config.home_instruction.delete", {"revision": _REVISION},
+    ),
+    "home_instruction_refresh": (
+        "zeta.server.handlers.resources.home_instruction.refresh_resident_home_instruction",
+        {"session_id": "test-session"},
+    ),
     "project_init": ("zeta.project_registry.ProjectRegistry.find_for_directory", {"directory": "/tmp"}),
     "session_history_read": ("zeta.server.handlers.resources.session_read._read", {"session_id": "other-session"}),
     "mcp_server_list": (f"{_MCP_OWNER}.read_disk", {}),
@@ -307,6 +322,7 @@ async def test_collected_resource_handler_closes_unexpected_errors(method: str, 
             opened=SimpleNamespace(store=object(), metadata=SimpleNamespace(project_id="test-project", cwd=tmp_path)),
             project_dir=tmp_path, session_id="test-session", attachment_generation=0,
             manager=manager, launch_scope=ReadScope("test-project"),
+            state=SimpleNamespace(home_instruction_revision=None),
             loop=SimpleNamespace(_mcp_project_dir_value=tmp_path, tool_registry=None),
         ),
         control=SimpleNamespace(
@@ -1646,6 +1662,24 @@ STRUCTURED_ERROR_FIXTURES = (
         "settings.toml is a link or not a regular, unshared file",
         None,
         b'{"jsonrpc":"2.0","id":7,"error":{"code":-32000,"message":"settings.toml is a link or not a regular, unshared file","data":{"code":"settings_unsafe"}}}\n',
+    ),
+    (
+        ErrorDescriptor.HOME_INSTRUCTION_UNSAFE,
+        "home instruction file is unsafe or invalid",
+        {"reason": "unsafe_path"},
+        b'{"jsonrpc":"2.0","id":7,"error":{"code":-32000,"message":"home instruction file is unsafe or invalid","data":{"code":"unsafe_path","reason":"unsafe_path"}}}\n',
+    ),
+    (
+        ErrorDescriptor.HOME_INSTRUCTION_REFRESH_BUSY,
+        "session is busy and cannot refresh home instructions",
+        {"reason": "home_instruction_refresh_busy"},
+        b'{"jsonrpc":"2.0","id":7,"error":{"code":-32004,"message":"session is busy and cannot refresh home instructions","data":{"code":"home_instruction_refresh_busy","reason":"home_instruction_refresh_busy"}}}\n',
+    ),
+    (
+        ErrorDescriptor.HOME_INSTRUCTION_NOT_APPLICABLE,
+        "session prompt recipe is not eligible for home instruction refresh",
+        {"reason": "home_instruction_not_applicable"},
+        b'{"jsonrpc":"2.0","id":7,"error":{"code":-32005,"message":"session prompt recipe is not eligible for home instruction refresh","data":{"code":"home_instruction_not_applicable","reason":"home_instruction_not_applicable"}}}\n',
     ),
     (
         ErrorDescriptor.TELEMETRY_UNAVAILABLE,

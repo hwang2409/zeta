@@ -356,7 +356,12 @@ _EVENT_FIELDS: dict[str, tuple[dict[str, object], dict[str, object]]] = {
         {},
     ),
     "config_changed": ({"data": _object({
-        "changes": _object({"skills": OBJECT, "agents": OBJECT}), "diagnostics": STRINGS, "message": STRING,
+        "changes": _object(
+            {"skills": OBJECT, "agents": OBJECT},
+            {"home_instruction": _object({"active_revision": {"type": "string", "pattern": "^[0-9a-f]{64}$"}}, closed=True)},
+        ),
+        "diagnostics": STRINGS,
+        "message": STRING,
     })}, {}),
     "child_started": ({**_CHILD_ROW, "sequence": INTEGER}, {}),
     # sequence is null until the child_started row's sequence is known
@@ -437,6 +442,9 @@ ERROR_DATA_FIELDS: dict[str, tuple[dict[str, object], dict[str, object]]] = {
     }, {}),
     "SETTINGS_MALFORMED": ({}, {**_SETUP_COMMON, "reason": {"const": "settings_malformed"}, "action": _COMMAND}),
     "SETTINGS_UNSAFE": ({}, {**_SETUP_COMMON, "reason": {"const": "settings_unsafe"}, "action": _COMMAND}),
+    "HOME_INSTRUCTION_UNSAFE": ({"reason": {"const": "unsafe_path"}}, {}),
+    "HOME_INSTRUCTION_REFRESH_BUSY": ({"reason": {"const": "home_instruction_refresh_busy"}}, {}),
+    "HOME_INSTRUCTION_NOT_APPLICABLE": ({"reason": {"const": "home_instruction_not_applicable"}}, {}),
     "NEW_SESSION_OPERATION_IN_PROGRESS": ({"retryable": {"const": True}}, {}),
     "NOTIFICATION_CONTEXT_INVALID": ({"reason": _enum("keys", "work", "correlation_key", "context", "depth", "count", "ttl")}, {}),
     "NOTIFICATION_CONTEXT_TOO_LARGE": ({"limit_bytes": {"const": 16_384}, "bytes": INTEGER}, {}),

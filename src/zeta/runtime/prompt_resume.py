@@ -372,6 +372,11 @@ def _resume_composition(
         project_memory_length=context.memory_length,
         project_memory_digest=context.memory_digest,
         notices=context.notices,
+        home_instruction_revision=(
+            context.home_instruction_revision
+            if branch is ResumeBranch.DEFAULT and context.prompt_recipe == "default"
+            else None
+        ),
     ), branch
 
 
@@ -461,6 +466,11 @@ def resume_prompt(
     context = replace(
         _adopted_context(metadata, composition.notices),
         health=(projection.health if projection is not None else None),
+        home_instruction_revision=(
+            composition.home_instruction_revision
+            if metadata.prompt_recipe == "default"
+            else None
+        ),
     )
     if owns_skill_index:
         context = _replace_context_skill_index(context, skills)

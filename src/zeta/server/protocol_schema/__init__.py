@@ -55,7 +55,7 @@ FEATURE_EFFECTS: dict[FeatureDescriptor, str] = {
     ),
     FeatureDescriptor.LIST_SESSIONS_PAGING: '`list_sessions` accepts `offset` and `limit` and always returns `next_offset`',
     FeatureDescriptor.MEMORY_UPDATED: 'automatic reconciliation emits `memory_updated` with a short `message`',
-    FeatureDescriptor.LIVE_CONFIG_CHANGED: 'live skill and agent-profile reloads emit `config_changed`',
+    FeatureDescriptor.LIVE_CONFIG_CHANGED: 'live skill, agent-profile, and home-instruction reloads emit `config_changed`',
     FeatureDescriptor.PING: 'the `ping` request exists and appears in `capabilities.requests`',
     FeatureDescriptor.ASSISTANT_RESET: (
         'enables post-stream provider retry and the `assistant_reset` event, which removes failed attempt '
@@ -237,6 +237,7 @@ FEATURE_EFFECTS: dict[FeatureDescriptor, str] = {
     ),
     FeatureDescriptor.LIBRARY_READ_V1: 'enables the [skills and agent profiles](#skills-and-agent-profiles-library_read_v1-feature) resource family',
     FeatureDescriptor.LIBRARY_WRITE_V1: 'enables the [skill and agent profile writes](#skill-and-agent-profile-writes-library_write_v1-feature) resource family',
+    FeatureDescriptor.HOME_INSTRUCTION_V1: 'enables the [home instructions](#home-instructions-home_instruction_v1-feature) resource family and `config_changed` `changes.home_instruction`',
     FeatureDescriptor.SESSION_HISTORY_READ_V1: 'enables the [session history read](#session-history-read-session_history_read_v1-feature) resource family',
     FeatureDescriptor.PROJECT_WRITES_V1: 'enables the [project writes](#project-writes-project_writes_v1-feature) resource family',
     FeatureDescriptor.PROJECT_INIT_V1: 'enables the [project init](#project-init-project_init_v1-feature) resource family',

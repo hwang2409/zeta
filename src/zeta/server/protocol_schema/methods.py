@@ -882,6 +882,28 @@ METHODS: dict[str, dict[str, dict[str, object]]] = {
     "agent_profile_delete": {
         "params": _LIBRARY_DELETE, "result": _data({"name": STRING, "scope": _enum("home", "project")}),
     },
+    "home_instruction_read": {
+        "params": _params(),
+        "result": _object(
+            {"revision": _REVISION, "redacted": BOOLEAN},
+            {"document": STRING, "active_revision": _REVISION},
+        ),
+    },
+    "home_instruction_write": {
+        "params": _params(
+            {"mutation": _params({"document": STRING})},
+            {"revision": _REVISION},
+        ),
+        "result": _object({"revision": _REVISION, "redacted": BOOLEAN}),
+    },
+    "home_instruction_delete": {
+        "params": _params({"revision": _REVISION}),
+        "result": _object(),
+    },
+    "home_instruction_refresh": {
+        "params": _params({"session_id": _TEXT}),
+        "result": _object({"active_revision": _REVISION}),
+    },
     "session_history_read": {
         "params": _params({"session_id": _TEXT}, {
             "cursor": _CURSOR, "direction": _enum("backward", "forward"),

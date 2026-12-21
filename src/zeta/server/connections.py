@@ -433,6 +433,10 @@ class ConnectionRegistry(ReplayOutput):
             return event_contract.approval_end_for_features(
                 fields, include_restart_reason="approval_restart_reason" in features,
             )
+        if event is EventDescriptor.CONFIG_CHANGED:
+            return event_contract.config_changed_for_features(
+                fields, include_home_instruction="home_instruction_v1" in features,
+            )
         return fields
 
     def publish_session(

@@ -188,6 +188,11 @@ RESOLVE: dict[MethodDescriptor | tuple[str, str], Resolve] = {
     ("library_write_v1", "skill_delete"): _O,
     ("library_write_v1", "agent_profile_write"): _O,
     ("library_write_v1", "agent_profile_delete"): _O,
+    # home_instruction_v1
+    ("home_instruction_v1", "home_instruction_read"): _V,
+    ("home_instruction_v1", "home_instruction_write"): _O,
+    ("home_instruction_v1", "home_instruction_delete"): _O,
+    ("home_instruction_v1", "home_instruction_refresh"): _O,
     # mcp_management_v1
     ("mcp_management_v1", "mcp_server_list"): _V,
     ("mcp_management_v1", "mcp_server_add"): _O,
