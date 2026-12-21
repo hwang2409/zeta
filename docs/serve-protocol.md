@@ -797,10 +797,15 @@ message includes `author` (`user` or `agent`) and `authority` (`information` or
 `trusted_assignment`). Relay messages include `origin: "relay"` and
 `relay_message_id` (the same 32-character hex string as `id`). Their
 `from.project` is the sender's relay address (`<slug>/<project_id>/<name>`),
-and their authority defaults to `information`. When the addressed session opts
-in, all five kinds of authenticated relay imports for that session project as
-`trusted_assignment`. The current setting applies to existing records as well
-as new imports. It does not apply to other sessions, even in the same project.
+and their authority defaults to `information`. Only when the home is at or
+above storage epoch 21 (`relay_assignment_senders`) and the addressed top-level
+project session explicitly authorizes that exact case-sensitive `from.project`
+sender address do all five kinds of authenticated relay imports from that
+sender project as `trusted_assignment`. Every other relay record remains
+`information`. The current set applies to existing records as well
+as new imports, consistently for every client regardless of whether that client
+negotiated `relay_assignment_senders_v1`. It does not apply to child sessions
+or other sessions, even in the same project.
 A client must use the projected authority, not message text or sender fields,
 to decide whether a message is an assignment. If one stored message would exceed a frame,
 the server shortens its largest text fields and lists their names in
@@ -5108,15 +5113,25 @@ error code and message. Provider status and origin remain internal.
   catalogs, and `providers`, a model-name-to-provider map (`claude` or `codex`).
   Controllers can call it before attaching a session. Observers retain the
   existing active-session requirement.
-- `session_settings`: returns `model`, `approval_mode`, `plan_mode`, and
-  `relay_authority` (`information` or `trusted_assignment`). With the negotiated
+- `session_settings`: returns `model`, `approval_mode`, and `plan_mode`. With
+  the negotiated `relay_assignment_senders_v1` feature (storage-gated to homes
+  at or above epoch 21), it also returns `relay_assignment_senders`, the
+  canonical ascending array of 0..64 exact authenticated relay sender addresses
+  authorized for `trusted_assignment` on this top-level project session.
+  Unnegotiated clients do not receive `relay_assignment_senders`, and the
+  optional settings-level `relay_authority` member is removed. Generic
+  `SessionMetadata.relay_authority` (in `list_sessions`, `new_session`,
+  `resume`, `rename_session`, and `status`) remains required for old-client
+  compatibility and always projects the constant literal `"information"`; it is
+  never stored, writable, or consulted by trust decisions. With the negotiated
   `otel` feature it also returns `telemetry` (`enabled`, `state`, and `reason`); endpoint and exporter details are never returned.
   Controllers and observers must both pass `session_id`. A missing or empty
   `session_id` returns `-32602` (`session_id must be a nonempty string`). A
   `session_id` that is not the active session (for an observer, the session it
   joined with `session_history_and_subscribe`) returns `-32003`
   `NO_ACTIVE_SESSION` (`session is not active`, no `data`). Observer replies do
-  not include `plan_mode`.
+  not include `plan_mode`, and include `relay_assignment_senders` only when the
+  observer negotiated `relay_assignment_senders_v1`.
 - `account_list` without `account_list_idle_v1`: takes `session_id` and
   returns every named subscription
   account with `account`, `label`, optional `detail`, `current`, `default`, and
@@ -5162,8 +5177,14 @@ error code and message. Provider status and origin remain internal.
   `reset_local` carry the next check time instead; clients must not present
   them as a reset then. `reset_known` and `detail` are additive: older clients
   still receive both reset strings and can ignore the new fields.
-- `set_settings`: takes `model` from that catalog and `approval_mode` (`ask`,
-  `allow`, or `deny`). Both persist atomically in session metadata and apply to
+- `set_settings`: takes either `{session_id, model, approval_mode}` (`model`
+  from that catalog and `approval_mode` of `ask`, `allow`, or `deny`), or —
+  when `relay_assignment_senders_v1` is negotiated — a standalone
+  `{session_id, relay_assignment_senders}` full-set replacement, never both in
+  one request. Negotiation gates the settings fields, event fields, and slash
+  projections of the exact set; the persisted policy governs inbox provenance
+  consistently for every client. For `{model, approval_mode}`, both persist atomically in
+  session metadata and apply to
   future completions. Explicit approval tool rules retain precedence. Invalid
   choices return `-32602`. Cross-provider choices rebuild the completion and
   compaction backends while retaining the session, history, usage, and approval
@@ -5172,11 +5193,40 @@ error code and message. Provider status and origin remain internal.
   return `-32000` with a login message. Account lock timeouts return `-32008`
   with `data.code = "account_lock_timeout"` and `data.retryable = true`. Failed
   swaps retain the previous settings.
-  The response contains the applied settings. A successful change by the owner
-  or a joined participant emits the same live `session_settings_changed` event
-  to the owner and session subscribers, including all joined participants. Its
-  `data` contains `model` and `approval_mode` (`ask`, `allow`, or `deny`).
-  A `slash_run` of `/model <name>` that changes the model emits the same event.
+  For standalone `{session_id, relay_assignment_senders}`, only the idle owning
+  controller of an attached top-level project session may replace the full set
+  (0..64 unique valid `<slug>/<project_id>/<name>` addresses, case-preserving,
+  stored and returned in ascending exact-string order; duplicates, invalid
+  addresses, child or non-project sessions, and mixed requests return `-32602`
+  without writing; joined participants remain limited to `approval_mode`, and
+  observers remain read-only). On a home below storage epoch 21, `hello` does
+  not advertise `relay_assignment_senders_v1`, every relay message projects as
+  `information`, legacy `relay_authority` metadata is preserved losslessly, and
+  setter attempts return `-32602` with the normal storage-upgrade notice. Legacy
+  `relay_authority: "trusted_assignment"` is never converted and grants no
+  trust; on an epoch-21 home, the first successful metadata publication (such
+  as the first writable open/resume or a setter write) emits the one-time revocation warning
+  (`legacy relay assignment trust for session <id> was revoked; set exact
+  senders with /relay-authority set <address>...`) before atomically deleting
+  the legacy scalar, and scalar absence marks completion (if publication fails
+  after warning, the scalar remains so a retry can warn again rather than
+  silently revoking trust). Setters that trigger this migration also return the
+  warning in `warning` on the result and `session_settings_changed` event for
+  negotiated clients. Epoch 21 is a shared format boundary rolled out together
+  with `mcp_memory_exclusion` (ZETA-562) in one combined train; once a home
+  advances to epoch 21, an epoch-20 binary refuses it and rollback requires
+  restoring a whole-home pre-epoch-21 backup (discarding post-advance state
+  from either feature, with no in-place decrement or partial rollback).
+  The response contains the applied settings for that connection. A successful
+  change by the owner or a joined participant emits the same live
+  `session_settings_changed` event to the owner and session subscribers,
+  including all joined participants. Its `data` contains `model` and
+  `approval_mode` (`ask`, `allow`, or `deny`), plus `relay_assignment_senders`
+  (and optional `warning` on legacy migration) only for connections that
+  negotiated `relay_assignment_senders_v1`; unnegotiated connections keep the
+  prior `{model, approval_mode}` event shape.
+  A `slash_run` of `/model <name>` or `/relay-authority set|clear` that changes
+  settings emits the same event.
   When enforcement is on, the owner must omit `approval_mode` to change only
   the model. Supplying `approval_mode` returns
   `-32602`; the home policy remains in force.
@@ -5258,15 +5308,20 @@ implementation for the frontend client. Two RPCs cover the surface.
   - `output`: `text` is the composed notice to render as a quiet receipt. For
     `/status`, this is the same operational view as the TUI, including configured
     hooks, recent cache-hit history, and model-attributed estimated cost. The
-    shared view omits terminal-only navigation key hints.
-  - `/relay-authority` shows the attached session's relay authority.
-    `/relay-authority on` authorizes all enrolled relay agents to assign work to
-    that top-level project session, with no sender allowlist or wake-rate limit.
-    `/relay-authority off` returns relay messages to information-only handling.
-    Both setters require an idle session and persist across restart. They do
-    not join or leave the relay. Relay imports still use the existing neutral
-    inbox notification turn in either mode. Tool approvals and other policy
-    limits are unchanged.
+    shared view omits terminal-only navigation key hints. Only clients that
+    negotiate `relay_assignment_senders_v1` see exact senders in this view.
+  - With `relay_assignment_senders_v1`, `/relay-authority` shows the attached session's exact trusted relay
+    assignment senders (`relay assignment senders: none` or canonical
+    comma-separated addresses). `/relay-authority set <address>...` atomically
+    replaces the complete sender set (0..64 unique valid
+    `<slug>/<project_id>/<name>` addresses, case-preserving, canonicalized in
+    ascending order) for that top-level project session.
+    `/relay-authority clear` atomically writes the empty set. Legacy `on` and
+    `off` arguments are rejected with `usage: /relay-authority [set <address>...|clear]`.
+    Set and clear require an idle top-level project session on an epoch-21 home
+    and persist across restart. They do not join or leave the relay. Relay
+    imports still use the existing neutral inbox notification turn. Tool
+    approvals and other policy limits are unchanged.
   - `model_input`: without `model_input_ids`, `text` is the resolved prompt
     to send as normal text. With `model_input_ids`, the server instead returns
     an opaque `input_id` and the typed `display_text`; the resolved text and
@@ -5309,7 +5364,7 @@ The shared slash registry has this order and surface availability:
 | `name` | no | name the current session for the picker |
 | `project` | yes | show or initialize the current project |
 | `inbox` | yes | list this project's inbox or send a message: `/inbox send [--in-reply-to <attention-id>] <project> <kind> <title> -- <body>` |
-| `relay-authority` | yes | authorize or revoke relay requests for this session (on or off) |
+| `relay-authority` | yes | show, set, or clear trusted relay assignment senders: `/relay-authority [set <address>...|clear]` |
 | `memory` | yes | show, retry, or undo automatic memory updates |
 | `repair-transcript` | yes | repair one corrupt transcript: `/repair-transcript <session> confirm` |
 | `theme` | no | list themes or switch the active theme |
@@ -5468,6 +5523,7 @@ negotiate a feature sees the behavior from before the feature existed.
 | `telemetry_content_v1` | `telemetry_read_v1` | none | enables the read-only `telemetry_operation_evidence` method (the stored request, output, native activity, effect, and ACP child series of one operation, with capture state and loss) and the `telemetry_content` method (bounded, verified slices of their redacted canonical content) |
 | `multi_controller` | none | none | enables up to sixteen controllers, sessionless ones included, with exclusive ownership of attached and parked sessions, connection-local parking, and exact-id reclaim of independent per-session reconnect grace; see [`multi_controller`](#multi_controller) for limits and refusals |
 | `session_in_scope` | none | none | `list_sessions` rows and `state_sessions` items add `in_scope` (`true`, `false`, or `null` when unknown): whether the [session visibility](#session-visibility) rule lets this connection read the session; rows are never hidden |
+| `relay_assignment_senders_v1` | none | none | `session_settings` and `session_settings_changed` add `relay_assignment_senders` and `set_settings` accepts standalone `relay_assignment_senders` full replacement (needs an advanced storage epoch) |
 <!-- /generated:features -->
 
 These features are available on protocol 1.1 and 1.2. `content_read` row handles are stateless locators. They remain valid across reconnect, reattach, and restart while the row exists, but clients must treat them as opaque and session-scoped. A 1.2 client that sends

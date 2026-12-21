@@ -699,9 +699,9 @@ async def test_relay_authority_command_reaches_viewed_tui_status_card(tmp_path, 
         app._active_session = session
         app._install_full_screen_layout(session)
         try:
-            app._submit_input("/relay-authority on")
+            app._submit_input("/relay-authority set remote/Project/b remote/Project/A")
             await await_submission_pipeline(app)
-            assert "relay authority: trusted_assignment" in "\n".join(app._transcript.lines(100))
+            assert "relay assignment senders: remote/Project/A, remote/Project/b" in "\n".join(app._transcript.lines(100))
             for viewed in (opened.store.session_dir, opened.store.session_dir / "children" / ("a" * 32)):
                 # test-contract: seam select a child while retaining the live parent loop.
                 monkeypatch.setattr(app, "_viewed_session_path", lambda path=viewed: path)
@@ -712,12 +712,18 @@ async def test_relay_authority_command_reaches_viewed_tui_status_card(tmp_path, 
                 rendered = "\n".join(
                     "".join(text for _, text in card.get_line(i)) for i in range(card.line_count)
                 )
-                authority = "trusted_assignment" if viewed == opened.store.session_dir else "information"
-                assert f"relay_authority: {authority}" in rendered
+                senders = "remote/Project/A, remote/Project/b" if viewed == opened.store.session_dir else "none"
+                assert f"relay_assignment_senders: {senders}" in rendered
                 app.close_status_card()
-            app._submit_input("/relay-authority off")
-            await await_submission_pipeline(app)
-            assert opened.metadata.relay_authority == "trusted_assignment"
+            assert await app.slash_relay_authority("") == "relay assignment senders: none"
+            assert "top-level project session" in await app.slash_relay_authority("clear")
+            assert opened.metadata.relay_assignment_senders == ("remote/Project/A", "remote/Project/b")
+            # test-contract: seam return to the root view before clearing its policy.
+            monkeypatch.setattr(app, "_viewed_session_path", lambda: opened.store.session_dir)
+            for arg in ("on", "off"):
+                assert await app.slash_relay_authority(arg) == "usage: /relay-authority [set <address>...|clear]"
+            assert await app.slash_relay_authority("clear") == "relay assignment senders: none"
+            assert opened.metadata.relay_assignment_senders == ()
         finally:
             await app.close()
     finally:

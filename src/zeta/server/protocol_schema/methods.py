@@ -37,7 +37,7 @@ from .shapes import (
     BOOLEAN,
     INTEGER,
     OBJECT,
-    RELAY_AUTHORITY,
+    RELAY_ASSIGNMENT_SENDERS,
     STRING,
     STRINGS,
     _enum,
@@ -620,8 +620,8 @@ _PROVIDER = _object(optional={"provider": STRING})
 _SETTINGS = _object(
     {"model": _nullable(STRING), "approval_mode": _enum("ask", "allow", "deny")},
     {
-        "relay_authority": RELAY_AUTHORITY,
-        "plan_mode": BOOLEAN, "telemetry": OBJECT,
+        "relay_assignment_senders": RELAY_ASSIGNMENT_SENDERS,
+        "plan_mode": BOOLEAN, "telemetry": OBJECT, "warning": STRING,
     },
 )
 _GRANTS = _object({
@@ -750,7 +750,14 @@ _SESSION = {
         _object({"models": STRINGS, "providers": {"type": "object", "additionalProperties": STRING}}),
     ),
     "session_settings": (_object(_SESSION_ID), _SETTINGS),
-    "set_settings": (_object({**_SESSION_ID, "approval_mode": STRING}, {"model": STRING}), _SETTINGS),
+    "set_settings": (
+        {"oneOf": [
+            {**_object(_SESSION_ID, {"approval_mode": STRING, "model": STRING}, closed=True),
+             "anyOf": [{"required": ["approval_mode"]}, {"required": ["model"]}]},
+            _object({**_SESSION_ID, "relay_assignment_senders": RELAY_ASSIGNMENT_SENDERS}, closed=True),
+        ]},
+        _SETTINGS,
+    ),
     # every request is rejected: eviction is the only compaction mode
     "set_compaction": (_object({**_SESSION_ID, "mode": _TEXT}), False),
     "path_complete": (

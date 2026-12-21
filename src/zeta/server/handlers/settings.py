@@ -15,11 +15,20 @@ def telemetry(client) -> dict | None:
 
 
 def settings(
-    runtime: ServerRuntime, *, include_plan_mode: bool = False, include_relay_authority: bool = True, telemetry: dict | None = None
+    runtime: ServerRuntime,
+    *,
+    include_plan_mode: bool = False,
+    include_relay_assignment_senders: bool = False,
+    telemetry: dict | None = None,
 ) -> dict:
-    result = {"model": runtime.model, "approval_mode": runtime.policy.default.value}
-    if include_relay_authority and runtime.opened is not None:
-        result["relay_authority"] = runtime.opened.metadata.relay_authority
+    result: dict[str, object] = {
+        "model": runtime.model,
+        "approval_mode": runtime.policy.default.value,
+    }
+    if include_relay_assignment_senders and runtime.loop is not None:
+        result["relay_assignment_senders"] = list(
+            runtime.loop.relay_assignment_senders
+        )
     if telemetry is not None:
         result["telemetry"] = telemetry
     if include_plan_mode:

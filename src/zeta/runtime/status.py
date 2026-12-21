@@ -121,8 +121,8 @@ def capture_slash_status(
                 else ()
             ),
             project_context_health=project_context_health,
-            relay_authority=(
-                loop.relay_authority if transcript_session_id in (None, session_id) else "information"
+            relay_assignment_senders=(
+                loop.relay_assignment_senders if transcript_session_id in (None, session_id) else ()
             ),
             relay_status=(
                 " ".join(value for key in ("state", "address", "last_error") if (value := relay[key]))

@@ -389,6 +389,7 @@ class FeatureDescriptor(StrEnum):
     TELEMETRY_CONTENT_V1 = "telemetry_content_v1", ("telemetry_read_v1",)
     MULTI_CONTROLLER = "multi_controller"
     SESSION_IN_SCOPE = "session_in_scope"
+    RELAY_ASSIGNMENT_SENDERS_V1 = "relay_assignment_senders_v1"
 
     def __new__(cls, wire: str, requires: tuple[str, ...] = (), implies: tuple[str, ...] = ()) -> Self:
         member = str.__new__(cls, wire)
@@ -413,6 +414,7 @@ STORAGE_GATED_FEATURES: Mapping[FeatureDescriptor, StorageFeature] = MappingProx
     FeatureDescriptor.IDEMPOTENT_NEW_SESSION_V1: StorageFeature.IDEMPOTENT_NEW_SESSION,
     FeatureDescriptor.SESSION_TREE_BUDGET_WINDOWS_V1: StorageFeature.SESSION_TREE_BUDGET_WINDOWS,
     FeatureDescriptor.TOOL_TIMING_V1: StorageFeature.TOOL_TIMING,
+    FeatureDescriptor.RELAY_ASSIGNMENT_SENDERS_V1: StorageFeature.RELAY_ASSIGNMENT_SENDERS,
 })
 
 
