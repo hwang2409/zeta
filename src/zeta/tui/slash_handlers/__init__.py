@@ -1096,7 +1096,7 @@ class SlashHandlerMixin(TelemetryPanelMixin):
         if self._viewed_session_path() != self.loop.store.session_dir:
             return (
                 "relay authority requires a top-level project session"
-                if args.strip() else "relay authority: information"
+                if args.strip() else "relay assignment senders: none"
             )
         if args.strip() and (self.active or self.pending_approvals):
             return "relay authority unchanged: wait for the session to become idle"

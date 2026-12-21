@@ -40,8 +40,15 @@ def _object(required: dict[str, object] | None = None, optional: dict[str, objec
 
 _CONTENT_PATH = {"path": STRING, "size": INTEGER}
 RELAY_AUTHORITY = {
-    **_enum("information", "trusted_assignment"),
-    "description": 'authority of relay messages delivered to this session; "information" by default',
+    "const": "information",
+    "description": 'generic wire compatibility projection; always "information"',
+}
+RELAY_ASSIGNMENT_SENDERS = {
+    "type": "array",
+    "items": STRING,
+    "maxItems": 64,
+    "uniqueItems": True,
+    "description": "canonical ascending exact relay sender addresses (`<slug>/<project_id>/<name>`) authorized for trusted_assignment",
 }
 
 _NONNEGATIVE = {"type": "integer", "minimum": 0}
@@ -350,7 +357,13 @@ _EVENT_FIELDS: dict[str, tuple[dict[str, object], dict[str, object]]] = {
         })},
         {},
     ),
-    "session_settings_changed": ({"data": _object({"model": STRING, "approval_mode": STRING})}, {}),
+    "session_settings_changed": (
+        {"data": _object(
+            {"model": STRING, "approval_mode": STRING},
+            {"relay_assignment_senders": RELAY_ASSIGNMENT_SENDERS, "warning": STRING},
+        )},
+        {},
+    ),
     "replay_stream_ended": (
         {"session_id": STRING, "stream_id": STRING, "reason": _enum("session_replaced", "evicted", "rejoined")},
         {},

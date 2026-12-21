@@ -455,7 +455,6 @@ async def test_every_observer_request_has_transport_parity(
         assert settings["result"] == {
             "model": "gpt-5.6-luna",
             "approval_mode": "ask",
-            "relay_authority": "information",
         }
         ping = await observer.request("observer-ping", "ping")
         assert ping["result"] == {"pong": True}
@@ -1790,14 +1789,14 @@ async def test_session_settings_telemetry_is_negotiated_on_every_reply(
 
     extra = {} if telemetry is None else {"telemetry": telemetry}
     assert [json.loads(reply)["result"] for reply in raw] == [
-        {"model": "gpt-5.6-luna", "approval_mode": "ask", **extra, "plan_mode": False, "relay_authority": "information"},
+        {"model": "gpt-5.6-luna", "approval_mode": "ask", **extra, "plan_mode": False},
         {"model": "gpt-5.6-luna", "approval_mode": "ask", **extra},
-        {"model": "gpt-5.6-luna", "approval_mode": "ask", **extra, "relay_authority": "information"},
+        {"model": "gpt-5.6-luna", "approval_mode": "ask", **extra},
     ]
     if not negotiated:
         # no telemetry fields on the wire unless negotiated
         assert raw == [
-            '{"jsonrpc":"2.0","id":"get","result":{"model":"gpt-5.6-luna","approval_mode":"ask","relay_authority":"information","plan_mode":false}}\n',
+            '{"jsonrpc":"2.0","id":"get","result":{"model":"gpt-5.6-luna","approval_mode":"ask","plan_mode":false}}\n',
             '{"jsonrpc":"2.0","id":"set","result":{"model":"gpt-5.6-luna","approval_mode":"ask"}}\n',
-            '{"jsonrpc":"2.0","id":"observe","result":{"model":"gpt-5.6-luna","approval_mode":"ask","relay_authority":"information"}}\n',
+            '{"jsonrpc":"2.0","id":"observe","result":{"model":"gpt-5.6-luna","approval_mode":"ask"}}\n',
         ]

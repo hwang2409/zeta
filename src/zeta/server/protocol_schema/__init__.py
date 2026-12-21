@@ -260,6 +260,10 @@ FEATURE_EFFECTS: dict[FeatureDescriptor, str] = {
         'unknown): whether the [session visibility](#session-visibility) rule lets this connection read the '
         'session; rows are never hidden'
     ),
+    FeatureDescriptor.RELAY_ASSIGNMENT_SENDERS_V1: (
+        '`session_settings` and `session_settings_changed` add `relay_assignment_senders` and `set_settings` '
+        'accepts standalone `relay_assignment_senders` full replacement (needs an advanced storage epoch)'
+    ),
 }
 
 

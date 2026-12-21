@@ -42,7 +42,7 @@ async def _serve(home, cwd, backend):
                 return response["result"]
 
             await rpc("hello", {"protocol_version": "1.2", "features": [
-                "resume_attach", "projects", "state_read_v1", "session_cwd",
+                "resume_attach", "projects", "state_read_v1", "session_cwd", "relay_assignment_senders_v1",
             ]})
             yield server, rpc, lambda name: event(reader, name)
         finally:

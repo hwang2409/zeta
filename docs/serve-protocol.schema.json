@@ -1251,11 +1251,8 @@
           "type": "string"
         },
         "relay_authority": {
-          "description": "authority of relay messages delivered to this session; \"information\" by default",
-          "enum": [
-            "information",
-            "trusted_assignment"
-          ]
+          "const": "information",
+          "description": "generic wire compatibility projection; always \"information\""
         },
         "resident": {
           "type": "boolean"
@@ -9317,6 +9314,18 @@
               },
               "model": {
                 "type": "string"
+              },
+              "relay_assignment_senders": {
+                "description": "canonical ascending exact relay sender addresses (`<slug>/<project_id>/<name>`) authorized for trusted_assignment",
+                "items": {
+                  "type": "string"
+                },
+                "maxItems": 64,
+                "type": "array",
+                "uniqueItems": true
+              },
+              "warning": {
+                "type": "string"
               }
             },
             "required": [
@@ -10772,6 +10781,10 @@
       "requires": [
         "projects"
       ]
+    },
+    "relay_assignment_senders_v1": {
+      "implies": [],
+      "requires": []
     },
     "resume_attach": {
       "implies": [],
@@ -13083,11 +13096,8 @@
                       "type": "string"
                     },
                     "relay_authority": {
-                      "description": "authority of relay messages delivered to this session; \"information\" by default",
-                      "enum": [
-                        "information",
-                        "trusted_assignment"
-                      ]
+                      "const": "information",
+                      "description": "generic wire compatibility projection; always \"information\""
                     },
                     "resident": {
                       "type": "boolean"
@@ -15995,15 +16005,20 @@
           "plan_mode": {
             "type": "boolean"
           },
-          "relay_authority": {
-            "description": "authority of relay messages delivered to this session; \"information\" by default",
-            "enum": [
-              "information",
-              "trusted_assignment"
-            ]
+          "relay_assignment_senders": {
+            "description": "canonical ascending exact relay sender addresses (`<slug>/<project_id>/<name>`) authorized for trusted_assignment",
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 64,
+            "type": "array",
+            "uniqueItems": true
           },
           "telemetry": {
             "type": "object"
+          },
+          "warning": {
+            "type": "string"
           }
         },
         "required": [
@@ -16075,23 +16090,62 @@
       "control_lane": false,
       "feature": null,
       "params": {
-        "properties": {
-          "approval_mode": {
-            "type": "string"
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "anyOf": [
+              {
+                "required": [
+                  "approval_mode"
+                ]
+              },
+              {
+                "required": [
+                  "model"
+                ]
+              }
+            ],
+            "properties": {
+              "approval_mode": {
+                "type": "string"
+              },
+              "model": {
+                "type": "string"
+              },
+              "session_id": {
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "session_id"
+            ],
+            "type": "object"
           },
-          "model": {
-            "type": "string"
-          },
-          "session_id": {
-            "minLength": 1,
-            "type": "string"
+          {
+            "additionalProperties": false,
+            "properties": {
+              "relay_assignment_senders": {
+                "description": "canonical ascending exact relay sender addresses (`<slug>/<project_id>/<name>`) authorized for trusted_assignment",
+                "items": {
+                  "type": "string"
+                },
+                "maxItems": 64,
+                "type": "array",
+                "uniqueItems": true
+              },
+              "session_id": {
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "relay_assignment_senders",
+              "session_id"
+            ],
+            "type": "object"
           }
-        },
-        "required": [
-          "approval_mode",
-          "session_id"
-        ],
-        "type": "object"
+        ]
       },
       "result": {
         "properties": {
@@ -16115,15 +16169,20 @@
           "plan_mode": {
             "type": "boolean"
           },
-          "relay_authority": {
-            "description": "authority of relay messages delivered to this session; \"information\" by default",
-            "enum": [
-              "information",
-              "trusted_assignment"
-            ]
+          "relay_assignment_senders": {
+            "description": "canonical ascending exact relay sender addresses (`<slug>/<project_id>/<name>`) authorized for trusted_assignment",
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 64,
+            "type": "array",
+            "uniqueItems": true
           },
           "telemetry": {
             "type": "object"
+          },
+          "warning": {
+            "type": "string"
           }
         },
         "required": [

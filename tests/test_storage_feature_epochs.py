@@ -191,7 +191,7 @@ async def test_main_epoch_16_advances_all_final_shapes_to_17(tmp_path):
     predecessor, port = 16, 17
     # main's tool timing took port + 1; the telemetry port (port + 2) owns SESSION_INCARNATION only;
     # attention message replies took port + 3.
-    assert storage_format.writer_epoch() == port + 3
+    assert storage_format.writer_epoch() >= port + 3
     feature = storage_format.StorageFeature
     shipped = {
         feature.SESSION_TREE_BUDGET,
@@ -208,7 +208,7 @@ async def test_main_epoch_16_advances_all_final_shapes_to_17(tmp_path):
         feature.IDEMPOTENT_NEW_SESSION,
         feature.SESSION_TREE_BUDGET_WINDOWS,
     }
-    assert {key: epoch for key, epoch in storage_format.FEATURE_EPOCHS.items() if epoch > port} == {
+    assert {key: epoch for key, epoch in storage_format.FEATURE_EPOCHS.items() if port < epoch <= port + 3} == {
         feature.TOOL_TIMING: port + 1,
         feature.SESSION_INCARNATION: port + 2,
         feature.ATTENTION_MESSAGE_REPLY: port + 3,
@@ -307,3 +307,80 @@ asyncio.run(run(Path(sys.argv[1])))
                 created.close()
     finally:
         manager._storage_lease.close()
+
+
+@pytest.mark.asyncio
+async def test_epoch20_preserves_inert_legacy_relay_authority_and_disables_sender_feature(tmp_path, caplog):
+    from tests.support.fake_backend import FakeBackend
+    from tests.support.server_client import open_serve_tcp, request
+    from tests.test_relay_inbox import _message
+    from zeta.core.session import SessionManager
+    from zeta.project_inbox import ProjectInbox
+    from zeta.server import ZetaServer
+
+    feature = storage_format.StorageFeature.RELAY_ASSIGNMENT_SENDERS
+    assert storage_format.FEATURE_EPOCHS[feature] == 21
+    advance(tmp_path, expected_epoch=0, target_epoch=20)
+
+    def seed():
+        registry = ProjectRegistry(tmp_path / "projects")
+        manager = SessionManager(tmp_path)
+        try:
+            project = registry.create_project("test", "epoch 20", tmp_path).project_id
+            opened = manager.create(provider="codex", model="offline", cwd=tmp_path, project_id=project)
+            path = opened.store.session_dir / "meta.json"
+            sid = opened.metadata.session_id
+            opened.store.close()
+            path.write_text(json.dumps(json.loads(path.read_text()) | {"relay_authority": "trusted_assignment"}))
+            return project, sid, path
+        finally:
+            manager._storage_lease.close()
+            registry._storage_lease.close()
+
+    project, sid, path = await asyncio.to_thread(seed)
+    server = ZetaServer(home=tmp_path, cwd=tmp_path, port=0, provider="codex", auto_memory=False,
+                        backend_factory=lambda *_: (FakeBackend([]), "offline"))
+    try:
+        await server.start()
+        reader, writer = await open_serve_tcp(server)
+        try:
+            async def rpc(method, params):
+                return (await request(reader, writer, method, method, params))[-1]
+
+            hello = await rpc("hello", {"protocol_version": "1.2", "features": [
+                "resume_attach", "relay_assignment_senders_v1",
+            ]})
+            assert "relay_assignment_senders_v1" not in hello["result"]["capabilities"]["features"]
+            params = {"session_id": sid}
+            session = (await rpc("resume", params))["result"]["session"]
+            assert session["relay_authority"] == "information" and "relay_assignment_senders" not in session
+            assert "relay_assignment_senders" not in (await rpc("session_settings", params))["result"]
+            update = await rpc("set_settings", params | {"relay_assignment_senders": ["remote/p/A"]})
+            assert update["error"]["code"] == -32602
+            assert storage_format.storage_upgrade(20).notice() in update["error"]["message"]
+            loop = server.controllers.attached().runtime.loop
+            assert await loop.slash_relay_authority("set remote/p/A") == storage_format.storage_upgrade(20).notice()
+            assert "result" in await rpc("rename_session", params | {"name": "preserve legacy"})
+            inbox = ProjectInbox(server.manager.project_registry, sessions_root=tmp_path / "sessions")
+            message = _message(project, project) | {"to_session_id": sid}
+            await asyncio.to_thread(inbox.publish_relay_information, message, recipient_project=project, recipient_session=sid)
+            [record] = (await asyncio.to_thread(inbox.list, project, session_id=sid))["new"]
+            assert record["authority"] == "information"
+        finally:
+            writer.close()
+            await writer.wait_closed()
+    finally:
+        await server.close()
+    raw = json.loads(path.read_text())
+    assert raw["relay_authority"] == "trusted_assignment" and "relay_assignment_senders" not in raw
+    assert not any("legacy relay assignment trust" in message for message in caplog.messages)
+
+
+def test_epoch20_writer_refuses_relay_assignment_sender_epoch(tmp_path):
+    advance(tmp_path, expected_epoch=0, target_epoch=20)
+    advance(tmp_path, expected_epoch=20, target_epoch=21)
+    with (
+        pytest.raises(StorageFormatError, match="stored format 21 is newer than writer capability 20"),
+        open_writer(tmp_path, capability=20),
+    ):
+        pytest.fail("epoch-20 writer opened an epoch-21 home")
