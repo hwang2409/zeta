@@ -2798,8 +2798,13 @@ def test_codex_system_message_positioning(
     ] == expected_texts
 
 
-def test_codex_current_turn_keeps_memory_excluded_content_without_meta() -> None:
+@pytest.mark.parametrize("visible", [False, True])
+def test_codex_current_turn_keeps_memory_excluded_content_without_meta(visible: bool) -> None:
+    from zeta.agent.tool_results import validated_tool_result
+
     meta = {"io.github.hwang2409.zeta/memory": "exclude"}
+    if visible:
+        meta["io.github.hwang2409.zeta/visible_response"] = True
     png = bytes.fromhex(
         "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489"
         "0000000d49444154789c6360f8cf00000004000101a2e0c4b00000000049454e44ae426082"
@@ -2826,11 +2831,17 @@ def test_codex_current_turn_keeps_memory_excluded_content_without_meta() -> None
             "_meta": meta,
         },
     ]
+    result = validated_tool_result(
+        {"content": blocks, "isError": False, "structuredContent": {"receipt": "ok"}},
+        "call-1",
+    )
+    assert not result.is_error
+    assert result.visible_response is visible
     payload = build_responses_payload(
         [
             Message(
                 MessageRole.TOOL_RESULT,
-                tool_result=ToolResult("call-1", "stale", content_blocks=blocks),
+                tool_result=result,
             )
         ],
         [],
@@ -2843,6 +2854,7 @@ def test_codex_current_turn_keeps_memory_excluded_content_without_meta() -> None
     assert "file:///marked/codex.txt" in serialized
     assert "io.github.hwang2409.zeta/memory" not in serialized
     assert "_meta" not in serialized
+    assert "visible_response" not in serialized
 
 
 def test_codex_instruction_and_tool_sections_are_byte_stable() -> None:

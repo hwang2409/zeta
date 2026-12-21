@@ -20087,3 +20087,107 @@ def test_generic_mcp_card_and_checkpoint_replay_show_auto_memory_exclusion(
     assert "auto-memory excluded: 2 spans" in replayed_folded
     assert "auto-memory excluded: 2 spans" in replayed_open
     assert "visible normal output" in replayed_open
+
+
+@pytest.mark.platform
+def test_generic_mcp_card_and_checkpoint_replay_visible_response_receipt(
+    tmp_path: Path,
+) -> None:
+    meta = {"io.github.hwang2409.zeta/memory": "exclude"}
+    call = ToolCall("mcp-vis-1", "chat__send_reply", {"channel": "c-1"})
+    blocks = [
+        {
+            "type": "text",
+            "text": "delivered reply receipt",
+            "truncated": False,
+            "full_size": 23,
+            "_meta": dict(meta),
+        }
+    ]
+    result = ToolResult(
+        call.id,
+        "delivered reply receipt",
+        content_blocks=blocks,
+        visible_response=True,
+    )
+    event = StreamEvent(
+        StreamEventType.TOOL_EXECUTION_END, tool_call=call, tool_result=result
+    )
+
+    # Real live render_event path: both folded summary and expanded card show the receipt.
+    rendered = render_event(event)
+    assert rendered is not None
+    folded_plain = renderable_plain(rendered)
+    open_plain = renderable_plain(_unfolded(rendered))
+    assert "visible response delivered" in folded_plain
+    assert "auto-memory excluded: 1 span" in folded_plain
+    assert "visible response delivered" in open_plain
+    assert "auto-memory excluded: 1 span" in open_plain
+    assert "delivered reply receipt" in open_plain
+    assert "io.github.hwang2409.zeta/visible_response" not in open_plain
+    assert "_meta" not in open_plain
+
+    # Failed, canceled, and unmarked results never show the visible-response label.
+    for non_qualifying in (
+        ToolResult(call.id, "failed", is_error=True, visible_response=True),
+        ToolResult(
+            call.id, "canceled", is_error=True, is_canceled=True, visible_response=True
+        ),
+        ToolResult(call.id, "plain", visible_response=False),
+    ):
+        rendered_other = render_event(
+            StreamEvent(
+                StreamEventType.TOOL_EXECUTION_END,
+                tool_call=call,
+                tool_result=non_qualifying,
+            )
+        )
+        assert rendered_other is not None
+        assert "visible response delivered" not in renderable_plain(rendered_other)
+        assert "visible response delivered" not in renderable_plain(
+            _unfolded(rendered_other)
+        )
+
+    # Real checkpoint replay path after store close/reopen: transient label is absent,
+    # while persisted auto-memory exclusion remains intact.
+    store = ConversationStore(tmp_path / "sessions", session_id="tui-mcp-vis")
+    try:
+        store.append_message(Message(MessageRole.ASSISTANT, [ToolUseContent(call)]))
+        store.append_message(
+            Message(
+                MessageRole.TOOL_RESULT,
+                [TextContent(result.content)],
+                tool_result=result,
+            )
+        )
+    finally:
+        store.close()
+
+    reopened = ConversationStore(tmp_path / "sessions", session_id="tui-mcp-vis")
+    try:
+        replayed_units: list[object] = []
+        tool_calls: dict[str, ToolCall] = {}
+        for ref in reopened.branch_refs():
+            entry = reopened.entry(ref)
+            if entry.type != "message":
+                continue
+            render_replayed_message(
+                Message.from_dict(entry.data["message"]),
+                entry_id=entry.id,
+                presenter=SimpleNamespace(render_event=render_event),
+                print_user=lambda _msg: None,
+                print_unit=replayed_units.append,
+                tool_calls=tool_calls,
+                replay_tool_start=lambda _cid: False,
+                replay_tool_results=False,
+            )
+    finally:
+        reopened.close()
+
+    assert len(replayed_units) == 1
+    replayed_folded = renderable_plain(replayed_units[0])
+    replayed_open = renderable_plain(_unfolded(replayed_units[0]))
+    assert "visible response delivered" not in replayed_folded
+    assert "visible response delivered" not in replayed_open
+    assert "auto-memory excluded: 1 span" in replayed_folded
+    assert "delivered reply receipt" in replayed_open

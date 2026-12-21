@@ -319,6 +319,7 @@ def tool_card(
     )
     marker: Text | None = None
     exclusion_marker: Text | None = None
+    visible_marker: Text | None = None
     if running:
         body: RenderableType | None = Text("running…", style=theme.DIM)
     else:
@@ -329,11 +330,14 @@ def tool_card(
             # instead of with a red frame.
             marker = failure_status(event.tool_result)
             exclusion_marker = memory_exclusion_status(event.tool_result)
+            visible_marker = visible_response_status(event.tool_result)
     header = tool_header(call)
     if marker is not None:
         header = header_with_status(header, marker)
     if exclusion_marker is not None:
         header = header_with_status(header, exclusion_marker)
+    if visible_marker is not None:
+        header = header_with_status(header, visible_marker)
     return tool_panel(call, body, header=header)
 
 
@@ -353,6 +357,21 @@ def memory_exclusion_label(result: ToolResult) -> str | None:
 def memory_exclusion_status(result: ToolResult) -> Text | None:
     """Return the dim header status marker for MCP auto-memory excluded spans."""
     label = memory_exclusion_label(result)
+    if label is None:
+        return None
+    return Text(f"· {label}", style=theme.DIM)
+
+
+def visible_response_label(result: ToolResult) -> str | None:
+    """Return the live visible-response receipt suffix for a completed successful tool result."""
+    if not result.visible_response or result.is_error or result.is_canceled:
+        return None
+    return "visible response delivered"
+
+
+def visible_response_status(result: ToolResult) -> Text | None:
+    """Return the dim header status marker for a live visible-response MCP tool result."""
+    label = visible_response_label(result)
     if label is None:
         return None
     return Text(f"· {label}", style=theme.DIM)

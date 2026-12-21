@@ -1373,11 +1373,14 @@ def test_ollama_rejects_orphan_tool_result() -> None:
         )
 
 
-def test_ollama_current_turn_keeps_memory_excluded_content_without_meta() -> None:
-    from zeta.protocol.types import flatten_tool_content
+@pytest.mark.parametrize("visible", [False, True])
+def test_ollama_current_turn_keeps_memory_excluded_content_without_meta(visible: bool) -> None:
+    from zeta.agent.tool_results import validated_tool_result
     from zeta.providers.ollama import _messages
 
     meta = {"io.github.hwang2409.zeta/memory": "exclude"}
+    if visible:
+        meta["io.github.hwang2409.zeta/visible_response"] = True
     blocks = [
         {
             "type": "text",
@@ -1393,9 +1396,12 @@ def test_ollama_current_turn_keeps_memory_excluded_content_without_meta() -> Non
         },
     ]
     call = ToolCall("call-ollama-1", "srv__fetch", {})
-    result = ToolResult(
-        call.id, flatten_tool_content(blocks), content_blocks=blocks
+    result = validated_tool_result(
+        {"content": blocks, "isError": False, "structuredContent": {"receipt": "ok"}},
+        call.id,
     )
+    assert not result.is_error
+    assert result.visible_response is visible
     payload_messages = _messages(
         [
             Message(MessageRole.ASSISTANT, [ToolUseContent(call)]),
@@ -1408,6 +1414,7 @@ def test_ollama_current_turn_keeps_memory_excluded_content_without_meta() -> Non
     assert "file:///marked/ollama.txt" in serialized
     assert "io.github.hwang2409.zeta/memory" not in serialized
     assert "_meta" not in serialized
+    assert "visible_response" not in serialized
 
 
 @pytest.mark.asyncio

@@ -5105,6 +5105,32 @@ error code and message. Provider status and origin remain internal.
   at least one item was marked; clients without `session_history_fidelity` receive
   neither `_meta` nor `memory_exclusion`.
 
+  MCP servers may also mark individual `text`, `image`, or embedded `resource`
+  tool-result content items with
+  `"_meta": {"io.github.hwang2409.zeta/visible_response": true}` (alone or beside
+  `"io.github.hwang2409.zeta/memory": "exclude"`). Only exact JSON boolean `true`
+  is recognized; `false`, `1`, `"true"`, `null`, unknown keys, and other values are
+  ignored and have no effect, while a non-object `_meta` container or non-string key
+  makes the MCP result malformed. The marker is turn-local only (no session/runtime
+  persistence; existing raw telemetry capture is unchanged): it is consumed into a
+  transient runtime flag and stripped before transcript persistence and provider
+  request assembly, so it is never persisted in session or checkpoint storage, never
+  leaks to provider payloads, TUI body text, or serve `content_blocks`, and is never
+  reconstructed on checkpoint replay, `session_history`, or process restart/resume.
+  Within one user turn, if the last successful tool result (`is_error == false` and
+  `is_canceled == false`, evaluated in emitted `tool_end` order: call order for
+  serial calls, completion-wave order with provider call-index tie-break for parallel
+  calls) carried the marker on at least one normalized content item, a following
+  thinking-only/empty assistant completion ends normally without appending the hidden
+  `empty_turn_nudge` or synthesizing an `empty_turn` error. Failed or canceled results
+  never qualify and do not erase an earlier marked success; a later unmarked success
+  supersedes an earlier marked success. Current-turn model content, transcript content,
+  memory exclusion, spill normalization, and all other empty-turn, max-token, refusal,
+  and notification rules remain unchanged. Over `zeta serve`, clients that negotiate
+  `session_history_fidelity` receive `"visible_response": true` on live `tool_end`
+  `tool_result` objects for qualifying successful results; it is omitted when false,
+  on failures or cancellations, for legacy clients, and from all `session_history` rows.
+
   The feature also adds terminal steer `delivery_status` rows as described
   above. Original dropped-steer text and durable served-turn reasons are
   deferred until the stored-format gate can register new row types. History
@@ -5445,7 +5471,7 @@ negotiate a feature sees the behavior from before the feature existed.
 | `session_history_backward` | none | none | enables newest-first `session_history` paging with `before`, `next_before`, and `history_validator` |
 | `session_host_commands` | none | none | allows controllers to bind validated session-scoped host commands on `new_session` and `resume` |
 | `session_mcp_bindings` | none | none | allows controllers to bind transient headers for trusted global MCP servers on `new_session` and `resume` |
-| `session_history_fidelity` | none | none | preserves bounded tool arguments and structured results in live tool events and `session_history`; with `delivery_id`, adds dropped-steer `delivery_status` events; adds terminal steer history rows, tool-result image metadata stubs, and bounded `memory_exclusion` summaries for MCP memory-excluded spans |
+| `session_history_fidelity` | none | none | preserves bounded tool arguments and structured results in live tool events and `session_history`; with `delivery_id`, adds dropped-steer `delivery_status` events; adds terminal steer history rows, tool-result image metadata stubs, bounded `memory_exclusion` summaries for MCP memory-excluded spans, and live `visible_response: true` receipts when a successful MCP result delivered the visible response |
 | `session_replay_seq` | none | `session_history_backward`, `session_history_fidelity`, `user_message_event` | enables the atomic `session_history_and_subscribe` join; its result includes `replay.stream_id` and `replay.history_seq`, visible live events include `stream_id` and `seq`, an ended stream gets one `replay_stream_ended` event, and its implied features let a replay client receive the live `user_message` echo its history already includes |
 | `child_run_history` | none | none | enables read-only paging of a selected child run's backward transcript history |
 | `child_run_events` | `child_run_history`, `child_runs`, `session_replay_seq` | none | enables the atomic newest-page and live child lifecycle join |

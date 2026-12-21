@@ -1952,6 +1952,9 @@
         },
         "tool_call_id": {
           "type": "string"
+        },
+        "visible_response": {
+          "const": true
         }
       },
       "required": [

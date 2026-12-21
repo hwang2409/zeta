@@ -1148,8 +1148,10 @@ async def test_serve_live_and_history_mcp_memory_exclusion_negotiation_and_handl
 
     from tests.support.serve_contract import check_schema
 
+    visible_key = "io.github.hwang2409.zeta/visible_response"
+
     def make_blocks(*, marked: bool) -> list[dict[str, object]]:
-        meta_field = {"_meta": dict(_EXCLUDED_META)} if marked else {}
+        meta_field = {"_meta": {**_EXCLUDED_META, visible_key: True}} if marked else {}
         return [
             {
                 "type": "text",
@@ -1184,6 +1186,7 @@ async def test_serve_live_and_history_mcp_memory_exclusion_negotiation_and_handl
         *,
         marked: bool,
         live_features: list[str],
+        is_error: bool = False,
     ) -> tuple[dict[str, object], dict[str, object], dict[str, object], dict[str, object]]:
         backend = FakeBackend(
             [
@@ -1221,7 +1224,7 @@ async def test_serve_live_and_history_mcp_memory_exclusion_negotiation_and_handl
                 "vault__fetch",
                 lambda arguments: {
                     "content": make_blocks(marked=marked),
-                    "isError": False,
+                    "isError": is_error,
                     "structuredContent": {"k": "v"},
                 },
             )
@@ -1304,7 +1307,12 @@ async def test_serve_live_and_history_mcp_memory_exclusion_negotiation_and_handl
         encoded = json.dumps(wire_payload)
         assert "_meta" not in encoded
         assert "io.github.hwang2409.zeta/memory" not in encoded
+        assert visible_key not in encoded
 
+    assert live_fid_marked["tool_result"]["visible_response"] is True
+    assert "visible_response" not in live_leg_marked["tool_result"]
+    assert "visible_response" not in json.dumps(hist_fid_marked)
+    assert "visible_response" not in json.dumps(hist_leg_marked)
     assert live_fid_marked["tool_result"]["memory_exclusion"] == expected_summary
     assert row_fid_marked["tool_result"]["memory_exclusion"] == expected_summary
     assert all("_meta" not in b for b in live_fid_marked["tool_result"]["content_blocks"])
@@ -1332,6 +1340,16 @@ async def test_serve_live_and_history_mcp_memory_exclusion_negotiation_and_handl
         live_features=[],
     )
 
+    live_fid_error, _, _, _ = await run_live_and_history(
+        tmp_path / "marked-error",
+        marked=True,
+        live_features=["session_history_fidelity"],
+        is_error=True,
+    )
+    assert live_fid_error["tool_result"]["is_error"] is True
+    assert "visible_response" not in json.dumps(live_fid_error)
+    assert "_meta" not in json.dumps(live_fid_error)
+    assert "visible_response" not in live_fid_unmarked["tool_result"]
     assert "memory_exclusion" not in live_fid_unmarked["tool_result"]
     assert "memory_exclusion" not in row_fid_unmarked["tool_result"]
     assert "memory_exclusion" not in live_leg_unmarked["tool_result"]

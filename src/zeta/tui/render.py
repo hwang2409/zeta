@@ -45,6 +45,7 @@ from .cards.base import (
     Fold,
     command,
     memory_exclusion_label,
+    visible_response_label,
 )
 from .cards.base import (
     arguments as _arguments,
@@ -841,6 +842,9 @@ def fold_tool_result(
     exclusion = memory_exclusion_label(event.tool_result)
     if exclusion is not None:
         summary.append(f" · {exclusion}", style=theme.DIM)
+    visible = visible_response_label(event.tool_result)
+    if visible is not None:
+        summary.append(f" · {visible}", style=theme.DIM)
     if duration is not None:
         # Same line, same wrapping as the summary, so the outcome text is never cut for the duration.
         summary.append(f" {duration}", style=theme.DIM)
