@@ -20,6 +20,8 @@ from zeta.core.child_spawn_operation import (
     MAX_AGGREGATE_BYTES,
     MAX_OPERATION_RECORDS,
     MAX_RECORD_PAYLOAD_BYTES,
+    OPERATION_LOCK_SHARDS,
+    OPERATION_LOCKS_DIR,
     OPERATIONS_DIR,
     OPERATIONS_FILE,
     ChildSpawnLockKind,
@@ -42,6 +44,7 @@ from zeta.core.child_spawn_operation import (
     decode_aggregate_bytes,
     encode_aggregate,
     observe_child_spawn_locks,
+    operation_lock_shard_index,
     read_aggregate,
     track_child_spawn_lock,
 )
@@ -414,6 +417,79 @@ def test_payload_exceeding_P_fails_closed(monkeypatch: pytest.MonkeyPatch) -> No
     monkeypatch.setattr(op_mod, "MAX_RECORD_PAYLOAD_BYTES", 512)
     with pytest.raises(ChildSpawnOperationInvalidError, match="exceeds"):
         record.encode_payload()
+
+
+def test_over_capacity_rejections_keep_lock_directory_bounded(tmp_path: Path) -> None:
+    with pytest.raises(ChildSpawnOperationInvalidError, match="operation_digest"):
+        operation_lock_shard_index("not-a-digest")
+
+    manager, store, gen = _make_parent_store(tmp_path)
+    try:
+        admitted_identities: list[ChildSpawnOperationIdentity] = []
+        for idx in range(MAX_OPERATION_RECORDS):
+            ident = ChildSpawnOperationIdentity.from_wire(
+                f"admitted-op-{idx}",
+                {"session_id": store.session_id, "task": f"task-{idx}", "cwd": "/tmp"},
+            )
+            shard = operation_lock_shard_index(ident.operation_digest)
+            assert 0 <= shard < OPERATION_LOCK_SHARDS
+            assert operation_lock_shard_index(ident.operation_digest) == shard
+            admitted_identities.append(ident)
+            with ChildSpawnOperation.acquire(gen, ident.operation_digest) as op:
+                rec, created = op.admit_or_read(ident)
+                assert created and rec.state == "admitted"
+
+        agg_path = store.session_dir / OPERATIONS_DIR / OPERATIONS_FILE
+        before_bytes = agg_path.read_bytes()
+        before_ino = agg_path.stat().st_ino
+
+        # Send many distinct over-capacity operation IDs (> 4x shard count).
+        overflow_count = OPERATION_LOCK_SHARDS * 4
+        for idx in range(overflow_count):
+            extra = ChildSpawnOperationIdentity.from_wire(
+                f"overflow-secret-op-{idx}",
+                {"session_id": store.session_id, "task": f"overflow-task-{idx}", "cwd": "/tmp"},
+            )
+            with ChildSpawnOperation.acquire(gen, extra.operation_digest) as op:
+                with pytest.raises(ChildSpawnOperationCapacityError) as exc_info:
+                    op.admit_or_read(extra)
+                assert exc_info.value.code == "child_run_spawn_operation_capacity"
+
+        assert agg_path.read_bytes() == before_bytes
+        assert agg_path.stat().st_ino == before_ino
+
+        locks_dir = store.session_dir / OPERATIONS_DIR / OPERATION_LOCKS_DIR
+        lock_names = sorted(p.name for p in locks_dir.iterdir())
+        assert 1 <= len(lock_names) <= OPERATION_LOCK_SHARDS
+        valid_names = {f"shard-{i:03d}.lock" for i in range(OPERATION_LOCK_SHARDS)}
+        assert set(lock_names) <= valid_names
+        assert all("overflow" not in name for name in lock_names)
+
+        # Existing admitted IDs still retry and transition cleanly at full occupancy.
+        for idx in (0, MAX_OPERATION_RECORDS // 2, MAX_OPERATION_RECORDS - 1):
+            ident = admitted_identities[idx]
+            with ChildSpawnOperation.acquire(gen, ident.operation_digest) as op:
+                existing, created = op.admit_or_read(ident)
+                assert not created and existing.state == "admitted"
+                reserved = op.transition(
+                    "admitted",
+                    "reserved",
+                    run_id=f"{store.session_id}:{idx + 1}",
+                    child_index=idx + 1,
+                )
+                assert reserved.state == "reserved"
+                done = op.transition("reserved", "complete")
+                assert done.state == "complete"
+            with ChildSpawnOperation.acquire(gen, ident.operation_digest) as op:
+                replayed, created = op.admit_or_read(ident)
+                assert not created and replayed.state == "complete"
+                assert replayed.run_id == f"{store.session_id}:{idx + 1}"
+
+        # Lock directory remains bounded after retries as well.
+        assert len(list(locks_dir.iterdir())) <= OPERATION_LOCK_SHARDS
+    finally:
+        store.close()
+        manager._storage_lease.close()
 
 
 @pytest.mark.parametrize("seam", ["after-admit", "before-mkdir"])

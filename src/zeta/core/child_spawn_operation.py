@@ -39,6 +39,7 @@ OPERATIONS_DIR: Final = "child-run-operations"
 OPERATIONS_FILE: Final = "operations.json"
 OPERATIONS_LOCK_FILE: Final = "operations.lock"
 OPERATION_LOCKS_DIR: Final = "locks"
+OPERATION_LOCK_SHARDS: Final = 128
 SCHEMA_VERSION: Final = 1
 
 # Exact aggregate capacity accounting (N, P, F, E, A):
@@ -1044,6 +1045,17 @@ def _close_fds(*fds: int) -> None:
                 pass
 
 
+def operation_lock_shard_index(operation_digest: str) -> int:
+    """Map a validated 64-hex operation digest deterministically to a bounded lock shard."""
+    if not _is_lower_hex(operation_digest, (64,)):
+        raise ChildSpawnOperationInvalidError("invalid operation_digest")
+    return int(operation_digest[:16], 16) % OPERATION_LOCK_SHARDS
+
+
+def _operation_lock_name(operation_digest: str) -> str:
+    return f"shard-{operation_lock_shard_index(operation_digest):03d}.lock"
+
+
 def _can_admit_count(existing_count: int) -> bool:
     new_count = existing_count + 1
     return (
@@ -1130,12 +1142,14 @@ class ChildSpawnOperation:
         *,
         parent_generation: ParentGeneration,
         operation_digest: str,
+        lock_name: str,
         parent_fd: int,
         ops_dir_fd: int,
         lock_fd: int,
     ) -> None:
         self.parent_generation = parent_generation
         self.operation_digest = operation_digest
+        self._lock_name = lock_name
         self._parent_fd = parent_fd
         self._ops_dir_fd = ops_dir_fd
         self._lock_fd = lock_fd
@@ -1152,10 +1166,9 @@ class ChildSpawnOperation:
     def acquire(
         cls, parent_generation: ParentGeneration, operation_digest: str
     ) -> ChildSpawnOperation:
-        """Pin parent generation and acquire the nonblocking per-operation flock off-loop."""
+        """Pin parent generation and acquire the nonblocking sharded operation flock off-loop."""
         require_child_spawn_operation_epoch(parent_generation.observed_storage_epoch)
-        if not _is_lower_hex(operation_digest, (64,)):
-            raise ChildSpawnOperationInvalidError("invalid operation_digest")
+        lock_name = _operation_lock_name(operation_digest)
 
         with track_child_spawn_lock(ChildSpawnLockKind.OPERATION):
             parent_fd = -1
@@ -1220,7 +1233,7 @@ class ChildSpawnOperation:
                 _check_private_directory(locks_dir_fd, OPERATION_LOCKS_DIR)
 
                 lock_fd = open_created(
-                    f"{operation_digest}.lock",
+                    lock_name,
                     os.O_RDWR
                     | os.O_CREAT
                     | os.O_NOFOLLOW
@@ -1230,17 +1243,18 @@ class ChildSpawnOperation:
                     dir_fd=locks_dir_fd,
                 )
                 os.set_inheritable(lock_fd, False)
-                _check_private_regular(lock_fd, f"{operation_digest}.lock")
+                _check_private_regular(lock_fd, lock_name)
                 try:
                     fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 except BlockingIOError as exc:
                     raise ChildSpawnOperationBusyError("operation_busy") from exc
-                _check_private_regular(lock_fd, f"{operation_digest}.lock")
+                _check_private_regular(lock_fd, lock_name)
                 os.close(locks_dir_fd)
                 locks_dir_fd = -1
                 return cls(
                     parent_generation=parent_generation,
                     operation_digest=operation_digest,
+                    lock_name=lock_name,
                     parent_fd=parent_fd,
                     ops_dir_fd=ops_dir_fd,
                     lock_fd=lock_fd,
@@ -1278,7 +1292,7 @@ class ChildSpawnOperation:
             != self.parent_generation.directory_identity
         ):
             raise ChildSpawnOperationGenerationError("parent session generation changed")
-        _check_private_regular(self._lock_fd, f"{self.operation_digest}.lock")
+        _check_private_regular(self._lock_fd, self._lock_name)
 
     @contextmanager
     def _aggregate_locked(
