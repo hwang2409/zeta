@@ -483,6 +483,9 @@ def project_child_worktree(lifecycle: Mapping[str, Any] | None) -> dict[str, str
         "path": _bounded_text(path, 4096),
         "branch": _bounded_text(branch, 1024),
     }
+    base = raw.get("base")
+    if type(base) is str and base:
+        projected["base"] = _bounded_text(base, 1024)
     base_sha = raw.get("base_sha")
     if type(base_sha) is str and base_sha:
         projected["base_sha"] = _bounded_text(base_sha, 64)

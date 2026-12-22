@@ -245,6 +245,12 @@ ACCEPTED_KEY_SETS: Final[dict[str, frozenset[str]]] = {
         "initial_settings_state",
     }),
     "zeta.child_run_spawn_operation_v1": frozenset({"version", "records"}),
+    "zeta.child_run_spawn_operation_v1.worktree": frozenset({
+        "name", "path", "branch", "base", "base_sha",
+    }),
+    "agent_lifecycle.worktree": frozenset({
+        "name", "path", "branch", "base", "base_sha", "state",
+    }),
     "zeta.session_tree_budget_window_event_v1": frozenset({
         "transition", "event_id", "window_id", "session_tree_budget_window", "metric", "threshold_percent",
         "source_session_id", "source_kind", "previous_window_id", "skipped_windows",

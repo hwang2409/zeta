@@ -538,12 +538,16 @@ def _child_worktree_label(lifecycle: Any) -> str:
     if wt is None:
         return ""
     branch = strip_terminal_controls(wt["branch"])
-    base_sha = wt.get("base_sha")
-    label = (
-        f"wt {branch}@{strip_terminal_controls(base_sha[:12])}"
-        if base_sha
-        else f"wt {branch}"
-    )
+    base = strip_terminal_controls(wt["base"]) if wt.get("base") else ""
+    base_sha = strip_terminal_controls(wt["base_sha"][:12]) if wt.get("base_sha") else ""
+    if base and base_sha:
+        label = f"wt {branch} {base}@{base_sha}"
+    elif base:
+        label = f"wt {branch} {base}"
+    elif base_sha:
+        label = f"wt {branch}@{base_sha}"
+    else:
+        label = f"wt {branch}"
     if state := wt.get("state"):
         label = f"{label} ({strip_terminal_controls(state)})"
     return label[:64] + "..." if len(label) > 64 else label

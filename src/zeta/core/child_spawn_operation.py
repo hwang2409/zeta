@@ -135,7 +135,7 @@ _REPOSITORY_KEYS: Final[frozenset[str]] = frozenset(
     {"root", "common_dir", "device", "inode"}
 )
 _WORKTREE_KEYS: Final[frozenset[str]] = frozenset(
-    {"name", "path", "branch", "base_sha"}
+    {"name", "path", "branch", "base", "base_sha"}
 )
 _FAILURE_KEYS: Final[frozenset[str]] = frozenset({"code"})
 
@@ -459,6 +459,19 @@ def _validate_branch(value: object) -> str:
     return value
 
 
+def _validate_base(value: object) -> str:
+    raw = _utf8_bytes(value, "worktree.base")
+    assert isinstance(value, str)
+    if (
+        not 1 <= len(raw) <= MAX_BRANCH_BYTES
+        or not value.strip()
+        or "\x00" in value
+        or value != value.strip()
+    ):
+        raise ChildSpawnOperationInvalidError("invalid worktree.base")
+    return value
+
+
 def _validate_run_id(value: object) -> str:
     raw = _utf8_bytes(value, "run_id")
     assert isinstance(value, str)
@@ -563,12 +576,14 @@ class WorktreeReservation:
     name: str
     path: str
     branch: str
+    base: str
     base_sha: str
 
     def __post_init__(self) -> None:
         _validate_worktree_name(self.name)
         _validate_normalized_abs_path(self.path, "worktree.path")
         _validate_branch(self.branch)
+        _validate_base(self.base)
         if not _is_lower_hex(self.base_sha, (40, 64)):
             raise ChildSpawnOperationInvalidError(
                 "worktree.base_sha must be 40 or 64 lowercase hex characters"
@@ -579,17 +594,25 @@ class WorktreeReservation:
             "name": self.name,
             "path": self.path,
             "branch": self.branch,
+            "base": self.base,
             "base_sha": self.base_sha,
         }
 
     @classmethod
     def from_mapping(cls, value: object) -> WorktreeReservation:
-        if type(value) is not dict or value.keys() != _WORKTREE_KEYS:
+        if type(value) is not dict:
+            raise ChildSpawnOperationInvalidError("invalid worktree object")
+        try:
+            reject_unknown_keys(value, "zeta.child_run_spawn_operation_v1.worktree")
+        except StorageFormatError as exc:
+            raise ChildSpawnOperationInvalidError(str(exc)) from None
+        if value.keys() != _WORKTREE_KEYS:
             raise ChildSpawnOperationInvalidError("invalid worktree object")
         return cls(
             name=value["name"],
             path=value["path"],
             branch=value["branch"],
+            base=value["base"],
             base_sha=value["base_sha"],
         )
 
@@ -619,6 +642,10 @@ class WorktreeTarget:
     @property
     def branch(self) -> str:
         return self.worktree.branch
+
+    @property
+    def base(self) -> str:
+        return self.worktree.base
 
     @property
     def base_sha(self) -> str:
@@ -735,7 +762,7 @@ def canonical_wire_worktree(value: object) -> dict[str, str]:
         raise ValueError("worktree fields must be strict UTF-8") from None
     if len(name_bytes) > MAX_WORKTREE_NAME_BYTES or not WORKTREE_NAME_RE.fullmatch(name):
         raise ValueError(f"bad worktree name {name!r}")
-    if len(base_bytes) > MAX_BRANCH_BYTES or "\x00" in base:
+    if len(base_bytes) > MAX_BRANCH_BYTES or "\x00" in base or base != base.strip():
         raise ValueError(f"bad worktree base {base!r}")
     if len(branch_bytes) > MAX_BRANCH_BYTES or "\x00" in branch or branch != branch.strip():
         raise ValueError(f"bad worktree branch {branch!r}")

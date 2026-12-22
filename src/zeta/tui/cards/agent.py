@@ -60,6 +60,7 @@ if TYPE_CHECKING:
 AGENT_TOOL_NAME = "agent"
 MAX_ARGUMENTS = 140
 MAX_RESULT = 180
+MAX_WORKTREE_LINE = 256
 MAX_TAIL_LINES = 20
 MAX_RECEIPT_LINES = 8
 MAX_RECEIPT_DESCRIPTION = 60
@@ -210,12 +211,18 @@ def format_child_worktree_line(lifecycle: Mapping[str, Any] | None) -> str | Non
     if wt is None:
         return None
     parts = [f"worktree: {strip_terminal_controls(wt['branch'])}"]
-    if base_sha := wt.get("base_sha"):
-        parts.append(f"base {strip_terminal_controls(base_sha[:12])}")
+    base = strip_terminal_controls(wt["base"]) if wt.get("base") else ""
+    base_sha = strip_terminal_controls(wt["base_sha"][:12]) if wt.get("base_sha") else ""
+    if base and base_sha:
+        parts.append(f"base {base}@{base_sha}")
+    elif base:
+        parts.append(f"base {base}")
+    elif base_sha:
+        parts.append(f"base {base_sha}")
     if state := wt.get("state"):
         parts.append(strip_terminal_controls(state))
     parts.append(strip_terminal_controls(wt["path"]))
-    return _truncate(" · ".join(parts), MAX_RESULT)
+    return _truncate(" · ".join(parts), MAX_WORKTREE_LINE)
 
 
 def _receipt_status(

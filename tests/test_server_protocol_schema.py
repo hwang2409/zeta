@@ -114,7 +114,12 @@ _CHILD = {"child_instance_id": "c1", "child_session_path": "agents/1", "descript
     ("/methods/child_run_spawn/result", {
         "data": {
             "accepted": True, "run_id": "s1:1", "duplicate": False,
-            "worktree": {"path": "/repo/.worktrees/wt-1", "branch": "feat/wt-1", "base_sha": "a" * 40},
+            "worktree": {
+                "path": "/repo/.worktrees/wt-1",
+                "branch": "feat/wt-1",
+                "base": "origin/main",
+                "base_sha": "a" * 40,
+            },
         },
     }),
     ("/methods/child_run_spawn/result", {

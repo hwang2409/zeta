@@ -88,6 +88,7 @@ def resolve_target(request: WorktreeRequest, repository_cwd: Path) -> WorktreeTa
             name=resolved.name,
             path=str(resolved.path),
             branch=resolved.branch,
+            base=request.base,
             base_sha=resolved.base_sha,
         ),
     )
@@ -138,6 +139,7 @@ def reserve_or_recover(
             "name": target.name,
             "path": target.path,
             "branch": target.branch,
+            "base": target.base,
             "base_sha": target.base_sha,
         },
     )
@@ -216,6 +218,7 @@ def create_worktree(
     receipt = create(Repo(repo_cwd), request.name, branch=request.branch, base=request.base, owner=owner, owner_pid=os.getpid())
     record = {"name": request.name, "path": receipt["path"], "branch": request.branch}
     if include_base_sha:
+        record["base"] = request.base
         record["base_sha"] = receipt["base"]
     return record
 
@@ -293,7 +296,7 @@ class ChildDirectory:
         """Install a proved reserved/recovered worktree onto this ChildDirectory."""
         self.request = WorktreeRequest(
             reservation.target.name,
-            reservation.target.base_sha,
+            reservation.target.base,
             reservation.target.branch,
         )
         self.record = dict(reservation.record)

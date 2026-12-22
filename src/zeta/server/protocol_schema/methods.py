@@ -194,7 +194,7 @@ DEFS: dict[str, dict[str, object]] = {
     "RestartReport": _object({"serve": BOOLEAN, "sessions": STRINGS, "complete": BOOLEAN}),
     "ChildRunWorktree": _object(
         {"path": STRING, "branch": STRING},
-        {"base_sha": STRING, "state": STRING},
+        {"base": STRING, "base_sha": STRING, "state": STRING},
     ),
     "ChildRun": _object(
         {
@@ -859,7 +859,9 @@ METHODS: dict[str, dict[str, dict[str, object]]] = {
             {"accepted": {"const": True}, "run_id": STRING},
             {
                 "duplicate": BOOLEAN,
-                "worktree": _object({"path": STRING, "branch": STRING, "base_sha": STRING}),
+                "worktree": _object(
+                    {"path": STRING, "branch": STRING, "base": STRING, "base_sha": STRING}
+                ),
             },
         ),
     },

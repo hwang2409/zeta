@@ -50,21 +50,24 @@ class SpawnChildOutcome:
 
 
 def public_reply_worktree(record: Mapping[str, Any] | None) -> dict[str, str] | None:
-    """Project `{path, branch, base_sha}` for the direct `child_run_spawn` reply."""
+    """Project `{path, branch, base, base_sha}` for the direct `child_run_spawn` reply."""
     if not isinstance(record, Mapping):
         return None
     path = record.get("path")
     branch = record.get("branch")
+    base = record.get("base")
     base_sha = record.get("base_sha")
     if (
         type(path) is str
         and path
         and type(branch) is str
         and branch
+        and type(base) is str
+        and base
         and type(base_sha) is str
         and base_sha
     ):
-        return {"path": path, "branch": branch, "base_sha": base_sha}
+        return {"path": path, "branch": branch, "base": base, "base_sha": base_sha}
     return None
 
 
@@ -74,6 +77,7 @@ def _record_reply_worktree(record: ChildSpawnOperationRecord) -> dict[str, str] 
     return {
         "path": record.worktree.path,
         "branch": record.worktree.branch,
+        "base": record.worktree.base,
         "base_sha": record.worktree.base_sha,
     }
 
@@ -119,6 +123,7 @@ def _lifecycle_matches_record(
         wt.get("name") == record.worktree.name
         and wt.get("path") == record.worktree.path
         and wt.get("branch") == record.worktree.branch
+        and wt.get("base") == record.worktree.base
         and wt.get("base_sha") == record.worktree.base_sha
     )
 
@@ -421,6 +426,7 @@ class IdempotentSpawnSession:
                         "name": self.record.target.name,
                         "path": self.record.target.path,
                         "branch": self.record.target.branch,
+                        "base": self.record.target.base,
                         "base_sha": self.record.target.base_sha,
                     },
                 )
@@ -501,6 +507,7 @@ class IdempotentSpawnSession:
                     "name": self.record.target.name,
                     "path": self.record.target.path,
                     "branch": self.record.target.branch,
+                    "base": self.record.target.base,
                     "base_sha": self.record.target.base_sha,
                 },
             )

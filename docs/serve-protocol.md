@@ -3667,8 +3667,8 @@ Request `idempotent_child_run_spawn_v1` alongside `child_run_control_v1` in
 `hello.features`. The server echoes `idempotent_child_run_spawn_v1` only when
 the home has enabled storage epoch 21 (the shared epoch-21 train); on an
 epoch-20 home the feature stays off, neither the operation aggregate nor
-`agent_lifecycle.worktree.base_sha` is written, and legacy `child_run_spawn`
-remains unchanged. Without negotiating `idempotent_child_run_spawn_v1`, passing
+`agent_lifecycle.worktree.base` / `agent_lifecycle.worktree.base_sha` is
+written, and legacy `child_run_spawn` remains unchanged. Without negotiating `idempotent_child_run_spawn_v1`, passing
 `worktree` or `operation_id` returns `-32602` `invalid_params`.
 
 When negotiated, `child_run_spawn` accepts two optional fields in addition to
@@ -3700,11 +3700,12 @@ duplicate?, worktree?}}`:
   first durable completion, and `true` when recovering an already-completed
   live or terminal run (including across a serve restart) without creating a
   second child, worktree, or start row.
-- `worktree` is `{path, branch, base_sha}` when the child uses a worktree,
-  where `base_sha` is the resolved commit SHA recorded on the worktree receipt
-  and in `agent_lifecycle.worktree.base_sha`. The same `worktree` object (plus
-  terminal lifecycle `state`, `"removed"` or `"kept: <reason>"`, once released)
-  appears on `ChildRun` rows in `agent_run_catalog`, `child_run_list`,
+- `worktree` is `{path, branch, base, base_sha}` when the child uses a
+  worktree, where `base` is the requested base ref (such as `origin/main`) and
+  `base_sha` is the resolved commit SHA recorded on the worktree receipt and in
+  `agent_lifecycle.worktree`. The same `worktree` object (plus terminal
+  lifecycle `state`, `"removed"` or `"kept: <reason>"`, once released) appears
+  on `ChildRun` rows in `agent_run_catalog`, `child_run_list`,
   `child_run_events`, history `child_started`/`child_ended` rows, and live
   `child_started`/`child_progress`/`child_ended` events. Internal operation
   metadata (`operation_id`, digests, repository identity, failure internals) is
@@ -5624,7 +5625,7 @@ negotiate a feature sees the behavior from before the feature existed.
 | `home_settings_v1` | none | none | enables the [home settings](#home-settings-home_settings_v1-feature) resource family |
 | `agent_run_catalog_v1` | none | none | enables the [agent run catalog](#agent-run-catalog-agent_run_catalog_v1-feature) resource family |
 | `child_run_control_v1` | none | none | enables the [child run control](#child-run-control-child_run_control_v1-feature) resource family |
-| `idempotent_child_run_spawn_v1` | `child_run_control_v1` | none | `child_run_spawn` accepts optional `worktree {name, base, branch?}` (mutually exclusive with `cwd`) and optional `operation_id` (1-128 UTF-8 bytes) for durable idempotent spawn and worktree recovery; returns `duplicate` and `worktree {path, branch, base_sha}` (needs storage epoch 21) |
+| `idempotent_child_run_spawn_v1` | `child_run_control_v1` | none | `child_run_spawn` accepts optional `worktree {name, base, branch?}` (mutually exclusive with `cwd`) and optional `operation_id` (1-128 UTF-8 bytes) for durable idempotent spawn and worktree recovery; returns `duplicate` and `worktree {path, branch, base, base_sha}` (needs storage epoch 21) |
 | `mcp_management_v1` | none | none | enables the [MCP management](#mcp-management-mcp_management_v1-feature) resource family |
 | `mcp_auth_complete_v1` | `mcp_management_v1` | none | enables `mcp_auth_complete` and `mcp_auth_start` `remote:true`, which returns the provider URL in the start reply; see [remote MCP authorization](#remote-mcp-authorization-mcp_auth_complete_v1-feature) |
 | `account_list_idle_v1` | none | none | enables controller-only idle `account_list` and named `login_start`; adds public failed-account identity to live auth errors for controllers and observers |

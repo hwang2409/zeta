@@ -81,6 +81,7 @@ def _sample_target(root: str = "/repo") -> WorktreeTarget:
             name="zeta-565",
             path=f"{root}/.worktrees/zeta-565",
             branch="feat/zeta-565",
+            base="origin/main",
             base_sha="a" * 40,
         ),
     )
@@ -114,6 +115,7 @@ def _maximal_worktree_record(index: int) -> ChildSpawnOperationRecord:
             name=name,
             path=wt_path,
             branch=branch,
+            base=branch,
             base_sha="f" * 64,
         ),
         failure=OperationFailure("repository_unavailable"),
@@ -247,7 +249,21 @@ def test_closed_variants_schema_and_fail_closed_decoding(tmp_path: Path) -> None
     with pytest.raises(ChildSpawnOperationInvalidError):
         WorktreeTarget(
             target.repository,
-            WorktreeReservation("w1", "/repo/.worktrees/other", "b1", "a" * 40),
+            WorktreeReservation("w1", "/repo/.worktrees/other", "b1", "origin/main", "a" * 40),
+        )
+    for bad_base in ("", "   ", " origin/main", "origin/main ", "origin\x00main", "b" * 1025):
+        with pytest.raises(ChildSpawnOperationInvalidError):
+            WorktreeReservation("w1", "/repo/.worktrees/w1", "b1", bad_base, "a" * 40)
+    with pytest.raises(ChildSpawnOperationInvalidError):
+        WorktreeReservation.from_mapping(
+            {
+                "name": "w1",
+                "path": "/repo/.worktrees/w1",
+                "branch": "b1",
+                "base": "origin/main",
+                "base_sha": "a" * 40,
+                "extra": "nope",
+            }
         )
 
     # Duplicate JSON keys, unknown keys, non-canonical formatting, wrong map key fail closed.
@@ -379,6 +395,7 @@ def test_exact_capacity_equation_maximal_fixture_and_129th_refusal(tmp_path: Pat
                             name=f"wt-{idx}",
                             path=f"/repo/.worktrees/wt-{idx}",
                             branch=f"wt-{idx}",
+                            base="origin/main",
                             base_sha="b" * 40,
                         ),
                     )

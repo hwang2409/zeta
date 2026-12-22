@@ -259,7 +259,7 @@ async def test_epoch_20_keeps_feature_and_base_sha_off_while_preserving_legacy_s
         store = server.controllers.attached().runtime.loop.store
         assert not (store.session_dir / OPERATIONS_DIR).exists()
 
-        # Even if a child lifecycle has a worktree at epoch 20, base_sha is stripped on write.
+        # Even if a child lifecycle has a worktree at epoch 20, base and base_sha are stripped on write.
         child_dir = store.session_dir / "agents" / "99"
         await asyncio.to_thread(
             _write_child_lifecycle_sync,
@@ -273,10 +273,12 @@ async def test_epoch_20_keeps_feature_and_base_sha_off_while_preserving_legacy_s
                 "name": "w1",
                 "path": str(repo / ".worktrees/w1"),
                 "branch": "w1",
+                "base": "origin/main",
                 "base_sha": "a" * 40,
             },
         )
         persisted = json.loads((child_dir / "agent_lifecycle.json").read_text())
+        assert "base" not in persisted["worktree"]
         assert "base_sha" not in persisted["worktree"]
 
 
@@ -411,13 +413,14 @@ async def test_worktree_retry_across_restart_conflict_secrecy_and_surfaces(
         "session_id": "",
         "agent_type": "general",
         "task": secret_task,
-        "worktree": {"name": "wt-alpha", "base": "main", "branch": "feat/wt-alpha"},
+        "worktree": {"name": "wt-alpha", "base": "origin/main", "branch": "feat/wt-alpha"},
         "operation_id": secret_op_id,
     }
     expected_wt_path = str(repo / ".worktrees" / "wt-alpha")
     expected_reply_wt = {
         "path": expected_wt_path,
         "branch": "feat/wt-alpha",
+        "base": "origin/main",
         "base_sha": base_sha,
     }
 
@@ -510,6 +513,7 @@ async def test_worktree_retry_across_restart_conflict_secrecy_and_surfaces(
             "name": "wt-alpha",
             "path": expected_wt_path,
             "branch": "feat/wt-alpha",
+            "base": "origin/main",
             "base_sha": base_sha,
         }
 
@@ -534,7 +538,7 @@ async def test_worktree_retry_across_restart_conflict_secrecy_and_surfaces(
         )
         rendered_receipt = _render_rich(start_receipt)
         assert "feat/wt-alpha" in rendered_receipt
-        assert base_sha[:12] in rendered_receipt
+        assert f"origin/main@{base_sha[:12]}" in rendered_receipt
         assert expected_wt_path in rendered_receipt
 
         from zeta.tui.cards.agent import format_child_worktree_line
@@ -548,7 +552,7 @@ async def test_worktree_retry_across_restart_conflict_secrecy_and_surfaces(
         )
         rendered_progress = _render_rich(progress_render)
         assert "feat/wt-alpha" in rendered_progress
-        assert base_sha[:12] in rendered_progress
+        assert f"origin/main@{base_sha[:12]}" in rendered_progress
 
         expanded_panel = await asyncio.to_thread(
             AgentCard.render_expanded,
@@ -559,7 +563,7 @@ async def test_worktree_retry_across_restart_conflict_secrecy_and_surfaces(
         )
         rendered_expanded = _render_rich(expanded_panel)
         assert "feat/wt-alpha" in rendered_expanded
-        assert base_sha[:12] in rendered_expanded
+        assert f"origin/main@{base_sha[:12]}" in rendered_expanded
 
         # Re-subscribe parent replay stream so we receive the live child_ended event.
         rejoined = await client.request(
@@ -596,6 +600,7 @@ async def test_worktree_retry_across_restart_conflict_secrecy_and_surfaces(
         started_rows = [m for m in hist if m.get("event") == "child_started" and m.get("run_id") == run_id]
         ended_rows = [m for m in hist if m.get("event") == "child_ended" and m.get("run_id") == run_id]
         assert len(started_rows) == 1
+        assert started_rows[0]["child"]["worktree"]["base"] == "origin/main"
         assert started_rows[0]["child"]["worktree"]["base_sha"] == base_sha
         assert len(ended_rows) == 1
         assert ended_rows[0]["child"]["worktree"] == {**expected_reply_wt, "state": "removed"}
@@ -654,15 +659,16 @@ async def test_worktree_retry_across_restart_conflict_secrecy_and_surfaces(
         parent_bar = "".join(text for _, text in status_toolbar(tui, terminal_width=140))
         assert "wt feat/wt-alpha" not in parent_bar
 
-        # Child view of worktree child shows its own branch, base SHA, and terminal state.
+        # Child view of worktree child shows its own branch, requested base, base SHA, and terminal state.
         tui._agent_navigation._path_stack = [root_dir, child_dir]
         tui._agent_navigation.current_path = child_dir
         child_status = await asyncio.to_thread(viewed_session_status, tui)
-        assert f"wt feat/wt-alpha@{base_sha[:12]} (removed)" == child_status["worktree_label"]
+        expected_label = f"wt feat/wt-alpha origin/main@{base_sha[:12]} (removed)"
+        assert expected_label == child_status["worktree_label"]
         child_bar = "".join(
             text for _, text in await asyncio.to_thread(status_toolbar, tui, 140)
         )
-        assert f"wt feat/wt-alpha@{base_sha[:12]} (removed)" in child_bar
+        assert expected_label in child_bar
 
         # Child view of non-worktree sibling does NOT mix in worktree state.
         tui._agent_navigation._path_stack = [root_dir, sibling_dir]
@@ -779,6 +785,7 @@ async def test_crash_recovery_adopts_receiptless_worktree_and_ignores_mutated_ba
             "worktree": {
                 "path": target.path,
                 "branch": "feat/wt-crash",
+                "base": "main",
                 "base_sha": base_sha,
             },
         }
@@ -1227,6 +1234,7 @@ async def test_negotiated_worktree_without_operation_id_and_plan_mode_refusal(
         assert data["worktree"] == {
             "path": str(repo / ".worktrees" / "wt-noid"),
             "branch": "feat/wt-noid",
+            "base": "main",
             "base_sha": base_sha,
         }
         assert not (store.session_dir / OPERATIONS_DIR / OPERATIONS_FILE).exists()
@@ -1286,6 +1294,7 @@ async def test_worktree_ready_recovery_adopts_without_recreate_and_missing_becom
             "worktree": {
                 "path": target_ok.path,
                 "branch": "feat/wt-ready-ok",
+                "base": "main",
                 "base_sha": base_sha,
             },
         }
@@ -1459,6 +1468,7 @@ async def test_ordinary_reserved_crash_before_lifecycle_and_dirty_worktree_kept_
         wt_end = ended["child"]["worktree"]
         assert wt_end["path"] == str(repo / ".worktrees" / "wt-dirty")
         assert wt_end["branch"] == "feat/wt-dirty"
+        assert wt_end["base"] == "main"
         assert wt_end["base_sha"] == base_sha
         assert wt_end["state"].startswith("kept: ")
         assert dirty_file.read_text() == "uncommitted work\n"

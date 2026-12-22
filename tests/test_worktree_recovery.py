@@ -79,6 +79,7 @@ def test_repository_binding_ignores_mutable_cwd_and_symbolic_base_drift(
     assert target.repository.common_dir == str(repo_a / ".git")
     assert target.path == str(repo_a / ".worktrees/w1")
     assert target.branch == "feat/w1"
+    assert target.base == "main"
     assert target.base_sha == base_sha_a
     # Target resolution must not create .worktrees or receipts.
     assert not (repo_a / ".worktrees").exists()
@@ -96,6 +97,7 @@ def test_repository_binding_ignores_mutable_cwd_and_symbolic_base_drift(
         "name": "w1",
         "path": str(repo_a / ".worktrees/w1"),
         "branch": "feat/w1",
+        "base": "main",
         "base_sha": base_sha_a,
     }
     assert not (repo_b / ".worktrees").exists()
@@ -143,10 +145,10 @@ from pathlib import Path
 from zeta.core.child_spawn_operation import RepositoryIdentity, WorktreeReservation, WorktreeTarget
 from zeta.worktrees.child import reserve_or_recover
 
-root, common, dev, ino, name, path, branch, base_sha, owner = sys.argv[1:]
+root, common, dev, ino, name, path, branch, base, base_sha, owner = sys.argv[1:]
 target = WorktreeTarget(
     RepositoryIdentity(root=root, common_dir=common, device=int(dev), inode=int(ino)),
-    WorktreeReservation(name=name, path=path, branch=branch, base_sha=base_sha),
+    WorktreeReservation(name=name, path=path, branch=branch, base=base, base_sha=base_sha),
 )
 reserve_or_recover(target, owner, after_worktree_add=lambda _p: os._exit(73))
 """
@@ -162,6 +164,7 @@ reserve_or_recover(target, owner, after_worktree_add=lambda _p: os._exit(73))
             target.name,
             target.path,
             target.branch,
+            target.base,
             target.base_sha,
             "parent:7",
         ],
@@ -209,6 +212,7 @@ reserve_or_recover(target, owner, after_worktree_add=lambda _p: os._exit(73))
         "name": "w-crash",
         "path": target.path,
         "branch": "feat/crash",
+        "base": "main",
         "base_sha": base_sha,
     }
     assert directory.cwd_override == target.path
@@ -389,6 +393,7 @@ async def test_worktree_off_loop_guard_lock_order_and_full_primitive_transaction
             assert ready.state == "worktree_ready"
             directory = ChildDirectory()
             record = directory.adopt(recovered)
+            assert record["base"] == "main"
             assert record["base_sha"] == base_sha
             done = await op.transition_async("worktree_ready", "complete")
             assert done.state == "complete"

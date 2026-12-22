@@ -229,7 +229,7 @@ FEATURE_EFFECTS: dict[FeatureDescriptor, str] = {
     FeatureDescriptor.IDEMPOTENT_CHILD_RUN_SPAWN_V1: (
         '`child_run_spawn` accepts optional `worktree {name, base, branch?}` (mutually exclusive with `cwd`) '
         'and optional `operation_id` (1-128 UTF-8 bytes) for durable idempotent spawn and worktree recovery; '
-        'returns `duplicate` and `worktree {path, branch, base_sha}` (needs storage epoch 21)'
+        'returns `duplicate` and `worktree {path, branch, base, base_sha}` (needs storage epoch 21)'
     ),
     FeatureDescriptor.MCP_MANAGEMENT_V1: 'enables the [MCP management](#mcp-management-mcp_management_v1-feature) resource family',
     FeatureDescriptor.MCP_AUTH_COMPLETE_V1: (
