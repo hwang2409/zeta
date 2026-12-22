@@ -536,3 +536,175 @@ def test_epoch_21_mcp_memory_exclusion_round_trips_and_epoch_20_writer_refuses(
     with pytest.raises(StorageFormatError, match="newer than writer capability 20"):
         open_writer(home, capability=20)
     assert _digest_tree(home) == before_refusal
+
+
+@pytest.mark.platform
+def test_epoch_21_combined_home_round_trips_and_epoch_20_refuses_without_mutation(
+    tmp_path: Path,
+) -> None:
+    from zeta.core.child_spawn_operation import (
+        ChildSpawnOperation,
+        ChildSpawnOperationIdentity,
+        ParentGeneration,
+        RepositoryIdentity,
+        WorktreeReservation,
+        WorktreeTarget,
+    )
+    from zeta.core.session import SessionManager
+    from zeta.core.store import ConversationStore
+    from zeta.protocol.types import Message, MessageRole, TextContent, ToolResult
+    from zeta.storage_format import open_writer, verify
+
+    home = tmp_path / "home"
+    home.mkdir(mode=0o700)
+    advance(home, expected_epoch=0, target_epoch=20)
+    advance(home, expected_epoch=20, target_epoch=21)
+    assert _manifest_epoch(home) == 21
+    assert WRITER_EPOCH == 21
+
+    meta = {"io.github.hwang2409.zeta/memory": "exclude"}
+    base_sha = "b" * 40
+    worktree_target = WorktreeTarget(
+        repository=RepositoryIdentity(
+            root=str(tmp_path / "repo"),
+            common_dir=str(tmp_path / "repo" / ".git"),
+            device=11,
+            inode=99,
+        ),
+        worktree=WorktreeReservation(
+            name="compat-wt",
+            path=str(tmp_path / "repo" / ".worktrees" / "compat-wt"),
+            branch="feat/compat-wt",
+            base="origin/main",
+            base_sha=base_sha,
+        ),
+    )
+    op_identity = ChildSpawnOperationIdentity.from_wire(
+        "compat-op-1",
+        {
+            "session_id": "compat",
+            "agent_type": "general",
+            "task": "compat task",
+            "worktree": {"name": "compat-wt", "base": "origin/main", "branch": "feat/compat-wt"},
+        },
+    )
+
+    registry = ProjectRegistry(home / "projects")
+    manager = SessionManager(home)
+    try:
+        project = registry.create_project("compat", "combined epoch 21", tmp_path).project_id
+        opened = manager.create(provider="codex", model="offline", cwd=tmp_path, project_id=project)
+        sender = f"remote/{project}/peer"
+        try:
+            assert manager.set_relay_assignment_senders(opened.metadata, [sender]) is None
+            opened.store.append_message(
+                Message(
+                    MessageRole.TOOL_RESULT,
+                    [TextContent("compat-marked")],
+                    tool_result=ToolResult(
+                        "call-compat",
+                        "compat-marked",
+                        content_blocks=[
+                            {
+                                "type": "text",
+                                "text": "compat-marked",
+                                "truncated": False,
+                                "full_size": 13,
+                                "_meta": dict(meta),
+                            }
+                        ],
+                    ),
+                )
+            )
+            generation = ParentGeneration.from_store(opened.store)
+            with ChildSpawnOperation.acquire(generation, op_identity.operation_digest) as op:
+                admitted, created = op.admit_or_read(op_identity)
+                assert created is True
+                assert admitted.state == "admitted"
+                op.transition(
+                    "admitted",
+                    "reserved",
+                    child_index=1,
+                    run_id=f"{opened.metadata.session_id}:1",
+                    target=worktree_target,
+                )
+                op.transition("reserved", "worktree_ready")
+                op.transition("worktree_ready", "complete")
+            agents_dir = opened.store.session_dir / "agents"
+            (agents_dir / "1").mkdir(parents=True, exist_ok=True)
+            child_store = ConversationStore(
+                agents_dir,
+                session_id="1",
+                cwd=worktree_target.worktree.path,
+                _storage_lease=opened.store._storage_lease,
+            )
+            try:
+                child_store.record_agent_lifecycle_start(
+                    handle=f"{opened.metadata.session_id}:1",
+                    started_at="2026-12-22T00:00:00+00:00",
+                    depth=1,
+                    agent_type="general",
+                    description="compat worktree child",
+                    cwd=worktree_target.worktree.path,
+                    model="offline",
+                    worktree={
+                        "name": worktree_target.worktree.name,
+                        "path": worktree_target.worktree.path,
+                        "branch": worktree_target.worktree.branch,
+                        "base": worktree_target.worktree.base,
+                        "base_sha": worktree_target.worktree.base_sha,
+                    },
+                )
+            finally:
+                child_store.close()
+            sid = opened.metadata.session_id
+        finally:
+            opened.store.close()
+
+        reloaded = manager.open(sid)
+        try:
+            assert reloaded.metadata.relay_assignment_senders == (sender,)
+            messages = [
+                Message.from_dict(reloaded.store.entry(ref).data["message"])
+                for ref in reloaded.store.branch_refs()
+            ]
+            assert len(messages) == 1
+            assert messages[0].tool_result is not None
+            assert messages[0].tool_result.content_blocks is not None
+            assert messages[0].tool_result.content_blocks[0]["_meta"] == meta
+            reloaded_gen = ParentGeneration.from_store(reloaded.store)
+            with ChildSpawnOperation.acquire(reloaded_gen, op_identity.operation_digest) as op:
+                replayed, created = op.admit_or_read(op_identity)
+                assert created is False
+                assert replayed.state == "complete"
+                assert replayed.worktree == worktree_target.worktree
+            reloaded_child = ConversationStore(
+                reloaded.store.session_dir / "agents",
+                session_id="1",
+                cwd=worktree_target.worktree.path,
+                _storage_lease=reloaded.store._storage_lease,
+            )
+            try:
+                lifecycle = reloaded_child.agent_lifecycle()
+                assert lifecycle is not None
+                assert lifecycle["worktree"] == {
+                    "name": worktree_target.worktree.name,
+                    "path": worktree_target.worktree.path,
+                    "branch": worktree_target.worktree.branch,
+                    "base": worktree_target.worktree.base,
+                    "base_sha": worktree_target.worktree.base_sha,
+                }
+            finally:
+                reloaded_child.close()
+        finally:
+            reloaded.store.close()
+    finally:
+        manager._storage_lease.close()
+        registry._storage_lease.close()
+
+    before_refusal = _digest_tree(home)
+    with pytest.raises(StorageFormatError, match="newer than writer capability 20"):
+        verify(home, capability=20)
+    with pytest.raises(StorageFormatError, match="newer than writer capability 20"):
+        open_writer(home, capability=20)
+    assert _digest_tree(home) == before_refusal

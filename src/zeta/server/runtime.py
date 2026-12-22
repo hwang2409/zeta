@@ -14,6 +14,7 @@ from typing import Any, Literal
 
 from ..accounts import AccountId, account_provider, api_key_mode
 from ..accounts.home import AccountHome, AccountHomes
+from ..config import home_instruction
 from ..config.settings import (
     ResolvedConfig,
     SettingsError,
@@ -23,7 +24,9 @@ from ..config.settings import (
 from ..config.settings import resolve as resolve_settings
 from ..core.approval import ApprovalPolicy
 from ..core.project_context import (
+    ProjectDiscovery,
     associate_project_discovery,
+    compose_project_context,
     discover_project,
     load_project_context,
     project_context_projection_for_discovery,
@@ -57,6 +60,7 @@ from ..core.slash import (
     effective_budget_for_model,
     resolve_session_budget,
 )
+from ..core.store.prompt_composition import PromptComposition, PromptReplaceResult
 from ..core.thread_call import run_must_complete_thread_call
 from ..first_run import LaunchInput, NeedsSetup, Ready, SetupRequired, check
 from ..models.catalog import REMOVED_PROVIDER_ERROR, default_model
@@ -74,6 +78,7 @@ from ..providers.completion import owned_completion
 from ..runtime import RuntimeComposition, compose_runtime
 from ..runtime.cleanup import close_session
 from ..runtime.loop import AgentLoop
+from ..runtime.loop.live_config import HomeInstructionRefreshOutcome
 from ..runtime.project_registry_state import load_project_registry
 from ..runtime.prompt_resume import resume_prompt
 from ..skills import discover_session_skills
@@ -175,6 +180,9 @@ class SessionState:
     project_dir: Path
     repo_root: Path
     project_registry_busy: bool = False
+    home_instruction_revision: str | None = None
+    project_discovery: ProjectDiscovery | None = None
+    inbox_enabled: bool = True
     usage: dict[str, Any] = field(default_factory=dict)
     usage_tracker: UsageTracker = field(init=False)
     status: str = "idle"
@@ -193,6 +201,9 @@ class SessionState:
             project_dir=composition.project_dir,
             repo_root=composition.repo_root,
             project_registry_busy=composition.project_registry_busy,
+            home_instruction_revision=composition.home_instruction_revision,
+            project_discovery=composition.project_discovery,
+            inbox_enabled=composition.inbox_enabled,
         )
 
     @property
@@ -735,6 +746,102 @@ class ServerRuntime:
             owned_opened=opened,
         )
         await self._replace(composition)
+
+    async def refresh_home_instruction(self, control: Any) -> HomeInstructionRefreshOutcome:
+        """Refresh the active resident session's default prompt from ``$ZETA_HOME/AGENTS.md``."""
+        from .protocol import ErrorDescriptor, resource_error
+
+        async with control.idle_state_change(
+            busy_error=lambda: resource_error(ErrorDescriptor.HOME_INSTRUCTION_REFRESH_BUSY),
+        ):
+            state = self._state
+            if state is None:
+                raise resource_error(ErrorDescriptor.NO_ACTIVE_SESSION)
+            loop = state.loop
+            metadata = state.opened.metadata
+            store = state.opened.store
+            repo_root = state.project_dir
+
+            def persist() -> PromptReplaceResult:
+                cached_instruction: home_instruction.HomeInstruction | None = None
+
+                def compose(current: SessionMetadata) -> PromptComposition | None:
+                    nonlocal cached_instruction
+                    if current.prompt_recipe != "default":
+                        return None
+                    if cached_instruction is None:
+                        cached_instruction = home_instruction.read_or_seed_for_composition(
+                            self.home
+                        )
+                    session_cwd = Path(current.cwd)
+                    discovery = (
+                        state.project_discovery
+                        if state.project_discovery is not None
+                        else discover_project(session_cwd, user_home=login_home())
+                    )
+                    skills = discover_session_skills(home=self.home, project_dir=repo_root)
+                    agents = discover_session_agents(home=self.home, project_dir=repo_root)
+                    registry = self.manager.project_registry
+                    projection = (
+                        registry.project_context_projection(current.project_id)
+                        if registry is not None and not discovery.registry_busy
+                        else None
+                    )
+
+                    def _compose_once(current_projection):
+                        session_project = (
+                            current_projection.session_project
+                            if current_projection is not None
+                            else None
+                        )
+                        cwd_project = (
+                            resolve_project_context_from_projects(
+                                discovery, current_projection.projects
+                            )
+                            if current_projection is not None
+                            else None
+                        )
+                        return compose_project_context(
+                            cwd=session_cwd,
+                            repo_root=repo_root,
+                            zeta_home=self.home,
+                            home_identity_text=cached_instruction.text,
+                            home_instruction_revision=cached_instruction.revision,
+                            catalog=skills,
+                            session_project=session_project,
+                            cwd_project=cwd_project,
+                            inbox_enabled=state.inbox_enabled,
+                            registry=self.manager.project_registry_state,
+                            project_projection=current_projection,
+                        )
+
+                    context, _ = compose_with_stable_projection(
+                        registry, current.project_id, projection, _compose_once
+                    )
+                    if context.prompt_recipe != "default":
+                        return None
+                    return PromptComposition(
+                        system_prompt=context.system_prompt,
+                        context_files=tuple(str(path) for path in context.files),
+                        skill_catalog=skills,
+                        agent_catalog=agents,
+                        prompt_recipe=context.prompt_recipe,
+                        prompt_components=context.prompt_components,
+                        project_memory_offset=context.memory_offset,
+                        project_memory_length=context.memory_length,
+                        project_memory_digest=context.memory_digest,
+                        notices=context.notices,
+                        home_instruction_revision=cached_instruction.revision,
+                    )
+
+                return self.manager.replace_prompt_composition(metadata, store, compose)
+
+            def record_revision(revision: str) -> None:
+                state.home_instruction_revision = revision
+
+            return await loop.refresh_home_instruction(
+                persist, on_committed=record_revision
+            )
 
     async def resume_session(
         self, session_id: str, *, force: bool = False, budget_limits: BudgetLimits | None = None,

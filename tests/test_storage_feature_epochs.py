@@ -191,7 +191,7 @@ async def test_main_epoch_16_advances_all_final_shapes_to_17(tmp_path):
     predecessor, port = 16, 17
     # main's tool timing took port + 1; the telemetry port (port + 2) owns SESSION_INCARNATION only;
     # attention message replies took port + 3; shared epoch 21 (port + 4) owns
-    # RELAY_ASSIGNMENT_SENDERS and MCP_MEMORY_EXCLUSION.
+    # RELAY_ASSIGNMENT_SENDERS, MCP_MEMORY_EXCLUSION, and IDEMPOTENT_CHILD_RUN_SPAWN.
     assert storage_format.writer_epoch() == port + 4
     feature = storage_format.StorageFeature
     shipped = {
@@ -216,6 +216,7 @@ async def test_main_epoch_16_advances_all_final_shapes_to_17(tmp_path):
         feature.ATTENTION_MESSAGE_REPLY: port + 3,
         feature.RELAY_ASSIGNMENT_SENDERS: port + 4,
         feature.MCP_MEMORY_EXCLUSION: port + 4,
+        feature.IDEMPOTENT_CHILD_RUN_SPAWN: port + 4,
     }
     limits, policy = BudgetLimits(5, 100, 5), BudgetWindowPolicy((70, 90))
     wire = {"session_tree_budget": asdict(limits), "session_tree_budget_window": policy.to_wire()}
@@ -408,17 +409,62 @@ def test_mcp_memory_exclusion_is_fixed_at_shared_epoch_21() -> None:
     }
     assert literal_epochs["StorageFeature.RELAY_ASSIGNMENT_SENDERS"] == 21
     assert literal_epochs["StorageFeature.MCP_MEMORY_EXCLUSION"] == 21
+    assert literal_epochs["StorageFeature.IDEMPOTENT_CHILD_RUN_SPAWN"] == 21
     assert storage_format.FEATURE_EPOCHS[storage_format.StorageFeature.RELAY_ASSIGNMENT_SENDERS] == 21
     assert storage_format.FEATURE_EPOCHS[storage_format.StorageFeature.MCP_MEMORY_EXCLUSION] == 21
+    assert storage_format.FEATURE_EPOCHS[storage_format.StorageFeature.IDEMPOTENT_CHILD_RUN_SPAWN] == 21
     assert storage_format.writer_epoch() == 21
     assert not storage_format.feature_enabled(20, storage_format.StorageFeature.RELAY_ASSIGNMENT_SENDERS)
     assert storage_format.feature_enabled(21, storage_format.StorageFeature.RELAY_ASSIGNMENT_SENDERS)
     assert not storage_format.feature_enabled(20, storage_format.StorageFeature.MCP_MEMORY_EXCLUSION)
     assert storage_format.feature_enabled(21, storage_format.StorageFeature.MCP_MEMORY_EXCLUSION)
+    assert not storage_format.feature_enabled(20, storage_format.StorageFeature.IDEMPOTENT_CHILD_RUN_SPAWN)
+    assert storage_format.feature_enabled(21, storage_format.StorageFeature.IDEMPOTENT_CHILD_RUN_SPAWN)
+
+
+def test_idempotent_child_run_spawn_fixed_at_shared_epoch_21() -> None:
+    path = Path(__file__).resolve().parents[1] / "src" / "zeta" / "storage_format.py"
+    tree = ast.parse(path.read_text(), filename=str(path))
+    feature_epochs = next(
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.AnnAssign)
+        and isinstance(node.target, ast.Name)
+        and node.target.id == "FEATURE_EPOCHS"
+    )
+    assert isinstance(feature_epochs.value, ast.Dict)
+    literal_epochs = {
+        ast.unparse(key): value.value
+        for key, value in zip(feature_epochs.value.keys, feature_epochs.value.values)
+        if isinstance(value, ast.Constant) and type(value.value) is int
+    }
+    feature = storage_format.StorageFeature.IDEMPOTENT_CHILD_RUN_SPAWN
+    assert literal_epochs["StorageFeature.IDEMPOTENT_CHILD_RUN_SPAWN"] == 21
+    assert storage_format.FEATURE_EPOCHS[feature] == 21
+    assert storage_format.writer_epoch() == 21
+    assert not storage_format.feature_enabled(20, feature)
+    assert storage_format.feature_enabled(21, feature)
+    upgrade = storage_format.storage_upgrade(20)
+    assert upgrade is not None
+    assert upgrade.target_epoch == 21
+    assert {
+        storage_format.StorageFeature.RELAY_ASSIGNMENT_SENDERS,
+        storage_format.StorageFeature.MCP_MEMORY_EXCLUSION,
+        feature,
+    } == set(upgrade.features)
 
 
 def test_epoch21_combined_home_persists_both_features_and_epoch20_reader_and_writer_refuse(tmp_path: Path) -> None:
+    from zeta.core.child_spawn_operation import (
+        ChildSpawnOperation,
+        ChildSpawnOperationIdentity,
+        ParentGeneration,
+        RepositoryIdentity,
+        WorktreeReservation,
+        WorktreeTarget,
+    )
     from zeta.core.session import SessionManager
+    from zeta.core.store import ConversationStore
     from zeta.protocol.types import Message, MessageRole, TextContent, ToolResult
 
     advance(tmp_path, expected_epoch=0, target_epoch=20)
@@ -426,6 +472,31 @@ def test_epoch21_combined_home_persists_both_features_and_epoch20_reader_and_wri
     registry = ProjectRegistry(tmp_path / "projects")
     manager = SessionManager(tmp_path)
     meta = {"io.github.hwang2409.zeta/memory": "exclude"}
+    base_sha = "a" * 40
+    worktree_target = WorktreeTarget(
+        repository=RepositoryIdentity(
+            root=str(tmp_path / "repo"),
+            common_dir=str(tmp_path / "repo" / ".git"),
+            device=7,
+            inode=42,
+        ),
+        worktree=WorktreeReservation(
+            name="combo-wt",
+            path=str(tmp_path / "repo" / ".worktrees" / "combo-wt"),
+            branch="feat/combo-wt",
+            base="origin/main",
+            base_sha=base_sha,
+        ),
+    )
+    op_identity = ChildSpawnOperationIdentity.from_wire(
+        "combo-op-1",
+        {
+            "session_id": "combo",
+            "agent_type": "general",
+            "task": "combo task",
+            "worktree": {"name": "combo-wt", "base": "origin/main", "branch": "feat/combo-wt"},
+        },
+    )
     try:
         project = registry.create_project("combo", "epoch 21 combo", tmp_path).project_id
         opened = manager.create(provider="codex", model="offline", cwd=tmp_path, project_id=project)
@@ -451,6 +522,48 @@ def test_epoch21_combined_home_persists_both_features_and_epoch20_reader_and_wri
                     ),
                 )
             )
+            generation = ParentGeneration.from_store(opened.store)
+            assert generation.observed_storage_epoch == 21
+            with ChildSpawnOperation.acquire(generation, op_identity.operation_digest) as op:
+                admitted, created = op.admit_or_read(op_identity)
+                assert created is True
+                assert admitted.state == "admitted"
+                op.transition(
+                    "admitted",
+                    "reserved",
+                    child_index=1,
+                    run_id=f"{opened.metadata.session_id}:1",
+                    target=worktree_target,
+                )
+                op.transition("reserved", "worktree_ready")
+                op.transition("worktree_ready", "complete")
+            agents_dir = opened.store.session_dir / "agents"
+            (agents_dir / "1").mkdir(parents=True, exist_ok=True)
+            child_store = ConversationStore(
+                agents_dir,
+                session_id="1",
+                cwd=worktree_target.worktree.path,
+                _storage_lease=opened.store._storage_lease,
+            )
+            try:
+                child_store.record_agent_lifecycle_start(
+                    handle=f"{opened.metadata.session_id}:1",
+                    started_at="2026-12-22T00:00:00+00:00",
+                    depth=1,
+                    agent_type="general",
+                    description="combo worktree child",
+                    cwd=worktree_target.worktree.path,
+                    model="offline",
+                    worktree={
+                        "name": worktree_target.worktree.name,
+                        "path": worktree_target.worktree.path,
+                        "branch": worktree_target.worktree.branch,
+                        "base": worktree_target.worktree.base,
+                        "base_sha": worktree_target.worktree.base_sha,
+                    },
+                )
+            finally:
+                child_store.close()
             sid = opened.metadata.session_id
         finally:
             opened.store.close()
@@ -465,6 +578,30 @@ def test_epoch21_combined_home_persists_both_features_and_epoch20_reader_and_wri
             assert messages[0].tool_result is not None
             assert messages[0].tool_result.content_blocks is not None
             assert messages[0].tool_result.content_blocks[0]["_meta"] == meta
+            reloaded_gen = ParentGeneration.from_store(reloaded.store)
+            with ChildSpawnOperation.acquire(reloaded_gen, op_identity.operation_digest) as op:
+                replayed, created = op.admit_or_read(op_identity)
+                assert created is False
+                assert replayed.state == "complete"
+                assert replayed.worktree == worktree_target.worktree
+            reloaded_child = ConversationStore(
+                reloaded.store.session_dir / "agents",
+                session_id="1",
+                cwd=worktree_target.worktree.path,
+                _storage_lease=reloaded.store._storage_lease,
+            )
+            try:
+                lifecycle = reloaded_child.agent_lifecycle()
+                assert lifecycle is not None
+                assert lifecycle["worktree"] == {
+                    "name": worktree_target.worktree.name,
+                    "path": worktree_target.worktree.path,
+                    "branch": worktree_target.worktree.branch,
+                    "base": worktree_target.worktree.base,
+                    "base_sha": worktree_target.worktree.base_sha,
+                }
+            finally:
+                reloaded_child.close()
         finally:
             reloaded.store.close()
     finally:

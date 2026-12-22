@@ -63,6 +63,7 @@ class StorageFeature(StrEnum):
     ATTENTION_MESSAGE_REPLY = "attention_message_reply"
     RELAY_ASSIGNMENT_SENDERS = "relay_assignment_senders"
     MCP_MEMORY_EXCLUSION = "mcp_memory_exclusion"
+    IDEMPOTENT_CHILD_RUN_SPAWN = "idempotent_child_run_spawn"
     GOOGLE_ACCOUNT = "google_account"  # stored google entries stay readable; no writer
 
 
@@ -93,6 +94,7 @@ FEATURE_EPOCHS: Final[dict[StorageFeature, int]] = {
     StorageFeature.ATTENTION_MESSAGE_REPLY: 20,
     StorageFeature.RELAY_ASSIGNMENT_SENDERS: 21,
     StorageFeature.MCP_MEMORY_EXCLUSION: 21,
+    StorageFeature.IDEMPOTENT_CHILD_RUN_SPAWN: 21,
     StorageFeature.DELIVERY_TOOL_POLICY_CHILD: 16,  # child resume lower bound and non-replayable approvals
     StorageFeature.CHILD_QUESTION_HOLD: 13,
     StorageFeature.PROVIDER_RECOVERY: 13,
@@ -140,7 +142,9 @@ def storage_upgrade(home_epoch: int) -> StorageUpgrade | None:
     # GOOGLE_ACCOUNT has no writer, so an older home loses nothing by not having it.
     off = tuple(
         feature for feature in StorageFeature
-        if feature is not StorageFeature.GOOGLE_ACCOUNT and not feature_enabled(home_epoch, feature)
+        if feature is not StorageFeature.GOOGLE_ACCOUNT
+        and FEATURE_EPOCHS[feature] <= WRITER_EPOCH
+        and not feature_enabled(home_epoch, feature)
     )
     return StorageUpgrade(home_epoch, WRITER_EPOCH, off) if off else None
 
@@ -243,6 +247,13 @@ ACCEPTED_KEY_SETS: Final[dict[str, frozenset[str]]] = {
     "zeta.new_session_operation_v1": frozenset({
         "version", "operation_digest", "request_identity_digest", "initial_settings",
         "initial_settings_state",
+    }),
+    "zeta.child_run_spawn_operation_v1": frozenset({"version", "records"}),
+    "zeta.child_run_spawn_operation_v1.worktree": frozenset({
+        "name", "path", "branch", "base", "base_sha",
+    }),
+    "agent_lifecycle.worktree": frozenset({
+        "name", "path", "branch", "base", "base_sha", "state",
     }),
     "zeta.session_tree_budget_window_event_v1": frozenset({
         "transition", "event_id", "window_id", "session_tree_budget_window", "metric", "threshold_percent",

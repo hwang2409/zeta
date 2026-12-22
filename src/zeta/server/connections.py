@@ -441,6 +441,10 @@ class ConnectionRegistry(ReplayOutput):
                     for key, value in data.items()
                     if key not in {"relay_assignment_senders", "warning"}
                 }
+        if event is EventDescriptor.CONFIG_CHANGED:
+            return event_contract.config_changed_for_features(
+                fields, include_home_instruction="home_instruction_v1" in features,
+            )
         return fields
 
     def publish_session(

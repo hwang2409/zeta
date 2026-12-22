@@ -205,6 +205,8 @@ def render_error_card(event: StreamEvent, *, retry_hint: bool = True) -> Panel:
         title = "model loop stopped"
     elif code == "project_registry_busy":
         title = "project registry busy"
+    elif code == "secret_detected":
+        title = "write refused"
     elif code == "auth_error" or (error is not None and error.provider_auth_failure):
         title = "login required"
     else:
@@ -1074,6 +1076,7 @@ def format_status(
     cwd: str | Path | None = None,
     parent_state: str | None = None,
     budget_label: str = "",
+    worktree_label: str = "",
     delivery_tool_policy: object = None,
 ) -> Text:
     """Format the compact status bar shown below the composer.
@@ -1167,6 +1170,8 @@ def format_status(
             segments.append(cwd_segment)
         if state_segment:
             segments.append(state_segment)
+        if worktree_label:
+            segments.append(worktree_label)
         if budget_label:
             segments.append(budget_label)
         if policy_label:

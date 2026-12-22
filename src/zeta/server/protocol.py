@@ -111,6 +111,16 @@ class ErrorDescriptor(Enum):
     OBSERVER_OUTPUT_OVERFLOW = (-32011, None, "observer output overflow")
     CONTENT_NOT_FOUND = (-32012, "content_not_found", "content handle was not found")
     CHILD_RUN_NOT_FOUND = (-32012, "child_run_not_found", "child run was not found")
+    CHILD_RUN_SPAWN_OPERATION_CONFLICT = (
+        -32005,
+        "child_run_spawn_operation_conflict",
+        "child spawn operation request differs",
+    )
+    CHILD_RUN_SPAWN_OPERATION_CAPACITY = (
+        -32005,
+        "child_run_spawn_operation_capacity",
+        "child spawn operation capacity reached",
+    )
     TRANSCRIPT_REPAIR_REQUIRES_UPGRADE = (
         -32013,
         "transcript_repair_requires_upgrade",
@@ -261,7 +271,15 @@ class ErrorDescriptor(Enum):
     HOME_UNSAFE = (-32000, "home_unsafe", "the zeta or account home is unsafe")
     SETTINGS_MALFORMED = (-32000, "settings_malformed", "settings.toml does not parse or validate")
     SETTINGS_UNSAFE = (-32000, "settings_unsafe", "settings.toml is a link or not a regular, unshared file")
+    HOME_INSTRUCTION_UNSAFE = (-32000, "unsafe_path", "home instruction file is unsafe or invalid")
+    HOME_INSTRUCTION_REFRESH_BUSY = (
+        -32004, "home_instruction_refresh_busy", "session is busy and cannot refresh home instructions",
+    )
+    HOME_INSTRUCTION_NOT_APPLICABLE = (
+        -32005, "home_instruction_not_applicable", "session prompt recipe is not eligible for home instruction refresh",
+    )
     TELEMETRY_UNAVAILABLE = (-32602, "telemetry_unavailable", "telemetry cannot start in this zeta install or environment")
+    SECRET_DETECTED = (-32602, "secret_detected", "document looks like it contains a secret")
 
     def __init__(self, code: int, data_code: str | None, meaning: str) -> None:
         self.code = code
@@ -375,11 +393,13 @@ class FeatureDescriptor(StrEnum):
     HOME_SETTINGS_V1 = "home_settings_v1"
     AGENT_RUN_CATALOG_V1 = "agent_run_catalog_v1"
     CHILD_RUN_CONTROL_V1 = "child_run_control_v1"
+    IDEMPOTENT_CHILD_RUN_SPAWN_V1 = "idempotent_child_run_spawn_v1", ("child_run_control_v1",)
     MCP_MANAGEMENT_V1 = "mcp_management_v1"
     MCP_AUTH_COMPLETE_V1 = "mcp_auth_complete_v1", ("mcp_management_v1",)
     ACCOUNT_LIST_IDLE_V1 = "account_list_idle_v1"
     LIBRARY_READ_V1 = "library_read_v1"
     LIBRARY_WRITE_V1 = "library_write_v1"
+    HOME_INSTRUCTION_V1 = "home_instruction_v1", ("live_config_changed",)
     SESSION_HISTORY_READ_V1 = "session_history_read_v1"
     PROJECT_WRITES_V1 = "project_writes_v1"
     PROJECT_INIT_V1 = "project_init_v1"
@@ -390,6 +410,7 @@ class FeatureDescriptor(StrEnum):
     MULTI_CONTROLLER = "multi_controller"
     SESSION_IN_SCOPE = "session_in_scope"
     RELAY_ASSIGNMENT_SENDERS_V1 = "relay_assignment_senders_v1"
+    REFUSE_SECRETS_V1 = "refuse_secrets_v1"
 
     def __new__(cls, wire: str, requires: tuple[str, ...] = (), implies: tuple[str, ...] = ()) -> Self:
         member = str.__new__(cls, wire)
@@ -415,6 +436,7 @@ STORAGE_GATED_FEATURES: Mapping[FeatureDescriptor, StorageFeature] = MappingProx
     FeatureDescriptor.SESSION_TREE_BUDGET_WINDOWS_V1: StorageFeature.SESSION_TREE_BUDGET_WINDOWS,
     FeatureDescriptor.TOOL_TIMING_V1: StorageFeature.TOOL_TIMING,
     FeatureDescriptor.RELAY_ASSIGNMENT_SENDERS_V1: StorageFeature.RELAY_ASSIGNMENT_SENDERS,
+    FeatureDescriptor.IDEMPOTENT_CHILD_RUN_SPAWN_V1: StorageFeature.IDEMPOTENT_CHILD_RUN_SPAWN,
 })
 
 
@@ -431,7 +453,11 @@ def storage_upgrade_signal(upgrade: StorageUpgrade) -> dict[str, object]:
     return {
         "home_epoch": upgrade.home_epoch,
         "target_epoch": upgrade.target_epoch,
-        "unavailable_features": sorted(storage_gated_off(upgrade.home_epoch)),
+        "unavailable_features": sorted(
+            str(name)
+            for name, feature in STORAGE_GATED_FEATURES.items()
+            if feature in upgrade.features
+        ),
         "command": upgrade.command,
     }
 
