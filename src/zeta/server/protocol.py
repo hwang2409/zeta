@@ -111,6 +111,16 @@ class ErrorDescriptor(Enum):
     OBSERVER_OUTPUT_OVERFLOW = (-32011, None, "observer output overflow")
     CONTENT_NOT_FOUND = (-32012, "content_not_found", "content handle was not found")
     CHILD_RUN_NOT_FOUND = (-32012, "child_run_not_found", "child run was not found")
+    CHILD_RUN_SPAWN_OPERATION_CONFLICT = (
+        -32005,
+        "child_run_spawn_operation_conflict",
+        "child spawn operation request differs",
+    )
+    CHILD_RUN_SPAWN_OPERATION_CAPACITY = (
+        -32005,
+        "child_run_spawn_operation_capacity",
+        "child spawn operation capacity reached",
+    )
     TRANSCRIPT_REPAIR_REQUIRES_UPGRADE = (
         -32013,
         "transcript_repair_requires_upgrade",
@@ -383,6 +393,7 @@ class FeatureDescriptor(StrEnum):
     HOME_SETTINGS_V1 = "home_settings_v1"
     AGENT_RUN_CATALOG_V1 = "agent_run_catalog_v1"
     CHILD_RUN_CONTROL_V1 = "child_run_control_v1"
+    IDEMPOTENT_CHILD_RUN_SPAWN_V1 = "idempotent_child_run_spawn_v1", ("child_run_control_v1",)
     MCP_MANAGEMENT_V1 = "mcp_management_v1"
     MCP_AUTH_COMPLETE_V1 = "mcp_auth_complete_v1", ("mcp_management_v1",)
     ACCOUNT_LIST_IDLE_V1 = "account_list_idle_v1"
@@ -423,6 +434,7 @@ STORAGE_GATED_FEATURES: Mapping[FeatureDescriptor, StorageFeature] = MappingProx
     FeatureDescriptor.IDEMPOTENT_NEW_SESSION_V1: StorageFeature.IDEMPOTENT_NEW_SESSION,
     FeatureDescriptor.SESSION_TREE_BUDGET_WINDOWS_V1: StorageFeature.SESSION_TREE_BUDGET_WINDOWS,
     FeatureDescriptor.TOOL_TIMING_V1: StorageFeature.TOOL_TIMING,
+    FeatureDescriptor.IDEMPOTENT_CHILD_RUN_SPAWN_V1: StorageFeature.IDEMPOTENT_CHILD_RUN_SPAWN,
 })
 
 
@@ -439,7 +451,11 @@ def storage_upgrade_signal(upgrade: StorageUpgrade) -> dict[str, object]:
     return {
         "home_epoch": upgrade.home_epoch,
         "target_epoch": upgrade.target_epoch,
-        "unavailable_features": sorted(storage_gated_off(upgrade.home_epoch)),
+        "unavailable_features": sorted(
+            str(name)
+            for name, feature in STORAGE_GATED_FEATURES.items()
+            if feature in upgrade.features
+        ),
         "command": upgrade.command,
     }
 

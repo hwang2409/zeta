@@ -846,6 +846,14 @@ class AgentStateMixin:
         )
         identity = {"model": model, **({"harness": harness} if harness is not None else {})}
         resolve_recorded_child_model(identity)
+        stored_worktree: dict[str, str] | None = None
+        if worktree is not None:
+            stored_worktree = dict(worktree)
+            if not feature_enabled(
+                self._storage_lease.observed_epoch,
+                StorageFeature.IDEMPOTENT_CHILD_RUN_SPAWN,
+            ):
+                stored_worktree.pop("base_sha", None)
         with self._append_lock():
             self._load()
             self._load_session_state()
@@ -872,7 +880,7 @@ class AgentStateMixin:
                     else {}
                 ),
                 **({"provider_switch": provider_switch} if provider_switch is not None else {}),
-                **({"worktree": dict(worktree)} if worktree is not None else {}),
+                **({"worktree": stored_worktree} if stored_worktree is not None else {}),
             }
             self._write_agent_lifecycle()
 

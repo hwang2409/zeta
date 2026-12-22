@@ -1693,6 +1693,18 @@ STRUCTURED_ERROR_FIXTURES = (
         None,
         b'{"jsonrpc":"2.0","id":7,"error":{"code":-32602,"message":"document looks like it contains a secret","data":{"code":"secret_detected"}}}\n',
     ),
+    (
+        ErrorDescriptor.CHILD_RUN_SPAWN_OPERATION_CONFLICT,
+        "child spawn operation request differs",
+        None,
+        b'{"jsonrpc":"2.0","id":7,"error":{"code":-32005,"message":"child spawn operation request differs","data":{"code":"child_run_spawn_operation_conflict"}}}\n',
+    ),
+    (
+        ErrorDescriptor.CHILD_RUN_SPAWN_OPERATION_CAPACITY,
+        "child spawn operation capacity reached",
+        None,
+        b'{"jsonrpc":"2.0","id":7,"error":{"code":-32005,"message":"child spawn operation capacity reached","data":{"code":"child_run_spawn_operation_capacity"}}}\n',
+    ),
 )
 
 
@@ -1858,3 +1870,30 @@ def test_refuse_secrets_feature_is_stateless_and_not_storage_gated() -> None:
     assert feature not in STORAGE_GATED_FEATURES
     assert "refuse_secrets_v1" not in storage_gated_off(0)
     assert negotiated_features(["refuse_secrets_v1"]) == ["refuse_secrets_v1"]
+
+
+def test_idempotent_child_run_spawn_feature_requires_control_and_is_epoch_21_gated() -> None:
+    from zeta.server.protocol import (
+        STORAGE_GATED_FEATURES,
+        FeatureDescriptor,
+        negotiated_features,
+        storage_gated_off,
+        storage_upgrade_signal,
+    )
+    from zeta.storage_format import StorageFeature, storage_upgrade
+
+    feature = FeatureDescriptor.IDEMPOTENT_CHILD_RUN_SPAWN_V1
+    assert feature.value == "idempotent_child_run_spawn_v1"
+    assert feature.requires == frozenset({"child_run_control_v1"})
+    assert feature.implies == frozenset()
+    assert STORAGE_GATED_FEATURES[feature] is StorageFeature.IDEMPOTENT_CHILD_RUN_SPAWN
+    assert "idempotent_child_run_spawn_v1" in storage_gated_off(20)
+    assert "idempotent_child_run_spawn_v1" not in storage_gated_off(21)
+    assert negotiated_features(["idempotent_child_run_spawn_v1"]) == []
+    assert negotiated_features(["child_run_control_v1", "idempotent_child_run_spawn_v1"]) == [
+        "child_run_control_v1",
+        "idempotent_child_run_spawn_v1",
+    ]
+    upgrade = storage_upgrade(19)
+    assert upgrade is not None
+    assert "idempotent_child_run_spawn_v1" not in storage_upgrade_signal(upgrade)["unavailable_features"]

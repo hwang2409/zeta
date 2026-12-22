@@ -627,6 +627,44 @@ def reserve_or_recover_worktree(
         )
 
 
+def verify_existing_worktree(
+    target: ReservedTarget,
+    *,
+    owner: str,
+    require_head_at_base: bool = False,
+) -> dict[str, Any]:
+    """Verify an already-adopted worktree and receipt without ever creating or mutating."""
+    expected_path = target.repository.root / ".worktrees" / target.name
+    if target.path != expected_path:
+        raise WorktreeRecoveryError(
+            "worktree_mismatch",
+            f"reserved path {target.path} does not match {expected_path}",
+        )
+    repo = Repo.from_verified(
+        target.repository.root,
+        target.repository.common_dir,
+        device=target.repository.device,
+        inode=target.repository.inode,
+    )
+    with repo.locked(target.name):
+        has_receipt, receipt = repo.read_receipt_strict(target.name)
+        if not has_receipt or receipt is None:
+            raise WorktreeRecoveryError(
+                "receipt_mismatch",
+                f"expected receipt for adopted worktree {target.name} is missing",
+            )
+        if not _receipt_matches_reservation(receipt, target, owner):
+            raise WorktreeRecoveryError(
+                "receipt_mismatch",
+                f"receipt for {target.name} does not match reserved owner/path/branch/base",
+            )
+        registered = repo.registered_details()
+        _verify_registered_worktree(
+            repo, target, registered, require_head_at_base=require_head_at_base
+        )
+        return receipt
+
+
 def remove(repo: Repo, name: str, apply: bool, allowed: Callable[[dict, str], None]) -> str:
     """The checks every removal shares; allowed(receipt, state) raises Refused for the caller's own refusals.
 

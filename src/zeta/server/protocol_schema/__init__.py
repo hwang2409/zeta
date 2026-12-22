@@ -226,6 +226,11 @@ FEATURE_EFFECTS: dict[FeatureDescriptor, str] = {
     FeatureDescriptor.HOME_SETTINGS_V1: 'enables the [home settings](#home-settings-home_settings_v1-feature) resource family',
     FeatureDescriptor.AGENT_RUN_CATALOG_V1: 'enables the [agent run catalog](#agent-run-catalog-agent_run_catalog_v1-feature) resource family',
     FeatureDescriptor.CHILD_RUN_CONTROL_V1: 'enables the [child run control](#child-run-control-child_run_control_v1-feature) resource family',
+    FeatureDescriptor.IDEMPOTENT_CHILD_RUN_SPAWN_V1: (
+        '`child_run_spawn` accepts optional `worktree {name, base, branch?}` (mutually exclusive with `cwd`) '
+        'and optional `operation_id` (1-128 UTF-8 bytes) for durable idempotent spawn and worktree recovery; '
+        'returns `duplicate` and `worktree {path, branch, base_sha}` (needs storage epoch 21)'
+    ),
     FeatureDescriptor.MCP_MANAGEMENT_V1: 'enables the [MCP management](#mcp-management-mcp_management_v1-feature) resource family',
     FeatureDescriptor.MCP_AUTH_COMPLETE_V1: (
         'enables `mcp_auth_complete` and `mcp_auth_start` `remote:true`, which returns the provider URL in the start '

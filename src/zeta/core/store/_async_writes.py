@@ -408,6 +408,31 @@ class _AllocateAgentIndexCommand(_StoreMutationCommand):
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
+class _ReserveChildSpawnOperationCommand(_StoreMutationCommand):
+    operation: Any
+    parent_identity: str
+    target: Any = None
+    before_mkdir: Callable[[Any], None] | None = None
+
+    def apply(self, store: Any) -> Any:
+        return self.operation.reserve_with_parent_store(
+            store,
+            parent_identity=self.parent_identity,
+            target=self.target,
+            before_mkdir=self.before_mkdir,
+        )
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class _EnsureReservedChildDirectoryCommand(_StoreMutationCommand):
+    operation: Any
+    record: Any
+
+    def apply(self, store: Any) -> Any:
+        return self.operation.ensure_reserved_child_directory(store, self.record)
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
 class _RegisterAgentChildCommand(_StoreMutationCommand):
     tool_call: Any
     child_session_path: str

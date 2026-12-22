@@ -529,6 +529,26 @@ def finder_float(
     )
 
 
+def _child_worktree_label(lifecycle: Any) -> str:
+    """Project one bounded worktree badge from the viewed child's own lifecycle only."""
+    from ..core.child_runs import project_child_worktree
+    from .cards.base import strip_terminal_controls
+
+    wt = project_child_worktree(lifecycle)
+    if wt is None:
+        return ""
+    branch = strip_terminal_controls(wt["branch"])
+    base_sha = wt.get("base_sha")
+    label = (
+        f"wt {branch}@{strip_terminal_controls(base_sha[:12])}"
+        if base_sha
+        else f"wt {branch}"
+    )
+    if state := wt.get("state"):
+        label = f"{label} ({strip_terminal_controls(state)})"
+    return label[:64] + "..." if len(label) > 64 else label
+
+
 def viewed_session_status(app: Any) -> dict[str, Any]:
     """Pick the status bar fields that belong to the session on screen.
 
@@ -558,6 +578,7 @@ def viewed_session_status(app: Any) -> dict[str, Any]:
         )
         return {
             "budget_label": budget_label,
+            "worktree_label": "",
             "delivery_tool_policy": viewed_delivery_policy(app.loop),
             "provider": app.provider,
             "model": app.model,
@@ -601,6 +622,7 @@ def viewed_session_status(app: Any) -> dict[str, Any]:
         "session_id": f"{root[:8]}{colon}{child_id}",
         "spinner_active": False,
         "budget_label": budget_label,
+        "worktree_label": _child_worktree_label(child),
         "parent_state": parent_state,
         "delivery_tool_policy": viewed_delivery_policy(app.loop, handle if isinstance(handle, str) else ""),
         "cwd": cwd if type(cwd) is str and cwd else None,

@@ -164,6 +164,9 @@
         },
         "turns_used": {
           "type": "integer"
+        },
+        "worktree": {
+          "$ref": "#/$defs/ChildRunWorktree"
         }
       },
       "required": [
@@ -183,6 +186,27 @@
         "status",
         "tool_count",
         "turns_used"
+      ],
+      "type": "object"
+    },
+    "ChildRunWorktree": {
+      "properties": {
+        "base_sha": {
+          "type": "string"
+        },
+        "branch": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        },
+        "state": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "branch",
+        "path"
       ],
       "type": "object"
     },
@@ -5381,6 +5405,38 @@
       },
       "data_code": "child_run_not_found",
       "meaning": "child run was not found"
+    },
+    "child_run_spawn_operation_capacity": {
+      "code": -32005,
+      "data": {
+        "properties": {
+          "code": {
+            "const": "child_run_spawn_operation_capacity"
+          }
+        },
+        "required": [
+          "code"
+        ],
+        "type": "object"
+      },
+      "data_code": "child_run_spawn_operation_capacity",
+      "meaning": "child spawn operation capacity reached"
+    },
+    "child_run_spawn_operation_conflict": {
+      "code": -32005,
+      "data": {
+        "properties": {
+          "code": {
+            "const": "child_run_spawn_operation_conflict"
+          }
+        },
+        "required": [
+          "code"
+        ],
+        "type": "object"
+      },
+      "data_code": "child_run_spawn_operation_conflict",
+      "meaning": "child spawn operation request differs"
     },
     "connection_capacity": {
       "code": -32001,
@@ -10743,6 +10799,12 @@
       "implies": [],
       "requires": []
     },
+    "idempotent_child_run_spawn_v1": {
+      "implies": [],
+      "requires": [
+        "child_run_control_v1"
+      ]
+    },
     "idempotent_new_session_v1": {
       "implies": [],
       "requires": []
@@ -12488,6 +12550,12 @@
       "feature": "child_run_control_v1",
       "params": {
         "additionalProperties": false,
+        "not": {
+          "required": [
+            "cwd",
+            "worktree"
+          ]
+        },
         "properties": {
           "agent_type": {
             "minLength": 1,
@@ -12504,6 +12572,11 @@
             "minLength": 1,
             "type": "string"
           },
+          "operation_id": {
+            "maxLength": 128,
+            "minLength": 1,
+            "type": "string"
+          },
           "session_id": {
             "minLength": 1,
             "type": "string"
@@ -12511,6 +12584,28 @@
           "task": {
             "minLength": 1,
             "type": "string"
+          },
+          "worktree": {
+            "additionalProperties": false,
+            "properties": {
+              "base": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "branch": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "name": {
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "base",
+              "name"
+            ],
+            "type": "object"
           }
         },
         "required": [
@@ -12527,8 +12622,30 @@
               "accepted": {
                 "const": true
               },
+              "duplicate": {
+                "type": "boolean"
+              },
               "run_id": {
                 "type": "string"
+              },
+              "worktree": {
+                "properties": {
+                  "base_sha": {
+                    "type": "string"
+                  },
+                  "branch": {
+                    "type": "string"
+                  },
+                  "path": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "base_sha",
+                  "branch",
+                  "path"
+                ],
+                "type": "object"
               }
             },
             "required": [

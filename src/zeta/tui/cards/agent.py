@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import re
 import time
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Self
@@ -30,7 +30,12 @@ from ...agent.receipt import (
 from ...core.agent_progress import live_agent_lifecycle
 from ...core.checkpoints import ConversationIntegrityError
 from ...core.child_lifecycle import resolve_recorded_child_model
-from ...core.child_runs import NONTERMINAL_AGENT_STATES, child_run_rows, progress_age
+from ...core.child_runs import (
+    NONTERMINAL_AGENT_STATES,
+    child_run_rows,
+    progress_age,
+    project_child_worktree,
+)
 from ...protocol.types import (
     MessageOrigin,
     StreamEvent,
@@ -62,20 +67,31 @@ STALE_PROGRESS_SECONDS = 15.0
 
 
 class _Receipt:
-    def __init__(self, header: Text, answer: str, note: str = "", footer: str = "") -> None:
+    def __init__(
+        self,
+        header: Text,
+        answer: str,
+        note: str = "",
+        footer: str = "",
+        worktree_line: str | None = None,
+    ) -> None:
         self.header = header
         self._answer = answer
         self._note = note
         self._footer = footer
+        self._worktree_line = worktree_line
 
     @property
     def plain(self) -> str:
-        return f"{self.header.plain} · {self._answer}"
+        prefix = f"{self.header.plain}\n{self._worktree_line}" if self._worktree_line else self.header.plain
+        return f"{prefix} · {self._answer}"
 
     def __rich_console__(
         self, console: Console, options: ConsoleOptions
     ) -> RenderResult:
         yield self.header
+        if self._worktree_line:
+            yield Text(self._worktree_line, style=theme.RECEIPT, no_wrap=True, overflow="ellipsis")
         answer = self._answer.removesuffix(self._note).rstrip() if self._note else self._answer
         lines = console.render_lines(render_markdown(answer), options, pad=False)
         if len(lines) > MAX_RECEIPT_LINES:
@@ -186,6 +202,20 @@ def _switched_from(lifecycle: dict[str, Any] | None) -> str | None:
     if type(record) is dict and record.get("state") == "switched" and isinstance(source := record.get("from_model"), str):
         return f"switched from {strip_terminal_controls(source)}"
     return None
+
+
+def format_child_worktree_line(lifecycle: Mapping[str, Any] | None) -> str | None:
+    """Format one bounded worktree line from a child's own lifecycle record."""
+    wt = project_child_worktree(lifecycle)
+    if wt is None:
+        return None
+    parts = [f"worktree: {strip_terminal_controls(wt['branch'])}"]
+    if base_sha := wt.get("base_sha"):
+        parts.append(f"base {strip_terminal_controls(base_sha[:12])}")
+    if state := wt.get("state"):
+        parts.append(strip_terminal_controls(state))
+    parts.append(strip_terminal_controls(wt["path"]))
+    return _truncate(" · ".join(parts), MAX_RESULT)
 
 
 def _receipt_status(
@@ -375,24 +405,28 @@ class AgentCard:
         current_step: str | None = None,
         switched_from: str | None = None,
         harness: str | None = None,
+        worktree_line: str | None = None,
     ) -> Panel | None:
         if call.name.casefold() != "agent":
             return None
         turns = cls._turns_from_content(content) if turns_used is None else turns_used
         step = cls._step(content) if current_step is None else strip_terminal_controls(current_step)
         body = Text(step, style=theme.BODY, no_wrap=True, overflow="ellipsis")
-        return Panel(
-            Group(
-                cls._header(
-                    call,
-                    elapsed_seconds=elapsed_seconds,
-                    turns_used=turns,
-                    depth=depth,
-                    switched_from=switched_from,
-                    harness=harness,
-                ),
-                body,
+        rows: list[RenderableType] = [
+            cls._header(
+                call,
+                elapsed_seconds=elapsed_seconds,
+                turns_used=turns,
+                depth=depth,
+                switched_from=switched_from,
+                harness=harness,
             ),
+        ]
+        if worktree_line:
+            rows.append(Text(worktree_line, style=theme.RECEIPT, no_wrap=True, overflow="ellipsis"))
+        rows.append(body)
+        return Panel(
+            Group(*rows),
             box=box.MINIMAL if theme.AGENT_BG else box.ROUNDED,
             border_style=theme.CARD_BORDER,
             style=theme.AGENT_BG,
@@ -542,6 +576,9 @@ class AgentCard:
             try:
                 snapshot = source.refresh(recursive=True)
                 tail = cls._tail_lines(snapshot, snapshot.root, limit)
+                root_lifecycle = snapshot.lifecycles[0] if snapshot.lifecycles else {}
+                if wt_line := format_child_worktree_line(root_lifecycle):
+                    tail = [_TailLine(wt_line), *tail]
             except (ConversationIntegrityError, OSError, ValueError):
                 pass
             finally:
@@ -659,18 +696,25 @@ class AgentCard:
             no_wrap=True,
             overflow="ellipsis",
         )
+        worktree_line = format_child_worktree_line(lifecycle)
         if structured_status == "running":
             # The start text is the model's handoff; the live card shows the child instead.
+            if worktree_line:
+                header.append(f"\n{worktree_line}", style=theme.RECEIPT)
             return header
         receipt_answer, stopped = split_killed_task_notice(receipt_answer)
         if receipt_status == "canceled":
             # The child view keeps the full text; the parent shows one line.
+            if worktree_line:
+                header.append(f"\n{worktree_line}", style=theme.RECEIPT)
             line = receipt_answer.strip().split("\n", 1)[0]
             line = "; ".join(part for part in (line, stopped) if part)
             if line:
                 header.append(f"\n{line}", style=theme.RECEIPT)
             return header
         if not receipt_answer:
+            if worktree_line:
+                header.append(f"\n{worktree_line}", style=theme.RECEIPT)
             return header
         note = ""
         child_id = structured.get("child_instance_id")
@@ -678,7 +722,7 @@ class AgentCard:
             truncation = finish_report_truncation_note(child_id)
             if receipt_answer.endswith(truncation):
                 note = truncation
-        return _Receipt(header, receipt_answer, note, stopped)
+        return _Receipt(header, receipt_answer, note, stopped, worktree_line=worktree_line)
 
     @classmethod
     def render_start(cls, event: StreamEvent) -> RenderableType | None:
@@ -709,8 +753,8 @@ class AgentCard:
     def _elapsed(self) -> float:
         return max(0.0, time.monotonic() - self._started_at)
 
-    def _live_presentation(self) -> tuple[ToolCall, str | None, str | None, str | None]:
-        """Return the live call, external step, provider switch note, and harness badge."""
+    def _live_presentation(self) -> tuple[ToolCall, str | None, str | None, str | None, str | None]:
+        """Return the live call, external step, provider switch note, harness badge, and worktree line."""
         if self._child_session_path:
             lifecycle = live_agent_lifecycle(Path(self._child_session_path) / "agent_lifecycle.json")
             if lifecycle is not None:
@@ -718,11 +762,11 @@ class AgentCard:
                 model = identity.model or "default"
                 call = ToolCall(self.call.id, self.call.name, {**self.call.arguments, "model": model})
                 step = lifecycle["current_step"] if identity.harness is not None else None
-                return call, step, _switched_from(lifecycle), identity.harness
-        return self.call, None, None, None
+                return call, step, _switched_from(lifecycle), identity.harness, format_child_worktree_line(lifecycle)
+        return self.call, None, None, None, None
 
     def _progress(self) -> Panel | None:
-        call, step, switched_from, harness = self._live_presentation()
+        call, step, switched_from, harness, worktree_line = self._live_presentation()
         content = ""
         if step is None:
             live = live_child_text(Path(self._child_session_path)) if self._child_session_path else ""
@@ -736,6 +780,7 @@ class AgentCard:
             current_step=step,
             switched_from=switched_from,
             harness=harness,
+            worktree_line=worktree_line,
         )
 
     def current(self) -> RenderableType | None:
@@ -814,6 +859,8 @@ class AgentCard:
         usage = idle_resource_usage(snapshot.lifecycles)
         status_lines: list[_TailLine] = []
         root_lifecycle = snapshot.lifecycles[0] if snapshot.lifecycles else {}
+        if wt_line := format_child_worktree_line(root_lifecycle):
+            status_lines.append(_TailLine(wt_line))
         if root_lifecycle.get("suspension_reason") == "provider_unavailable":
             from .agent_message import _provider_retry_text
 
@@ -979,7 +1026,9 @@ class AgentCard:
         live = strip_terminal_controls(live_child_text(Path(self._child_session_path))).strip()
         if live:
             tail = (*tail, _TailLine(live.rsplit("\n", 1)[-1], wrap=True))
-        call, step, switched_from, harness = self._live_presentation()
+        call, step, switched_from, harness, worktree_line = self._live_presentation()
+        if worktree_line and (not tail or tail[0] != worktree_line):
+            tail = (_TailLine(worktree_line), *tail)
         return self._expanded_panel(
             self._header(
                 call,

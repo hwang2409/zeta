@@ -37,6 +37,7 @@ from . import (
     remove_finished,
     reserve_or_recover_worktree,
     resolve_worktree_target,
+    verify_existing_worktree,
 )
 
 logger = logging.getLogger(__name__)
@@ -161,10 +162,62 @@ async def reserve_or_recover_async(
     )
 
 
-def create_worktree(request: WorktreeRequest, repo_cwd: Path, owner: str) -> dict[str, str]:
+def verify_adopted(
+    target: WorktreeTarget,
+    owner: str,
+    *,
+    require_head_at_base: bool = False,
+) -> dict[str, Any]:
+    """Verify an already-adopted worktree/receipt off-loop without creating or mutating."""
+    assert_off_loop_child_spawn("worktree adopted verification")
+    reserved_target = ReservedTarget(
+        repository=ResolvedRepository(
+            root=Path(target.repository.root),
+            common_dir=Path(target.repository.common_dir),
+            device=target.repository.device,
+            inode=target.repository.inode,
+        ),
+        name=target.name,
+        path=Path(target.path),
+        branch=target.branch,
+        base_sha=target.base_sha,
+    )
+    with track_child_spawn_lock(ChildSpawnLockKind.WORKTREE_NAME, enter_shape_rank=True):
+        return verify_existing_worktree(
+            reserved_target,
+            owner=owner,
+            require_head_at_base=require_head_at_base,
+        )
+
+
+async def verify_adopted_async(
+    target: WorktreeTarget,
+    owner: str,
+    *,
+    require_head_at_base: bool = False,
+) -> dict[str, Any]:
+    """Verify an already-adopted worktree/receipt off-loop without detaching on cancellation."""
+    return await await_joined_offload(
+        verify_adopted,
+        target,
+        owner,
+        require_head_at_base=require_head_at_base,
+    )
+
+
+def create_worktree(
+    request: WorktreeRequest,
+    repo_cwd: Path,
+    owner: str,
+    *,
+    include_base_sha: bool = False,
+) -> dict[str, str]:
     """Create the worktree in the repository of repo_cwd; Refused creates nothing. Blocks on git."""
     receipt = create(Repo(repo_cwd), request.name, branch=request.branch, base=request.base, owner=owner, owner_pid=os.getpid())
-    return {"name": request.name, "path": receipt["path"], "branch": request.branch}
+    record = {"name": request.name, "path": receipt["path"], "branch": request.branch}
+    if include_base_sha:
+        record["base_sha"] = receipt["base"]
+    return record
 
 
 class ChildDirectory:
@@ -222,7 +275,12 @@ class ChildDirectory:
 
         def run() -> None:
             # Kept before the call returns, so a cancel during the git call still discards it.
-            self.record = create_worktree(request, require_bash_cwd(registry.bash_cwd), owner)
+            self.record = create_worktree(
+                request,
+                require_bash_cwd(registry.bash_cwd),
+                owner,
+                include_base_sha=True,
+            )
             self._owner, self._pending, self.cwd_override = owner, True, self.record["path"]
 
         try:

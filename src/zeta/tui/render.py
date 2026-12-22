@@ -1068,6 +1068,7 @@ def format_status(
     cwd: str | Path | None = None,
     parent_state: str | None = None,
     budget_label: str = "",
+    worktree_label: str = "",
     delivery_tool_policy: object = None,
 ) -> Text:
     """Format the compact status bar shown below the composer.
@@ -1161,6 +1162,8 @@ def format_status(
             segments.append(cwd_segment)
         if state_segment:
             segments.append(state_segment)
+        if worktree_label:
+            segments.append(worktree_label)
         if budget_label:
             segments.append(budget_label)
         if policy_label:

@@ -716,7 +716,7 @@ class ChildSpawnOperationIdentity:
         )
 
 
-def _canonical_wire_worktree(value: object) -> dict[str, str]:
+def canonical_wire_worktree(value: object) -> dict[str, str]:
     if type(value) is not dict:
         raise ValueError("worktree must be an object with name, base, and optional branch")
     keys = value.keys()
@@ -729,15 +729,20 @@ def _canonical_wire_worktree(value: object) -> dict[str, str]:
         raise ValueError("worktree name, base, and branch must be nonempty strings")
     try:
         name_bytes = name.encode("utf-8")
-        base.encode("utf-8")
+        base_bytes = base.encode("utf-8")
         branch_bytes = branch.encode("utf-8")
     except UnicodeError:
         raise ValueError("worktree fields must be strict UTF-8") from None
     if len(name_bytes) > MAX_WORKTREE_NAME_BYTES or not WORKTREE_NAME_RE.fullmatch(name):
         raise ValueError(f"bad worktree name {name!r}")
+    if len(base_bytes) > MAX_BRANCH_BYTES or "\x00" in base:
+        raise ValueError(f"bad worktree base {base!r}")
     if len(branch_bytes) > MAX_BRANCH_BYTES or "\x00" in branch or branch != branch.strip():
         raise ValueError(f"bad worktree branch {branch!r}")
     return {"name": name, "base": base, "branch": branch}
+
+
+_canonical_wire_worktree = canonical_wire_worktree
 
 
 @dataclass(frozen=True, slots=True)
@@ -1498,6 +1503,17 @@ class ChildSpawnOperation:
         target: WorktreeTarget | None = None,
         before_mkdir: Callable[[ChildSpawnOperationRecord], None] | None = None,
     ) -> ChildSpawnOperationRecord:
+        if hasattr(parent_store, "_commit_storage_command"):
+            from .store._async_writes import _ReserveChildSpawnOperationCommand
+
+            return await parent_store._commit_storage_command(
+                _ReserveChildSpawnOperationCommand(
+                    operation=self,
+                    parent_identity=parent_identity,
+                    target=target,
+                    before_mkdir=before_mkdir,
+                )
+            )
         return await await_joined_offload(
             self.reserve_with_parent_store,
             parent_store,
@@ -1544,6 +1560,15 @@ class ChildSpawnOperation:
     async def ensure_reserved_child_directory_async(
         self, parent_store: Any, record: ChildSpawnOperationRecord
     ) -> Path:
+        if hasattr(parent_store, "_commit_storage_command"):
+            from .store._async_writes import _EnsureReservedChildDirectoryCommand
+
+            return await parent_store._commit_storage_command(
+                _EnsureReservedChildDirectoryCommand(
+                    operation=self,
+                    record=record,
+                )
+            )
         return await await_joined_offload(
             self.ensure_reserved_child_directory, parent_store, record
         )

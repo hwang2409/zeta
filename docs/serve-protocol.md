@@ -3661,6 +3661,83 @@ the account lock. No child is admitted; the caller can retry the spawn. A
 detached controller cannot spawn. Without `child_run_control_v1`, the methods
 return `-32601`.
 
+#### idempotent spawn and worktrees (`idempotent_child_run_spawn_v1` feature)
+
+Request `idempotent_child_run_spawn_v1` alongside `child_run_control_v1` in
+`hello.features`. The server echoes `idempotent_child_run_spawn_v1` only when
+the home has enabled storage epoch 21 (the shared epoch-21 train); on an
+epoch-20 home the feature stays off, neither the operation aggregate nor
+`agent_lifecycle.worktree.base_sha` is written, and legacy `child_run_spawn`
+remains unchanged. Without negotiating `idempotent_child_run_spawn_v1`, passing
+`worktree` or `operation_id` returns `-32602` `invalid_params`.
+
+When negotiated, `child_run_spawn` accepts two optional fields in addition to
+the legacy fields:
+
+- `worktree`: `{name, base, branch?}`, matching the `agent` tool's worktree
+  input (`name` matches `[A-Za-z0-9][A-Za-z0-9._-]*` up to 255 UTF-8 bytes;
+  `base` is a nonempty commitish; `branch` defaults to `name` and is at most
+  1024 UTF-8 bytes). `cwd` and `worktree` are mutually exclusive; omitting
+  both remains valid when the selected preset does not require a directory.
+  Worktree creation is refused in plan mode.
+- `operation_id`: an opaque client-generated strict UTF-8 string of 1–128
+  bytes, independent of `worktree` (works for explicit `cwd`, preset-permitted
+  default directory, and `worktree` spawns). A call without `operation_id`
+  preserves ordinary non-idempotent spawn behavior and omits `duplicate`.
+
+The canonical request identity covers the presence and value of `session_id`,
+`agent_type`, `task`, `cwd`, canonical `worktree {name, base, branch}`,
+`background`, and `model`, excluding `operation_id`. Raw task text and raw
+`operation_id` strings are never written to the parent session's operation
+store (`child-run-operations/operations.json`, schema
+`zeta.child_run_spawn_operation_v1`); only domain-separated SHA-256 digests are
+stored.
+
+On success, `child_run_spawn` returns `{data: {accepted: true, run_id,
+duplicate?, worktree?}}`:
+
+- `duplicate` is present whenever `operation_id` was supplied: `false` on the
+  first durable completion, and `true` when recovering an already-completed
+  live or terminal run (including across a serve restart) without creating a
+  second child, worktree, or start row.
+- `worktree` is `{path, branch, base_sha}` when the child uses a worktree,
+  where `base_sha` is the resolved commit SHA recorded on the worktree receipt
+  and in `agent_lifecycle.worktree.base_sha`. The same `worktree` object (plus
+  terminal lifecycle `state`, `"removed"` or `"kept: <reason>"`, once released)
+  appears on `ChildRun` rows in `agent_run_catalog`, `child_run_list`,
+  `child_run_events`, history `child_started`/`child_ended` rows, and live
+  `child_started`/`child_progress`/`child_ended` events. Internal operation
+  metadata (`operation_id`, digests, repository identity, failure internals) is
+  never exposed on status or history projections.
+
+Idempotent errors set both `data.code` and `data.reason`:
+
+- `-32005` `child_run_spawn_operation_conflict`: the same `operation_id` was
+  submitted with a different canonical request; rejected before child or git
+  mutation.
+- `-32004` `operation_busy`: another live owner holds this operation's
+  cross-process lock (or a concurrent worktree-name lock). Retry the exact same
+  request after backoff.
+- `-32005` `child_run_spawn_operation_capacity`: the parent session's bounded
+  operation aggregate has reached its 128-operation / 12,591,643-byte cap; no
+  child or worktree is created, while existing admitted operations remain
+  recoverable and transitionable.
+- `-32005` `state_unavailable`: the operation is durable `failed` (a
+  deterministic post-reservation setup refusal or joined pre-start
+  cancellation) or durable `unavailable` (mismatched or ambiguous repository,
+  worktree, receipt, or child lifecycle evidence). Both states are terminal for
+  the parent session's lifetime; mismatched evidence is never deleted, and
+  retries return `state_unavailable` with no raw stored error text.
+
+**Lifetime, rollout, and rollback.** Operation identities live for the full
+parent-session lifetime with no per-record eviction or independent GC; explicit
+session deletion and normal whole-session retention remove
+`child-run-operations/` with the parent session. Advancing a home from epoch 20
+to epoch 21 is a shared one-way format boundary: stop all writers, back up the
+whole home, advance once with `zeta storage-format advance`, and restart
+compatible writers. Epoch-20 binaries refuse an epoch-21 home; rollback
+requires stopping writers and restoring the pre-advance home backup.
+
 ### home settings (`home_settings_v1` feature)
 
 The shared resource error shapes (`data.reason`, `-32009 stale_<family>_revision`,
@@ -4548,6 +4625,8 @@ Error descriptors are:
 | `observer_output_overflow` | `-32011` | none | observer output overflow |
 | `content_not_found` | `-32012` | `content_not_found` | content handle was not found |
 | `child_run_not_found` | `-32012` | `child_run_not_found` | child run was not found |
+| `child_run_spawn_operation_conflict` | `-32005` | `child_run_spawn_operation_conflict` | child spawn operation request differs |
+| `child_run_spawn_operation_capacity` | `-32005` | `child_run_spawn_operation_capacity` | child spawn operation capacity reached |
 | `transcript_repair_requires_upgrade` | `-32013` | `transcript_repair_requires_upgrade` | transcript repair requires the stored-format upgrade |
 | `corrupt_transcript` | `-32000` | `corrupt_transcript` | transcript is corrupt or uses an unsupported format |
 | `active_session` | `-32005` | `active_session` | a session that is active or held by another controller cannot be deleted |
@@ -5545,6 +5624,7 @@ negotiate a feature sees the behavior from before the feature existed.
 | `home_settings_v1` | none | none | enables the [home settings](#home-settings-home_settings_v1-feature) resource family |
 | `agent_run_catalog_v1` | none | none | enables the [agent run catalog](#agent-run-catalog-agent_run_catalog_v1-feature) resource family |
 | `child_run_control_v1` | none | none | enables the [child run control](#child-run-control-child_run_control_v1-feature) resource family |
+| `idempotent_child_run_spawn_v1` | `child_run_control_v1` | none | `child_run_spawn` accepts optional `worktree {name, base, branch?}` (mutually exclusive with `cwd`) and optional `operation_id` (1-128 UTF-8 bytes) for durable idempotent spawn and worktree recovery; returns `duplicate` and `worktree {path, branch, base_sha}` (needs storage epoch 21) |
 | `mcp_management_v1` | none | none | enables the [MCP management](#mcp-management-mcp_management_v1-feature) resource family |
 | `mcp_auth_complete_v1` | `mcp_management_v1` | none | enables `mcp_auth_complete` and `mcp_auth_start` `remote:true`, which returns the provider URL in the start reply; see [remote MCP authorization](#remote-mcp-authorization-mcp_auth_complete_v1-feature) |
 | `account_list_idle_v1` | none | none | enables controller-only idle `account_list` and named `login_start`; adds public failed-account identity to live auth errors for controllers and observers |
