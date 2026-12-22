@@ -17,21 +17,142 @@ import fcntl
 import json
 import os
 import re
+import secrets
+import stat
 import subprocess
 import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
+from typing import Any, Literal, NamedTuple
 
 REFUSED, USAGE = 1, 2
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 RECEIPT_KEYS = ("path", "owner", "branch")
 GIT_TIMEOUT = 120
+_HEX_CHARS = frozenset("0123456789abcdef")
+_MAX_RECEIPT_BYTES = 65_536
 
 
 class Refused(Exception):
     def __init__(self, message: str, code: int = REFUSED) -> None:
         super().__init__(message)
         self.code = code
+
+
+class WorktreeRecoveryError(Refused):
+    """Typed classification refusal for reserved worktree recovery; never mutates."""
+
+    def __init__(self, reason_code: str, message: str) -> None:
+        super().__init__(message, REFUSED)
+        self.reason_code = reason_code
+
+
+class ResolvedRepository(NamedTuple):
+    root: Path
+    common_dir: Path
+    device: int
+    inode: int
+
+
+class ReservedTarget(NamedTuple):
+    repository: ResolvedRepository
+    name: str
+    path: Path
+    branch: str
+    base_sha: str
+
+
+class RegisteredWorktree(NamedTuple):
+    path: Path
+    head: str | None
+    branch: str | None
+    detached: bool
+    bare: bool
+    prunable: bool
+
+
+class ReservedCreateResult(NamedTuple):
+    outcome: Literal["created", "adopted_without_receipt", "adopted_with_receipt"]
+    receipt: dict[str, Any]
+
+
+def _is_hex_sha(value: object) -> bool:
+    return type(value) is str and len(value) in (40, 64) and all(ch in _HEX_CHARS for ch in value)
+
+
+def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError(f"duplicate JSON key: {key!r}")
+        out[key] = value
+    return out
+
+
+def _verify_safe_directory(
+    path: Path, *, expected_identity: tuple[int, int] | None = None, label: str
+) -> os.stat_result:
+    text = str(path)
+    if not path.is_absolute() or os.path.normpath(text) != text:
+        raise WorktreeRecoveryError("repository_unavailable", f"{label} is not a normalized absolute path")
+    if os.path.realpath(text) != text:
+        raise WorktreeRecoveryError("repository_unavailable", f"{label} traverses a symbolic link")
+    try:
+        fd = os.open(
+            text,
+            os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0),
+        )
+    except OSError as exc:
+        raise WorktreeRecoveryError("repository_unavailable", f"{label} is unavailable: {exc}") from None
+    try:
+        info = os.fstat(fd)
+    finally:
+        os.close(fd)
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or (info.st_mode & 0o002) != 0:
+        raise WorktreeRecoveryError("repository_unavailable", f"{label} has unsafe ownership or permissions")
+    if expected_identity is not None and (info.st_dev, info.st_ino) != expected_identity:
+        raise WorktreeRecoveryError("repository_unavailable", f"{label} identity changed")
+    return info
+
+
+def _write_receipt_atomic(repo: Repo, name: str, receipt: dict[str, Any]) -> None:
+    """Atomically publish and fsync one receipt file inside `<common_dir>/worktree-receipts`."""
+    try:
+        os.mkdir(repo.receipts, mode=0o755)
+    except FileExistsError:
+        pass
+    dir_fd = os.open(
+        repo.receipts,
+        os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0),
+    )
+    tmp_name = f".{name}.{os.getpid()}.{secrets.token_hex(8)}.tmp"
+    target_name = f"{name}.json"
+    data = (json.dumps(receipt, indent=2) + "\n").encode("utf-8")
+    try:
+        os.set_inheritable(dir_fd, False)
+        fd = os.open(
+            tmp_name,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0),
+            0o644,
+            dir_fd=dir_fd,
+        )
+        try:
+            with os.fdopen(fd, "wb") as stream:
+                fd = -1
+                stream.write(data)
+                stream.flush()
+                os.fsync(stream.fileno())
+        finally:
+            if fd >= 0:
+                os.close(fd)
+        os.replace(tmp_name, target_name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        os.fsync(dir_fd)
+    finally:
+        try:
+            os.unlink(tmp_name, dir_fd=dir_fd)
+        except FileNotFoundError:
+            pass
+        os.close(dir_fd)
 
 
 def git(cwd: Path, *args: str) -> str:
@@ -58,6 +179,49 @@ class Repo:
         self.root = self.common.parent
         self.receipts = self.common / "worktree-receipts"
 
+    @classmethod
+    def from_verified(
+        cls, root: Path, common_dir: Path, *, device: int, inode: int
+    ) -> Repo:
+        """Reopen a reserved repository without following links or consulting bash cwd."""
+        if common_dir.name != ".git" or common_dir.parent != root:
+            raise WorktreeRecoveryError(
+                "repository_unavailable", f"{common_dir} is not {root}/.git"
+            )
+        _verify_safe_directory(
+            common_dir, expected_identity=(device, inode), label="repository common_dir"
+        )
+        _verify_safe_directory(root, label="repository root")
+        try:
+            resolved_common = Path(
+                git(root, "rev-parse", "--path-format=absolute", "--git-common-dir").strip()
+            ).resolve()
+            common_stat = os.stat(resolved_common, follow_symlinks=False)
+        except (Refused, OSError):
+            raise WorktreeRecoveryError(
+                "repository_unavailable", f"{root} is not a valid git checkout"
+            ) from None
+        if resolved_common != common_dir or (common_stat.st_dev, common_stat.st_ino) != (device, inode):
+            raise WorktreeRecoveryError(
+                "repository_unavailable", f"{root} resolved to a different git common directory"
+            )
+        repo = object.__new__(cls)
+        repo.common = common_dir
+        repo.root = root
+        repo.receipts = common_dir / "worktree-receipts"
+        return repo
+
+    def identity(self) -> ResolvedRepository:
+        """Capture verified `(root, common_dir, device, inode)` without mutating the repository."""
+        common_info = _verify_safe_directory(self.common, label="repository common_dir")
+        _verify_safe_directory(self.root, label="repository root")
+        return ResolvedRepository(
+            root=self.root,
+            common_dir=self.common,
+            device=common_info.st_dev,
+            inode=common_info.st_ino,
+        )
+
     def path(self, name: str) -> Path:
         if not NAME.fullmatch(name):
             raise Refused(f"bad worktree name {name!r}: use letters, digits, '.', '_', '-'", USAGE)
@@ -79,12 +243,78 @@ class Repo:
             raise Refused(f"receipt {self.receipt(name)} is invalid (needs string {keys}); fix or delete it by hand")
         return receipt
 
+    def read_receipt_strict(self, name: str) -> tuple[bool, dict[str, Any] | None]:
+        """Strict no-follow receipt read for recovery; raises WorktreeRecoveryError on unsafe/corrupt receipts."""
+        try:
+            dir_fd = os.open(
+                self.receipts,
+                os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0),
+            )
+        except FileNotFoundError:
+            return False, None
+        except OSError as exc:
+            raise WorktreeRecoveryError("receipt_mismatch", f"receipt directory is unsafe: {exc}") from None
+        try:
+            try:
+                fd = os.open(
+                    f"{name}.json",
+                    os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0),
+                    dir_fd=dir_fd,
+                )
+            except FileNotFoundError:
+                return False, None
+            except OSError as exc:
+                raise WorktreeRecoveryError("receipt_mismatch", f"receipt {name} is unsafe: {exc}") from None
+            try:
+                info = os.fstat(fd)
+                if (
+                    not stat.S_ISREG(info.st_mode)
+                    or info.st_nlink != 1
+                    or info.st_uid != os.geteuid()
+                    or (info.st_mode & 0o002) != 0
+                    or info.st_size > _MAX_RECEIPT_BYTES
+                ):
+                    raise WorktreeRecoveryError("receipt_mismatch", f"receipt {name} failed file safety checks")
+                with os.fdopen(fd, "rb") as stream:
+                    fd = -1
+                    raw = stream.read(_MAX_RECEIPT_BYTES + 1)
+                if len(raw) > _MAX_RECEIPT_BYTES:
+                    raise WorktreeRecoveryError("receipt_mismatch", f"receipt {name} exceeds size bound")
+                try:
+                    receipt = json.loads(raw.decode("utf-8"), object_pairs_hook=_reject_duplicate_json_keys)
+                except (UnicodeError, ValueError) as exc:
+                    raise WorktreeRecoveryError("receipt_mismatch", f"receipt {name} is invalid JSON: {exc}") from None
+                if type(receipt) is not dict or not all(type(receipt.get(k)) is str for k in RECEIPT_KEYS):
+                    raise WorktreeRecoveryError("receipt_mismatch", f"receipt {name} is missing required string fields")
+                return True, receipt
+            finally:
+                if fd >= 0:
+                    os.close(fd)
+        finally:
+            os.close(dir_fd)
+
     @contextlib.contextmanager
     def locked(self, name: str) -> Iterator[None]:
         """Hold the per-name flock; a second holder fails at once. A killed holder frees it."""
         self.receipts.mkdir(exist_ok=True)
-        fd = os.open(self.receipts / f"{name}.lock", os.O_RDWR | os.O_CREAT, 0o644)
+        dir_fd = os.open(
+            self.receipts,
+            os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0),
+        )
         try:
+            fd = os.open(
+                f"{name}.lock",
+                os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0),
+                0o644,
+                dir_fd=dir_fd,
+            )
+            os.set_inheritable(fd, False)
+        finally:
+            os.close(dir_fd)
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise Refused(f"lock file for {name} is not a regular unshared file")
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
@@ -93,14 +323,49 @@ class Repo:
         finally:
             os.close(fd)
 
+    def registered_details(self) -> dict[Path, RegisteredWorktree]:
+        """Detailed registered worktrees parsed from `git worktree list --porcelain -z`."""
+        raw = git(self.root, "worktree", "list", "--porcelain", "-z")
+        out: dict[Path, RegisteredWorktree] = {}
+        for block in raw.split("\x00\x00"):
+            lines = [line for line in block.split("\x00") if line]
+            if not lines:
+                continue
+            path_str: str | None = None
+            head: str | None = None
+            branch: str | None = None
+            detached = False
+            bare = False
+            prunable = False
+            for line in lines:
+                key, _, value = line.partition(" ")
+                if key == "worktree":
+                    path_str = value
+                elif key == "HEAD":
+                    head = value
+                elif key == "branch":
+                    branch = value
+                elif key == "detached":
+                    detached = True
+                elif key == "bare":
+                    bare = True
+                elif key == "prunable":
+                    prunable = True
+            if path_str is not None:
+                resolved = Path(path_str).resolve()
+                out[resolved] = RegisteredWorktree(
+                    path=resolved,
+                    head=head,
+                    branch=branch,
+                    detached=detached,
+                    bare=bare,
+                    prunable=prunable,
+                )
+        return out
+
     def registered(self) -> dict[Path, str | None]:
         """Registered worktree paths and their branch ref (None when detached)."""
-        out: dict[Path, str | None] = {}
-        for block in git(self.root, "worktree", "list", "--porcelain").split("\n\n"):
-            fields = dict(line.partition(" ")[::2] for line in block.splitlines())
-            if "worktree" in fields:
-                out[Path(fields["worktree"]).resolve()] = fields.get("branch")
-        return out
+        return {path: entry.branch for path, entry in self.registered_details().items()}
 
     def state(self, receipt: dict) -> str:
         """gone: not registered and nothing at the path; missing: registered without its directory, or
@@ -145,10 +410,221 @@ def create(
             **extra,
             "owner_pid": owner_pid,
         }
-        tmp = repo.receipt(name).with_suffix(".tmp")
-        tmp.write_text(json.dumps(receipt, indent=2) + "\n")
-        os.replace(tmp, repo.receipt(name))
+        _write_receipt_atomic(repo, name, receipt)
     return receipt
+
+
+def resolve_worktree_target(cwd: Path, *, name: str, base: str, branch: str) -> ReservedTarget:
+    """Resolve immutable repository identity, exact path, branch, and base SHA without mutation."""
+    repo = Repo(cwd)
+    target_path = repo.path(name)
+    git(repo.root, "check-ref-format", "--branch", branch)
+    base_sha = git(repo.root, "rev-parse", "--verify", f"{base}^{{commit}}").strip()
+    if not _is_hex_sha(base_sha):
+        raise Refused(f"resolved base {base_sha!r} is not a valid commit SHA")
+    identity = repo.identity()
+    return ReservedTarget(
+        repository=identity,
+        name=name,
+        path=target_path,
+        branch=branch,
+        base_sha=base_sha,
+    )
+
+
+def _branch_exists(repo: Repo, branch: str) -> bool:
+    try:
+        proc = subprocess.run(
+            ["git", "show-ref", "--verify", "--quiet", f"refs/heads/{branch}"],
+            cwd=repo.root,
+            capture_output=True,
+            text=True,
+            timeout=GIT_TIMEOUT,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        raise Refused(f"git show-ref timed out after {GIT_TIMEOUT}s") from None
+    return proc.returncode == 0
+
+
+def _verify_registered_worktree(
+    repo: Repo,
+    target: ReservedTarget,
+    registered: dict[Path, RegisteredWorktree],
+    *,
+    require_head_at_base: bool,
+) -> str:
+    entry = registered.get(target.path)
+    expected_ref = f"refs/heads/{target.branch}"
+    if entry is None or entry.prunable or entry.bare or entry.detached or entry.branch != expected_ref:
+        raise WorktreeRecoveryError(
+            "worktree_mismatch",
+            f"worktree registration at {target.path} does not match branch {target.branch!r}",
+        )
+    try:
+        path_stat = os.lstat(target.path)
+    except FileNotFoundError:
+        raise WorktreeRecoveryError("worktree_mismatch", f"worktree directory {target.path} is missing") from None
+    if not stat.S_ISDIR(path_stat.st_mode):
+        raise WorktreeRecoveryError("worktree_mismatch", f"{target.path} is not a real directory")
+    if os.path.realpath(str(target.path)) != str(target.path):
+        raise WorktreeRecoveryError("worktree_mismatch", f"{target.path} traverses a symbolic link")
+    try:
+        git_file_stat = os.lstat(target.path / ".git")
+    except FileNotFoundError:
+        raise WorktreeRecoveryError("worktree_mismatch", f"{target.path} has no linked .git file") from None
+    if not stat.S_ISREG(git_file_stat.st_mode):
+        raise WorktreeRecoveryError("worktree_mismatch", f"{target.path}/.git is not a linked worktree file")
+    try:
+        wt_common = Path(
+            git(target.path, "rev-parse", "--path-format=absolute", "--git-common-dir").strip()
+        ).resolve()
+        wt_common_stat = os.stat(wt_common, follow_symlinks=False)
+        current_ref = git(target.path, "symbolic-ref", "--quiet", "HEAD").strip()
+        head = git(target.path, "rev-parse", "--verify", "HEAD").strip()
+    except (Refused, OSError) as exc:
+        raise WorktreeRecoveryError("worktree_mismatch", f"cannot verify worktree {target.path}: {exc}") from None
+    if wt_common != repo.common or (wt_common_stat.st_dev, wt_common_stat.st_ino) != (
+        target.repository.device,
+        target.repository.inode,
+    ):
+        raise WorktreeRecoveryError("worktree_mismatch", f"{target.path} belongs to a different repository")
+    if current_ref != expected_ref:
+        raise WorktreeRecoveryError("worktree_mismatch", f"{target.path} is on {current_ref!r}, not {expected_ref!r}")
+    if not _is_hex_sha(head):
+        raise WorktreeRecoveryError("worktree_mismatch", f"{target.path} HEAD {head!r} is invalid")
+    if require_head_at_base and head != target.base_sha:
+        raise WorktreeRecoveryError(
+            "worktree_mismatch",
+            f"{target.path} HEAD {head} does not match reserved base {target.base_sha}",
+        )
+    return head
+
+
+def _receipt_matches_reservation(
+    receipt: dict[str, Any], target: ReservedTarget, owner: str
+) -> bool:
+    if "name" in receipt and receipt["name"] != target.name:
+        return False
+    return (
+        receipt.get("owner") == owner
+        and receipt.get("path") == str(target.path)
+        and receipt.get("branch") == target.branch
+        and receipt.get("base") == target.base_sha
+    )
+
+
+def reserve_or_recover_worktree(
+    target: ReservedTarget,
+    *,
+    owner: str,
+    owner_pid: int,
+    require_head_at_base: bool = True,
+    after_worktree_add: Callable[[Path], None] | None = None,
+) -> ReservedCreateResult:
+    """Create or recover one reserved worktree using only the persisted reservation.
+
+    Classifies strictly into:
+    1. No side effect -> `git worktree add`, verify, publish receipt (`created`).
+    2. Matching registered worktree without receipt -> publish receipt and adopt (`adopted_without_receipt`).
+    3. Matching receipt and worktree -> adopt (`adopted_with_receipt`).
+    4. Mismatch or ambiguous evidence -> raise `WorktreeRecoveryError` and touch/delete nothing.
+    """
+    expected_path = target.repository.root / ".worktrees" / target.name
+    if target.path != expected_path:
+        raise WorktreeRecoveryError(
+            "worktree_mismatch",
+            f"reserved path {target.path} does not match {expected_path}",
+        )
+    repo = Repo.from_verified(
+        target.repository.root,
+        target.repository.common_dir,
+        device=target.repository.device,
+        inode=target.repository.inode,
+    )
+    with repo.locked(target.name):
+        worktrees_dir = repo.root / ".worktrees"
+        try:
+            wt_dir_stat = os.lstat(worktrees_dir)
+        except FileNotFoundError:
+            wt_dir_stat = None
+        if wt_dir_stat is not None and not stat.S_ISDIR(wt_dir_stat.st_mode):
+            raise WorktreeRecoveryError(
+                "worktree_mismatch", f"{worktrees_dir} is not a real directory"
+            )
+
+        has_receipt, receipt = repo.read_receipt_strict(target.name)
+        registered = repo.registered_details()
+        try:
+            path_stat = os.lstat(target.path)
+        except FileNotFoundError:
+            path_stat = None
+
+        # Case 3: receipt exists -> verify receipt fields and registered worktree.
+        if has_receipt:
+            assert receipt is not None
+            if not _receipt_matches_reservation(receipt, target, owner):
+                raise WorktreeRecoveryError(
+                    "receipt_mismatch",
+                    f"receipt for {target.name} does not match reserved owner/path/branch/base",
+                )
+            _verify_registered_worktree(
+                repo, target, registered, require_head_at_base=require_head_at_base
+            )
+            return ReservedCreateResult(outcome="adopted_with_receipt", receipt=receipt)
+
+        # Case 1: no receipt, not registered, and no path on disk -> create from reserved SHA.
+        if target.path not in registered and path_stat is None:
+            if _branch_exists(repo, target.branch):
+                raise WorktreeRecoveryError(
+                    "worktree_mismatch",
+                    f"branch {target.branch!r} already exists without reserved worktree",
+                )
+            git(repo.root, "worktree", "add", "-b", target.branch, str(target.path), target.base_sha)
+            if after_worktree_add is not None:
+                after_worktree_add(target.path)
+            after_registered = repo.registered_details()
+            head = _verify_registered_worktree(
+                repo, target, after_registered, require_head_at_base=True
+            )
+            created_receipt: dict[str, Any] = {
+                "name": target.name,
+                "path": str(target.path),
+                "owner": owner,
+                "branch": target.branch,
+                "base": target.base_sha,
+                "head": head,
+                "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                "owner_pid": owner_pid,
+            }
+            _write_receipt_atomic(repo, target.name, created_receipt)
+            return ReservedCreateResult(outcome="created", receipt=created_receipt)
+
+        # Case 2: registered at target path without receipt -> adopt iff every fact matches.
+        if target.path in registered:
+            head = _verify_registered_worktree(
+                repo, target, registered, require_head_at_base=True
+            )
+            adopted_receipt: dict[str, Any] = {
+                "name": target.name,
+                "path": str(target.path),
+                "owner": owner,
+                "branch": target.branch,
+                "base": target.base_sha,
+                "head": head,
+                "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                "owner_pid": owner_pid,
+            }
+            _write_receipt_atomic(repo, target.name, adopted_receipt)
+            return ReservedCreateResult(
+                outcome="adopted_without_receipt", receipt=adopted_receipt
+            )
+
+        # Case 4: unregistered path on disk without receipt -> mismatch, never delete.
+        raise WorktreeRecoveryError(
+            "worktree_mismatch",
+            f"{target.path} exists without git registration or receipt",
+        )
 
 
 def remove(repo: Repo, name: str, apply: bool, allowed: Callable[[dict, str], None]) -> str:

@@ -27,6 +27,7 @@ from zeta.context_eviction.receipt_constructors import (
     _valid_persisted_reasoning_receipt_metadata,
 )
 from zeta.core.checkpoints import ConversationEntry
+from zeta.core.child_spawn_operation import validate_aggregate_mapping
 from zeta.core.hooks import _parse_hooks
 from zeta.core.session_operation import _canonical, _decode_operation
 from zeta.core.session_tree_budget import (
@@ -1637,6 +1638,12 @@ def test_strict_production_validators_are_bound_to_registry(
              "initial_settings_state": "pending"},
             frozenset({"version", "operation_digest", "request_identity_digest",
                        "initial_settings", "initial_settings_state"}),
+        ),
+        ShapeCase(
+            "zeta.child_run_spawn_operation_v1",
+            validate_aggregate_mapping,
+            {"version": 1, "records": {}},
+            frozenset({"version", "records"}),
         ),
         ShapeCase(
             "sent_message_ledger.v2_root",

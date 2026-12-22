@@ -208,7 +208,7 @@ async def test_main_epoch_16_advances_all_final_shapes_to_17(tmp_path):
         feature.IDEMPOTENT_NEW_SESSION,
         feature.SESSION_TREE_BUDGET_WINDOWS,
     }
-    assert {key: epoch for key, epoch in storage_format.FEATURE_EPOCHS.items() if epoch > port} == {
+    assert {key: epoch for key, epoch in storage_format.FEATURE_EPOCHS.items() if port < epoch <= port + 3} == {
         feature.TOOL_TIMING: port + 1,
         feature.SESSION_INCARNATION: port + 2,
         feature.ATTENTION_MESSAGE_REPLY: port + 3,
@@ -307,3 +307,30 @@ asyncio.run(run(Path(sys.argv[1])))
                 created.close()
     finally:
         manager._storage_lease.close()
+
+
+def test_idempotent_child_run_spawn_fixed_at_shared_epoch_21() -> None:
+    path = Path(__file__).resolve().parents[1] / "src" / "zeta" / "storage_format.py"
+    tree = ast.parse(path.read_text(), filename=str(path))
+    feature_epochs = next(
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.AnnAssign)
+        and isinstance(node.target, ast.Name)
+        and node.target.id == "FEATURE_EPOCHS"
+    )
+    assert isinstance(feature_epochs.value, ast.Dict)
+    literal_epochs = {
+        ast.unparse(key): value.value
+        for key, value in zip(feature_epochs.value.keys, feature_epochs.value.values)
+        if isinstance(value, ast.Constant) and type(value.value) is int
+    }
+    feature = storage_format.StorageFeature.IDEMPOTENT_CHILD_RUN_SPAWN
+    assert literal_epochs["StorageFeature.IDEMPOTENT_CHILD_RUN_SPAWN"] == 21
+    assert storage_format.FEATURE_EPOCHS[feature] == 21
+    assert storage_format.writer_epoch() == 20
+    assert not storage_format.feature_enabled(20, feature)
+    assert storage_format.feature_enabled(21, feature)
+    upgrade = storage_format.storage_upgrade(19)
+    assert upgrade is not None
+    assert feature not in upgrade.features

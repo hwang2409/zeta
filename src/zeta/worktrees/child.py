@@ -14,12 +14,30 @@ import os
 from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
+from ..core.child_spawn_operation import (
+    ChildSpawnLockKind,
+    RepositoryIdentity,
+    WorktreeReservation,
+    WorktreeTarget,
+    assert_off_loop_child_spawn,
+    track_child_spawn_lock,
+)
 from ..core.store._async_writes import _RecordWorktreeStateCommand
 from ..runtime.offload import await_joined_offload
 from ..tools._shared.cwd_state import require_bash_cwd
-from . import NAME, Refused, Repo, create, remove_finished
+from . import (
+    NAME,
+    Refused,
+    Repo,
+    ReservedTarget,
+    ResolvedRepository,
+    create,
+    remove_finished,
+    reserve_or_recover_worktree,
+    resolve_worktree_target,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -31,6 +49,16 @@ class WorktreeRequest:
     branch: str
 
 
+@dataclass(frozen=True, slots=True)
+class ReservedWorktree:
+    """Proved worktree reservation ready to adopt into ChildDirectory and lifecycle."""
+
+    outcome: Literal["created", "adopted_without_receipt", "adopted_with_receipt"]
+    target: WorktreeTarget
+    owner: str
+    record: dict[str, str]
+
+
 def _parse_request(value: object) -> WorktreeRequest | str:
     if type(value) is not dict or not {"name", "base"} <= value.keys() <= {"name", "base", "branch"}:
         return "worktree must be an object with name, base, and optional branch"
@@ -40,6 +68,97 @@ def _parse_request(value: object) -> WorktreeRequest | str:
     if not NAME.fullmatch(name):
         return f"bad worktree name {name!r}: use letters, digits, '.', '_', '-'"
     return WorktreeRequest(name, base, branch)
+
+
+def resolve_target(request: WorktreeRequest, repository_cwd: Path) -> WorktreeTarget:
+    """Resolve immutable repository identity, exact path, branch, and base SHA off-loop."""
+    assert_off_loop_child_spawn("worktree target resolution")
+    resolved = resolve_worktree_target(
+        repository_cwd, name=request.name, base=request.base, branch=request.branch
+    )
+    return WorktreeTarget(
+        repository=RepositoryIdentity(
+            root=str(resolved.repository.root),
+            common_dir=str(resolved.repository.common_dir),
+            device=resolved.repository.device,
+            inode=resolved.repository.inode,
+        ),
+        worktree=WorktreeReservation(
+            name=resolved.name,
+            path=str(resolved.path),
+            branch=resolved.branch,
+            base_sha=resolved.base_sha,
+        ),
+    )
+
+
+async def resolve_target_async(
+    request: WorktreeRequest, repository_cwd: Path
+) -> WorktreeTarget:
+    """Resolve an immutable worktree target off-loop without detaching on cancellation."""
+    return await await_joined_offload(resolve_target, request, repository_cwd)
+
+
+def reserve_or_recover(
+    target: WorktreeTarget,
+    owner: str,
+    *,
+    owner_pid: int | None = None,
+    require_head_at_base: bool = True,
+    after_worktree_add: Callable[[Path], None] | None = None,
+) -> ReservedWorktree:
+    """Create or recover one reserved worktree off-loop under the per-name lock order."""
+    assert_off_loop_child_spawn("worktree reserve or recovery")
+    reserved_target = ReservedTarget(
+        repository=ResolvedRepository(
+            root=Path(target.repository.root),
+            common_dir=Path(target.repository.common_dir),
+            device=target.repository.device,
+            inode=target.repository.inode,
+        ),
+        name=target.name,
+        path=Path(target.path),
+        branch=target.branch,
+        base_sha=target.base_sha,
+    )
+    with track_child_spawn_lock(ChildSpawnLockKind.WORKTREE_NAME, enter_shape_rank=True):
+        result = reserve_or_recover_worktree(
+            reserved_target,
+            owner=owner,
+            owner_pid=os.getpid() if owner_pid is None else owner_pid,
+            require_head_at_base=require_head_at_base,
+            after_worktree_add=after_worktree_add,
+        )
+    return ReservedWorktree(
+        outcome=result.outcome,
+        target=target,
+        owner=owner,
+        record={
+            "name": target.name,
+            "path": target.path,
+            "branch": target.branch,
+            "base_sha": target.base_sha,
+        },
+    )
+
+
+async def reserve_or_recover_async(
+    target: WorktreeTarget,
+    owner: str,
+    *,
+    owner_pid: int | None = None,
+    require_head_at_base: bool = True,
+    after_worktree_add: Callable[[Path], None] | None = None,
+) -> ReservedWorktree:
+    """Create or recover one reserved worktree off-loop without detaching on cancellation."""
+    return await await_joined_offload(
+        reserve_or_recover,
+        target,
+        owner,
+        owner_pid=owner_pid,
+        require_head_at_base=require_head_at_base,
+        after_worktree_add=after_worktree_add,
+    )
 
 
 def create_worktree(request: WorktreeRequest, repo_cwd: Path, owner: str) -> dict[str, str]:
@@ -111,6 +230,19 @@ class ChildDirectory:
         except (Refused, OSError, ValueError) as error:
             return str(error)
         return None
+
+    def adopt(self, reservation: ReservedWorktree) -> dict[str, str]:
+        """Install a proved reserved/recovered worktree onto this ChildDirectory."""
+        self.request = WorktreeRequest(
+            reservation.target.name,
+            reservation.target.base_sha,
+            reservation.target.branch,
+        )
+        self.record = dict(reservation.record)
+        self.cwd_override = reservation.target.path
+        self._owner = reservation.owner
+        self._pending = True
+        return dict(self.record)
 
     def keep_if_suspended(self, run_owner: Any) -> None:
         """A setup canceled into suspension leaves the worktree to the resumed child."""
