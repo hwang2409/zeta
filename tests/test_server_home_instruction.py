@@ -19,7 +19,7 @@ from rich.text import Text
 from tests.support.fake_backend import FakeBackend, OfflineBackend
 from tests.support.owned import await_or_fail
 from tests.support.serve_close import close_serve
-from tests.support.serve_contract import ServeContract, validate_frame
+from tests.support.serve_contract import ServeContract, validate_frame, validate_reply
 from tests.support.server_client import send
 from tests.support.sockets import short_socket_path
 from tests.test_server import _connect, _read, _request
@@ -28,6 +28,7 @@ from zeta.config import home_instruction
 from zeta.core.project_context import load_project_context
 from zeta.core.session import SessionManager
 from zeta.core.session_files import read_session_file
+from zeta.memory import safety as memory_safety
 from zeta.memory.safety import REDACTED_SECRET
 from zeta.project_schema import MAX_MEMORY_FILE_SIZE
 from zeta.prompts import load_packaged_identity
@@ -1456,3 +1457,216 @@ async def test_multi_controller_cannot_refresh_another_controllers_resident_sess
     finally:
         writers = [w for w in (c1_w, c2_w) if w is not None]
         await close_serve(server, *writers)
+
+
+_SECRET_DETECTED_ERROR = {
+    "code": -32602,
+    "message": "document looks like it contains a secret",
+    "data": {"code": "secret_detected"},
+}
+_INVALID_PARAMS_ERROR = {
+    "code": -32602,
+    "message": "invalid params",
+    "data": {"code": "invalid_params"},
+}
+
+
+@pytest.mark.platform
+@pytest.mark.asyncio
+async def test_home_instruction_write_refuse_secrets_blocks_without_owner_entry_or_mutation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    home = _make_home(tmp_path)
+    server = _server(home)
+    reader, writer = await _connect(server)
+    try:
+        hello = await _hello(reader, writer, features=[*_FEATURES, "refuse_secrets_v1"])
+        assert "refuse_secrets_v1" in hello["result"]["capabilities"]["features"]
+
+        token = "sk_home_refuse_secret_98765"
+        marker = "never-echo-home-instruction"
+        secret_doc = f"# Instructions\n{marker} {token}\n"
+
+        def fail_owner(*args, **kwargs):
+            raise AssertionError("home_instruction.write must not be entered on secret refusal")
+
+        monkeypatch.setattr(home_instruction, "write", fail_owner)
+
+        # Absent target: no AGENTS.md, lock, or temp file created
+        before_absent = sorted(path.name for path in home.iterdir())
+        assert not (home / "AGENTS.md").exists()
+        assert not (home / ".home-instruction.lock").exists()
+        reply = (await _request(reader, writer, "absent-refuse", "home_instruction_write", {
+            "refuse_secrets": True,
+            "mutation": {"document": secret_doc},
+        }))[-1]
+        validate_frame(reply)
+        assert reply["error"] == _SECRET_DETECTED_ERROR
+        serialized = json.dumps(reply)
+        assert token not in serialized
+        assert marker not in serialized
+        assert secret_doc not in serialized
+        assert not (home / "AGENTS.md").exists()
+        assert not (home / ".home-instruction.lock").exists()
+        assert sorted(path.name for path in home.iterdir()) == before_absent
+
+        # Existing target CAS update (both matching and stale revision): bytes/revision/mode unchanged, no lock/temp
+        agents_path = home / "AGENTS.md"
+        existing = "existing home instructions\n"
+        agents_path.write_text(existing, encoding="utf-8")
+        os.chmod(agents_path, 0o644)
+        expected_mode = stat.S_IMODE(agents_path.stat().st_mode)
+        before_existing = sorted(path.name for path in home.iterdir())
+
+        for label, revision in (("match", _sha(existing)), ("stale", "0" * 64)):
+            reply = (await _request(reader, writer, f"cas-{label}", "home_instruction_write", {
+                "revision": revision,
+                "refuse_secrets": True,
+                "mutation": {"document": secret_doc},
+            }))[-1]
+            validate_frame(reply)
+            assert reply["error"] == _SECRET_DETECTED_ERROR
+            serialized = json.dumps(reply)
+            assert token not in serialized
+            assert marker not in serialized
+            assert secret_doc not in serialized
+            assert agents_path.read_text(encoding="utf-8") == existing
+            assert _sha(agents_path.read_text(encoding="utf-8")) == _sha(existing)
+            assert stat.S_IMODE(agents_path.stat().st_mode) == expected_mode
+            assert sorted(path.name for path in home.iterdir()) == before_existing
+    finally:
+        await close_serve(server, writer)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("negotiated", "value"),
+    [
+        (True, False),
+        (True, 1),
+        (True, "true"),
+        (True, None),
+        (False, True),
+    ],
+)
+async def test_home_instruction_write_refuse_secrets_malformed_and_unnegotiated(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    negotiated: bool,
+    value: object,
+) -> None:
+    def fail_detector(_text: str) -> bool:
+        raise AssertionError("contains_secret must not run for malformed or unnegotiated refuse_secrets")
+
+    def fail_owner(*args, **kwargs):
+        raise AssertionError("home_instruction.write must not run for malformed or unnegotiated refuse_secrets")
+
+    monkeypatch.setattr(memory_safety, "contains_secret", fail_detector)
+    monkeypatch.setattr(home_instruction, "write", fail_owner)
+
+    home = _make_home(tmp_path)
+    features = [*_FEATURES, "refuse_secrets_v1"] if negotiated else list(_FEATURES)
+    server = _server(home)
+    reader, writer = await _connect(server)
+    try:
+        await _hello(reader, writer, features=features)
+        before = sorted(path.name for path in home.iterdir())
+        reply = (await _request(reader, writer, "bad-refuse", "home_instruction_write", {
+            "refuse_secrets": value,
+            "mutation": {"document": "API key: sk_home_malformed_secret_98765\n"},
+        }))[-1]
+        validate_frame(reply)
+        assert reply["error"] == _INVALID_PARAMS_ERROR
+        assert not (home / "AGENTS.md").exists()
+        assert not (home / ".home-instruction.lock").exists()
+        assert sorted(path.name for path in home.iterdir()) == before
+    finally:
+        await close_serve(server, writer)
+
+
+@pytest.mark.asyncio
+async def test_home_instruction_write_refuse_secrets_omission_safe_enabled_and_validation_order(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    home = _make_home(tmp_path)
+    server = _server(home)
+    reader, writer = await _connect(server)
+    try:
+        await _hello(reader, writer, features=[*_FEATURES, "refuse_secrets_v1"])
+        token = "sk_home_legacy_secret_98765"
+        secret_doc = f"# Instructions\nAPI key: {token}\n"
+
+        def fail_detector(_text: str) -> bool:
+            raise AssertionError("contains_secret must not run when refuse_secrets is omitted or request is invalid")
+
+        # 1. Omitted field retains exact legacy path (stores secret fixture, returns redacted: True, no refusal detector)
+        with monkeypatch.context() as mp:
+            mp.setattr(memory_safety, "contains_secret", fail_detector)
+            omitted_params = {"mutation": {"document": secret_doc}}
+            omitted_reply = (await _request(
+                reader, writer, "omit-secret", "home_instruction_write", omitted_params,
+            ))[-1]
+            validate_reply("home_instruction_write", omitted_params, omitted_reply)
+            assert omitted_reply["result"] == {"revision": _sha(secret_doc), "redacted": True}
+            assert token not in json.dumps(omitted_reply)
+            assert (home / "AGENTS.md").read_text(encoding="utf-8") == secret_doc
+
+        # 2. Safe enabled write produces identical success bytes as omission
+        safe_doc = "# Instructions\nBe concise and helpful.\n"
+        omit_safe_params = {
+            "revision": _sha(secret_doc),
+            "mutation": {"document": safe_doc},
+        }
+        omit_safe_reply = (await _request(
+            reader, writer, "safe-omit", "home_instruction_write", omit_safe_params,
+        ))[-1]
+        validate_reply("home_instruction_write", omit_safe_params, omit_safe_reply)
+
+        enabled_safe_params = {
+            "revision": omit_safe_reply["result"]["revision"],
+            "refuse_secrets": True,
+            "mutation": {"document": safe_doc},
+        }
+        enabled_safe_reply = (await _request(
+            reader, writer, "safe-enabled", "home_instruction_write", enabled_safe_params,
+        ))[-1]
+        validate_reply("home_instruction_write", enabled_safe_params, enabled_safe_reply)
+        assert json.dumps(enabled_safe_reply["result"], sort_keys=True) == json.dumps(
+            omit_safe_reply["result"], sort_keys=True,
+        )
+        assert (home / "AGENTS.md").read_text(encoding="utf-8") == safe_doc
+
+        # 3. Structurally invalid enabled requests fail existing pure validation before detection or owner entry
+        def fail_owner(*args, **kwargs):
+            raise AssertionError("home_instruction.write must not run on invalid params")
+
+        with monkeypatch.context() as mp:
+            mp.setattr(memory_safety, "contains_secret", fail_detector)
+            mp.setattr(home_instruction, "write", fail_owner)
+
+            masked = (await _request(reader, writer, "bad-mask", "home_instruction_write", {
+                "refuse_secrets": True,
+                "mutation": {"document": f"{secret_doc}\n{REDACTED_SECRET}\n"},
+            }))[-1]
+            assert _reason(masked) == "contains_redaction_marker"
+
+            too_big = (await _request(reader, writer, "bad-size", "home_instruction_write", {
+                "refuse_secrets": True,
+                "mutation": {"document": f"{secret_doc}" + ("x" * (MAX_MEMORY_FILE_SIZE + 1))},
+            }))[-1]
+            assert _reason(too_big) == "document_too_large"
+
+            bad_rev = (await _request(reader, writer, "bad-rev", "home_instruction_write", {
+                "revision": "not-a-sha",
+                "refuse_secrets": True,
+                "mutation": {"document": secret_doc},
+            }))[-1]
+            assert bad_rev["error"] == _INVALID_PARAMS_ERROR
+
+            bad_mut = (await _request(reader, writer, "bad-mut", "home_instruction_write", {
+                "refuse_secrets": True,
+                "mutation": {"document": 123},
+            }))[-1]
+            assert bad_mut["error"] == _INVALID_PARAMS_ERROR
+    finally:
+        await close_serve(server, writer)

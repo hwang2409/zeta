@@ -4172,7 +4172,7 @@ owner failures return `-32000`. Unnegotiated methods return `-32601`.
 ### skill and agent profile writes (`library_write_v1` feature)
 
 `skill_write` and `agent_profile_write` take
-`{name,scope,revision?,mutation:{document}}`. `scope` is `home` or `project`
+`{name,scope,revision?,refuse_secrets?,mutation:{document}}`. `scope` is `home` or `project`
 (the `.zeta` directory under the attached session's project root, the same
 directory the catalog reads and running sessions load).
 `document` is the whole markdown file: YAML frontmatter and body, at most
@@ -4191,6 +4191,14 @@ server does not filter instructions in it.
 A document that contains the redactor's mask text `[secret omitted]` is refused
 before any lock or write (`data.reason: contains_redaction_marker`), so saving
 a masked read back cannot replace the real secret with the mask.
+When the connection negotiated `refuse_secrets_v1`, passing top-level
+`refuse_secrets: true` runs the shared secret detector before any path
+inspection, lock, temp file, CAS read, or write; a match returns `-32602` with
+fixed public text and exact `data: {"code": "secret_detected"}` (never echoing
+the document or match). Omitting `refuse_secrets` preserves the default write
+behavior unchanged; passing `refuse_secrets` without negotiating
+`refuse_secrets_v1`, or passing any value other than exact boolean `true`,
+returns `-32602` (`data.code: invalid_params`) before detection or owner entry.
 
 `skill_delete` and `agent_profile_delete` take `{name,scope,revision}` and
 return `{data:{name,scope}}`. A delete removes only the defining file; other
@@ -4205,7 +4213,9 @@ loader: separators, `..`, and links that leave the catalog root are refused.
 Running sessions pick up the change at their next catalog refresh and send the
 existing `config_changed` event; there is no new event.
 
-Errors: `-32602` (`data.code: invalid_params`) for bad parameters, with
+Errors: `-32602` (`data.code: secret_detected`, closed to `{"code":"secret_detected"}`)
+when `refuse_secrets: true` is negotiated and enabled and the document matches
+the shared secret detector; `-32602` (`data.code: invalid_params`) for bad parameters, with
 `data.reason` set to `invalid_document` (and a public loader message in
 `data.detail`), `contains_redaction_marker`, `name_mismatch`, `document_too_large`, `unsafe_path`,
 `name_too_long` (the file name is longer than the file system allows),
@@ -4234,10 +4244,18 @@ included only when the attached or viewed resident session has a known active
 default base revision derived from the exact `AGENTS.md` bytes used to compose
 its base prompt.
 
-`home_instruction_write {revision?, mutation: {document}}` (`controller_write`)
+`home_instruction_write {revision?, refuse_secrets?, mutation: {document}}` (`controller_write`)
 creates `$ZETA_HOME/AGENTS.md` when `revision` is omitted and replaces only the
 exact matching `revision` when present. `document` must be valid UTF-8, at most
-128 KiB, and must not contain `[secret omitted]`. Writes take
+128 KiB, and must not contain `[secret omitted]`. When `refuse_secrets_v1` is
+negotiated, top-level `refuse_secrets: true` runs the shared secret detector
+after request/document validation and before entering the fixed-file owner,
+refusing a match with `-32602` and exact `data: {"code": "secret_detected"}`
+(never echoing the document or match) with no file, lock, or temp-file side
+effects. Omitting `refuse_secrets` preserves the default write behavior;
+present without negotiation or with any value other than exact boolean `true`
+returns `-32602` (`data.code: invalid_params`) before detection or owner entry.
+Writes take
 `$ZETA_HOME/.home-instruction.lock` (250 ms deadline), reread under the lock,
 verify the revision, and publish atomically with mode `0600` (never inheriting
 an unsafe old mode). The result is `{revision, redacted}` and never echoes
@@ -4266,7 +4284,9 @@ the existing `config_changed` event with optional
 not negotiate `home_instruction_v1`) and `message: "home instructions refreshed"`,
 and returns `{active_revision}`.
 
-Errors: `-32602` (`data.code: invalid_params`) with `data.reason` set to
+Errors: `-32602` (`data.code: secret_detected`, closed to `{"code":"secret_detected"}`)
+when `refuse_secrets: true` is negotiated and enabled and the document matches
+the shared secret detector; `-32602` (`data.code: invalid_params`) with `data.reason` set to
 `resource_not_found`, `contains_redaction_marker`, `document_too_large`, or
 `invalid_document`; `-32000` (`data.code` and `data.reason` equal to
 `unsafe_path`) for symlinks, hard links, non-regular files, or invalid UTF-8
@@ -4578,6 +4598,7 @@ Error descriptors are:
 | `home_instruction_refresh_busy` | `-32004` | `home_instruction_refresh_busy` | session is busy and cannot refresh home instructions |
 | `home_instruction_not_applicable` | `-32005` | `home_instruction_not_applicable` | session prompt recipe is not eligible for home instruction refresh |
 | `telemetry_unavailable` | `-32602` | `telemetry_unavailable` | telemetry cannot start in this zeta install or environment |
+| `secret_detected` | `-32602` | `secret_detected` | document looks like it contains a secret |
 <!-- /generated:errors -->
 
 Error objects have `code` and `message`, and may have a method-specific
@@ -5539,6 +5560,7 @@ negotiate a feature sees the behavior from before the feature existed.
 | `telemetry_content_v1` | `telemetry_read_v1` | none | enables the read-only `telemetry_operation_evidence` method (the stored request, output, native activity, effect, and ACP child series of one operation, with capture state and loss) and the `telemetry_content` method (bounded, verified slices of their redacted canonical content) |
 | `multi_controller` | none | none | enables up to sixteen controllers, sessionless ones included, with exclusive ownership of attached and parked sessions, connection-local parking, and exact-id reclaim of independent per-session reconnect grace; see [`multi_controller`](#multi_controller) for limits and refusals |
 | `session_in_scope` | none | none | `list_sessions` rows and `state_sessions` items add `in_scope` (`true`, `false`, or `null` when unknown): whether the [session visibility](#session-visibility) rule lets this connection read the session; rows are never hidden |
+| `refuse_secrets_v1` | none | none | `skill_write`, `agent_profile_write`, and `home_instruction_write` accept optional `refuse_secrets: true` to refuse secret-looking documents with `-32602` `secret_detected` before any file mutation |
 <!-- /generated:features -->
 
 These features are available on protocol 1.1 and 1.2. `content_read` row handles are stateless locators. They remain valid across reconnect, reattach, and restart while the row exists, but clients must treat them as opaque and session-scoped. A 1.2 client that sends

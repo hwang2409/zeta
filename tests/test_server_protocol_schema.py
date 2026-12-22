@@ -93,6 +93,10 @@ _CHILD = {"child_instance_id": "c1", "child_session_path": "agents/1", "descript
     ("/methods/home_instruction_read/result", {"revision": "a" * 64, "redacted": True}),
     ("/methods/home_instruction_write/params", {"mutation": {"document": "be helpful\n"}}),
     ("/methods/home_instruction_write/params", {"revision": "a" * 64, "mutation": {"document": "be helpful\n"}}),
+    ("/methods/home_instruction_write/params", {"mutation": {"document": "be helpful\n"}, "refuse_secrets": True}),
+    ("/methods/skill_write/params", {"name": "alpha", "scope": "home", "mutation": {"document": "x"}, "refuse_secrets": True}),
+    ("/methods/agent_profile_write/params", {"name": "alpha", "scope": "home", "mutation": {"document": "x"}, "refuse_secrets": True}),
+    ("/errors/secret_detected/data", {"code": "secret_detected"}),
     ("/methods/home_instruction_write/result", {"revision": "a" * 64, "redacted": False}),
     ("/methods/home_instruction_delete/params", {"revision": "a" * 64}),
     ("/methods/home_instruction_delete/result", {}),
@@ -138,3 +142,23 @@ def test_telemetry_session_detail_schema_rejects_invalid_params(params: dict[str
 
     with pytest.raises(AssertionError):
         check_schema(params, "/methods/telemetry_session_detail/params")
+
+
+@pytest.mark.parametrize(("pointer", "value"), [
+    ("/methods/skill_write/params", {"name": "alpha", "scope": "home", "mutation": {"document": "x"}, "refuse_secrets": False}),
+    ("/methods/skill_write/params", {"name": "alpha", "scope": "home", "mutation": {"document": "x"}, "refuse_secrets": 1}),
+    ("/methods/agent_profile_write/params", {"name": "alpha", "scope": "home", "mutation": {"document": "x"}, "refuse_secrets": "true"}),
+    ("/methods/home_instruction_write/params", {"mutation": {"document": "x"}, "refuse_secrets": False}),
+    ("/methods/home_instruction_write/params", {"mutation": {"document": "x"}, "refuse_secrets": None}),
+    ("/methods/skill_delete/params", {"name": "alpha", "scope": "home", "revision": "a" * 64, "refuse_secrets": True}),
+    ("/methods/home_instruction_delete/params", {"revision": "a" * 64, "refuse_secrets": True}),
+    ("/errors/secret_detected/data", {"code": "secret_detected", "reason": "secret_detected"}),
+    ("/errors/secret_detected/data", {"code": "secret_detected", "detail": "matched"}),
+])
+def test_refuse_secrets_schema_rejects_invalid_params_and_open_error_data(
+    pointer: str, value: dict[str, object],
+) -> None:
+    from tests.support.serve_contract import check_schema
+
+    with pytest.raises(AssertionError):
+        check_schema(value, pointer)

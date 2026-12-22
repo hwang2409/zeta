@@ -6451,6 +6451,23 @@
       "data_code": "result_too_large",
       "meaning": "not even one item fits one frame"
     },
+    "secret_detected": {
+      "code": -32602,
+      "data": {
+        "additionalProperties": false,
+        "properties": {
+          "code": {
+            "const": "secret_detected"
+          }
+        },
+        "required": [
+          "code"
+        ],
+        "type": "object"
+      },
+      "data_code": "secret_detected",
+      "meaning": "document looks like it contains a secret"
+    },
     "session_controlled": {
       "code": -32014,
       "data": {
@@ -10852,6 +10869,10 @@
         "projects"
       ]
     },
+    "refuse_secrets_v1": {
+      "implies": [],
+      "requires": []
+    },
     "resume_attach": {
       "implies": [],
       "requires": []
@@ -11983,6 +12004,9 @@
           "name": {
             "type": "string"
           },
+          "refuse_secrets": {
+            "const": true
+          },
           "revision": {
             "pattern": "^[0-9a-f]{64}$",
             "type": "string"
@@ -12864,6 +12888,9 @@
               "document"
             ],
             "type": "object"
+          },
+          "refuse_secrets": {
+            "const": true
           },
           "revision": {
             "pattern": "^[0-9a-f]{64}$",
@@ -16562,6 +16589,9 @@
           },
           "name": {
             "type": "string"
+          },
+          "refuse_secrets": {
+            "const": true
           },
           "revision": {
             "pattern": "^[0-9a-f]{64}$",

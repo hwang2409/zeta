@@ -11,6 +11,7 @@ from ...resource_protocol import (
     ResourceMethod,
     require_params,
     require_revision,
+    require_secret_refusal,
 )
 
 FEATURE = "home_instruction_v1"
@@ -97,7 +98,7 @@ async def home_instruction_read(client, request_id, params, controller):
 async def home_instruction_write(client, request_id, params, controller):
     from ...protocol import invalid_resource_params
 
-    require_params(params, "mutation", optional=("revision",))
+    require_params(params, "mutation", optional=("revision", "refuse_secrets"))
     mutation = params["mutation"]
     if (
         type(mutation) is not dict
@@ -113,6 +114,7 @@ async def home_instruction_write(client, request_id, params, controller):
         home_instruction.validate_document(document)
     except home_instruction.HomeInstructionError as exc:
         raise _map_error(exc) from None
+    require_secret_refusal(client, params, document)
     home = client.server.home
 
     def run():

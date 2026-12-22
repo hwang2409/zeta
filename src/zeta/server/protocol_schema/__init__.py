@@ -261,6 +261,11 @@ FEATURE_EFFECTS: dict[FeatureDescriptor, str] = {
         'unknown): whether the [session visibility](#session-visibility) rule lets this connection read the '
         'session; rows are never hidden'
     ),
+    FeatureDescriptor.REFUSE_SECRETS_V1: (
+        '`skill_write`, `agent_profile_write`, and `home_instruction_write` accept optional '
+        '`refuse_secrets: true` to refuse secret-looking documents with `-32602` `secret_detected` '
+        'before any file mutation'
+    ),
 }
 
 
@@ -333,7 +338,11 @@ def render(document: str) -> str:
 def _error_data(item: ErrorDescriptor) -> dict[str, object]:
     """JSON Schema of ``error.data``; a declared data code is always ``data.code``."""
     schema: dict[str, object] = {"type": "object"}
-    if item.name.startswith("NEW_SESSION_OPERATION_") or item is ErrorDescriptor.SESSION_TREE_BUDGET_WINDOW_CONFLICT:
+    if (
+        item.name.startswith("NEW_SESSION_OPERATION_")
+        or item is ErrorDescriptor.SESSION_TREE_BUDGET_WINDOW_CONFLICT
+        or item is ErrorDescriptor.SECRET_DETECTED
+    ):
         schema["additionalProperties"] = False
     fields = ERROR_DATA_FIELDS.get(item.name, ({}, {}))
     required = {**fields[0], **({"code": {"const": item.data_code}} if item.data_code else {})}

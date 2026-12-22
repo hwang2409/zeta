@@ -105,7 +105,7 @@ _LIBRARY_DETAIL = _revisioned(_object(
 ))
 _LIBRARY_WRITE = _params(
     {"name": STRING, "scope": _enum("home", "project"), "mutation": _params({"document": STRING})},
-    {"revision": _REVISION},
+    {"revision": _REVISION, "refuse_secrets": {"const": True}},
 )
 _LIBRARY_DELETE = _params({"name": STRING, "scope": _enum("home", "project"), "revision": _REVISION})
 _MCP_SERVERS = _object({"items": _array(_ref("McpServer"))})
@@ -892,7 +892,7 @@ METHODS: dict[str, dict[str, dict[str, object]]] = {
     "home_instruction_write": {
         "params": _params(
             {"mutation": _params({"document": STRING})},
-            {"revision": _REVISION},
+            {"revision": _REVISION, "refuse_secrets": {"const": True}},
         ),
         "result": _object({"revision": _REVISION, "redacted": BOOLEAN}),
     },

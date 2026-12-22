@@ -269,6 +269,7 @@ class ErrorDescriptor(Enum):
         -32005, "home_instruction_not_applicable", "session prompt recipe is not eligible for home instruction refresh",
     )
     TELEMETRY_UNAVAILABLE = (-32602, "telemetry_unavailable", "telemetry cannot start in this zeta install or environment")
+    SECRET_DETECTED = (-32602, "secret_detected", "document looks like it contains a secret")
 
     def __init__(self, code: int, data_code: str | None, meaning: str) -> None:
         self.code = code
@@ -397,6 +398,7 @@ class FeatureDescriptor(StrEnum):
     TELEMETRY_CONTENT_V1 = "telemetry_content_v1", ("telemetry_read_v1",)
     MULTI_CONTROLLER = "multi_controller"
     SESSION_IN_SCOPE = "session_in_scope"
+    REFUSE_SECRETS_V1 = "refuse_secrets_v1"
 
     def __new__(cls, wire: str, requires: tuple[str, ...] = (), implies: tuple[str, ...] = ()) -> Self:
         member = str.__new__(cls, wire)

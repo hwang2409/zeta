@@ -5371,6 +5371,22 @@ def test_account_lock_timeout_renders_as_retryable_error() -> None:
     assert "retry: ctrl+y" in plain
 
 
+def test_secret_detected_renders_as_non_retryable_write_refusal() -> None:
+    message = "document looks like it contains a secret"
+    event = StreamEvent(
+        StreamEventType.ERROR,
+        error=ErrorInfo("secret_detected", message),
+    )
+    rendered = render_event(event)
+
+    assert isinstance(rendered, Panel)
+    plain = renderable_plain(rendered)
+    assert "write refused · secret_detected" in plain
+    assert f"reason: {message}" in plain
+    assert "retry: ctrl+y" not in plain
+    assert is_retryable_error(event.error) is False
+
+
 def test_render_error_card_bounds_and_labels_json_payload() -> None:
     rendered = render_event(
         StreamEvent(

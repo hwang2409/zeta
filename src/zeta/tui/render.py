@@ -203,6 +203,8 @@ def render_error_card(event: StreamEvent, *, retry_hint: bool = True) -> Panel:
         title = "model loop stopped"
     elif code == "project_registry_busy":
         title = "project registry busy"
+    elif code == "secret_detected":
+        title = "write refused"
     elif code == "auth_error" or (error is not None and error.provider_auth_failure):
         title = "login required"
     else:
