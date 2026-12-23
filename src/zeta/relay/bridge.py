@@ -14,6 +14,7 @@ import httpx
 
 from ..project_inbox import InboxError, ProjectInbox
 from .client import (
+    ID,
     AddressPage,
     Join,
     Message,
@@ -333,11 +334,17 @@ class RelayBridge:
 
     async def send(
         self, to: str, kind: str, title: str, body: str, in_reply_to: str | None = None,
+        *, message_id: str | None = None,
     ) -> dict[str, str | bool]:
-        message_id = uuid4().hex
+        if message_id is None:
+            resolved_id = uuid4().hex
+        else:
+            if type(message_id) is not str or not ID.fullmatch(message_id):
+                raise RelayError(422, "invalid_request")
+            resolved_id = message_id
 
         async def deliver(join: Join):
-            return await self._client.send(join, message_id, to, kind, title, body, in_reply_to)
+            return await self._client.send(join, resolved_id, to, kind, title, body, in_reply_to)
 
         try:
             result = await self._request(deliver)

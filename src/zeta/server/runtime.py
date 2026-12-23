@@ -52,6 +52,7 @@ from ..core.session_tree_budget import (
     BudgetEnableBusy,
     BudgetLimits,
     BudgetWindowPolicy,
+    BudgetWindowSnapshot,
     SessionTreeBudget,
     compare_budget_config,
 )
@@ -537,6 +538,7 @@ class ServerRuntime:
         cwd: Path | None = None,
         budget_limits: BudgetLimits | None = None,
         window_policy: BudgetWindowPolicy | None = None,
+        assignment_limit: int | None = None,
         launch: Ready | None = None,
         home_yolo: bool | None | Literal["reload"] = "reload",
     ) -> SessionMetadata:
@@ -555,7 +557,12 @@ class ServerRuntime:
         composition = await self._run_setup(
             launch.discovery.cwd, launch=launch, home_yolo=home_yolo,
         )
-        await self._replace(composition, budget_limits=budget_limits, window_policy=window_policy)
+        await self._replace(
+            composition,
+            budget_limits=budget_limits,
+            window_policy=window_policy,
+            assignment_limit=assignment_limit,
+        )
         return self.metadata
 
     async def capture_launch_scope(self) -> None:
@@ -845,7 +852,7 @@ class ServerRuntime:
 
     async def resume_session(
         self, session_id: str, *, force: bool = False, budget_limits: BudgetLimits | None = None,
-        window_policy: BudgetWindowPolicy | None = None,
+        window_policy: BudgetWindowPolicy | None = None, assignment_limit: int | None = None,
     ) -> SessionMetadata:
         if self._state is not None and self._state.session_id == session_id:
             if not force:
@@ -857,8 +864,19 @@ class ServerRuntime:
             raise ValueError(REMOVED_PROVIDER_ERROR)
         session_cwd = await self._session_cwd(metadata)
 
-        composition = await self._run_setup(session_cwd, session_id=session_id, budget_limits=budget_limits, window_policy=window_policy)
-        await self._replace(composition, budget_limits=budget_limits, window_policy=window_policy)
+        composition = await self._run_setup(
+            session_cwd,
+            session_id=session_id,
+            budget_limits=budget_limits,
+            window_policy=window_policy,
+            assignment_limit=assignment_limit,
+        )
+        await self._replace(
+            composition,
+            budget_limits=budget_limits,
+            window_policy=window_policy,
+            assignment_limit=assignment_limit,
+        )
         return self.metadata
 
     @staticmethod
@@ -872,11 +890,14 @@ class ServerRuntime:
         session_id: str | None = None,
         budget_limits: BudgetLimits | None = None,
         window_policy: BudgetWindowPolicy | None = None,
+        assignment_limit: int | None = None,
         launch: Ready | None = None,
         home_yolo: bool | None | Literal["reload"] = "reload",
     ) -> RuntimeComposition:
         if session_id is not None:
-            return await self._await_setup(self._open_and_compose(session_id, session_cwd, budget_limits, window_policy))
+            return await self._await_setup(
+                self._open_and_compose(session_id, session_cwd, budget_limits, window_policy, assignment_limit)
+            )
         assert launch is not None
         return await self._await_setup(self._compose_new(launch, home_yolo))
 
@@ -900,7 +921,7 @@ class ServerRuntime:
 
     async def _open_and_compose(
         self, session_id: str, session_cwd: Path, budget_limits: BudgetLimits | None,
-        window_policy: BudgetWindowPolicy | None,
+        window_policy: BudgetWindowPolicy | None, assignment_limit: int | None = None,
     ) -> RuntimeComposition:
         opened = await asyncio.to_thread(self.manager.open, session_id)
         try:
@@ -909,11 +930,22 @@ class ServerRuntime:
                 store = opened.store
                 candidate = SessionTreeBudget(self.home, session_id, store.execution_lease.epoch)
                 current = await candidate.snapshot()
+                upgrading = (
+                    current is not None
+                    and assignment_limit is not None
+                    and isinstance(current, BudgetWindowSnapshot)
+                    and current.assignments is None
+                )
                 if current is None:
                     if await asyncio.to_thread(self._budget_recovery_busy, store):
                         raise BudgetEnableBusy("session tree is not idle")
                 else:
-                    compare_budget_config(current, budget_limits, window_policy)
+                    compare_budget_config(
+                        current, budget_limits, window_policy,
+                        assignment_limit=assignment_limit, allow_resident_upgrade=upgrading,
+                    )
+                    if upgrading and await asyncio.to_thread(self._budget_recovery_busy, store):
+                        raise BudgetEnableBusy("session tree is not idle")
         except BaseException:
             await asyncio.to_thread(opened.store.close)
             raise
@@ -1045,12 +1077,14 @@ class ServerRuntime:
 
     async def _replace(
         self, composition: RuntimeComposition, *, budget_limits: BudgetLimits | None = None,
-        window_policy: BudgetWindowPolicy | None = None,
+        window_policy: BudgetWindowPolicy | None = None, assignment_limit: int | None = None,
     ) -> None:
         state = SessionState.from_composition(composition)
         try:
             if budget_limits is not None:
-                await state.loop.configure_session_tree_budget(budget_limits, window_policy=window_policy)
+                await state.loop.configure_session_tree_budget(
+                    budget_limits, window_policy=window_policy, assignment_limit=assignment_limit,
+                )
             else:
                 await state.loop.prepare_session_tree_budget()
             await self.close()

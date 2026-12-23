@@ -1092,6 +1092,54 @@
       ],
       "type": "object"
     },
+    "ResidentAssignmentBudget": {
+      "additionalProperties": false,
+      "properties": {
+        "ends_at": {
+          "format": "date-time",
+          "pattern": "Z$",
+          "type": "string"
+        },
+        "limit": {
+          "const": 200
+        },
+        "reconciling": {
+          "maximum": 512,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "remaining": {
+          "maximum": 200,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "starts_at": {
+          "format": "date-time",
+          "pattern": "Z$",
+          "type": "string"
+        },
+        "used": {
+          "maximum": 200,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "window_id": {
+          "format": "date",
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+          "type": "string"
+        }
+      },
+      "required": [
+        "ends_at",
+        "limit",
+        "reconciling",
+        "remaining",
+        "starts_at",
+        "used",
+        "window_id"
+      ],
+      "type": "object"
+    },
     "RestartReport": {
       "properties": {
         "complete": {
@@ -1535,6 +1583,9 @@
     "SessionTreeBudgetWindow": {
       "additionalProperties": false,
       "properties": {
+        "assignments": {
+          "$ref": "#/$defs/ResidentAssignmentBudget"
+        },
         "ends_at": {
           "format": "date-time",
           "pattern": "Z$",
@@ -1850,6 +1901,9 @@
     "SessionTreeBudgetWindowPolicy": {
       "additionalProperties": false,
       "properties": {
+        "assignment_limit": {
+          "const": 200
+        },
         "kind": {
           "const": "utc_day"
         },
@@ -10991,6 +11045,10 @@
       "requires": []
     },
     "relay_assignment_senders_v1": {
+      "implies": [],
+      "requires": []
+    },
+    "resident_health_v1": {
       "implies": [],
       "requires": []
     },

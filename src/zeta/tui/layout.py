@@ -570,6 +570,9 @@ def viewed_session_status(app: Any) -> dict[str, Any]:
         if isinstance(budget, BudgetWindowSnapshot):
             prefix += " today"
         budget_label = f"{prefix} exhausted" if budget.state == "exhausted" else f"{prefix} {budget.percent}%"
+        if child is None and isinstance(budget, BudgetWindowSnapshot) and budget.assignments is not None:
+            assignments = budget.assignments
+            budget_label += f" · assignments {assignments.used}/{assignments.limit}"
     if child is None:
         usage = dict(app._usage)
         assembler = app.loop.context_assembler

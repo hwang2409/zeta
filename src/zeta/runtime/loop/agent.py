@@ -49,6 +49,7 @@ from ...core.delivery_tool_policy import DeliveryPolicyBinding
 from ...core.hooks import HookManager
 from ...core.session_links import ChildLineagePublisher
 from ...core.session_tree_budget import (
+    BudgetCapacityRefusal,
     BudgetRefusal,
     BudgetSnapshot,
     BudgetWindowSnapshot,
@@ -1176,7 +1177,7 @@ class AgentLoop(
                 continue
             if provider_error is not None:
                 source = provider_error_source or provider_error
-                if isinstance(source, BudgetRefusal):
+                if isinstance(source, (BudgetRefusal, BudgetCapacityRefusal)):
                     self._dispatch_progress.reset()
                     self._persist_partial_with_cancelled_tools(
                         partial_blocks, assistant_message, failure=provider_error,

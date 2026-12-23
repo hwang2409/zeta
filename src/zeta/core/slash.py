@@ -22,6 +22,7 @@ from ..protocol.types import (
 )
 from ..runtime.project_registry_state import ProjectRegistryState
 from ..skills import SkillCatalog
+from . import session_tree_budget as _budget
 from .checkpoints import active_branch
 from .commands.custom_commands import (
     CustomCommand,
@@ -39,7 +40,6 @@ from .commands.slash_registry import (
     never,
 )
 from .project_context import discover_project_root, project_instructions_command
-from .session_tree_budget import BudgetSnapshot
 from .store import ConversationEntry
 from .store._rows import TranscriptRows, compaction_tokens_saved
 
@@ -576,7 +576,7 @@ class SlashStatus:
     otel_live: Mapping[str, Any] | None = None
     codex_proxy_configured: bool | None = None
     parent_status: bool = False
-    session_tree_budget: BudgetSnapshot | None = None
+    session_tree_budget: _budget.BudgetSnapshot | _budget.BudgetWindowSnapshot | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -716,6 +716,8 @@ class SlashSession(Protocol):
     def slash_inbox(self, args: str) -> str: ...
 
     async def slash_relay_authority(self, args: str) -> str: ...
+
+    async def slash_resident_budget(self, args: str) -> str: ...
 
     def slash_theme(self, args: str) -> str: ...
 
@@ -1008,14 +1010,7 @@ def _format_status(status: SlashStatus) -> str:
         )
     lines.extend(_format_otel_health(status.otel_live, parent=status.parent_status))
     if (budget := status.session_tree_budget) is not None:
-        label = "root budget" if status.parent_status else "budget"
-        lines.extend((
-            f"{label}: {budget.state}",
-            f"  requests: {budget.used.requests}/{budget.limits.requests}",
-            f"  tokens: {budget.used.tokens}/{budget.limits.tokens}",
-            f"  provider turns: {budget.used.provider_turns}/{budget.limits.provider_turns}",
-            f"  in flight: {budget.in_flight}",
-        ))
+        lines.extend(_budget.format_budget_status_lines(budget, parent_status=status.parent_status))
     return "\n".join(lines)
 
 
@@ -1355,6 +1350,12 @@ def _register_builtins(
             reason=native,
         )
     )
+    registry.register(safe(
+        "resident-budget", _delegate("slash_resident_budget"),
+        "show or enable the resident assignment budget: /resident-budget [enable]",
+        serve=ServeSlash(mutates=_has_args, runs_while_busy=_no_args, required_feature="resident_health_v1"),
+        reason=native,
+    ))
     registry.register(
         safe(
             "memory",

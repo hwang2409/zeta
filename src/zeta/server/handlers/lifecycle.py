@@ -35,6 +35,7 @@ from ...core.session_tree_budget import (
     BudgetLimits,
     BudgetWindowPolicy,
     BudgetWindowSnapshot,
+    _validate_resident_config,
 )
 from ...core.store import TranscriptLoadError
 from ...core.thread_call import run_must_complete_thread_call
@@ -207,30 +208,52 @@ _BUDGET = "session_tree_budget"
 _BUDGET_FEATURE = "session_tree_budget_v1"
 _WINDOW = "session_tree_budget_window"
 _WINDOW_FEATURE = "session_tree_budget_windows_v1"
+_RESIDENT_FEATURE = "resident_health_v1"
 
 
-def _budget_config(self, params: dict[str, Any]) -> tuple[BudgetLimits | None, BudgetWindowPolicy | None]:
+def _budget_config(
+    self, params: dict[str, Any],
+) -> tuple[BudgetLimits | None, BudgetWindowPolicy | None, int | None]:
     if _WINDOW in params:
         validation.require_feature(self, _WINDOW_FEATURE, _WINDOW)
         if _BUDGET not in params:
             raise ProtocolError(ErrorDescriptor.INVALID_PARAMS, f"{_WINDOW} requires {_BUDGET}")
     if _BUDGET not in params:
-        return None, None
+        return None, None, None
     validation.require_feature(self, _BUDGET_FEATURE, _BUDGET)
     try:
         limits = BudgetLimits.from_mapping(params[_BUDGET])
     except BudgetError:
         raise ProtocolError(ErrorDescriptor.INVALID_PARAMS, f"invalid {_BUDGET}") from None
-    try:
-        policy = BudgetWindowPolicy.from_mapping(params[_WINDOW]) if _WINDOW in params else None
-    except BudgetError:
-        raise ProtocolError(ErrorDescriptor.INVALID_PARAMS, f"invalid {_WINDOW}") from None
-    return limits, policy
+    assignment_limit: int | None = None
+    if _WINDOW in params:
+        raw_window = params[_WINDOW]
+        if type(raw_window) is dict and "assignment_limit" in raw_window:
+            validation.require_feature(self, _RESIDENT_FEATURE, "assignment_limit")
+            assignment_limit = raw_window["assignment_limit"]
+            window_map: object = {k: v for k, v in raw_window.items() if k != "assignment_limit"}
+        else:
+            window_map = raw_window
+        try:
+            policy = BudgetWindowPolicy.from_mapping(window_map)
+            _validate_resident_config(limits, policy, assignment_limit)
+        except BudgetError:
+            raise ProtocolError(ErrorDescriptor.INVALID_PARAMS, f"invalid {_WINDOW}") from None
+    else:
+        policy = None
+    return limits, policy, assignment_limit
 
 
-def _budget_kwargs(limits: BudgetLimits | None, policy: BudgetWindowPolicy | None) -> dict[str, Any]:
-    return {**({"budget_limits": limits} if limits is not None else {}),
-            **({"window_policy": policy} if policy is not None else {})}
+def _budget_kwargs(
+    limits: BudgetLimits | None,
+    policy: BudgetWindowPolicy | None,
+    assignment_limit: int | None = None,
+) -> dict[str, Any]:
+    return {
+        **({"budget_limits": limits} if limits is not None else {}),
+        **({"window_policy": policy} if policy is not None else {}),
+        **({"assignment_limit": assignment_limit} if assignment_limit is not None else {}),
+    }
 
 
 async def _budget_projection(self, controller: SessionUse | SessionController) -> dict[str, object]:
@@ -239,7 +262,9 @@ async def _budget_projection(self, controller: SessionUse | SessionController) -
         owner = await loop.prepare_session_tree_budget()
         if owner is not None and (snapshot := await owner.snapshot()) is not None:
             if isinstance(snapshot, BudgetWindowSnapshot):
-                return {_WINDOW: snapshot.to_wire()} if _WINDOW_FEATURE in self.features else {}
+                if _WINDOW_FEATURE not in self.features:
+                    return {}
+                return {_WINDOW: snapshot.to_wire(include_assignments=_RESIDENT_FEATURE in self.features)}
             return {_BUDGET: snapshot.to_wire()}
     return {}
 
@@ -267,9 +292,16 @@ async def _setup(self, body: Any, params: dict[str, Any], controller: SessionUse
             except BudgetConflict as exc:
                 if exc.window_conflict and _WINDOW_FEATURE in self.features:
                     descriptor = ErrorDescriptor.SESSION_TREE_BUDGET_WINDOW_CONFLICT
+                    window_wire = exc.policy.to_wire() if exc.policy is not None else None
+                    if (
+                        window_wire is not None
+                        and exc.assignment_limit is not None
+                        and _RESIDENT_FEATURE in self.features
+                    ):
+                        window_wire = {**window_wire, "assignment_limit": exc.assignment_limit}
                     raise ProtocolError(descriptor, descriptor.meaning, {
                         _BUDGET: asdict(exc.limits),
-                        _WINDOW: exc.policy.to_wire() if exc.policy is not None else None,
+                        _WINDOW: window_wire,
                     }) from None
                 raise ProtocolError(ErrorDescriptor.SESSION_TREE_BUDGET_CONFLICT, str(exc), asdict(exc.limits)) from None
             except BudgetEnableBusy:
@@ -312,7 +344,9 @@ def _require_operation_utf8(value: object) -> None:
 
 def _operation_input(self, params) -> tuple[OperationIdentity, BudgetLimits | None, BudgetWindowPolicy | None]:
     validation.require_feature(self, "idempotent_new_session_v1", "operation_id")
-    limits, policy = _budget_config(self, params)
+    limits, policy, assignment_limit = _budget_config(self, params)
+    if assignment_limit is not None:
+        raise ProtocolError(ErrorDescriptor.INVALID_PARAMS, "assignment_limit is not supported with operation_id")
     for field, feature in (("mcp_bindings", "session_mcp_bindings"), ("host_commands", "session_host_commands")):
         if field in params:
             validation.require_feature(self, feature, field)
@@ -399,7 +433,7 @@ async def _operation_new_session(self, params, controller) -> dict[str, object]:
 async def _new_session(
     self, params: dict[str, Any], controller: SessionUse | SessionController
 ) -> dict[str, object]:
-    limits, policy = _budget_config(self, params)
+    limits, policy, assignment_limit = _budget_config(self, params)
     acquisition = None
     try:
         cwd = None
@@ -433,7 +467,7 @@ async def _new_session(
             await (incoming.control if incoming is not None else controller.control).runtime.create_session(
                 launch=preflight,
                 home_yolo=home_settings.get("home_yolo"),
-                **_budget_kwargs(limits, policy),
+                **_budget_kwargs(limits, policy, assignment_limit),
             )
             if incoming is not None:
                 if self.server.controllers.controller_mode == "multi":
@@ -494,8 +528,10 @@ def _clear_unopened_host_commands(controller: SessionUse | SessionController) ->
 async def _resume(
     self, params: dict[str, Any], controller: SessionUse | SessionController
 ) -> dict[str, object]:
-    limits, policy = _budget_config(self, params)
-    return await _resume_target(self, params, controller, limits=limits, policy=policy)
+    limits, policy, assignment_limit = _budget_config(self, params)
+    return await _resume_target(
+        self, params, controller, limits=limits, policy=policy, assignment_limit=assignment_limit,
+    )
 
 
 @dataclass(frozen=True)
@@ -552,8 +588,10 @@ class _ResumeTarget:
         ):
             raise _operation_busy()
 
-    async def reopen(self, runtime: ServerRuntime, *, force: bool, limits: BudgetLimits | None,
-                     policy: BudgetWindowPolicy | None) -> None:
+    async def reopen(
+        self, runtime: ServerRuntime, *, force: bool, limits: BudgetLimits | None,
+        policy: BudgetWindowPolicy | None, assignment_limit: int | None = None,
+    ) -> None:
         if self.operation is not None:
             try:
                 await runtime.resume_operation(self.operation, force=force, prepared_config=self.prepared_config)
@@ -563,7 +601,7 @@ class _ResumeTarget:
                 }) from None
             return
         try:
-            kwargs = _budget_kwargs(limits, policy)
+            kwargs = _budget_kwargs(limits, policy, assignment_limit)
             if force:
                 kwargs["force"] = True
             await runtime.resume_session(self.session_id, **kwargs)
@@ -585,7 +623,9 @@ class _ResumeTarget:
             raise ProtocolError(ErrorDescriptor.INTERNAL_ERROR, "approval persistence failed") from exc
 
 
-async def _resume_target(self, params, controller, *, limits=None, policy=None, target=None) -> dict[str, object]:
+async def _resume_target(
+    self, params, controller, *, limits=None, policy=None, assignment_limit=None, target=None,
+) -> dict[str, object]:
     resident = None
     try:
         state = controller.runtime.state
@@ -601,7 +641,8 @@ async def _resume_target(self, params, controller, *, limits=None, policy=None, 
             resident = await _multi_resident(self, target, controller)
         else:
             attached, park = await _resume_live_or_parked(
-                self, target, bindings, commands, park, controller, limits=limits, policy=policy,
+                self, target, bindings, commands, park, controller,
+                limits=limits, policy=policy, assignment_limit=assignment_limit,
             )
             if attached is not None:
                 return attached
@@ -609,10 +650,13 @@ async def _resume_target(self, params, controller, *, limits=None, policy=None, 
         _clear_unopened_host_commands(controller)
         raise
     if resident is not None:
-        return await _resume_resident(self, target.session_id, resident, bindings, commands, controller, limits=limits, policy=policy)
+        return await _resume_resident(
+            self, target.session_id, resident, bindings, commands, controller,
+            limits=limits, policy=policy, assignment_limit=assignment_limit,
+        )
     return await _resume_reopen(
         self, target, bindings, commands, park, previous_session_id, controller,
-        exempt=exempt, limits=limits, policy=policy,
+        exempt=exempt, limits=limits, policy=policy, assignment_limit=assignment_limit,
     )
 
 
@@ -649,6 +693,7 @@ async def _resume_resident(
     commands: SessionHostCommands,
     controller: SessionUse | SessionController,
     *, limits: BudgetLimits | None = None, policy: BudgetWindowPolicy | None = None,
+    assignment_limit: int | None = None,
 ) -> dict[str, object]:
     """Attach this multi controller to the session's resident record."""
     acquisition = None
@@ -669,7 +714,8 @@ async def _resume_resident(
                             ErrorDescriptor.CONNECTION_CAPACITY, "another client is already connected"
                         )
                 attached = await _attach_live_turn(
-                    self, bindings, commands, controller=target_use, limits=limits, policy=policy
+                    self, bindings, commands, controller=target_use,
+                    limits=limits, policy=policy, assignment_limit=assignment_limit,
                 )
                 if acquisition.previous is not acquisition.target:
                     await target_use.control.publish_session_grant_reset()
@@ -688,15 +734,21 @@ async def _resume_resident(
             target_use.release()
 
 
-async def _configure_resident_budget(control, limits: BudgetLimits, policy: BudgetWindowPolicy | None) -> None:
+async def _configure_resident_budget(
+    control, limits: BudgetLimits, policy: BudgetWindowPolicy | None, assignment_limit: int | None = None,
+) -> None:
     # A resident turn may use an identical existing configuration, but must
     # not start an unlimited dispatch while a first sidecar is being created.
     with control.hold_wake_start():
         if control.holds_work() or control._session_swap_active:
-            await control.runtime.loop.configure_session_tree_budget(limits, window_policy=policy, busy=lambda: True)
+            await control.runtime.loop.configure_session_tree_budget(
+                limits, window_policy=policy, assignment_limit=assignment_limit, busy=lambda: True,
+            )
         else:
             with control.reserve_session_swap():
-                await control.runtime.loop.configure_session_tree_budget(limits, window_policy=policy, busy=control.holds_work)
+                await control.runtime.loop.configure_session_tree_budget(
+                    limits, window_policy=policy, assignment_limit=assignment_limit, busy=control.holds_work,
+                )
 
 
 async def _resume_reopen(
@@ -711,6 +763,7 @@ async def _resume_reopen(
     exempt: bool = False,
     limits: BudgetLimits | None = None,
     policy: BudgetWindowPolicy | None = None,
+    assignment_limit: int | None = None,
 ) -> dict[str, object]:
     """Open the session from disk, in place or in a new pair. ``exempt``: it passed
     visibility only as resident; if it is no longer resident (its grace ended, or its
@@ -725,7 +778,7 @@ async def _resume_reopen(
             await target.require_visible(controller.runtime)
     target.check_reopen(controller)
     if limits is not None and controller.runtime.loop is not None and controller.runtime.session_id == session_id:
-        await _configure_resident_budget(controller.control, limits, policy)
+        await _configure_resident_budget(controller.control, limits, policy, assignment_limit)
     try:
         async with _session_swap(self, park, controller, session_id) as (incoming, leaving):
             if not multi:
@@ -747,7 +800,10 @@ async def _resume_reopen(
                 # above is checked as stored once more
                 await target.require_visible(controller.runtime)
             runtime = (incoming.control if incoming is not None else controller.control).runtime
-            await target.reopen(runtime, force=unhealthy_same_session, limits=limits, policy=policy)
+            await target.reopen(
+                runtime, force=unhealthy_same_session,
+                limits=limits, policy=policy, assignment_limit=assignment_limit,
+            )
             if incoming is not None:
                 controller = incoming if multi else self.server.attach(incoming, self)
             if bindings is not None:
@@ -796,6 +852,7 @@ async def _resume_live_or_parked(
     park: bool,
     controller: SessionUse | SessionController,
     *, limits: BudgetLimits | None = None, policy: BudgetWindowPolicy | None = None,
+    assignment_limit: int | None = None,
 ) -> tuple[dict[str, object] | None, bool]:
     """Attach to the open session's busy turn or to a parked pair and return the
     result; else return None and whether the reopen takes a new pair."""
@@ -817,12 +874,18 @@ async def _resume_live_or_parked(
         and not control.unhealthy()
     ):
         target.check_record(controller)
-        return await _attach_live_turn(self, bindings, candidate, controller=controller, limits=limits, policy=policy), park
+        return await _attach_live_turn(
+            self, bindings, candidate, controller=controller,
+            limits=limits, policy=policy, assignment_limit=assignment_limit,
+        ), park
     parked = parking.get(session_id)
     if park and parked is not None:
         target.check_record(parked)
         if not parked.control.unhealthy():
-            return await _attach_live_turn(self, bindings, candidate, parked=parked, controller=controller, limits=limits, policy=policy), park
+            return await _attach_live_turn(
+                self, bindings, candidate, parked=parked, controller=controller,
+                limits=limits, policy=policy, assignment_limit=assignment_limit,
+            ), park
         # as for the open session: close it (its turn ends disconnect), reopen from disk
         parking.close(parked.control)
         await self.server.controllers.wait_closed(session_id)
@@ -872,6 +935,7 @@ async def _attach_live_turn(
     parked: SessionController | None = None,
     limits: BudgetLimits | None = None,
     policy: BudgetWindowPolicy | None = None,
+    assignment_limit: int | None = None,
     controller: SessionUse | SessionController,
 ) -> dict[str, object]:
     """Attach to the active session's busy turn, or to a ``parked`` pair, without
@@ -903,7 +967,7 @@ async def _attach_live_turn(
                 "mcp_bindings cannot change during a live turn",
             )
     if limits is not None:
-        await _configure_resident_budget(control, limits, policy)
+        await _configure_resident_budget(control, limits, policy, assignment_limit)
     if parked is not None:
         # one step after the last await: the pair cannot start closing first
         controller = self.server.attach(parked, self)

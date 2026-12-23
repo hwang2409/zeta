@@ -590,6 +590,7 @@ def test_builtin_busy_policy_is_explicit_and_read_only() -> None:
         "model",
         "project",
         "relay-authority",
+        "resident-budget",
         "retention",
         "status",
         "vim",
@@ -602,6 +603,8 @@ def test_builtin_busy_policy_is_explicit_and_read_only() -> None:
     assert registry.command_for("memory").serve.can_run_while_busy("")
     assert not registry.command_for("memory").serve.can_run_while_busy("undo")
     assert not registry.command_for("relay-authority").serve.can_run_while_busy("off")
+    assert registry.command_for("resident-budget").serve.can_run_while_busy("")
+    assert not registry.command_for("resident-budget").serve.can_run_while_busy("enable")
     assert not registry.command_for("plan").serve.can_run_while_busy("")
     assert not registry.command_for("plan").serve.can_run_while_busy("on")
     assert not registry.command_for("plan").serve.can_run_while_busy("write a plan")
@@ -1898,7 +1901,10 @@ def test_idempotent_child_run_spawn_feature_requires_control_and_is_epoch_21_gat
     assert "idempotent_child_run_spawn_v1" in storage_upgrade_signal(upgrade_19)["unavailable_features"]
     upgrade_20 = storage_upgrade(20)
     assert upgrade_20 is not None
-    assert {"relay_assignment_senders_v1", "idempotent_child_run_spawn_v1"} == set(
+    assert {"relay_assignment_senders_v1", "idempotent_child_run_spawn_v1", "resident_health_v1"} == set(
         storage_upgrade_signal(upgrade_20)["unavailable_features"]
     )
-    assert storage_upgrade(21) is None
+    upgrade_21 = storage_upgrade(21)
+    assert upgrade_21 is not None
+    assert storage_upgrade_signal(upgrade_21)["unavailable_features"] == ["resident_health_v1"]
+    assert storage_upgrade(22) is None
