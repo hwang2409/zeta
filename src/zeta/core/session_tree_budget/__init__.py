@@ -46,6 +46,7 @@ from ._resident import (
     apply_mark_replies_accepted,
     apply_mark_started,
     apply_stage_terminal_reply,
+    project_assignment_snapshot,
     project_publication_bytes,
     validate_assignment_ids,
     validate_reconciliation_list,
@@ -876,27 +877,10 @@ class _WindowLedger:
         bucket.updated_at = max(bucket.updated_at, self._observed_at)
         return bucket.updated_at
 
-    def assignment_snapshot(self) -> ResidentAssignmentSnapshot | None:
-        if self.version != 3:
-            return None
-        bucket = self.windows[self.current]
-        assert bucket.assignment_ids is not None and self.assignment_limit is not None
-        start, end = self.current, (_window_date(self.current) + _DAY).isoformat()
-        used = len(bucket.assignment_ids)
-        return ResidentAssignmentSnapshot(
-            window_id=self.current,
-            starts_at=f"{start}T00:00:00Z",
-            ends_at=f"{end}T00:00:00Z",
-            limit=self.assignment_limit,
-            used=used,
-            remaining=self.assignment_limit - used,
-            reconciling=len(self.reconciliation),
-        )
-
     def snapshot(self, window: str | None = None) -> BudgetWindowSnapshot:
         window = window or self.current
         bucket = self.windows[window]
-        assignments = self.assignment_snapshot() if window == self.current else None
+        assignments = project_assignment_snapshot(self) if self.version == 3 and window == self.current else None
         return self._snapshot(
             window,
             bucket.used,

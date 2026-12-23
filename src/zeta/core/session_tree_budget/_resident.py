@@ -150,6 +150,24 @@ class ResidentAssignmentSnapshot:
         return cls(window, starts_at, ends_at, limit, used, remaining, reconciling)
 
 
+def project_assignment_snapshot(ledger: _WindowLedger) -> ResidentAssignmentSnapshot:
+    """Project the current assignment budget of a validated v3 ledger."""
+    window = ledger.current
+    bucket = ledger.windows[window]
+    day = _valid_window_id(window)
+    assert day is not None and bucket.assignment_ids is not None and ledger.assignment_limit is not None
+    used = len(bucket.assignment_ids)
+    return ResidentAssignmentSnapshot(
+        window_id=window,
+        starts_at=f"{window}T00:00:00Z",
+        ends_at=f"{(day + _DAY).isoformat()}T00:00:00Z",
+        limit=ledger.assignment_limit,
+        used=used,
+        remaining=ledger.assignment_limit - used,
+        reconciling=len(ledger.reconciliation),
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class RelayEnvelope:
     """Immutable relay reply envelope supplied when staging a terminal resident reply."""
@@ -654,7 +672,7 @@ def apply_admit_assignments(
                 stopped = True
                 results.append(item_cls(aid, "capacity_deferred", None))
 
-    return batch_cls(tuple(results), ledger.assignment_snapshot(), staged, ledger.snapshot())
+    return batch_cls(tuple(results), project_assignment_snapshot(ledger), staged, ledger.snapshot())
 
 
 def apply_mark_started(ledger: Any, ids: Any, *, is_timestamp: Any, error_factory: Any) -> Any:
