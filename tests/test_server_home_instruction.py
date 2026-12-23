@@ -17,7 +17,7 @@ import pytest
 from rich.text import Text
 
 from tests.support.fake_backend import FakeBackend, OfflineBackend
-from tests.support.owned import await_or_fail
+from tests.support.owned import await_or_fail, hang_guard
 from tests.support.serve_close import close_serve
 from tests.support.serve_contract import ServeContract, validate_frame, validate_reply
 from tests.support.server_client import send
@@ -527,31 +527,31 @@ async def test_create_race_and_interrupted_publish_atomicity(
     winner = "winner instructions\n"
 
     # Create race loses with stale_home_instruction_revision
-    real_check = home_instruction._check_revision
+    real_write_if_absent = home_instruction.write_session_file_if_absent
 
-    def check_then_lose(current, revision):
-        real_check(current, revision)
+    def race_before_create(home_fd: int, filename: str, raw: bytes) -> bool:
         target.write_text(winner, encoding="utf-8")
+        return real_write_if_absent(home_fd, filename, raw)
 
-    monkeypatch.setattr(home_instruction, "_check_revision", check_then_lose)
     release = threading.Event()
     server = _server(home)
     reader, writer = await _connect(server)
     try:
         await _hello(reader, writer)
-        raced = (
-            await _request(
-                reader,
-                writer,
-                "create-race",
-                "home_instruction_write",
-                {"mutation": {"document": "loser"}},
-            )
-        )[-1]
+        with monkeypatch.context() as mp:
+            mp.setattr(home_instruction, "write_session_file_if_absent", race_before_create)
+            raced = (
+                await _request(
+                    reader,
+                    writer,
+                    "create-race",
+                    "home_instruction_write",
+                    {"mutation": {"document": "loser"}},
+                )
+            )[-1]
         assert raced["error"]["code"] == -32009 and raced["error"]["data"] == _STALE
         assert target.read_text(encoding="utf-8") == winner
         assert not any(p.name.startswith(".AGENTS.md.") for p in home.iterdir())
-        monkeypatch.setattr(home_instruction, "_check_revision", real_check)
 
         # Interrupted publish leaves old or new file, never partial or temp junk
         real_replace = os.replace
@@ -564,7 +564,7 @@ async def test_create_race_and_interrupted_publish_atomicity(
             if mode["fail"]:
                 raise OSError("interrupted at publish")
             entered.set()
-            release.wait(10)
+            release.wait(hang_guard())
             try:
                 return real_replace(src, dst, **kwargs)
             finally:
@@ -596,10 +596,14 @@ async def test_create_race_and_interrupted_publish_atomicity(
         }
         writer.write((json.dumps(frame) + "\n").encode("utf-8"))
         await await_or_fail(writer.drain(), what="send write frame")
-        assert await await_or_fail(asyncio.to_thread(entered.wait, 10), what="write reached replace")
+        assert await await_or_fail(
+            asyncio.to_thread(entered.wait, hang_guard()), what="write reached replace"
+        )
         writer.close()
         release.set()
-        assert await await_or_fail(asyncio.to_thread(finished.wait, 10), what="replace finished")
+        assert await await_or_fail(
+            asyncio.to_thread(finished.wait, hang_guard()), what="replace finished"
+        )
         assert target.read_text(encoding="utf-8") in (winner, replacement)
         assert not any(p.name.startswith(".AGENTS.md.") for p in home.iterdir())
     finally:
@@ -817,7 +821,7 @@ async def test_idle_ordering_send_wins_refresh_wins_and_admitted_wake(
         wake_done = asyncio.Event()
 
         async def fake_wake():
-            await wake_done.wait()
+            await await_or_fail(wake_done.wait(), what="fake wake release")
 
         fake_task = asyncio.create_task(fake_wake())
         control._turn_task = control._notification_task = fake_task
@@ -846,19 +850,20 @@ async def test_idle_ordering_send_wins_refresh_wins_and_admitted_wake(
         entered = threading.Event()
         release_refresh = threading.Event()
         manager = server.controllers.attached().runtime.manager
-        real_write_unlocked = manager._write_unlocked
+        real_replace_prompt = manager.replace_prompt_composition
 
-        def slow_write(metadata, *, directory_fd: int) -> None:
+        def slow_replace(metadata, store, compose):
             entered.set()
-            assert release_refresh.wait(10), "refresh write hook timed out"
-            real_write_unlocked(metadata, directory_fd=directory_fd)
+            assert release_refresh.wait(hang_guard()), "refresh replace hook timed out"
+            return real_replace_prompt(metadata, store, compose)
 
-        monkeypatch.setattr(manager, "_write_unlocked", slow_write)
+        monkeypatch.setattr(manager, "replace_prompt_composition", slow_replace)
         refresh_task = asyncio.create_task(
             server.controllers.attached().runtime.refresh_home_instruction(control)
         )
         assert await await_or_fail(
-            asyncio.to_thread(entered.wait, 10), what="refresh entered _write_unlocked"
+            asyncio.to_thread(entered.wait, hang_guard()),
+            what="refresh entered replace_prompt_composition",
         )
         assert control.deliveries._turn_guard.locked()
         assert control._state_changes > 0
@@ -869,7 +874,8 @@ async def test_idle_ordering_send_wins_refresh_wins_and_admitted_wake(
                 control.deliveries._send, {"text": "after-refresh"}, frozenset()
             )
         )
-        await asyncio.sleep(0.05)
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
         assert not send_task.done(), "send must wait for in-progress refresh"
 
         release_refresh.set()
@@ -920,25 +926,29 @@ async def test_cancellation_immediately_before_and_after_write_unlocked_and_fail
 
         def hook_before(metadata, *, directory_fd: int) -> None:
             entered_before.set()
-            assert release_before.wait(10), "before-write hook timed out"
+            assert release_before.wait(hang_guard()), "before-write hook timed out"
             real_write_unlocked(metadata, directory_fd=directory_fd)
 
-        monkeypatch.setattr(manager, "_write_unlocked", hook_before)
-        task_a = asyncio.create_task(runtime.refresh_home_instruction(control))
-        assert await await_or_fail(
-            asyncio.to_thread(entered_before.wait, 10), what="reached before _write_unlocked"
-        )
-        assert control.deliveries._turn_guard.locked()
-        assert state.loop._live_config_lock.locked()
-        task_a.cancel()
-        await asyncio.sleep(0.05)
-        # Guards MUST remain held while worker is draining!
-        assert not task_a.done()
-        assert control.deliveries._turn_guard.locked()
-        assert state.loop._live_config_lock.locked()
-        release_before.set()
-        with pytest.raises(asyncio.CancelledError):
-            await await_or_fail(task_a, what="task_a cancel after drain")
+        with monkeypatch.context() as mp:
+            # test-contract: durability pause immediately before atomic metadata write to observe cancellation drain
+            mp.setattr(manager, "_write_unlocked", hook_before)
+            task_a = asyncio.create_task(runtime.refresh_home_instruction(control))
+            assert await await_or_fail(
+                asyncio.to_thread(entered_before.wait, hang_guard()),
+                what="reached before _write_unlocked",
+            )
+            assert control.deliveries._turn_guard.locked()
+            assert state.loop._live_config_lock.locked()
+            task_a.cancel()
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+            # Guards MUST remain held while worker is draining!
+            assert not task_a.done()
+            assert control.deliveries._turn_guard.locked()
+            assert state.loop._live_config_lock.locked()
+            release_before.set()
+            with pytest.raises(asyncio.CancelledError):
+                await await_or_fail(task_a, what="task_a cancel after drain")
         assert not control.deliveries._turn_guard.locked()
         assert not state.loop._live_config_lock.locked()
         assert v2.strip() in (await asyncio.to_thread(manager.read_metadata, session_id)).system_prompt
@@ -960,21 +970,25 @@ async def test_cancellation_immediately_before_and_after_write_unlocked_and_fail
         def hook_after(metadata, *, directory_fd: int) -> None:
             real_write_unlocked(metadata, directory_fd=directory_fd)
             entered_after.set()
-            assert release_after.wait(10), "after-write hook timed out"
+            assert release_after.wait(hang_guard()), "after-write hook timed out"
 
-        monkeypatch.setattr(manager, "_write_unlocked", hook_after)
-        task_b = asyncio.create_task(runtime.refresh_home_instruction(control))
-        assert await await_or_fail(
-            asyncio.to_thread(entered_after.wait, 10), what="reached after _write_unlocked"
-        )
-        task_b.cancel()
-        await asyncio.sleep(0.05)
-        assert not task_b.done()
-        assert control.deliveries._turn_guard.locked()
-        assert state.loop._live_config_lock.locked()
-        release_after.set()
-        with pytest.raises(asyncio.CancelledError):
-            await await_or_fail(task_b, what="task_b cancel after drain")
+        with monkeypatch.context() as mp:
+            # test-contract: durability pause immediately after atomic metadata write to observe cancellation drain
+            mp.setattr(manager, "_write_unlocked", hook_after)
+            task_b = asyncio.create_task(runtime.refresh_home_instruction(control))
+            assert await await_or_fail(
+                asyncio.to_thread(entered_after.wait, hang_guard()),
+                what="reached after _write_unlocked",
+            )
+            task_b.cancel()
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+            assert not task_b.done()
+            assert control.deliveries._turn_guard.locked()
+            assert state.loop._live_config_lock.locked()
+            release_after.set()
+            with pytest.raises(asyncio.CancelledError):
+                await await_or_fail(task_b, what="task_b cancel after drain")
         assert v3.strip() in (await asyncio.to_thread(manager.read_metadata, session_id)).system_prompt
         assert v3.strip() in _prompt_text(state.loop.context_assembler.system_prompt)
         assert state.home_instruction_revision == _sha(v3)
@@ -985,16 +999,18 @@ async def test_cancellation_immediately_before_and_after_write_unlocked_and_fail
         def fail_before(metadata, *, directory_fd: int) -> None:
             raise OSError("disk full before write")
 
-        monkeypatch.setattr(manager, "_write_unlocked", fail_before)
-        failed_reply = (
-            await _request(
-                reader,
-                writer,
-                "fail-pre",
-                "home_instruction_refresh",
-                {"session_id": session_id},
-            )
-        )[-1]
+        with monkeypatch.context() as mp:
+            # test-contract: durability inject failure before durable metadata publication
+            mp.setattr(manager, "_write_unlocked", fail_before)
+            failed_reply = (
+                await _request(
+                    reader,
+                    writer,
+                    "fail-pre",
+                    "home_instruction_refresh",
+                    {"session_id": session_id},
+                )
+            )[-1]
         assert failed_reply["error"] == {
             "code": -32000,
             "message": "unexpected server or storage failure",
@@ -1011,16 +1027,18 @@ async def test_cancellation_immediately_before_and_after_write_unlocked_and_fail
             real_write_unlocked(metadata, directory_fd=directory_fd)
             raise OSError("post-publish fsync error")
 
-        monkeypatch.setattr(manager, "_write_unlocked", write_then_fail)
-        recovered_reply = (
-            await _request(
-                reader,
-                writer,
-                "recover-post",
-                "home_instruction_refresh",
-                {"session_id": session_id},
-            )
-        )[-1]
+        with monkeypatch.context() as mp:
+            # test-contract: durability inject error after durable metadata publication to test recovery reread
+            mp.setattr(manager, "_write_unlocked", write_then_fail)
+            recovered_reply = (
+                await _request(
+                    reader,
+                    writer,
+                    "recover-post",
+                    "home_instruction_refresh",
+                    {"session_id": session_id},
+                )
+            )[-1]
         assert recovered_reply["result"] == {"active_revision": _sha(v5)}
         assert v5.strip() in (await asyncio.to_thread(manager.read_metadata, session_id)).system_prompt
         assert v5.strip() in _prompt_text(state.loop.context_assembler.system_prompt)
@@ -1029,21 +1047,22 @@ async def test_cancellation_immediately_before_and_after_write_unlocked_and_fail
         # --- Case E: Post-publication bookkeeping exception (_copy_metadata) still commits live ---
         v6 = "cancel-v6\n"
         (home / "AGENTS.md").write_text(v6, encoding="utf-8")
-        monkeypatch.setattr(manager, "_write_unlocked", real_write_unlocked)
 
         def fail_copy(_target, _source) -> None:
             raise RuntimeError("bookkeeping failure after write")
 
-        monkeypatch.setattr(manager, "_copy_metadata", fail_copy)
-        bookkeeping_reply = (
-            await _request(
-                reader,
-                writer,
-                "recover-bookkeeping",
-                "home_instruction_refresh",
-                {"session_id": session_id},
-            )
-        )[-1]
+        with monkeypatch.context() as mp:
+            # test-contract: durability inject post-publication metadata copy failure after durable write
+            mp.setattr(manager, "_copy_metadata", fail_copy)
+            bookkeeping_reply = (
+                await _request(
+                    reader,
+                    writer,
+                    "recover-bookkeeping",
+                    "home_instruction_refresh",
+                    {"session_id": session_id},
+                )
+            )[-1]
         assert bookkeeping_reply["result"] == {"active_revision": _sha(v6)}
         assert v6.strip() in (await asyncio.to_thread(manager.read_metadata, session_id)).system_prompt
         assert v6.strip() in _prompt_text(state.loop.context_assembler.system_prompt)
@@ -1359,7 +1378,7 @@ async def test_scheduled_wake_waits_for_in_progress_refresh_and_chained_turn_han
         handoff_gate = asyncio.Event()
 
         async def pending_handoff():
-            await handoff_gate.wait()
+            await await_or_fail(handoff_gate.wait(), what="handoff gate release")
 
         handoff_task = asyncio.create_task(pending_handoff())
         control._turn_handoff_task = handoff_task
@@ -1385,29 +1404,35 @@ async def test_scheduled_wake_waits_for_in_progress_refresh_and_chained_turn_han
         (home / "AGENTS.md").write_text(v2, encoding="utf-8")
         entered = threading.Event()
         release = threading.Event()
-        real_write_unlocked = runtime.manager._write_unlocked
+        real_replace_prompt = runtime.manager.replace_prompt_composition
 
-        def slow_write(metadata, *, directory_fd: int) -> None:
+        def slow_replace(metadata, store, compose):
             entered.set()
-            assert release.wait(10), "wake-ordering write hook timed out"
-            real_write_unlocked(metadata, directory_fd=directory_fd)
+            assert release.wait(hang_guard()), "wake-ordering replace hook timed out"
+            return real_replace_prompt(metadata, store, compose)
 
-        monkeypatch.setattr(runtime.manager, "_write_unlocked", slow_write)
+        monkeypatch.setattr(runtime.manager, "replace_prompt_composition", slow_replace)
         refresh_task = asyncio.create_task(runtime.refresh_home_instruction(control))
         assert await await_or_fail(
-            asyncio.to_thread(entered.wait, 10), what="refresh entered write"
+            asyncio.to_thread(entered.wait, hang_guard()),
+            what="refresh entered replace_prompt_composition",
         )
 
         wake_observed_prompt: list[str] = []
+        wake_waiting = asyncio.Event()
 
         async def waiting_wake() -> None:
             while control._state_changes:
-                await control._no_state_change.wait()
+                wake_waiting.set()
+                await await_or_fail(
+                    control._no_state_change.wait(), what="state change cleared"
+                )
             assert runtime.state is not None
             wake_observed_prompt.append(_prompt_text(runtime.state.loop.context_assembler.system_prompt))
 
         wake_task = asyncio.create_task(waiting_wake())
-        await asyncio.sleep(0.05)
+        await await_or_fail(wake_waiting.wait(), what="wake waiting for refresh")
+        await asyncio.sleep(0)
         assert not wake_task.done(), "wake must wait until refresh finishes installing"
 
         release.set()
