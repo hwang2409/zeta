@@ -9,6 +9,7 @@ import struct
 import subprocess
 import sys
 import time
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 CATCHABLE = (signal.SIGHUP, signal.SIGINT, signal.SIGTERM, signal.SIGQUIT)
@@ -44,6 +45,9 @@ class LinuxTree:
             except ChildProcessError:
                 return
             if not waited:
+                # A /proc scan can omit live children when another exits; waiting
+                # for a child exit could hang before we kill an omitted child.
+                # test-contract: latency back off 5 ms before rescanning for omitted or newly adopted children.
                 time.sleep(0.005)
 
 
@@ -171,7 +175,36 @@ class DarwinTree:
             except ChildProcessError:
                 pass
             if batch:
+                # waitpid cannot report state changes for nonchild descendants.
+                # test-contract: latency back off 5 ms before resampling stop, exit, and ownership state.
                 time.sleep(0.005)
+
+
+@contextmanager
+def _child_wakeup():
+    """Wake on child status changes or a signal recorded by the caller."""
+    with ExitStack() as cleanup:
+        read_fd, write_fd = os.pipe()
+        cleanup.callback(os.close, read_fd)
+        cleanup.callback(os.close, write_fd)
+        os.set_blocking(write_fd, False)
+        selector = cleanup.enter_context(selectors.DefaultSelector())
+        selector.register(read_fd, selectors.EVENT_READ)
+        previous_handler = signal.signal(signal.SIGCHLD, lambda *_: None)
+        cleanup.callback(signal.signal, signal.SIGCHLD, previous_handler)
+        # A full pipe is already readable. The bytes are only wakeups;
+        # callers recheck their own signal and child state after each wake.
+        previous_fd = signal.set_wakeup_fd(write_fd, warn_on_full_buffer=False)
+        cleanup.callback(signal.set_wakeup_fd, previous_fd)
+        # The invoking process may have blocked SIGCHLD before exec.
+        previous_mask = signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGCHLD})
+        cleanup.callback(signal.pthread_sigmask, signal.SIG_SETMASK, previous_mask)
+
+        def wait():
+            if selector.select():
+                os.read(read_fd, 4096)
+
+        yield wait
 
 
 class Owner:
@@ -236,9 +269,10 @@ class Owner:
                 print(f"test-pr: {cmd[0]}: {exc.strerror}", file=sys.stderr)
                 return (127 if isinstance(exc, FileNotFoundError) else 126), b""
             if proc.stdout is None:
-                while proc.poll() is None:
-                    self.check()
-                    time.sleep(0.02)
+                with _child_wakeup() as wait:
+                    while proc.poll() is None:
+                        self.check()
+                        wait()
             else:
                 with proc.stdout, selectors.DefaultSelector() as selector:
                     selector.register(proc.stdout, selectors.EVENT_READ)
@@ -296,16 +330,12 @@ def relay():
     entry = Path(__file__).with_name("test_pr.py")
     with subprocess.Popen(
         [sys.executable, "-E", "-S", str(entry), *sys.argv[1:]], start_new_session=True,
-    ) as owner:
+    ) as owner, _child_wakeup() as wait:
         while (rc := owner.poll()) is None:
             if first is not None and not forwarded:
                 owner.send_signal(first)
                 forwarded = True
-            try:
-                rc = owner.wait(timeout=0.02)
-                break
-            except subprocess.TimeoutExpired:
-                pass
+            wait()
     if first is not None or rc < 0:
         sig = first if first is not None else -rc
         signal.signal(sig, signal.SIG_DFL)
