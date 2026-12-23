@@ -528,6 +528,8 @@ class RelayBridge:
                 async for cursor, message in frames:
                     if not self._stream_current(join):
                         break
+                    if message.to != join.address or message.to_session_id != self._session_id:
+                        raise RelayProtocolError("relay message target does not match the current join")
                     if message.expires_at > self._now():
                         await self._import(cursor, message)
                     if not self._stream_current(join):

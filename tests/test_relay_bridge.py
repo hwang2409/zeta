@@ -523,6 +523,32 @@ async def test_bridge(harness, scenario, args):
     await scenario(harness, *args)
 
 
+@pytest.mark.platform
+@pytest.mark.asyncio
+@pytest.mark.parametrize("expired", [False, True])
+async def test_stream_refuses_wrong_address_for_same_project_and_session(harness, expired):
+    h = harness
+    frame = {
+        "id": "a" * 32, "from": h.address, "from_session_id": _SESSION,
+        "to": f"runner/{h.project}/other", "to_session_id": _SESSION,
+        "kind": "info", "title": "relay delivery", "body": "hello", "in_reply_to": None,
+        "created_at": "2025-12-31T12:00:00Z",
+        "expires_at": "2025-12-31T23:00:00Z" if expired else "2026-01-01T01:00:00Z",
+    }
+
+    async def wrong_address(_):
+        return httpx.Response(
+            200, headers={"content-type": "text/event-stream"},
+            content=f"id: 1\nevent: message\ndata: {json.dumps(frame)}\n\n",
+        )
+
+    h.wire.faults["stream"].append(wrong_address)
+    await h.join()
+    await h.clock.pending(1)
+    assert h.wire.calls["ack"] == 0, "wrong joined address must not advance the cursor"
+    assert await h.records() == []
+
+
 @pytest.mark.asyncio
 async def test_restore_retries_with_one_owner(harness):
     h = harness
