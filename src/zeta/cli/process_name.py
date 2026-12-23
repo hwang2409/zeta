@@ -85,9 +85,26 @@ def _restore_after_exec() -> bool:
     return True
 
 
+def _no_rename(reason: str, error: Exception | None = None) -> None:
+    # Test-only stderr diagnostic. Never print paths or exception messages.
+    if os.environ.get("_ZETA_TEST_PROCESS_NAME") == "1":
+        detail = ""
+        if isinstance(error, OSError) and error.errno is not None:
+            detail = f" errno={error.errno}"
+        elif isinstance(error, PermissionError):
+            detail = " safety_check_failed"
+        elif isinstance(error, ValueError):
+            detail = " invalid_path"
+        elif isinstance(error, RuntimeError):
+            detail = " path_resolution_failed"
+        with suppress(OSError):
+            print(f"zeta process-name fallback: {reason}{detail}", file=sys.stderr)
+
+
 def _qualify_darwin_source() -> _QualifiedSource | None:
     # Only relocate the standalone CPython distributed by uv, inside a venv.
     # Other installs can depend on libraries relative to the executable path.
+    stage = "source.base"
     try:
         base = Path(sys.base_prefix).resolve(strict=True)
         python_name = f"python{sys.version_info.major}.{sys.version_info.minor}"
@@ -97,17 +114,21 @@ def _qualify_darwin_source() -> _QualifiedSource | None:
             or "PYTHONHOME" in os.environ
             or not _UV_CPYTHON_RE.fullmatch(base.name)
         ):
-            return None
+            return _no_rename("source.unsupported")
         source = base / "bin" / python_name
+        stage = "source.executable"
         if Path(sys.executable).resolve(strict=True) != source:
-            return None
+            return _no_rename("source.wrong_executable")
         marker = base / "lib" / python_name / "EXTERNALLY-MANAGED"
+        stage = "source.marker"
         if b"This Python installation is managed by uv" not in marker.read_bytes():
-            return None
+            return _no_rename("source.wrong_marker")
+        stage = "source.stat"
         source_stat = source.stat()
+        stage = "source.digest"
         source_digest = _file_sha256(source)
-    except (OSError, ValueError):
-        return None
+    except (OSError, ValueError) as exc:
+        return _no_rename(stage, exc)
     return _QualifiedSource(
         source=source,
         source_stat=source_stat,
@@ -141,12 +162,14 @@ def _enter_private_subdir(stack: ExitStack, parent_fd: int, name: str) -> int:
 
 
 def _acquire_alias_lock(alias_root_fd: int) -> int:
-    fd = os.open(
-        _LOCK_NAME,
-        os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC,
-        0o600,
-        dir_fd=alias_root_fd,
-    )
+    flags = os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC
+    try:
+        fd = os.open(_LOCK_NAME, flags | os.O_CREAT, 0o600, dir_fd=alias_root_fd)
+    except FileNotFoundError:
+        # Darwin can report ENOENT from O_CREAT when another launcher creates
+        # the lock concurrently. Open the winner's file without creating a
+        # second one; if it is absent, publication cannot proceed safely.
+        fd = os.open(_LOCK_NAME, flags, dir_fd=alias_root_fd)
     try:
         info = os.fstat(fd)
         if (
@@ -268,40 +291,51 @@ def _alias_path_matches_fd(alias_path: Path, alias_dir_fd: int) -> bool:
 
 
 def _publish_stable_alias(qualified: _QualifiedSource) -> tuple[Path, int] | None:
-    from .._unix_permissions import Absent, private_dir
+    from .._unix_permissions import Absent, UnsafeDirectory, private_dir
 
     # If creating or validating the stable alias fails (including an unsafe ZETA_HOME),
     # do not rename and do not mutate: falling back to an ephemeral temp binary would
     # recreate unstable TCC identities, and unsafe homes must reach normal refusal intact.
     lock_fd = -1
+    stage = "home.path"
     try:
         zeta_home = _zeta_home()
         if zeta_home is None:
-            return None
+            return _no_rename("home.disabled")
         with ExitStack() as stack:
+            stage = "home.verify"
             directory = private_dir(zeta_home, create=True)
             if isinstance(directory, Absent):
-                return None
+                return _no_rename("home.absent")
             home_fd = stack.enter_context(directory).fd
+            stage = "alias.run"
             run_fd = _enter_private_subdir(stack, home_fd, "run")
+            stage = "alias.root"
             alias_root_fd = _enter_private_subdir(stack, run_fd, _ALIAS_ROOT_NAME)
+            stage = "alias.lock"
             lock_fd = _acquire_alias_lock(alias_root_fd)
+            stage = "alias.build"
             alias_dir_fd = _enter_private_subdir(stack, alias_root_fd, qualified.key)
+            stage = "alias.materialize"
             if not _materialize_alias(
                 alias_dir_fd, qualified.source, qualified.source_stat, qualified.source_digest
             ):
-                return None
+                return _no_rename("alias.materialize_mismatch")
             _cleanup_old_aliases(alias_root_fd, keep_name=qualified.key)
+            stage = "alias.resolve"
             alias_path = (
                 zeta_home.resolve(strict=True) / "run" / _ALIAS_ROOT_NAME / qualified.key / "zeta"
             )
+            stage = "alias.verify"
             if not _alias_path_matches_fd(alias_path, alias_dir_fd):
-                return None
+                return _no_rename("alias.path_mismatch")
             result = (alias_path, lock_fd)
             lock_fd = -1  # Hand off O_CLOEXEC lock fd to _exec_alias.
             return result
-    except (OSError, ValueError, RuntimeError):
-        return None
+    except UnsafeDirectory as exc:
+        return _no_rename(f"home.verify.{exc.kind}")
+    except (OSError, ValueError, RuntimeError) as exc:
+        return _no_rename(stage, exc)
     finally:
         if lock_fd != -1:
             os.close(lock_fd)

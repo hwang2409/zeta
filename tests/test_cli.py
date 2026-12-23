@@ -118,7 +118,12 @@ def test_cli_concurrent_darwin_launches_share_one_stable_alias(tmp_path: Path) -
     sockets = [short_socket_path(tmp_path / f"s{idx}") for idx in range(4)]
     for sock in sockets:
         sock.parent.mkdir(parents=True, exist_ok=True)
-    env = {**os.environ, "ZETA_HOME": str(home), "TMPDIR": str(tmp_path)}
+    env = {
+        **os.environ,
+        "ZETA_HOME": str(home),
+        "TMPDIR": str(tmp_path),
+        "_ZETA_TEST_PROCESS_NAME": "1",
+    }
 
     with ExitStack() as stack:
         procs = [
@@ -318,6 +323,47 @@ def test_darwin_process_name_concurrent_copy_fallback_is_atomic(
     assert results == [True] * workers
     assert (alias_dir / "zeta").read_bytes() == source.read_bytes()
     assert not list(alias_dir.glob(".zeta-tmp-*"))
+
+
+@pytest.mark.platform
+def test_darwin_process_name_reopens_lock_after_create_race(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path / "zeta-home"
+    payload = b"#!/bin/sh\necho lock-race\n"
+    base, venv, py = _make_fake_uv_python(
+        tmp_path / "uv", "cpython-3.14.10-macos-aarch64-none", payload
+    )
+    _configure_fake_darwin_launch(monkeypatch, home, base, venv, py)
+
+    real_open = os.open
+    lock_opens: list[tuple[int, int | None]] = []
+    exec_paths: list[Path] = []
+
+    def racing_open(
+        path: os.PathLike[str] | str, flags: int, mode: int = 0o777, *, dir_fd: int | None = None
+    ) -> int:
+        if path == ".lock":
+            lock_opens.append((flags, dir_fd))
+            if len(lock_opens) == 1:
+                # Simulate the winner publishing .lock while the losing O_CREAT returns ENOENT.
+                assert dir_fd is not None and flags & os.O_CREAT
+                os.close(real_open(path, flags, mode, dir_fd=dir_fd))
+                raise FileNotFoundError(errno.ENOENT, "concurrent lock creation")
+        return real_open(path, flags, mode, dir_fd=dir_fd)
+
+    def fake_execve(path: os.PathLike[str] | str, *_args: object) -> None:
+        exec_paths.append(Path(path))
+
+    monkeypatch.setattr(os, "open", racing_open)
+    monkeypatch.setattr(os, "execve", fake_execve)
+    process_name._name_console_process()
+
+    assert len(exec_paths) == 1, "a launcher that loses the lock creation race must still exec"
+    assert exec_paths[0].is_relative_to(home.resolve())
+    assert exec_paths[0].read_bytes() == payload
+    first, second = lock_opens
+    assert second == (first[0] & ~os.O_CREAT, first[1])
 
 
 @pytest.mark.platform
