@@ -88,9 +88,9 @@ class _Inbox(ProjectInbox):
         self.before_publish = lambda _: None
         self.results = []
 
-    def publish_relay_information(self, record, **recipient):
+    def _publish_relay_record(self, record):
         self.before_publish(record)
-        outcome = super().publish_relay_information(record, **recipient)
+        outcome = super()._publish_relay_record(record)
         self.results.append(outcome)
         return outcome
 
@@ -246,7 +246,7 @@ async def _conflict(h):
     def reject(record):
         h.inbox.before_publish = lambda _: None
         conflict = dict(record, body="conflicting immutable content")
-        h.inbox.publish_relay_information(conflict, recipient_project=h.project, recipient_session=_SESSION)
+        h.inbox._publish_relay_record(conflict)
 
     h.inbox.before_publish = reject
     first = await h.send()
@@ -659,7 +659,7 @@ async def test_explicit_unsupported_authority_fallback_is_a_new_information_inte
 
 
 @pytest.mark.asyncio
-async def test_negotiated_carrier_is_not_acknowledged_without_durable_verification(harness):
+async def test_unverifiable_carrier_is_durable_information(harness):
     h = harness
     h.wire.fake.authority = True
     await h.join()
@@ -668,6 +668,152 @@ async def test_negotiated_carrier_is_not_acknowledged_without_durable_verificati
         message_id="4" * 32, authority_envelope="{}",
     )
     assert sent["authority_carried"] is True
-    await h.clock.pending(1)
-    assert h.wire.calls["ack"] == 0
-    assert await h.records() == []
+    await h.wire.next("ack")
+    assert [(row["id"], row["authority"]) for row in (await asyncio.to_thread(h.inbox.list, h.project))["new"]] == [(sent["id"], "information")]
+
+
+@pytest.mark.platform
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cut", ["pending", "accepted", "before_ack", "target", "payload", "effect", "unreadable", "ambiguous", "receipt"])
+async def test_signed_relay_recovers_exact_effect(tmp_path, monkeypatch, caplog, cut):
+    from dataclasses import asdict, replace
+
+    from tests.test_authority_policy import NOW, make_trust
+    from tests.test_authority_session import PAYLOAD, prepare
+    from zeta.authority import (
+        AdmissionFacts,
+        AuthorityPolicy,
+        AuthorityRefusal,
+        AuthorityTarget,
+        wire,
+    )
+    from zeta.authority.session import SessionPreparation
+    from zeta.core.session import SessionManager
+    from zeta.storage_format import writer_epoch
+
+    home = tmp_path / ".zeta"
+    trust = await asyncio.to_thread(make_trust, home, epoch=writer_epoch())
+    await asyncio.to_thread(trust.bootstrap)
+    _, registry, _, project = await asyncio.to_thread(_projects, tmp_path)
+    h = _Harness(home, registry, project.project_id)
+    manager = await asyncio.to_thread(SessionManager, home)
+    trust.policy = AuthorityPolicy(home, sessions=manager, clock=trust.clock)
+    # test-contract: seam hold authority time fixed for throwaway signed objects
+    monkeypatch.setattr(AuthorityPolicy, "_now", lambda _: NOW)
+    target = AuthorityTarget("runner", h.project)
+    creation = trust.envelope("session.create", PAYLOAD, operation="relay-target", target=asdict(target))
+    facts = AdmissionFacts(session=SessionPreparation(lambda _: replace(prepare(home), project_id=h.project)))
+    try:
+        admitted = await asyncio.to_thread(trust.policy.admit, creation, PAYLOAD, target, facts)
+        session = admitted.effect["id"]
+        opened = await asyncio.to_thread(manager.open, session)
+        try:
+            await asyncio.to_thread(manager.set_relay_assignment_senders, opened.metadata, (h.address,))
+        finally:
+            await asyncio.to_thread(opened.store.close)
+        h.bridge = h.make_bridge(home, session=session)
+        h.wire.fake.authority = True
+        await _enroll(h, home)
+        await h.join()
+        mid = "4" * 32
+        payload = wire.canonical({"version": 1, "relay_message_id": mid, "from": h.address, "to": h.address,
+                                  "from_session_id": session, "to_session_id": session, "kind": "change_request",
+                                  "title": "relay work", "body": "throwaway message", "in_reply_to": None})
+        target = replace(target, session_id=session)
+        envelope = trust.envelope("work.request", payload, operation="relay:" + mid, target=asdict(target))
+        carrier = json.dumps(envelope, indent=1)
+        with pytest.raises(AuthorityRefusal, match="reserved_operation"):
+            await asyncio.to_thread(trust.policy.admit, envelope, payload, target, AdmissionFacts())
+        with monkeypatch.context() as patch:
+            def fail(*_args, **_kwargs):
+                raise InboxError("injected durable cut")
+
+            async def fail_ack(_request):
+                raise httpx.ReadTimeout("injected lost acknowledgement")
+
+            actual_address = h.address
+            title = "relay work"
+            if cut == "target":
+                # The relay routes to the same local project/session at a different full address.
+                await h.bridge.aclose()
+                h.bridge = h.make_bridge(home, session=session)
+                await h.bridge.join("other")
+                await h.wire.next("join")
+                await h.wire.next("stream")
+                actual_address = f"runner/{h.project}/other"
+                opened = await asyncio.to_thread(manager.open, session)
+                try:
+                    await asyncio.to_thread(manager.set_relay_assignment_senders, opened.metadata, (actual_address,))
+                finally:
+                    await asyncio.to_thread(opened.store.close)
+            if cut == "payload":
+                title = "changed work"
+            if cut == "pending":
+                # test-contract: durability cut after pending commit and before inbox lock
+                patch.setattr(h.inbox, "_directories", fail)
+            elif cut == "accepted":
+                # test-contract: durability cut after acceptance and before inbox publication
+                patch.setattr(h.inbox, "_publish_record", fail)
+            elif cut in {"before_ack", "effect", "unreadable", "ambiguous", "receipt"}:
+                h.wire.faults["ack"].append(fail_ack)
+            sent = await h.bridge.send(actual_address, "change_request", title, "throwaway message",
+                                       message_id=mid, authority_envelope=carrier)
+            assert sent["authority_carried"] is True
+            assert (await h.wire.next("send"))["authority_envelope"] == carrier
+            if cut in {"target", "payload"}:
+                await h.wire.next("ack")
+                [information] = (await asyncio.to_thread(h.inbox.list, h.project))["new"]
+                assert information["authority"] == "information"
+                assert len(trust.stored()["receipts"]) == 1
+                return
+            await h.clock.pending(1)
+            assert h.wire.calls["ack"] == (1 if cut in {"before_ack", "effect", "unreadable", "ambiguous", "receipt"} else 0)
+            [row] = [row for row in trust.stored()["replay"] if row["operation_id"] == "relay:" + mid]
+            assert row["state"] == ("pending" if cut == "pending" else "accepted")
+            diagnostic = await asyncio.to_thread(AuthorityPolicy(home).inspect)
+            assert (diagnostic.effect_mismatch or {}).get("count", 0) == (1 if cut == "accepted" else 0)
+        await h.bridge.aclose()
+        if cut in {"before_ack", "effect", "unreadable", "ambiguous", "receipt"}:
+            await h.wire.next("ack")
+        if cut in {"effect", "unreadable", "ambiguous", "receipt"}:
+            path = home / "projects" / h.project / "inbox" / "new" / f"{mid}.json"
+            local = json.loads(path.read_bytes())
+            if cut == "effect":
+                path.write_text(json.dumps(dict(local, created_at="2026-01-01T00:00:00.000Z")))
+            elif cut == "unreadable":
+                path.write_text("{")
+            elif cut == "ambiguous":
+                (path.parent.parent / "done" / path.name).write_bytes(path.read_bytes())
+            else:
+                state = trust.stored()
+                receipt = next(r for r in state["receipts"] if r["receipt_id"] == row["receipt_id"])
+                receipt["operation_key_digest"] = wire.sha(b"wrong receipt join")
+                trust.record.write_bytes(wire.canonical(state))
+        h.bridge = h.make_bridge(home, session=session)
+        await h.join()
+        if cut in {"effect", "unreadable", "ambiguous", "receipt"}:
+            await h.clock.pending(1)
+            assert h.wire.calls["ack"] == 1
+            projected = (await asyncio.to_thread(h.inbox.list, h.project))["new"]
+            assert all(record["authority"] == "information" and "mesh_receipt_id" not in record
+                       for record in projected)
+            diagnostic = await asyncio.to_thread(AuthorityPolicy(home).inspect)
+            reason = {"effect": "effect_digest_mismatch", "unreadable": "effect_unreadable",
+                      "ambiguous": "effect_ambiguous", "receipt": "effect_ambiguous"}[cut]
+            finding = {"operation_key_digest": row["receipt_id"], "session_operation_digest": None,
+                       "artifact_digest": None, "budget_config_digest": None, "reason": reason}
+            digest = wire.sha(b"zeta.mesh.mismatch-set.v1\0" + wire.canonical([finding]))[7:]
+            assert diagnostic.receiving == "invalid" and diagnostic.effect_mismatch == {"count": 1, "digest": digest}
+            return
+        assert await h.wire.next("ack") == {"cursor": 1}
+        [record] = (await asyncio.to_thread(h.inbox.list, h.project))["new"]
+        assert record["id"] == mid and record["authority"] == "trusted_assignment"
+        assert record["created_at"] == "2026-01-01T00:00:00Z"
+        assert record["mesh_receipt_id"] == row["receipt_id"]
+        assert "to" not in record and "authority_envelope" not in record
+        assert len(trust.stored()["receipts"]) == 2 and h.wakes.qsize() == 1
+        assert carrier not in caplog.text and "throwaway message" not in caplog.text
+    finally:
+        await h.bridge.aclose()
+        await asyncio.to_thread(manager._storage_lease.close)
+        await asyncio.to_thread(registry._storage_lease.close)

@@ -10,7 +10,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Protocol
 
-from ..storage_format import offline_home, verify
+from ..storage_format import RELAY_EFFECT_EPOCH, offline_home, verify
 from . import store as s
 from . import wire as w
 
@@ -427,6 +427,8 @@ class AuthorityPolicy:
             binding = {"capability": "root.recover", "target_digest": w.sha(w.DOMAINS["recovery.target"] + replacement.encode()),
                        "envelope_digest": env_digest, "payload_digest": w.sha(b""),
                        "session_operation_digest": None, "preparation_digest": None}
+            if store.epoch >= RELAY_EFFECT_EPOCH:
+                binding["effect_digest"] = None
             row = _claim(state, envelope, binding, now, ("permit", "root_one_shot"),
                          effect={"kind": "recovery", "id": replacement})
             store.commit(state, stamp)
@@ -590,7 +592,8 @@ class AuthorityPolicy:
             oids = tuple(w.pattern(row[key], r"(?:[0-9a-f]{40}|[0-9a-f]{64})") for key in ("expected_old", "new"))
             w.require(facts.resolved_force_push == (ref, *oids), "invalid_payload")
 
-    def _reconcile_expired(self, store, state, now, *, offline=False, requested=None):
+    def _reconcile_expired(self, store, state, now, *, offline=False, requested=None, relay_retry=None):
+        from ..relay.authority import prove_effects
         from . import session
 
         expired = [row for row in state.index.pending if w.timestamp(row["attempt_deadline"]) <= now]
@@ -603,8 +606,14 @@ class AuthorityPolicy:
                     and row["state"] == "accepted"]
         proofs = pending_sessions + accepted
         failures = session.prove_effects(store.manager, proofs, tbs)
+        failures += prove_effects(self.home, store.epoch, state)
         s.observe_mismatches(store.fd, failures)
-        w.require(not failures, "invalid_session_reservation")
+        resumable = (relay_retry is not None and len(failures) == 1
+                     and failures[0]["reason"] == "effect_missing"
+                     and failures[0]["operation_key_digest"] == s.operation_key(relay_retry))
+        w.require(not failures or resumable, "invalid_session_reservation")
+        if resumable:
+            return
         self._startup_proved = True
         if offline:
             return
@@ -630,11 +639,17 @@ class AuthorityPolicy:
     def admit(self, envelope, payload: bytes, target: AuthorityTarget, facts: AdmissionFacts,
               *, capability: str | None = None, effect: AdmissionEffect | None = None,
               execution_recheck: bool = False) -> Admission:
+        from ..relay.authority import is_relay_effect
         from . import session
 
         signed = w.signed("envelope", envelope)
         env = signed["tbs"]
         cap = env["capability"]
+        mid = s.relay_id(env)
+        relay = is_relay_effect(effect)
+        w.require((mid is not None) == relay, "reserved_operation")
+        if relay:
+            w.require(effect.record["id"] == mid and not execution_recheck, "target_mismatch")
         w.require(capability is None or capability == cap, "capability_mismatch")
         if effect is not None:
             w.require((cap, effect.kind) in {("work.request", "inbox"), ("attention.reply", "attention")},
@@ -645,12 +660,21 @@ class AuthorityPolicy:
         with self._transaction() as store:
             state, now = self._existing(store), self._now()
             row = _lookup(state, env["issuer_key_id"], env["operation_id"])
-            self._reconcile_expired(store, state, now, requested=row["session_operation_digest"] if row else None)
+            w.require(not relay or store.epoch >= RELAY_EFFECT_EPOCH, "feature_disabled")
+            if relay:
+                w.require(state.index.relay.get(mid) is row, "operation_conflict")
             binding = {"capability": cap, "target_digest": w.object_digest("target", env["target"]),
                        "envelope_digest": w.object_digest("envelope", env), "payload_digest": env["payload_digest"],
                        "session_operation_digest": None, "preparation_digest": None}
             if row is not None:
                 w.require(all(row[key] == value for key, value in binding.items() if value is not None), "operation_conflict")
+            if relay and row is not None:
+                w.require(row["effect_digest"] == effect.digest, "operation_conflict")
+            if store.epoch >= RELAY_EFFECT_EPOCH:
+                binding["effect_digest"] = effect.digest if relay else None
+            self._reconcile_expired(store, state, now, requested=row["session_operation_digest"] if row else None,
+                                    relay_retry=row if relay else None)
+            w.require(not relay or row is not None or not effect.expired, "expired_delivery")
             policy = self._active(state)
             if execution_recheck:
                 w.require(row is not None and row["effect"] == {"kind": "admission", "id": row["receipt_id"]},
@@ -709,13 +733,20 @@ class AuthorityPolicy:
         reservation = {"kind": owner.kind, "id": owner.effect_id(row["receipt_id"])}
         if row["state"] == "accepted":
             w.require(row["effect"] == reservation, "operation_conflict")
+        if row.get("effect_digest") and row["state"] == "pending" and not duplicate:
+            store.commit(state, row["claimed_at"])
         with owner.prepare(admission) as finalize:
             if row["state"] == "pending":
-                if not duplicate:
+                if not duplicate and not row.get("effect_digest"):
                     store.commit(state, row["claimed_at"])
                 now = self._now()
                 w.require(now < w.timestamp(row["attempt_deadline"]), "claim_expired")
                 _terminalize(state, row, now, reservation)
                 store.commit(state, w.ts(now))
             finalize()
+        if row.get("effect_digest"):
+            proved = self._existing(store)
+            w.require(_lookup(proved, row["issuer_key_id"], row["operation_id"]) == row
+                      and _receipt(proved, row) == _receipt(state, row), "effect_conflict")
+            self._reconcile_expired(store, proved, self._now(), offline=True)
         return replace(admission, effect=reservation)

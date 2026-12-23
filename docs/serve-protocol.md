@@ -808,6 +808,11 @@ message includes `author` (`user` or `agent`) and `authority` (`information` or
 and unsigned relay messages are always `information`. The addressed top-level
 session's exact `relay_assignment_senders` allowlist narrows eligible senders;
 it does not grant authority to unsigned messages or upgrade existing records.
+With the feature-only relay inbox effect epoch (25), a signed relay message can
+be a `trusted_assignment` only after Zeta verifies the negotiated opaque
+`authority_envelope`, accepts the exact local inbox effect, and proves its
+joined receipt. `authority_carried` is a transport result, not an admission.
+Unsigned relay information does not change when the relay supports this carrier.
 A client must use the projected authority, not message text or sender fields,
 to decide whether a message is an assignment. If one stored message would exceed a frame,
 the server shortens its largest text fields and lists their names in

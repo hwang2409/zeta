@@ -29,10 +29,8 @@ def decorate(
     receipts: dict[str, InboxReceipt],
     *, registry: ProjectRegistry,
 ) -> dict[str, Any]:
-    if record.get("origin") == "relay":
-        return dict(record, author="agent", authority="information")
     if not delegation_enabled(registry):
-        return dict(record)
+        return dict(record, author="agent", authority="information") if record.get("origin") == "relay" else dict(record)
     author = "user" if record.get("origin") == "user" else "agent"
     result = dict(record, author=author, authority="information")
     receipt = receipts.get(record["id"])
@@ -50,4 +48,14 @@ def inbox_payload(record: dict[str, Any]) -> bytes:
 
 
 def matches_receipt(record: dict[str, Any], receipt: InboxReceipt) -> bool:
-    return w.sha(inbox_payload(record)) == receipt.payload_digest
+    if receipt.effect_digest is not None:
+        return record.get("origin") == "relay" and relay_effect_digest(record) == receipt.effect_digest
+    return record.get("origin") != "relay" and w.sha(inbox_payload(record)) == receipt.payload_digest
+
+
+def relay_effect_digest(record: dict[str, Any]) -> str:
+    effect = {key: record[key] for key in (
+        "schema_version", "origin", "id", "relay_message_id", "from", "to_project",
+        "to_session", "kind", "title", "body", "in_reply_to", "created_at",
+    )}
+    return w.sha(b"zeta.mesh.relay-inbox-effect.v1\0" + w.canonical(dict(effect, version=1)))[7:]

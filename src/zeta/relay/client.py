@@ -81,6 +81,7 @@ class Message:
     created_at: datetime
     expires_at: datetime
     authority_envelope: str | None = field(default=None, repr=False)
+    wire_created_at: str | None = field(default=None, compare=False, repr=False)
 
 
 def _object(raw: bytes) -> dict[str, Any]:
@@ -160,7 +161,7 @@ def _message(row: dict, *, authority: bool) -> Message:
     return Message(
         _matched(row, "id", ID), _address(row, "from"), _matched(row, "from_session_id", ID),
         _address(row, "to"), _matched(row, "to_session_id", ID), kind, title, body, reply,
-        _timestamp(row, "created_at"), _timestamp(row, "expires_at"), envelope,
+        _timestamp(row, "created_at"), _timestamp(row, "expires_at"), envelope, row["created_at"],
     )
 
 

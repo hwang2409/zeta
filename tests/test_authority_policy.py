@@ -332,3 +332,63 @@ def test_policy_decision_precedence_and_force_push_binding(tmp_path):
         env = trust.envelope('work.request', b'', one_shot=False, operation=f'default-{i}',
                              certificate_id=cid, policy_revision=2)
         assert trust.policy.admit(env, b'', TARGET, local).reason == reason
+
+
+@pytest.mark.platform
+@pytest.mark.parametrize("case", ["complete", "manifest_cut", "mixed", "malformed", "reserved", "new_manifest_old_row"])
+def test_feature_relay_effect_migration(tmp_path, monkeypatch, case):
+    from zeta import storage_format as storage
+    from zeta.authority import store
+
+    trust = make_trust(tmp_path, epoch=24)
+    trust.bootstrap()
+    for operation in ("ordinary-a", "ordinary-b"):
+        envelope = trust.envelope("work.request", b"", operation=operation)
+        assert trust.policy.admit(envelope, b"", TARGET, AdmissionFacts()).result == "deny"
+    manifest = tmp_path / "storage-format.json"
+    state = trust.stored()
+    assert all("effect_digest" not in row for row in state["replay"])
+    if case == "mixed":
+        state["replay"][0]["effect_digest"] = None
+    elif case == "malformed":
+        state["replay"][0]["effect_digest"] = "bogus"
+    elif case == "reserved":
+        row = state["replay"][0]
+        receipt = next(r for r in state["receipts"] if r["receipt_id"] == row["receipt_id"])
+        row["operation_id"] = "relay:" + "1" * 32
+        receipt["operation_key_digest"] = store.operation_key(row)
+    elif case == "new_manifest_old_row":
+        manifest.write_text('{"writer_epoch":25}\n')
+    trust.record.write_bytes(wire.canonical(state))
+    before = (manifest.read_bytes(), trust.record.read_bytes())
+    def migrate():
+        advance(tmp_path, expected_epoch=24, target_epoch=25)
+    if case not in {"complete", "manifest_cut"}:
+        with pytest.raises(storage.StorageFormatError, match="cannot migrate relay authority effects"):
+            migrate()
+        assert (manifest.read_bytes(), trust.record.read_bytes()) == before
+        return
+    if case == "manifest_cut":
+        def fail_manifest(_fd, _epoch):
+            raise OSError("injected manifest publication cut")
+
+        with monkeypatch.context() as patch:
+            # test-contract: durability crash between authority and manifest publication
+            patch.setattr(storage, "_publish_manifest", fail_manifest)
+            # test-contract: durability interrupt the manifest after authority publication
+            with pytest.raises(OSError, match="publication cut"):
+                migrate()
+        assert manifest.read_bytes() == before[0]
+        intermediate = trust.record.stat().st_ino
+        assert trust.policy.inspect().receiving == "invalid"
+    migrate()
+    expected = dict(state, replay=[dict(row, effect_digest=None) for row in state["replay"]])
+    assert trust.stored() == expected
+    if case == "manifest_cut":
+        # test-contract: durability exact restart must not replace the authority inode
+        assert trust.record.stat().st_ino == intermediate
+    before = (manifest.read_bytes(), trust.record.read_bytes(), trust.record.stat().st_ino)
+    migrate()
+    assert (manifest.read_bytes(), trust.record.read_bytes(), trust.record.stat().st_ino) == before
+    with pytest.raises(storage.StorageFormatError, match="newer than writer capability 24"):
+        storage.verify(tmp_path, capability=24)

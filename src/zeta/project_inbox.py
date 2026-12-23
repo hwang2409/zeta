@@ -415,12 +415,12 @@ class ProjectInbox:
             return {}
         try:
             if strict:
-                return inbox_receipts(self.registry._storage_lease.directory_fd)
+                return inbox_receipts(self.registry._storage_lease.directory_fd, self.observed_epoch)
             directory = private_dir(self.registry.root.parent, create=False)
             if isinstance(directory, Absent):
                 return {}
             with directory:
-                return inbox_receipts(directory.fd)
+                return inbox_receipts(directory.fd, self.observed_epoch, prove_home=self.registry.root.parent)
         except (OSError, ValueError):
             if strict:
                 raise InboxError("cannot prove inbox effect reservations") from None
@@ -435,6 +435,14 @@ class ProjectInbox:
         The adapter resolves the local target and facts. `message` is the ordinary
         outgoing shape; the signed payload must bind every immutable message field.
         """
+        from .authority.store import relay_id
+
+        try:
+            signed = w.signed("envelope", request.envelope)
+        except AuthorityRefusal:
+            pass
+        else:
+            w.require(relay_id(signed["tbs"]) is None, "reserved_operation")
         _, project_id, message_id, session_id, body, record = self._outgoing(**message)
         admission = None
         try:
@@ -582,38 +590,45 @@ class ProjectInbox:
         recipient_session: str,
     ) -> Literal["imported", "duplicate"]:
         """Validate and import one relay message for the locally joined session."""
-        recipient_session = _id(recipient_session, "target session")
+        local = self.relay_record(record, recipient_project, recipient_session)
+        return self._publish_relay_record(local)
+
+    def _publish_relay_record(self, local):
         with _storage_errors(), reference_publication(
-            self.registry.root.parent,
-            self.registry._storage_lease,
-            referenced_ids=(recipient_session,),
-        ), self._directories(recipient_project, create=True) as dirs:
-            if not isinstance(record, dict) or record.keys() != MESSAGE_FIELDS:
-                raise InboxError("invalid relay message fields")
-            target = address_project(record["to"])
-            if target is None or target != recipient_project or record["to_session_id"] != recipient_session:
-                raise InboxError("relay message target does not match the joined project and session")
-            if not all(is_timestamp(record[field]) for field in ("created_at", "expires_at")):
-                raise InboxError("invalid relay message timestamp")
-            message_id = _id(record["id"])
-            local = validate_inbox_record({
-                "schema_version": SCHEMA_VERSION,
-                "id": message_id,
-                "origin": RELAY_ORIGIN,
-                "relay_message_id": message_id,
-                "from": {"project": record["from"], "session": record["from_session_id"]},
-                "to_project": recipient_project,
-                "to_session": recipient_session,
-                **{field: record[field] for field in ("kind", "title", "body", "in_reply_to", "created_at")},
-            }, f"{message_id}.json")
-            try:
-                local["title"].encode("utf-8")
-                body_bytes = local["body"].encode("utf-8")
-            except UnicodeEncodeError:
-                raise InboxError("relay message text must be valid UTF-8") from None
-            if len(local["title"]) > 200 or len(body_bytes) > BODY_SPILL_BYTES:
-                raise InboxError("relay title or body exceeds its size limit")
-            return self._publish_outgoing(dirs, message_id, local["body"], local)
+            self.registry.root.parent, self.registry._storage_lease,
+            referenced_ids=(local["to_session"],),
+        ), self._directories(local["to_project"], create=True) as dirs:
+            return self._publish_outgoing(dirs, local["id"], local["body"], local)
+
+    @staticmethod
+    def relay_record(record, recipient_project, recipient_session):
+        recipient_session = _id(recipient_session, "target session")
+        if not isinstance(record, dict) or record.keys() != MESSAGE_FIELDS:
+            raise InboxError("invalid relay message fields")
+        target = address_project(record["to"])
+        if target is None or target != recipient_project or record["to_session_id"] != recipient_session:
+            raise InboxError("relay message target does not match the joined project and session")
+        if not all(is_timestamp(record[field]) for field in ("created_at", "expires_at")):
+            raise InboxError("invalid relay message timestamp")
+        message_id = _id(record["id"])
+        local = validate_inbox_record({
+            "schema_version": SCHEMA_VERSION,
+            "id": message_id,
+            "origin": RELAY_ORIGIN,
+            "relay_message_id": message_id,
+            "from": {"project": record["from"], "session": record["from_session_id"]},
+            "to_project": recipient_project,
+            "to_session": recipient_session,
+            **{field: record[field] for field in ("kind", "title", "body", "in_reply_to", "created_at")},
+        }, f"{message_id}.json")
+        try:
+            local["title"].encode("utf-8")
+            body_bytes = local["body"].encode("utf-8")
+        except UnicodeEncodeError:
+            raise InboxError("relay message text must be valid UTF-8") from None
+        if len(local["title"]) > 200 or len(body_bytes) > BODY_SPILL_BYTES:
+            raise InboxError("relay title or body exceeds its size limit")
+        return local
 
     def _check_inbox_reservation(self, message_id: str, receipt_id: str | None = None) -> None:
         reservation = self._receipts(strict=True).get(message_id)
@@ -938,9 +953,8 @@ class ProjectInbox:
             record["claimed_at"] = _now()
             self._publish_record(claimed_fd, name, record)
             os.fsync(new_fd)
-            return self.decorate(
-                self._read_record(claimed_fd, name, bodies_fd)
-            )
+            claimed = self._read_record(claimed_fd, name, bodies_fd)
+        return self.decorate(claimed)
 
     def _select_terminal_records(self, project_id, remove_ids, charge):
         selected = []
@@ -1098,11 +1112,10 @@ class ProjectInbox:
                     raise InboxError("could not complete message") from exc
                 os.fsync(done_fd)
                 os.fsync(claimed_fd)
-            completed = self.decorate(
-                self._read_record(done_fd, name, bodies_fd)
-            )
+            completed = self._read_record(done_fd, name, bodies_fd)
             if not already_done:
                 self._prune_done(done_fd, bodies_fd)
+        completed = self.decorate(completed)
         sent_outcome = None
         if reply is not None:
             sender = record["from"]
