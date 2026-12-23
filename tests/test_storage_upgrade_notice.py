@@ -31,7 +31,15 @@ async def _hello(home: Path, epoch: int) -> dict[str, object]:
     reader, writer = await open_serve_tcp(server)
     try:
         frames = await request(reader, writer, 1, "hello", {
-            "protocol_version": "1.2", "features": ["tool_timing_v1", "session_tree_budget_v1"],
+            "protocol_version": "1.2",
+            "features": [
+                "tool_timing_v1",
+                "mesh_authority_v1",
+                "session_tree_budget_v1",
+                "relay_assignment_senders_v1",
+                "child_run_control_v1",
+                "idempotent_child_run_spawn_v1",
+            ],
         })
         return frames[0]["result"]
     finally:
@@ -42,18 +50,19 @@ async def _hello(home: Path, epoch: int) -> dict[str, object]:
 async def test_serve_hello_names_the_storage_upgrade_on_an_older_home(tmp_path: Path) -> None:
     older = await _hello(tmp_path / "older", _SERVE_OLDER)
     upgrade = older.get("storage_upgrade")
-    assert upgrade == {
+    assert {key: upgrade[key] for key in ("home_epoch", "target_epoch", "command")} == {
         "home_epoch": _SERVE_OLDER,
         "target_epoch": WRITER_EPOCH,
-        "unavailable_features": ["mesh_authority_v1", "tool_timing_v1"],
         "command": _SERVE_COMMAND,
     }, "an older home must tell the client what is off and how to advance it"
-    assert "tool_timing_v1" not in older["capabilities"]["features"]
+    gated = {"mesh_authority_v1", "tool_timing_v1", "relay_assignment_senders_v1", "idempotent_child_run_spawn_v1"}
+    assert gated <= set(upgrade["unavailable_features"])
+    assert gated.isdisjoint(older["capabilities"]["features"])
     assert any(_SERVE_COMMAND in notice for notice in older.get("notices", []))
 
     current = await _hello(tmp_path / "current", WRITER_EPOCH)
     assert "storage_upgrade" not in current
-    assert "tool_timing_v1" in current["capabilities"]["features"]
+    assert gated <= set(current["capabilities"]["features"])
     assert not any("storage-format advance" in notice for notice in current.get("notices", []))
 
 

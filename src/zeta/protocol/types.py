@@ -12,6 +12,7 @@ from enum import StrEnum
 from typing import (
     TYPE_CHECKING,
     Any,
+    Final,
     Literal,
     NotRequired,
     Protocol,
@@ -33,7 +34,7 @@ from ..media.images import (
     image_signature_matches,
     image_validation_status,
 )
-from ..storage_format import reject_unknown_keys
+from ..storage_format import reject_unknown_keys, require_closed_variant
 
 
 class MessageRole(StrEnum):
@@ -211,6 +212,26 @@ RedactedThinkingBlock = RedactedThinkingContent
 ToolUseBlock = ToolUseContent
 
 
+MEMORY_EXCLUSION_META_KEY: Final = "io.github.hwang2409.zeta/memory"
+MEMORY_EXCLUSION_VALUE: Final = "exclude"
+VISIBLE_RESPONSE_META_KEY: Final = "io.github.hwang2409.zeta/visible_response"
+
+ToolContentMeta = TypedDict(
+    "ToolContentMeta",
+    {
+        "io.github.hwang2409.zeta/memory": Literal["exclude"],
+        "io.github.hwang2409.zeta/visible_response": Literal[True],
+    },
+    total=False,
+)
+
+
+class ToolMemoryExclusionSummary(TypedDict):
+    excluded_items: int
+    types: dict[Literal["text", "image", "resource"], int]
+    structured_content_omitted: bool
+
+
 class ToolAnnotations(TypedDict, total=False):
     audience: list[Literal["user", "assistant"]]
     priority: float
@@ -228,6 +249,7 @@ class ToolTextBlock(TypedDict):
     next_offset: NotRequired[int]
     spill_path: NotRequired[str]
     annotations: NotRequired[ToolAnnotations]
+    _meta: NotRequired[ToolContentMeta]
 
 
 type StructuredContentValue = (
@@ -250,6 +272,7 @@ class ToolImageBlock(TypedDict):
     path: NotRequired[str]
     size: NotRequired[int]
     annotations: NotRequired[ToolAnnotations]
+    _meta: NotRequired[ToolContentMeta]
 
 
 class ToolTextResource(TypedDict):
@@ -268,12 +291,14 @@ class ToolTextResourceBlock(TypedDict):
     type: Literal["resource"]
     resource: ToolTextResource
     annotations: NotRequired[ToolAnnotations]
+    _meta: NotRequired[ToolContentMeta]
 
 
 class ToolBlobResourceBlock(TypedDict):
     type: Literal["resource"]
     resource: ToolBlobResource
     annotations: NotRequired[ToolAnnotations]
+    _meta: NotRequired[ToolContentMeta]
 
 
 ToolResourceBlock = ToolTextResourceBlock | ToolBlobResourceBlock
@@ -299,22 +324,37 @@ def _validate_json_value(value: object) -> None:
 
 
 def validate_tool_content_block(
-    index: int, block: object, *, complete_image: bool = False
+    index: int,
+    block: object,
+    *,
+    complete_image: bool = False,
+    allow_transient_meta: bool = False,
 ) -> ToolContentBlock:
     prefix = f"content[{index}]"
     if type(block) is not dict:
         raise ValueError(f"{prefix} must be an object")
     block_type = block.get("type")
     if block_type == "text":
-        return _validate_text_block(prefix, block)
+        return _validate_text_block(
+            prefix, block, allow_transient_meta=allow_transient_meta
+        )
     if block_type == "image":
-        return _validate_image_block(prefix, block, complete_image=complete_image)
+        return _validate_image_block(
+            prefix,
+            block,
+            complete_image=complete_image,
+            allow_transient_meta=allow_transient_meta,
+        )
     if block_type == "resource":
-        return _validate_resource_block(prefix, block)
+        return _validate_resource_block(
+            prefix, block, allow_transient_meta=allow_transient_meta
+        )
     raise ValueError(f"{prefix}.type is unsupported: {block_type}")
 
 
-def _validate_text_block(prefix: str, block: dict[str, Any]) -> ToolTextBlock:
+def _validate_text_block(
+    prefix: str, block: dict[str, Any], *, allow_transient_meta: bool = False
+) -> ToolTextBlock:
     required_keys = {"type", "text", "truncated", "full_size"}
     try:
         reject_unknown_keys(block, "tool_result_text")
@@ -354,11 +394,19 @@ def _validate_text_block(prefix: str, block: dict[str, Any]) -> ToolTextBlock:
         normalized["spill_path"] = block["spill_path"]
     if "annotations" in block:
         normalized["annotations"] = _validate_annotations(prefix, block["annotations"])
+    if "_meta" in block:
+        normalized["_meta"] = _validate_tool_content_meta(
+            prefix, block["_meta"], allow_transient=allow_transient_meta
+        )
     return normalized
 
 
 def _validate_image_block(
-    prefix: str, block: dict[str, Any], *, complete_image: bool
+    prefix: str,
+    block: dict[str, Any],
+    *,
+    complete_image: bool,
+    allow_transient_meta: bool = False,
 ) -> ToolImageBlock:
     required_keys = {"type", "data", "mimeType"}
     try:
@@ -408,10 +456,16 @@ def _validate_image_block(
         normalized_image["annotations"] = _validate_annotations(
             prefix, block["annotations"]
         )
+    if "_meta" in block:
+        normalized_image["_meta"] = _validate_tool_content_meta(
+            prefix, block["_meta"], allow_transient=allow_transient_meta
+        )
     return normalized_image
 
 
-def _validate_resource_block(prefix: str, block: dict[str, Any]) -> ToolResourceBlock:
+def _validate_resource_block(
+    prefix: str, block: dict[str, Any], *, allow_transient_meta: bool = False
+) -> ToolResourceBlock:
     required_keys = {"type", "resource"}
     try:
         reject_unknown_keys(block, "tool_result_resource")
@@ -456,6 +510,10 @@ def _validate_resource_block(prefix: str, block: dict[str, Any]) -> ToolResource
         normalized_block["annotations"] = _validate_annotations(
             prefix, block["annotations"]
         )
+    if "_meta" in block:
+        normalized_block["_meta"] = _validate_tool_content_meta(
+            prefix, block["_meta"], allow_transient=allow_transient_meta
+        )
     return normalized_block
 
 
@@ -495,6 +553,110 @@ def _validate_annotations(prefix: str, value: object) -> ToolAnnotations:
             raise ValueError(f"{prefix}.annotations.lastModified must be a string")
         normalized["lastModified"] = last_modified
     return normalized
+
+
+def _validate_tool_content_meta(
+    prefix: str, value: object, *, allow_transient: bool = False
+) -> ToolContentMeta:
+    if type(value) is not dict:
+        raise ValueError(f"{prefix}._meta must be an object")
+    # The durable shape is still the ZETA-562 closed map. Only live result
+    # validation admits the transient member, which the agent adapter consumes.
+    try:
+        reject_unknown_keys(
+            {key: val for key, val in value.items() if key != VISIBLE_RESPONSE_META_KEY}
+            if allow_transient else value,
+            "tool_result_meta",
+        )
+    except ValueError:
+        raise ValueError(f"{prefix}._meta has unsupported fields") from None
+    normalized: ToolContentMeta = {}
+    if not value or MEMORY_EXCLUSION_META_KEY in value:
+        marker = value.get(MEMORY_EXCLUSION_META_KEY)
+        if type(marker) is not str:
+            raise ValueError(
+                f"{prefix}._meta.{MEMORY_EXCLUSION_META_KEY} must be {MEMORY_EXCLUSION_VALUE!r}"
+            )
+        try:
+            require_closed_variant("tool_result_meta.memory", marker)
+        except ValueError:
+            raise ValueError(
+                f"{prefix}._meta.{MEMORY_EXCLUSION_META_KEY} must be {MEMORY_EXCLUSION_VALUE!r}"
+            ) from None
+        normalized[MEMORY_EXCLUSION_META_KEY] = MEMORY_EXCLUSION_VALUE
+    if VISIBLE_RESPONSE_META_KEY in value:
+        visible = value[VISIBLE_RESPONSE_META_KEY]
+        if visible is not True:
+            raise ValueError(
+                f"{prefix}._meta.{VISIBLE_RESPONSE_META_KEY} must be True"
+            )
+        normalized[VISIBLE_RESPONSE_META_KEY] = True
+    return normalized
+
+
+def consume_visible_response_meta(
+    blocks: Sequence[ToolContentBlock],
+) -> tuple[list[ToolContentBlock], bool]:
+    """Strip the exact marker from normalized blocks without mutating them."""
+    cleaned: list[ToolContentBlock] = []
+    marked = False
+    for block in blocks:
+        meta = block.get("_meta")
+        if meta is not None and meta.get(VISIBLE_RESPONSE_META_KEY) is True:
+            marked = True
+            block = block.copy()
+            marker = meta.get(MEMORY_EXCLUSION_META_KEY)
+            if marker is None:
+                del block["_meta"]
+            else:
+                block["_meta"] = {MEMORY_EXCLUSION_META_KEY: marker}
+        cleaned.append(block)
+    return cleaned, marked
+
+
+def memory_excluded(block: object) -> bool:
+    """Return whether a tool content block carries the recognized auto-memory exclusion marker."""
+    if not isinstance(block, Mapping):
+        return False
+    meta = block.get("_meta")
+    if not isinstance(meta, Mapping):
+        return False
+    marker = meta.get(MEMORY_EXCLUSION_META_KEY)
+    return type(marker) is str and marker == MEMORY_EXCLUSION_VALUE
+
+
+def memory_exclusion_summary(
+    blocks: Sequence[Mapping[str, Any]] | None,
+    *,
+    has_structured_content: bool = False,
+) -> ToolMemoryExclusionSummary | None:
+    """Return the bounded non-reconstructable summary for excluded spans, or None."""
+    if not blocks:
+        return None
+    counts: dict[Literal["text", "image", "resource"], int] = {}
+    excluded = 0
+    for block in blocks:
+        if not memory_excluded(block):
+            continue
+        excluded += 1
+        block_type = block.get("type")
+        if block_type == "text":
+            counts["text"] = counts.get("text", 0) + 1
+        elif block_type == "image":
+            counts["image"] = counts.get("image", 0) + 1
+        elif block_type == "resource":
+            counts["resource"] = counts.get("resource", 0) + 1
+    if excluded == 0:
+        return None
+    ordered_types: dict[Literal["text", "image", "resource"], int] = {}
+    for kind in ("text", "image", "resource"):
+        if kind in counts:
+            ordered_types[kind] = counts[kind]
+    return {
+        "excluded_items": excluded,
+        "types": ordered_types,
+        "structured_content_omitted": bool(has_structured_content),
+    }
 
 
 def flatten_tool_content(
@@ -617,6 +779,8 @@ class ToolResult:
     # UTC ISO-8601 dispatch and result times (tool_timing storage feature); both or neither.
     started_at: str | None = field(default=None, compare=False)
     ended_at: str | None = field(default=None, compare=False)
+    # Turn-local only: never serialized in to_dict() or decoded in from_dict().
+    visible_response: bool = field(default=False, compare=False, repr=False)
 
     def to_dict(self) -> dict[str, Any]:
         result: dict[str, Any] = {

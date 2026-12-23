@@ -93,6 +93,29 @@ def require_revision(value: object, *, prefix: str = "") -> None:
         raise invalid_resource_params()
 
 
+def require_secret_refusal(client: Any, params: Mapping[str, Any], document: str) -> None:
+    """Enforce optional negotiated pre-write secret refusal before any owner entry."""
+    if "refuse_secrets" not in params:
+        return
+    from ..memory.safety import contains_secret
+    from .protocol import (
+        ErrorDescriptor,
+        FeatureDescriptor,
+        closed_error,
+        invalid_resource_params,
+    )
+
+    value = params["refuse_secrets"]
+    if (
+        FeatureDescriptor.REFUSE_SECRETS_V1 not in client.features
+        or type(value) is not bool
+        or value is not True
+    ):
+        raise invalid_resource_params()
+    if contains_secret(document):
+        raise closed_error(ErrorDescriptor.SECRET_DETECTED)
+
+
 def require_access(role: str, method: str, access: Access | None, *, resource: bool) -> None:
     if role == "observer" and access is not Access.READ:
         from .protocol import ErrorDescriptor, ProtocolError

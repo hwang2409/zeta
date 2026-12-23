@@ -18,7 +18,13 @@ from ..core.session_tree_budget import (
     parse_crossing,
     parse_window_event,
 )
-from ..protocol.types import Message, StreamEvent, StreamEventType, without_tool_timing
+from ..protocol.types import (
+    Message,
+    StreamEvent,
+    StreamEventType,
+    memory_exclusion_summary,
+    without_tool_timing,
+)
 from .handlers.resources.account_list import FEATURE as ACCOUNT_FEATURE
 from .protocol import TOOL_OUTPUT_MAX_BYTES, EventDescriptor, bounded
 
@@ -163,6 +169,22 @@ def config_changed_wire_fields(event: StreamEvent) -> dict[str, object]:
     """Return the prepared live-config payload without rebuilding it."""
 
     return {"data": event.data}
+
+
+def config_changed_for_features(
+    fields: Mapping[str, object], *, include_home_instruction: bool
+) -> dict[str, object]:
+    """Strip ``data.changes.home_instruction`` unless the connection negotiated ``home_instruction_v1``."""
+    if include_home_instruction:
+        return dict(fields)
+    data = fields.get("data")
+    if not isinstance(data, dict):
+        return dict(fields)
+    changes = data.get("changes")
+    if not isinstance(changes, dict) or "home_instruction" not in changes:
+        return dict(fields)
+    reduced = {key: value for key, value in changes.items() if key != "home_instruction"}
+    return {**fields, "data": {**data, "changes": reduced}}
 
 
 def project_tool_value(value: object) -> tuple[object, bool]:
@@ -379,9 +401,49 @@ def shape_history_rows(
     return shaped
 
 
+def project_tool_result_metadata_for_serve(
+    result: Mapping[str, object],
+    *,
+    include_memory_exclusion: bool,
+) -> dict[str, object]:
+    """Strip internal zeta block metadata and optionally attach the bounded exclusion summary.
+
+    Operates on one complete normalized tool-result mapping before live or history
+    wire transforms. Never mutates input, bounds content, projects structured_content,
+    creates image stubs or handles, or removes or reorders content blocks.
+    """
+    projected = dict(result)
+    raw_blocks = result.get("content_blocks")
+    summary = None
+    if isinstance(raw_blocks, list):
+        summary = memory_exclusion_summary(
+            raw_blocks,
+            has_structured_content=result.get("structured_content") is not None,
+        )
+        cleaned_blocks: list[object] = []
+        for block in raw_blocks:
+            if isinstance(block, Mapping):
+                cleaned_blocks.append(
+                    {key: value for key, value in block.items() if key != "_meta"}
+                )
+            else:
+                cleaned_blocks.append(block)
+        projected["content_blocks"] = cleaned_blocks
+    if include_memory_exclusion and summary is not None:
+        projected["memory_exclusion"] = summary
+    else:
+        projected.pop("memory_exclusion", None)
+    projected.pop("visible_response", None)
+    return projected
+
+
 def tool_end(event: StreamEvent, *, fidelity: bool = False) -> dict[str, object]:
     tool_call = _tool_call(event)
     result = event.tool_result.to_dict() if event.tool_result else None
+    if result is not None:
+        result = project_tool_result_metadata_for_serve(
+            result, include_memory_exclusion=fidelity
+        )
     if fidelity:
         tool_call = _project_tool_call(tool_call)
         if result is not None:
@@ -395,6 +457,13 @@ def tool_end(event: StreamEvent, *, fidelity: bool = False) -> dict[str, object]
                         structured, wire_truncated=wire_truncated
                     )
                 )
+            if (
+                event.tool_result is not None
+                and event.tool_result.visible_response
+                and not event.tool_result.is_error
+                and not event.tool_result.is_canceled
+            ):
+                projected["visible_response"] = True
             result = projected
     return {
         "tool_call": tool_call,

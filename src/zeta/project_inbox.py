@@ -427,7 +427,7 @@ class ProjectInbox:
             return {}
 
     def decorate(self, project_id: str, record: dict[str, Any]) -> dict[str, Any]:
-        return decorate(project_id, record, self.sessions_root, self._receipts(), show_origin=delegation_enabled(self.registry))
+        return decorate(project_id, record, self.sessions_root, self._receipts(), registry=self.registry)
 
     def receive(self, request: AuthorityRequest, **message: Any) -> InboxIngress:
         """Publish trusted work or ordinary information, never upgrade a prior record.
@@ -693,7 +693,7 @@ class ProjectInbox:
         receipts = self._receipts()
         for status in ("new", "claimed", "done"):
             result[status] = [
-                decorate(target.project_id, item, self.sessions_root, receipts, show_origin=delegation_enabled(self.registry))
+                decorate(target.project_id, item, self.sessions_root, receipts, registry=self.registry)
                 for item in result[status]
             ]
         return result
@@ -800,7 +800,7 @@ class ProjectInbox:
                         if record["to_project"] != project_id:
                             raise InboxError("inbox recipient does not match project")
                         body = record["body"]
-                        decorated = decorate(project_id, record, self.sessions_root, receipts, show_origin=delegation_enabled(self.registry))
+                        decorated = decorate(project_id, record, self.sessions_root, receipts, registry=self.registry)
                         row = {
                             "message_id": record["id"], "project_id": project_id,
                             "kind": record["kind"], "status": state,

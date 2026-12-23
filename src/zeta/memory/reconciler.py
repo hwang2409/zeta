@@ -18,6 +18,9 @@ from zeta.protocol.types import (
     ASSISTANT_RESPONSE_SYNTHETIC,
     MESSAGE_ORIGIN_METADATA,
     MessageOrigin,
+    flatten_tool_content,
+    memory_excluded,
+    memory_exclusion_summary,
 )
 
 _USER_DISPLAY_TEXT_METADATA = "zeta.user_display_text"
@@ -328,8 +331,46 @@ def _is_lossy_generated_row(row: Mapping[str, Any]) -> bool:
 _PRIVATE_METADATA = frozenset({CLIENT_DELIVERY_METADATA, HOST_CONTEXT_METADATA})
 
 
+def _project_memory_excluded_tool_result(
+    message: dict[str, Any],
+) -> dict[str, Any] | None:
+    tool_result = message.get("tool_result")
+    if not isinstance(tool_result, dict):
+        return None
+    content_blocks = tool_result.get("content_blocks")
+    if not isinstance(content_blocks, list):
+        return None
+    summary = memory_exclusion_summary(
+        content_blocks,
+        has_structured_content=tool_result.get("structured_content") is not None,
+    )
+    if summary is None:
+        return None
+    remaining_blocks = [
+        block for block in content_blocks if not memory_excluded(block)
+    ]
+    rebuilt_content = flatten_tool_content(remaining_blocks)
+    projected_tool_result = {
+        key: value
+        for key, value in tool_result.items()
+        if key != "structured_content"
+    }
+    projected_tool_result["content_blocks"] = remaining_blocks
+    projected_tool_result["content"] = rebuilt_content
+    projected_tool_result["memory_exclusion"] = summary
+    projected_message = dict(message)
+    projected_message["tool_result"] = projected_tool_result
+    if rebuilt_content:
+        projected_message["content"] = [{"type": "text", "text": rebuilt_content}]
+    elif message.get("content"):
+        projected_message["content"] = [{"type": "text", "text": ""}]
+    else:
+        projected_message["content"] = []
+    return projected_message
+
+
 def project_transcript_row(row: dict[str, Any]) -> dict[str, Any] | None:
-    """Remove private protocol bookkeeping and replay-only transcript copies."""
+    """Remove private protocol bookkeeping, replay-only copies, and excluded MCP spans."""
     if row.get("type") == "client_delivery":
         return None
     projected = row
@@ -343,16 +384,24 @@ def project_transcript_row(row: dict[str, Any]) -> dict[str, Any] | None:
     if not isinstance(data, dict):
         return projected
     message = data.get("message")
-    metadata = message.get("metadata") if isinstance(message, dict) else None
-    if not isinstance(metadata, dict) or not _PRIVATE_METADATA & metadata.keys():
+    if not isinstance(message, dict):
+        return projected
+    projected_message: dict[str, Any] | None = None
+    metadata = message.get("metadata")
+    if isinstance(metadata, dict) and _PRIVATE_METADATA & metadata.keys():
+        projected_message = dict(message)
+        projected_message["metadata"] = {
+            key: value for key, value in metadata.items() if key not in _PRIVATE_METADATA
+        }
+    filtered_message = _project_memory_excluded_tool_result(
+        projected_message if projected_message is not None else message
+    )
+    if filtered_message is not None:
+        projected_message = filtered_message
+    if projected_message is None:
         return projected
     projected = dict(projected)
     projected_data = dict(data)
-    projected_message = dict(message)
-    projected_metadata = {
-        key: value for key, value in metadata.items() if key not in _PRIVATE_METADATA
-    }
-    projected_message["metadata"] = projected_metadata
     projected_data["message"] = projected_message
     projected["data"] = projected_data
     return projected

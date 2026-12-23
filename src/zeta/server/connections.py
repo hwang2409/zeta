@@ -433,6 +433,18 @@ class ConnectionRegistry(ReplayOutput):
             return event_contract.approval_end_for_features(
                 fields, include_restart_reason="approval_restart_reason" in features,
             )
+        if event is EventDescriptor.SESSION_SETTINGS_CHANGED and "relay_assignment_senders_v1" not in features:
+            data = fields.get("data")
+            if isinstance(data, dict) and ("relay_assignment_senders" in data or "warning" in data):
+                fields["data"] = {
+                    key: value
+                    for key, value in data.items()
+                    if key not in {"relay_assignment_senders", "warning"}
+                }
+        if event is EventDescriptor.CONFIG_CHANGED:
+            return event_contract.config_changed_for_features(
+                fields, include_home_instruction="home_instruction_v1" in features,
+            )
         return fields
 
     def publish_session(
@@ -1121,8 +1133,16 @@ class ConnectionRegistry(ReplayOutput):
         runtime = controller.runtime
         validation.active(runtime, params)
         telemetry = settings.telemetry(connection)
+        include_senders = "relay_assignment_senders_v1" in self._connections[connection].features
         return await self.run_read(
-            connection, lambda: settings.settings(runtime, telemetry=telemetry), controller, fence=False
+            connection,
+            lambda: settings.settings(
+                runtime,
+                include_relay_assignment_senders=include_senders,
+                telemetry=telemetry,
+            ),
+            controller,
+            fence=False,
         )
 
     async def read_child_run_history(

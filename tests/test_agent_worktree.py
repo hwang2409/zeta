@@ -151,13 +151,21 @@ async def spawn(tmp_path: Path, repo: Path, arguments: dict[str, object], child_
 
 @pytest.mark.asyncio
 async def test_child_runs_in_its_worktree_and_a_clean_one_is_removed(tmp_path: Path, repo: Path) -> None:
+    base_sha = git(repo, "rev-parse", "HEAD").strip()
     result, lifecycle = await spawn(tmp_path, repo, {"worktree": {"name": "w1", "base": "main"}}, "pwd > ../w1-pwd")
 
     assert result.is_error is not True, result.content
     path = repo / ".worktrees/w1"
     assert Path((repo / ".worktrees/w1-pwd").read_text().strip()).resolve() == path.resolve()
     assert lifecycle["cwd"] == str(path)
-    assert lifecycle["worktree"] == {"name": "w1", "path": str(path), "branch": "w1", "state": "removed"}
+    assert lifecycle["worktree"] == {
+        "name": "w1",
+        "path": str(path),
+        "branch": "w1",
+        "base": "main",
+        "base_sha": base_sha,
+        "state": "removed",
+    }
     assert not path.exists() and not receipts(repo)
 
 

@@ -609,6 +609,10 @@ ordinary request on the same connection runs (see "ordering and lifecycle rules"
 | `skill_delete` | `1.0` | `library_write_v1` | `controller_write` | no |
 | `agent_profile_write` | `1.0` | `library_write_v1` | `controller_write` | no |
 | `agent_profile_delete` | `1.0` | `library_write_v1` | `controller_write` | no |
+| `home_instruction_read` | `1.0` | `home_instruction_v1` | `read` | no |
+| `home_instruction_write` | `1.0` | `home_instruction_v1` | `controller_write` | no |
+| `home_instruction_delete` | `1.0` | `home_instruction_v1` | `controller_write` | no |
+| `home_instruction_refresh` | `1.0` | `home_instruction_v1` | `controller_write` | no |
 | `session_history_read` | `1.0` | `session_history_read_v1` | `read` | no |
 | `project_memory_update` | `1.0` | `project_writes_v1` | `controller_write` | no |
 | `project_inbox_send` | `1.0` | `project_writes_v1` | `controller_write` | no |
@@ -801,10 +805,15 @@ message includes `author` (`user` or `agent`) and `authority` (`information` or
 `trusted_assignment`). Relay messages include `origin: "relay"` and
 `relay_message_id` (the same 32-character hex string as `id`). Their
 `from.project` is the sender's relay address (`<slug>/<project_id>/<name>`),
-and their authority defaults to `information`. When the addressed session opts
-in, all five kinds of authenticated relay imports for that session project as
-`trusted_assignment`. The current setting applies to existing records as well
-as new imports. It does not apply to other sessions, even in the same project.
+and their authority defaults to `information`. Only when the home is at or
+above storage epoch 21 (`relay_assignment_senders`) and the addressed top-level
+project session explicitly authorizes that exact case-sensitive `from.project`
+sender address do all five kinds of authenticated relay imports from that
+sender project as `trusted_assignment`. Every other relay record remains
+`information`. The current set applies to existing records as well
+as new imports, consistently for every client regardless of whether that client
+negotiated `relay_assignment_senders_v1`. It does not apply to child sessions
+or other sessions, even in the same project.
 A client must use the projected authority, not message text or sender fields,
 to decide whether a message is an assignment. If one stored message would exceed a frame,
 the server shortens its largest text fields and lists their names in
@@ -3673,6 +3682,84 @@ the account lock. No child is admitted; the caller can retry the spawn. A
 detached controller cannot spawn. Without `child_run_control_v1`, the methods
 return `-32601`.
 
+#### idempotent spawn and worktrees (`idempotent_child_run_spawn_v1` feature)
+
+Request `idempotent_child_run_spawn_v1` alongside `child_run_control_v1` in
+`hello.features`. The server echoes `idempotent_child_run_spawn_v1` only when
+the home has enabled storage epoch 21 (the shared epoch-21 train); on an
+epoch-20 home the feature stays off, neither the operation aggregate nor
+`agent_lifecycle.worktree.base` / `agent_lifecycle.worktree.base_sha` is
+written, and legacy `child_run_spawn` remains unchanged. Without negotiating `idempotent_child_run_spawn_v1`, passing
+`worktree` or `operation_id` returns `-32602` `invalid_params`.
+
+When negotiated, `child_run_spawn` accepts two optional fields in addition to
+the legacy fields:
+
+- `worktree`: `{name, base, branch?}`, matching the `agent` tool's worktree
+  input (`name` matches `[A-Za-z0-9][A-Za-z0-9._-]*` up to 255 UTF-8 bytes;
+  `base` is a nonempty commitish; `branch` defaults to `name` and is at most
+  1024 UTF-8 bytes). `cwd` and `worktree` are mutually exclusive; omitting
+  both remains valid when the selected preset does not require a directory.
+  Worktree creation is refused in plan mode.
+- `operation_id`: an opaque client-generated strict UTF-8 string of 1–128
+  bytes, independent of `worktree` (works for explicit `cwd`, preset-permitted
+  default directory, and `worktree` spawns). A call without `operation_id`
+  preserves ordinary non-idempotent spawn behavior and omits `duplicate`.
+
+The canonical request identity covers the presence and value of `session_id`,
+`agent_type`, `task`, `cwd`, canonical `worktree {name, base, branch}`,
+`background`, and `model`, excluding `operation_id`. Raw task text and raw
+`operation_id` strings are never written to the parent session's operation
+store (`child-run-operations/operations.json`, schema
+`zeta.child_run_spawn_operation_v1`); only domain-separated SHA-256 digests are
+stored.
+
+On success, `child_run_spawn` returns `{data: {accepted: true, run_id,
+duplicate?, worktree?}}`:
+
+- `duplicate` is present whenever `operation_id` was supplied: `false` on the
+  first durable completion, and `true` when recovering an already-completed
+  live or terminal run (including across a serve restart) without creating a
+  second child, worktree, or start row.
+- `worktree` is `{path, branch, base, base_sha}` when the child uses a
+  worktree, where `base` is the requested base ref (such as `origin/main`) and
+  `base_sha` is the resolved commit SHA recorded on the worktree receipt and in
+  `agent_lifecycle.worktree`. The same `worktree` object (plus terminal
+  lifecycle `state`, `"removed"` or `"kept: <reason>"`, once released) appears
+  on `ChildRun` rows in `agent_run_catalog`, `child_run_list`,
+  `child_run_events`, history `child_started`/`child_ended` rows, and live
+  `child_started`/`child_progress`/`child_ended` events. Internal operation
+  metadata (`operation_id`, digests, repository identity, failure internals) is
+  never exposed on status or history projections.
+
+Idempotent errors set both `data.code` and `data.reason`:
+
+- `-32005` `child_run_spawn_operation_conflict`: the same `operation_id` was
+  submitted with a different canonical request; rejected before child or git
+  mutation.
+- `-32004` `operation_busy`: another live owner holds this operation's
+  cross-process lock (or a concurrent worktree-name lock). Retry the exact same
+  request after backoff.
+- `-32005` `child_run_spawn_operation_capacity`: the parent session's bounded
+  operation aggregate has reached its 128-operation / 12,591,643-byte cap; no
+  child or worktree is created, while existing admitted operations remain
+  recoverable and transitionable.
+- `-32005` `state_unavailable`: the operation is durable `failed` (a
+  deterministic post-reservation setup refusal or joined pre-start
+  cancellation) or durable `unavailable` (mismatched or ambiguous repository,
+  worktree, receipt, or child lifecycle evidence). Both states are terminal for
+  the parent session's lifetime; mismatched evidence is never deleted, and
+  retries return `state_unavailable` with no raw stored error text.
+
+**Lifetime, rollout, and rollback.** Operation identities live for the full
+parent-session lifetime with no per-record eviction or independent GC; explicit
+session deletion and normal whole-session retention remove
+`child-run-operations/` with the parent session. Advancing a home from epoch 20
+to epoch 21 is a shared one-way format boundary: stop all writers, back up the
+whole home, advance once with `zeta storage-format advance`, and restart
+compatible writers. Epoch-20 binaries refuse an epoch-21 home; rollback
+requires stopping writers and restoring the pre-advance home backup.
+
 ### home settings (`home_settings_v1` feature)
 
 The shared resource error shapes (`data.reason`, `-32009 stale_<family>_revision`,
@@ -4184,7 +4271,7 @@ owner failures return `-32000`. Unnegotiated methods return `-32601`.
 ### skill and agent profile writes (`library_write_v1` feature)
 
 `skill_write` and `agent_profile_write` take
-`{name,scope,revision?,mutation:{document}}`. `scope` is `home` or `project`
+`{name,scope,revision?,refuse_secrets?,mutation:{document}}`. `scope` is `home` or `project`
 (the `.zeta` directory under the attached session's project root, the same
 directory the catalog reads and running sessions load).
 `document` is the whole markdown file: YAML frontmatter and body, at most
@@ -4203,6 +4290,14 @@ server does not filter instructions in it.
 A document that contains the redactor's mask text `[secret omitted]` is refused
 before any lock or write (`data.reason: contains_redaction_marker`), so saving
 a masked read back cannot replace the real secret with the mask.
+When the connection negotiated `refuse_secrets_v1`, passing top-level
+`refuse_secrets: true` runs the shared secret detector before any path
+inspection, lock, temp file, CAS read, or write; a match returns `-32602` with
+fixed public text and exact `data: {"code": "secret_detected"}` (never echoing
+the document or match). Omitting `refuse_secrets` preserves the default write
+behavior unchanged; passing `refuse_secrets` without negotiating
+`refuse_secrets_v1`, or passing any value other than exact boolean `true`,
+returns `-32602` (`data.code: invalid_params`) before detection or owner entry.
 
 `skill_delete` and `agent_profile_delete` take `{name,scope,revision}` and
 return `{data:{name,scope}}`. A delete removes only the defining file; other
@@ -4217,7 +4312,9 @@ loader: separators, `..`, and links that leave the catalog root are refused.
 Running sessions pick up the change at their next catalog refresh and send the
 existing `config_changed` event; there is no new event.
 
-Errors: `-32602` (`data.code: invalid_params`) for bad parameters, with
+Errors: `-32602` (`data.code: secret_detected`, closed to `{"code":"secret_detected"}`)
+when `refuse_secrets: true` is negotiated and enabled and the document matches
+the shared secret detector; `-32602` (`data.code: invalid_params`) for bad parameters, with
 `data.reason` set to `invalid_document` (and a public loader message in
 `data.detail`), `contains_redaction_marker`, `name_mismatch`, `document_too_large`, `unsafe_path`,
 `name_too_long` (the file name is longer than the file system allows),
@@ -4228,6 +4325,79 @@ stale revision or a create that lost a race; `-32005 state_unavailable` for
 `project` scope without an attached session; `-32004 operation_busy` when
 another writer holds the root's lock longer than 250 ms; `-32008
 observer_read_only` for an observer. Unexpected failures return `-32000`.
+
+### home instructions (`home_instruction_v1` feature)
+
+Requires `live_config_changed`. Manages the fixed user-owned home instruction
+file `$ZETA_HOME/AGENTS.md` with exact-byte lowercase SHA-256 compare-and-set
+revisions and idle resident session prompt refresh.
+
+`home_instruction_read {}` (`read`, observer-view resolution) strictly reads
+`$ZETA_HOME/AGENTS.md` through a pinned home directory descriptor using
+`O_NOFOLLOW`, requiring a regular single-link file of at most 128 KiB of valid
+UTF-8. It does not seed an absent file. It returns
+`{revision, document?, redacted, active_revision?}`: `document` is included only
+when shared secret redaction makes no replacement (otherwise `redacted: true`
+and `document` is omitted; no masked body is returned). `active_revision` is
+included only when the attached or viewed resident session has a known active
+default base revision derived from the exact `AGENTS.md` bytes used to compose
+its base prompt.
+
+`home_instruction_write {revision?, refuse_secrets?, mutation: {document}}` (`controller_write`)
+creates `$ZETA_HOME/AGENTS.md` when `revision` is omitted and replaces only the
+exact matching `revision` when present. `document` must be valid UTF-8, at most
+128 KiB, and must not contain `[secret omitted]`. When `refuse_secrets_v1` is
+negotiated, top-level `refuse_secrets: true` runs the shared secret detector
+after request/document validation and before entering the fixed-file owner,
+refusing a match with `-32602` and exact `data: {"code": "secret_detected"}`
+(never echoing the document or match) with no file, lock, or temp-file side
+effects. Omitting `refuse_secrets` preserves the default write behavior;
+present without negotiation or with any value other than exact boolean `true`
+returns `-32602` (`data.code: invalid_params`) before detection or owner entry.
+Writes take
+`$ZETA_HOME/.home-instruction.lock` (250 ms deadline), reread under the lock,
+verify the revision, and publish atomically with mode `0600` (never inheriting
+an unsafe old mode). The result is `{revision, redacted}` and never echoes
+`document`. Mutations update only the durable file and do not alter a resident
+session or emit an event.
+
+`home_instruction_delete {revision}` (`controller_write`) deletes
+`$ZETA_HOME/AGENTS.md` under `.home-instruction.lock` only when its exact
+revision matches, returning `{}`.
+
+`home_instruction_refresh {session_id}` (`controller_write`) refreshes the
+connection's currently owned resident session while idle (`session_id` must
+equal the full active session ID). It serializes against turn admission, wakes,
+and live-config updates without waiting for or interrupting a running or
+admitted turn. Both the persisted current `prompt_recipe` and the newly composed
+candidate recipe must be `default`; if `SYSTEM.md` or `APPEND_SYSTEM.md` is
+present, candidate composition becomes `custom` and refresh fails before
+persistence. Refresh reads (or atomically seeds packaged identity if absent)
+exact bytes through the same strict fixed-file owner, injects those exact bytes
+into default composition, persists only the existing prompt snapshot fields
+off the event loop in one cancellation-draining transaction, installs the exact
+committed base through the plan-mode-aware installer (preserving plan mode and
+`_plan_mode_prior_prompt`), updates the in-memory `active_revision`, publishes
+the existing `config_changed` event with optional
+`changes.home_instruction: {active_revision}` (stripped for connections that did
+not negotiate `home_instruction_v1`) and `message: "home instructions refreshed"`,
+and returns `{active_revision}`.
+
+Errors: `-32602` (`data.code: secret_detected`, closed to `{"code":"secret_detected"}`)
+when `refuse_secrets: true` is negotiated and enabled and the document matches
+the shared secret detector; `-32602` (`data.code: invalid_params`) with `data.reason` set to
+`resource_not_found`, `contains_redaction_marker`, `document_too_large`, or
+`invalid_document`; `-32000` (`data.code` and `data.reason` equal to
+`unsafe_path`) for symlinks, hard links, non-regular files, or invalid UTF-8
+(identical across read, write, delete, and refresh); `-32007 result_too_large`
+for files exceeding 128 KiB or oversized frames; `-32009
+stale_home_instruction_revision` (both `data.code` and `data.reason`) for CAS
+mismatch or lost create races; `-32004 operation_busy` for lock contention;
+`-32004 home_instruction_refresh_busy` when a turn or admitted wake is active;
+`-32005 home_instruction_not_applicable` when the current or candidate prompt
+recipe is not `default`; `-32003 no_active_session` or `session_mismatch` when
+`session_id` does not match the owned resident session; `-32008
+observer_read_only` for observer mutations; `-32601` when unnegotiated.
 
 ### session history read (`session_history_read_v1` feature)
 
@@ -4477,6 +4647,8 @@ Error descriptors are:
 | `observer_output_overflow` | `-32011` | none | observer output overflow |
 | `content_not_found` | `-32012` | `content_not_found` | content handle was not found |
 | `child_run_not_found` | `-32012` | `child_run_not_found` | child run was not found |
+| `child_run_spawn_operation_conflict` | `-32005` | `child_run_spawn_operation_conflict` | child spawn operation request differs |
+| `child_run_spawn_operation_capacity` | `-32005` | `child_run_spawn_operation_capacity` | child spawn operation capacity reached |
 | `transcript_repair_requires_upgrade` | `-32013` | `transcript_repair_requires_upgrade` | transcript repair requires the stored-format upgrade |
 | `corrupt_transcript` | `-32000` | `corrupt_transcript` | transcript is corrupt or uses an unsupported format |
 | `active_session` | `-32005` | `active_session` | a session that is active or held by another controller cannot be deleted |
@@ -4523,7 +4695,11 @@ Error descriptors are:
 | `home_unsafe` | `-32000` | `home_unsafe` | the zeta or account home is unsafe |
 | `settings_malformed` | `-32000` | `settings_malformed` | settings.toml does not parse or validate |
 | `settings_unsafe` | `-32000` | `settings_unsafe` | settings.toml is a link or not a regular, unshared file |
+| `home_instruction_unsafe` | `-32000` | `unsafe_path` | home instruction file is unsafe or invalid |
+| `home_instruction_refresh_busy` | `-32004` | `home_instruction_refresh_busy` | session is busy and cannot refresh home instructions |
+| `home_instruction_not_applicable` | `-32005` | `home_instruction_not_applicable` | session prompt recipe is not eligible for home instruction refresh |
 | `telemetry_unavailable` | `-32602` | `telemetry_unavailable` | telemetry cannot start in this zeta install or environment |
+| `secret_detected` | `-32602` | `secret_detected` | document looks like it contains a secret |
 <!-- /generated:errors -->
 
 Error objects have `code` and `message`, and may have a method-specific
@@ -5101,6 +5277,53 @@ error code and message. Provider status and origin remain internal.
   and `data_omitted: true`. Optional fields are `caption`, `width`, `height`, and
   `size`; unknown image size is omitted.
 
+  MCP servers may mark individual `text`, `image`, or embedded `resource` tool-result
+  content items with the extension map
+  `"_meta": {"io.github.hwang2409.zeta/memory": "exclude"}` to exclude those items
+  from automatic project-memory reconciliation. Unknown `_meta` keys and other values
+  have no effect and are not persisted; a non-object `_meta` container makes the MCP
+  result malformed. Exclusion applies only to automatic-memory input: when any item in
+  a tool result is marked, automatic-memory request preparation removes each marked
+  item, rebuilds flattened content copies from only unmarked items, omits the entire
+  `structured_content` value (because MCP provides no item-to-structured-content
+  mapping), and attaches only a bounded non-reconstructable `memory_exclusion` receipt
+  (`excluded_items`, nonzero `types` counts from `text`/`image`/`resource`, and
+  `structured_content_omitted`). The marker does not suppress the current-turn model
+  payload, durable transcript storage, transcript search, telemetry, context replay, or
+  user-visible tool output; it is not a general retention or provider-disclosure
+  control. Over `zeta serve`, internal `_meta` is always stripped from projected
+  `content_blocks` on both live `tool_end` events and `session_history` rows. Clients
+  that negotiate `session_history_fidelity` receive the bounded
+  `tool_result.memory_exclusion` summary on live `tool_end` and `session_history` when
+  at least one item was marked; clients without `session_history_fidelity` receive
+  neither `_meta` nor `memory_exclusion`.
+
+  MCP servers may also mark individual `text`, `image`, or embedded `resource`
+  tool-result content items with
+  `"_meta": {"io.github.hwang2409.zeta/visible_response": true}` (alone or beside
+  `"io.github.hwang2409.zeta/memory": "exclude"`). Only exact JSON boolean `true`
+  is recognized; `false`, `1`, `"true"`, `null`, unknown keys, and other values are
+  ignored and have no effect, while a non-object `_meta` container or non-string key
+  makes the MCP result malformed. The marker is turn-local only (no session/runtime
+  persistence; existing raw telemetry capture is unchanged): it is consumed into a
+  transient runtime flag and stripped before transcript persistence and provider
+  request assembly, so it is never persisted in session or checkpoint storage, never
+  leaks to provider payloads, TUI body text, or serve `content_blocks`, and is never
+  reconstructed on checkpoint replay, `session_history`, or process restart/resume.
+  Within one user turn, if the last successful tool result (`is_error == false` and
+  `is_canceled == false`, evaluated in emitted `tool_end` order: call order for
+  serial calls, completion-wave order with provider call-index tie-break for parallel
+  calls) carried the marker on at least one normalized content item, a following
+  thinking-only/empty assistant completion ends normally without appending the hidden
+  `empty_turn_nudge` or synthesizing an `empty_turn` error. Failed or canceled results
+  never qualify and do not erase an earlier marked success; a later unmarked success
+  supersedes an earlier marked success. Current-turn model content, transcript content,
+  memory exclusion, spill normalization, and all other empty-turn, max-token, refusal,
+  and notification rules remain unchanged. Over `zeta serve`, clients that negotiate
+  `session_history_fidelity` receive `"visible_response": true` on live `tool_end`
+  `tool_result` objects for qualifying successful results; it is omitted when false,
+  on failures or cancellations, for legacy clients, and from all `session_history` rows.
+
   The feature also adds terminal steer `delivery_status` rows as described
   above. Original dropped-steer text and durable served-turn reasons are
   deferred until the stored-format gate can register new row types. History
@@ -5125,15 +5348,25 @@ error code and message. Provider status and origin remain internal.
   catalogs, and `providers`, a model-name-to-provider map (`claude` or `codex`).
   Controllers can call it before attaching a session. Observers retain the
   existing active-session requirement.
-- `session_settings`: returns `model`, `approval_mode`, `plan_mode`, and
-  `relay_authority` (`information` or `trusted_assignment`). With the negotiated
+- `session_settings`: returns `model`, `approval_mode`, and `plan_mode`. With
+  the negotiated `relay_assignment_senders_v1` feature (storage-gated to homes
+  at or above epoch 21), it also returns `relay_assignment_senders`, the
+  canonical ascending array of 0..64 exact authenticated relay sender addresses
+  authorized for `trusted_assignment` on this top-level project session.
+  Unnegotiated clients do not receive `relay_assignment_senders`, and the
+  optional settings-level `relay_authority` member is removed. Generic
+  `SessionMetadata.relay_authority` (in `list_sessions`, `new_session`,
+  `resume`, `rename_session`, and `status`) remains required for old-client
+  compatibility and always projects the constant literal `"information"`; it is
+  never stored, writable, or consulted by trust decisions. With the negotiated
   `otel` feature it also returns `telemetry` (`enabled`, `state`, and `reason`); endpoint and exporter details are never returned.
   Controllers and observers must both pass `session_id`. A missing or empty
   `session_id` returns `-32602` (`session_id must be a nonempty string`). A
   `session_id` that is not the active session (for an observer, the session it
   joined with `session_history_and_subscribe`) returns `-32003`
   `NO_ACTIVE_SESSION` (`session is not active`, no `data`). Observer replies do
-  not include `plan_mode`.
+  not include `plan_mode`, and include `relay_assignment_senders` only when the
+  observer negotiated `relay_assignment_senders_v1`.
 - `account_list` without `account_list_idle_v1`: takes `session_id` and
   returns every named subscription
   account with `account`, `label`, optional `detail`, `current`, `default`, and
@@ -5179,8 +5412,14 @@ error code and message. Provider status and origin remain internal.
   `reset_local` carry the next check time instead; clients must not present
   them as a reset then. `reset_known` and `detail` are additive: older clients
   still receive both reset strings and can ignore the new fields.
-- `set_settings`: takes `model` from that catalog and `approval_mode` (`ask`,
-  `allow`, or `deny`). Both persist atomically in session metadata and apply to
+- `set_settings`: takes either `{session_id, model, approval_mode}` (`model`
+  from that catalog and `approval_mode` of `ask`, `allow`, or `deny`), or —
+  when `relay_assignment_senders_v1` is negotiated — a standalone
+  `{session_id, relay_assignment_senders}` full-set replacement, never both in
+  one request. Negotiation gates the settings fields, event fields, and slash
+  projections of the exact set; the persisted policy governs inbox provenance
+  consistently for every client. For `{model, approval_mode}`, both persist atomically in
+  session metadata and apply to
   future completions. Explicit approval tool rules retain precedence. Invalid
   choices return `-32602`. Cross-provider choices rebuild the completion and
   compaction backends while retaining the session, history, usage, and approval
@@ -5189,11 +5428,40 @@ error code and message. Provider status and origin remain internal.
   return `-32000` with a login message. Account lock timeouts return `-32008`
   with `data.code = "account_lock_timeout"` and `data.retryable = true`. Failed
   swaps retain the previous settings.
-  The response contains the applied settings. A successful change by the owner
-  or a joined participant emits the same live `session_settings_changed` event
-  to the owner and session subscribers, including all joined participants. Its
-  `data` contains `model` and `approval_mode` (`ask`, `allow`, or `deny`).
-  A `slash_run` of `/model <name>` that changes the model emits the same event.
+  For standalone `{session_id, relay_assignment_senders}`, only the idle owning
+  controller of an attached top-level project session may replace the full set
+  (0..64 unique valid `<slug>/<project_id>/<name>` addresses, case-preserving,
+  stored and returned in ascending exact-string order; duplicates, invalid
+  addresses, child or non-project sessions, and mixed requests return `-32602`
+  without writing; joined participants remain limited to `approval_mode`, and
+  observers remain read-only). On a home below storage epoch 21, `hello` does
+  not advertise `relay_assignment_senders_v1`, every relay message projects as
+  `information`, legacy `relay_authority` metadata is preserved losslessly, and
+  setter attempts return `-32602` with the normal storage-upgrade notice. Legacy
+  `relay_authority: "trusted_assignment"` is never converted and grants no
+  trust; on an epoch-21 home, the first successful metadata publication (such
+  as the first writable open/resume or a setter write) emits the one-time revocation warning
+  (`legacy relay assignment trust for session <id> was revoked; set exact
+  senders with /relay-authority set <address>...`) before atomically deleting
+  the legacy scalar, and scalar absence marks completion (if publication fails
+  after warning, the scalar remains so a retry can warn again rather than
+  silently revoking trust). Setters that trigger this migration also return the
+  warning in `warning` on the result and `session_settings_changed` event for
+  negotiated clients. Epoch 21 is a shared format boundary rolled out together
+  with `mcp_memory_exclusion` (ZETA-562) in one combined train; once a home
+  advances to epoch 21, an epoch-20 binary refuses it and rollback requires
+  restoring a whole-home pre-epoch-21 backup (discarding post-advance state
+  from either feature, with no in-place decrement or partial rollback).
+  The response contains the applied settings for that connection. A successful
+  change by the owner or a joined participant emits the same live
+  `session_settings_changed` event to the owner and session subscribers,
+  including all joined participants. Its `data` contains `model` and
+  `approval_mode` (`ask`, `allow`, or `deny`), plus `relay_assignment_senders`
+  (and optional `warning` on legacy migration) only for connections that
+  negotiated `relay_assignment_senders_v1`; unnegotiated connections keep the
+  prior `{model, approval_mode}` event shape.
+  A `slash_run` of `/model <name>` or `/relay-authority set|clear` that changes
+  settings emits the same event.
   When enforcement is on, the owner must omit `approval_mode` to change only
   the model. Supplying `approval_mode` returns
   `-32602`; the home policy remains in force.
@@ -5275,15 +5543,20 @@ implementation for the frontend client. Two RPCs cover the surface.
   - `output`: `text` is the composed notice to render as a quiet receipt. For
     `/status`, this is the same operational view as the TUI, including configured
     hooks, recent cache-hit history, and model-attributed estimated cost. The
-    shared view omits terminal-only navigation key hints.
-  - `/relay-authority` shows the attached session's relay authority.
-    `/relay-authority on` authorizes all enrolled relay agents to assign work to
-    that top-level project session, with no sender allowlist or wake-rate limit.
-    `/relay-authority off` returns relay messages to information-only handling.
-    Both setters require an idle session and persist across restart. They do
-    not join or leave the relay. Relay imports still use the existing neutral
-    inbox notification turn in either mode. Tool approvals and other policy
-    limits are unchanged.
+    shared view omits terminal-only navigation key hints. Only clients that
+    negotiate `relay_assignment_senders_v1` see exact senders in this view.
+  - With `relay_assignment_senders_v1`, `/relay-authority` shows the attached session's exact trusted relay
+    assignment senders (`relay assignment senders: none` or canonical
+    comma-separated addresses). `/relay-authority set <address>...` atomically
+    replaces the complete sender set (0..64 unique valid
+    `<slug>/<project_id>/<name>` addresses, case-preserving, canonicalized in
+    ascending order) for that top-level project session.
+    `/relay-authority clear` atomically writes the empty set. Legacy `on` and
+    `off` arguments are rejected with `usage: /relay-authority [set <address>...|clear]`.
+    Set and clear require an idle top-level project session on an epoch-21 home
+    and persist across restart. They do not join or leave the relay. Relay
+    imports still use the existing neutral inbox notification turn. Tool
+    approvals and other policy limits are unchanged.
   - `model_input`: without `model_input_ids`, `text` is the resolved prompt
     to send as normal text. With `model_input_ids`, the server instead returns
     an opaque `input_id` and the typed `display_text`; the resolved text and
@@ -5327,7 +5600,7 @@ The shared slash registry has this order and surface availability:
 | `name` | no | name the current session for the picker |
 | `project` | yes | show or initialize the current project |
 | `inbox` | yes | list this project's inbox or send a message: `/inbox send [--in-reply-to <attention-id>] <project> <kind> <title> -- <body>` |
-| `relay-authority` | yes | authorize or revoke relay requests for this session (on or off) |
+| `relay-authority` | yes | show, set, or clear trusted relay assignment senders: `/relay-authority [set <address>...|clear]` |
 | `memory` | yes | show, retry, or undo automatic memory updates |
 | `repair-transcript` | yes | repair one corrupt transcript: `/repair-transcript <session> confirm` |
 | `theme` | no | list themes or switch the active theme |
@@ -5423,7 +5696,7 @@ negotiate a feature sees the behavior from before the feature existed.
 | `send_images_delivery_id` | none | none | with `delivery_id`, lets `send_images` accept durable idempotency IDs; matching echoes and history rows use `user_message_delivery_id` |
 | `list_sessions_paging` | none | none | `list_sessions` accepts `offset` and `limit` and always returns `next_offset` |
 | `memory_updated` | none | none | automatic reconciliation emits `memory_updated` with a short `message` |
-| `live_config_changed` | none | none | live skill and agent-profile reloads emit `config_changed` |
+| `live_config_changed` | none | none | live skill, agent-profile, and home-instruction reloads emit `config_changed` |
 | `ping` | none | none | the `ping` request exists and appears in `capabilities.requests` |
 | `assistant_reset` | none | none | enables post-stream provider retry and the `assistant_reset` event, which removes failed attempt output before replacement deltas |
 | `model_input_ids` | none | none | `slash_run` stores generated model input server-side and returns a single-use `input_id` accepted by `send` |
@@ -5442,7 +5715,7 @@ negotiate a feature sees the behavior from before the feature existed.
 | `session_history_backward` | none | none | enables newest-first `session_history` paging with `before`, `next_before`, and `history_validator` |
 | `session_host_commands` | none | none | allows controllers to bind validated session-scoped host commands on `new_session` and `resume` |
 | `session_mcp_bindings` | none | none | allows controllers to bind transient headers for trusted global MCP servers on `new_session` and `resume` |
-| `session_history_fidelity` | none | none | preserves bounded tool arguments and structured results in live tool events and `session_history`; with `delivery_id`, adds dropped-steer `delivery_status` events; adds terminal steer history rows and tool-result image metadata stubs |
+| `session_history_fidelity` | none | none | preserves bounded tool arguments and structured results in live tool events and `session_history`; with `delivery_id`, adds dropped-steer `delivery_status` events; adds terminal steer history rows, tool-result image metadata stubs, bounded `memory_exclusion` summaries for MCP memory-excluded spans, and live `visible_response: true` receipts when a successful MCP result delivered the visible response |
 | `session_replay_seq` | none | `session_history_backward`, `session_history_fidelity`, `user_message_event` | enables the atomic `session_history_and_subscribe` join; its result includes `replay.stream_id` and `replay.history_seq`, visible live events include `stream_id` and `seq`, an ended stream gets one `replay_stream_ended` event, and its implied features let a replay client receive the live `user_message` echo its history already includes |
 | `child_run_history` | none | none | enables read-only paging of a selected child run's backward transcript history |
 | `child_run_events` | `child_run_history`, `child_runs`, `session_replay_seq` | none | enables the atomic newest-page and live child lifecycle join |
@@ -5473,11 +5746,13 @@ negotiate a feature sees the behavior from before the feature existed.
 | `home_settings_v1` | none | none | enables the [home settings](#home-settings-home_settings_v1-feature) resource family |
 | `agent_run_catalog_v1` | none | none | enables the [agent run catalog](#agent-run-catalog-agent_run_catalog_v1-feature) resource family |
 | `child_run_control_v1` | none | none | enables the [child run control](#child-run-control-child_run_control_v1-feature) resource family |
+| `idempotent_child_run_spawn_v1` | `child_run_control_v1` | none | `child_run_spawn` accepts optional `worktree {name, base, branch?}` (mutually exclusive with `cwd`) and optional `operation_id` (1-128 UTF-8 bytes) for durable idempotent spawn and worktree recovery; returns `duplicate` and `worktree {path, branch, base, base_sha}` (needs storage epoch 21) |
 | `mcp_management_v1` | none | none | enables the [MCP management](#mcp-management-mcp_management_v1-feature) resource family |
 | `mcp_auth_complete_v1` | `mcp_management_v1` | none | enables `mcp_auth_complete` and `mcp_auth_start` `remote:true`, which returns the provider URL in the start reply; see [remote MCP authorization](#remote-mcp-authorization-mcp_auth_complete_v1-feature) |
 | `account_list_idle_v1` | none | none | enables controller-only idle `account_list` and named `login_start`; adds public failed-account identity to live auth errors for controllers and observers |
 | `library_read_v1` | none | none | enables the [skills and agent profiles](#skills-and-agent-profiles-library_read_v1-feature) resource family |
 | `library_write_v1` | none | none | enables the [skill and agent profile writes](#skill-and-agent-profile-writes-library_write_v1-feature) resource family |
+| `home_instruction_v1` | `live_config_changed` | none | enables the [home instructions](#home-instructions-home_instruction_v1-feature) resource family and `config_changed` `changes.home_instruction` |
 | `session_history_read_v1` | none | none | enables the [session history read](#session-history-read-session_history_read_v1-feature) resource family |
 | `project_writes_v1` | none | none | enables the [project writes](#project-writes-project_writes_v1-feature) resource family |
 | `project_init_v1` | none | none | enables the [project init](#project-init-project_init_v1-feature) resource family |
@@ -5487,6 +5762,8 @@ negotiate a feature sees the behavior from before the feature existed.
 | `telemetry_content_v1` | `telemetry_read_v1` | none | enables the read-only `telemetry_operation_evidence` method (the stored request, output, native activity, effect, and ACP child series of one operation, with capture state and loss) and the `telemetry_content` method (bounded, verified slices of their redacted canonical content) |
 | `multi_controller` | none | none | enables up to sixteen controllers, sessionless ones included, with exclusive ownership of attached and parked sessions, connection-local parking, and exact-id reclaim of independent per-session reconnect grace; see [`multi_controller`](#multi_controller) for limits and refusals |
 | `session_in_scope` | none | none | `list_sessions` rows and `state_sessions` items add `in_scope` (`true`, `false`, or `null` when unknown): whether the [session visibility](#session-visibility) rule lets this connection read the session; rows are never hidden |
+| `relay_assignment_senders_v1` | none | none | `session_settings` and `session_settings_changed` add `relay_assignment_senders` and `set_settings` accepts standalone `relay_assignment_senders` full replacement (needs an advanced storage epoch) |
+| `refuse_secrets_v1` | none | none | `skill_write`, `agent_profile_write`, and `home_instruction_write` accept optional `refuse_secrets: true` to refuse secret-looking documents with `-32602` `secret_detected` before any file mutation |
 <!-- /generated:features -->
 
 These features are available on protocol 1.1 and 1.2. `content_read` row handles are stateless locators. They remain valid across reconnect, reattach, and restart while the row exists, but clients must treat them as opaque and session-scoped. A 1.2 client that sends

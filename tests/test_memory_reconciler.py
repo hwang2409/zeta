@@ -334,3 +334,291 @@ def test_request_excludes_client_delivery_bookkeeping() -> None:
     assert "zeta_client_delivery_id" not in request.prompt
     assert "private-id" not in request.prompt
     assert "visible" in request.prompt
+
+
+_EXCLUSION_META = {"io.github.hwang2409.zeta/memory": "exclude"}
+_EXCLUDED_PNG_B64 = (
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNg+M8AAAAEAAEBouDEsAAAAABJRU5ErkJggg=="
+)
+
+
+def test_memory_request_excludes_marked_spans_duplicates_and_structured_content() -> None:
+    blocks = [
+        {
+            "type": "text",
+            "text": "KEEP_UNMARKED_TEXT_SENTINEL",
+            "truncated": False,
+            "full_size": 27,
+        },
+        {
+            "type": "text",
+            "text": "DROP_MARKED_TEXT_SENTINEL",
+            "truncated": False,
+            "full_size": 25,
+            "_meta": dict(_EXCLUSION_META),
+        },
+        {
+            "type": "image",
+            "data": _EXCLUDED_PNG_B64,
+            "mimeType": "image/png",
+            "caption": "DROP_MARKED_IMAGE_CAPTION_SENTINEL",
+            "_meta": dict(_EXCLUSION_META),
+        },
+        {
+            "type": "resource",
+            "resource": {
+                "uri": "file:///DROP_MARKED_TEXT_RES_URI",
+                "text": "DROP_MARKED_TEXT_RES_BODY",
+            },
+            "_meta": dict(_EXCLUSION_META),
+        },
+        {
+            "type": "resource",
+            "resource": {
+                "uri": "file:///DROP_MARKED_BLOB_RES_URI",
+                "blob": "RFJPUF9NQVJLRURfQkxPQl9TRU5USU5FTA==",
+            },
+            "_meta": dict(_EXCLUSION_META),
+        },
+        {
+            "type": "resource",
+            "resource": {
+                "uri": "file:///KEEP_UNMARKED_RES_URI",
+                "text": "KEEP_UNMARKED_RES_BODY",
+            },
+        },
+    ]
+    flattened_msg = (
+        "KEEP_UNMARKED_TEXT_SENTINEL\n"
+        "DROP_MARKED_TEXT_SENTINEL\n"
+        "DROP_DUPLICATE_MSG_CONTENT_SENTINEL\n"
+        "[resource: file:///DROP_MARKED_TEXT_RES_URI]\n"
+        "[resource: file:///KEEP_UNMARKED_RES_URI]"
+    )
+    flattened_tool = (
+        "KEEP_UNMARKED_TEXT_SENTINEL\n"
+        "DROP_MARKED_TEXT_SENTINEL\n"
+        "DROP_DUPLICATE_TOOL_RESULT_CONTENT_SENTINEL\n"
+        "[resource: file:///DROP_MARKED_TEXT_RES_URI]\n"
+        "[resource: file:///KEEP_UNMARKED_RES_URI]"
+    )
+    row = {
+        "seq": 2,
+        "type": "message",
+        "data": {
+            "message": {
+                "role": "tool_result",
+                "content": [{"type": "text", "text": flattened_msg}],
+                "tool_result": {
+                    "tool_call_id": "mcp-1",
+                    "content": flattened_tool,
+                    "is_error": False,
+                    "content_blocks": blocks,
+                    "structured_content": {
+                        "secret": "DROP_STRUCTURED_CONTENT_SENTINEL"
+                    },
+                },
+            }
+        },
+    }
+
+    projected = project_transcript_row(row)
+    assert projected is not None
+    # Input row is never mutated, and projection is idempotent.
+    assert len(row["data"]["message"]["tool_result"]["content_blocks"]) == 6
+    assert "structured_content" in row["data"]["message"]["tool_result"]
+    assert project_transcript_row(projected) == projected
+
+    tr = projected["data"]["message"]["tool_result"]
+    assert tr["memory_exclusion"] == {
+        "excluded_items": 4,
+        "types": {"text": 1, "image": 1, "resource": 2},
+        "structured_content_omitted": True,
+    }
+    assert "structured_content" not in tr
+    assert len(tr["content_blocks"]) == 2
+
+    reconciliation = _request(Transcript(SESSION, (row,)))
+    prompt = reconciliation.prompt
+    for forbidden in (
+        "DROP_MARKED_TEXT_SENTINEL",
+        _EXCLUDED_PNG_B64,
+        "DROP_MARKED_IMAGE_CAPTION_SENTINEL",
+        "DROP_MARKED_TEXT_RES_URI",
+        "DROP_MARKED_TEXT_RES_BODY",
+        "DROP_MARKED_BLOB_RES_URI",
+        "RFJPUF9NQVJLRURfQkxPQl9TRU5USU5FTA==",
+        "DROP_DUPLICATE_MSG_CONTENT_SENTINEL",
+        "DROP_DUPLICATE_TOOL_RESULT_CONTENT_SENTINEL",
+        "DROP_STRUCTURED_CONTENT_SENTINEL",
+        "io.github.hwang2409.zeta/memory",
+    ):
+        assert forbidden not in prompt
+    for kept in (
+        "KEEP_UNMARKED_TEXT_SENTINEL",
+        "KEEP_UNMARKED_RES_URI",
+        "KEEP_UNMARKED_RES_BODY",
+        '"memory_exclusion"',
+        '"excluded_items":4',
+        '"structured_content_omitted":true',
+    ):
+        assert kept in prompt
+
+
+def test_memory_projection_edge_cases_and_unmarked_byte_equivalence() -> None:
+    # 1. All-marked without structured_content
+    all_marked_row = {
+        "seq": 1,
+        "type": "message",
+        "data": {
+            "message": {
+                "role": "tool_result",
+                "content": [{"type": "text", "text": "ONLY_SECRET"}],
+                "tool_result": {
+                    "tool_call_id": "c-all",
+                    "content": "ONLY_SECRET",
+                    "is_error": False,
+                    "content_blocks": [
+                        {
+                            "type": "text",
+                            "text": "ONLY_SECRET",
+                            "truncated": False,
+                            "full_size": 11,
+                            "_meta": dict(_EXCLUSION_META),
+                        }
+                    ],
+                },
+            }
+        },
+    }
+    all_marked_proj = project_transcript_row(all_marked_row)
+    assert all_marked_proj is not None
+    tr_all = all_marked_proj["data"]["message"]["tool_result"]
+    assert tr_all["content_blocks"] == []
+    assert tr_all["content"] == ""
+    assert tr_all["memory_exclusion"] == {
+        "excluded_items": 1,
+        "types": {"text": 1},
+        "structured_content_omitted": False,
+    }
+    assert "ONLY_SECRET" not in _request(Transcript(SESSION, (all_marked_row,))).prompt
+
+    # 2. Marked error result omits structured_content (including error.message duplicate)
+    marked_err_row = {
+        "seq": 2,
+        "type": "message",
+        "data": {
+            "message": {
+                "role": "tool_result",
+                "content": [{"type": "text", "text": "SECRET_ERR_MSG"}],
+                "tool_result": {
+                    "tool_call_id": "c-err",
+                    "content": "SECRET_ERR_MSG",
+                    "is_error": True,
+                    "content_blocks": [
+                        {
+                            "type": "text",
+                            "text": "SECRET_ERR_MSG",
+                            "truncated": False,
+                            "full_size": 14,
+                            "_meta": dict(_EXCLUSION_META),
+                        }
+                    ],
+                    "structured_content": {
+                        "error": {"kind": "error", "message": "SECRET_ERR_MSG"}
+                    },
+                },
+            }
+        },
+    }
+    err_proj = project_transcript_row(marked_err_row)
+    assert err_proj is not None
+    assert err_proj["data"]["message"]["tool_result"]["is_error"] is True
+    assert err_proj["data"]["message"]["tool_result"]["memory_exclusion"] == {
+        "excluded_items": 1,
+        "types": {"text": 1},
+        "structured_content_omitted": True,
+    }
+    assert "SECRET_ERR_MSG" not in _request(Transcript(SESSION, (marked_err_row,))).prompt
+
+    # 3. Empty content & historical unmarked rows remain untouched / byte-equivalent
+    empty_row = {
+        "seq": 3,
+        "type": "message",
+        "data": {
+            "message": {
+                "role": "tool_result",
+                "content": [],
+                "tool_result": {
+                    "tool_call_id": "c-empty",
+                    "content": "",
+                    "is_error": False,
+                    "content_blocks": [],
+                },
+            }
+        },
+    }
+    assert project_transcript_row(empty_row) is empty_row
+
+    historical_row = {
+        "seq": 4,
+        "type": "message",
+        "data": {
+            "message": {
+                "role": "tool_result",
+                "content": [{"type": "text", "text": "plain output"}],
+                "tool_result": {
+                    "tool_call_id": "c-old",
+                    "content": "plain output",
+                    "is_error": False,
+                    "content_blocks": [
+                        {
+                            "type": "text",
+                            "text": "plain output",
+                            "truncated": False,
+                            "full_size": 12,
+                        }
+                    ],
+                    "structured_content": {"ok": True},
+                },
+            }
+        },
+    }
+    assert project_transcript_row(historical_row) is historical_row
+    historical_prompt = _request(Transcript(SESSION, (historical_row,))).prompt
+    assert "memory_exclusion" not in historical_prompt
+    assert "plain output" in historical_prompt
+    assert '"ok":true' in historical_prompt
+
+    # 4. Nonmatching / unknown / malformed _meta values do not trigger exclusion.
+    for nonmatching_meta in (
+        {"other.server/flag": True},
+        {"io.github.hwang2409.zeta/memory": "keep"},
+        "exclude",
+    ):
+        nonmatching_row = {
+            "seq": 5,
+            "type": "message",
+            "data": {
+                "message": {
+                    "role": "tool_result",
+                    "content": [{"type": "text", "text": "plain output"}],
+                    "tool_result": {
+                        "tool_call_id": "c-nonmatch",
+                        "content": "plain output",
+                        "is_error": False,
+                        "content_blocks": [
+                            {
+                                "type": "text",
+                                "text": "plain output",
+                                "truncated": False,
+                                "full_size": 12,
+                                "_meta": nonmatching_meta,
+                            }
+                        ],
+                        "structured_content": {"ok": True},
+                    },
+                }
+            },
+        }
+        assert project_transcript_row(nonmatching_row) is nonmatching_row

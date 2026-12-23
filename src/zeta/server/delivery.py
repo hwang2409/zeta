@@ -7,8 +7,8 @@ import hashlib
 import json
 import logging
 import secrets
-from collections.abc import Callable, Coroutine, Mapping
-from contextlib import nullcontext
+from collections.abc import AsyncIterator, Callable, Coroutine, Mapping
+from contextlib import asynccontextmanager, nullcontext
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any
@@ -120,6 +120,23 @@ class DeliveryRequests:
     ) -> dict[str, object]:
         async with self._turn_guard:
             return await work(params, features)
+
+    @asynccontextmanager
+    async def idle_state_change(
+        self,
+        *,
+        busy_error: Callable[[], ProtocolError],
+    ) -> AsyncIterator[None]:
+        """Serialize one idle state change against send, steer, chained turns, and wakes."""
+        control = self._control
+        async with self._turn_guard:
+            with control.hold_wake_start():
+                if control.state_change_busy() or (
+                    control._turn_handoff_task is not None
+                    and not control._turn_handoff_task.done()
+                ):
+                    raise busy_error()
+                yield
 
     async def _send(
         self, params: dict[str, Any], features: frozenset[str]

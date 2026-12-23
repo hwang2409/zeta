@@ -26,6 +26,7 @@ from ..storage_format import (
     StorageFeature,
     feature_enabled,
     mapping_mutations,
+    reject_unknown_keys,
 )
 from .agent_progress import (
     live_agent_lifecycle,
@@ -98,6 +99,45 @@ def _validate_provider_switch(lifecycle: dict[str, Any]) -> None:
         raise ValueError("invalid provider switch")
 
 
+def _validate_worktree_text(
+    value: object, field: str, max_bytes: int, *, require_trimmed: bool = False
+) -> None:
+    if type(value) is not str or not value or "\x00" in value:
+        raise ValueError(f"invalid child worktree {field}")
+    if require_trimmed and (not value.strip() or value != value.strip()):
+        raise ValueError(f"invalid child worktree {field}")
+    try:
+        size = len(value.encode("utf-8"))
+    except UnicodeError:
+        raise ValueError(f"invalid child worktree {field}") from None
+    if size > max_bytes:
+        raise ValueError(f"invalid child worktree {field}")
+
+
+def _validate_worktree(lifecycle: dict[str, Any]) -> None:
+    if "worktree" not in lifecycle:
+        return
+    worktree = lifecycle["worktree"]
+    if type(worktree) is not dict:
+        raise ValueError("invalid child worktree")
+    reject_unknown_keys(worktree, "agent_lifecycle.worktree")
+    _validate_worktree_text(worktree.get("name"), "name", 255)
+    _validate_worktree_text(worktree.get("path"), "path", 4096)
+    _validate_worktree_text(worktree.get("branch"), "branch", 1024)
+    if "base" in worktree:
+        _validate_worktree_text(worktree["base"], "base", 1024, require_trimmed=True)
+    if "base_sha" in worktree:
+        sha = worktree["base_sha"]
+        if (
+            type(sha) is not str
+            or len(sha) not in (40, 64)
+            or any(ch not in "0123456789abcdef" for ch in sha)
+        ):
+            raise ValueError("invalid child worktree base_sha")
+    if "state" in worktree:
+        _validate_worktree_text(worktree["state"], "state", 512)
+
+
 def _clear_terminal_suspension(lifecycle: dict[str, Any], replacement_step: str | None) -> None:
     if replacement_step is not None and lifecycle.get("suspension_reason") == "provider_unavailable":
         lifecycle["current_step"] = replacement_step
@@ -159,6 +199,7 @@ def _validate_status_lifecycle(value: object) -> dict[str, Any]:
         datetime.fromisoformat(suspended_at)
     _validate_provider_retry(lifecycle)
     _validate_provider_switch(lifecycle)
+    _validate_worktree(lifecycle)
     blocked = lifecycle.get("recovery_blocked")
     if "recovery_blocked" in lifecycle and (state != "suspended" or type(blocked) is not str or not 0 < len(blocked) <= 160):
         raise ValueError("invalid child recovery reason")
@@ -846,6 +887,16 @@ class AgentStateMixin:
         )
         identity = {"model": model, **({"harness": harness} if harness is not None else {})}
         resolve_recorded_child_model(identity)
+        stored_worktree: dict[str, str] | None = None
+        if worktree is not None:
+            stored_worktree = dict(worktree)
+            if not feature_enabled(
+                self._storage_lease.observed_epoch,
+                StorageFeature.IDEMPOTENT_CHILD_RUN_SPAWN,
+            ):
+                stored_worktree.pop("base", None)
+                stored_worktree.pop("base_sha", None)
+            _validate_worktree({"worktree": stored_worktree})
         with self._append_lock():
             self._load()
             self._load_session_state()
@@ -872,7 +923,7 @@ class AgentStateMixin:
                     else {}
                 ),
                 **({"provider_switch": provider_switch} if provider_switch is not None else {}),
-                **({"worktree": dict(worktree)} if worktree is not None else {}),
+                **({"worktree": stored_worktree} if stored_worktree is not None else {}),
             }
             self._write_agent_lifecycle()
 

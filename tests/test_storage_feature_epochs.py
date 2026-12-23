@@ -190,8 +190,8 @@ async def test_main_epoch_16_advances_all_final_shapes_to_17(tmp_path):
 
     predecessor, port = 16, 17
     # main's tool timing took port + 1; the telemetry port (port + 2) owns SESSION_INCARNATION only;
-    # Attention message replies took port + 3. Epoch 21 is reserved for serve;
-    # mesh authority remains at 22; verified attention uses development epoch 23.
+    # Attention replies took port + 3; the serve train shares port + 4.
+    # Mesh authority remains at 22; verified attention uses development epoch 23.
     assert storage_format.writer_epoch() == 23
     feature = storage_format.StorageFeature
     shipped = {
@@ -209,10 +209,14 @@ async def test_main_epoch_16_advances_all_final_shapes_to_17(tmp_path):
         feature.IDEMPOTENT_NEW_SESSION,
         feature.SESSION_TREE_BUDGET_WINDOWS,
     }
-    assert {key: epoch for key, epoch in storage_format.FEATURE_EPOCHS.items() if epoch > port} == {
+    post_port = {key: epoch for key, epoch in storage_format.FEATURE_EPOCHS.items() if epoch > port}
+    assert post_port == {
         feature.TOOL_TIMING: port + 1,
         feature.SESSION_INCARNATION: port + 2,
         feature.ATTENTION_MESSAGE_REPLY: port + 3,
+        feature.RELAY_ASSIGNMENT_SENDERS: port + 4,
+        feature.MCP_MEMORY_EXCLUSION: port + 4,
+        feature.IDEMPOTENT_CHILD_RUN_SPAWN: port + 4,
         feature.MESH_AUTHORITY: 22,
         feature.VERIFIED_ATTENTION_REPLY: 23,
     }
@@ -310,3 +314,305 @@ asyncio.run(run(Path(sys.argv[1])))
                 created.close()
     finally:
         manager._storage_lease.close()
+
+
+@pytest.mark.asyncio
+async def test_epoch20_preserves_inert_legacy_relay_authority_and_disables_sender_feature(tmp_path, caplog):
+    from tests.support.fake_backend import FakeBackend
+    from tests.support.server_client import open_serve_tcp, request
+    from tests.test_relay_inbox import _message
+    from zeta.core.session import SessionManager
+    from zeta.project_inbox import ProjectInbox
+    from zeta.server import ZetaServer
+
+    feature = storage_format.StorageFeature.RELAY_ASSIGNMENT_SENDERS
+    assert storage_format.FEATURE_EPOCHS[feature] == 21
+    advance(tmp_path, expected_epoch=0, target_epoch=20)
+
+    def seed():
+        registry = ProjectRegistry(tmp_path / "projects")
+        manager = SessionManager(tmp_path)
+        try:
+            project = registry.create_project("test", "epoch 20", tmp_path).project_id
+            opened = manager.create(provider="codex", model="offline", cwd=tmp_path, project_id=project)
+            path = opened.store.session_dir / "meta.json"
+            sid = opened.metadata.session_id
+            opened.store.close()
+            path.write_text(json.dumps(json.loads(path.read_text()) | {"relay_authority": "trusted_assignment"}))
+            return project, sid, path
+        finally:
+            manager._storage_lease.close()
+            registry._storage_lease.close()
+
+    project, sid, path = await asyncio.to_thread(seed)
+    server = ZetaServer(home=tmp_path, cwd=tmp_path, port=0, provider="codex", auto_memory=False,
+                        backend_factory=lambda *_: (FakeBackend([]), "offline"))
+    try:
+        await server.start()
+        reader, writer = await open_serve_tcp(server)
+        try:
+            async def rpc(method, params):
+                return (await request(reader, writer, method, method, params))[-1]
+
+            hello = await rpc("hello", {"protocol_version": "1.2", "features": [
+                "resume_attach", "relay_assignment_senders_v1",
+            ]})
+            assert "relay_assignment_senders_v1" not in hello["result"]["capabilities"]["features"]
+            params = {"session_id": sid}
+            session = (await rpc("resume", params))["result"]["session"]
+            assert session["relay_authority"] == "information" and "relay_assignment_senders" not in session
+            assert "relay_assignment_senders" not in (await rpc("session_settings", params))["result"]
+            update = await rpc("set_settings", params | {"relay_assignment_senders": ["remote/p/A"]})
+            assert update["error"]["code"] == -32602
+            assert storage_format.storage_upgrade(20).notice() in update["error"]["message"]
+            loop = server.controllers.attached().runtime.loop
+            assert await loop.slash_relay_authority("set remote/p/A") == storage_format.storage_upgrade(20).notice()
+            assert "result" in await rpc("rename_session", params | {"name": "preserve legacy"})
+            inbox = ProjectInbox(server.manager.project_registry, sessions_root=tmp_path / "sessions")
+            message = _message(project, project) | {"to_session_id": sid}
+            await asyncio.to_thread(inbox.publish_relay_information, message, recipient_project=project, recipient_session=sid)
+            [record] = (await asyncio.to_thread(inbox.list, project, session_id=sid))["new"]
+            assert record["authority"] == "information"
+        finally:
+            writer.close()
+            await writer.wait_closed()
+    finally:
+        await server.close()
+    raw = json.loads(path.read_text())
+    assert raw["relay_authority"] == "trusted_assignment" and "relay_assignment_senders" not in raw
+    assert not any("legacy relay assignment trust" in message for message in caplog.messages)
+
+
+def test_epoch20_writer_refuses_relay_assignment_sender_epoch(tmp_path):
+    advance(tmp_path, expected_epoch=0, target_epoch=20)
+    advance(tmp_path, expected_epoch=20, target_epoch=21)
+    with (
+        pytest.raises(StorageFormatError, match="stored format 21 is newer than writer capability 20"),
+        open_writer(tmp_path, capability=20),
+    ):
+        pytest.fail("epoch-20 writer opened an epoch-21 home")
+
+
+def test_mcp_memory_exclusion_is_fixed_at_shared_epoch_21() -> None:
+    path = Path(__file__).resolve().parents[1] / "src" / "zeta" / "storage_format.py"
+    tree = ast.parse(path.read_text(), filename=str(path))
+    feature_epochs = next(
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.AnnAssign)
+        and isinstance(node.target, ast.Name)
+        and node.target.id == "FEATURE_EPOCHS"
+    )
+    assert isinstance(feature_epochs.value, ast.Dict)
+    literal_epochs = {
+        ast.unparse(key): value.value
+        for key, value in zip(feature_epochs.value.keys, feature_epochs.value.values)
+        if isinstance(value, ast.Constant) and type(value.value) is int
+    }
+    assert literal_epochs["StorageFeature.RELAY_ASSIGNMENT_SENDERS"] == 21
+    assert literal_epochs["StorageFeature.MCP_MEMORY_EXCLUSION"] == 21
+    assert literal_epochs["StorageFeature.IDEMPOTENT_CHILD_RUN_SPAWN"] == 21
+    assert storage_format.FEATURE_EPOCHS[storage_format.StorageFeature.RELAY_ASSIGNMENT_SENDERS] == 21
+    assert storage_format.FEATURE_EPOCHS[storage_format.StorageFeature.MCP_MEMORY_EXCLUSION] == 21
+    assert storage_format.FEATURE_EPOCHS[storage_format.StorageFeature.IDEMPOTENT_CHILD_RUN_SPAWN] == 21
+    assert storage_format.writer_epoch() >= 21
+    assert not storage_format.feature_enabled(20, storage_format.StorageFeature.RELAY_ASSIGNMENT_SENDERS)
+    assert storage_format.feature_enabled(21, storage_format.StorageFeature.RELAY_ASSIGNMENT_SENDERS)
+    assert not storage_format.feature_enabled(20, storage_format.StorageFeature.MCP_MEMORY_EXCLUSION)
+    assert storage_format.feature_enabled(21, storage_format.StorageFeature.MCP_MEMORY_EXCLUSION)
+    assert not storage_format.feature_enabled(20, storage_format.StorageFeature.IDEMPOTENT_CHILD_RUN_SPAWN)
+    assert storage_format.feature_enabled(21, storage_format.StorageFeature.IDEMPOTENT_CHILD_RUN_SPAWN)
+
+
+def test_idempotent_child_run_spawn_fixed_at_shared_epoch_21() -> None:
+    path = Path(__file__).resolve().parents[1] / "src" / "zeta" / "storage_format.py"
+    tree = ast.parse(path.read_text(), filename=str(path))
+    feature_epochs = next(
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.AnnAssign)
+        and isinstance(node.target, ast.Name)
+        and node.target.id == "FEATURE_EPOCHS"
+    )
+    assert isinstance(feature_epochs.value, ast.Dict)
+    literal_epochs = {
+        ast.unparse(key): value.value
+        for key, value in zip(feature_epochs.value.keys, feature_epochs.value.values)
+        if isinstance(value, ast.Constant) and type(value.value) is int
+    }
+    feature = storage_format.StorageFeature.IDEMPOTENT_CHILD_RUN_SPAWN
+    assert literal_epochs["StorageFeature.IDEMPOTENT_CHILD_RUN_SPAWN"] == 21
+    assert storage_format.FEATURE_EPOCHS[feature] == 21
+    assert storage_format.writer_epoch() >= 21
+    assert not storage_format.feature_enabled(20, feature)
+    assert storage_format.feature_enabled(21, feature)
+    upgrade = storage_format.storage_upgrade(20)
+    assert upgrade is not None
+    assert upgrade.target_epoch == storage_format.writer_epoch()
+    assert {
+        storage_format.StorageFeature.RELAY_ASSIGNMENT_SENDERS,
+        storage_format.StorageFeature.MCP_MEMORY_EXCLUSION,
+        feature,
+        storage_format.StorageFeature.MESH_AUTHORITY,
+        storage_format.StorageFeature.VERIFIED_ATTENTION_REPLY,
+    } == set(upgrade.features)
+
+
+def test_epoch21_combined_home_persists_both_features_and_epoch20_reader_and_writer_refuse(tmp_path: Path) -> None:
+    from zeta.core.child_spawn_operation import (
+        ChildSpawnOperation,
+        ChildSpawnOperationIdentity,
+        ParentGeneration,
+        RepositoryIdentity,
+        WorktreeReservation,
+        WorktreeTarget,
+    )
+    from zeta.core.session import SessionManager
+    from zeta.core.store import ConversationStore
+    from zeta.protocol.types import Message, MessageRole, TextContent, ToolResult
+
+    advance(tmp_path, expected_epoch=0, target_epoch=20)
+    advance(tmp_path, expected_epoch=20, target_epoch=21)
+    registry = ProjectRegistry(tmp_path / "projects")
+    manager = SessionManager(tmp_path)
+    meta = {"io.github.hwang2409.zeta/memory": "exclude"}
+    base_sha = "a" * 40
+    worktree_target = WorktreeTarget(
+        repository=RepositoryIdentity(
+            root=str(tmp_path / "repo"),
+            common_dir=str(tmp_path / "repo" / ".git"),
+            device=7,
+            inode=42,
+        ),
+        worktree=WorktreeReservation(
+            name="combo-wt",
+            path=str(tmp_path / "repo" / ".worktrees" / "combo-wt"),
+            branch="feat/combo-wt",
+            base="origin/main",
+            base_sha=base_sha,
+        ),
+    )
+    op_identity = ChildSpawnOperationIdentity.from_wire(
+        "combo-op-1",
+        {
+            "session_id": "combo",
+            "agent_type": "general",
+            "task": "combo task",
+            "worktree": {"name": "combo-wt", "base": "origin/main", "branch": "feat/combo-wt"},
+        },
+    )
+    try:
+        project = registry.create_project("combo", "epoch 21 combo", tmp_path).project_id
+        opened = manager.create(provider="codex", model="offline", cwd=tmp_path, project_id=project)
+        try:
+            sender = f"remote/{project}/peer"
+            assert manager.set_relay_assignment_senders(opened.metadata, [sender]) is None
+            opened.store.append_message(
+                Message(
+                    MessageRole.TOOL_RESULT,
+                    [TextContent("marked")],
+                    tool_result=ToolResult(
+                        "call-combo",
+                        "marked",
+                        content_blocks=[
+                            {
+                                "type": "text",
+                                "text": "marked",
+                                "truncated": False,
+                                "full_size": 6,
+                                "_meta": dict(meta),
+                            }
+                        ],
+                    ),
+                )
+            )
+            generation = ParentGeneration.from_store(opened.store)
+            assert generation.observed_storage_epoch == 21
+            with ChildSpawnOperation.acquire(generation, op_identity.operation_digest) as op:
+                admitted, created = op.admit_or_read(op_identity)
+                assert created is True
+                assert admitted.state == "admitted"
+                op.transition(
+                    "admitted",
+                    "reserved",
+                    child_index=1,
+                    run_id=f"{opened.metadata.session_id}:1",
+                    target=worktree_target,
+                )
+                op.transition("reserved", "worktree_ready")
+                op.transition("worktree_ready", "complete")
+            agents_dir = opened.store.session_dir / "agents"
+            (agents_dir / "1").mkdir(parents=True, exist_ok=True)
+            child_store = ConversationStore(
+                agents_dir,
+                session_id="1",
+                cwd=worktree_target.worktree.path,
+                _storage_lease=opened.store._storage_lease,
+            )
+            try:
+                child_store.record_agent_lifecycle_start(
+                    handle=f"{opened.metadata.session_id}:1",
+                    started_at="2026-12-22T00:00:00+00:00",
+                    depth=1,
+                    agent_type="general",
+                    description="combo worktree child",
+                    cwd=worktree_target.worktree.path,
+                    model="offline",
+                    worktree={
+                        "name": worktree_target.worktree.name,
+                        "path": worktree_target.worktree.path,
+                        "branch": worktree_target.worktree.branch,
+                        "base": worktree_target.worktree.base,
+                        "base_sha": worktree_target.worktree.base_sha,
+                    },
+                )
+            finally:
+                child_store.close()
+            sid = opened.metadata.session_id
+        finally:
+            opened.store.close()
+        reloaded = manager.open(sid)
+        try:
+            assert reloaded.metadata.relay_assignment_senders == (sender,)
+            messages = [
+                Message.from_dict(reloaded.store.entry(ref).data["message"])
+                for ref in reloaded.store.branch_refs()
+            ]
+            assert len(messages) == 1
+            assert messages[0].tool_result is not None
+            assert messages[0].tool_result.content_blocks is not None
+            assert messages[0].tool_result.content_blocks[0]["_meta"] == meta
+            reloaded_gen = ParentGeneration.from_store(reloaded.store)
+            with ChildSpawnOperation.acquire(reloaded_gen, op_identity.operation_digest) as op:
+                replayed, created = op.admit_or_read(op_identity)
+                assert created is False
+                assert replayed.state == "complete"
+                assert replayed.worktree == worktree_target.worktree
+            reloaded_child = ConversationStore(
+                reloaded.store.session_dir / "agents",
+                session_id="1",
+                cwd=worktree_target.worktree.path,
+                _storage_lease=reloaded.store._storage_lease,
+            )
+            try:
+                lifecycle = reloaded_child.agent_lifecycle()
+                assert lifecycle is not None
+                assert lifecycle["worktree"] == {
+                    "name": worktree_target.worktree.name,
+                    "path": worktree_target.worktree.path,
+                    "branch": worktree_target.worktree.branch,
+                    "base": worktree_target.worktree.base,
+                    "base_sha": worktree_target.worktree.base_sha,
+                }
+            finally:
+                reloaded_child.close()
+        finally:
+            reloaded.store.close()
+    finally:
+        manager._storage_lease.close()
+        registry._storage_lease.close()
+
+    with pytest.raises(StorageFormatError, match="stored format 21 is newer than writer capability 20"):
+        storage_format.verify(tmp_path, capability=20)
+    with pytest.raises(StorageFormatError, match="stored format 21 is newer than writer capability 20"):
+        open_writer(tmp_path, capability=20)

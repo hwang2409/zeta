@@ -6777,7 +6777,6 @@ async def test_settings_apply_to_active_session_and_resume(tmp_path):
             "model": "gpt-5.6-luna",
             "approval_mode": "ask",
             "plan_mode": False,
-            "relay_authority": "information",
         }
         for model, mode in (("invalid", "ask"), ("gpt-5.6-luna", "invalid")):
             assert (await rpc("set_settings", model=model, approval_mode=mode))[
@@ -6828,7 +6827,6 @@ async def test_settings_apply_to_active_session_and_resume(tmp_path):
         assert (await rpc("session_settings"))["result"] == {
             **settings,
             "plan_mode": False,
-            "relay_authority": "information",
         }
         assert not (tmp_path / "settings.json").exists()
     finally:
