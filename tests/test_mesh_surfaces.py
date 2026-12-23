@@ -28,6 +28,7 @@ from zeta.runtime.loop import AgentLoop
 from zeta.server import ZetaServer
 from zeta.skills import SkillCatalog
 from zeta.tui.app import TUIApp
+from zeta.tui.slash_handlers.status_card import status_card_lines
 
 pytestmark = pytest.mark.platform
 pytest_plugins = ("tests.support.socket_fixtures",)
@@ -131,6 +132,8 @@ async def test_negotiated_serve_signing_and_signed_cas(tmp_path):
         assert (status["receiving"], status["signing"]) == ("ready", "unhealthy")
         slash = (await call("slash_run", {"text": "/mesh status", "session_id": session_id}))["result"]
         assert "receiving=ready signing=unhealthy" in slash["text"]
+        commands = (await call("slash_list", {"session_id": session_id}))["result"]["commands"]
+        assert "mesh" in {command["name"] for command in commands}
         policy = sign("policy", trust.successor(), trust.operator)
         assert (await call("mesh_activate_policy", {"policy": policy, "expected_state_revision": 1}))["error"]["data"]["reason"] == "state_revision_conflict"
         updated = (await call("mesh_activate_policy", {"policy": policy, "expected_state_revision": status["state_revision"]}))["result"]
@@ -155,7 +158,10 @@ async def test_mesh_wire_is_opt_in_and_epoch_gated(tmp_path, epoch):
         reader, writer = await asyncio.wait_for(asyncio.open_unix_connection(str(server.socket_path)), hang_guard(10))
         hello = (await request(reader, writer, 1, "hello", {"protocol_version": "1.1", "features": [FEATURE] if epoch < 22 else []}))[-1]
         assert FEATURE not in hello["result"]["capabilities"]["features"]
-        assert "result" in (await request(reader, writer, "new", "new_session", {"provider": "codex"}))[-1]
+        created = (await request(reader, writer, "new", "new_session", {"provider": "codex"}))[-1]["result"]
+        session = {"session_id": created["session"]["session_id"]}
+        commands = (await request(reader, writer, "list", "slash_list", session))[-1]["result"]["commands"]
+        assert "mesh" not in {command["name"] for command in commands}
         assert "mesh_authority" not in (await request(reader, writer, 2, "status"))[-1]["result"]
         assert "error" in (await request(reader, writer, 3, "mesh_inspect"))[-1]
     finally:
@@ -241,7 +247,11 @@ async def test_mismatch_event_and_tui_render_only_aggregate(tmp_path, monkeypatc
                      console=Console(file=output, force_terminal=False, width=200))
         async with owned_app(app):
             app._handle_slash_output(await app._slash_commands.dispatch_async(app, "/mesh status"))
-            assert f"mesh authority effect mismatch: count=1 digest={aggregate['digest']}" in output.getvalue()
-            assert "mesh-private-canary" not in output.getvalue()
+            expected = f"mesh authority effect mismatch: count=1 digest={aggregate['digest']}"
+            assert expected in output.getvalue()
+            projection = await asyncio.to_thread(app.slash_status)
+            card = "\n".join("".join(text for _, text in row) for row in status_card_lines(projection))
+            assert expected in card
+            assert "mesh-private-canary" not in output.getvalue() + card
     finally:
         await close_serve(server, writer)

@@ -15,7 +15,6 @@ from prompt_toolkit.application import get_app, run_in_terminal
 from prompt_toolkit.document import Document
 from prompt_toolkit.enums import EditingMode
 from prompt_toolkit.styles import DynamicStyle, Style
-from rich.cells import cell_len
 from rich.console import Console, RenderableType
 from rich.padding import Padding
 from rich.text import Text
@@ -35,7 +34,6 @@ from ..core.session import SessionMetadata, env_home
 from ..core.slash import (
     SlashStatus,
     UsageTracker,
-    _format_status,
     build_slash_status,
     create_slash_registry,
 )
@@ -46,7 +44,7 @@ from ..runtime.loop.persistence import DraftPersistence
 from ..submission.pipeline import SubmissionPipeline
 from ..telemetry import Telemetry
 from ..tools._shared.user_discovery import ExternalToolDiscovery
-from . import overlay, render, theme
+from . import render, theme
 from .agent_card import (
     AgentNavigation,
     AgentRunCommandMixin,
@@ -54,7 +52,6 @@ from .agent_card import (
 )
 from .bootstrap import build_backend
 from .cards.mcp_manager import MCPManager
-from .cards.shared import wrap_by_cells
 from .checkpoints import CheckpointTranscriptMixin, session_replay_provider
 from .composer import (
     ComposerAttachmentMixin,
@@ -67,7 +64,6 @@ from .composer import (
     parse_submission,
 )
 from .fork_session import ForkRuntimeMixin, OwnedApproval, own_approvals
-from .hyperlinks import link_wrapped
 from .layout import (
     CONTENT_MARGIN,
     content_width,
@@ -91,6 +87,7 @@ from .slash_handlers.fork_view import ForkViewMixin
 from .slash_handlers.mcp_manager import MCPManagerMixin
 from .slash_handlers.model_picker import ModelPicker
 from .slash_handlers.remote import RemoteViewMixin
+from .slash_handlers.status_card import status_card_lines
 from .slash_handlers.tasks_panel import BackgroundTasksMixin
 from .theme import RICH_THEME
 from .todo import TodoWidget
@@ -105,49 +102,10 @@ from .transcript.pending_answer import UNSTORED_ANSWER, PendingAnswer
 from .transcript.root_history_source import RootTUIHistorySource, owning_entry_id
 from .user import displayed_user_text
 
-
-def _wrap_status_line(line: str, width: int) -> list[overlay.FragmentLine]:
-    body = overlay.value("")[0]
-    if cell_len(line) <= width:
-        return link_wrapped(line, [line], body)
-    label, separator, value = line.partition(": ")
-    prefix = f"{label}{separator}" if separator else line[: -len(line.lstrip())]
-    if cell_len(prefix) >= width:
-        return link_wrapped(line, wrap_by_cells(line, width), body)
-    source = value if separator else line.lstrip()
-    wrapped = link_wrapped(
-        source, wrap_by_cells(source, width - cell_len(prefix)), body
-    )
-    return [
-        [overlay.value(prefix if index == 0 else " " * len(prefix)), *fragments]
-        for index, fragments in enumerate(wrapped)
-    ]
-
-
 # Bare commands that open a picker; the other panel commands only show information.
 _PICKER_COMMANDS = frozenset({"/model", "/accounts", "/remote"})
 _STATUS_NOTICE_SECONDS = 5.0
 
-
-def _status_card_lines(
-    status: SlashStatus | None, width: int | None = None, *, process: str | None = None,
-) -> list[overlay.FragmentLine]:
-    # None: the card is open while its status is built.
-    formatted = ["loading…"] if status is None else _format_status(status).splitlines()
-    if process is not None:
-        formatted.insert(0, process)
-    body = (
-        [[overlay.value(line)] for line in formatted]
-        if width is None
-        else [row for line in formatted for row in _wrap_status_line(line, width)]
-    )
-    return [
-        overlay.title("Status"),
-        overlay.rule(),
-        *body,
-        overlay.rule(),
-        overlay.hint("↑/↓ or j/k scroll · pgup/pgdn page · home/end jump · esc close"),
-    ]
 
 def _prompt_style_with_background(
     foreground: str, background: str, *, background_first: bool = False
@@ -1309,8 +1267,8 @@ class TUIApp(
         self._status_values = status
         process = self._proxy_status_text()
         self._status_card.set_lines(
-            _status_card_lines(status, process=process),
-            line_factory=lambda width: _status_card_lines(status, width, process=process),
+            status_card_lines(status, process=process),
+            line_factory=lambda width: status_card_lines(status, width, process=process),
         )
         self._invalidate_prompt()
 
