@@ -472,6 +472,10 @@ def _wrap_os_probe(orig: object, operation: str, *, follow_default: bool) -> obj
             _check_tcc_path(path, follow_last=follow, operation=operation)
         return orig(path, *args, **kwargs)  # type: ignore[operator]
 
+    # The stdlib checks these sets by callable identity.
+    for supported in (os.supports_dir_fd, os.supports_fd, os.supports_follow_symlinks):
+        if orig in supported:
+            supported.add(guarded)
     return guarded
 
 

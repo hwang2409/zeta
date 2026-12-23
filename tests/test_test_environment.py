@@ -871,6 +871,31 @@ def test_fd_guard_tolerates_crashed_xdist_worker(tmp_path: Path) -> None:
 
 
 @pytest.mark.platform
+def test_tcc_guard_preserves_os_probe_capabilities(tmp_path: Path) -> None:
+    probe = """
+import os
+
+assert os.environ.get('ZETA_TEST_TCC_GUARD') == '1'
+for name in ('stat', 'lstat', 'access', 'readlink'):
+    guarded = getattr(os, name)
+    for capability in ('supports_dir_fd', 'supports_fd', 'supports_follow_symlinks'):
+        supported = getattr(os, capability)
+        assert (guarded in supported) == (guarded.__wrapped__ in supported), (
+            f'wrapping os.{name} changed os.{capability} membership'
+        )
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", probe],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=hang_guard(30),
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.platform
 def test_tcc_guard_blocks_protected_roots_without_touching_os(tmp_path: Path) -> None:
     """Pure-Python TCC guard aborts reads, metadata probes, symlinks, and subprocess path args.
 
