@@ -48,7 +48,7 @@ async def attest(client, request_id, params, controller):
 
     runtime = controller.runtime
     if runtime.opened is None:
-        raise ProtocolError(ErrorDescriptor.NO_ACTIVE_SESSION, "no active session")
+        raise ProtocolError(ErrorDescriptor.MESH_AUTHORITY_REFUSED, "mesh authority refused", {"reason": "no_active_session"})
     session_id = runtime.session_id
     signer: AuthoritySigner | None = client.server.authority_signer
     delivery = signer.current_delivery(client) if signer is not None and signer.session_id == session_id else None

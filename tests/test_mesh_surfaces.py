@@ -99,11 +99,13 @@ async def test_negotiated_mesh_attest_without_active_session(tmp_path):
         assert FEATURE in hello["result"]["capabilities"]["features"]
 
         reply = (await request(reader, writer, "attest", "mesh_attest", INPUT))[-1]
-        assert reply == {
-            "jsonrpc": "2.0",
-            "id": "attest",
-            "error": {"code": -32003, "message": "no active session"},
-        }
+        error = reply["error"]
+        data = error.get("data", {})
+        assert (error["code"], data.get("reason")) == (-32005, "no_active_session")
+        assert data == {"code": "mesh_authority_refused", "reason": "no_active_session"}
+        assert set(reply) == {"jsonrpc", "id", "error"}
+        assert reply["jsonrpc"] == "2.0"
+        assert reply["id"] == "attest"
     finally:
         await close_serve(server, writer)
 
