@@ -1,0 +1,243 @@
+"""Single asynchronous status owner per leased top-level session."""
+
+from __future__ import annotations
+
+import asyncio
+import os
+from datetime import UTC, datetime
+from importlib.metadata import entry_points
+from threading import Event
+
+from ..attention_records import AttentionRecord, AttentionStore
+from ..authority import wire as w
+from ..core.child_runs import read_child_run_metadata
+from ..core.session_execution import session_owner
+from ..core.session_files import SessionError
+from ..core.thread_call import run_must_complete_thread_call
+from ..relay.address import valid_address
+from ..relay.bridge import RelayNotEnrolled
+from ..relay.client import RelayError, RelayProtocolError, RelayTransportError
+from .producer import MeshStatus
+from .receiver import EVENT_CHANGED, MeshStatusReceiver, subscribe
+
+
+def _configured(home, epoch, fd):
+    # Only names and public identifiers are accepted. A trusted installed
+    # adapter signs externally; there is no key path or key-loading fallback.
+    name = os.getenv("ZETA_MESH_STATUS_SIGNER")
+    device = os.getenv("ZETA_MESH_STATUS_DEVICE")
+    certificate = os.getenv("ZETA_MESH_STATUS_CERTIFICATE")
+    recipient = os.getenv("ZETA_MESH_STATUS_RECIPIENT")
+    signer = None
+    if name and device and certificate:
+        try:
+            w.oid(name)
+            w.device(device)
+            w.digest(certificate)
+            matches = entry_points(group="zeta.mesh_status_signers", name=name)
+            if len(matches) == 1:
+                signer = matches[0].load()()
+        except Exception:  # noqa: BLE001 - an external adapter may fail during loading
+            signer = None
+    return MeshStatus(home, epoch, fd, device_id=device, certificate_id=certificate, signer=signer), (
+        recipient if recipient is not None and valid_address(recipient) else None
+    )
+
+
+def _child_counts(directory, fd, session):
+    unavailable = dict.fromkeys(("running", "blocked", "failed"))
+    counts = dict.fromkeys(unavailable, 0)
+    try:
+        for _, lifecycle, _ in read_child_run_metadata(fd, directory, session):
+            if lifecycle is None:
+                return unavailable
+            state = lifecycle["state"]
+            if state in ("running", "starting", "finishing"):
+                counts["running"] += 1
+            elif state in ("waiting", "suspended"):
+                counts["blocked"] += 1
+            elif state == "failed":
+                counts["failed"] += 1
+    except (OSError, ValueError, SessionError):
+        return unavailable
+    return counts
+
+
+def _attention(directory, epoch):
+    unavailable = {"action_required_total": None, "info_total": None, "items": [], "truncated": False}
+    selected = []
+    try:
+        rows = AttentionStore(directory, writer_epoch=epoch).list()
+        if any(not isinstance(r, AttentionRecord) for r in rows):
+            return unavailable
+        rows = [r for r in rows if r.status == "open"]
+        action = sum(r.requires_action for r in rows)
+        for r in rows:
+            stamp = datetime.fromisoformat(r.created_at)
+            if stamp.tzinfo is None:
+                stamp = stamp.replace(tzinfo=UTC)
+            selected.append({"attention_id": r.id, "kind": r.kind, "created_at": w.ts(stamp), "title": None})
+        selected.sort(key=lambda r: (r["created_at"], r["attention_id"]))
+        return {"action_required_total": action, "info_total": len(rows) - action,
+                       "items": selected[:32], "truncated": len(selected) > 32}
+    except (OSError, ValueError, OverflowError):
+        return unavailable
+
+
+def _disk_facts(directory, fd, epoch, session):
+    return session_owner(fd), _attention(directory, epoch), _child_counts(directory, fd, session)
+
+
+class StatusOwner:
+    def __init__(self, loop, home, epoch, metadata, *, tui=False, heartbeat=60.0, jitter=lambda: 0.0):
+        self.loop, self.home, self.epoch, self.metadata = loop, home, epoch, metadata
+        self.heartbeat, self.jitter = heartbeat, jitter
+        self.receiver = MeshStatusReceiver(home, epoch)
+        self.task = None
+        self.tui = tui
+        self.unsubscribe = None
+        self.producer = None
+        self.recipient = None
+        self._wake = asyncio.Event()
+        self._serial = asyncio.Lock()
+        self._last_result = None
+
+    async def start(self):
+        if self.task is None:
+            if self.tui:
+                from ..protocol.types import StreamEvent, StreamEventType
+
+                event_loop = asyncio.get_running_loop()
+
+                def receive(event, data):
+                    if event != EVENT_CHANGED or data["session_id"] == self.loop.store.session_id:
+                        event_loop.call_soon_threadsafe(
+                            self.loop._publish_background_event, StreamEvent(StreamEventType(event), data=data))
+
+                self.unsubscribe = subscribe(self.home, receive)
+            await self._reconcile()
+            self.producer, self.recipient = await asyncio.to_thread(
+                _configured, self.home, self.epoch, self.loop.store.directory_fd)
+            self.task = asyncio.create_task(self._run())
+
+    def changed(self, terminal=None):
+        if terminal is not None:
+            self._last_result = {"state": terminal, "public_text": {"code": "turn_" + terminal, "args": {}}}
+        self._wake.set()
+
+    async def _facts(self):
+        loop = self.loop
+        store = loop.store
+        budget = loop.session_tree_budget_snapshot
+        relay = loop.relay_status() or {}
+        state = ("approval" if store.pending_approval_page_now(limit=1).items else "running") if loop._turn_active else (
+            "failed" if self._last_result and self._last_result["state"] == "failed" else "idle")
+        health = "degraded" if getattr(loop, "project_context_health", None) or relay.get("state") in (
+            "degraded", "reconnecting", "revoked") else "healthy"
+        owner, attention, children = await asyncio.to_thread(
+            _disk_facts, store.session_dir, store.directory_fd, self.epoch, store.session_id)
+        launcher = owner[0] if owner else None
+        return {"session_id": store.session_id, "project_id": self.metadata.project_id,
+                "relay_address": relay.get("address"), "observed": {
+                    "runtime": {"state": state, "health": health if owner is not None else "unknown",
+                                "resident": launcher is not None, "launcher": launcher},
+                    "budgets": {"assignments": None, "tokens": budget.used.tokens if budget else None,
+                                "in_flight": budget.in_flight if budget else None},
+                    "attention": attention, "children": children,
+                    "last_result": self._last_result,
+                }}
+
+    async def _reconcile(self):
+        try:
+            await run_must_complete_thread_call(self.receiver.list_verified)
+        except (OSError, w.AuthorityRefusal):
+            pass
+
+    async def _commit(self, function, *args, facts):
+        cancelled = Event()
+        worker = asyncio.create_task(run_must_complete_thread_call(
+            lambda: function(*args, facts=facts, cancelled=cancelled.is_set)))
+        try:
+            return await asyncio.shield(worker)
+        except asyncio.CancelledError:
+            cancelled.set()
+            try:
+                await worker
+            except (w.AuthorityRefusal, OSError):
+                pass
+            raise
+
+    async def _send(self, signed):
+        producer = self.producer
+        session = self.loop.store.session_id
+        if not self.recipient or signed["tbs"]["relay_address"] is None:
+            result = "not_joined"
+        else:
+            try:
+                async with asyncio.timeout(5):
+                    await self.loop.relay_bridge.send_mesh_status(self.recipient, signed)
+                result = "sent"
+            except (OSError, RuntimeError, TimeoutError, RelayError, RelayProtocolError, RelayTransportError, RelayNotEnrolled):
+                result = "failed"
+        await run_must_complete_thread_call(lambda: producer.delivered(result, signed, session))
+
+    async def request(self, operation, params):
+        if self.producer is None:
+            w.require(operation == "get", "setup_required")
+            return {"state": "setup_required", "delivery": "not_joined", "status": None}
+        async with self._serial:
+            producer = self.producer
+            if operation == "get":
+                return await asyncio.to_thread(producer.get_local)
+            facts = await self._facts()
+            if operation == "publish":
+                declared = {k: params[k] for k in ("lanes", "blockers", "recent_merges")}
+                signed = await self._commit(producer.publish, declared, params["expected_revision"], facts=facts)
+            elif operation == "rotate":
+                signed = await self._commit(producer.rotate_controlled, params["expected_revision"], facts=facts)
+            else:
+                signed = await self._commit(producer.recover_without_control, params["expected_state"], facts=facts)
+            await self._send(signed)
+            return await asyncio.to_thread(producer.get_local)
+
+    async def _run(self):
+        first = True
+        while True:
+            reason = "heartbeat"
+            if not first:
+                try:
+                    async with asyncio.timeout(self.heartbeat + self.jitter()):
+                        await self._wake.wait()
+                    await asyncio.sleep(0.25)
+                    reason = "facts_changed"
+                except TimeoutError:
+                    pass
+            self._wake.clear()
+            await self._reconcile()
+            producer = self.producer
+            if producer.signer is None:
+                first = False
+                continue
+            async with self._serial:
+                try:
+                    facts = await self._facts()
+                    retry = await asyncio.to_thread(producer.retry, facts=facts)
+                    if retry is not None and (first or producer.delivery in ("failed", "pending")
+                                              or retry["tbs"]["rotation"] == {"kind": "no_control"}):
+                        await self._send(retry)
+                        continue
+                    signed = await self._commit(producer.refresh, reason, facts=facts)
+                    await self._send(signed)
+                except (w.AuthorityRefusal, OSError):
+                    pass
+                finally:
+                    first = False
+
+    async def close(self):
+        if self.unsubscribe is not None:
+            self.unsubscribe()
+            self.unsubscribe = None
+        if self.task is not None:
+            self.task.cancel()
+            await asyncio.gather(self.task, return_exceptions=True)
+            self.task = None

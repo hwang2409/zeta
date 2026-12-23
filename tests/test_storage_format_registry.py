@@ -651,7 +651,16 @@ def test_strict_production_validators_are_bound_to_registry(
         },
     }
     window_event["event_id"] = _window_event_id("root", "2026-12-17", "renewal", window_event)
+    from tests.test_mesh_status import sample
+    from zeta.authority import wire
+    from zeta.mesh_status import schema as status_schema
+    from zeta.mesh_status.receiver import decode_receivers
+    from zeta.mesh_status.store import empty_receivers
+
     cases = [
+        ShapeCase("zeta.mesh_status.v1", status_schema.decode, sample(), frozenset({"tbs", "signature"})),
+        ShapeCase("zeta.mesh_status_receivers.v1", lambda x: decode_receivers(wire.canonical(x)), empty_receivers(),
+             frozenset({"version", "state", "rebuild_started_at", "authority_digest", "heads"})),
         ShapeCase("acp_config", acp_root, {"agents": {}}, frozenset({"agents"})),
         ShapeCase(
             "acp_agent_config",
@@ -1886,4 +1895,4 @@ def test_epoch_21_combined_registry_shapes_require_single_epoch_bump() -> None:
     mesh_parent = {**same_epoch_predecessor, "writer_epoch": 23}
     combined = storage_format.registry_dump()
     compare_registry_dumps(mesh_parent, combined)
-    assert combined["writer_epoch"] == 25
+    assert combined["writer_epoch"] == 26

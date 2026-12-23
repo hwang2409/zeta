@@ -15,7 +15,7 @@ REMOTE_CLOCK_SKEW_SECONDS = 120
 _SKEW = timedelta(seconds=REMOTE_CLOCK_SKEW_SECONDS)
 MAX_INTEGER = 2**63 - 1
 DOMAINS = {kind: f"zeta.mesh.{kind}.v1\0".encode() for kind in (
-    "certificate", "policy", "recovery", "envelope", "target", "recovery.target",
+    "certificate", "policy", "recovery", "envelope", "status", "target", "recovery.target",
 )}
 _CAPS = {"certificate": 32 << 10, "policy": 1 << 20, "recovery": 8 << 10, "envelope": 8 << 10}
 

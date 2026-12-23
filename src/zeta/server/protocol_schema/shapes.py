@@ -362,6 +362,12 @@ _EVENT_FIELDS: dict[str, tuple[dict[str, object], dict[str, object]]] = {
     }),
     "notification_context_associated": ({"data": _ref("NotificationContextAssociation")}, {}),
     "notification_context_claimed": ({"data": _ref("NotificationContextClaim")}, {}),
+    "mesh_status_changed": ({"data": _object({"session_id": STRING, "status": OBJECT, "delivery": STRING})}, {}),
+    "mesh_status_verified": ({"data": OBJECT}, {}),
+    "mesh_status_invalidated": ({"data": _object({
+        "heads": {"type": "array", "maxItems": 256, "items": _object({"device_id": STRING, "orchestrator_id": STRING})},
+        "reason": _enum("authority_changed", "expired", "rotated", "superseded"), "authority_state_revision": INTEGER,
+    })}, {}),
     "mesh_authority_effect_mismatch": ({"data": _ref("MeshEffectMismatch")}, {}),
     "delivery_tool_policy_changed": ({"data": _ref("DeliveryToolPolicySummary")}, {}),
     "session_tree_budget_window_changed": ({"data": _ref("SessionTreeBudgetWindowEvent")}, {}),

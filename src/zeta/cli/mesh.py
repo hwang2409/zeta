@@ -15,6 +15,9 @@ def add_mesh_parser(commands):
     mesh = commands.add_parser("mesh", help="inspect or import offline mesh public authority")
     actions = mesh.add_subparsers(dest="mesh_action", required=True)
     actions.add_parser("inspect")
+    receivers = actions.add_parser("status-receivers")
+    rebuild = receivers.add_subparsers(dest="receiver_action", required=True).add_parser("rebuild")
+    rebuild.add_argument("--expected", choices=("missing", "corrupt"), required=True)
     bootstrap = actions.add_parser("bootstrap", help="pin a new verifier to externally verified roots")
     bootstrap.add_argument("--bundle", required=True, type=Path)
     bootstrap.add_argument("--operator-key-id", required=True, help="out-of-band operator key id")
@@ -39,6 +42,12 @@ def run_mesh(args, home: Path) -> int:
     try:
         if args.mesh_action == "inspect":
             result = asdict(policy.inspect())
+        elif args.mesh_action == "status-receivers":
+            from ..mesh_status.receiver import MeshStatusReceiver
+            from ..storage_format import offline_home
+
+            with offline_home(home) as (epoch, _):
+                result = {"state": MeshStatusReceiver(home, epoch).rebuild(args.expected)}
         elif args.mesh_action == "bootstrap":
             pins = TrustedRootPins(args.operator_key_id, args.recovery_key_id)
             with policy._offline_setup(pins) as auth:

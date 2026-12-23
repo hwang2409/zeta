@@ -198,6 +198,19 @@ def _terminalize(state: dict, row: dict, now: datetime, effect: dict | None) -> 
         _receipt(state, row).update(result="deny", reason="effect_not_started")
 
 
+@dataclass(frozen=True, slots=True)
+class StatusPermit:
+    head: s.SecurityHead
+    mesh_id: str
+    subject_public_key: str
+    certificate_bounds: tuple
+    policy_bounds: tuple
+    policy_id: str
+    policy_revision: int
+    policy_hash: str
+    assignments: int
+
+
 class AuthorityPolicy:
     """Own verification, locked policy/replay, and exactly one receipt per claim.
 
@@ -260,6 +273,39 @@ class AuthorityPolicy:
     def _offline_store(self, auth: OfflineSetupAuthorization) -> s.Transaction:
         w.require(auth is not None and self._authorization is auth and auth._store.fd >= 0, "offline_required")
         return auth._store
+
+    def status_permit(self, key_id, device_id, project_id, now, *, certificate_id, epoch) -> StatusPermit:
+        """Snapshot an exact standing device permit inside the caller's status fence."""
+        from ..mesh_status.store import held
+
+        w.require(held(self.home), "status_lock_order")
+        with s.locked(self.home, epoch) as store:
+            state = self._existing(store)
+            policy = self._active(state)
+            operator = s.active_root(state, "operator_root")
+            self._remote_root(operator, now)
+            self._remote_root(s.active_root(state, "recovery_root"), now)
+            cert = next((r for r in state["certificates"] if r["certificate_id"] == certificate_id), None)
+            w.require(cert is not None and cert["tbs"]["subject_key_id"] == key_id, "setup_required")
+            tbs = cert["tbs"]
+            w.require(cert["status"] == "active" and not s.matched_revocations(
+                cert, s.revocation_map(state["policy_head"]["revocations"])), "certificate_revoked")
+            w.require(tbs["kind"] == "device" and tbs["issuer_root_key_id"] == operator["key_id"]
+                      and "status.publish" in tbs["capability_ceiling"]
+                      and device_id in tbs["target_ceiling"]["device_ids"]
+                      and project_id in tbs["target_ceiling"]["project_ids"], "certificate_ceiling")
+            cb = s.root_bounds(tbs)
+            pb = w.interval(policy["issued_at"], policy["expires_at"])
+            w.valid_at(cb, now)
+            w.valid_at(pb, now)
+            target = {"device_id": device_id, "project_id": project_id}
+            env = {"principal": "device", "capability": "status.publish", "target": target}
+            result, reason = _decision(env, policy, AdmissionFacts())
+            w.require((result, reason) == ("permit", "policy_grant"), reason)
+            assignments = sum(row["state"] != "denied" and row["assignment_day"] == now.date().isoformat()
+                              for row in state["replay"])
+            return StatusPermit(s.security_head(state), operator["key_id"], tbs["subject_public_key"], cb, pb,
+                                policy["policy_id"], policy["revision"], state["policy_head"]["policy_digest"], assignments)
 
     def _now(self) -> datetime:
         value = self._clock()

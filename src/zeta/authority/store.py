@@ -109,18 +109,49 @@ def observe_mismatches(fd, identities):
                 sink(dict(body))
 
 
+def authority_held() -> bool:
+    return getattr(_LOCKS, "authority", False)
+
+
+@dataclass(frozen=True, slots=True)
+class SecurityHead:
+    state_revision: int
+    digest: str
+
+
+def security_head(state: dict | None) -> SecurityHead:
+    if state is None:
+        return SecurityHead(0, w.sha(w.canonical(None)))
+    roots = sorted((r["role"], r["key_id"]) for r in state["roots"] if r["status"] == "active")
+    certificates = sorted((r["certificate_id"], r["tbs"]["subject_key_id"], r["status"],
+                           r["tbs"]["not_before"], r["tbs"]["not_after"]) for r in state["certificates"])
+    payload = {"roots": roots, "policy_head": state["policy_head"], "certificates": certificates}
+    return SecurityHead(state["state_revision"], w.sha(w.canonical(payload)))
+
+
 @contextmanager
 def locked(home: Path, epoch: int, *, pinned_fd: int | None = None, nonblocking=False):
-    """Lock the private home directory inode; do not create a lock artifact."""
+    """Acquire the epoch-26 status fence before any authority transaction."""
+    from ..mesh_status.store import authority_fence, enabled, receiver_held
+
     w.require(feature_enabled(epoch, StorageFeature.MESH_AUTHORITY), "feature_disabled")
-    if pinned_fd is not None:
-        with _locked_fd(pinned_fd, epoch, nonblocking) as store:
+    w.require(not authority_held() and not receiver_held(), "authority_lock_order")
+    if pinned_fd is None:
+        directory = private_dir(home, create=False)
+        w.require(not isinstance(directory, Absent), "setup_required")
+        with directory, locked(home, epoch, pinned_fd=directory.fd, nonblocking=nonblocking) as store:
             yield store
         return
-    directory = private_dir(home, create=False)
-    w.require(not isinstance(directory, Absent), "setup_required")
-    with directory, _locked_fd(directory.fd, epoch, nonblocking) as store:
-        yield store
+    with authority_fence(home, epoch, pinned_fd=pinned_fd, nonblocking=nonblocking):
+        store = None
+        try:
+            with _locked_fd(pinned_fd, epoch, nonblocking) as store:
+                yield store
+        finally:
+            if enabled(epoch) and store is not None and store.changed_head is not None:
+                from ..mesh_status.receiver import reconcile_authority_commit
+
+                reconcile_authority_commit(home, *store.changed_head)
 
 
 @contextmanager
@@ -176,6 +207,8 @@ class Transaction:
     def __init__(self, fd: int, epoch: int):
         self.fd = fd
         self.epoch = epoch
+        self._head = None
+        self.changed_head = None
 
     @contextmanager
     def _mesh(self, create: bool):
@@ -218,6 +251,8 @@ class Transaction:
             validate(state, witnessed=witnessed, relay_join_errors=join_errors)
             if migrating and self.epoch < RELAY_EFFECT_EPOCH:
                 w.require(all(relay_id(row) is None for row in state["replay"]))
+            if feature_enabled(self.epoch, StorageFeature.MESH_STATUS_RECEIVERS):
+                self._head = security_head(state)
             return AuthorityState(state, join_errors or set())
         except (OSError, w.AuthorityRefusal, OverflowError, RecursionError, TypeError, KeyError):
             security_event()
@@ -227,6 +262,13 @@ class Transaction:
         state["state_revision"] += 1
         state["updated_at"] = now
         self._publish(state, witnessed=self.epoch >= RELAY_EFFECT_EPOCH)
+        if feature_enabled(self.epoch, StorageFeature.MESH_STATUS_RECEIVERS):
+            head = security_head(state)
+            if self._head is None or head.digest != self._head.digest:
+                self.changed_head = (head, w.timestamp(now))
+            elif self.changed_head is not None:
+                self.changed_head = (head, self.changed_head[1])
+            self._head = head
 
     def _publish(self, state, *, witnessed):
         validate(state, witnessed=witnessed)

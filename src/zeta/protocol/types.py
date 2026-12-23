@@ -1064,6 +1064,9 @@ def assistant_text(message: Message) -> str:
 
 
 class StreamEventType(StrEnum):
+    MESH_STATUS_CHANGED = "mesh_status_changed"
+    MESH_STATUS_VERIFIED = "mesh_status_verified"
+    MESH_STATUS_INVALIDATED = "mesh_status_invalidated"
     AGENT_START = "agent_start"
     TURN_START = "turn_start"
     COMPACTION_START = "compaction_start"

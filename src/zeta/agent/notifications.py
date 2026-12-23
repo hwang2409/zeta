@@ -303,6 +303,9 @@ class AgentNotificationMixin:
     ) -> AsyncIterator[StreamEvent]:
         self._notification_turn_scheduled = False
         self._turn_active = True
+        mesh = getattr(self, "mesh_status_owner", None)
+        if mesh is not None:
+            mesh.changed()
         turn_id = None
         telemetry = self.telemetry
         turn_span: SpanHandle | None = None
@@ -398,6 +401,9 @@ class AgentNotificationMixin:
                     self.store.retire_terminal_approval_executions()
                     self._viewed_delivery_binding = None
                     self._turn_active = False
+                    if mesh is not None:
+                        terminal = outcome if outcome in {"failed", "cancelled"} else "completed"
+                        mesh.changed(terminal)
                     self._delivering_prompt_id = None
                     flow = self.step_delivery
                     if flow is not None:

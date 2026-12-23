@@ -594,9 +594,28 @@ class RelayBridge:
 
         return feature_enabled(self._inbox.observed_epoch, StorageFeature.RELAY_INBOX_EFFECT)
 
+    async def send_mesh_status(self, recipient, signed):
+        from ..authority import wire as w
+        from ..mesh_status.receiver import message_id
+        from ..mesh_status.transport import TITLE
+
+        raw = w.canonical(signed)
+        address = signed["tbs"]["relay_address"]
+
+        async def deliver(join):
+            if join.address != address:
+                raise RelayError(422, "invalid_request")
+            return await self._client.send(join, message_id(raw), recipient, "info", TITLE, raw.decode("ascii"))
+
+        await self._request(deliver)
+
     def _publish(self, join: Join, message: Message) -> None:
         from ..authority import AuthorityRefusal
+        from ..mesh_status.transport import consume_status
         from .authority import receive
+
+        if consume_status(self._inbox, join, self._session_id, self._project_id, message):
+            return
 
         if not self._signed_receive_enabled():
             if message.authority_envelope is not None:

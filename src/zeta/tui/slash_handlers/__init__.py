@@ -189,7 +189,7 @@ class SlashHandlerMixin(TelemetryPanelMixin):
                 viewed_loop.project_context_health if viewed_loop is not None else None
             )
         telemetry = live_view(self.telemetry)
-        return capture_slash_status(
+        snapshot = capture_slash_status(
             self.loop,
             session_id=self.loop.store.session_id,
             provider=self.provider,
@@ -209,6 +209,28 @@ class SlashHandlerMixin(TelemetryPanelMixin):
             codex_proxy_configured=self._codex_proxy_configured,
             mesh_status=self.mesh_status_input(),
         )
+
+        owner = getattr(self.loop, "mesh_status_owner", None)
+        if owner is None:
+            return snapshot
+        from dataclasses import replace
+
+        from ...authority import AuthorityRefusal
+        from ...mesh_status.projection import local_label, local_view
+
+        producer = owner.producer
+        root = self.loop.store.session_id
+
+        def signed_mesh_status():
+            local = {"state": "setup_required", "delivery": "not_joined", "status": None}
+            if producer is not None:
+                try:
+                    local = producer.get_local()
+                except (OSError, AuthorityRefusal):
+                    local["state"] = "unavailable"
+            return local_label(local_view(local, viewed=viewed_path.name, owner=root))
+
+        return replace(snapshot, signed_mesh_status=signed_mesh_status)
 
     def _otel_status(self) -> str:
         # TUI-only text: the endpoint stays local and never reaches serve.

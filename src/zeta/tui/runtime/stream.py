@@ -157,6 +157,12 @@ class StreamEventMixin:
             if self._present_unstored_notification(event, blank_before=False):
                 self._invalidate_background_prompt()
             return
+        if event.type is StreamEventType.MESH_STATUS_CHANGED:
+            from dataclasses import replace
+
+            viewed = self._viewed_session_path().name
+            if viewed != event.data["session_id"]:
+                event = replace(event, data={**event.data, "scope": "parent"})
         if event.type in render.BACKGROUND_EVENTS_RENDERED_IMMEDIATELY:
             rendered = self._presenter.render_event(event)
             if rendered is not None:

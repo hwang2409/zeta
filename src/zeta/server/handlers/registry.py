@@ -34,7 +34,13 @@ from . import (
     settings,
     validation,
 )
-from .resources import interaction, mesh, notification_context, session_grants
+from .resources import (
+    interaction,
+    mesh,
+    mesh_status,
+    notification_context,
+    session_grants,
+)
 from .run_work import cancel_background_task, list_run_work
 from .state import (
     state_accounts,
@@ -101,6 +107,12 @@ RESOLVE: dict[MethodDescriptor | tuple[str, str], Resolve] = {
     _M.DENY: _F,
     _M.ABORT: _F,
     _M.STATUS: _V,
+    (mesh_status.FEATURE, "mesh_status_publish"): _O,
+    (mesh_status.FEATURE, "mesh_status_get"): _V,
+    (mesh_status.FEATURE, "mesh_status_rotate"): _O,
+    (mesh_status.FEATURE, "mesh_status_recover"): _O,
+    (mesh_status.FEATURE, "mesh_status_verified_list"): _N,
+    (mesh_status.FEATURE, "mesh_status_verified_get"): _N,
     (mesh.FEATURE, "mesh_inspect"): _N,
     (mesh.FEATURE, "mesh_attest"): _O,
     (mesh.FEATURE, "mesh_activate_policy"): _O,
@@ -347,6 +359,8 @@ async def status(client, request_id, params, controller):
         )
     if mesh.FEATURE in client.features:
         snapshot["mesh_authority"] = await mesh.status(client, snapshot["session"] or {})
+    if mesh_status.FEATURE in client.features:
+        snapshot["mesh_status"] = await mesh_status.status(runtime, snapshot["session"] or {})
     return await client.connections.read_status(client, snapshot, controller)
 
 
