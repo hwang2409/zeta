@@ -44,8 +44,13 @@ async def status(client, session: dict) -> dict:
 
 
 async def attest(client, request_id, params, controller):
+    from ...protocol import ErrorDescriptor, ProtocolError
+
+    runtime = controller.runtime
+    if runtime.opened is None:
+        raise ProtocolError(ErrorDescriptor.MESH_AUTHORITY_REFUSED, "mesh authority refused", {"reason": "no_active_session"})
+    session_id = runtime.session_id
     signer: AuthoritySigner | None = client.server.authority_signer
-    session_id = controller.runtime.session_id
     delivery = signer.current_delivery(client) if signer is not None and signer.session_id == session_id else None
 
     def job():
