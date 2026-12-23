@@ -105,6 +105,10 @@ class BudgetError(SessionError):
     """The root ledger could not be safely used."""
 
 
+class ResidentBudgetMissingError(BudgetError):
+    """Resident version-3 budget is absent or not resident-configured."""
+
+
 class BudgetEnableBusy(BudgetError):
     """The existing tree cannot safely begin accounting at zero."""
 
@@ -1461,6 +1465,22 @@ class SessionTreeBudget:
             lambda _, __, ledger: apply_finish_assignment(ledger, assignment_id, error_factory=BudgetError),
             BudgetUpdate,
         )
+
+    async def open_resident(self, execution: SessionExecutionLease) -> BudgetWindowSnapshot:
+        """Open and recover an existing exact version-3 resident budget without creating or upgrading."""
+        def _open(_epoch: int, _fd: int, ledger: _BudgetLedger | None) -> BudgetWindowSnapshot:
+            execution.assert_owned(self._incarnation)
+            if (
+                ledger is None or not isinstance(ledger, _WindowLedger) or ledger.version != 3
+                or ledger.limits != _RESIDENT_LIMIT_DICT or ledger.policy != RESIDENT_WINDOW_POLICY
+                or ledger.assignment_limit != RESIDENT_ASSIGNMENT_LIMIT
+            ):
+                raise ResidentBudgetMissingError("resident assignment budget is not configured")
+            snapshot = self._retire(ledger, self._foreign_incarnations(ledger))
+            assert isinstance(snapshot, BudgetWindowSnapshot)
+            return snapshot
+
+        return await run_must_complete_thread_call(lambda: self._transact(_open))
 
     async def resident_reconciliation(self) -> tuple[ResidentReconciliation, ...]:
         def read(_epoch: int, _fd: int, ledger: _BudgetLedger | None) -> tuple[ResidentReconciliation, ...]:
