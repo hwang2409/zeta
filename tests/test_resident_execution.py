@@ -1685,3 +1685,374 @@ async def test_concurrent_sender_replacement_never_widens_trust_and_budget_loss_
         assert ran_turns == 1  # zero model calls when budget lost!
     finally:
         await resident.close("done")
+
+
+@pytest.mark.asyncio
+async def test_constrained_context_commits_only_staged_receipt_assignments(
+    tmp_path: Path,
+) -> None:
+    from zeta.agent._delivery_notifications import _notification_message
+    from zeta.project_inbox_sent.notifications import NEUTRAL_INBOX_TEXT
+
+    clock = _MutableClock(_DAY_1)
+    home, _, session_id, project_id, relay_address = await _create_resident_fixture_async(
+        tmp_path
+    )
+    await asyncio.to_thread(_write_account, home)
+    wire = _RelayWire()
+    await _enroll_relay(home, wire)
+    sender_client, _ = await _join_sender(wire)
+
+    observed_states: list[dict[str, str]] = []
+    block_turn_id: str | None = None
+    blocked_entered = asyncio.Event()
+
+    async def handler(
+        step: int,
+        messages: Sequence[Message],
+        tool_schemas: Sequence[Any],
+        control: CompletionControl,
+    ) -> AsyncIterator[StreamEvent]:
+        del step, messages, tool_schemas
+        recs = await resident.budget.resident_reconciliation()
+        state_map = {row.assignment_id: row.state for row in recs}
+        observed_states.append(state_map)
+        lease = await control.session_tree_turn.admit_attempt()  # type: ignore[union-attr]
+        usage = {"input_tokens": 10, "output_tokens": 5}
+        try:
+            if block_turn_id is not None and state_map.get(block_turn_id) == "started":
+                blocked_entered.set()
+                await asyncio.Future()
+            yield StreamEvent(type=StreamEventType.MESSAGE_START)
+            yield StreamEvent(
+                type=StreamEventType.MESSAGE_END,
+                message=Message(MessageRole.ASSISTANT, [TextContent("handled subset")]),
+                data={"usage": usage, "stop_reason": "end_turn"},
+            )
+        finally:
+            await lease.settle(usage)
+
+    resident = await ResidentSession.open(
+        home,
+        session_id,
+        project_id,
+        backend_builder=_make_backend_builder(handler, []),
+        relay_transport=wire,
+        clock=clock,
+    )
+    try:
+        await await_or_fail(resident.wait_until_idle(), what="initial empty idle")
+
+        def _append_inbox_notification(aid: str) -> Any:
+            store = resident.loop.store
+            data = {
+                "origin": "notification",
+                "kind": "project_inbox",
+                "project_id": project_id,
+                "message_ids": [aid],
+                "message_senders": [
+                    {
+                        "message_id": aid,
+                        "sender": {"project": _SENDER_ADDRESS, "session": _SENDER_SESSION},
+                    }
+                ],
+                "description": "project inbox",
+                "status": "new",
+                "text": NEUTRAL_INBOX_TEXT,
+            }
+            with store._append_lock():
+                return store._snapshot_entry(store._append_row_unlocked("notification", data))
+
+        # Part A: 3 pending reserved assignments in active inbox notifications, budget fits only 1.
+        aid1, aid2, aid3 = _hex_id(801), _hex_id(802), _hex_id(803)
+        for idx, aid in enumerate((aid1, aid2, aid3), start=1):
+            await asyncio.to_thread(
+                _publish_relay_inbox_message,
+                home,
+                project_id,
+                session_id,
+                relay_address,
+                message_id=aid,
+                created_at=f"2027-07-01T12:00:0{idx}Z",
+            )
+        await resident.budget.admit_assignments([aid1, aid2, aid3])
+        entries = [_append_inbox_notification(aid) for aid in (aid1, aid2, aid3)]
+
+        assembler = resident.loop.context_assembler
+        one_tokens = assembler.estimate_messages((_notification_message([entries[0]], digest=True),))
+        two_tokens = assembler.estimate_messages(
+            (_notification_message(entries[:2], digest=True),)
+        )
+        assert one_tokens < two_tokens
+
+        constrained_budget = (one_tokens + two_tokens) // 2
+        assert one_tokens <= constrained_budget < two_tokens
+        assembler._request_budget.notification_budget = lambda _limit: constrained_budget  # type: ignore[method-assign]
+
+        resident.wake_inbox()
+        await await_or_fail(resident.wait_until_idle(), what="all 3 constrained turns completed")
+
+        assert observed_states == [
+            {aid1: "started", aid2: "reserved", aid3: "reserved"},
+            {aid2: "started", aid3: "reserved"},
+            {aid3: "started"},
+        ]
+        assert _sent_replies(wire.fake, _SENDER_ADDRESS) == []
+        assert resident.health().assignments["used"] == 3
+        assert resident.health().assignments["reconciling"] == 0
+        assert {aid1, aid2, aid3} <= resident.loop.store.delivery_fold.completed_inbox_message_ids
+
+        # Part B: Cancel Turn 1 while aid5 is unselected -> only aid4 gets outcome_unknown, aid5 runs cleanly.
+        observed_states.clear()
+        aid4, aid5 = _hex_id(804), _hex_id(805)
+        for idx, aid in enumerate((aid4, aid5), start=4):
+            await asyncio.to_thread(
+                _publish_relay_inbox_message,
+                home,
+                project_id,
+                session_id,
+                relay_address,
+                message_id=aid,
+                created_at=f"2027-07-01T12:00:0{idx}Z",
+            )
+        await resident.budget.admit_assignments([aid4, aid5])
+        for aid in (aid4, aid5):
+            _append_inbox_notification(aid)
+
+        block_turn_id = aid4
+        resident.wake_inbox()
+        await await_or_fail(blocked_entered.wait(), what="aid4 started under constrained budget")
+        assert observed_states == [{aid4: "started", aid5: "reserved"}]
+        assert resident._notification_task is not None
+        block_turn_id = None
+        resident._notification_task.cancel()
+        await await_or_fail(resident.wait_until_idle(), what="aid4 reconciled and aid5 completed")
+
+        assert observed_states == [
+            {aid4: "started", aid5: "reserved"},
+            {aid5: "started"},
+        ]
+        replies = _sent_replies(wire.fake, _SENDER_ADDRESS)
+        assert len(replies) == 1
+        assert replies[0]["id"] == resident_reply_id(aid4)
+        assert replies[0]["body"] == render_resident_reply_body("outcome_unknown", "2027-07-01")
+        assert aid5 in resident.loop.store.delivery_fold.completed_inbox_message_ids
+        assert aid4 not in resident.loop.store.delivery_fold.completed_inbox_message_ids
+        assert resident.health().assignments["reconciling"] == 0
+
+        # Part C: Zero notification budget defers cleanly without starting or sending outcome_unknown.
+        observed_states.clear()
+        constrained_budget = 0
+        aid6 = _hex_id(806)
+        await asyncio.to_thread(
+            _publish_relay_inbox_message,
+            home,
+            project_id,
+            session_id,
+            relay_address,
+            message_id=aid6,
+            created_at="2027-07-01T12:00:09Z",
+        )
+        resident.wake_inbox()
+        await await_or_fail(resident.wait_until_idle(), what="zero-budget deferral reached idle")
+
+        assert observed_states == []
+        assert len(_sent_replies(wire.fake, _SENDER_ADDRESS)) == 1  # still only aid4 from Part B
+        recs_after_defer = {
+            row.assignment_id: row.state
+            for row in await resident.budget.resident_reconciliation()
+        }
+        assert recs_after_defer == {aid6: "reserved"}
+    finally:
+        await resident.close("done")
+        await sender_client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_forced_interleaving_sender_replacement_after_publication_blocks_execution(
+    tmp_path: Path,
+) -> None:
+    clock = _MutableClock(_DAY_1)
+    sender_a = f"ctrl/{_SENDER_PROJECT}/alpha"
+    sender_b = f"ctrl/{_SENDER_PROJECT}/beta"
+    sender_c = f"ctrl/{_SENDER_PROJECT}/gamma"
+    home, _, session_id, project_id, relay_address = await _create_resident_fixture_async(
+        tmp_path, senders=(sender_a,)
+    )
+    await asyncio.to_thread(_write_account, home)
+    wire = _RelayWire()
+    await _enroll_relay(home, wire)
+
+    model_calls = 0
+    tool_calls = 0
+
+    async def handler(
+        step: int,
+        messages: Sequence[Message],
+        tool_schemas: Sequence[Any],
+        control: CompletionControl,
+    ) -> AsyncIterator[StreamEvent]:
+        nonlocal model_calls
+        del step, messages, tool_schemas
+        model_calls += 1
+        lease = await control.session_tree_turn.admit_attempt()  # type: ignore[union-attr]
+        usage = {"input_tokens": 10, "output_tokens": 5}
+        try:
+            yield StreamEvent(type=StreamEventType.MESSAGE_START)
+            yield StreamEvent(
+                type=StreamEventType.MESSAGE_END,
+                message=Message(MessageRole.ASSISTANT, [TextContent("authorized only")]),
+                data={"usage": usage, "stop_reason": "end_turn"},
+            )
+        finally:
+            await lease.settle(usage)
+
+    resident = await ResidentSession.open(
+        home,
+        session_id,
+        project_id,
+        backend_builder=_make_backend_builder(handler, []),
+        relay_transport=wire,
+        clock=clock,
+    )
+    try:
+        await await_or_fail(resident.wait_until_idle(), what="initial empty idle")
+
+        orig_execute = resident.loop.tool_registry.execute
+
+        async def spy_execute(*args: Any, **kwargs: Any) -> Any:
+            nonlocal tool_calls
+            tool_calls += 1
+            return await orig_execute(*args, **kwargs)
+
+        resident.loop.tool_registry.execute = spy_execute  # type: ignore[method-assign]
+
+        # Interleaving 1: pause immediately after notification publication, replace sender A -> B,
+        # release barrier, prove zero model/tool execution and zero reserved -> started transition.
+        published_after_a = asyncio.Event()
+        release_after_a = asyncio.Event()
+        orig_publish = resident._execution._publish_reserved_notification
+
+        async def paused_publish(aid: str, state: Any) -> None:
+            await orig_publish(aid, state)
+            if aid == aid_a:
+                published_after_a.set()
+                await release_after_a.wait()
+
+        resident._execution._publish_reserved_notification = paused_publish  # type: ignore[method-assign]
+
+        aid_a = _hex_id(901)
+        await asyncio.to_thread(
+            _publish_relay_inbox_message,
+            home,
+            project_id,
+            session_id,
+            relay_address,
+            message_id=aid_a,
+            sender_address=sender_a,
+            created_at="2027-07-01T12:00:01Z",
+        )
+        resident.wake_inbox()
+        await await_or_fail(published_after_a.wait(), what="aid_a notification published")
+
+        # Notification is durably published, assignment is still reserved before barrier.
+        assert any(
+            aid_a in entry.data.get("message_ids", ())
+            for entry in resident.loop.store.agent_notifications()
+        )
+        recs_before = {
+            row.assignment_id: row.state
+            for row in await resident.budget.resident_reconciliation()
+        }
+        assert recs_before == {aid_a: "reserved"}
+        assert model_calls == 0
+
+        # Replace authorized sender while paused after publication.
+        await resident.loop.set_relay_assignment_senders((sender_b,))
+        release_after_a.set()
+        await await_or_fail(
+            resident.wait_until_idle(), what="idle after post-publication sender replacement"
+        )
+
+        assert model_calls == 0
+        assert tool_calls == 0
+        assert resident.backend_owner.dispatch_count == 0
+        assert resident.loop.store.agent_notifications() == []
+        assert aid_a not in resident.loop.store.delivery_fold.completed_inbox_message_ids
+        recs_after_a = {
+            row.assignment_id: row.state
+            for row in await resident.budget.resident_reconciliation()
+        }
+        assert recs_after_a == {aid_a: "reserved"}
+        assert _sent_replies(wire.fake, sender_a) == []
+
+        # Interleaving 2: pause right before locked barrier commit (after staging and initial check),
+        # replace sender B -> C, release, prove locked metadata proof blocks reserved -> started.
+        resident._execution._publish_reserved_notification = orig_publish  # type: ignore[method-assign]
+        before_lock_b = asyncio.Event()
+        release_lock_b = asyncio.Event()
+        orig_commit = resident._execution._commit_started_with_authority_proof
+
+        async def paused_commit(starting_ids: tuple[str, ...], states: Any) -> tuple[bool, tuple[str, ...]]:
+            if aid_b in starting_ids:
+                before_lock_b.set()
+                await release_lock_b.wait()
+            return await orig_commit(starting_ids, states)
+
+        resident._execution._commit_started_with_authority_proof = paused_commit  # type: ignore[method-assign]
+
+        aid_b = _hex_id(902)
+        await asyncio.to_thread(
+            _publish_relay_inbox_message,
+            home,
+            project_id,
+            session_id,
+            relay_address,
+            message_id=aid_b,
+            sender_address=sender_b,
+            created_at="2027-07-01T12:00:02Z",
+        )
+        resident.wake_inbox()
+        await await_or_fail(before_lock_b.wait(), what="aid_b reached final barrier seam")
+
+        await resident.loop.set_relay_assignment_senders((sender_c,))
+        release_lock_b.set()
+        await await_or_fail(
+            resident.wait_until_idle(), what="idle after barrier-seam sender replacement"
+        )
+
+        assert model_calls == 0
+        assert tool_calls == 0
+        assert resident.backend_owner.dispatch_count == 0
+        assert resident.loop.store.agent_notifications() == []
+        assert aid_b not in resident.loop.store.delivery_fold.completed_inbox_message_ids
+        recs_after_b = {
+            row.assignment_id: row.state
+            for row in await resident.budget.resident_reconciliation()
+        }
+        assert recs_after_b == {aid_a: "reserved", aid_b: "reserved"}
+        assert _sent_replies(wire.fake, sender_b) == []
+
+        # Authorized sender_c executes cleanly while revoked aid_a and aid_b never execute.
+        resident._execution._commit_started_with_authority_proof = orig_commit  # type: ignore[method-assign]
+        aid_c = _hex_id(903)
+        await asyncio.to_thread(
+            _publish_relay_inbox_message,
+            home,
+            project_id,
+            session_id,
+            relay_address,
+            message_id=aid_c,
+            sender_address=sender_c,
+            created_at="2027-07-01T12:00:03Z",
+        )
+        resident.wake_inbox()
+        await await_or_fail(resident.wait_until_idle(), what="authorized sender_c executed")
+
+        assert model_calls == 1
+        assert tool_calls == 0
+        assert aid_c in resident.loop.store.delivery_fold.completed_inbox_message_ids
+        assert aid_a not in resident.loop.store.delivery_fold.completed_inbox_message_ids
+        assert aid_b not in resident.loop.store.delivery_fold.completed_inbox_message_ids
+    finally:
+        await resident.close("done")

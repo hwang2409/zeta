@@ -10,7 +10,7 @@ import os
 import re
 import uuid
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from contextlib import contextmanager, suppress
+from contextlib import AbstractContextManager, contextmanager, nullcontext, suppress
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
@@ -1079,9 +1079,15 @@ class SessionTreeBudget:
             raise BudgetError("resident session tree budget requires an advanced storage epoch")
 
     @contextmanager
-    def _locked(self, *, create: bool = False):
+    def _locked(
+        self,
+        *,
+        create: bool = False,
+        after_writer: Callable[[], AbstractContextManager[Any]] | None = None,
+    ):
         with (
             open_writer(self._home) as writer,
+            after_writer() if after_writer is not None else nullcontext(),
             session_directory(writer.home / "sessions", self._root, lifetime=True) as (_, fd),
             self._locked_fd(writer.observed_epoch, fd, create=create) as ledger,
         ):
@@ -1108,9 +1114,10 @@ class SessionTreeBudget:
     def _transact[T](
         self, operation: Callable[[int, int, _BudgetLedger | None], T], *,
         create: bool = False, allow_capacity_refusal: bool = False,
+        after_writer: Callable[[], AbstractContextManager[Any]] | None = None,
     ) -> T:
         try:
-            with self._locked(create=create) as (epoch, fd, ledger):
+            with self._locked(create=create, after_writer=after_writer) as (epoch, fd, ledger):
                 return self._apply(epoch, fd, ledger, operation, allow_capacity_refusal=allow_capacity_refusal)
         except BudgetError:
             raise
@@ -1162,6 +1169,7 @@ class SessionTreeBudget:
         self, operation: Callable[[int, int, _BudgetLedger | None], T],
         projection: Callable[[T], BudgetUpdate], *,
         allow_capacity_refusal: bool = False,
+        around_transact: Callable[[], AbstractContextManager[Any]] | None = None,
     ) -> T:
         pending = ()
         result: list[T] = []
@@ -1175,7 +1183,13 @@ class SessionTreeBudget:
                     pending = tuple(ledger.outbox)
 
         def transact() -> None:
-            result.append(self._transact(capture, allow_capacity_refusal=allow_capacity_refusal))
+            result.append(
+                self._transact(
+                    capture,
+                    allow_capacity_refusal=allow_capacity_refusal,
+                    after_writer=around_transact,
+                )
+            )
 
         # Update the resident snapshot in commit order. Do not hold this lock
         # across conversation writes: dedupe arbitrates concurrent drainers.
@@ -1435,10 +1449,16 @@ class SessionTreeBudget:
             lambda batch: BudgetUpdate(batch.window_snapshot),
         )
 
-    async def mark_assignments_started(self, ids: Sequence[str]) -> None:
+    async def mark_assignments_started(
+        self,
+        ids: Sequence[str],
+        *,
+        authority_guard: Callable[[], AbstractContextManager[Any]] | None = None,
+    ) -> None:
         await self._update(
             lambda _, __, ledger: apply_mark_started(ledger, ids, is_timestamp=_timestamp, error_factory=BudgetError),
             BudgetUpdate,
+            around_transact=authority_guard,
         )
 
     async def stage_terminal_reply(

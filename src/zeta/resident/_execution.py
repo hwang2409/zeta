@@ -4,11 +4,18 @@ from __future__ import annotations
 
 import asyncio
 import re
-from contextlib import suppress
-from dataclasses import dataclass
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager, suppress
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
 
-from ..agent.pending_delivery import NotificationInput
+from ..agent.pending_delivery import (
+    NotificationInput,
+    PreparedRequest,
+    StepDeliveryFlow,
+)
+from ..core.checkpoints import ConversationEntry
+from ..core.session import SessionError, SessionMetadata
 from ..core.session_tree_budget import (
     BudgetError,
     RelayEnvelope,
@@ -28,6 +35,7 @@ from ..project_inbox_sent.notifications import NEUTRAL_INBOX_TEXT
 from ..protocol.types import ErrorInfo, StreamEventType
 from ..relay.client import RelayError, RelayProtocolError, RelayTransportError
 from ..state_snapshot import timestamp_ns
+from ..storage_format import StorageFeature, feature_enabled
 
 if TYPE_CHECKING:
     from .runtime import ResidentSession
@@ -63,6 +71,14 @@ def _closed_error_code(error: ErrorInfo | None) -> str:
 
 class _InboxIntegrityError(RuntimeError):
     """Conflicting inbox claimer, outcome, or missing record during resident reconciliation."""
+
+
+class _AuthorityRevokedError(RuntimeError):
+    """Raised inside the locked barrier guard when sender authority was revoked before start."""
+
+    def __init__(self, revoked_ids: tuple[str, ...]) -> None:
+        self.revoked_ids = revoked_ids
+        super().__init__(f"sender authority revoked before execution barrier: {revoked_ids!r}")
 
 
 @dataclass(frozen=True, slots=True)
@@ -118,6 +134,186 @@ class _TurnObservation:
     provider_progressed: bool = False
     tool_started: bool = False
     completed_cleanly: bool = False
+
+
+@dataclass(slots=True)
+class _TurnBarrierState:
+    started_ids: list[str] = field(default_factory=list)
+    started_set: set[str] = field(default_factory=set)
+    states_by_id: dict[str, _InboxRecordState] = field(default_factory=dict)
+    revoked_ids: set[str] = field(default_factory=set)
+    completed_existing: bool = False
+    retry_pass: bool = False
+    turn_tracking_started: bool = False
+    fatal_error: BaseException | None = None
+    transient_error: BaseException | None = None
+
+    def record_started(
+        self, ids: tuple[str, ...], states: Mapping[str, _InboxRecordState]
+    ) -> None:
+        for aid in ids:
+            if aid not in self.started_set:
+                self.started_set.add(aid)
+                self.started_ids.append(aid)
+            if aid in states:
+                self.states_by_id[aid] = states[aid]
+
+
+@dataclass(frozen=True, slots=True)
+class _TurnClassification:
+    outcome: str
+    error_code: str | None
+    refusal_reason: ResidentReplyReason | None
+
+
+@dataclass(frozen=True, slots=True)
+class _BarrierCandidates:
+    starting_ids: tuple[str, ...]
+    states: dict[str, _InboxRecordState]
+    already_done_ids: tuple[str, ...]
+    blocked_ids: frozenset[str]
+    revoked_ids: frozenset[str]
+
+
+def _extract_selected_inbox_entries(
+    prepared: PreparedRequest, flow: StepDeliveryFlow
+) -> tuple[tuple[ConversationEntry, ...], tuple[str, ...]]:
+    """Read exact inbox notifications staged by StepDeliveryFlow for this provider request."""
+    staged_ids = frozenset(prepared.notification_ids)
+    entries: list[ConversationEntry] = []
+    message_ids: list[str] = []
+    seen: set[str] = set()
+    for entry in flow.active_publications.notifications:
+        if entry.id not in staged_ids or entry.data.get("kind") != "project_inbox":
+            continue
+        entries.append(entry)
+        for mid in entry.data.get("message_ids", ()):
+            if isinstance(mid, str) and mid not in seen:
+                seen.add(mid)
+                message_ids.append(mid)
+    return tuple(entries), tuple(message_ids)
+
+
+def _evaluate_reserved_record(
+    aid: str,
+    state: _InboxRecordState | None,
+    cached_state: _InboxRecordState | None,
+    *,
+    session_id: str,
+    completed_ids: frozenset[str],
+) -> Literal["ready", "finish_done", "revoked"]:
+    """Validate one reserved inbox assignment without mutating state."""
+    if state is None:
+        if aid in completed_ids:
+            return "finish_done"
+        detail = (
+            f"reserved assignment {aid} is missing from project inbox"
+            if cached_state is None
+            else f"reserved assignment {aid} disappeared before execution"
+        )
+        raise _InboxIntegrityError(detail)
+    if state.status == "done":
+        if state.record.get("claimer_session") != session_id:
+            raise _InboxIntegrityError(
+                f"reserved assignment {aid} was completed by another session"
+            )
+        return "finish_done"
+    if state.status == "claimed" and state.record.get("claimer_session") != session_id:
+        raise _InboxIntegrityError(f"reserved assignment {aid} is claimed by another session")
+    if aid in completed_ids:
+        return "finish_done"
+    return "ready" if state.trusted else "revoked"
+
+
+def _verify_relay_trust_locked(
+    metadata: SessionMetadata,
+    *,
+    project_id: str,
+    session_id: str,
+    states_by_id: Mapping[str, _InboxRecordState],
+    ids: Sequence[str],
+    relay_senders_enabled: bool,
+) -> tuple[str, ...]:
+    """Revalidate exact zeta-559 relay sender trust under a held session metadata lock."""
+    if not relay_senders_enabled:
+        return tuple(ids)
+    if metadata.project_id != project_id or metadata.parent_session_id is not None:
+        return tuple(ids)
+    allowed_senders = metadata.relay_assignment_senders
+    revoked: list[str] = []
+    for aid in ids:
+        record = states_by_id[aid].record
+        sender = record.get("from")
+        sender_address = sender.get("project") if isinstance(sender, dict) else None
+        trusted = (
+            record.get("origin") == RELAY_ORIGIN
+            and record.get("to_project") == project_id
+            and record.get("to_session") == session_id
+            and type(sender_address) is str
+            and sender_address in allowed_senders
+        )
+        if not trusted:
+            revoked.append(aid)
+    return tuple(revoked)
+
+
+def _classify_pre_dispatch_refusal(
+    error_code: str | None,
+    *,
+    no_provider_request_started: bool,
+    dispatch_unchanged: bool,
+) -> _TurnClassification | None:
+    if not no_provider_request_started or error_code is None:
+        return None
+    if error_code == "session_tree_budget_capacity_reserved":
+        return _TurnClassification("refused", error_code, "ledger_capacity")
+    if error_code == "session_tree_budget_exhausted":
+        return _TurnClassification("refused", error_code, "token_limit")
+    if error_code in _PROVIDER_UNAVAILABLE_CODES and dispatch_unchanged:
+        return _TurnClassification("refused", error_code, "provider_unavailable")
+    return None
+
+
+def _classify_turn_result(
+    observation: _TurnObservation,
+    *,
+    completed_ids: frozenset[str],
+    started_ids: tuple[str, ...],
+    cancelled_ordinarily: bool,
+    unhandled_error: BaseException | None,
+    dispatch_before: int,
+    dispatch_after: int,
+) -> _TurnClassification:
+    """Classify one started turn into completed, pre-dispatch refusal, or outcome_unknown."""
+    if cancelled_ordinarily:
+        return _TurnClassification("canceled", "turn_canceled", "outcome_unknown")
+    if unhandled_error is not None:
+        return _TurnClassification("failed", "runtime_error", "outcome_unknown")
+    if observation.completed_cleanly and all(aid in completed_ids for aid in started_ids):
+        return _TurnClassification("completed", None, None)
+
+    error_code = (
+        _closed_error_code(observation.first_error)
+        if observation.first_error is not None
+        else None
+    )
+    no_provider_request_started = (
+        observation.turn_count <= 1
+        and not observation.provider_progressed
+        and not observation.tool_started
+    )
+    pre_dispatch = _classify_pre_dispatch_refusal(
+        error_code,
+        no_provider_request_started=no_provider_request_started,
+        dispatch_unchanged=dispatch_after == dispatch_before,
+    )
+    if pre_dispatch is not None:
+        return pre_dispatch
+    if error_code == "session_tree_budget_capacity_reserved":
+        return _TurnClassification("refused", error_code, "outcome_unknown")
+    if error_code is None and observation.completed_cleanly:
+        return _TurnClassification("failed", "turn_incomplete", "outcome_unknown")
+    return _TurnClassification("failed", error_code or "runtime_error", "outcome_unknown")
 
 
 def _scan_new_trusted_assignments_sync(
@@ -292,12 +488,15 @@ class ResidentExecutionOwner:
         assert registry is not None
         return ProjectInbox(registry, sessions_root=self._session._home / "sessions")
 
+    def _stopping(self) -> bool:
+        return self._session._shutdown_latched or self._session._admission_closed
+
     @property
     def idle_event(self) -> asyncio.Event:
         return self._idle_event
 
     def wake(self) -> None:
-        if self._session._shutdown_latched or self._session._admission_closed:
+        if self._stopping():
             return
         if self._supervisor_task is not None and not self._supervisor_task.done():
             self._idle_event.clear()
@@ -321,7 +520,7 @@ class ResidentExecutionOwner:
 
     async def reconcile_startup(self) -> None:
         """Perform one bounded reconciliation pass over pre-existing records before new admission."""
-        if self._session._shutdown_latched or self._session._admission_closed:
+        if self._stopping():
             return
         try:
             records = await self._session.budget.resident_reconciliation()
@@ -335,11 +534,8 @@ class ResidentExecutionOwner:
         ordered = await self._order_reconciliation_records(records)
         relay_send_blocked = False
         for rec, state in ordered:
-            if self._session._shutdown_latched or self._session._admission_closed:
+            if self._stopping():
                 return
-            if rec.state == "reserved":
-                # Pre-existing reserved work runs on the supervisor loop ahead of new scans.
-                continue
             if rec.state == "started":
                 relay_send_blocked = await self._reconcile_startup_started(
                     rec, state, relay_send_blocked=relay_send_blocked
@@ -362,17 +558,23 @@ class ResidentExecutionOwner:
                 self._session.project_id,
                 rec.assignment_id,
             )
-            if state is not None:
-                order_ns = state.created_ns
-            else:
-                fallback_ts = rec.reserved_at or rec.reply_intent_at or ""
-                try:
-                    order_ns = timestamp_ns(fallback_ts) if fallback_ts else 0
-                except Exception:  # noqa: BLE001
-                    order_ns = 0
+            order_ns = self._reconciliation_order_ns(rec, state)
             inspected.append((order_ns, rec.assignment_id, rec, state))
         inspected.sort(key=lambda item: (item[0], item[1]))
         return [(rec, state) for _, _, rec, state in inspected]
+
+    @staticmethod
+    def _reconciliation_order_ns(
+        rec: ResidentReconciliation, state: _InboxRecordState | None
+    ) -> int:
+        if state is not None:
+            return state.created_ns
+        fallback_ts = rec.reserved_at or rec.reply_intent_at or ""
+        if not fallback_ts:
+            return 0
+        with suppress(Exception):
+            return timestamp_ns(fallback_ts)
+        return 0
 
     async def _reconcile_startup_started(
         self,
@@ -388,15 +590,11 @@ class ResidentExecutionOwner:
                 raise _InboxIntegrityError(
                     f"completed assignment {aid} was claimed by another session"
                 )
-            # Authoritative inbox done without turn_end: remove record, zero replay, zero outcome_unknown.
-            await self._finish_assignment(aid)
-            await self._ack_stale_inbox_notifications({aid})
+            await self._finish_and_ack(aid)
             return relay_send_blocked
 
         if aid in completed_ids:
-            # Completed turn_end already durably recorded delivered inbox IDs.
-            await self._finish_assignment(aid)
-            await self._ack_stale_inbox_notifications({aid})
+            await self._finish_and_ack(aid)
             return relay_send_blocked
 
         if state is None:
@@ -408,10 +606,24 @@ class ResidentExecutionOwner:
                 f"started assignment {aid} is claimed by another session"
             )
 
-        envelope = state.envelope(aid, "outcome_unknown")
-        await self._stage_terminal_reply(aid, "outcome_unknown", envelope)
-        await self._ack_stale_inbox_notifications({aid})
-        updated = await self._find_reconciliation_record(aid)
+        return await self._stage_and_reconcile_terminal(
+            aid,
+            "outcome_unknown",
+            state.envelope(aid, "outcome_unknown"),
+            relay_send_blocked=relay_send_blocked,
+        )
+
+    async def _stage_and_reconcile_terminal(
+        self,
+        assignment_id: str,
+        reason: ResidentReplyReason,
+        envelope: RelayEnvelope,
+        *,
+        relay_send_blocked: bool = False,
+    ) -> bool:
+        await self._stage_terminal_reply(assignment_id, reason, envelope)
+        await self._ack_stale_inbox_notifications({assignment_id})
+        updated = await self._find_reconciliation_record(assignment_id)
         if updated is None:
             return relay_send_blocked
         relay_send_blocked, _progressed = await self._reconcile_terminal_record(
@@ -446,25 +658,17 @@ class ResidentExecutionOwner:
         if claim_status == "already_done":
             if rec.state == "reply_intent":
                 await self._mark_relay_accepted(aid)
-            await self._finish_assignment(aid)
-            await self._ack_stale_inbox_notifications({aid})
+            await self._finish_and_ack(aid)
             self._clear_inbox_degraded()
             return relay_send_blocked, True
 
         progressed = False
         if rec.state == "reply_intent":
-            if self._session._shutdown_latched or relay_send_blocked:
+            relay_send_blocked, sent = await self._dispatch_reply_intent(
+                aid, intent, relay_send_blocked=relay_send_blocked
+            )
+            if not sent:
                 return relay_send_blocked, False
-            relay_status = self._session.loop.relay_status()
-            if relay_status is None or relay_status.get("state") != "live":
-                self._session._refresh_health()
-                return True, False
-            sent_ok = await self._send_terminal_reply(intent)
-            if not sent_ok:
-                self._session._set_relay_send_degraded(True)
-                return True, False
-            self._session._set_relay_send_degraded(False)
-            await self._mark_relay_accepted(aid)
             progressed = True
 
         # Now in relay_accepted: local inbox completion requires no remote delivery.
@@ -481,10 +685,33 @@ class ResidentExecutionOwner:
             self._mark_inbox_degraded()
             return relay_send_blocked, progressed
 
-        await self._finish_assignment(aid)
-        await self._ack_stale_inbox_notifications({aid})
+        await self._finish_and_ack(aid)
         self._clear_inbox_degraded()
         return relay_send_blocked, True
+
+    async def _dispatch_reply_intent(
+        self,
+        assignment_id: str,
+        intent: ReplyIntent,
+        *,
+        relay_send_blocked: bool,
+    ) -> tuple[bool, bool]:
+        if self._session._shutdown_latched or relay_send_blocked:
+            return relay_send_blocked, False
+        if not self._relay_is_live():
+            self._session._refresh_health()
+            return True, False
+        sent_ok = await self._send_terminal_reply(intent)
+        if not sent_ok:
+            self._session._set_relay_send_degraded(True)
+            return True, False
+        self._session._set_relay_send_degraded(False)
+        await self._mark_relay_accepted(assignment_id)
+        return False, True
+
+    def _relay_is_live(self) -> bool:
+        relay_status = self._session.loop.relay_status()
+        return relay_status is not None and relay_status.get("state") == "live"
 
     async def _send_terminal_reply(self, intent: ReplyIntent) -> bool:
         if self._session._shutdown_latched:
@@ -504,92 +731,105 @@ class ResidentExecutionOwner:
 
     async def _supervisor_loop(self) -> None:
         try:
-            while not self._session._shutdown_latched and not self._session._admission_closed:
+            while not self._stopping():
                 self._wake_event.clear()
                 self._idle_event.clear()
-                progressed = False
-                try:
-                    progressed = await self._run_pass()
-                except asyncio.CancelledError:
-                    raise
-                except BudgetError:
-                    self._session._fail_runtime_budget()
-                    return
-                except _InboxIntegrityError:
-                    self._session._fail_runtime_inbox_integrity()
-                    return
-                except (InboxError, ProjectRegistryError, OSError):
-                    self._mark_inbox_degraded()
-                    progressed = False
-
-                if self._session._shutdown_latched or self._session._admission_closed:
+                progressed, fatal = await self._run_pass_guarded()
+                if fatal or self._stopping():
                     return
                 if progressed or self._wake_event.is_set():
                     continue
-                self._idle_event.set()
-                try:
-                    await asyncio.wait_for(
-                        self._wake_event.wait(), timeout=self._poll_interval
-                    )
-                except TimeoutError:
-                    continue
+                await self._wait_for_wake()
         finally:
             self._idle_event.set()
 
+    async def _run_pass_guarded(self) -> tuple[bool, bool]:
+        try:
+            return await self._run_pass(), False
+        except asyncio.CancelledError:
+            raise
+        except BudgetError:
+            self._session._fail_runtime_budget()
+            return False, True
+        except _InboxIntegrityError:
+            self._session._fail_runtime_inbox_integrity()
+            return False, True
+        except (InboxError, ProjectRegistryError, OSError):
+            self._mark_inbox_degraded()
+            return False, False
+
+    async def _wait_for_wake(self) -> None:
+        self._idle_event.set()
+        with suppress(TimeoutError):
+            await asyncio.wait_for(self._wake_event.wait(), timeout=self._poll_interval)
+
     async def _run_pass(self) -> bool:
-        if self._session._shutdown_latched or self._session._admission_closed:
+        if self._stopping():
             return False
 
-        # 1. Reconcile durable terminal intents and accepted replies first (frees capacity).
         records = await self._session.budget.resident_reconciliation()
-        progressed = False
         if records:
             ordered = await self._order_reconciliation_records(records)
-            relay_send_blocked = False
-            for rec, _state in ordered:
-                if self._session._shutdown_latched or self._session._admission_closed:
-                    return False
-                if rec.state == "relay_accepted":
-                    relay_send_blocked, item_progressed = await self._reconcile_terminal_record(
-                        rec, relay_send_blocked=relay_send_blocked
-                    )
-                    if item_progressed:
-                        progressed = True
-            if progressed:
+            if await self._drain_terminal_records(ordered):
+                return True
+            if self._stopping():
+                return False
+            if await self._drain_reserved_records(ordered):
                 return True
 
-            relay_status = self._session.loop.relay_status()
-            relay_live = relay_status is not None and relay_status.get("state") == "live"
-            if relay_live:
-                for rec, _state in ordered:
-                    if self._session._shutdown_latched or self._session._admission_closed:
-                        return False
-                    if rec.state == "reply_intent":
-                        relay_send_blocked, item_progressed = await self._reconcile_terminal_record(
-                            rec, relay_send_blocked=relay_send_blocked
-                        )
-                        if item_progressed:
-                            progressed = True
-                        if relay_send_blocked:
-                            break
-                if progressed:
-                    return True
-
-            # 2. Process the first runnable reserved assignment in stable order (one per turn).
-            for rec, state in ordered:
-                if self._session._shutdown_latched or self._session._admission_closed:
-                    return False
-                if rec.state != "reserved":
-                    continue
-                handled = await self._process_reserved(rec, state)
-                if handled:
-                    return True
-
-        # 3. Scan new trusted inbox records in stable (created_at, message_id) order and admit prefix.
         return await self._scan_and_admit()
 
+    async def _drain_terminal_records(
+        self, ordered: list[tuple[ResidentReconciliation, _InboxRecordState | None]]
+    ) -> bool:
+        """Drain relay_accepted locally first, then reply_intent when relay is live."""
+        if await self._drain_reconciliation_state(
+            ordered, target_state="relay_accepted", stop_on_relay_block=False
+        ):
+            return True
+        if self._stopping() or not self._relay_is_live():
+            return False
+        return await self._drain_reconciliation_state(
+            ordered, target_state="reply_intent", stop_on_relay_block=True
+        )
+
+    async def _drain_reconciliation_state(
+        self,
+        ordered: list[tuple[ResidentReconciliation, _InboxRecordState | None]],
+        *,
+        target_state: Literal["relay_accepted", "reply_intent"],
+        stop_on_relay_block: bool,
+    ) -> bool:
+        progressed = False
+        relay_send_blocked = False
+        for rec, _state in ordered:
+            if self._stopping():
+                return False
+            if rec.state != target_state:
+                continue
+            relay_send_blocked, item_progressed = await self._reconcile_terminal_record(
+                rec, relay_send_blocked=relay_send_blocked
+            )
+            if item_progressed:
+                progressed = True
+            if stop_on_relay_block and relay_send_blocked:
+                break
+        return progressed
+
+    async def _drain_reserved_records(
+        self, ordered: list[tuple[ResidentReconciliation, _InboxRecordState | None]]
+    ) -> bool:
+        for rec, state in ordered:
+            if self._stopping():
+                return False
+            if rec.state != "reserved":
+                continue
+            if await self._process_reserved(rec, state):
+                return True
+        return False
+
     async def _scan_and_admit(self) -> bool:
-        if self._session._shutdown_latched or self._session._admission_closed:
+        if self._stopping():
             return False
         inbox = self._inbox()
         candidates = await asyncio.to_thread(
@@ -624,102 +864,68 @@ class ResidentExecutionOwner:
         cached_state: _InboxRecordState | None,
     ) -> bool:
         aid = rec.assignment_id
-        inbox = self._inbox()
-        # Re-read under locked zeta-559 projection right before execution so concurrent
-        # sender revocation never widens trust.
-        state = await asyncio.to_thread(
-            _inspect_inbox_record_sync,
-            inbox,
-            self._session.project_id,
-            aid,
-        )
-        if state is None:
-            if aid in self._session.loop.store.delivery_fold.completed_inbox_message_ids:
-                await self._mark_started((aid,))
-                await self._finish_assignment(aid)
-                await self._ack_stale_inbox_notifications({aid})
-                return True
-            if cached_state is None:
-                raise _InboxIntegrityError(
-                    f"reserved assignment {aid} is missing from project inbox"
-                )
-            raise _InboxIntegrityError(
-                f"reserved assignment {aid} disappeared before execution"
-            )
-
-        if state.status == "done":
-            if state.record.get("claimer_session") != self._session.session_id:
-                raise _InboxIntegrityError(
-                    f"reserved assignment {aid} was completed by another session"
-                )
-            await self._mark_started((aid,))
-            await self._finish_assignment(aid)
-            await self._ack_stale_inbox_notifications({aid})
+        decision, state = await self._preflight_reserved(aid, cached_state)
+        if decision == "progressed":
             return True
-
-        if state.status == "claimed" and state.record.get("claimer_session") != self._session.session_id:
-            raise _InboxIntegrityError(
-                f"reserved assignment {aid} is claimed by another session"
-            )
-
-        if aid in self._session.loop.store.delivery_fold.completed_inbox_message_ids:
-            await self._mark_started((aid,))
-            await self._finish_assignment(aid)
-            await self._ack_stale_inbox_notifications({aid})
-            return True
-
-        if not state.trusted:
-            # Sender authorization was revoked before execution; never widen trust.
-            await self._ack_stale_inbox_notifications({aid})
-            return False
-
-        # Pre-barrier token exhaustion check (never crosses `started`, zero provider calls).
-        snapshot = await self._session.verify_budget_integrity()
-        if snapshot.used.tokens >= snapshot.limits.tokens:
-            envelope = state.envelope(aid, "token_limit")
-            await self._stage_terminal_reply(aid, "token_limit", envelope)
-            await self._ack_stale_inbox_notifications({aid})
-            updated = await self._find_reconciliation_record(aid)
-            if updated is not None:
-                await self._reconcile_terminal_record(updated, relay_send_blocked=False)
-            return True
-
-        # Pre-barrier lazy off-loop provider/credential resolution (never crosses `started`).
-        resolution = await self._session.backend_owner.prepare_for_turn()
-        if not resolution.ready:
-            envelope = state.envelope(aid, "provider_unavailable")
-            await self._stage_terminal_reply(aid, "provider_unavailable", envelope)
-            await self._ack_stale_inbox_notifications({aid})
-            updated = await self._find_reconciliation_record(aid)
-            if updated is not None:
-                await self._reconcile_terminal_record(updated, relay_send_blocked=False)
-            return True
-
-        if self._session._shutdown_latched or self._session._admission_closed:
+        if decision != "run" or state is None or self._stopping():
             return False
 
         # Publish ordinary durable inbox notification (deduped if already present from prior boot).
         await self._publish_reserved_notification(aid, state)
-
-        if self._session._shutdown_latched or self._session._admission_closed:
+        if self._stopping():
             return False
 
         loop = self._session.loop
         if not loop.schedule_notification_turn():
             return False
         self._session._set_inbox_turn_state("scheduled")
+        return await self._execute_notification_turn()
 
-        # Collect every reserved assignment represented by active inbox notifications for this turn.
-        turn_ids = await self._collect_reserved_turn_ids(aid)
-        if self._session._shutdown_latched or self._session._admission_closed:
-            loop.cancel_scheduled_notification_turn()
-            self._session._set_inbox_turn_state("idle")
-            return False
+    async def _preflight_reserved(
+        self,
+        aid: str,
+        cached_state: _InboxRecordState | None,
+    ) -> tuple[Literal["run", "progressed", "skip"], _InboxRecordState | None]:
+        """Validate reserved record, pre-barrier token exhaustion, and lazy provider readiness."""
+        state = await asyncio.to_thread(
+            _inspect_inbox_record_sync,
+            self._inbox(),
+            self._session.project_id,
+            aid,
+        )
+        completed_ids = self._session.loop.store.delivery_fold.completed_inbox_message_ids
+        verdict = _evaluate_reserved_record(
+            aid,
+            state,
+            cached_state,
+            session_id=self._session.session_id,
+            completed_ids=completed_ids,
+        )
+        if verdict == "finish_done":
+            await self._mark_started((aid,))
+            await self._finish_and_ack(aid)
+            return "progressed", None
+        if verdict == "revoked" or state is None:
+            await self._ack_stale_inbox_notifications({aid})
+            return "skip", None
 
-        # Execution-start barrier: commit reserved -> started atomically BEFORE provider admission.
-        await self._mark_started(turn_ids)
+        # Pre-barrier token exhaustion check (never crosses `started`, zero provider calls).
+        snapshot = await self._session.verify_budget_integrity()
+        if snapshot.used.tokens >= snapshot.limits.tokens:
+            await self._stage_and_reconcile_terminal(
+                aid, "token_limit", state.envelope(aid, "token_limit")
+            )
+            return "progressed", None
 
-        return await self._execute_started_turn(turn_ids, {aid: state})
+        # Pre-barrier lazy off-loop provider/credential resolution (never crosses `started`).
+        resolution = await self._session.backend_owner.prepare_for_turn()
+        if not resolution.ready:
+            await self._stage_and_reconcile_terminal(
+                aid, "provider_unavailable", state.envelope(aid, "provider_unavailable")
+            )
+            return "progressed", None
+
+        return "run", state
 
     async def _publish_reserved_notification(
         self, assignment_id: str, state: _InboxRecordState
@@ -750,54 +956,310 @@ class ResidentExecutionOwner:
         if not flow.has_pending_edge:
             flow.wake("notification")
 
-    async def _collect_reserved_turn_ids(self, primary_id: str) -> tuple[str, ...]:
+    async def _admit_dispatch_barrier(
+        self,
+        prepared: PreparedRequest,
+        flow: StepDeliveryFlow,
+        barrier_state: _TurnBarrierState,
+    ) -> bool:
+        """Final pre-dispatch barrier: admit only staged receipt assignments under locked authority proof."""
+        if self._stopping():
+            return False
+        try:
+            return await self._admit_dispatch_barrier_inner(prepared, flow, barrier_state)
+        except (BudgetError, _InboxIntegrityError) as exc:
+            barrier_state.fatal_error = exc
+            return False
+        except (InboxError, ProjectRegistryError, OSError) as exc:
+            barrier_state.transient_error = exc
+            return False
+
+    async def _admit_dispatch_barrier_inner(
+        self,
+        prepared: PreparedRequest,
+        flow: StepDeliveryFlow,
+        barrier_state: _TurnBarrierState,
+    ) -> bool:
+        selected_entries, selected_ids = _extract_selected_inbox_entries(prepared, flow)
+        pending_ids = tuple(
+            mid for mid in selected_ids if mid not in barrier_state.started_set
+        )
+        if not pending_ids:
+            self._ensure_turn_tracking_started(barrier_state)
+            return True
+
+        candidates = await self._validate_barrier_candidates(pending_ids)
+        await self._finish_already_done_barrier_ids(candidates.already_done_ids, barrier_state)
+        if candidates.blocked_ids:
+            barrier_state.revoked_ids.update(candidates.revoked_ids)
+            if candidates.starting_ids:
+                barrier_state.retry_pass = True
+            await self._ack_matching_entries(selected_entries, candidates.blocked_ids)
+            return False
+        if not candidates.starting_ids:
+            await self._ack_notification_entries(selected_entries)
+            return False
+        if self._stopping():
+            return False
+
+        snapshot = await self._session.verify_budget_integrity()
+        if snapshot.used.tokens >= snapshot.limits.tokens:
+            barrier_state.retry_pass = True
+            return False
+
+        admitted, revoked = await self._commit_started_with_authority_proof(
+            candidates.starting_ids, candidates.states
+        )
+        if not admitted:
+            if revoked:
+                barrier_state.revoked_ids.update(revoked)
+                await self._ack_matching_entries(selected_entries, frozenset(revoked))
+            return False
+
+        barrier_state.record_started(candidates.starting_ids, candidates.states)
+        self._ensure_turn_tracking_started(barrier_state)
+        return True
+
+    async def _finish_already_done_barrier_ids(
+        self, ids: tuple[str, ...], barrier_state: _TurnBarrierState
+    ) -> None:
+        if not ids:
+            return
+        for mid in ids:
+            await self._mark_started((mid,))
+            await self._finish_assignment(mid)
+        barrier_state.completed_existing = True
+
+    def _ensure_turn_tracking_started(self, barrier_state: _TurnBarrierState) -> None:
+        if not barrier_state.turn_tracking_started:
+            self._session._begin_turn_tracking()
+            barrier_state.turn_tracking_started = True
+
+    async def _validate_barrier_candidates(
+        self, pending_ids: tuple[str, ...]
+    ) -> _BarrierCandidates:
         reconciliation = await self._session.budget.resident_reconciliation()
         reserved_ids = {row.assignment_id for row in reconciliation if row.state == "reserved"}
-        ordered: list[str] = []
-        seen: set[str] = set()
-        for entry in self._session.loop.store.agent_notifications():
-            if entry.data.get("kind") != "project_inbox":
-                continue
-            for mid in entry.data.get("message_ids", ()):
-                if isinstance(mid, str) and mid in reserved_ids and mid not in seen:
-                    seen.add(mid)
-                    ordered.append(mid)
-        if primary_id in reserved_ids and primary_id not in seen:
-            ordered.append(primary_id)
-        return tuple(ordered)
+        completed_ids = self._session.loop.store.delivery_fold.completed_inbox_message_ids
+        inbox = self._inbox()
+        starting: list[str] = []
+        states: dict[str, _InboxRecordState] = {}
+        already_done: list[str] = []
+        blocked: set[str] = set()
+        revoked: set[str] = set()
 
-    async def _execute_started_turn(
+        for mid in pending_ids:
+            state = await asyncio.to_thread(
+                _inspect_inbox_record_sync, inbox, self._session.project_id, mid
+            )
+            if mid not in reserved_ids:
+                done_by_us = (
+                    mid in completed_ids
+                    or (
+                        state is not None
+                        and state.status == "done"
+                        and state.record.get("claimer_session") == self._session.session_id
+                    )
+                )
+                if not done_by_us:
+                    blocked.add(mid)
+                continue
+            verdict = _evaluate_reserved_record(
+                mid,
+                state,
+                None,
+                session_id=self._session.session_id,
+                completed_ids=completed_ids,
+            )
+            if verdict == "finish_done":
+                already_done.append(mid)
+            elif verdict == "revoked" or state is None:
+                blocked.add(mid)
+                revoked.add(mid)
+            else:
+                starting.append(mid)
+                states[mid] = state
+
+        return _BarrierCandidates(
+            starting_ids=tuple(starting),
+            states=states,
+            already_done_ids=tuple(already_done),
+            blocked_ids=frozenset(blocked),
+            revoked_ids=frozenset(revoked),
+        )
+
+    async def _commit_started_with_authority_proof(
         self,
-        turn_ids: tuple[str, ...],
-        states_by_id: dict[str, _InboxRecordState],
-    ) -> bool:
+        starting_ids: tuple[str, ...],
+        states: Mapping[str, _InboxRecordState],
+    ) -> tuple[bool, tuple[str, ...]]:
+        """Hold session metadata lock across authority revalidation and reserved->started commit."""
+        loop = self._session.loop
+        relay_meta_lock = getattr(loop, "_relay_metadata_lock", None)
+        manager = self._session._manager
+        session_id = self._session.session_id
+        project_id = self._session.project_id
+        registry = manager.project_registry
+        relay_senders_enabled = registry is not None and feature_enabled(
+            registry.observed_storage_epoch, StorageFeature.RELAY_ASSIGNMENT_SENDERS
+        )
+
+        @contextmanager
+        def _authority_guard() -> Iterator[None]:
+            try:
+                lock_cm = manager._metadata_lock(session_id)
+                directory_fd = lock_cm.__enter__()
+            except (SessionError, OSError) as exc:
+                raise _AuthorityRevokedError(starting_ids) from exc
+            try:
+                assert directory_fd is not None
+                try:
+                    metadata = manager._read(session_id, directory_fd=directory_fd)
+                except (SessionError, OSError) as exc:
+                    raise _AuthorityRevokedError(starting_ids) from exc
+                revoked = _verify_relay_trust_locked(
+                    metadata,
+                    project_id=project_id,
+                    session_id=session_id,
+                    states_by_id=states,
+                    ids=starting_ids,
+                    relay_senders_enabled=relay_senders_enabled,
+                )
+                if revoked:
+                    raise _AuthorityRevokedError(revoked)
+                yield
+            finally:
+                lock_cm.__exit__(None, None, None)
+
+        async def _run_commit() -> tuple[bool, tuple[str, ...]]:
+            if self._stopping():
+                return False, ()
+            try:
+                await self._mark_started(starting_ids, authority_guard=_authority_guard)
+            except _AuthorityRevokedError as exc:
+                return False, exc.revoked_ids
+            return True, ()
+
+        if relay_meta_lock is not None:
+            async with relay_meta_lock:
+                return await _run_commit()
+        return await _run_commit()
+
+    async def _execute_notification_turn(self) -> bool:
         loop = self._session.loop
         dispatch_before = self._session.backend_owner.dispatch_count
-        self._session._begin_turn_tracking()
+        barrier_state = _TurnBarrierState()
         observation = _TurnObservation()
 
-        async def _consume_turn() -> _TurnObservation:
-            async for event in loop.run_notification_turn():
-                if event.type is StreamEventType.TURN_START:
-                    observation.turn_count += 1
-                elif event.type in {
-                    StreamEventType.MESSAGE_START,
-                    StreamEventType.MESSAGE_UPDATE,
-                    StreamEventType.MESSAGE_END,
-                }:
-                    observation.provider_progressed = True
-                elif event.type is StreamEventType.TOOL_EXECUTION_START:
-                    observation.tool_started = True
-                elif event.type is StreamEventType.ERROR:
-                    if observation.first_error is None:
-                        observation.first_error = event.error
-                elif event.type is StreamEventType.AGENT_END:
-                    observation.completed_cleanly = (
-                        observation.first_error is None and not loop._abort_admitted
-                    )
-            return observation
+        async def before_dispatch(
+            prepared: PreparedRequest, flow: StepDeliveryFlow
+        ) -> bool:
+            return await self._admit_dispatch_barrier(prepared, flow, barrier_state)
 
-        turn_task = asyncio.create_task(_consume_turn())
+        turn_task = asyncio.create_task(
+            self._consume_notification_turn(loop, observation, before_dispatch)
+        )
+        cancelled_ordinarily, unhandled_error = await self._run_turn_task(
+            turn_task, barrier_state
+        )
+
+        if barrier_state.fatal_error is not None:
+            raise barrier_state.fatal_error
+        if barrier_state.transient_error is not None:
+            raise barrier_state.transient_error
+
+        # Shutdown deferral: retain `started` on disk; never initiate terminal send after latch.
+        if self._session._shutdown_latched:
+            if barrier_state.turn_tracking_started:
+                self._session._finish_turn_tracking(outcome="interrupted", error_code=None)
+            return False
+
+        started_ids = tuple(barrier_state.started_ids)
+        if not started_ids:
+            return self._finish_unstarted_turn(observation, barrier_state)
+
+        # Verify live budget storage first so a lost/corrupted ledger always fails closed (exit 70).
+        await self._session.verify_budget_integrity()
+
+        classification = _classify_turn_result(
+            observation,
+            completed_ids=loop.store.delivery_fold.completed_inbox_message_ids,
+            started_ids=started_ids,
+            cancelled_ordinarily=cancelled_ordinarily,
+            unhandled_error=unhandled_error,
+            dispatch_before=dispatch_before,
+            dispatch_after=self._session.backend_owner.dispatch_count,
+        )
+        if classification.refusal_reason is None:
+            for aid in started_ids:
+                await self._finish_assignment(aid)
+        else:
+            await self._settle_started_assignments(
+                started_ids,
+                barrier_state.states_by_id,
+                fallback_reason=classification.refusal_reason,
+            )
+        self._session._finish_turn_tracking(
+            outcome=classification.outcome,
+            error_code=classification.error_code,
+        )
+        return True
+
+    def _finish_unstarted_turn(
+        self, observation: _TurnObservation, barrier_state: _TurnBarrierState
+    ) -> bool:
+        if barrier_state.turn_tracking_started:
+            outcome = "completed" if observation.completed_cleanly else "failed"
+            error_code = (
+                None
+                if observation.completed_cleanly
+                else (_closed_error_code(observation.first_error) if observation.first_error else "runtime_error")
+            )
+            self._session._finish_turn_tracking(outcome=outcome, error_code=error_code)
+            return observation.provider_progressed
+        return barrier_state.completed_existing or barrier_state.retry_pass
+
+    async def _consume_notification_turn(
+        self,
+        loop: Any,
+        observation: _TurnObservation,
+        before_dispatch: Any,
+    ) -> _TurnObservation:
+        async for event in loop.run_notification_turn(before_dispatch=before_dispatch):
+            if event.type is StreamEventType.TURN_START:
+                observation.turn_count += 1
+            elif event.type in {
+                StreamEventType.MESSAGE_START,
+                StreamEventType.MESSAGE_UPDATE,
+                StreamEventType.MESSAGE_END,
+            }:
+                observation.provider_progressed = True
+            elif event.type is StreamEventType.TOOL_EXECUTION_START:
+                observation.tool_started = True
+            elif event.type is StreamEventType.ERROR:
+                if observation.first_error is None:
+                    observation.first_error = event.error
+            elif event.type is StreamEventType.AGENT_END:
+                observation.completed_cleanly = (
+                    observation.first_error is None and not loop._abort_admitted
+                )
+        return observation
+
+    def _finish_tracking_if_started(
+        self,
+        barrier_state: _TurnBarrierState,
+        *,
+        outcome: str,
+        error_code: str | None,
+    ) -> None:
+        if barrier_state.turn_tracking_started:
+            self._session._finish_turn_tracking(outcome=outcome, error_code=error_code)
+
+    async def _run_turn_task(
+        self,
+        turn_task: asyncio.Task[_TurnObservation],
+        barrier_state: _TurnBarrierState,
+    ) -> tuple[bool, BaseException | None]:
         self._session._notification_task = turn_task
         cancelled_ordinarily = False
         unhandled_error: BaseException | None = None
@@ -806,13 +1268,15 @@ class ResidentExecutionOwner:
         except asyncio.CancelledError:
             current = asyncio.current_task()
             if self._session._shutdown_latched or (current is not None and current.cancelling()):
-                self._session._finish_turn_tracking(outcome="interrupted", error_code=None)
+                self._finish_tracking_if_started(
+                    barrier_state, outcome="interrupted", error_code=None
+                )
                 raise
             cancelled_ordinarily = True
         except BudgetError:
             self._session._fail_runtime_budget()
-            self._session._finish_turn_tracking(
-                outcome="failed", error_code="assignment_budget_unreadable"
+            self._finish_tracking_if_started(
+                barrier_state, outcome="failed", error_code="assignment_budget_unreadable"
             )
             raise
         except BaseException as exc:
@@ -824,97 +1288,7 @@ class ResidentExecutionOwner:
                 self._session._notification_task = None
             if not self._session._shutdown_latched:
                 self._session._set_inbox_turn_state("idle")
-
-        # Shutdown deferral: retain `started` on disk; never initiate terminal send after latch.
-        if self._session._shutdown_latched:
-            self._session._finish_turn_tracking(outcome="interrupted", error_code=None)
-            return False
-
-        # Verify live budget storage first so a lost/corrupted ledger always fails closed (exit 70).
-        await self._session.verify_budget_integrity()
-
-        dispatch_after = self._session.backend_owner.dispatch_count
-        no_provider_request_started = (
-            observation.turn_count <= 1
-            and not observation.provider_progressed
-            and not observation.tool_started
-        )
-        first_error = observation.first_error
-        error_code = _closed_error_code(first_error) if first_error is not None else None
-
-        if cancelled_ordinarily:
-            await self._settle_started_assignments(
-                turn_ids,
-                states_by_id,
-                fallback_reason="outcome_unknown",
-            )
-            self._session._finish_turn_tracking(outcome="canceled", error_code="turn_canceled")
-            return True
-
-        if unhandled_error is not None:
-            await self._settle_started_assignments(
-                turn_ids,
-                states_by_id,
-                fallback_reason="outcome_unknown",
-            )
-            self._session._finish_turn_tracking(outcome="failed", error_code="runtime_error")
-            return True
-
-        # Check normal completed turn-end vs known pre-dispatch refusal vs failure/unknown.
-        if (
-            observation.completed_cleanly
-            and all(
-                aid in loop.store.delivery_fold.completed_inbox_message_ids
-                for aid in turn_ids
-            )
-        ):
-            for aid in turn_ids:
-                await self._finish_assignment(aid)
-            self._session._finish_turn_tracking(outcome="completed", error_code=None)
-            return True
-
-        # Classify pre-dispatch refusal ONLY when we have proof zero provider requests began.
-        refusal_reason: ResidentReplyReason | None = None
-        turn_outcome = "failed"
-        recorded_code = error_code or "runtime_error"
-
-        if (
-            error_code == "session_tree_budget_capacity_reserved"
-            and no_provider_request_started
-        ):
-            refusal_reason = "ledger_capacity"
-            turn_outcome = "refused"
-            recorded_code = "session_tree_budget_capacity_reserved"
-        elif (
-            error_code == "session_tree_budget_exhausted"
-            and no_provider_request_started
-        ):
-            refusal_reason = "token_limit"
-            turn_outcome = "refused"
-            recorded_code = "session_tree_budget_exhausted"
-        elif (
-            error_code in _PROVIDER_UNAVAILABLE_CODES
-            and no_provider_request_started
-            and dispatch_after == dispatch_before
-        ):
-            refusal_reason = "provider_unavailable"
-            turn_outcome = "refused"
-            recorded_code = error_code
-        else:
-            refusal_reason = "outcome_unknown"
-            if error_code == "session_tree_budget_capacity_reserved":
-                turn_outcome = "refused"
-                recorded_code = "session_tree_budget_capacity_reserved"
-            elif error_code is None and observation.completed_cleanly:
-                recorded_code = "turn_incomplete"
-
-        await self._settle_started_assignments(
-            turn_ids,
-            states_by_id,
-            fallback_reason=refusal_reason,
-        )
-        self._session._finish_turn_tracking(outcome=turn_outcome, error_code=recorded_code)
-        return True
+        return cancelled_ordinarily, unhandled_error
 
     async def _settle_started_assignments(
         self,
@@ -923,51 +1297,90 @@ class ResidentExecutionOwner:
         *,
         fallback_reason: ResidentReplyReason,
     ) -> None:
-        inbox = self._inbox()
         completed_ids = self._session.loop.store.delivery_fold.completed_inbox_message_ids
         relay_send_blocked = False
         for aid in turn_ids:
             if self._session._shutdown_latched:
                 return
-            state = await asyncio.to_thread(
-                _inspect_inbox_record_sync,
-                inbox,
-                self._session.project_id,
+            relay_send_blocked = await self._settle_one_started_assignment(
                 aid,
+                states_by_id,
+                completed_ids=completed_ids,
+                fallback_reason=fallback_reason,
+                relay_send_blocked=relay_send_blocked,
             )
-            if state is not None and state.status == "done":
-                if state.record.get("claimer_session") != self._session.session_id:
-                    raise _InboxIntegrityError(
-                        f"assignment {aid} was completed by another session"
-                    )
-                await self._finish_assignment(aid)
-                await self._ack_stale_inbox_notifications({aid})
-                continue
-            if aid in completed_ids:
-                await self._finish_assignment(aid)
-                await self._ack_stale_inbox_notifications({aid})
-                continue
-            if state is None:
-                state = states_by_id.get(aid)
-            if state is None:
+
+    async def _settle_one_started_assignment(
+        self,
+        aid: str,
+        states_by_id: Mapping[str, _InboxRecordState],
+        *,
+        completed_ids: frozenset[str],
+        fallback_reason: ResidentReplyReason,
+        relay_send_blocked: bool,
+    ) -> bool:
+        state = await asyncio.to_thread(
+            _inspect_inbox_record_sync,
+            self._inbox(),
+            self._session.project_id,
+            aid,
+        )
+        if state is not None and state.status == "done":
+            if state.record.get("claimer_session") != self._session.session_id:
                 raise _InboxIntegrityError(
-                    f"started assignment {aid} is missing from project inbox"
+                    f"assignment {aid} was completed by another session"
                 )
-            if (
-                state.status == "claimed"
-                and state.record.get("claimer_session") != self._session.session_id
-            ):
-                raise _InboxIntegrityError(
-                    f"started assignment {aid} is claimed by another session"
+            await self._finish_and_ack(aid)
+            return relay_send_blocked
+        if aid in completed_ids:
+            await self._finish_and_ack(aid)
+            return relay_send_blocked
+
+        resolved = state if state is not None else states_by_id.get(aid)
+        if resolved is None:
+            raise _InboxIntegrityError(
+                f"started assignment {aid} is missing from project inbox"
+            )
+        if (
+            resolved.status == "claimed"
+            and resolved.record.get("claimer_session") != self._session.session_id
+        ):
+            raise _InboxIntegrityError(
+                f"started assignment {aid} is claimed by another session"
+            )
+        return await self._stage_and_reconcile_terminal(
+            aid,
+            fallback_reason,
+            resolved.envelope(aid, fallback_reason),
+            relay_send_blocked=relay_send_blocked,
+        )
+
+    async def _finish_and_ack(self, assignment_id: str) -> None:
+        await self._finish_assignment(assignment_id)
+        await self._ack_stale_inbox_notifications({assignment_id})
+
+    async def _ack_notification_entries(
+        self, entries: Sequence[ConversationEntry]
+    ) -> None:
+        active = self._session.loop.store.delivery_fold.active_notifications
+        for entry in entries:
+            if entry.id in active:
+                await self._session.loop.store.record_agent_notification_delivery_async(
+                    entry.id, acknowledged=True
                 )
-            envelope = state.envelope(aid, fallback_reason)
-            await self._stage_terminal_reply(aid, fallback_reason, envelope)
-            await self._ack_stale_inbox_notifications({aid})
-            updated = await self._find_reconciliation_record(aid)
-            if updated is not None:
-                relay_send_blocked, _progressed = await self._reconcile_terminal_record(
-                    updated, relay_send_blocked=relay_send_blocked
-                )
+
+    async def _ack_matching_entries(
+        self, entries: Sequence[ConversationEntry], target_ids: frozenset[str]
+    ) -> None:
+        matching = [
+            entry
+            for entry in entries
+            if any(
+                isinstance(mid, str) and mid in target_ids
+                for mid in entry.data.get("message_ids", ())
+            )
+        ]
+        await self._ack_notification_entries(matching)
 
     async def _ack_stale_inbox_notifications(self, terminal_ids: set[str]) -> None:
         if not terminal_ids:
@@ -995,9 +1408,13 @@ class ResidentExecutionOwner:
                 return row
         return None
 
-    async def _mark_started(self, ids: tuple[str, ...]) -> None:
+    async def _mark_started(
+        self, ids: tuple[str, ...], *, authority_guard: Any | None = None
+    ) -> None:
         try:
-            await self._session.budget.mark_assignments_started(ids)
+            await self._session.budget.mark_assignments_started(
+                ids, authority_guard=authority_guard
+            )
         except BudgetError:
             self._session._fail_runtime_budget()
             raise
