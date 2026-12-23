@@ -120,17 +120,6 @@ class _GatedBackend:
             yield event
 
 
-def _enable_epoch_21(monkeypatch: pytest.MonkeyPatch, home: Path) -> None:
-    monkeypatch.setattr(storage_format, "WRITER_EPOCH", 21)
-    original_verify = storage_format.verify
-
-    def verify_epoch_21(target_home: Any, *, capability: int | None = None):
-        return original_verify(target_home, capability=21 if capability is None else capability)
-
-    monkeypatch.setattr(storage_format, "verify", verify_epoch_21)
-    storage_format.advance(home, expected_epoch=0, target_epoch=21)
-
-
 @asynccontextmanager
 async def _serve_session(
     tmp_path: Path,
@@ -284,14 +273,14 @@ async def test_epoch_20_keeps_feature_and_base_sha_off_while_preserving_legacy_s
 
 @pytest.mark.asyncio
 async def test_variants_mutual_exclusion_and_required_cwd_validation(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path
 ) -> None:
     repo = tmp_path / "repo"
     _init_repo(repo)
     explicit_dir = tmp_path / "explicit"
     explicit_dir.mkdir()
     home = tmp_path / "home"
-    _enable_epoch_21(monkeypatch, home)
+    storage_format.advance(home, expected_epoch=0, target_epoch=21)
 
     profiles = repo / ".zeta" / "agents"
     profiles.mkdir(parents=True)
@@ -398,14 +387,14 @@ async def test_variants_mutual_exclusion_and_required_cwd_validation(
 
 @pytest.mark.asyncio
 async def test_worktree_retry_across_restart_conflict_secrecy_and_surfaces(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path
 ) -> None:
     repo = tmp_path / "repo"
     other_repo = tmp_path / "other-repo"
     base_sha = _init_repo(repo, remote=tmp_path / "remote.git")
     _init_repo(other_repo)
     home = tmp_path / "home"
-    _enable_epoch_21(monkeypatch, home)
+    storage_format.advance(home, expected_epoch=0, target_epoch=21)
 
     secret_op_id = "opaque-op-id-never-stored-9911"
     secret_task = "secret task body never stored in operations 7722"
@@ -685,12 +674,12 @@ async def test_worktree_retry_across_restart_conflict_secrecy_and_surfaces(
 
 @pytest.mark.asyncio
 async def test_in_flight_same_operation_returns_operation_busy(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path
 ) -> None:
     repo = tmp_path / "repo"
     _init_repo(repo)
     home = tmp_path / "home"
-    _enable_epoch_21(monkeypatch, home)
+    storage_format.advance(home, expected_epoch=0, target_epoch=21)
 
     backend = _GatedBackend()
     backend.release.set()
@@ -730,14 +719,14 @@ async def test_in_flight_same_operation_returns_operation_busy(
 
 @pytest.mark.asyncio
 async def test_crash_recovery_adopts_receiptless_worktree_and_ignores_mutated_bash_cwd(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path
 ) -> None:
     repo_a = tmp_path / "repo-a"
     repo_b = tmp_path / "repo-b"
     base_sha = _init_repo(repo_a)
     _init_repo(repo_b)
     home = tmp_path / "home"
-    _enable_epoch_21(monkeypatch, home)
+    storage_format.advance(home, expected_epoch=0, target_epoch=21)
 
     backend = _GatedBackend()
     backend.release.set()
@@ -795,12 +784,12 @@ async def test_crash_recovery_adopts_receiptless_worktree_and_ignores_mutated_ba
 
 @pytest.mark.asyncio
 async def test_crash_after_lifecycle_and_after_start_row_complete_without_duplicate_row(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path
 ) -> None:
     repo = tmp_path / "repo"
     _init_repo(repo)
     home = tmp_path / "home"
-    _enable_epoch_21(monkeypatch, home)
+    storage_format.advance(home, expected_epoch=0, target_epoch=21)
 
     backend = _GatedBackend()
     backend.release.set()
@@ -892,12 +881,12 @@ async def test_crash_after_lifecycle_and_after_start_row_complete_without_duplic
 
 @pytest.mark.asyncio
 async def test_mismatch_becomes_durable_unavailable_without_deleting_evidence(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path
 ) -> None:
     repo = tmp_path / "repo"
     _init_repo(repo)
     home = tmp_path / "home"
-    _enable_epoch_21(monkeypatch, home)
+    storage_format.advance(home, expected_epoch=0, target_epoch=21)
 
     backend = _GatedBackend()
     backend.release.set()
@@ -962,7 +951,7 @@ async def test_post_reservation_setup_failure_is_durable_failed_and_replays_stab
     repo = tmp_path / "repo"
     _init_repo(repo)
     home = tmp_path / "home"
-    _enable_epoch_21(monkeypatch, home)
+    storage_format.advance(home, expected_epoch=0, target_epoch=21)
 
     backend = _GatedBackend()
     backend.release.set()
@@ -1026,12 +1015,12 @@ async def test_post_reservation_setup_failure_is_durable_failed_and_replays_stab
 
 @pytest.mark.asyncio
 async def test_serve_capacity_cap_rejects_129th_operation_without_allocating_child(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path
 ) -> None:
     repo = tmp_path / "repo"
     _init_repo(repo)
     home = tmp_path / "home"
-    _enable_epoch_21(monkeypatch, home)
+    storage_format.advance(home, expected_epoch=0, target_epoch=21)
 
     backend = _GatedBackend()
     backend.release.set()
@@ -1102,7 +1091,7 @@ async def test_joined_cancellation_before_start_becomes_durable_failed_and_disca
     repo = tmp_path / "repo"
     _init_repo(repo)
     home = tmp_path / "home"
-    _enable_epoch_21(monkeypatch, home)
+    storage_format.advance(home, expected_epoch=0, target_epoch=21)
 
     backend = _GatedBackend()
     backend.release.set()
@@ -1176,12 +1165,12 @@ async def test_joined_cancellation_before_start_becomes_durable_failed_and_disca
 
 @pytest.mark.asyncio
 async def test_negotiated_worktree_without_operation_id_and_plan_mode_refusal(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path
 ) -> None:
     repo = tmp_path / "repo"
     base_sha = _init_repo(repo)
     home = tmp_path / "home"
-    _enable_epoch_21(monkeypatch, home)
+    storage_format.advance(home, expected_epoch=0, target_epoch=21)
 
     backend = _GatedBackend()
     backend.release.set()
@@ -1242,12 +1231,12 @@ async def test_negotiated_worktree_without_operation_id_and_plan_mode_refusal(
 
 @pytest.mark.asyncio
 async def test_worktree_ready_recovery_adopts_without_recreate_and_missing_becomes_unavailable(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path
 ) -> None:
     repo = tmp_path / "repo"
     base_sha = _init_repo(repo)
     home = tmp_path / "home"
-    _enable_epoch_21(monkeypatch, home)
+    storage_format.advance(home, expected_epoch=0, target_epoch=21)
 
     backend = _GatedBackend()
     backend.release.set()
@@ -1340,7 +1329,7 @@ async def test_cancel_during_reservation_does_not_create_worktree_or_branch(
     repo = tmp_path / "repo"
     _init_repo(repo)
     home = tmp_path / "home"
-    _enable_epoch_21(monkeypatch, home)
+    storage_format.advance(home, expected_epoch=0, target_epoch=21)
 
     backend = _GatedBackend()
     backend.release.set()
@@ -1404,12 +1393,12 @@ async def test_cancel_during_reservation_does_not_create_worktree_or_branch(
 
 @pytest.mark.asyncio
 async def test_ordinary_reserved_crash_before_lifecycle_and_dirty_worktree_kept_provenance(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path
 ) -> None:
     repo = tmp_path / "repo"
     base_sha = _init_repo(repo)
     home = tmp_path / "home"
-    _enable_epoch_21(monkeypatch, home)
+    storage_format.advance(home, expected_epoch=0, target_epoch=21)
 
     backend = _GatedBackend()
     async with _serve_session(tmp_path, backend, cwd=repo, home=home) as (

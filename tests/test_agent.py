@@ -62,7 +62,10 @@ from zeta.agent.background_lifecycle import (
     recover_agent_children,
 )
 from zeta.agent.background_owner import BackgroundAgentOwner, CancellationRequest
-from zeta.agent.child_context import _compose_child_system_prompt
+from zeta.agent.child_context import (
+    _child_base_system_prompt,
+    _compose_child_system_prompt,
+)
 from zeta.agent.child_run_owner import ChildRunTransitionOwner
 from zeta.agent.conversation_channel import ConversationChannel, child_stalled_prefix
 from zeta.agent.finish_gate import (
@@ -76,7 +79,6 @@ from zeta.agent.presets import (
     GENERAL_PRESET,
     AgentPreset,
 )
-from zeta.agent.runner import _child_base_system_prompt
 from zeta.config.settings import SettingsError, load_settings
 from zeta.core.abort import AbortGenerationRegistry
 from zeta.core.approval import ApprovalDecision, ApprovalPolicy
@@ -9966,14 +9968,16 @@ async def test_child_setup_cancellation_closes_registry_cwd_descriptor(
     )
     entered = threading.Event()
     release = threading.Event()
-    original_prompt = agent_runner_module._child_base_system_prompt
+    original_prompt = _child_base_system_prompt
 
     def block_prompt(*args: object, **kwargs: object) -> str | Message:
         entered.set()
         release.wait(5)
         return original_prompt(*args, **kwargs)
 
-    monkeypatch.setattr(agent_runner_module, "_child_base_system_prompt", block_prompt)
+    # test-contract: seam pause construction while it owns the cloned registry.
+    monkeypatch.setattr(agent_runner_module._child_context, "_child_base_system_prompt", block_prompt)
+    # test-contract: seam retain the child registry to inspect its closed cwd fd.
     original_clone = registry.clone_for_session
     clone_fds: list[int] = []
     cwd_fds: list[int] = []
@@ -9994,7 +9998,7 @@ async def test_child_setup_cancellation_closes_registry_cwd_descriptor(
     task.cancel()
     release.set()
     with pytest.raises(asyncio.CancelledError):
-        await task
+        await await_or_fail(task, what="child setup cancellation")
     assert clone_fds
     with pytest.raises(OSError):
         os.fstat(cwd_fds[0])

@@ -51,6 +51,7 @@ from zeta.core.child_spawn_operation import (
 from zeta.core.session import SessionManager
 from zeta.core.session_files import SessionInUseError
 from zeta.core.store import ConversationStore
+from zeta.storage_format import advance
 
 pytestmark = pytest.mark.platform
 
@@ -754,7 +755,7 @@ def test_epoch_20_refuses_writes_and_parent_deletion_removes_aggregate(tmp_path:
     store = opened.store
     session_id = opened.metadata.session_id
     try:
-        # Epoch 20 (current home) refuses before creating child-run-operations/.
+        # A legacy epoch-20 home refuses before creating child-run-operations/.
         gen20 = ParentGeneration.from_store(store)
         assert gen20.observed_storage_epoch == 20
         ident = ChildSpawnOperationIdentity.from_wire("epoch-gate", {"cwd": "/tmp"})

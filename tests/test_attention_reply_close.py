@@ -39,6 +39,7 @@ from zeta.project_inbox_replies import hook as attention_reply_hook
 from zeta.project_inbox_replies import poll_snapshot
 from zeta.project_inbox_replies.hook import AttentionReplyHook
 from zeta.runtime.project_registry_state import ProjectRegistryState
+from zeta.storage_format import writer_epoch
 
 
 @dataclass
@@ -394,7 +395,7 @@ def test_below_the_feature_epoch_a_user_reply_is_refused_and_the_journal_still_c
         journal = env.record("B", relayed)
         assert (journal.status, journal.resolved_by) == ("resolved", None)
         [notice] = notices
-        assert f"storage-format advance --expected-epoch 19 --target-epoch {storage_format.writer_epoch()}" in notice.text
+        assert f"storage-format advance --expected-epoch 19 --target-epoch {writer_epoch()}" in notice.text
 
 
 def test_a_restart_repeats_no_notice_and_other_sessions_never_speak_for_a_dead_owner(tmp_path: Path) -> None:

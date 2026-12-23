@@ -154,13 +154,7 @@ def storage_upgrade(home_epoch: int) -> StorageUpgrade | None:
 # is written by restart recovery at or above APPROVAL_RESTART_REASON's epoch.
 # This is the one owner; _incremental_validation and the registry import it.
 APPROVAL_RESOLUTION_REASONS: Final[frozenset[str]] = frozenset(
-    {
-        "controller_disconnected",
-        "turn_canceled",
-        "child_cleanup",
-        "grace_expired",
-        "server_restarted",
-    }
+    {"controller_disconnected", "turn_canceled", "child_cleanup", "grace_expired", "server_restarted"}
 )
 
 
@@ -245,31 +239,23 @@ ACCEPTED_KEY_SETS: Final[dict[str, frozenset[str]]] = {
         "in_flight_attempts", "outbox",
     }),
     "zeta.new_session_operation_v1": frozenset({
-        "version", "operation_digest", "request_identity_digest", "initial_settings",
-        "initial_settings_state",
+        "version", "operation_digest", "request_identity_digest", "initial_settings", "initial_settings_state",
     }),
     "zeta.child_run_spawn_operation_v1": frozenset({"version", "records"}),
-    "zeta.child_run_spawn_operation_v1.worktree": frozenset({
-        "name", "path", "branch", "base", "base_sha",
-    }),
-    "agent_lifecycle.worktree": frozenset({
-        "name", "path", "branch", "base", "base_sha", "state",
-    }),
+    "zeta.child_run_spawn_operation_v1.worktree": frozenset({"name", "path", "branch", "base", "base_sha"}),
+    "agent_lifecycle.worktree": frozenset({"name", "path", "branch", "base", "base_sha", "state"}),
     "zeta.session_tree_budget_window_event_v1": frozenset({
         "transition", "event_id", "window_id", "session_tree_budget_window", "metric", "threshold_percent",
         "source_session_id", "source_kind", "previous_window_id", "skipped_windows",
     }),
     "zeta.new_session_operation_v2": frozenset({
-        "version", "operation_digest", "request_identity_digest", "initial_settings",
-        "initial_settings_state",
+        "version", "operation_digest", "request_identity_digest", "initial_settings", "initial_settings_state",
     }),
     "zeta.new_session_operation_initial_settings_v2": frozenset({
         "provider", "model", "cwd", "approval_mode", "session_tree_budget", "session_tree_budget_window",
     }),
     "zeta.notification_context_v1": frozenset({"version", "matches"}),
-    "notification_context_match": frozenset({
-        "registration_row_id", "work", "correlation_key", "notification_ids",
-    }),
+    "notification_context_match": frozenset({"registration_row_id", "work", "correlation_key", "notification_ids"}),
     "notification_context_work": frozenset({"kind", "id"}),
     "notification_context_envelope": frozenset({"data", "label"}),
     "notification_marker": frozenset({"notification_id"}),

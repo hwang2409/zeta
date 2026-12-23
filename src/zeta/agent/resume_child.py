@@ -38,13 +38,17 @@ from .background_lifecycle import (
     _recoverable_marker,
     finish_background_child,
 )
-from .child_context import resolve_child_backend
+from .child_context import (
+    ChildRecoveryPolicyError,
+    _build_child_loop,
+    resolve_child_backend,
+)
 from .child_run_owner import ChildControlError
 from .presets import AgentPreset
 from .provider_failover import reconcile_after_restart
 from .recovery_lease import acquire_recovery_subtree
 from .resume_descriptor import child_policy_bounds, restore_preset
-from .runner import ChildRecoveryPolicyError, _build_child_loop, _run_installed_child
+from .runner import _run_installed_child
 from .tool_results import validated_tool_result
 from .turn_limit import turn_control_for
 
