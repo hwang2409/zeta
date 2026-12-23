@@ -198,6 +198,21 @@ def _terminalize(state: dict, row: dict, now: datetime, effect: dict | None) -> 
         _receipt(state, row).update(result="deny", reason="effect_not_started")
 
 
+class StatusRejected(w.AuthorityRefusal):
+    """A completely proved refusal of one status delivery, not a local failure."""
+
+
+@contextmanager
+def permanent_status_checks():
+    """Use only around pure checks, never around local reads or writes."""
+    try:
+        yield
+    except StatusRejected:
+        raise
+    except w.AuthorityRefusal as exc:
+        raise StatusRejected(exc.code) from None
+
+
 @dataclass(frozen=True, slots=True)
 class StatusPermit:
     head: s.SecurityHead
@@ -283,25 +298,28 @@ class AuthorityPolicy:
             state = self._existing(store)
             policy = self._active(state)
             operator = s.active_root(state, "operator_root")
-            self._remote_root(operator, now)
-            self._remote_root(s.active_root(state, "recovery_root"), now)
+            recovery = s.active_root(state, "recovery_root")
             cert = next((r for r in state["certificates"] if r["certificate_id"] == certificate_id), None)
-            w.require(cert is not None and cert["tbs"]["subject_key_id"] == key_id, "setup_required")
-            tbs = cert["tbs"]
-            w.require(cert["status"] == "active" and not s.matched_revocations(
-                cert, s.revocation_map(state["policy_head"]["revocations"])), "certificate_revoked")
-            w.require(tbs["kind"] == "device" and tbs["issuer_root_key_id"] == operator["key_id"]
-                      and "status.publish" in tbs["capability_ceiling"]
-                      and device_id in tbs["target_ceiling"]["device_ids"]
-                      and project_id in tbs["target_ceiling"]["project_ids"], "certificate_ceiling")
-            cb = s.root_bounds(tbs)
-            pb = w.interval(policy["issued_at"], policy["expires_at"])
-            w.valid_at(cb, now)
-            w.valid_at(pb, now)
-            target = {"device_id": device_id, "project_id": project_id}
-            env = {"principal": "device", "capability": "status.publish", "target": target}
-            result, reason = _decision(env, policy, AdmissionFacts())
-            w.require((result, reason) == ("permit", "policy_grant"), reason)
+            w.require(cert is not None, "setup_required")
+            with permanent_status_checks():
+                self._remote_root(operator, now)
+                self._remote_root(recovery, now)
+                w.require(cert["tbs"]["subject_key_id"] == key_id, "certificate_binding")
+                tbs = cert["tbs"]
+                w.require(cert["status"] == "active" and not s.matched_revocations(
+                    cert, s.revocation_map(state["policy_head"]["revocations"])), "certificate_revoked")
+                w.require(tbs["kind"] == "device" and tbs["issuer_root_key_id"] == operator["key_id"]
+                          and "status.publish" in tbs["capability_ceiling"]
+                          and device_id in tbs["target_ceiling"]["device_ids"]
+                          and project_id in tbs["target_ceiling"]["project_ids"], "certificate_ceiling")
+                cb = s.root_bounds(tbs)
+                pb = w.interval(policy["issued_at"], policy["expires_at"])
+                w.valid_at(cb, now)
+                w.valid_at(pb, now)
+                target = {"device_id": device_id, "project_id": project_id}
+                env = {"principal": "device", "capability": "status.publish", "target": target}
+                result, reason = _decision(env, policy, AdmissionFacts())
+                w.require((result, reason) == ("permit", "policy_grant"), reason)
             assignments = sum(row["state"] != "denied" and row["assignment_day"] == now.date().isoformat()
                               for row in state["replay"])
             return StatusPermit(s.security_head(state), operator["key_id"], tbs["subject_public_key"], cb, pb,

@@ -1070,6 +1070,13 @@ class SessionTreeBudget:
         assert snapshot is not None
         return snapshot
 
+    def status_snapshot(self, now: datetime) -> BudgetSnapshot | BudgetWindowSnapshot | None:
+        """Read the current ledger off-loop without a rollover or outbox write."""
+        with self._locked() as (_, _, ledger):
+            if isinstance(ledger, _WindowLedger):
+                ledger.advance(now)
+            return None if ledger is None else ledger.snapshot()
+
     async def snapshot(self) -> BudgetSnapshot | BudgetWindowSnapshot | None:
         if self.on_window_events is None:
             return await run_must_complete_thread_call(lambda: self._transact(

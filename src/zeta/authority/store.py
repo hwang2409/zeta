@@ -117,6 +117,7 @@ def authority_held() -> bool:
 class SecurityHead:
     state_revision: int
     digest: str
+    active_enrollments: frozenset[str] = frozenset()
 
 
 def security_head(state: dict | None) -> SecurityHead:
@@ -126,7 +127,10 @@ def security_head(state: dict | None) -> SecurityHead:
     certificates = sorted((r["certificate_id"], r["tbs"]["subject_key_id"], r["status"],
                            r["tbs"]["not_before"], r["tbs"]["not_after"]) for r in state["certificates"])
     payload = {"roots": roots, "policy_head": state["policy_head"], "certificates": certificates}
-    return SecurityHead(state["state_revision"], w.sha(w.canonical(payload)))
+    revoked = revocation_map(state["policy_head"]["revocations"])
+    active = frozenset(r["certificate_id"] for r in state["certificates"]
+                       if r["status"] == "active" and not matched_revocations(r, revoked))
+    return SecurityHead(state["state_revision"], w.sha(w.canonical(payload)), active)
 
 
 @contextmanager

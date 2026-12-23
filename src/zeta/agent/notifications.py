@@ -429,17 +429,15 @@ class AgentNotificationMixin:
         self, event: StreamEvent, turn_id: str | None, outcome: str,
         receipt: set[str], *, defer_turn_end: bool,
     ) -> StreamEvent:
-        if (
-            not receipt or outcome != "finished" or self._abort_admitted
-            or (self.child_turn_control and self.child_turn_control.exhausted)
-        ):
-            return event
-        message_ids = tuple(sorted(receipt))
-        if defer_turn_end:
-            return replace(event, inbox_message_ids=message_ids)
-        await self.store.append_turn_end_async(
-            turn_id or uuid.uuid4().hex, "completed", inbox_message_ids=message_ids,
+        completed = outcome == "finished" and not self._abort_admitted and not (
+            self.child_turn_control and self.child_turn_control.exhausted
         )
+        message_ids = tuple(sorted(receipt)) if completed else ()
+        if defer_turn_end:
+            return replace(event, inbox_message_ids=message_ids) if message_ids else event
+        if message_ids or getattr(self, "mesh_status_owner", None) is not None:
+            reason = "completed" if completed else "user_stop" if self._abort_admitted else "error"
+            await self.store.append_turn_end_async(turn_id or uuid.uuid4().hex, reason, inbox_message_ids=message_ids)
         return event
 
     @contextmanager

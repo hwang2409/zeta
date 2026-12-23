@@ -400,8 +400,14 @@ def test_concurrent_first_starts_all_open_one_empty_home(tmp_path: Path) -> None
     assert verify(tmp_path).writer_epoch == storage_format.WRITER_EPOCH
     assert sorted(path.name for path in tmp_path.iterdir()) == [
         ".storage-format.lock",
+        "mesh",
         "storage-format.json",
     ]
+    from zeta.mesh_status.receiver import decode_receivers
+    from zeta.mesh_status.store import RECEIVERS
+
+    state = decode_receivers((tmp_path / "mesh" / RECEIVERS).read_bytes())
+    assert state["shells"] == state["heads"] == []
 
 
 def test_advance_is_exclusive_across_processes(tmp_path: Path) -> None:

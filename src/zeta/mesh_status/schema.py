@@ -10,6 +10,7 @@ from ..project_schema import validate_project_id
 from ..relay.address import valid_address
 from ..relay.message import address_project
 from ..storage_format import ACCEPTED_KEY_SETS, require_closed_variant
+from .wake_facts import validate as validate_wake_facts
 
 MAX_WRAPPER = 64 << 10
 LIFETIME = timedelta(minutes=5)
@@ -183,7 +184,7 @@ def validate_time(tbs: dict, now: datetime, certificate: tuple, policy: tuple) -
 
 def validate_tbs(tbs: dict) -> None:
     w.exact(tbs, "schema mesh_id device_id orchestrator_id project_id relay_address revision observed_at "
-                 "expires_at signer rotation observed declared")
+                 "expires_at signer rotation wake_facts observed declared")
     w.enum(tbs["schema"], ("mesh_status.v1",))
     w.digest(tbs["mesh_id"])
     w.device(tbs["device_id"])
@@ -197,6 +198,7 @@ def validate_tbs(tbs: dict) -> None:
     for digest in w.exact(tbs["signer"], "key_id certificate_id").values():
         w.digest(digest)
     _rotation(tbs["rotation"], w.integer(tbs["revision"], 1))
+    validate_wake_facts(tbs["wake_facts"])
     _observed(tbs["observed"])
     declarations = declared(tbs["declared"])
     w.require(tbs["project_id"] is not None or not declarations["recent_merges"])

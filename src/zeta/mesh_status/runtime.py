@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+from concurrent.futures import Future
 from datetime import UTC, datetime
 from importlib.metadata import entry_points
 from threading import Event
@@ -13,6 +14,7 @@ from ..authority import wire as w
 from ..core.child_runs import read_child_run_metadata
 from ..core.session_execution import session_owner
 from ..core.session_files import SessionError
+from ..core.session_tree_budget import BudgetError
 from ..core.thread_call import run_must_complete_thread_call
 from ..relay.address import valid_address
 from ..relay.bridge import RelayNotEnrolled
@@ -125,27 +127,56 @@ class StatusOwner:
             self._last_result = {"state": terminal, "public_text": {"code": "turn_" + terminal, "args": {}}}
         self._wake.set()
 
-    async def _facts(self):
+    def _capture(self):
+        """Owner-thread reads, no waits or filesystem access."""
         loop = self.loop
         store = loop.store
-        budget = loop.session_tree_budget_snapshot
         relay = loop.relay_status() or {}
         state = ("approval" if store.pending_approval_page_now(limit=1).items else "running") if loop._turn_active else (
             "failed" if self._last_result and self._last_result["state"] == "failed" else "idle")
         health = "degraded" if getattr(loop, "project_context_health", None) or relay.get("state") in (
             "degraded", "reconnecting", "revoked") else "healthy"
-        owner, attention, children = await asyncio.to_thread(
-            _disk_facts, store.session_dir, store.directory_fd, self.epoch, store.session_id)
+        terminal = None
+        entry = store.last_turn_end()
+        if entry is not None:
+            result = {"completed": "completed", "error": "failed", "disconnect": "failed", "user_stop": "cancelled"}
+            terminal = {"result_id": entry.id, "state": result[entry.data["reason"]],
+                        "request_source": None, "notify_on_complete": False}
+        budget_owner = loop.context_assembler.request_admission.tree_budget
+        return state, health, relay.get("address"), terminal, budget_owner, self._last_result
+
+    def _facts(self, event_loop, now):
+        """Called by the blocking publisher under the status fence."""
+        capture = Future()
+
+        def collect():
+            try:
+                capture.set_result(self._capture())
+            except Exception as exc:  # noqa: BLE001 - transfer owner error to the worker
+                capture.set_exception(exc)
+
+        event_loop.call_soon_threadsafe(collect)
+        try:
+            state, health, address, terminal, budget_owner, last_result = capture.result(timeout=5)
+            budget = budget_owner.status_snapshot(now) if budget_owner else None
+        except (TimeoutError, BudgetError, OSError, SessionError, ValueError, KeyError, TypeError):
+            raise w.AuthorityRefusal("wake_source_unavailable") from None
+        store = self.loop.store
+        owner, attention, children = _disk_facts(store.session_dir, store.directory_fd, self.epoch, store.session_id)
         launcher = owner[0] if owner else None
         return {"session_id": store.session_id, "project_id": self.metadata.project_id,
-                "relay_address": relay.get("address"), "observed": {
+                "relay_address": address, "observed": {
                     "runtime": {"state": state, "health": health if owner is not None else "unknown",
                                 "resident": launcher is not None, "launcher": launcher},
                     "budgets": {"assignments": None, "tokens": budget.used.tokens if budget else None,
                                 "in_flight": budget.in_flight if budget else None},
-                    "attention": attention, "children": children,
-                    "last_result": self._last_result,
-                }}
+                    "attention": attention, "children": children, "last_result": last_result,
+                }, "wake_facts": {"terminal": terminal, "tap_operation_ids": [], "retry_pending": False,
+                                  "recovery_pending": False, "blockers": [], "budget": {
+                                      "used": budget.used.tokens if budget else None,
+                                      "limit": budget.limits.tokens if budget else None,
+                                      "exhausted": bool(budget and budget.exhausted),
+                                  }}}
 
     async def _reconcile(self):
         try:
@@ -153,10 +184,11 @@ class StatusOwner:
         except (OSError, w.AuthorityRefusal):
             pass
 
-    async def _commit(self, function, *args, facts):
+    async def _commit(self, function, *args):
         cancelled = Event()
+        event_loop = asyncio.get_running_loop()
         worker = asyncio.create_task(run_must_complete_thread_call(
-            lambda: function(*args, facts=facts, cancelled=cancelled.is_set)))
+            lambda: function(*args, facts=lambda now: self._facts(event_loop, now), cancelled=cancelled.is_set)))
         try:
             return await asyncio.shield(worker)
         except asyncio.CancelledError:
@@ -189,19 +221,19 @@ class StatusOwner:
             producer = self.producer
             if operation == "get":
                 return await asyncio.to_thread(producer.get_local)
-            facts = await self._facts()
             if operation == "publish":
                 declared = {k: params[k] for k in ("lanes", "blockers", "recent_merges")}
-                signed = await self._commit(producer.publish, declared, params["expected_revision"], facts=facts)
+                signed = await self._commit(producer.publish, declared, params["expected_revision"])
             elif operation == "rotate":
-                signed = await self._commit(producer.rotate_controlled, params["expected_revision"], facts=facts)
+                signed = await self._commit(producer.rotate_controlled, params["expected_revision"])
             else:
-                signed = await self._commit(producer.recover_without_control, params["expected_state"], facts=facts)
+                signed = await self._commit(producer.recover_without_control, params["expected_state"])
             await self._send(signed)
             return await asyncio.to_thread(producer.get_local)
 
     async def _run(self):
         first = True
+        event_loop = asyncio.get_running_loop()
         while True:
             reason = "heartbeat"
             if not first:
@@ -220,13 +252,12 @@ class StatusOwner:
                 continue
             async with self._serial:
                 try:
-                    facts = await self._facts()
-                    retry = await asyncio.to_thread(producer.retry, facts=facts)
+                    retry = await asyncio.to_thread(producer.retry, facts=lambda now: self._facts(event_loop, now))
                     if retry is not None and (first or producer.delivery in ("failed", "pending")
                                               or retry["tbs"]["rotation"] == {"kind": "no_control"}):
                         await self._send(retry)
                         continue
-                    signed = await self._commit(producer.refresh, reason, facts=facts)
+                    signed = await self._commit(producer.refresh, reason)
                     await self._send(signed)
                 except (w.AuthorityRefusal, OSError):
                     pass

@@ -4593,6 +4593,28 @@ registry; `-32000` when project storage is invalid or unavailable or the
 project limit is reached. An unnegotiated method returns `-32601`. Registry
 I/O and the Git check run off the event loop.
 
+### mesh status (`mesh_status_v1` feature)
+
+The verified list, get, and event return the receiver-verified status body.
+Each status body requires a signed `wake_facts` object. It contains sorted tap
+operation IDs, an optional terminal result with closed provenance, retry and
+recovery flags, budget counters with an exhaustion flag, and sorted blocker
+occurrences with their first committed UTC timestamps. It contains no free
+text, credentials, or key material. Its canonical encoding is limited to 16 KiB
+and the signed wrapper to 64 KiB. A legacy wrapper without `wake_facts` is not
+accepted. The status facts are not a capability or an authorization request.
+
+```text
+verified status → commit locally → ack relay cursor
+permanent refusal → drop without receiver writes → ack relay cursor
+local check/write unavailable → leave cursor unacknowledged → retry
+```
+
+The receiver retains at most 256 enrolled identities. Expiry removes the current
+head, not the enrollment slot. A verified certificate rotation reuses its
+identity; revocation releases the slot only after the receiver state change.
+The epoch-26 receiver store does not persist `wake_facts` or history.
+
 ### process status
 
 `process_status` takes `{}`. controllers and observers get the same live process snapshot:

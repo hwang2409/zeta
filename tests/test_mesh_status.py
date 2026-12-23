@@ -32,7 +32,10 @@ GRANT = {"capability": "status.publish", "projects": [PROJECT], "machines": ["re
 
 
 def facts():
-    return {"session_id": "a" * 32, "project_id": PROJECT, "relay_address": SENDER, "observed": {
+    return {"session_id": "a" * 32, "project_id": PROJECT, "relay_address": SENDER, "wake_facts": {
+        "tap_operation_ids": [], "terminal": None, "retry_pending": False, "recovery_pending": False,
+        "budget": {"used": None, "limit": None, "exhausted": False}, "blockers": [],
+    }, "observed": {
         "runtime": {"state": "idle", "resident": True, "launcher": "serve", "health": "unknown"},
         "budgets": {"tokens": None, "assignments": None, "in_flight": 0},
         "attention": {"action_required_total": 0, "info_total": 0, "items": [], "truncated": False},
@@ -49,7 +52,7 @@ def sample():
                     "signer": {"key_id": digest, "certificate_id": digest}, "rotation": None,
                     "observed": source["observed"] | {"policy": {"id": "policy", "revision": 1,
                                                                 "hash": digest, "source": "standing"}},
-                    "declared": DECLARED}, "signature": "A" * 86}
+                    "declared": DECLARED, "wake_facts": source["wake_facts"]}, "signature": "A" * 86}
 
 
 class MemorySigner:
@@ -171,7 +174,7 @@ def test_status_requires_standing_grant_and_device_certificate(pair, policy_upda
 
 
 @pytest.mark.platform
-def test_receiver_capacity_prunes_expired_tombstone_before_admission(pair):
+def test_receiver_capacity_retains_shells_after_expiry(pair):
     trust, producer, receiver, _ = pair
     receiver_file = trust.home / "mesh" / store.RECEIVERS
     assert w.decode(receiver_file.read_bytes())["heads"] == []
@@ -197,17 +200,19 @@ def test_receiver_capacity_prunes_expired_tombstone_before_admission(pair):
     full = receiver_file.read_bytes()
     assert len(w.decode(full)["heads"]) == 256
     overflow = rotate(latest, 256)
-    with pytest.raises(AuthorityRefusal, match="^receiver_capacity$"):
+    with pytest.raises(AuthorityRefusal, match="^receiver_identity_capacity$"):
         deliver(receiver, overflow, trust.clock.now)
     assert receiver_file.read_bytes() == full
     assert receiver.get_verified("receiver") == latest["tbs"]
 
     trust.clock.now = NOW + schema.LIFETIME + schema.SKEW
-    assert deliver(receiver, overflow, NOW + timedelta(seconds=1)) == "verified"
-    heads = w.decode(receiver_file.read_bytes())["heads"]
-    assert len(heads) == 256
-    assert first["tbs"]["orchestrator_id"] not in {row["orchestrator_id"] for row in heads}
-    assert receiver.get_verified("receiver") == overflow["tbs"]
+    assert receiver.get_verified("receiver") == latest["tbs"]
+    state = w.decode(receiver_file.read_bytes())
+    assert len(state["heads"]) == 255
+    assert len(state["shells"]) == 256
+    with pytest.raises(AuthorityRefusal, match="^receiver_identity_capacity$"):
+        deliver(receiver, overflow, NOW + timedelta(seconds=1))
+
 
 
 @pytest.mark.platform
@@ -466,7 +471,9 @@ async def test_real_serve_socket_negotiates_status_and_removes_invalidated_view(
         other_reader, other_writer = await asyncio.wait_for(asyncio.open_unix_connection(str(server.socket_path)), hang_guard(10))
         await _request(other_reader, other_writer, 1, "hello", {"protocol_version": "1.2", "role": "observer",
                                                                "features": ["serve_observers"]})
-        signed = await asyncio.to_thread(producer.publish, DECLARED, 0, facts=facts())
+        source = facts()
+        source["wake_facts"]["budget"] = {"used": 12, "limit": 12, "exhausted": True}
+        signed = await asyncio.to_thread(producer.publish, DECLARED, 0, facts=source)
         assert await asyncio.to_thread(deliver, receiver, signed, trust.clock.now) == "verified"
         event = await _event(reader, "mesh_status_verified")
         assert event["data"] == signed["tbs"]
@@ -538,9 +545,34 @@ async def test_loopback_relay_commits_before_ack_and_never_writes_inbox(tmp_path
             watched.append(w.decode(durable)["heads"][0]["digest"])
             return await h.wire.fake.handle(request)
 
-        h.wire.faults["ack"].append(check_commit)
-        await h.bridge.send_mesh_status(h.address, signed)
+        legacy = w.decode(signed)
+        del legacy["tbs"]["wake_facts"]
+        raw = w.canonical(legacy)
+        initial = (home / "mesh" / store.RECEIVERS).read_bytes()
+
+        async def check_reject(request):
+            assert (home / "mesh" / store.RECEIVERS).read_bytes() == initial
+            return await h.wire.fake.handle(request)
+
+        h.wire.faults["ack"].append(check_reject)
+        await h.bridge._client.send(h.bridge._join, message_id(raw), h.address, "info", transport.TITLE, raw.decode())
         assert await h.wire.next("ack") == {"cursor": 1}
+        original_write = store.write
+
+        def unavailable(dfd, name, row, limit):
+            if name == store.RECEIVERS:
+                raise OSError("simulated receiver write failure")
+            original_write(dfd, name, row, limit)
+
+        monkeypatch.setattr(store, "write", unavailable)
+        await h.bridge.send_mesh_status(h.address, signed)
+        retry = await h.clock.pending(1)
+        assert h.wire.calls["ack"] == 1
+        assert (home / "mesh" / store.RECEIVERS).read_bytes() == initial
+        monkeypatch.setattr(store, "write", original_write)
+        h.wire.faults["ack"].append(check_commit)
+        retry.set()
+        assert await h.wire.next("ack") == {"cursor": 2}
         assert watched == [w.sha(w.canonical(signed))]
         assert await asyncio.to_thread(receiver.list_verified) == [signed["tbs"]]
         assert await h.records() == []
@@ -578,3 +610,127 @@ authority.activate_policy(sys.stdin.buffer.read(), authority.inspect().state_rev
         })]
     finally:
         unsubscribe()
+
+
+@pytest.mark.parametrize("patch", [
+    {"tap_operation_ids": ["b", "a"]},
+    {"tap_operation_ids": ["a", "a"]},
+    {"tap_operation_ids": [str(i).zfill(2) for i in range(33)]},
+    {"retry_pending": True},
+    {"budget": {"used": None, "limit": 1, "exhausted": False}},
+    {"budget": {"used": True, "limit": 1, "exhausted": True}},
+    {"budget": {"used": 1, "limit": 1, "exhausted": False}},
+    {"terminal": {"result_id": "id", "state": "completed", "request_source": "invented", "notify_on_complete": False}},
+    {"unknown": False},
+])
+def test_wake_facts_rejects_incoherent_or_open_values(patch):
+    wrapper = sample()
+    wrapper["tbs"]["wake_facts"].update(patch)
+    with pytest.raises(AuthorityRefusal, match="^invalid_schema$"):
+        schema.decode(w.canonical(wrapper))
+
+
+@pytest.mark.platform
+def test_wake_occurrence_commit_and_verified_continuity(pair):
+    trust, producer, receiver, directory = pair
+    first_facts = facts()
+    first_facts["wake_facts"]["terminal"] = {
+        "result_id": "finished-1", "state": "failed", "request_source": "imessage", "notify_on_complete": True,
+    }
+    declarations = DECLARED | {"blockers": [{"id": "operator", "class": "operator_decision",
+                                            "public_text": None, "attention_id": None}]}
+    first = producer.publish(declarations, 0, facts=first_facts)
+    assert deliver(receiver, first) == "verified"
+    wake = first["tbs"]["wake_facts"]
+    assert wake["blockers"][0]["blocked_at"] == w.ts(NOW)
+    trust.clock.now += timedelta(seconds=1)
+    second = producer.refresh("heartbeat", facts=first_facts)
+    assert second["tbs"]["wake_facts"] == wake
+    assert deliver(receiver, second) == "verified"
+    changed = first_facts | {"wake_facts": first_facts["wake_facts"] | {
+        "terminal": wake["terminal"] | {"request_source": "web"},
+    }}
+    with pytest.raises(AuthorityRefusal, match="^status_occurrence_conflict$"):
+        producer.refresh("heartbeat", facts=changed)
+    assert (directory / store.LOCAL).read_bytes() == w.canonical(second)
+    signed_conflict = sign("status", second["tbs"] | {"revision": 3, "wake_facts": wake | {
+        "terminal": changed["wake_facts"]["terminal"],
+    }}, trust.subject)
+    receiver_path = trust.home / "mesh" / store.RECEIVERS
+    retained = receiver_path.read_bytes()
+    with pytest.raises(AuthorityRefusal, match="^status_occurrence_conflict$"):
+        deliver(receiver, signed_conflict)
+    assert receiver_path.read_bytes() == retained
+    assert receiver.get_verified("receiver")["wake_facts"] == wake
+    producer.publish(DECLARED, 2, facts=first_facts)
+    trust.clock.now += timedelta(seconds=1)
+    reopened = producer.publish(declarations, 3, facts=first_facts)["tbs"]["wake_facts"]["blockers"][0]
+    assert reopened["blocker_id"] != wake["blockers"][0]["blocker_id"]
+    assert reopened["blocked_at"] == w.ts(trust.clock.now)
+
+
+def test_daily_history_admission_uses_headers_not_current_shell_count():
+    from zeta.authority.policy import StatusRejected
+    from zeta.mesh_status.transport import admit_history_identity
+
+    identities = [{"mesh_id": w.sha(b"mesh"), "device_id": "device", "orchestrator_id": f"{i:032x}"}
+                  for i in range(257)]
+    day, next_day = "2026-01-01", "2026-01-02"
+    assert admit_history_identity([], day, []) == [{"utc_day": day, "identities": []}]
+    staged = admit_history_identity([], day, identities[:255], identities[255])
+    assert staged == [{"utc_day": day, "identities": [row | {"cells": []} for row in identities[:256]]}]
+    before = w.canonical(staged)
+    with pytest.raises(StatusRejected, match="^history_identity_capacity$"):
+        admit_history_identity(staged, day, identities[1:256], identities[256])
+    assert w.canonical(staged) == before
+    assert admit_history_identity(staged, day, identities[1:256], identities[0]) == staged
+    rollover = admit_history_identity(staged, next_day, identities[1:256], identities[256])
+    assert rollover == staged + [{"utc_day": next_day, "identities": [row | {"cells": []} for row in identities[1:]]}]
+
+
+@pytest.mark.platform
+def test_same_identity_certificate_rotation_reuses_shell_and_revocation_frees_it(pair):
+    trust, producer, receiver, _ = pair
+    path = trust.home / "mesh" / store.RECEIVERS
+    first = producer.publish(DECLARED, 0, facts=facts())
+    assert deliver(receiver, first) == "verified"
+    old = producer.certificate_id
+    producer.certificate_id = trust.install(status_certificate(trust, not_after=w.ts(NOW + timedelta(minutes=30))))
+    assert receiver.list_verified() == []
+    assert w.decode(path.read_bytes())["shells"][0]["presentation_state"] == "security_invalidated"
+    trust.clock.now += timedelta(seconds=1)
+    rotated = producer.refresh("heartbeat", facts=facts())
+    assert deliver(receiver, rotated, trust.clock.now) == "verified"
+    [shell] = w.decode(path.read_bytes())["shells"]
+    assert shell["enrollment_certificate_id"] == producer.certificate_id
+    assert shell["first_verified_at"] == w.ts(NOW)
+    assert shell["last_verified_at"] == w.ts(trust.clock.now)
+    old_revocation = {"kind": "certificate", "id": old, "effective_at": w.ts(trust.clock.now)}
+    successor = sign("policy", trust.successor(grants=[GRANT], revocations=[old_revocation]), trust.operator)
+    trust.policy.activate_policy(successor, trust.policy.inspect().state_revision)
+    assert len(w.decode(path.read_bytes())["shells"]) == 1
+    current_revocation = old_revocation | {"id": producer.certificate_id}
+    revocations = sorted([old_revocation, current_revocation], key=lambda row: row["id"])
+    successor = sign("policy", trust.successor(grants=[GRANT], revocations=revocations), trust.operator)
+    trust.policy.activate_policy(successor, trust.policy.inspect().state_revision)
+    state = w.decode(path.read_bytes())
+    assert state["heads"] == state["shells"] == []
+
+
+def test_receiver_maximum_shell_and_head_store_fits_bound():
+    from zeta.mesh_status.receiver import decode_receivers
+
+    state = store.empty_receivers()
+    stamp = w.ts(NOW)
+    digest = w.sha(b"bounded")
+    for i in range(256):
+        identity = {"mesh_id": digest, "device_id": "z" * 64, "orchestrator_id": f"{i:032x}", "project_id": PROJECT}
+        state["shells"].append(identity | {"enrollment_certificate_id": digest, "first_verified_at": stamp,
+                                            "last_verified_at": stamp, "presentation_state": "security_invalidated"})
+        state["heads"].append(identity | {"certificate_id": digest, "subject_key_id": digest, "policy_id": "p" * 128,
+                                          "policy_revision": w.MAX_INTEGER, "revision": w.MAX_INTEGER, "digest": digest,
+                                          "expires_at": stamp, "state": "invalidated", "invalidated_reason": "authority_changed",
+                                          "invalidated_authority_revision": w.MAX_INTEGER})
+    encoded = w.canonical(state)
+    assert len(encoded) <= store.MAX_RECEIVERS == 524_288
+    assert decode_receivers(encoded) == state

@@ -17,7 +17,7 @@ from ..storage_format import StorageFeature, feature_enabled
 FENCE = "status.fence"
 RECEIVERS = "status_receivers.v1.json"
 LOCAL = "mesh_status.v1.json"
-MAX_RECEIVERS = 256 << 10
+MAX_RECEIVERS = 512 << 10
 EMPTY_HEAD = w.sha(w.canonical(None))
 _LOCAL = threading.local()
 _FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
@@ -134,7 +134,7 @@ def write(dfd: int, name: str, row: dict, limit: int):
 
 def empty_receivers(digest=EMPTY_HEAD, started=None):
     return {"version": 1, "state": "ready" if started is None else "rebuilding",
-            "rebuild_started_at": started, "authority_digest": digest, "heads": []}
+            "rebuild_started_at": started, "authority_digest": digest, "heads": [], "shells": []}
 
 
 def initialize(home_fd: int, previous_epoch: int):

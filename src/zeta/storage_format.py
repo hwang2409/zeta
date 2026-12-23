@@ -212,7 +212,7 @@ GATED_HOME_PATHS: Final[tuple[tuple[str, str], ...]] = (
 ACCEPTED_KEY_SETS: Final[dict[str, frozenset[str]]] = {
     "zeta.mesh_status.v1": frozenset({"tbs", "signature"}),
     "zeta.mesh_status_receivers.v1": frozenset({"version", "state", "rebuild_started_at",
-                                               "authority_digest", "heads"}),
+                                               "authority_digest", "heads", "shells"}),
     "acp_config": frozenset({"agents"}),
     "acp_agent_config": frozenset({"command", "args", "enabled"}),
     # Retired: stored google entries stay readable; no writer.

@@ -10,7 +10,7 @@ from uuid import uuid4
 from ..authority import store as authority_store
 from ..authority import wire as w
 from ..authority.policy import AuthorityPolicy
-from . import schema, store
+from . import schema, store, wake_facts
 from .receiver import EVENT_CHANGED, enqueue
 
 
@@ -81,6 +81,8 @@ class MeshStatus:
             tbs = signed["tbs"]
             if schema.expired(w.timestamp(tbs["expires_at"]), now):
                 return None
+            if callable(facts):
+                facts = facts(now)
             key, permit = self._permit(facts["project_id"], now)
             w.require(self._bound(tbs, facts, key, permit), "status_outside_authority")
             schema.validate_time(tbs, now, permit.certificate_bounds, permit.policy_bounds)
@@ -121,6 +123,8 @@ class MeshStatus:
                     w.valid_at(schema.status_interval(old), now)
                     rotation = {"kind": "controlled", "retires_orchestrator_id": old["orchestrator_id"],
                                 "retired_revision": old["revision"], "retired_digest": w.sha(w.canonical(signed))}
+            if callable(facts):
+                facts = facts(now)
             key, permit = self._permit(facts["project_id"], now)
             if old is not None:
                 w.require(old["device_id"] == self.device_id, "local_state_corrupt")
@@ -134,12 +138,19 @@ class MeshStatus:
                 declarations = old["declared"] if old else {"lanes": [], "blockers": [], "recent_merges": []}
             observed = facts["observed"] | {"policy": self._policy_view(permit)}
             observed["budgets"] = observed["budgets"] | {"assignments": permit.assignments}
+            schema.declared(declarations)
+            previous = old if rotation is None else None
+            wake = facts["wake_facts"] | {"blockers": wake_facts.declared_occurrences(
+                declarations["blockers"], previous, identity, w.ts(now))}
             tbs = {"schema": "mesh_status.v1", "mesh_id": permit.mesh_id, "device_id": self.device_id,
                    "orchestrator_id": identity, "project_id": facts["project_id"], "relay_address": facts["relay_address"],
                    "revision": revision, "observed_at": w.ts(now), "expires_at": w.ts(expires),
                    "signer": {"key_id": key, "certificate_id": self.certificate_id}, "rotation": rotation,
-                   "observed": observed, "declared": declarations}
+                   "observed": observed, "declared": declarations, "wake_facts": wake}
             schema.validate_tbs(tbs)
+            if previous is not None:
+                wake_facts.check_continuity(previous["wake_facts"], wake)
+            w.require(len(w.canonical({"tbs": tbs, "signature": "A" * 86})) <= schema.MAX_WRAPPER, "object_too_large")
             schema.validate_time(tbs, now, permit.certificate_bounds, permit.policy_bounds)
             w.require(not cancelled(), "cancelled")
             assert self.signer is not None
@@ -149,6 +160,7 @@ class MeshStatus:
                 w.verify("status", signed, permit.subject_public_key)
             except Exception:  # noqa: BLE001 - external signer errors never leave the adapter
                 raise w.AuthorityRefusal("unhealthy") from None
+            w.require(not cancelled(), "cancelled")
             store.write(self.directory_fd, store.LOCAL, signed, schema.MAX_WRAPPER)
             self.delivery = "pending" if tbs["relay_address"] else "not_joined"
             enqueue(self.home, EVENT_CHANGED, {"session_id": facts["session_id"], "status": tbs, "delivery": self.delivery})
