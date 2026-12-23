@@ -31,7 +31,7 @@ from . import (
     settings,
     validation,
 )
-from .resources import interaction, notification_context, session_grants
+from .resources import interaction, mesh, notification_context, session_grants
 from .run_work import cancel_background_task, list_run_work
 from .state import (
     state_accounts,
@@ -98,6 +98,10 @@ RESOLVE: dict[MethodDescriptor | tuple[str, str], Resolve] = {
     _M.DENY: _F,
     _M.ABORT: _F,
     _M.STATUS: _V,
+    (mesh.FEATURE, "mesh_inspect"): _N,
+    (mesh.FEATURE, "mesh_attest"): _O,
+    (mesh.FEATURE, "mesh_activate_policy"): _O,
+    (mesh.FEATURE, "mesh_recover"): _O,
     _M.RENAME_SESSION: _F,
     _M.DELETE_SESSION: _O,
     _M.REPAIR_TRANSCRIPT: _F,
@@ -333,6 +337,8 @@ async def status(client, request_id, params, controller):
             ),
             controller=controller,
         )
+    if mesh.FEATURE in client.features:
+        snapshot["mesh_authority"] = await mesh.status(client, snapshot["session"] or {})
     return await client.connections.read_status(client, snapshot, controller)
 
 
@@ -504,7 +510,7 @@ async def slash_list(client, request_id, params, controller):
             "include_unavailable must be a boolean",
         )
     return await slash_commands.list_commands(
-        controller.runtime, include_unavailable=include_unavailable
+        controller.runtime, include_unavailable=include_unavailable, mesh_enabled=mesh.FEATURE in client.features
     )
 
 
@@ -512,7 +518,7 @@ async def slash_run(client, request_id, params, controller):
     runtime = controller.runtime
     validation.active(runtime, params)
     text = validation.required_string(params, "text")
-    registry = await slash_commands.registry_for_request(runtime)
+    registry = await slash_commands.registry_for_request(runtime, mesh_enabled=mesh.FEATURE in client.features)
     control = controller.control
     busy = control.state_change_busy()
     if busy and not slash_commands.can_run_while_busy(registry, text):
@@ -523,6 +529,8 @@ async def slash_run(client, request_id, params, controller):
         text,
         register_model_input=control.model_input_registrar(client.features),
         approval_control=control,
+        mesh_enabled=mesh.FEATURE in client.features,
+        authority_signer=client.server.authority_signer,
         slash_lock=control.slash_lock,
         busy=busy,
         registry=registry,
@@ -832,6 +840,8 @@ async def dispatch(
     controllers = client.server.controllers
     if descriptor in {MethodDescriptor.NEW_SESSION, MethodDescriptor.RESUME}:
         controllers.require_no_interaction(client)
+        if (signer := client.server.authority_signer) is not None:
+            signer.end_delivery(client)
     use = controllers.interaction_use(client) if descriptor in INTERACTION_METHODS else None
 
     async def invoke(controller: SessionUse) -> object:

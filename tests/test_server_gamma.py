@@ -476,10 +476,10 @@ async def test_slash_requests_reuse_session_repo_root_and_build_once(
     original_build_registry = slash_commands.build_registry
     original_subprocess_run = subprocess.run
 
-    def tracked_build_registry(runtime):
+    def tracked_build_registry(runtime, *, mesh_enabled):
         nonlocal registry_builds
         registry_builds += 1
-        return original_build_registry(runtime)
+        return original_build_registry(runtime, mesh_enabled=mesh_enabled)
 
     def tracked_subprocess_run(*args, **kwargs):
         nonlocal discovery_commands

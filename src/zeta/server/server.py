@@ -16,6 +16,7 @@ from typing import Any
 
 from .._unix_permissions import prepare_socket_directory
 from ..accounts.home import keep_request_admission
+from ..authority.signer import AuthoritySigner
 from ..config import home_settings
 from ..config.settings import load_settings
 from ..core.session import SessionError
@@ -139,6 +140,7 @@ class ZetaServer:
         foreground_event_publisher: ForegroundEventPublisher | None = None,
         max_role: str = "controller",
         prebound_socket: socket.socket | None = None,
+        authority_signer: AuthoritySigner | None = None,
         telemetry: Telemetry | None = None,
     ) -> None:
         if socket_path is not None and port is not None:
@@ -154,6 +156,9 @@ class ZetaServer:
             if not ws_discovery.is_absolute():
                 raise ValueError("ws_discovery must be an absolute path")
         self.home = Path(home).expanduser() if home is not None else _home()
+        if authority_signer is not None and authority_signer.policy.home != self.home.absolute():
+            raise ValueError("authority signer must use the serve home")
+        self.authority_signer = authority_signer
         self.socket_path = (
             Path(socket_path).expanduser().resolve()
             if socket_path is not None
@@ -255,6 +260,7 @@ class ZetaServer:
         self._prebound_socket = prebound_socket
         self._frame_writes = FrameWriteOwner()
         self._idle_drain: asyncio.Task[None] | None = None
+        self._stop_mesh_events = None
         self._close_task: CloseOnce | None = None
         self.foreground_event_publisher = foreground_event_publisher or ForegroundEventPublisher()
         self._account_homes = None if self._borrowed else runtime.account_homes
@@ -494,6 +500,9 @@ class ZetaServer:
             except BaseException:
                 await self.close()
                 raise
+        from .handlers.resources.mesh import watch_mismatches
+
+        self._stop_mesh_events = await watch_mismatches(self)
         self._idle_drain = asyncio.create_task(_drain_released_leases())
         if self._foreground_event_publisher is not None:
             self._foreground_subscription = self._foreground_event_publisher.subscribe()
@@ -551,6 +560,9 @@ class ZetaServer:
         await attempt(self._close_foreground_events())
         if self._retention_owner is not None:
             await attempt(self._retention_owner.stop())
+        if self._stop_mesh_events is not None:
+            self._stop_mesh_events()
+            self._stop_mesh_events = None
         if self._idle_drain is not None:
             self._idle_drain.cancel()
             await asyncio.gather(self._idle_drain, return_exceptions=True)
@@ -847,6 +859,7 @@ class _Client:
         """Peer EOF while a request runs: start no new request, hold the slot
         until the handler and the control requests sent before EOF end, and
         cancel them only once another controller contends for the slot."""
+        self._end_authority_delivery()
         if self.connections.frozen:
             return
         if self._local_close:
@@ -1132,7 +1145,12 @@ class _Client:
             keep_turn="turn_reconnect" in self.features,
         )
 
+    def _end_authority_delivery(self) -> None:
+        if (signer := self.server.authority_signer) is not None:
+            signer.end_delivery(self)
+
     def _begin_controller_release(self) -> asyncio.Future[object] | None:
+        self._end_authority_delivery()
         if self._controller_release is not None:
             return self._controller_release
         if (
@@ -1166,6 +1184,7 @@ class _Client:
         self.connections.release(self)
 
     def stop_transport(self) -> None:
+        self._end_authority_delivery()
         self._local_close = True
         with contextlib.suppress(BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
             self.writer.close()

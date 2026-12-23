@@ -149,11 +149,13 @@ type SkillRootsSignature = tuple[tuple[str, tuple[int, int, int, int] | None], .
 
 
 def prepare_slash_projection(
-    catalog: SkillCatalog, builtins: Collection[str], custom: Collection[str]
+    catalog: SkillCatalog, builtins: Collection[str], custom: Collection[str], *, hidden_builtins: Collection[str]
 ) -> LiveSkillProjection:
     skills: dict[str, SkillMeta] = {}
     notices = list(catalog.notices)
     for skill in catalog.skills:
+        if skill.name in hidden_builtins:
+            continue
         if skill.name in builtins:
             notice = f"ignored skill {skill.path}: shadows built-in /{skill.name}"
         elif skill.name in custom:

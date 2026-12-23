@@ -20,9 +20,9 @@ from zeta.core.slash import SlashStatus
 from zeta.mcp.management import MCPManagementService
 from zeta.tools._shared.process import BackgroundTaskInfo
 from zeta.tui import overlay, theme
-from zeta.tui.app import _status_card_lines
 from zeta.tui.cards.mcp_manager import MCPManager
 from zeta.tui.cards.tasks_panel import BackgroundTasksPanel
+from zeta.tui.slash_handlers.status_card import status_card_lines
 
 
 @pytest.fixture(autouse=True)
@@ -90,7 +90,7 @@ def _mcp_lines(tmp_path) -> list[overlay.FragmentLine]:
 
 
 def _status_lines() -> list[overlay.FragmentLine]:
-    return _status_card_lines(
+    return status_card_lines(
         SlashStatus(
             session_id="abc123",
             provider="test",

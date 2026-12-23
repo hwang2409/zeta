@@ -67,7 +67,6 @@ from rich.text import Text
 import zeta.accounts.session as account_session_module
 import zeta.cli.main as cli_main_module
 import zeta.providers.login as provider_login_module
-import zeta.tui.app as tui_app_module
 import zeta.tui.runtime.prompt as prompt_runtime_module
 import zeta.tui.slash_handlers as slash_handlers_module
 from tests.support.account_homes import build_account_home
@@ -158,6 +157,7 @@ from zeta.tui.composer import (
 )
 from zeta.tui.overlay_text_field import OverlayTextField
 from zeta.tui.slash_handlers.accounts_picker import AccountsPicker
+from zeta.tui.slash_handlers.status_card import status_card_lines
 
 
 def render_full_screen(
@@ -8420,7 +8420,7 @@ def test_status_card_output_fixture_uses_shared_status_text() -> None:
 
     rendered = "\n".join(
         "".join(text for _style, text in line)
-        for line in tui_app_module._status_card_lines(status)
+        for line in status_card_lines(status)
     )
 
     assert "unavailable_accounts: none\n" in rendered
@@ -8645,7 +8645,7 @@ async def test_status_card_renders_viewed_session_transcript_index_failure(
     )
 
     try:
-        lines = tui_app_module._status_card_lines(app.slash_status())
+        lines = status_card_lines(app.slash_status())
         rendered = "\n".join("".join(text for _style, text in line) for line in lines)
 
         assert requested == ["child-session"]
@@ -8661,7 +8661,7 @@ async def test_status_card_renders_viewed_session_transcript_index_failure(
         assert "completion_client_setups: codex/gpt-test=1" in rendered
 
         app._agent_navigation.current_path = app._agent_navigation.root_path
-        lines = tui_app_module._status_card_lines(app.slash_status())
+        lines = status_card_lines(app.slash_status())
         rendered = "\n".join("".join(text for _style, text in line) for line in lines)
         assert (
             "project_context_health:malformed_memory"

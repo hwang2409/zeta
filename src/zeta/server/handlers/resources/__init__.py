@@ -11,6 +11,7 @@ from . import (
     login_callback,
     mcp_auth_complete,
     mcp_management,
+    mesh,
     notification_context,
     process_status,
     project_init,
@@ -36,4 +37,5 @@ FAMILIES = (
     login_callback,
     notification_context,
     telemetry_evidence,
+    mesh,
 )

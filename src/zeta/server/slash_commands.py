@@ -25,6 +25,8 @@ from ..attention_decisions import (
     open_decisions,
 )
 from ..attention_records import Broken
+from ..authority import AuthorityPolicy
+from ..authority.signer import AuthoritySigner, inspect_authority
 from ..config.settings import load_settings
 from ..core.commands.plan_commands import run_implement_command, run_plan_command
 from ..core.commands.slash_registry import BusyPolicy, SlashLock, SlashSurface
@@ -120,8 +122,13 @@ class ServerSlashSession:
         runtime: ServerRuntime,
         approval_control: _ApprovalProjection | None = None,
         slash_lock: SlashLock | None = None,
+        *,
+        mesh_enabled: bool = False,
+        authority_signer: AuthoritySigner | None = None,
     ) -> None:
         self._runtime = runtime
+        self._mesh_enabled = mesh_enabled
+        self._authority_signer = authority_signer
         self._approval_control = approval_control
         self.slash_lock = SlashLock() if slash_lock is None else slash_lock
 
@@ -342,6 +349,15 @@ class ServerSlashSession:
         del args
         return False, self.status_snapshot()
 
+    def mesh_status_input(self):
+        if not self._mesh_enabled:
+            return None
+        runtime = self._runtime
+        signer = self._authority_signer
+        policy = signer.policy if signer is not None else AuthorityPolicy(runtime.home)
+        session_id, parent_id = runtime.session_id, runtime.metadata.parent_session_id
+        return lambda: inspect_authority(policy, signer, session_id, parent_id)
+
     def status_snapshot(self) -> SlashStatusSnapshot:
         runtime = self._runtime
         loop = runtime.loop
@@ -365,6 +381,7 @@ class ServerSlashSession:
             vim_mode=opened.metadata.vim_mode,
             pending_approvals=pending,
             usage_tracker=state.usage_tracker,
+            mesh_status=self.mesh_status_input(),
             project_context_health=(
                 loop.project_context_health.summary
                 if loop.project_context_health is not None
@@ -564,7 +581,7 @@ class ServerSlashSession:
         return state
 
 
-def build_registry(runtime: ServerRuntime) -> SlashCommandRegistry:
+def build_registry(runtime: ServerRuntime, *, mesh_enabled: bool) -> SlashCommandRegistry:
     """Build a per-request registry so custom commands and skills stay current."""
 
     opened = runtime.opened
@@ -580,23 +597,24 @@ def build_registry(runtime: ServerRuntime) -> SlashCommandRegistry:
         skill_catalog=catalog,
         project_registry_state=runtime.manager.project_registry_state,
         surface=SlashSurface.SERVE,
+        mesh_enabled=mesh_enabled,
     )
 
 
-async def registry_for_request(runtime: ServerRuntime) -> SlashCommandRegistry:
+async def registry_for_request(runtime: ServerRuntime, *, mesh_enabled: bool) -> SlashCommandRegistry:
     """Refresh live skills and build one registry for a serve request."""
 
     if runtime.loop is not None:
         await runtime.loop.refresh_live_config()
-    return await asyncio.to_thread(build_registry, runtime)
+    return await asyncio.to_thread(build_registry, runtime, mesh_enabled=mesh_enabled)
 
 
 async def list_commands(
-    runtime: ServerRuntime, *, include_unavailable: bool = False
+    runtime: ServerRuntime, *, include_unavailable: bool = False, mesh_enabled: bool
 ) -> dict[str, object]:
     """Enumerate runnable commands, with an optional complete catalog."""
 
-    registry = await registry_for_request(runtime)
+    registry = await registry_for_request(runtime, mesh_enabled=mesh_enabled)
     repair_available = transcript_repair_available(runtime.manager)
     entries = [
         entry
@@ -661,6 +679,8 @@ async def run_command(
     slash_lock: SlashLock | None = None,
     busy: bool = False,
     registry: SlashCommandRegistry | None = None,
+    mesh_enabled: bool = False,
+    authority_signer: AuthoritySigner | None = None,
 ) -> dict[str, object]:
     """Dispatch one slash invocation through the shared registry."""
 
@@ -673,7 +693,7 @@ async def run_command(
     name = parts[0]
     tail = parts[1] if len(parts) == 2 else ""
     if registry is None:
-        registry = await registry_for_request(runtime)
+        registry = await registry_for_request(runtime, mesh_enabled=mesh_enabled)
     command = registry.command_for(name)
     if command is not None and not registry.available(command):
         return {"kind": SlashResultKindDescriptor.CLIENT_ONLY, "name": name}
@@ -701,7 +721,8 @@ async def run_command(
         return _model_input_result(envelope, register_model_input)
     if name in {entry[0] for entry in registry.mcp_prompt_entries}:
         return {"kind": SlashResultKindDescriptor.CLIENT_ONLY, "name": name}
-    session = ServerSlashSession(runtime, approval_control, slash_lock=slash_lock)
+    session = ServerSlashSession(runtime, approval_control, slash_lock=slash_lock,
+                                 mesh_enabled=mesh_enabled, authority_signer=authority_signer)
     result = await registry.dispatch_async(session, text)
     if result is None:
         return {"kind": SlashResultKindDescriptor.UNKNOWN, "name": name}

@@ -628,7 +628,20 @@ _GRANTS = _object({
     "session_id": STRING, "default": STRING, "precedence": STRINGS,
     "rules": _object({"deny": STRINGS, "ask": STRINGS, "allow": STRINGS}), "session_grants": STRINGS,
 })
+_MESH_TARGET = _params({
+    "device_id": STRING, "project_id": _nullable(STRING), "session_id": _nullable(STRING),
+    "attention_id": _nullable(STRING),
+})
+_MESH_SIGNED = _params({"tbs": OBJECT, "signature": {"type": "string", "pattern": "^[A-Za-z0-9_-]{86}$"}})
 _SESSION = {
+    "mesh_inspect": (_params(), _ref("MeshAuthority")),
+    "mesh_attest": (_params({"capability": STRING, "target": _MESH_TARGET, "operation_id": STRING,
+                             "payload_digest": STRING}), _MESH_SIGNED),
+    "mesh_activate_policy": (_params({"policy": _MESH_SIGNED, "expected_state_revision": INTEGER}), _ref("MeshAuthority")),
+    "mesh_recover": (_params({"recovery": _MESH_SIGNED, "expected_state_revision": INTEGER}), _object({
+        "result": _enum("permit"), "reason": STRING, "receipt_id": STRING, "principal": STRING,
+        "authority": STRING, "policy_revision": INTEGER, "effect": OBJECT,
+    })),
     "list_sessions": (
         _object(optional={"offset": _NONNEGATIVE, "limit": {"type": "integer", "minimum": 1}, "project_id": STRING}),
         # a protocol 1.0 row has no name
@@ -662,7 +675,8 @@ _SESSION = {
                 "pending_approvals": _array(_ref("StatusPendingApproval")), "usage": OBJECT,
                 "compaction_markers": INTEGER,
             },
-            {"max_agent_depth": INTEGER, "pending_approvals_truncated": BOOLEAN, "parked_sessions": _array(OBJECT),
+            {"mesh_authority": _ref("MeshAuthority"), "max_agent_depth": INTEGER,
+             "pending_approvals_truncated": BOOLEAN, "parked_sessions": _array(OBJECT),
              "telemetry": _object(_TELEMETRY_LIVE), "session_tree_budget": _ref("SessionTreeBudget"),
              "session_tree_budget_window": _ref("SessionTreeBudgetWindow"),
              "delivery_tool_policy": _ref("DeliveryToolPolicySummary")},

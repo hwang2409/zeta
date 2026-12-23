@@ -429,7 +429,7 @@ def test_spans_from_another_home_are_dropped_and_counted(receiver):
 def test_health_response_reaches_the_tui_status_card(receiver):
     from zeta.core.slash import SlashStatus
     from zeta.telemetry.health import health_view, receiver_health
-    from zeta.tui.app import _status_card_lines
+    from zeta.tui.slash_handlers.status_card import status_card_lines
 
     client, _, database = receiver
     initial = client.get("/health").json()["health"]["receiver"]
@@ -455,7 +455,7 @@ def test_health_response_reaches_the_tui_status_card(receiver):
             "health": health_view(receiver=live, storage=storage),
         },
     )
-    rendered = "\n".join("".join(text for _, text in row) for row in _status_card_lines(status, width=80))
+    rendered = "\n".join("".join(text for _, text in row) for row in status_card_lines(status, width=80))
     assert f"queue byte high water: {len(body)}" in rendered
     assert f"process generation: {live['process_generation']}" in rendered
     assert "otlp_request accepted/ok: 1" in rendered
@@ -476,7 +476,7 @@ async def test_receiver_health_reaches_the_serve_wire(tmp_path, receiver, monkey
     from zeta.telemetry.facts import Anchor, Batch, Uncertain
     from zeta.telemetry.owner import HomeOwner
     from zeta.telemetry.receiver import process
-    from zeta.tui.app import _status_card_lines
+    from zeta.tui.slash_handlers.status_card import status_card_lines
 
     client, app, _ = receiver
     (tmp_path / "telemetry" / "home-id").write_text(HOME_ID + "\n")
@@ -506,7 +506,7 @@ async def test_receiver_health_reaches_the_serve_wire(tmp_path, receiver, monkey
         tokens_used_this_session=0, tokens_in_current_context=0, compaction_marker_count=0,
         pending_approvals=(), otel_live=result,
     )
-    rendered = "\n".join("".join(text for _, text in row) for row in _status_card_lines(status, width=80))
+    rendered = "\n".join("".join(text for _, text in row) for row in status_card_lines(status, width=80))
     assert "fact dropped/facts_expired_report: 1" in rendered
 
 
@@ -863,7 +863,7 @@ async def test_soft_cap_health_serve_tui_parity_and_old_payload_compat(tmp_path,
     from zeta.telemetry.health import health_view, receiver_health
     from zeta.telemetry.receiver import process
     from zeta.telemetry.receiver.capacity import low_water_bytes, normal_overshoot_bytes
-    from zeta.tui.app import _status_card_lines
+    from zeta.tui.slash_handlers.status_card import status_card_lines
 
     directory = tmp_path / "telemetry"
     directory.mkdir(mode=0o700)
@@ -936,7 +936,7 @@ async def test_soft_cap_health_serve_tui_parity_and_old_payload_compat(tmp_path,
             "health": result["health"],
         },
     )
-    rendered = "\n".join("".join(text for _, text in row) for row in _status_card_lines(status, width=120))
+    rendered = "\n".join("".join(text for _, text in row) for row in status_card_lines(status, width=120))
     assert f"capacity state: {storage['capacity_state']}" in rendered
     assert "capacity warning: none" in rendered
     assert f"used bytes: {storage['used_bytes']}" in rendered
@@ -969,14 +969,14 @@ async def test_soft_cap_health_serve_tui_parity_and_old_payload_compat(tmp_path,
             "health": health_view(receiver=live_health, storage=warned_storage),
         },
     )
-    warned_rendered = "\n".join("".join(text for _, text in row) for row in _status_card_lines(warned_status, width=120))
+    warned_rendered = "\n".join("".join(text for _, text in row) for row in status_card_lines(warned_status, width=120))
     assert "capacity warning: pinned_reader" in warned_rendered
     assert "warning since: 20" in warned_rendered
     assert "last checkpoint: 20" in warned_rendered
     assert "last reclaim: 20" in warned_rendered
 
     # Cached volume_7d (live collecting, injected collecting with boundary noise, and complete with negative net_change)
-    # traverses /health -> allowlist -> serve telemetry_status schema -> real TUI _status_card_lines identically.
+    # traverses /health -> allowlist -> serve telemetry_status schema -> real TUI status_card_lines identically.
     from tests.support.serve_contract import validate_reply
 
     assert storage["volume_7d"] is not None
@@ -1177,7 +1177,7 @@ async def test_soft_cap_health_serve_tui_parity_and_old_payload_compat(tmp_path,
                 "health": vol_result["health"],
             },
         )
-        vol_rendered = "\n".join("".join(text for _, text in row) for row in _status_card_lines(vol_status, width=160))
+        vol_rendered = "\n".join("".join(text for _, text in row) for row in status_card_lines(vol_status, width=160))
         for expected_line in expected_lines:
             assert expected_line in vol_rendered, (label, expected_line)
         assert "must-not-escape" not in vol_rendered
@@ -1211,7 +1211,7 @@ async def test_soft_cap_health_serve_tui_parity_and_old_payload_compat(tmp_path,
             "health": health_view(receiver=live_health, storage=old_storage),
         },
     )
-    old_rendered = "\n".join("".join(text for _, text in row) for row in _status_card_lines(old_status, width=120))
+    old_rendered = "\n".join("".join(text for _, text in row) for row in status_card_lines(old_status, width=120))
     assert "capacity state: unavailable" in old_rendered
     assert "capacity warning: unavailable" in old_rendered
     assert "volume 7d: unavailable" in old_rendered
@@ -1220,7 +1220,7 @@ async def test_soft_cap_health_serve_tui_parity_and_old_payload_compat(tmp_path,
 @pytest.mark.platform
 @pytest.mark.asyncio
 async def test_capture_health_table_through_receiver_serve_and_tui(tmp_path, monkeypatch):
-    """Receiver /health -> allowlist -> JSON-RPC telemetry_status -> actual _status_card_lines table."""
+    """Receiver /health -> allowlist -> JSON-RPC telemetry_status -> actual status_card_lines table."""
     from tests.telemetry.test_serve_read_contract import _serve
     from zeta.core.slash import SlashStatus
     from zeta.telemetry.health import (
@@ -1231,7 +1231,7 @@ async def test_capture_health_table_through_receiver_serve_and_tui(tmp_path, mon
     )
     from zeta.telemetry.receiver import process
     from zeta.telemetry.receiver.capture import CaptureServer
-    from zeta.tui.app import _status_card_lines
+    from zeta.tui.slash_handlers.status_card import status_card_lines
 
     directory = tmp_path / "telemetry"
     directory.mkdir(mode=0o700)
@@ -1420,7 +1420,7 @@ async def test_capture_health_table_through_receiver_serve_and_tui(tmp_path, mon
                         "health": result["health"],
                     },
                 )
-                rendered = "\n".join("".join(text for _, text in line) for line in _status_card_lines(status, width=120))
+                rendered = "\n".join("".join(text for _, text in line) for line in status_card_lines(status, width=120))
                 for expected_line in must_contain:
                     assert expected_line in rendered, (name, expected_line)
                 for forbidden in must_exclude:
@@ -1436,7 +1436,7 @@ async def test_capture_health_table_through_receiver_serve_and_tui(tmp_path, mon
                         },
                     )
                     child_rendered = "\n".join(
-                        "".join(text for _, text in line) for line in _status_card_lines(child_status, width=120)
+                        "".join(text for _, text in line) for line in status_card_lines(child_status, width=120)
                     )
                     assert "parent otel capture health:" in child_rendered
                     assert "\notel capture health:" not in child_rendered
@@ -1484,7 +1484,7 @@ async def test_capture_health_table_through_receiver_serve_and_tui(tmp_path, mon
                 "health": live_reply["result"]["health"],
             },
         )
-        live_rendered = "\n".join("".join(text for _, text in line) for line in _status_card_lines(live_status, width=120))
+        live_rendered = "\n".join("".join(text for _, text in line) for line in status_card_lines(live_status, width=120))
         assert "otel capture health:" in live_rendered
         assert "mode: receiver_child" in live_rendered
         assert "selected mode: receiver_child" in live_rendered

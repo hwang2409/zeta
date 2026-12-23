@@ -619,6 +619,10 @@ ordinary request on the same connection runs (see "ordering and lifecycle rules"
 | `notification_context_register` | `1.2` | `notification_context_v1` | `session_mutation` | no |
 | `telemetry_operation_evidence` | `1.0` | `telemetry_content_v1` | `read` | no |
 | `telemetry_content` | `1.0` | `telemetry_content_v1` | `read` | no |
+| `mesh_inspect` | `1.1` | `mesh_authority_v1` | `read` | no |
+| `mesh_attest` | `1.1` | `mesh_authority_v1` | `controller_write` | no |
+| `mesh_activate_policy` | `1.1` | `mesh_authority_v1` | `controller_write` | no |
+| `mesh_recover` | `1.1` | `mesh_authority_v1` | `controller_write` | no |
 <!-- /generated:methods -->
 
 ## common JSON-RPC shapes
@@ -4428,6 +4432,7 @@ Error descriptors are:
 | `invalid_request` | `-32600` | none | invalid JSON-RPC request or duplicate handshake |
 | `method_not_found` | `-32601` | none | method or negotiated feature is not supported |
 | `invalid_params` | `-32602` | none | params have the wrong shape, value, or negotiated capability |
+| `mesh_authority_refused` | `-32005` | `mesh_authority_refused` | mesh authority refused |
 | `delivery_tool_policy_invalid` | `-32602` | none | invalid delivery_tool_policy |
 | `new_session_operation_conflict` | `-32005` | `new_session_operation_conflict` | session operation request differs |
 | `new_session_operation_collision` | `-32005` | `new_session_operation_collision` | session ID belongs to another generation |
@@ -4632,6 +4637,7 @@ Event routing is:
 | `background_task_updated` | `run_work` | `controller_read` | session | no | none | none |
 | `session_retention` | `session_retention` | `controller_read` | session | yes | none | none |
 | `todo_updated` | `run_work` | `controller_read` | session | no | none | none |
+| `mesh_authority_effect_mismatch` | `mesh_authority_v1` | `read` | global | no | none | none |
 | `zeta_updated` | `zeta_updated` | `read` | global | no | none | none |
 | `server_closing` | none | `read` | global | no | none | none |
 | `parked_session_changed` | `session_park` | `controller_read` | connection | no | none | none |
@@ -5291,6 +5297,7 @@ The shared slash registry has this order and surface availability:
 | command | serve | description |
 | --- | --- | --- |
 | `status` | yes | show session status |
+| `mesh` | yes | show mesh authority status |
 | `keys` | no | show keyboard shortcuts |
 | `mcp` | yes | show MCP server status |
 | `model` | yes | pick a model or switch to one: `/model [name]` |
@@ -5452,6 +5459,7 @@ negotiate a feature sees the behavior from before the feature existed.
 | `state_read_v1` | none | none | enables `state_catalog`, `state_projects`, `state_memory`, `state_memory_detail`, `state_inbox`, `state_inbox_detail`, `state_attention`, `state_sessions`, `state_session`, `state_agents`, `state_background_tasks`, `state_settings`, `state_accounts`, `state_storage`, and `state_retention` |
 | `memory_profile_kinds` | `state_read_v1` | none | `state_memory` and `state_memory_detail` report the real kind of entries in projects with a non-default memory profile instead of `legacy`, and the `kind` filter accepts those kinds |
 | `project_memory_entry_ops_v1` | `project_writes_v1` | none | `project_memory_update` format 2 accepts `add` and `update`; without it they return `-32602` |
+| `mesh_authority_v1` | none | none | Inspect public authority, attest active deliveries, activate signed policy, and recover with signed CAS. |
 | `inbox_reply_to_v1` | `project_writes_v1` | none | `project_inbox_send` accepts `mutation.in_reply_to`, the id of the attention item the message answers; without it the field returns `-32602` |
 | `home_settings_v1` | none | none | enables the [home settings](#home-settings-home_settings_v1-feature) resource family |
 | `agent_run_catalog_v1` | none | none | enables the [agent run catalog](#agent-run-catalog-agent_run_catalog_v1-feature) resource family |

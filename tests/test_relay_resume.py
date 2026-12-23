@@ -23,7 +23,7 @@ from zeta.relay.client import RelayClient, exchange_enrollment
 from zeta.relay.credential import save_credential
 from zeta.runtime.status import capture_slash_status
 from zeta.server import ZetaServer
-from zeta.tui.app import _status_card_lines
+from zeta.tui.slash_handlers.status_card import status_card_lines
 
 
 @asynccontextmanager
@@ -58,7 +58,7 @@ def _render_status(loop, viewed_session_id):
         context_files=(), vim_mode=False, pending_approvals=(), usage_tracker=UsageTracker(loop.context_assembler),
         project_context_health=None, transcript_session_id=viewed_session_id,
     )
-    return "\n".join("".join(text for _, text in line) for line in _status_card_lines(build_slash_status(snapshot)))
+    return "\n".join("".join(text for _, text in line) for line in status_card_lines(build_slash_status(snapshot)))
 
 
 @pytest.mark.asyncio

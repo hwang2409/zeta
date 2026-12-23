@@ -10141,7 +10141,7 @@ async def test_memory_command_parity_tui_and_serve() -> None:
 async def test_slash_status_uses_live_hooks_usage_and_cost_over_real_transport(
     tmp_path: Path,
 ) -> None:
-    from zeta.tui.app import _status_card_lines
+    from zeta.tui.slash_handlers.status_card import status_card_lines
 
     home = tmp_path / "home"
     home.mkdir(mode=0o700)
@@ -10190,7 +10190,7 @@ async def test_slash_status_uses_live_hooks_usage_and_cost_over_real_transport(
         assert "estimated_cost_usd: $" in serve_text
         assert "estimated_cost_usd: unavailable" not in serve_text
 
-        tui_lines = _status_card_lines(
+        tui_lines = status_card_lines(
             ServerSlashSession(server.controllers.attached().runtime).slash_status()
         )
         tui_text = "\n".join(

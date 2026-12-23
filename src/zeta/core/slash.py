@@ -11,6 +11,8 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Protocol
 
+from ..authority.policy import AuthorityProjection
+from ..authority.wire import AuthorityRefusal
 from ..mcp.prompt_commands import SlashPromptError
 from ..model_input import ModelInputEnvelope
 from ..protocol.types import (
@@ -37,7 +39,9 @@ from .commands.slash_registry import (
     SlashSurface,
     always,
     never,
+    run_slash_worker,
 )
+from .commands.status_telemetry import format_otel_health
 from .project_context import discover_project_root, project_instructions_command
 from .session_tree_budget import BudgetSnapshot
 from .store import ConversationEntry
@@ -577,6 +581,7 @@ class SlashStatus:
     codex_proxy_configured: bool | None = None
     parent_status: bool = False
     session_tree_budget: BudgetSnapshot | None = None
+    mesh_authority: AuthorityProjection | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -588,15 +593,19 @@ class SlashStatusSnapshot:
     token_counter: Callable[[Message], int]
     status_projection: tuple[int, int, tuple[CompactionSummary, ...]] | None = None
     telemetry_home: Path | None = None
+    mesh_status: Callable[[], AuthorityProjection] | None = None
 
 
 def build_slash_status(snapshot: SlashStatusSnapshot) -> SlashStatus:
     """Finish the shared projection, including transcript-sized work."""
 
+    base = snapshot.base
+    if snapshot.mesh_status is not None:
+        base = replace(base, mesh_authority=_read_mesh_status(snapshot.mesh_status))
     if snapshot.status_projection is not None:
         marker_count, checkpoint_count, history = snapshot.status_projection
         return replace(
-            snapshot.base,
+            base,
             compaction_marker_count=marker_count,
             checkpoint_count=checkpoint_count,
             compaction_history=history,
@@ -605,7 +614,7 @@ def build_slash_status(snapshot: SlashStatusSnapshot) -> SlashStatus:
     rows = source.read() if isinstance(source, TranscriptRows) else source
     entries = copy.deepcopy(active_branch(rows))
     return replace(
-        snapshot.base,
+        base,
         compaction_marker_count=sum(entry.type == "compaction" for entry in entries),
         checkpoint_count=sum(entry.type == "checkpoint" for entry in entries),
         compaction_history=compaction_history(entries, snapshot.token_counter),
@@ -634,6 +643,8 @@ class SlashSession(Protocol):
 
     @property
     def slash_lock(self) -> SlashLock: ...
+
+    def mesh_status_input(self) -> Callable[[], AuthorityProjection] | None: ...
 
     def slash_status_input(self, args: str) -> tuple[bool, SlashStatusSnapshot]: ...
 
@@ -722,164 +733,6 @@ class SlashSession(Protocol):
     async def slash_exec_macro(self, command: CustomCommand, args: str) -> str: ...
 
 
-def _display_health_value(key: str, value: Any) -> str:
-    from datetime import UTC, datetime
-
-    if value is None:
-        return "unavailable"
-    if isinstance(value, bool):
-        return "true" if value else "false"
-    if key == "uptime_ns" or key.endswith("_age_ns"):
-        return f"{value / 1e9:.2f} s"
-    if key == "raw_retained_ns":
-        return f"{value / 3.6e12:.2f} h"
-    if key.endswith("_ns"):
-        return datetime.fromtimestamp(value / 1e9, UTC).isoformat(timespec="seconds")
-    return str(value)
-
-
-def _format_observation_counts(rows: Sequence[Mapping[str, Any]]) -> list[str]:
-    return [f"  {row['kind']} {row['outcome']}/{row['reason']}: {row['count']}" for row in rows] or [
-        "  observations: none recorded"
-    ]
-
-
-def _display_volume_stat(value: Any) -> str:
-    return "unavailable" if value is None else str(value)
-
-
-def _format_volume_retained(label: str, comp: Mapping[str, Any]) -> str:
-    return (
-        f"  {label}: start={_display_volume_stat(comp.get('start'))} "
-        f"end={_display_volume_stat(comp.get('end'))} "
-        f"peak={_display_volume_stat(comp.get('peak'))} "
-        f"net change={_display_volume_stat(comp.get('net_change'))} "
-        f"peak excursion={_display_volume_stat(comp.get('peak_excursion'))}"
-    )
-
-
-def _format_volume_7d(volume: Mapping[str, Any] | None) -> list[str]:
-    if volume is None:
-        return ["  volume 7d: unavailable"]
-    window_start = _display_health_value("window_start_ns", volume.get("window_start_ns"))
-    window_end = _display_health_value("window_end_ns", volume.get("window_end_ns"))
-    last_sample = _display_health_value("last_sample_ns", volume.get("last_sample_ns"))
-    first_full = _display_health_value(
-        "first_fully_covered_hour_ns", volume.get("first_fully_covered_hour_ns"),
-    )
-    summary = volume["summary"]
-    acc = summary["accepted_observations"]
-    uniq = summary["new_unique_blob_bytes"]
-    canon = summary["canonical_bytes"]
-    comp = summary["logical_compressed_bytes"]
-    wire = summary["wire_bytes"]
-    lines = [
-        (
-            f"  volume 7d state: {volume['state']} "
-            f"(covered {volume['covered_days']}/7 days, {volume['covered_hours']}/168 hours; "
-            f"uncovered {volume['uncovered_days']} days, {volume['uncovered_hours']} hours)"
-        ),
-        f"  volume 7d window: {window_start} .. {window_end}",
-        f"  volume 7d last sample: {last_sample}",
-        f"  volume 7d first full hour: {first_full}",
-        (
-            f"  volume 7d accepted observations: total={acc['total']} "
-            f"low={_display_volume_stat(acc['low'])} "
-            f"p50={_display_volume_stat(acc['p50'])} "
-            f"p95={_display_volume_stat(acc['p95'])}"
-        ),
-        (
-            f"  volume 7d canonical bytes: known={canon['known_bytes']} "
-            f"({canon['known_observations']} known, {canon['unknown_observations']} unknown) "
-            f"low={_display_volume_stat(canon['low'])} "
-            f"p50={_display_volume_stat(canon['p50'])} "
-            f"p95={_display_volume_stat(canon['p95'])}"
-        ),
-        (
-            f"  volume 7d logical compressed bytes: known={comp['known_bytes']} "
-            f"({comp['known_observations']} known, {comp['unknown_observations']} unknown) "
-            f"low={_display_volume_stat(comp['low'])} "
-            f"p50={_display_volume_stat(comp['p50'])} "
-            f"p95={_display_volume_stat(comp['p95'])}"
-        ),
-        (
-            f"  volume 7d new unique blob bytes: total={uniq['total']} "
-            f"low={_display_volume_stat(uniq['low'])} "
-            f"p50={_display_volume_stat(uniq['p50'])} "
-            f"p95={_display_volume_stat(uniq['p95'])}"
-        ),
-        (
-            f"  volume 7d wire bytes: known={wire['known_bytes']} "
-            f"({wire['known_observations']} known, {wire['unknown_observations']} unknown) "
-            f"low={_display_volume_stat(wire['low'])} "
-            f"p50={_display_volume_stat(wire['p50'])} "
-            f"p95={_display_volume_stat(wire['p95'])}"
-        ),
-    ]
-    retained = volume["retained"]
-    for name in ("db_bytes", "wal_bytes", "shm_bytes", "journal_bytes", "spool_bytes", "used_bytes"):
-        lines.append(_format_volume_retained(f"volume 7d retained {name.replace('_', ' ')}", retained[name]))
-    partial = volume["current_partial"]
-    if partial is None:
-        lines.append("  volume 7d current partial: unavailable")
-        return lines
-    p_content = partial["content"]
-    through = _display_health_value("covered_through_ns", partial["covered_through_ns"])
-    lines.append(
-        f"  volume 7d current partial: through {through} ({partial['covered_hours']}h covered), "
-        f"accepted={p_content['accepted_observations']}, "
-        f"canonical={p_content['canonical_bytes_known']} "
-        f"({p_content['canonical_observations_known']} known, {p_content['canonical_observations_unknown']} unknown), "
-        f"compressed={p_content['logical_compressed_bytes_known']} "
-        f"({p_content['compressed_observations_known']} known, {p_content['compressed_observations_unknown']} unknown), "
-        f"unique={p_content['new_unique_blob_bytes']}, "
-        f"wire={p_content['known_wire_bytes']} "
-        f"({p_content['wire_observations_known']} known, {p_content['wire_observations_unknown']} unknown)"
-    )
-    lines.append(
-        _format_volume_retained(
-            "volume 7d current partial retained used bytes", partial["retained"]["used_bytes"],
-        )
-    )
-    return lines
-
-
-def _format_health_section(section: str, values: Mapping[str, Any] | None, *, prefix: str = "otel") -> list[str]:
-    heading = f"{prefix} {section} health:"
-    if values is None:
-        return [f"{heading} unavailable"]
-    lines = [heading]
-    for key, value in values.items():
-        if key == "observations":
-            lines.extend(_format_observation_counts(value))
-        elif key == "volume_7d":
-            lines.extend(_format_volume_7d(value))
-        else:
-            label = key.removesuffix("_ns").replace("_", " ")
-            if key == "capacity_warning" and value is None and values.get("capacity_state") is not None:
-                display = "none"
-            else:
-                display = _display_health_value(key, value)
-            lines.append(f"  {label}: {display}")
-    return lines
-
-
-def _format_otel_health(live: Mapping[str, Any] | None, *, parent: bool = False) -> list[str]:
-    if live is None:
-        return []
-    prefix = "parent otel" if parent else "otel"
-    last_export = _display_health_value("last_export_ns", live["last_export_ns"])
-    return [
-        f"{prefix} receiver state: {live['receiver'] or 'unavailable'}",
-        f"{prefix} last export: {live['last_export'] or 'unavailable'} · {last_export}",
-        *(
-            line
-            for section, values in live["health"].items()
-            for line in _format_health_section(section, values, prefix=prefix)
-        ),
-    ]
-
-
 def _format_status(status: SlashStatus) -> str:
     context_tokens = (
         str(status.tokens_in_current_context)
@@ -932,6 +785,7 @@ def _format_status(status: SlashStatus) -> str:
     proxy_label = "parent codex_proxy" if status.parent_status else "codex_proxy"
     proxy_text = "configured; absolute path, SHA-256, exact version, explicit account; restart required" if proxy else "not configured"
     lines = [
+        *(_mesh_lines(status.mesh_authority) if status.mesh_authority is not None else ()),
         *(() if proxy is None else (f"{proxy_label}: {proxy_text}",)),
         f"session_id: {status.session_id}",
         f"provider: {status.provider}",
@@ -1006,7 +860,7 @@ def _format_status(status: SlashStatus) -> str:
             f"pending={pending}, in_progress={in_progress}, completed={completed}, "
             f"canceled={canceled}"
         )
-    lines.extend(_format_otel_health(status.otel_live, parent=status.parent_status))
+    lines.extend(format_otel_health(status.otel_live, parent=status.parent_status))
     if (budget := status.session_tree_budget) is not None:
         label = "root budget" if status.parent_status else "budget"
         lines.extend((
@@ -1059,10 +913,47 @@ def _delegate(method: str, *, strip: bool = False) -> SlashHandler:
     return handler
 
 
-def _prepare_status(
-    session: SlashSession, args: str
-) -> tuple[bool, SlashStatusSnapshot]:
-    return session.slash_status_input(args)
+def _mesh_lines(projection: AuthorityProjection) -> list[str]:
+    lines = [f"mesh: receiving={projection.receiving} signing={projection.signing}"]
+    if (mismatch := projection.effect_mismatch) is not None:
+        lines.append(f"mesh authority effect mismatch: count={mismatch['count']} digest={mismatch['digest']}")
+    if projection.parent_signing is not None:
+        lines.append(f"parent mesh: signing={projection.parent_signing}")
+    if projection.state_revision is not None:
+        lines.append(f"mesh trust: state revision {projection.state_revision}; policy revision "
+                     f"{projection.policy_revision}; {projection.active_certificates} active certificates")
+    if projection.operator_key_id is not None:
+        lines.append(f"mesh operator root: {projection.operator_key_id}")
+    if projection.recovery_key_id is not None:
+        lines.append(f"mesh recovery root: {projection.recovery_key_id}")
+    return lines
+
+
+def _read_mesh_status(read: Callable[[], AuthorityProjection]) -> AuthorityProjection | None:
+    from ..storage_format import StorageFormatError
+
+    try:
+        return read()
+    except AuthorityRefusal as exc:
+        if exc.code == "feature_disabled":
+            return None
+        return AuthorityProjection("invalid", "not_applicable")
+    except (OSError, StorageFormatError):
+        return AuthorityProjection("invalid", "not_applicable")
+
+
+async def _run_mesh_status(session: SlashSession, args: str) -> str:
+    if args.strip() != "status":
+        return "usage: /mesh status"
+    read = session.mesh_status_input()
+    projection = await session.slash_lock.offload(lambda: _read_mesh_status(read)) if read is not None else None
+    return "\n".join(_mesh_lines(projection)) if projection is not None else "mesh: unavailable"
+
+
+async def _run_status(session: SlashSession, args: str) -> str:
+    inputs = session.slash_status_input(args)
+    return await run_slash_worker(session.slash_lock, lambda: _build_status(inputs),
+                                  lambda output: _publish_status(session, output))
 
 
 def _build_status(inputs: tuple[bool, SlashStatusSnapshot]) -> tuple[bool, SlashStatus]:
@@ -1179,11 +1070,12 @@ def create_slash_registry(
     project_registry_state: ProjectRegistryState | None = None,
     surface: SlashSurface = SlashSurface.TUI,
     include_tui_only: bool = False,
+    mesh_enabled: bool = True,
 ) -> SlashCommandRegistry:
     """Register shared builtins before custom commands and skills."""
 
     effective_home = zeta_home or os.environ.get("ZETA_HOME")
-    registry = SlashCommandRegistry(surface)
+    registry = SlashCommandRegistry(surface, hidden_builtins=frozenset() if mesh_enabled else frozenset({"mesh"}))
     private_project_root = (
         Path(project_dir).expanduser().resolve()
         if project_dir is not None
@@ -1192,7 +1084,7 @@ def create_slash_registry(
     project_root = None if project_eligible is False else private_project_root
     _register_builtins(
         registry, effective_home, private_project_root, project_root,
-        project_registry_state, include_tui_only,
+        project_registry_state, include_tui_only, mesh_enabled,
     )
     _register_custom_commands(registry, effective_home, project_dir or Path.cwd())
     registry.register_skills(skill_catalog)
@@ -1201,8 +1093,8 @@ def create_slash_registry(
 
 def home_slash_registry(home: Path) -> SlashCommandRegistry:
     """Register built-in and home commands only, with no active project."""
-    registry = SlashCommandRegistry(SlashSurface.SERVE)
-    _register_builtins(registry, home, home, None, None, False)
+    registry = SlashCommandRegistry(SlashSurface.SERVE, hidden_builtins=frozenset({"mesh"}))
+    _register_builtins(registry, home, home, None, None, False, False)
     _register_custom_commands(registry, home, None)
     return registry
 
@@ -1214,6 +1106,7 @@ def _register_builtins(
     project_root: Path | None,
     project_registry_state: ProjectRegistryState | None,
     include_tui_only: bool,
+    mesh_enabled: bool,
 ) -> None:
     # shortcut: until the worker migration (PR 2) these run on the loop as
     # before; each later moves to SlashCommand.worker or keeps a loop reason.
@@ -1221,15 +1114,20 @@ def _register_builtins(
     loop_owned = "changes loop-owned session or UI state"
     native = "awaits native async work owned by the loop"
     registry.register(
-        SlashCommand.worker(
+        SlashCommand.loop_safe(
             "status",
-            _prepare_status,
-            _build_status,
-            _publish_status,
+            _run_status,
             "show session status",
+            reason="captures a status snapshot then awaits its off-loop projection",
             serve=ServeSlash(mutates=never, runs_while_busy=_no_args),
         )
     )
+    if mesh_enabled:
+        registry.register(SlashCommand.loop_safe(
+            "mesh", _run_mesh_status, "show mesh authority status",
+            reason="awaits the off-loop public authority projection",
+            serve=ServeSlash(mutates=never, runs_while_busy=always),
+        ))
     safe = SlashCommand.loop_safe
     registry.register(safe("keys", _run_keys, "show keyboard shortcuts", reason=pending))
     registry.register(

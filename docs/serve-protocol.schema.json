@@ -891,6 +891,124 @@
       ],
       "type": "object"
     },
+    "MeshAuthority": {
+      "properties": {
+        "active_certificates": {
+          "type": "integer"
+        },
+        "effect_mismatch": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/MeshEffectMismatch"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "operator_key_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "parent_signing": {
+          "anyOf": [
+            {
+              "enum": [
+                "ready",
+                "not_configured",
+                "unhealthy",
+                "policy_required",
+                "not_applicable"
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "policy_revision": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "receiving": {
+          "enum": [
+            "ready",
+            "setup_required",
+            "policy_required",
+            "invalid"
+          ]
+        },
+        "recovery_key_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "signing": {
+          "enum": [
+            "ready",
+            "not_configured",
+            "unhealthy",
+            "policy_required",
+            "not_applicable"
+          ]
+        },
+        "state_revision": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "active_certificates",
+        "effect_mismatch",
+        "operator_key_id",
+        "parent_signing",
+        "policy_revision",
+        "receiving",
+        "recovery_key_id",
+        "signing",
+        "state_revision"
+      ],
+      "type": "object"
+    },
+    "MeshEffectMismatch": {
+      "properties": {
+        "count": {
+          "type": "integer"
+        },
+        "digest": {
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        }
+      },
+      "required": [
+        "count",
+        "digest"
+      ],
+      "type": "object"
+    },
     "Message": {
       "properties": {
         "content": {
@@ -6004,6 +6122,27 @@
       "data_code": "mcp_tool_refresh_failed",
       "meaning": "an MCP tools/list refresh failed"
     },
+    "mesh_authority_refused": {
+      "code": -32005,
+      "data": {
+        "properties": {
+          "code": {
+            "const": "mesh_authority_refused"
+          },
+          "reason": {
+            "pattern": "^[a-z_]{1,64}$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "reason"
+        ],
+        "type": "object"
+      },
+      "data_code": "mesh_authority_refused",
+      "meaning": "mesh authority refused"
+    },
     "method_not_found": {
       "code": -32601,
       "data": {
@@ -8704,6 +8843,35 @@
         "type": "object"
       }
     },
+    "mesh_authority_effect_mismatch": {
+      "access": "read",
+      "destination": "global",
+      "features": [
+        "mesh_authority_v1"
+      ],
+      "field_features": {},
+      "legacy_observers": false,
+      "params": {
+        "allOf": [
+          {
+            "$ref": "#/$defs/EventParams"
+          }
+        ],
+        "properties": {
+          "data": {
+            "$ref": "#/$defs/MeshEffectMismatch"
+          },
+          "event": {
+            "const": "mesh_authority_effect_mismatch"
+          }
+        },
+        "required": [
+          "data",
+          "event"
+        ],
+        "type": "object"
+      }
+    },
     "message_start": {
       "access": "read",
       "destination": "session",
@@ -10725,6 +10893,10 @@
       ]
     },
     "memory_updated": {
+      "implies": [],
+      "requires": []
+    },
+    "mesh_authority_v1": {
       "implies": [],
       "requires": []
     },
@@ -14132,6 +14304,220 @@
         "type": "object"
       },
       "since": "1.0"
+    },
+    "mesh_activate_policy": {
+      "access": "controller_write",
+      "control_lane": false,
+      "feature": "mesh_authority_v1",
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "expected_state_revision": {
+            "type": "integer"
+          },
+          "policy": {
+            "additionalProperties": false,
+            "properties": {
+              "signature": {
+                "pattern": "^[A-Za-z0-9_-]{86}$",
+                "type": "string"
+              },
+              "tbs": {
+                "type": "object"
+              }
+            },
+            "required": [
+              "signature",
+              "tbs"
+            ],
+            "type": "object"
+          }
+        },
+        "required": [
+          "expected_state_revision",
+          "policy"
+        ],
+        "type": "object"
+      },
+      "result": {
+        "$ref": "#/$defs/MeshAuthority"
+      },
+      "since": "1.1"
+    },
+    "mesh_attest": {
+      "access": "controller_write",
+      "control_lane": false,
+      "feature": "mesh_authority_v1",
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "capability": {
+            "type": "string"
+          },
+          "operation_id": {
+            "type": "string"
+          },
+          "payload_digest": {
+            "type": "string"
+          },
+          "target": {
+            "additionalProperties": false,
+            "properties": {
+              "attention_id": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "device_id": {
+                "type": "string"
+              },
+              "project_id": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "session_id": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            },
+            "required": [
+              "attention_id",
+              "device_id",
+              "project_id",
+              "session_id"
+            ],
+            "type": "object"
+          }
+        },
+        "required": [
+          "capability",
+          "operation_id",
+          "payload_digest",
+          "target"
+        ],
+        "type": "object"
+      },
+      "result": {
+        "additionalProperties": false,
+        "properties": {
+          "signature": {
+            "pattern": "^[A-Za-z0-9_-]{86}$",
+            "type": "string"
+          },
+          "tbs": {
+            "type": "object"
+          }
+        },
+        "required": [
+          "signature",
+          "tbs"
+        ],
+        "type": "object"
+      },
+      "since": "1.1"
+    },
+    "mesh_inspect": {
+      "access": "read",
+      "control_lane": false,
+      "feature": "mesh_authority_v1",
+      "params": {
+        "additionalProperties": false,
+        "type": "object"
+      },
+      "result": {
+        "$ref": "#/$defs/MeshAuthority"
+      },
+      "since": "1.1"
+    },
+    "mesh_recover": {
+      "access": "controller_write",
+      "control_lane": false,
+      "feature": "mesh_authority_v1",
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "expected_state_revision": {
+            "type": "integer"
+          },
+          "recovery": {
+            "additionalProperties": false,
+            "properties": {
+              "signature": {
+                "pattern": "^[A-Za-z0-9_-]{86}$",
+                "type": "string"
+              },
+              "tbs": {
+                "type": "object"
+              }
+            },
+            "required": [
+              "signature",
+              "tbs"
+            ],
+            "type": "object"
+          }
+        },
+        "required": [
+          "expected_state_revision",
+          "recovery"
+        ],
+        "type": "object"
+      },
+      "result": {
+        "properties": {
+          "authority": {
+            "type": "string"
+          },
+          "effect": {
+            "type": "object"
+          },
+          "policy_revision": {
+            "type": "integer"
+          },
+          "principal": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "receipt_id": {
+            "type": "string"
+          },
+          "result": {
+            "enum": [
+              "permit"
+            ]
+          }
+        },
+        "required": [
+          "authority",
+          "effect",
+          "policy_revision",
+          "principal",
+          "reason",
+          "receipt_id",
+          "result"
+        ],
+        "type": "object"
+      },
+      "since": "1.1"
     },
     "model_catalog": {
       "access": "read",
@@ -17591,6 +17977,9 @@
           },
           "max_agent_depth": {
             "type": "integer"
+          },
+          "mesh_authority": {
+            "$ref": "#/$defs/MeshAuthority"
           },
           "parked_sessions": {
             "items": {
