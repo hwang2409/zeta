@@ -392,7 +392,7 @@ def test_below_the_feature_epoch_a_user_reply_is_refused_and_the_journal_still_c
         journal = env.record("B", relayed)
         assert (journal.status, journal.resolved_by) == ("resolved", None)
         [notice] = notices
-        assert "storage-format advance --expected-epoch 19 --target-epoch 20" in notice.text
+        assert f"storage-format advance --expected-epoch 19 --target-epoch {storage_format.writer_epoch()}" in notice.text
 
 
 def test_a_restart_repeats_no_notice_and_other_sessions_never_speak_for_a_dead_owner(tmp_path: Path) -> None:
