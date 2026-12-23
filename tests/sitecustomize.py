@@ -316,6 +316,14 @@ def _handle_pair_src_follow(event: str, args: tuple[object, ...]) -> None:
         _check_tcc_path(args[1], follow_last=False, operation=event)
 
 
+def _handle_glob_at_root(event: str, args: tuple[object, ...]) -> None:
+    # glob.glob/2(pathname, recursive, root_dir, dir_fd); dir_fd is opaque.
+    pathname, _, root_dir, _ = args
+    _check_tcc_path(root_dir, operation=event)
+    base = _coerce_path_text(root_dir)
+    _check_tcc_path(pathname, cwd=_to_absolute(base, None) if base else None, operation=event)
+
+
 def _handle_pathlib_glob(event: str, args: tuple[object, ...]) -> None:
     if not args:
         return
@@ -362,7 +370,6 @@ _AUDIT_HANDLERS: dict[str, Callable[[str, tuple[object, ...]], None]] = {
             "os.chmod",
             "os.chown",
             "glob.glob",
-            "glob.glob/2",
             "shutil.rmtree",
         ),
         _handle_first_follow,
@@ -373,6 +380,7 @@ _AUDIT_HANDLERS: dict[str, Callable[[str, tuple[object, ...]], None]] = {
         ("os.link", "os.symlink", "shutil.copyfile", "shutil.copytree", "shutil.move"),
         _handle_pair_src_follow,
     ),
+    "glob.glob/2": _handle_glob_at_root,
     "pathlib.Path.glob": _handle_pathlib_glob,
     "pathlib.Path.rglob": _handle_pathlib_glob,
     "subprocess.Popen": _handle_popen,

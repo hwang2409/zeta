@@ -888,7 +888,7 @@ def test_tcc_guard_blocks_protected_roots_without_touching_os(tmp_path: Path) ->
     sibling.mkdir()
 
     probe = (
-        "import os, pwd, subprocess, sys\n"
+        "import glob, os, pwd, subprocess, sys\n"
         "from pathlib import Path\n"
         "assert os.environ.get('ZETA_TEST_TCC_GUARD') == '1'\n"
         "assert getattr(sys, '_zeta_test_sitecustomize_state', {}).get('installed') is True\n"
@@ -897,6 +897,14 @@ def test_tcc_guard_blocks_protected_roots_without_touching_os(tmp_path: Path) ->
         f"secret_file = Path({str(secret_file)!r})\n"
         f"escape_link = Path({str(symlink_to_tcc)!r})\n"
         f"sibling = Path({str(sibling)!r})\n"
+        "for pattern, root_dir in [('*', synthetic), ('*', escape_link),\n"
+        "                          ('../escape-link/*', sibling)]:\n"
+        "    try:\n"
+        "        glob.glob(pattern, root_dir=root_dir)\n"
+        "    except RuntimeError as exc:\n"
+        "        assert 'blocked glob.glob/2' in str(exc), (pattern, root_dir, exc)\n"
+        "    else:\n"
+        "        raise AssertionError(f'glob accepted {pattern!r} at {root_dir}')\n"
         "cases = [\n"
         "    ('volumes-open', lambda: open('/Volumes/blocked-probe')),\n"
         "    ('network-listdir', lambda: os.listdir('/Network')),\n"
@@ -923,6 +931,7 @@ def test_tcc_guard_blocks_protected_roots_without_touching_os(tmp_path: Path) ->
         "# Allowed path outside protected roots still works normally.\n"
         "(sibling / 'ok.txt').write_text('ok', encoding='utf-8')\n"
         "assert (sibling / 'ok.txt').read_text(encoding='utf-8') == 'ok'\n"
+        "assert glob.glob('*', root_dir=sibling) == ['ok.txt']\n"
     )
     child_env = os.environ | {"ZETA_TEST_TCC_EXTRA_ROOTS": str(synthetic_root)}
     result = subprocess.run(

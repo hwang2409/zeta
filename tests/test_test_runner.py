@@ -83,7 +83,8 @@ def runner_repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     (repo / "scripts").mkdir(parents=True)
     (repo / "tests").mkdir()
     (repo / "src" / "zeta").mkdir(parents=True)
-    shutil.copy2(RUNNER, repo / "scripts" / "test-pr.sh")
+    for script in (RUNNER, RUNNER.with_name("test_pr.py"), RUNNER.with_name("test_pr_owner.py")):
+        shutil.copy2(script, repo / "scripts" / script.name)
     (repo / "src" / "zeta" / "__init__.py").touch()
     (repo / "tests" / "test_deleted.py").touch()
     for role in ("AUTHOR", "COMMITTER"):
@@ -421,157 +422,143 @@ def test_runner_untracked_non_test_file_is_not_a_change(
 
 
 @pytest.mark.platform
-def test_runner_removes_temp_dir_on_normal_exit_even_with_readonly_files(
-    tmp_path: Path, runner_repo: Path
-) -> None:
-    target = "tests/test_probe.py"
-    (runner_repo / target).touch()
-    record = tmp_path / "record.txt"
-    temp_marker = tmp_path / "temp-dir.txt"
-    env = fake_venv(
-        tmp_path,
-        runner_repo,
-        f"printf '%s\\n' \"$TMPDIR\" > {shlex.quote(str(temp_marker))}\n"
-        "mkdir -p \"$TMPDIR/ro\"\n"
-        "printf 'x' > \"$TMPDIR/ro/file\"\n"
-        "chmod 400 \"$TMPDIR/ro/file\"\n"
-        "chmod 500 \"$TMPDIR/ro\"\n"
-        "printf '1 passed\\n'\n",
-    )
-    result = run_runner(runner_repo, env, record, target)
-    assert result.returncode == 0, result.stdout + result.stderr
-    recorded_tmpdir = Path(temp_marker.read_text().strip())
-    # recorded_tmpdir is <session_tmp>/r1/s/tmp; session_tmp itself must be gone.
-    session_tmp = recorded_tmpdir.parents[2]
-    assert session_tmp.name.startswith("zeta-test-pr.")
-    assert not session_tmp.exists()
-
-
-@pytest.mark.platform
 @pytest.mark.parametrize(
-    ("sig", "mode"),
+    ("stage", "sig", "expected"),
     [
-        (signal.SIGTERM, "pid"),
-        (signal.SIGINT, "pid"),
-        (signal.SIGHUP, "pid"),
-        (signal.SIGQUIT, "pid"),
-        (signal.SIGTERM, "pgid"),
-        (signal.SIGINT, "pgid"),
+        ("success", None, 0),
+        ("active", signal.SIGHUP, -signal.SIGHUP),
+        ("active", signal.SIGINT, -signal.SIGINT),
+        ("active", signal.SIGTERM, -signal.SIGTERM),
+        ("active", signal.SIGQUIT, -signal.SIGQUIT),
+        ("sync-failure", None, 2),
+        ("import-failure", None, 2),
+        ("plan-publication-failure", None, 1),
+        ("record-publication-failure", None, 1),
+        ("exec-failure", None, 1),
+        ("restart-after-duplicate-signal", signal.SIGTERM, -signal.SIGTERM),
     ],
 )
-def test_runner_kills_descendant_process_group_and_removes_temp_dir_on_catchable_signals(
-    tmp_path: Path, runner_repo: Path, sig: signal.Signals, mode: str
+def test_runner_owns_lifecycle(
+    tmp_path: Path, runner_repo: Path, stage: str, sig: signal.Signals | None, expected: int
 ) -> None:
-    target = "tests/test_probe.py"
-    (runner_repo / target).touch()
+    target = "tests/test_deleted.py"
     record = tmp_path / "record.txt"
-    temp_marker = tmp_path / "temp-dir.txt"
-    leader_pid_file = tmp_path / "leader.pid"
-    child_pid_file = tmp_path / "child.pid"
-    sibling_pid_file = tmp_path / "sibling.pid"
-    gate = tmp_path / "hold"
-    os.mkfifo(gate)
+    plan = record.with_suffix(".plan.json")
+    env = fake_venv(tmp_path, runner_repo, "echo '1 passed'\n")
+    venv_python = runner_repo / ".venv/bin/python"
+    escaped = tmp_path / "escaped.pid"
+    scratch_file = tmp_path / "scratch"
+    launcher = tmp_path / "launcher.py"
+    launcher.write_text(
+        "import os, signal, subprocess, sys, time\n"
+        "from pathlib import Path\n"
+        "if sys.argv[1] == 'grandchild':\n"
+        "    for sig in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM, signal.SIGQUIT):\n"
+        "        signal.signal(sig, signal.SIG_IGN)\n"
+        "    assert os.getsid(0) == os.getpid()\n"
+        f"    Path({str(escaped)!r}).write_text(str(os.getpid()))\n"
+        "    while True: signal.pause()\n"
+        "elif sys.argv[1] == 'child':\n"
+        "    subprocess.Popen([sys.executable, '-I', '-S', __file__, 'grandchild'],\n"
+        "                     start_new_session=True, stdin=subprocess.DEVNULL)\n"
+        "else:\n"
+        "    subprocess.run([sys.executable, '-I', '-S', __file__, 'child'], check=True)\n"
+        f"    marker = Path({str(escaped)!r})\n"
+        "    while not marker.exists() or not marker.read_text(): time.sleep(0.01)\n"
+        "    print('READY', flush=True)\n"
+        "    if sys.argv[1] == 'hold':\n"
+        "        while True: signal.pause()\n"
+        "    print('1 passed', flush=True)\n"
+    )
+    def q(path):
+        return shlex.quote(str(path))
 
-    # Spawn a descendant that ignores catchable signals so cleanup must escalate to
-    # SIGKILL on the isolated command's owned process group.
-    child_script = (
-        "trap '' HUP INT TERM QUIT\n"
-        f"printf '%s\\n' \"$$\" > {shlex.quote(str(child_pid_file))}\n"
-        "while :; do sleep 1; done\n"
+
+    start = f"{q(sys.executable)} -I -S {q(launcher)}"
+    mark_scratch = (
+        f'printf "%s\\n" "$TMPDIR" > {q(scratch_file)}\n'
+        'mkdir "$TMPDIR/readonly"\nchmod 500 "$TMPDIR/readonly"\n'
     )
-    env = fake_venv(
-        tmp_path,
-        runner_repo,
-        f"printf '%s\\n' \"$TMPDIR\" > {shlex.quote(str(temp_marker))}\n"
-        f"printf '%s\\n' \"$$\" > {shlex.quote(str(leader_pid_file))}\n"
-        f"sh -c {shlex.quote(child_script)} </dev/null >/dev/null 2>&1 &\n"
-        f"while [ ! -s {shlex.quote(str(child_pid_file))} ]; do sleep 0.02; done\n"
-        "printf 'READY\\n'\n"
-        f"exec < {shlex.quote(str(gate))}\n"
-        "read -r _\n",
+    good_import = "printf '%s\\n' \"$PWD/src/zeta/__init__.py\"\n"
+    import_body = good_import
+    suite_body = f"{mark_scratch}exec {start} {'hold' if sig else 'exit'}\n"
+    if stage == "sync-failure":
+        (tmp_path / "uv").write_text(f"#!/bin/sh\n{start} exit\nexit 7\n")
+    elif stage == "import-failure":
+        import_body = f"{mark_scratch}{start} exit\nexit 7\n"
+    elif stage.endswith("publication-failure"):
+        # The import has already launched (and left an escaped grandchild).
+        import_body = f"{mark_scratch}{start} exit >&2\n{good_import}"
+        (plan if stage.startswith("plan") else record).mkdir()
+    elif stage == "exec-failure":
+        # Import succeeds; its executable disappears before the pytest launch.
+        import_body = f"{mark_scratch}{start} exit >&2\nrm -- {q(venv_python)}\n{good_import}"
+    venv_python.write_text(f'#!/bin/sh\nif [ "$1" = -c ]; then\n{import_body}exit 0\nfi\n{suite_body}')
+
+    unrelated_file = tmp_path / "unrelated.pid"
+    caller = (
+        "import os, subprocess, sys\n"
+        "from pathlib import Path\n"
+        "p = subprocess.Popen(['sleep', '120'], stdin=-3, stdout=-3, stderr=-3)\n"
+        f"Path({str(unrelated_file)!r}).write_text(str(p.pid))\n"
+        "os.execvp(sys.argv[1], sys.argv[1:])\n"
     )
-    # Launch a sibling in the runner's own process group to prove pid-mode cleanup
-    # never signals the runner's or caller's process group.
-    launcher = (
-        "import os, signal, subprocess, sys; "
-        "[signal.signal(s, signal.SIG_DFL) for s in "
-        "(signal.SIGHUP, signal.SIGINT, signal.SIGTERM, signal.SIGQUIT)]; "
-        "sib = subprocess.Popen(['sleep', '60'], "
-        "stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); "
-        f"open({str(sibling_pid_file)!r}, 'w').write(str(sib.pid)); "
-        "os.execvp(sys.argv[1], sys.argv[1:])"
-    )
-    sibling_pid: int | None = None
-    child_pid: int | None = None
-    sibling_alive = False
-    with (
-        os.fdopen(os.open(gate, os.O_RDWR), "wb", buffering=0),
-        subprocess.Popen(
-            [
-                sys.executable,
-                "-c",
-                launcher,
-                "sh",
-                "scripts/test-pr.sh",
-                "--record",
-                str(record),
-                target,
-            ],
-            cwd=runner_repo,
-            env=env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+    try:
+        with subprocess.Popen(
+            [sys.executable, "-I", "-S", "-c", caller,
+             "sh", "scripts/test-pr.sh", "--record", str(record), target],
+            cwd=runner_repo, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             start_new_session=True,
-        ) as proc,
-    ):
-        assert proc.stdout is not None
-        seen = b""
-        try:
-            while b"READY\n" not in seen:
-                ready, _, _ = select([proc.stdout], [], [], hang_guard(10))
-                assert ready, "runner did not reach ready marker"
-                chunk = os.read(proc.stdout.fileno(), 4096)
-                assert chunk, "runner exited before ready marker"
-                seen += chunk
-            session_tmp = Path(temp_marker.read_text().strip()).parents[2]
-            assert session_tmp.name.startswith("zeta-test-pr.")
-            assert session_tmp.is_dir()
-            leader_pid = int(leader_pid_file.read_text().strip())
-            child_pid = int(child_pid_file.read_text().strip())
-            sibling_pid = int(sibling_pid_file.read_text().strip())
-            assert os.getpgid(leader_pid) == leader_pid
-            assert os.getpgid(child_pid) == leader_pid
-            assert os.getpgid(child_pid) != proc.pid
-            assert os.getpgid(sibling_pid) == proc.pid
-
-            if mode == "pid":
-                os.kill(proc.pid, sig)
-            else:
-                os.killpg(proc.pid, sig)
-            proc.communicate(timeout=hang_guard(10))
-        finally:
-            if proc.poll() is None:
-                os.killpg(proc.pid, signal.SIGKILL)
-            if child_pid is not None:
-                try:
-                    os.kill(child_pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-            if sibling_pid is not None:
-                if mode == "pid":
-                    try:
-                        os.kill(sibling_pid, 0)
-                        sibling_alive = True
-                    except ProcessLookupError:
-                        sibling_alive = False
-                try:
-                    os.kill(sibling_pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-    assert proc.returncode == -sig.value
-    assert not session_tmp.exists()
-    assert child_pid is not None
-    with pytest.raises(ProcessLookupError):
-        os.kill(child_pid, 0)
-    if mode == "pid":
-        assert sibling_alive, "runner must never signal its own process group"
+        ) as proc:
+            try:
+                if sig:
+                    assert proc.stdout is not None
+                    seen = b""
+                    while b"READY\n" not in seen:
+                        ready, _, _ = select([proc.stdout], [], [], hang_guard(10))
+                        assert ready, "runner did not reach the launch gate"
+                        chunk = os.read(proc.stdout.fileno(), 4096)
+                        assert chunk, "runner exited before READY"
+                        seen += chunk
+                    assert os.getsid(int(escaped.read_text())) != proc.pid
+                    assert os.getpgid(int(unrelated_file.read_text())) == proc.pid
+                    proc.send_signal(sig)
+                    if stage == "restart-after-duplicate-signal":
+                        proc.send_signal(sig)
+                stdout, stderr = proc.communicate(timeout=hang_guard(15))
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+        assert proc.returncode == expected, (stdout, stderr)
+        escaped_pid = int(escaped.read_text())
+        with pytest.raises(ProcessLookupError):
+            os.kill(escaped_pid, 0)
+        if stage != "sync-failure":
+            assert not Path(scratch_file.read_text().strip()).parents[1].exists()
+        if stage == "exec-failure":
+            assert "pytest exit 127" in record.read_text()
+        if stage in {"sync-failure", "import-failure", "plan-publication-failure"}:
+            assert not record.exists()
+        if stage == "success":
+            assert "pytest exit 0" in record.read_text()
+        if stage == "restart-after-duplicate-signal":
+            # Reuse the same public record after an interrupted invocation;
+            # neither old cleanup nor status may affect the restarted run.
+            venv_python.write_text(f'#!/bin/sh\nif [ "$1" = -c ]; then\n{good_import}exit 0\nfi\n'
+                                   f"{mark_scratch}exec {start} exit\n")
+            escaped.unlink()
+            result = run_runner(runner_repo, env, record, target)
+            assert result.returncode == 0, result.stdout + result.stderr
+            assert record.read_text().count("pytest exit 0") == 1
+            with pytest.raises(ProcessLookupError):
+                os.kill(int(escaped.read_text()), 0)
+            assert not Path(scratch_file.read_text().strip()).parents[1].exists()
+        # The caller started this child before exec, in the public runner's
+        # own group. It has no ownership relationship with the test worker.
+        os.kill(int(unrelated_file.read_text()), 0)
+    finally:
+        for marker in (escaped, unrelated_file):
+            try:
+                os.kill(int(marker.read_text()), signal.SIGKILL)
+            except (FileNotFoundError, ProcessLookupError, ValueError):
+                pass

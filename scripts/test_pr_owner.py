@@ -1,0 +1,319 @@
+"""Single owner for test-pr subprocesses. Never signal a process group."""
+
+import ctypes
+import errno
+import os
+import selectors
+import signal
+import struct
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+CATCHABLE = (signal.SIGHUP, signal.SIGINT, signal.SIGTERM, signal.SIGQUIT)
+
+
+class Interrupted(Exception):
+    pass
+
+
+class LinuxTree:
+    def __init__(self):
+        # PR_SET_CHILD_SUBREAPER: even a double-forked or setsid() descendant
+        # eventually becomes our child, not init's. This includes forks racing
+        # with the kill below, so a snapshot of the original tree isn't needed.
+        libc = ctypes.CDLL(None, use_errno=True)
+        if libc.prctl(36, 1, 0, 0, 0):
+            error = ctypes.get_errno()
+            raise OSError(error, os.strerror(error))
+        pid = os.getpid()
+        self.children = Path(f"/proc/{pid}/task/{pid}/children")
+
+    def clean(self):
+        while True:
+            for pid in map(int, self.children.read_text().split()):
+                # We alone reap, below: a listed child's PID cannot be recycled
+                # between reading it and sending the signal, even if it exits.
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            try:
+                waited, _ = os.waitpid(-1, os.WNOHANG)
+            except ChildProcessError:
+                return
+            if not waited:
+                time.sleep(0.005)
+
+
+class DarwinTree:
+    # XNU proc_pidinfo(PROC_PIDUNIQIDENTIFIERINFO). PID versions are used by
+    # libproc's audit-token signaling so we cannot hit a recycled PID.
+    identity_layout = struct.Struct("=16xQQI20x")
+    PROC_PIDUNIQIDENTIFIERINFO = 17
+    PROC_PIDT_SHORTBSDINFO = 13
+    PROC_UID_ONLY = 4
+
+    def __init__(self):
+        self.lib = ctypes.CDLL(None, use_errno=True)
+        self.lib.responsibility_get_uniqueid_responsible_for_pid.restype = ctypes.c_uint64
+        self.pid = os.getpid()
+        self.uid = os.getuid()
+        identity = self.identity(self.pid)
+        if identity is None or self.responsible(self.pid) != identity[0]:
+            raise OSError("could not establish macOS process ownership")
+        self.root = identity[0]
+
+    @classmethod
+    def establish(cls):
+        # Start a fresh responsibility scope, independent of the invoking
+        # terminal/app. SETEXEC retains the public runner PID and its stdio.
+        # An explicit scope (unlike implicit responsibility) is inherited across
+        # fork, exec, setsid and reparenting while the scope owner is still alive.
+        lib = ctypes.CDLL(None)
+        attrs = ctypes.c_void_p()
+        argv = list(map(os.fsencode, [sys.executable, *sys.orig_argv[1:]]))
+        argv = (ctypes.c_char_p * (len(argv) + 1))(*argv)
+        env = [b"_ZETA_TEST_PR_DARWIN_PID=" + str(os.getpid()).encode()]
+        env += [k + b"=" + v for k, v in os.environb.items() if k != b"_ZETA_TEST_PR_DARWIN_PID"]
+        envp = (ctypes.c_char_p * (len(env) + 1))(*env)
+        for fn, args in (
+            (lib.posix_spawnattr_init, (ctypes.byref(attrs),)),
+            (lib.posix_spawnattr_setflags, (ctypes.byref(attrs), 0x40)),  # POSIX_SPAWN_SETEXEC
+            (lib.responsibility_spawnattrs_setdisclaim, (ctypes.byref(attrs), 1)),
+            (lib.posix_spawn, (None, argv[0], None, ctypes.byref(attrs), argv, envp)),
+        ):
+            if error := fn(*args):
+                raise OSError(error, os.strerror(error))
+
+    def identity(self, pid):
+        buf = ctypes.create_string_buffer(self.identity_layout.size)
+        size = self.lib.proc_pidinfo(pid, self.PROC_PIDUNIQIDENTIFIERINFO, ctypes.c_uint64(0), buf, len(buf))
+        return self.identity_layout.unpack(buf) if size == len(buf) else None
+
+    def responsible(self, pid):
+        return self.lib.responsibility_get_uniqueid_responsible_for_pid(pid)
+
+    def pids(self):
+        # PROC_UID_ONLY: only PIDs, never paths or process environments.
+        n = self.lib.proc_listpids(self.PROC_UID_ONLY, self.uid, None, 0)
+        while n >= 0:
+            buf = (ctypes.c_int * (n // 4 + 64))()
+            n = self.lib.proc_listpids(self.PROC_UID_ONLY, self.uid, buf, ctypes.sizeof(buf))
+            if 0 < n < ctypes.sizeof(buf):
+                return set(buf[: n // 4]) - {0, self.pid}
+            if n <= 0:
+                break
+        raise OSError("could not list macOS processes")
+
+    def send(self, pid, version, sig):
+        # audit_token_t: PID at index 5, PID version at index 7. The kernel
+        # atomically checks these against a live process before signaling it.
+        token = (ctypes.c_uint32 * 8)(0, 0, 0, 0, 0, pid, 0, version)
+        if self.lib.proc_signal_with_audittoken(ctypes.byref(token), sig) < 0:
+            error = ctypes.get_errno()
+            if error != errno.ESRCH:
+                raise OSError(error, os.strerror(error))
+
+    def stopped(self, pid):
+        # PROC_PIDT_SHORTBSDINFO: the fourth uint32 is p_stat.
+        status = (ctypes.c_uint32 * 16)()
+        size = self.lib.proc_pidinfo(pid, self.PROC_PIDT_SHORTBSDINFO, ctypes.c_uint64(0), status, ctypes.sizeof(status))
+        return size == ctypes.sizeof(status) and status[3] in (4, 5)  # SSTOP, SZOMB
+
+    def clean(self):
+        # The live responsibility anchor keeps ownership of naturally orphaned
+        # children. Follow original parent identities too, including a nested
+        # runner that started a new scope. Freeze the full tree before killing
+        # any parent: an inner scope's tag can disappear with its owner, so keep
+        # the discovered identities and ensure nothing can fork in that scope.
+        owned = {self.root}
+        previous = None
+        while True:
+            pids = self.pids()
+            found = {}
+            for pid in pids:
+                if (ident := self.identity(pid)) is None:
+                    continue
+                responsible = self.responsible(pid)
+                if ident == self.identity(pid):
+                    found[pid] = (*ident, responsible)
+            batch = {}
+            while True:
+                new = {
+                    pid: (ident, version)
+                    for pid, (ident, parent, version, responsible) in found.items()
+                    if ident in owned or parent in owned or responsible in owned
+                }
+                if not new:
+                    break
+                batch.update(new)
+                for pid, (ident, _) in new.items():
+                    del found[pid]
+                    owned.add(ident)
+
+            running = [(pid, version) for pid, (_, version) in batch.items() if not self.stopped(pid)]
+            for pid, version in running:
+                self.send(pid, version, signal.SIGSTOP)
+            # A fork or exit during the snapshot invalidates it. Require the
+            # same complete inventory across two passes with no running owners.
+            snapshot = (pids, batch)
+            if not running and previous == snapshot and pids == self.pids():
+                if not batch:
+                    return
+                for pid, (_, version) in batch.items():
+                    self.send(pid, version, signal.SIGKILL)
+                previous = None
+            else:
+                previous = None if running else snapshot
+            try:
+                while os.waitpid(-1, os.WNOHANG)[0]:
+                    pass
+            except ChildProcessError:
+                pass
+            if batch:
+                time.sleep(0.005)
+
+
+class Owner:
+    def __init__(self):
+        self.interrupted = None
+        self.forwarding = False
+        for sig in CATCHABLE:
+            signal.signal(sig, self.on_signal)
+        if sys.platform == "darwin":
+            if os.environ.pop("_ZETA_TEST_PR_DARWIN_PID", None) != str(os.getpid()):
+                # A pending signal must survive SETEXEC, not be caught and
+                # forgotten in the old interpreter.
+                signal.pthread_sigmask(signal.SIG_BLOCK, CATCHABLE)
+                if self.interrupted is not None:
+                    signal.pthread_sigmask(signal.SIG_UNBLOCK, CATCHABLE)
+                    self.finish_signal()
+                DarwinTree.establish()
+            self.tree = DarwinTree()
+            signal.pthread_sigmask(signal.SIG_UNBLOCK, CATCHABLE)
+        elif sys.platform == "linux":
+            self.tree = LinuxTree()
+        else:
+            raise OSError(f"no safe test subprocess ownership on {sys.platform}")
+        self.active = False
+
+    def on_signal(self, signum, _frame):
+        if self.interrupted is None:
+            self.interrupted = signum
+            # Only unwind a blocking output write; launch and publication
+            # defer interruption until their state is safely owned.
+            if self.forwarding:
+                raise Interrupted
+
+    def check(self):
+        if self.interrupted is not None:
+            raise Interrupted
+
+    def finish_signal(self):
+        if self.interrupted is not None:
+            signal.signal(self.interrupted, signal.SIG_DFL)
+            os.kill(os.getpid(), self.interrupted)
+
+    def clean(self):
+        if self.active:
+            self.tree.clean()
+            self.active = False
+
+    def run(self, cmd, *, env=None, capture=False, log=None):
+        self.check()
+        output = bytearray()
+        # Claim the launch before Popen: cleanup still owns a fork that fails
+        # before its handle is published, and all later paths use this finally.
+        self.active = True
+        try:
+            try:
+                proc = subprocess.Popen(
+                    cmd, env=env, start_new_session=True,
+                    stdout=subprocess.PIPE if capture or log is not None else None,
+                    stderr=subprocess.STDOUT if log is not None else None,
+                )
+            except (FileNotFoundError, PermissionError) as exc:
+                print(f"test-pr: {cmd[0]}: {exc.strerror}", file=sys.stderr)
+                return (127 if isinstance(exc, FileNotFoundError) else 126), b""
+            if proc.stdout is None:
+                while proc.poll() is None:
+                    self.check()
+                    time.sleep(0.02)
+            else:
+                with proc.stdout, selectors.DefaultSelector() as selector:
+                    selector.register(proc.stdout, selectors.EVENT_READ)
+                    while proc.poll() is None:
+                        self.check()
+                        if selector.select(0.02):
+                            chunk = os.read(proc.stdout.fileno(), 65536)
+                            if chunk:
+                                self.emit(chunk, log, output if capture else None)
+                            else:
+                                selector.unregister(proc.stdout)
+                    # A detached descendant may still hold the pipe open. Clean
+                    # the tree before draining it to EOF, not after.
+                    self.clean()
+                    while chunk := os.read(proc.stdout.fileno(), 65536):
+                        self.emit(chunk, log, output if capture else None)
+            self.check()
+            rc = proc.returncode
+            return (rc if rc >= 0 else 128 - rc), bytes(output)
+        finally:
+            self.clean()
+            # Record interrupted children as reaped for Popen (we already own
+            # and reap them in clean()). Do not use this status for the record.
+            if "proc" in locals():
+                proc.poll()
+
+    def emit(self, chunk, log, output):
+        if output is not None:
+            output.extend(chunk)
+        if log is not None:
+            self.forwarding = True
+            try:
+                self.check()
+                log.write(chunk)
+                sys.stdout.buffer.write(chunk)
+                sys.stdout.buffer.flush()
+            finally:
+                self.forwarding = False
+
+
+def relay():
+    # A caller can exec test-pr with its own live children. Start the owner in
+    # a new process so neither backend can mistake those children for test jobs.
+    # The relay owns no test state; it only routes signals and exit status.
+    first = None
+
+    def receive(sig, _frame):
+        nonlocal first
+        if first is None:
+            first = sig
+
+    for sig in CATCHABLE:
+        signal.signal(sig, receive)
+    forwarded = False
+    entry = Path(__file__).with_name("test_pr.py")
+    with subprocess.Popen(
+        [sys.executable, "-E", "-S", str(entry), *sys.argv[1:]], start_new_session=True,
+    ) as owner:
+        while (rc := owner.poll()) is None:
+            if first is not None and not forwarded:
+                owner.send_signal(first)
+                forwarded = True
+            try:
+                rc = owner.wait(timeout=0.02)
+                break
+            except subprocess.TimeoutExpired:
+                pass
+    if first is not None or rc < 0:
+        sig = first if first is not None else -rc
+        signal.signal(sig, signal.SIG_DFL)
+        os.kill(os.getpid(), sig)
+    return rc
+
+
+if __name__ == "__main__":
+    sys.exit(relay())
