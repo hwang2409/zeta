@@ -10,7 +10,7 @@ import os
 import re
 import uuid
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from contextlib import contextmanager, suppress
+from contextlib import AbstractContextManager, contextmanager, nullcontext, suppress
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
@@ -42,10 +42,11 @@ from ._resident import (
     ResidentReconciliation,
     ResidentReplyReason,
     apply_admit_assignments,
-    apply_finish_assignment,
-    apply_mark_relay_accepted,
+    apply_finish_assignments,
+    apply_mark_replies_accepted,
     apply_mark_started,
     apply_stage_terminal_reply,
+    project_assignment_snapshot,
     project_publication_bytes,
     validate_assignment_ids,
     validate_reconciliation_list,
@@ -880,27 +881,10 @@ class _WindowLedger:
         bucket.updated_at = max(bucket.updated_at, self._observed_at)
         return bucket.updated_at
 
-    def assignment_snapshot(self) -> ResidentAssignmentSnapshot | None:
-        if self.version != 3:
-            return None
-        bucket = self.windows[self.current]
-        assert bucket.assignment_ids is not None and self.assignment_limit is not None
-        start, end = self.current, (_window_date(self.current) + _DAY).isoformat()
-        used = len(bucket.assignment_ids)
-        return ResidentAssignmentSnapshot(
-            window_id=self.current,
-            starts_at=f"{start}T00:00:00Z",
-            ends_at=f"{end}T00:00:00Z",
-            limit=self.assignment_limit,
-            used=used,
-            remaining=self.assignment_limit - used,
-            reconciling=len(self.reconciliation),
-        )
-
     def snapshot(self, window: str | None = None) -> BudgetWindowSnapshot:
         window = window or self.current
         bucket = self.windows[window]
-        assignments = self.assignment_snapshot() if window == self.current else None
+        assignments = project_assignment_snapshot(self) if self.version == 3 and window == self.current else None
         return self._snapshot(
             window,
             bucket.used,
@@ -1079,9 +1063,13 @@ class SessionTreeBudget:
             raise BudgetError("resident session tree budget requires an advanced storage epoch")
 
     @contextmanager
-    def _locked(self, *, create: bool = False):
+    def _locked(
+        self, *, create: bool = False,
+        after_writer: Callable[[], AbstractContextManager[Any]] | None = None,
+    ):
         with (
             open_writer(self._home) as writer,
+            after_writer() if after_writer is not None else nullcontext(),
             session_directory(writer.home / "sessions", self._root, lifetime=True) as (_, fd),
             self._locked_fd(writer.observed_epoch, fd, create=create) as ledger,
         ):
@@ -1108,9 +1096,10 @@ class SessionTreeBudget:
     def _transact[T](
         self, operation: Callable[[int, int, _BudgetLedger | None], T], *,
         create: bool = False, allow_capacity_refusal: bool = False,
+        after_writer: Callable[[], AbstractContextManager[Any]] | None = None,
     ) -> T:
         try:
-            with self._locked(create=create) as (epoch, fd, ledger):
+            with self._locked(create=create, after_writer=after_writer) as (epoch, fd, ledger):
                 return self._apply(epoch, fd, ledger, operation, allow_capacity_refusal=allow_capacity_refusal)
         except BudgetError:
             raise
@@ -1162,6 +1151,7 @@ class SessionTreeBudget:
         self, operation: Callable[[int, int, _BudgetLedger | None], T],
         projection: Callable[[T], BudgetUpdate], *,
         allow_capacity_refusal: bool = False,
+        around_transact: Callable[[], AbstractContextManager[Any]] | None = None,
     ) -> T:
         pending = ()
         result: list[T] = []
@@ -1175,7 +1165,10 @@ class SessionTreeBudget:
                     pending = tuple(ledger.outbox)
 
         def transact() -> None:
-            result.append(self._transact(capture, allow_capacity_refusal=allow_capacity_refusal))
+            committed = self._transact(
+                capture, allow_capacity_refusal=allow_capacity_refusal, after_writer=around_transact,
+            )
+            result.append(committed)
 
         # Update the resident snapshot in commit order. Do not hold this lock
         # across conversation writes: dedupe arbitrates concurrent drainers.
@@ -1435,34 +1428,54 @@ class SessionTreeBudget:
             lambda batch: BudgetUpdate(batch.window_snapshot),
         )
 
-    async def mark_assignments_started(self, ids: Sequence[str]) -> None:
+    async def mark_assignments_started(
+        self,
+        ids: Sequence[str],
+        *,
+        authority_guard: Callable[[], AbstractContextManager[Any]] | None = None,
+    ) -> None:
         await self._update(
             lambda _, __, ledger: apply_mark_started(ledger, ids, is_timestamp=_timestamp, error_factory=BudgetError),
             BudgetUpdate,
+            around_transact=authority_guard,
         )
 
     async def stage_terminal_reply(
         self, assignment_id: str, reason: ResidentReplyReason, envelope: RelayEnvelope,
     ) -> ReplyIntent:
-        intent, _ = await self._update(
-            lambda _, __, ledger: apply_stage_terminal_reply(
-                ledger, assignment_id, reason, envelope, is_timestamp=_timestamp, error_factory=BudgetError,
-            ),
-            lambda pair: BudgetUpdate(pair[1]),
-        )
-        return intent
+        return (await self.stage_terminal_replies(reason, {assignment_id: envelope}))[assignment_id]
 
-    async def mark_relay_accepted(self, assignment_id: str) -> None:
+    async def stage_terminal_replies(
+        self, reason: ResidentReplyReason, envelopes: Mapping[str, RelayEnvelope],
+    ) -> dict[str, ReplyIntent]:
+        """Stage immutable terminal intents together, before any remote send."""
+        def stage(_epoch: int, _fd: int, ledger: _BudgetLedger | None):
+            return {
+                aid: apply_stage_terminal_reply(
+                    ledger, aid, reason, envelope, is_timestamp=_timestamp, error_factory=BudgetError,
+                )
+                for aid, envelope in envelopes.items()
+            }, ledger.snapshot() if ledger is not None else None
+
+        intents, _ = await self._update(stage, lambda result: BudgetUpdate(result[1]))
+        return intents
+
+    async def mark_replies_accepted(self, assignment_ids: Sequence[str]) -> None:
+        """Publish one atomic acceptance for replies already proven delivered."""
         await self._update(
-            lambda _, __, ledger: apply_mark_relay_accepted(
-                ledger, assignment_id, is_timestamp=_timestamp, error_factory=BudgetError,
+            lambda _, __, ledger: apply_mark_replies_accepted(
+                ledger, assignment_ids, is_timestamp=_timestamp, error_factory=BudgetError,
             ),
             BudgetUpdate,
         )
 
     async def finish_assignment(self, assignment_id: str) -> None:
+        await self.finish_assignments((assignment_id,))
+
+    async def finish_assignments(self, assignment_ids: Sequence[str]) -> None:
+        """Retire a batch of assignments whose completion is already durable."""
         await self._update(
-            lambda _, __, ledger: apply_finish_assignment(ledger, assignment_id, error_factory=BudgetError),
+            lambda _, __, ledger: apply_finish_assignments(ledger, assignment_ids, error_factory=BudgetError),
             BudgetUpdate,
         )
 
