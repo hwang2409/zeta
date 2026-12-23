@@ -838,6 +838,94 @@ async def test_settlement_bound_with_max_tokens_crossings_and_later_day_renewal(
     assert len(stored["resident_reconciliation"]) == 1
 
 
+async def test_active_reconciliation_zero_markers_rollover_stage_terminal_reply_and_boundary(tmp_path):
+    """Active started row with zero markers reserves rollover headroom so UTC rollover + stage_terminal_reply succeeds."""
+    home, sidecar = _setup_home(tmp_path)
+    clock = Clock(_T1)
+    owner = SessionTreeBudget(home, _ROOT_ID, _OWNER_INC, clock=clock)
+    await owner.create(RESIDENT_LIMITS, window_policy=RESIDENT_WINDOW_POLICY, assignment_limit=200)
+
+    # 1. Ordinary no-active ledger (no reconciliation, no markers) reserves zero rollover headroom.
+    no_active = _v3_payload(assignment_ids=[], reconciliation=[], markers=[])
+    no_active_raw, no_active_proj = _WindowLedger.parse(copy.deepcopy(no_active), _ROOT_ID).encode_checked()
+    assert len(no_active_raw) == no_active_proj
+
+    # 2. Active started row with zero provider markers and a DAY_1 warning event in outbox
+    #    (so DAY_1 bucket is retained after midnight rollover and DAY_2 adds both bucket and renewal event).
+    aid = _hex_id(55)
+    at_turn_warn = (_MAX_LIMIT * 80 + 99) // 100
+    base = _v3_payload(
+        used={"requests": 0, "tokens": 0, "provider_turns": at_turn_warn},
+        assignment_ids=[aid],
+        reconciliation=[{
+            "assignment_id": aid,
+            "state": "started",
+            "reserved_at": "2026-12-17T12:00:00.000000Z",
+            "started_at": "2026-12-17T12:00:00.000000Z",
+        }],
+    )
+    seed_ledger = _WindowLedger.parse(copy.deepcopy(base), _ROOT_ID)
+    seed_ledger._emit(
+        "warning",
+        seed_ledger.snapshot(_DAY_1),
+        metric="provider_turns",
+        threshold_percent=80,
+        source_session_id=_ROOT_ID,
+        source_kind="foreground",
+    )
+    base["outbox"] = list(seed_ledger.outbox)
+    _padding_outbox_events(_ROOT_ID, 0, base)
+
+    # Fine-tune with current-day assignment_ids (35 bytes each) until right at the projected 1 MiB ceiling.
+    extra_idx = 200
+    while True:
+        _, proj_now = _WindowLedger.parse(copy.deepcopy(base), _ROOT_ID).encode_checked()
+        if _MAX_BYTES - proj_now < 35:
+            break
+        base["windows"][_DAY_1]["assignment_ids"].append(_hex_id(extra_idx))
+        base["windows"][_DAY_1]["assignment_ids"].sort()
+        extra_idx += 1
+
+    raw_before, proj_before = _WindowLedger.parse(copy.deepcopy(base), _ROOT_ID).encode_checked()
+    assert len(raw_before) < proj_before <= _MAX_BYTES
+    assert _MAX_BYTES - proj_before < 35
+
+    # Boundary check: adding one more 35-byte assignment_id crosses projected ceiling and fails closed
+    # even though actual encoded bytes remain below 1 MiB.
+    over_boundary = copy.deepcopy(base)
+    over_boundary["windows"][_DAY_1]["assignment_ids"].append(_hex_id(extra_idx))
+    over_boundary["windows"][_DAY_1]["assignment_ids"].sort()
+    assert len(_canonical_bytes(over_boundary)) <= _MAX_BYTES
+    with pytest.raises(BudgetError, match="invalid session tree budget data"):
+        _WindowLedger.parse(over_boundary, _ROOT_ID)
+
+    # 3. Commit valid near-ceiling ledger, advance UTC day with zero markers, and stage max-size terminal reply.
+    _write_sidecar(sidecar, base)
+    clock.now = _T2
+    max_env = RelayEnvelope(to=_MAX_ADDR, in_reply_to=aid, title=_MAX_TITLE)
+    intent = await owner.stage_terminal_reply(aid, "ledger_capacity", max_env)
+    assert intent.assignment_id == aid
+    assert intent.body_code == "ledger_capacity"
+    assert intent.window_id == _DAY_2
+
+    # 4. On-disk ledger remains strictly valid and within 1 MiB actual and projected bounds.
+    stored = json.loads(sidecar.read_bytes())
+    parsed_after = _WindowLedger.parse(stored, _ROOT_ID)
+    raw_after, proj_after = parsed_after.encode_checked()
+    assert len(raw_after) <= _MAX_BYTES and proj_after <= _MAX_BYTES
+    assert _DAY_1 in stored["windows"] and _DAY_2 in stored["windows"]
+    assert any(ev["transition"] == "renewal" and ev["window_id"] == _DAY_2 for ev in stored["outbox"])
+    assert stored["resident_reconciliation"][0]["state"] == "reply_intent"
+
+    # 5. Subsequent terminalization steps on the new day also succeed and leave disk valid.
+    await owner.mark_relay_accepted(aid)
+    await owner.finish_assignment(aid)
+    final_stored = json.loads(sidecar.read_bytes())
+    final_raw, final_proj = _WindowLedger.parse(final_stored, _ROOT_ID).encode_checked()
+    assert len(final_raw) == final_proj <= _MAX_BYTES
+    assert final_stored["resident_reconciliation"] == []
+
+
 async def test_relay_bridge_send_supports_caller_message_id_and_preserves_old_callers(tmp_path):
     sent_calls: list[tuple[str, str, str, str, str, str | None]] = []
     failures: list[Exception] = [RelayTransportError("transient"), RelayError(503, "busy")]

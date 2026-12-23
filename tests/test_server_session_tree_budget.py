@@ -426,9 +426,9 @@ async def test_serve_resident_budget_negotiation_v2_upgrade_and_status_projectio
         # Invalid assignment_limit or non-resident limits are rejected (-32602).
         for idx, bad_params in enumerate((
             {FIELD: RESIDENT_LIMITS_WIRE, WINDOW: {**RESIDENT_WINDOW_WIRE, "assignment_limit": 201}},
+            {FIELD: RESIDENT_LIMITS_WIRE, WINDOW: {**RESIDENT_WINDOW_WIRE, "assignment_limit": None}},
             {FIELD: LIMITS, WINDOW: RESIDENT_WINDOW_WIRE},
             {FIELD: RESIDENT_LIMITS_WIRE, WINDOW: {"kind": "utc_day", "warning_percents": [70], "assignment_limit": 200}},
-            {"operation_id": "op-resident-not-allowed", FIELD: RESIDENT_LIMITS_WIRE, WINDOW: RESIDENT_WINDOW_WIRE},
         ), 10):
             assert (await _request(reader, writer, idx, "new_session", bad_params))[-1]["error"]["code"] == -32602
 
@@ -530,6 +530,114 @@ async def test_serve_resident_health_feature_epoch_and_protocol_gating(tmp_path,
                 FIELD: RESIDENT_LIMITS_WIRE, WINDOW: RESIDENT_WINDOW_WIRE,
             }))[-1]["error"]
             assert err["code"] == -32602
+    finally:
+        writer.close()
+        await writer.wait_closed()
+        await server.close()
+
+
+async def test_serve_resident_budget_operation_id_retry_and_conflict(tmp_path):
+    """new_session with operation_id carries assignment_limit for idempotent retry and conflict detection."""
+    advance(tmp_path, expected_epoch=0, target_epoch=22)
+    op_resident = "op-resident-idempotent-1"
+    op_v2 = "op-v2-idempotent-2"
+    resident_params = {
+        "operation_id": op_resident,
+        FIELD: RESIDENT_LIMITS_WIRE,
+        WINDOW: RESIDENT_WINDOW_WIRE,
+    }
+    v2_same_op_params = {
+        "operation_id": op_resident,
+        FIELD: RESIDENT_LIMITS_WIRE,
+        WINDOW: RESIDENT_V2_WINDOW_WIRE,
+    }
+
+    # 1. Without resident_health_v1, operation_id + assignment_limit is rejected (-32602).
+    server = _server(tmp_path)
+    reader, writer = await _connect(server)
+    try:
+        features = await _hello(reader, writer, [FEATURE, WINDOW_FEATURE, "idempotent_new_session_v1"])
+        assert RESIDENT_FEATURE not in features
+        err = (await _request(reader, writer, 2, "new_session", resident_params))[-1]["error"]
+        assert err["code"] == -32602
+    finally:
+        writer.close()
+        await writer.wait_closed()
+        await server.close()
+
+    # 2. With resident_health_v1, create + exact retry is idempotent, changed assignment_limit conflicts.
+    server = _server(tmp_path)
+    reader, writer = await _connect(server)
+    try:
+        features = await _hello(
+            reader, writer, [FEATURE, WINDOW_FEATURE, RESIDENT_FEATURE, "idempotent_new_session_v1"],
+        )
+        assert set(features) >= {FEATURE, WINDOW_FEATURE, RESIDENT_FEATURE, "idempotent_new_session_v1"}
+
+        # Invalid assignment_limit with operation_id fails with -32602 before creating any session.
+        for idx, bad_limit in enumerate((201, None), 2):
+            bad = (await _request(reader, writer, idx, "new_session", {
+                "operation_id": f"op-bad-{idx}",
+                FIELD: RESIDENT_LIMITS_WIRE,
+                WINDOW: {**RESIDENT_WINDOW_WIRE, "assignment_limit": bad_limit},
+            }))[-1]["error"]
+            assert bad["code"] == -32602
+
+        created = (await _request(reader, writer, 10, "new_session", resident_params))[-1]["result"]
+        assert created["duplicate"] is False
+        sid = created["session"]["session_id"]
+        assert created[WINDOW]["assignments"]["limit"] == 200
+        assert created[WINDOW]["assignments"]["used"] == 0
+        sidecar = tmp_path / "sessions" / sid / "session_tree_budget.json"
+        assert json.loads(sidecar.read_bytes())["version"] == 3
+
+        # Exact retry on the same server returns duplicate=True and the same session + assignments.
+        retry = (await _request(reader, writer, 11, "new_session", resident_params))[-1]["result"]
+        assert retry["duplicate"] is True
+        assert retry["session"]["session_id"] == sid
+        assert retry[WINDOW]["assignments"]["limit"] == 200
+
+        # Changed request (same operation_id, assignment_limit omitted) conflicts with -32005.
+        conflict = (await _request(reader, writer, 12, "new_session", v2_same_op_params))[-1]["error"]
+        assert conflict["code"] == -32005
+        assert conflict["data"] == {"code": "new_session_operation_conflict"}
+
+        # Reverse: v2 operation_id without assignment_limit conflicts if retried with assignment_limit=200.
+        v2_created = (await _request(reader, writer, 13, "new_session", {
+            "operation_id": op_v2,
+            FIELD: RESIDENT_LIMITS_WIRE,
+            WINDOW: RESIDENT_V2_WINDOW_WIRE,
+        }))[-1]["result"]
+        assert v2_created["duplicate"] is False
+        v2_sid = v2_created["session"]["session_id"]
+        assert "assignments" not in v2_created[WINDOW]
+        assert json.loads((tmp_path / "sessions" / v2_sid / "session_tree_budget.json").read_bytes())["version"] == 2
+
+        v2_conflict = (await _request(reader, writer, 14, "new_session", {
+            "operation_id": op_v2,
+            FIELD: RESIDENT_LIMITS_WIRE,
+            WINDOW: RESIDENT_WINDOW_WIRE,
+        }))[-1]["error"]
+        assert v2_conflict["code"] == -32005
+        assert v2_conflict["data"] == {"code": "new_session_operation_conflict"}
+    finally:
+        writer.close()
+        await writer.wait_closed()
+        await server.close()
+
+    # 3. Exact retry after server restart still recovers the v3 resident session idempotently.
+    server = _server(tmp_path)
+    reader, writer = await _connect(server)
+    try:
+        await _hello(reader, writer, [FEATURE, WINDOW_FEATURE, RESIDENT_FEATURE, "idempotent_new_session_v1"])
+        restarted = (await _request(reader, writer, 2, "new_session", resident_params))[-1]["result"]
+        assert restarted["duplicate"] is True
+        assert restarted["session"]["session_id"] == sid
+        assert restarted[WINDOW]["assignments"]["limit"] == 200
+        # Conflict still detected after restart.
+        conflict_after_restart = (await _request(reader, writer, 3, "new_session", v2_same_op_params))[-1]["error"]
+        assert conflict_after_restart["code"] == -32005
+        assert conflict_after_restart["data"] == {"code": "new_session_operation_conflict"}
     finally:
         writer.close()
         await writer.wait_closed()

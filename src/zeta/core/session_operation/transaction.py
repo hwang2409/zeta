@@ -144,7 +144,9 @@ def finalize(manager, opened, expected):
                 manager._write_unlocked(metadata, directory_fd=meta_fd)
         metadata._execution_lease = store.execution_lease
         SessionTreeBudget(manager.home, session_id, store.execution_lease.epoch)._initialize(
-            settings.session_tree_budget, window_policy=settings.session_tree_budget_window,
+            settings.session_tree_budget,
+            window_policy=settings.session_tree_budget_window,
+            assignment_limit=settings.assignment_limit,
             pinned=(manager.observed_storage_epoch, fd),
         )
         prove(manager, session_id, fd, expected)

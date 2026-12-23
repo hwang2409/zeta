@@ -837,12 +837,13 @@ class _WindowLedger:
     def encode(self) -> bytes:
         return _ledger_bytes(self._payload(), canonical=True)
 
-    def _settlement_headroom_bytes(self) -> int:
+    def _settlement_headroom_bytes(self, *, extra_reconciliation: int = 0) -> int:
         return settlement_headroom_bytes(
             self, _METRICS, _MAX_ATTEMPT_TOKENS, _RENEWAL_BUCKET_BYTES, BudgetSource,
+            extra_reconciliation=extra_reconciliation,
         )
 
-    def encode_checked(self) -> tuple[bytes, int]:
+    def encode_checked(self, *, extra_reconciliation: int = 0) -> tuple[bytes, int]:
         if self.version != 3:
             raw = self.encode()
             return raw, len(raw)
@@ -855,7 +856,11 @@ class _WindowLedger:
             if encoded_len > _MAX_RESIDENT_RECORD_BYTES:
                 raise _invalid()
             active_row_delta += _MAX_RESIDENT_RECORD_BYTES - encoded_len
-        projected = len(raw) + active_row_delta + self._settlement_headroom_bytes()
+        projected = (
+            len(raw)
+            + active_row_delta
+            + self._settlement_headroom_bytes(extra_reconciliation=extra_reconciliation)
+        )
         return raw, projected
 
     def advance(self, now: datetime) -> None:

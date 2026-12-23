@@ -510,7 +510,7 @@ def apply_admit_assignments(
         if total_rows > _MAX_RESIDENT_RECONCILIATION:
             return False
         try:
-            raw, projected = ledger.encode_checked()
+            raw, projected = ledger.encode_checked(extra_reconciliation=extra_rows)
         except error_factory:
             return False
         if len(raw) > max_bytes:
@@ -724,63 +724,87 @@ def apply_mark_relay_accepted(
     raise error_factory("resident reconciliation record not found")
 
 
-def settlement_headroom_bytes(
+def worst_case_renewal_bytes(
     ledger: Any,
     metrics: tuple[str, ...],
-    max_attempt_tokens: int,
     renewal_bucket_bytes: int,
-    budget_source_cls: Any,
 ) -> int:
-    """Derive exact worst-case settlement headroom from admitted in-flight markers."""
-    if not ledger.markers:
-        return 0
-    by_window: dict[str, list[dict[str, str]]] = {}
-    for marker in ledger.markers:
-        by_window.setdefault(marker["window_id"], []).append(marker)
-    headroom = 0
-    for window_id, window_markers in by_window.items():
-        bucket = ledger.windows[window_id]
-        count = len(window_markers)
-        max_tokens = bucket.used["tokens"] + count * max_attempt_tokens
-        headroom += len(str(max_tokens)) - len(str(bucket.used["tokens"]))
-        worst_marker = max(
-            window_markers,
-            key=lambda item: len(item["source_session_id"]) + len(item["source_kind"]),
-        )
-        source = budget_source_cls(worst_marker["source_session_id"], worst_marker["source_kind"])
-        detail = {"metric": "tokens", "source_session_id": source.session_id, "source_kind": source.kind}
-        exhausted_snap = ledger._snapshot(
-            window_id, {**bucket.used, "tokens": max_tokens}, count, "9999-12-30T23:59:59.999999Z",
-        )
-        for threshold in ledger.policy.warning_percents:
-            if bucket.used["tokens"] * 100 < ledger.limits["tokens"] * threshold:
-                warn_tokens = (ledger.limits["tokens"] * threshold + 99) // 100
-                warn_snap = ledger._snapshot(
-                    window_id,
-                    {**bucket.used, "tokens": max(bucket.used["tokens"], warn_tokens)},
-                    count,
-                    "9999-12-30T23:59:59.999999Z",
-                )
-                warn_size = max(
-                    len(canonical_record_bytes(ledger._event_payload(
-                        "warning", snap, threshold_percent=threshold, **detail
-                    )))
-                    for snap in (warn_snap, exhausted_snap)
-                )
-                headroom += warn_size + 1
-        if bucket.used["tokens"] < ledger.limits["tokens"]:
-            exhausted_size = len(canonical_record_bytes(
-                ledger._event_payload("exhausted", exhausted_snap, **detail)
-            ))
-            headroom += exhausted_size + 1
+    """Return the exact worst-case byte growth of one UTC-day rollover bucket and renewal event."""
     renewal_snap = ledger._snapshot(
         "9999-12-30", dict.fromkeys(metrics, 0), 0, "9999-12-30T23:59:59.999999Z",
     )
     renewal_event = ledger._event_payload(
         "renewal", renewal_snap, previous_window_id="0001-01-01", skipped_windows=date.max.toordinal(),
     )
-    one_renewal = renewal_bucket_bytes + len(canonical_record_bytes(renewal_event)) + 1
-    headroom += len(ledger.markers) * one_renewal
+    return renewal_bucket_bytes + len(canonical_record_bytes(renewal_event)) + 1
+
+
+def has_current_window_renewal(ledger: Any) -> bool:
+    """Return whether the ledger outbox already holds a renewal event for the current UTC window."""
+    return any(
+        ev["transition"] == "renewal" and ev["window_id"] == ledger.current
+        for ev in ledger.outbox
+    )
+
+
+def settlement_headroom_bytes(
+    ledger: Any,
+    metrics: tuple[str, ...],
+    max_attempt_tokens: int,
+    renewal_bucket_bytes: int,
+    budget_source_cls: Any,
+    *,
+    extra_reconciliation: int = 0,
+) -> int:
+    """Derive exact worst-case settlement and rollover headroom for a version-3 ledger."""
+    needs_reconciliation_renewal = (
+        (bool(ledger.reconciliation) or extra_reconciliation > 0)
+        and not has_current_window_renewal(ledger)
+    )
+    if not ledger.markers and not needs_reconciliation_renewal:
+        return 0
+    headroom = 0
+    if ledger.markers:
+        by_window: dict[str, list[dict[str, str]]] = {}
+        for marker in ledger.markers:
+            by_window.setdefault(marker["window_id"], []).append(marker)
+        for window_id, window_markers in by_window.items():
+            bucket = ledger.windows[window_id]
+            count = len(window_markers)
+            max_tokens = bucket.used["tokens"] + count * max_attempt_tokens
+            headroom += len(str(max_tokens)) - len(str(bucket.used["tokens"]))
+            worst_marker = max(
+                window_markers,
+                key=lambda item: len(item["source_session_id"]) + len(item["source_kind"]),
+            )
+            source = budget_source_cls(worst_marker["source_session_id"], worst_marker["source_kind"])
+            detail = {"metric": "tokens", "source_session_id": source.session_id, "source_kind": source.kind}
+            exhausted_snap = ledger._snapshot(
+                window_id, {**bucket.used, "tokens": max_tokens}, count, "9999-12-30T23:59:59.999999Z",
+            )
+            for threshold in ledger.policy.warning_percents:
+                if bucket.used["tokens"] * 100 < ledger.limits["tokens"] * threshold:
+                    warn_tokens = (ledger.limits["tokens"] * threshold + 99) // 100
+                    warn_snap = ledger._snapshot(
+                        window_id,
+                        {**bucket.used, "tokens": max(bucket.used["tokens"], warn_tokens)},
+                        count,
+                        "9999-12-30T23:59:59.999999Z",
+                    )
+                    warn_size = max(
+                        len(canonical_record_bytes(ledger._event_payload(
+                            "warning", snap, threshold_percent=threshold, **detail
+                        )))
+                        for snap in (warn_snap, exhausted_snap)
+                    )
+                    headroom += warn_size + 1
+            if bucket.used["tokens"] < ledger.limits["tokens"]:
+                exhausted_size = len(canonical_record_bytes(
+                    ledger._event_payload("exhausted", exhausted_snap, **detail)
+                ))
+                headroom += exhausted_size + 1
+    one_renewal = worst_case_renewal_bytes(ledger, metrics, renewal_bucket_bytes)
+    headroom += (len(ledger.markers) + (1 if needs_reconciliation_renewal else 0)) * one_renewal
     return headroom
 
 

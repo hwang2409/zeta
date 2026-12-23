@@ -720,6 +720,7 @@ class ServerRuntime:
         self, *, cwd: Path, provider: str | None, model: str | None,
         approval_mode: str | None, budget_limits: BudgetLimits | None,
         home_yolo: bool | None, window_policy: BudgetWindowPolicy | None = None,
+        assignment_limit: int | None = None,
     ) -> tuple[PreparedInitialSession, ResolvedConfig]:
         """Resolve the first creator's defaults; never called for a classified retry."""
         launch = self.prepare_session(cwd, provider, model)
@@ -731,7 +732,9 @@ class ServerRuntime:
         budget, pinned = resolve_session_budget(0, False, config.provider, model, config.token_budget)
         project = discovery.project or project
         return PreparedInitialSession(
-            InitialSessionSettings(config.provider, model, str(cwd), mode, budget_limits, window_policy),
+            InitialSessionSettings(
+                config.provider, model, str(cwd), mode, budget_limits, window_policy, assignment_limit,
+            ),
             project_id=project.project_id if project is not None else None,
             tool_allow=config.tool_allow, tool_deny=config.tool_deny, tool_allow_layers=config.tool_allow_layers,
             compaction_budget=budget, budget_pinned=pinned,

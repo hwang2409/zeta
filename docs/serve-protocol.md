@@ -5946,8 +5946,8 @@ immutable resident configuration:
 ```
 
 Passing `assignment_limit` without `resident_health_v1` negotiated, with any
-value other than `200`, with non-resident `session_tree_budget` or
-`warning_percents`, or with `operation_id` returns `-32602` (`invalid params`);
+value other than `200`, or with non-resident `session_tree_budget` or
+`warning_percents` returns `-32602` (`invalid params`);
 it is never silently ignored. Provisioning atomically creates version 3 of
 `session_tree_budget.json` or upgrades a matching version-2 ledger while the
 top-level root is idle; a busy or non-root session returns

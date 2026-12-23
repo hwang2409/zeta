@@ -231,6 +231,8 @@ def _budget_config(
         if type(raw_window) is dict and "assignment_limit" in raw_window:
             validation.require_feature(self, _RESIDENT_FEATURE, "assignment_limit")
             assignment_limit = raw_window["assignment_limit"]
+            if assignment_limit is None:
+                raise ProtocolError(ErrorDescriptor.INVALID_PARAMS, f"invalid {_WINDOW}")
             window_map: object = {k: v for k, v in raw_window.items() if k != "assignment_limit"}
         else:
             window_map = raw_window
@@ -342,11 +344,11 @@ def _require_operation_utf8(value: object) -> None:
             pending.extend(item)
 
 
-def _operation_input(self, params) -> tuple[OperationIdentity, BudgetLimits | None, BudgetWindowPolicy | None]:
+def _operation_input(
+    self, params,
+) -> tuple[OperationIdentity, BudgetLimits | None, BudgetWindowPolicy | None, int | None]:
     validation.require_feature(self, "idempotent_new_session_v1", "operation_id")
     limits, policy, assignment_limit = _budget_config(self, params)
-    if assignment_limit is not None:
-        raise ProtocolError(ErrorDescriptor.INVALID_PARAMS, "assignment_limit is not supported with operation_id")
     for field, feature in (("mcp_bindings", "session_mcp_bindings"), ("host_commands", "session_host_commands")):
         if field in params:
             validation.require_feature(self, feature, field)
@@ -363,11 +365,11 @@ def _operation_input(self, params) -> tuple[OperationIdentity, BudgetLimits | No
         identity = OperationIdentity.from_wire(params["operation_id"], params)
     except ValueError:
         raise ProtocolError(ErrorDescriptor.INVALID_PARAMS, "invalid session operation request") from None
-    return identity, limits, policy
+    return identity, limits, policy, assignment_limit
 
 
 async def _operation_new_session(self, params, controller) -> dict[str, object]:
-    identity, limits, policy = _operation_input(self, params)
+    identity, limits, policy, assignment_limit = _operation_input(self, params)
     runtime = controller.runtime
     record = self.server.controllers.resident(identity.session_id)
     resident = record.runtime.opened if record is not None and not record.control.unhealthy() else None
@@ -386,6 +388,7 @@ async def _operation_new_session(self, params, controller) -> dict[str, object]:
                 cwd=cwd, provider=params.get("provider"), model=params.get("model"),
                 approval_mode=approval, budget_limits=limits, home_yolo=settings["home_yolo"],
                 **({"window_policy": policy} if policy is not None else {}),
+                **({"assignment_limit": assignment_limit} if assignment_limit is not None else {}),
             )
             return prepared
         except SetupRequired as exc:
