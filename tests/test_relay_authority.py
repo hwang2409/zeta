@@ -490,6 +490,9 @@ async def test_claim_linearizes_at_session_metadata_lock(tmp_path, monkeypatch, 
     project = await asyncio.to_thread(create_project)
     async with _serve(home, cwd, FakeBackend([])) as (server, rpc, _):
         sid = (await rpc("new_session"))["session"]["session_id"]
+        # test-contract: seam keep inbox fixture delivery from starting a serve turn
+        # that would reject set_settings at the busy gate before the metadata lock.
+        server.controllers.attached().runtime.set_background_wake_sink(None)
         inbox = ProjectInbox(server.manager.project_registry, sessions_root=home / "sessions")
         message = _message(project, project) | {"to_session_id": sid}
         for row in (message, message | {"id": "e" * 32}):
