@@ -82,6 +82,8 @@ mkdir -p "$(dirname "$record")"
 session_tmp=
 active_cmd=
 active_tee=
+in_launch=
+caught_signal=
 
 cleanup() {
     [ -n "${session_tmp:-}" ] || return 0
@@ -90,21 +92,42 @@ cleanup() {
     session_tmp=
 }
 
-on_signal() {
+kill_owned_group() {
+    pid=$1
+    # Each isolated command owns its own session/process group (pgid == pid, distinct
+    # from the runner and caller). Signal both -pid and pid directly so the narrow
+    # pre-setsid launch window is also covered without ever signaling our own group.
+    kill -TERM -- "-$pid" 2>/dev/null || true
+    kill -TERM "$pid" 2>/dev/null || true
+    tries=0
+    while [ "$tries" -lt 20 ]; do
+        if ! kill -0 -- "-$pid" 2>/dev/null && ! kill -0 "$pid" 2>/dev/null; then
+            break
+        fi
+        # Re-signal the group in case setsid() completed right after the first signal.
+        kill -TERM -- "-$pid" 2>/dev/null || true
+        sleep 0.05
+        tries=$((tries + 1))
+    done
+    if kill -0 -- "-$pid" 2>/dev/null || kill -0 "$pid" 2>/dev/null; then
+        kill -KILL -- "-$pid" 2>/dev/null || true
+        kill -KILL "$pid" 2>/dev/null || true
+    fi
+    wait "$pid" 2>/dev/null || true
+    tries=0
+    while kill -0 -- "-$pid" 2>/dev/null && [ "$tries" -lt 20 ]; do
+        kill -KILL -- "-$pid" 2>/dev/null || true
+        sleep 0.05
+        tries=$((tries + 1))
+    done
+}
+
+handle_signal() {
     sig=$1
     trap '' HUP INT TERM QUIT
     trap - EXIT
     if [ -n "${active_cmd:-}" ]; then
-        kill -TERM "$active_cmd" 2>/dev/null || true
-        tries=0
-        while kill -0 "$active_cmd" 2>/dev/null && [ "$tries" -lt 20 ]; do
-            sleep 0.05
-            tries=$((tries + 1))
-        done
-        if kill -0 "$active_cmd" 2>/dev/null; then
-            kill -KILL "$active_cmd" 2>/dev/null || true
-        fi
-        wait "$active_cmd" 2>/dev/null || true
+        kill_owned_group "$active_cmd"
         active_cmd=
     fi
     if [ -n "${active_tee:-}" ]; then
@@ -117,39 +140,87 @@ on_signal() {
     kill -s "$sig" "$$"
 }
 
+on_signal() {
+    sig=$1
+    if [ -n "${in_launch:-}" ]; then
+        caught_signal=$sig
+        return 0
+    fi
+    handle_signal "$sig"
+}
+
 trap cleanup EXIT
 trap 'on_signal HUP' HUP
 trap 'on_signal INT' INT
 trap 'on_signal TERM' TERM
 trap 'on_signal QUIT' QUIT
 
-isolated() (
+isolated() {
     scratch=$1
     shift
-    mkdir -m 700 "$scratch" || exit $?
-    # TMPDIR here makes pytest's basetemp die with the cleanup; /tmp keeps AF_UNIX paths short.
-    export HOME="$scratch/home" ZETA_HOME="$scratch/home/.zeta" TMUX_TMPDIR="$scratch/home/tmux" TMPDIR="$scratch/tmp"
-    # What `uv run` set: tests that spawn a bare `python` must get this venv.
-    export VIRTUAL_ENV="$root/.venv" PATH="$root/.venv/bin:$PATH"
-    export ZETA_TEST_TCC_GUARD=1
-    if [ -d "$root/tests" ]; then
-        export PYTHONPATH="$root/tests${PYTHONPATH:+:$PYTHONPATH}"
-    fi
-    unset TMUX TMUX_PANE
-    mkdir -m 700 "$HOME" "$ZETA_HOME" "$TMUX_TMPDIR" "$TMPDIR" || exit $?
-    # Isolated stdlib only: validate before the venv can import project or plugin code.
-    python3 -I -S - <<'PY' || exit $?
+    # Establish an isolated session/process group (pgid == pid) and prepare/validate
+    # private homes using stdlib-only Python before execing the target command directly.
+    exec python3 -I -S -c '
 import os
 import pwd
+import sys
 from pathlib import Path
 
+if os.getpgrp() != os.getpid():
+    os.setsid()
+
+scratch = Path(sys.argv[1])
+root = Path(sys.argv[2])
+cmd = sys.argv[3:]
+
+scratch.mkdir(mode=0o700)
+home = scratch / "home"
+zeta_home = home / ".zeta"
+tmux_tmpdir = home / "tmux"
+tmpdir = scratch / "tmp"
+for directory in (home, zeta_home, tmux_tmpdir, tmpdir):
+    directory.mkdir(mode=0o700)
+
 real_home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve(strict=True)
-for name in ("HOME", "ZETA_HOME", "TMUX_TMPDIR"):
-    if Path(os.environ[name]).resolve(strict=True).is_relative_to(real_home):
+for name, directory in (
+    ("HOME", home),
+    ("ZETA_HOME", zeta_home),
+    ("TMUX_TMPDIR", tmux_tmpdir),
+):
+    if directory.resolve(strict=True).is_relative_to(real_home):
         raise SystemExit(f"test-pr: refusing: {name} resolves inside the login home")
-PY
-    exec "$@"
+
+venv = root / ".venv"
+venv_bin = str(venv / "bin")
+path_env = os.environ.get("PATH", "")
+os.environ.update(
+    {
+        "HOME": str(home),
+        "ZETA_HOME": str(zeta_home),
+        "TMUX_TMPDIR": str(tmux_tmpdir),
+        "TMPDIR": str(tmpdir),
+        "VIRTUAL_ENV": str(venv),
+        "PATH": f"{venv_bin}:{path_env}" if path_env else venv_bin,
+        "ZETA_TEST_TCC_GUARD": "1",
+    }
 )
+tests_dir = root / "tests"
+if tests_dir.is_dir():
+    existing = os.environ.get("PYTHONPATH")
+    os.environ["PYTHONPATH"] = f"{tests_dir}:{existing}" if existing else str(tests_dir)
+os.environ.pop("TMUX", None)
+os.environ.pop("TMUX_PANE", None)
+
+try:
+    os.execvp(cmd[0], cmd)
+except FileNotFoundError as exc:
+    sys.stderr.write(f"test-pr: {cmd[0]}: {exc.strerror}\n")
+    raise SystemExit(127)
+except PermissionError as exc:
+    sys.stderr.write(f"test-pr: {cmd[0]}: {exc.strerror}\n")
+    raise SystemExit(126)
+' "$scratch" "$root" "$@"
+}
 
 # The main checkout's venv can be the editable install every live zeta session imports.
 [ "$(cd "$(git rev-parse --git-common-dir)" && pwd -P)" != "$(cd "$root" && pwd -P)/.git" ] ||
@@ -162,8 +233,13 @@ session_tmp=$(cd "$session_tmp" && pwd -P) || exit $?
 python="$root/.venv/bin/python"
 import_dir="$session_tmp/i"
 import_out="$session_tmp/import.out"
+in_launch=1
 isolated "$import_dir" "$python" -c 'import zeta; print(zeta.__file__)' >"$import_out" &
 active_cmd=$!
+in_launch=
+if [ -n "$caught_signal" ]; then
+    handle_signal "$caught_signal"
+fi
 import_status=0
 wait "$active_cmd" || import_status=$?
 active_cmd=
@@ -269,11 +345,20 @@ run() {
     mkfifo "$fifo" || exit $?
     printf '\ncommand: isolated %s\n' "$*" | tee -a "$record"
     # Stream through a FIFO so top-level wait gets pytest's exact exit code and
-    # remains interruptible by catchable signals for reliable temp-dir cleanup.
+    # remains interruptible by catchable signals for reliable group/temp cleanup.
+    in_launch=1
     tee -a "$record" "$run_dir/output" <"$fifo" &
     active_tee=$!
+    if [ -n "$caught_signal" ]; then
+        in_launch=
+        handle_signal "$caught_signal"
+    fi
     isolated "$run_dir/s" "$@" >"$fifo" 2>&1 &
     active_cmd=$!
+    in_launch=
+    if [ -n "$caught_signal" ]; then
+        handle_signal "$caught_signal"
+    fi
     cmd_status=0
     wait "$active_cmd" || cmd_status=$?
     active_cmd=

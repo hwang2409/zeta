@@ -12,7 +12,7 @@ Pure-Python TCC guard scope and unavoidable limits:
   non-audited ``os.stat``/``os.lstat``/``os.access``/``os.readlink``.
 - Also checks ``executable``, ``cwd``, and path-like arguments at the Python
   subprocess launch boundary (``subprocess.Popen``, ``os.exec``,
-  ``os.posix_spawn``, ``os.system``).
+  ``os.posix_spawn``).
 - Unavoidable limit: non-Python subprocesses (e.g., ``sh``, ``git``, ``tmux``,
   native binaries) do not load ``sitecustomize.py`` or Python audit hooks; once
   launched with safe arguments/cwd, this guard cannot intercept syscalls those
@@ -30,6 +30,7 @@ import pwd
 import stat
 import sys
 import threading
+from collections.abc import Callable
 from functools import wraps
 from pathlib import Path
 
@@ -66,45 +67,10 @@ _SYSTEM_TCC_ROOTS = (
     "/var/db/TCC",
 )
 
-_AUDIT_SINGLE_FOLLOW = frozenset({
-    "open",
-    "os.listdir",
-    "os.scandir",
-    "os.walk",
-    "os.fwalk",
-    "os.chdir",
-    "os.mkdir",
-    "os.rmdir",
-    "os.chmod",
-    "os.chown",
-    "os.chflags",
-    "os.truncate",
-    "os.utime",
-    "os.mkfifo",
-    "os.mknod",
-    "os.getxattr",
-    "os.setxattr",
-    "os.removexattr",
-    "os.listxattr",
-    "glob.glob",
-    "glob.glob/2",
-    "shutil.rmtree",
-})
-
-_AUDIT_PAIR_NOFOLLOW = frozenset({"os.rename", "os.replace"})
-_AUDIT_PAIR_SRC_FOLLOW = frozenset({
-    "os.link",
-    "os.symlink",
-    "shutil.copyfile",
-    "shutil.copymode",
-    "shutil.copystat",
-    "shutil.copytree",
-    "shutil.move",
-})
-
 _CASE_INSENSITIVE = sys.platform == "darwin"
 _STATE_ATTR = "_zeta_test_sitecustomize_state"
 _GUARD_ACTIVE = threading.local()
+_MISSING = object()
 
 
 def _tcc_guard_enabled() -> bool:
@@ -118,71 +84,104 @@ def _norm_key(path: str) -> str:
     return path.lower() if _CASE_INSENSITIVE else path
 
 
-def _raw_realpath(path: str, orig_lstat: object, orig_readlink: object) -> str:
-    """Resolve symlinks using unwrapped lstat/readlink without re-entering guards."""
-    remaining = [part for part in os.path.normpath(path).split("/") if part]
+def _match_blocked(norm_abs: str, roots: tuple[tuple[str, str], ...]) -> str | None:
+    key = _norm_key(norm_abs)
+    for display, root_key in roots:
+        if key == root_key or key.startswith(root_key + "/"):
+            return display
+    return None
+
+
+def _match_raw_or_norm(raw_abs: str, roots: tuple[tuple[str, str], ...]) -> str | None:
+    if matched := _match_blocked(os.path.normpath(raw_abs), roots):
+        return matched
+    parts = [part for part in raw_abs.split("/") if part and part != "."]
+    if ".." not in parts:
+        return None
+    cur = ""
+    for part in parts:
+        cur = os.path.dirname(cur) if part == ".." else f"{cur}/{part}"
+        if matched := _match_blocked(cur or "/", roots):
+            return matched
+    return None
+
+
+def _read_link_step(cur: str, orig_lstat: object, orig_readlink: object) -> str | None | object:
+    try:
+        st = orig_lstat(cur)  # type: ignore[operator]
+    except OSError:
+        return _MISSING
+    if not stat.S_ISLNK(st.st_mode):
+        return None
+    try:
+        target = orig_readlink(cur)  # type: ignore[operator]
+    except OSError:
+        return _MISSING
+    return target if os.path.isabs(target) else os.path.join(os.path.dirname(cur) or "/", target)
+
+
+def _resolve_path(
+    raw_abs: str,
+    orig_lstat: object,
+    orig_readlink: object,
+    *,
+    roots: tuple[tuple[str, str], ...] = (),
+    follow_last: bool = True,
+) -> tuple[str, str | None]:
+    """Single unwrapped path/symlink resolver; returns (resolved_path, matched_root)."""
+    if roots and (matched := _match_raw_or_norm(raw_abs, roots)):
+        return raw_abs, matched
+    remaining = [part for part in os.path.normpath(raw_abs).split("/") if part]
     cur = ""
     expansions = 0
     while remaining:
-        part = remaining.pop(0)
-        cur = f"{cur}/{part}" if cur != "/" else f"/{part}"
-        try:
-            st = orig_lstat(cur)  # type: ignore[operator]
-        except OSError:
-            if remaining:
-                cur = f"{cur}/{'/'.join(remaining)}"
+        cur = f"{cur}/{remaining.pop(0)}"
+        if roots and (matched := _match_blocked(cur, roots)):
+            return cur, matched
+        if not remaining and not follow_last:
             break
-        if stat.S_ISLNK(st.st_mode):
-            expansions += 1
-            if expansions > 40:
-                break
-            try:
-                target = orig_readlink(cur)  # type: ignore[operator]
-            except OSError:
-                break
-            raw_target = (
-                target if os.path.isabs(target) else os.path.join(os.path.dirname(cur) or "/", target)
-            )
-            remaining = [p for p in os.path.normpath(raw_target).split("/") if p] + remaining
-            cur = ""
-    return cur or "/"
+        target = _read_link_step(cur, orig_lstat, orig_readlink)
+        if target is _MISSING:
+            return (f"{cur}/{'/'.join(remaining)}" if remaining else cur), None
+        if target is None:
+            continue
+        expansions += 1
+        if expansions > 40:
+            break
+        assert isinstance(target, str)
+        if roots and (matched := _match_raw_or_norm(target, roots)):
+            return target, matched
+        remaining = [part for part in os.path.normpath(target).split("/") if part] + remaining
+        cur = ""
+    return cur or "/", None
+
+
+def _login_home_variants(orig_lstat: object, orig_readlink: object) -> list[str]:
+    try:
+        pw_dir = pwd.getpwuid(os.getuid()).pw_dir
+    except (KeyError, OSError):
+        return []
+    if not pw_dir:
+        return []
+    real_home, _ = _resolve_path(pw_dir, orig_lstat, orig_readlink)
+    homes = [os.path.normpath(pw_dir), real_home]
+    homes.extend(f"/System/Volumes/Data{h}" for h in list(homes) if h.startswith("/Users/"))
+    return list(dict.fromkeys(homes))
 
 
 def _compute_blocked_roots(
     extra_raw: str, orig_lstat: object, orig_readlink: object
 ) -> tuple[tuple[str, str], ...]:
-    raw_roots: list[str] = list(_SYSTEM_TCC_ROOTS)
-    try:
-        pw_dir = pwd.getpwuid(os.getuid()).pw_dir
-    except (KeyError, OSError):
-        pw_dir = None
-    if pw_dir:
-        homes = [os.path.normpath(pw_dir)]
-        real_home = _raw_realpath(pw_dir, orig_lstat, orig_readlink)
-        if real_home and real_home not in homes:
-            homes.append(real_home)
-        for home in list(homes):
-            if home.startswith("/Users/"):
-                data_mirror = f"/System/Volumes/Data{home}"
-                if data_mirror not in homes:
-                    homes.append(data_mirror)
-        for home in homes:
-            for sub in _LOGIN_HOME_TCC_SUBPATHS:
-                raw_roots.append(f"{home.rstrip('/')}/{sub}")
-    if extra_raw:
-        for entry in extra_raw.split(os.pathsep):
-            if entry:
-                raw_roots.append(os.path.normpath(entry))
-
-    seen: set[str] = set()
-    roots: list[tuple[str, str]] = []
+    raw_roots = list(_SYSTEM_TCC_ROOTS)
+    for home in _login_home_variants(orig_lstat, orig_readlink):
+        base = home.rstrip("/")
+        raw_roots.extend(f"{base}/{sub}" for sub in _LOGIN_HOME_TCC_SUBPATHS)
+    raw_roots.extend(entry for entry in extra_raw.split(os.pathsep) if entry)
+    deduped: dict[str, str] = {}
     for root in raw_roots:
         norm = os.path.normpath(root)
-        key = _norm_key(norm)
-        if key not in seen:
-            seen.add(key)
-            roots.append((norm, key))
-    return tuple(roots)
+        deduped.setdefault(_norm_key(norm), norm)
+    return tuple((norm, key) for key, norm in deduped.items())
 
 
 def _get_state() -> dict[str, object]:
@@ -213,29 +212,6 @@ def _blocked_roots() -> tuple[tuple[str, str], ...]:
     return state["roots"]  # type: ignore[return-value]
 
 
-def _match_blocked(norm_abs: str, roots: tuple[tuple[str, str], ...]) -> str | None:
-    key = _norm_key(norm_abs)
-    for display, root_key in roots:
-        if key == root_key or key.startswith(root_key + "/"):
-            return display
-    return None
-
-
-def _check_raw_prefixes(raw_abs: str, roots: tuple[tuple[str, str], ...]) -> str | None:
-    parts = [part for part in raw_abs.split("/") if part and part != "."]
-    if ".." not in parts:
-        return None
-    cur = ""
-    for part in parts:
-        if part == "..":
-            cur = os.path.dirname(cur) if cur else "/"
-        else:
-            cur = f"{cur}/{part}" if cur != "/" else f"/{part}"
-        if matched := _match_blocked(cur, roots):
-            return matched
-    return None
-
-
 def _coerce_path_text(candidate: object) -> str | None:
     if candidate is None or isinstance(candidate, int):
         return None
@@ -243,13 +219,21 @@ def _coerce_path_text(candidate: object) -> str | None:
         raw = os.fspath(candidate)  # type: ignore[arg-type]
     except TypeError:
         return None
-    if isinstance(raw, bytes):
-        text = os.fsdecode(raw)
-    elif isinstance(raw, str):
-        text = raw
-    else:
-        return None
-    return text or None
+    text = os.fsdecode(raw) if isinstance(raw, bytes) else raw
+    return text if isinstance(text, str) and text else None
+
+
+def _to_absolute(text: str, cwd: str | None) -> str | None:
+    expanded = os.path.expanduser(text) if text.startswith("~") else text
+    if os.path.isabs(expanded):
+        return expanded
+    base = cwd
+    if base is None:
+        try:
+            base = os.getcwd()
+        except OSError:
+            return None
+    return os.path.join(base, expanded)
 
 
 def _check_tcc_path(
@@ -261,93 +245,31 @@ def _check_tcc_path(
 ) -> None:
     if getattr(_GUARD_ACTIVE, "busy", False) or not _tcc_guard_enabled():
         return
-    _GUARD_ACTIVE.busy = True
-    try:
-        _check_tcc_path_inner(candidate, follow_last=follow_last, cwd=cwd, operation=operation)
-    finally:
-        _GUARD_ACTIVE.busy = False
-
-
-def _check_tcc_path_inner(
-    candidate: object,
-    *,
-    follow_last: bool,
-    cwd: str | None,
-    operation: str,
-) -> None:
     text = _coerce_path_text(candidate)
     if text is None:
         return
-    roots = _blocked_roots()
-    if not roots:
-        return
-
-    expanded = os.path.expanduser(text) if text.startswith("~") else text
-    if os.path.isabs(expanded):
-        raw_abs = expanded
-    else:
-        base_cwd = cwd
-        if base_cwd is None:
-            try:
-                base_cwd = os.getcwd()
-            except OSError:
-                return
-        raw_abs = os.path.join(base_cwd, expanded)
-
-    norm_abs = os.path.normpath(raw_abs)
-    matched = _match_blocked(norm_abs, roots) or _check_raw_prefixes(raw_abs, roots)
-    if matched is not None:
-        # Raise RuntimeError (not OSError/PermissionError) so os.path.exists(),
-        # Path.exists(), and suppress(OSError) cannot silently swallow a violation.
-        raise RuntimeError(
-            f"test TCC guard blocked {operation} on protected root {matched!r} (path={text!r})"
+    _GUARD_ACTIVE.busy = True
+    try:
+        roots = _blocked_roots()
+        raw_abs = _to_absolute(text, cwd)
+        if not roots or raw_abs is None:
+            return
+        state = _get_state()
+        _, matched = _resolve_path(
+            raw_abs,
+            state["orig_lstat"],
+            state["orig_readlink"],
+            roots=roots,
+            follow_last=follow_last,
         )
-
-    # Walk existing prefixes using unwrapped lstat/readlink so symlinks pointing
-    # into a TCC root are rejected before the kernel ever follows them.
-    state = _get_state()
-    orig_lstat = state["orig_lstat"]
-    orig_readlink = state["orig_readlink"]
-    remaining = [part for part in norm_abs.split("/") if part]
-    cur = ""
-    expansions = 0
-    while remaining:
-        part = remaining.pop(0)
-        cur = f"{cur}/{part}" if cur != "/" else f"/{part}"
-        if matched := _match_blocked(cur, roots):
+        if matched is not None:
+            # Raise RuntimeError (not OSError/PermissionError) so os.path.exists(),
+            # Path.exists(), and suppress(OSError) cannot silently swallow a violation.
             raise RuntimeError(
                 f"test TCC guard blocked {operation} on protected root {matched!r} (path={text!r})"
             )
-        if not remaining and not follow_last:
-            break
-        try:
-            st = orig_lstat(cur)  # type: ignore[operator]
-        except OSError:
-            break
-        if stat.S_ISLNK(st.st_mode):
-            expansions += 1
-            if expansions > 40:
-                break
-            try:
-                target = orig_readlink(cur)  # type: ignore[operator]
-            except OSError:
-                break
-            if os.path.isabs(target):
-                raw_target = target
-            else:
-                raw_target = os.path.join(os.path.dirname(cur) or "/", target)
-            norm_target = os.path.normpath(raw_target)
-            if matched := (
-                _match_blocked(norm_target, roots)
-                or _check_raw_prefixes(raw_target, roots)
-            ):
-                raise RuntimeError(
-                    f"test TCC guard blocked {operation} on protected root {matched!r} "
-                    f"(symlink {cur!r} -> {target!r}, path={text!r})"
-                )
-            rest = [p for p in norm_target.split("/") if p]
-            remaining = rest + remaining
-            cur = ""
+    finally:
+        _GUARD_ACTIVE.busy = False
 
 
 def _looks_like_path_token(token: str) -> bool:
@@ -363,110 +285,131 @@ def _check_subprocess_arg(item: object, *, cwd: str | None, operation: str) -> N
     text = _coerce_path_text(item)
     if text is None:
         return
-    if _looks_like_path_token(text):
-        _check_tcc_path(text, follow_last=True, cwd=cwd, operation=operation)
+    candidate = text.split("=", 1)[1] if "=" in text and not _looks_like_path_token(text) else text
+    if _looks_like_path_token(candidate):
+        _check_tcc_path(candidate, follow_last=True, cwd=cwd, operation=operation)
+
+
+def _handle_first_follow(event: str, args: tuple[object, ...]) -> None:
+    if not args:
         return
-    if "=" in text:
-        _, value = text.split("=", 1)
-        if _looks_like_path_token(value):
-            _check_tcc_path(value, follow_last=True, cwd=cwd, operation=operation)
+    target = args[0]
+    if target is None and event in {"os.listdir", "os.scandir"}:
+        target = "."
+    _check_tcc_path(target, follow_last=True, operation=event)
+
+
+def _handle_first_nofollow(event: str, args: tuple[object, ...]) -> None:
+    if args:
+        _check_tcc_path(args[0], follow_last=False, operation=event)
+
+
+def _handle_pair_nofollow(event: str, args: tuple[object, ...]) -> None:
+    for item in args[:2]:
+        _check_tcc_path(item, follow_last=False, operation=event)
+
+
+def _handle_pair_src_follow(event: str, args: tuple[object, ...]) -> None:
+    if args:
+        _check_tcc_path(args[0], follow_last=True, operation=event)
+    if len(args) > 1:
+        _check_tcc_path(args[1], follow_last=False, operation=event)
+
+
+def _handle_pathlib_glob(event: str, args: tuple[object, ...]) -> None:
+    if not args:
+        return
+    _check_tcc_path(args[0], follow_last=True, operation=event)
+    if len(args) > 1 and isinstance(args[1], str) and (base := _coerce_path_text(args[0])):
+        _check_tcc_path(os.path.join(base, args[1]), follow_last=True, operation=event)
+
+
+def _handle_popen(event: str, args: tuple[object, ...]) -> None:
+    executable = args[0] if len(args) > 0 else None
+    argv = args[1] if len(args) > 1 else None
+    cwd_text = _coerce_path_text(args[2]) if len(args) > 2 else None
+    if cwd_text is not None:
+        _check_tcc_path(cwd_text, follow_last=True, operation=event)
+        cwd_text = _to_absolute(cwd_text, None)
+    if executable is not None:
+        _check_tcc_path(executable, follow_last=True, cwd=cwd_text, operation=event)
+    items: tuple[object, ...] | list[object] = (
+        argv if isinstance(argv, (list, tuple))
+        else os.fsdecode(argv).split() if isinstance(argv, (str, bytes))
+        else ()
+    )
+    for item in items:
+        _check_subprocess_arg(item, cwd=cwd_text, operation=event)
+
+
+def _handle_exec_spawn(event: str, args: tuple[object, ...]) -> None:
+    if args:
+        _check_tcc_path(args[0], follow_last=True, operation=event)
+    if len(args) > 1 and isinstance(args[1], (list, tuple)):
+        for item in args[1]:
+            _check_subprocess_arg(item, cwd=None, operation=event)
+
+
+_AUDIT_HANDLERS: dict[str, Callable[[str, tuple[object, ...]], None]] = {
+    **dict.fromkeys(
+        (
+            "open",
+            "os.listdir",
+            "os.scandir",
+            "os.chdir",
+            "os.mkdir",
+            "os.rmdir",
+            "os.chmod",
+            "os.chown",
+            "glob.glob",
+            "glob.glob/2",
+            "shutil.rmtree",
+        ),
+        _handle_first_follow,
+    ),
+    "os.remove": _handle_first_nofollow,
+    **dict.fromkeys(("os.rename", "os.replace"), _handle_pair_nofollow),
+    **dict.fromkeys(
+        ("os.link", "os.symlink", "shutil.copyfile", "shutil.copytree", "shutil.move"),
+        _handle_pair_src_follow,
+    ),
+    "pathlib.Path.glob": _handle_pathlib_glob,
+    "pathlib.Path.rglob": _handle_pathlib_glob,
+    "subprocess.Popen": _handle_popen,
+    "os.exec": _handle_exec_spawn,
+    "os.posix_spawn": _handle_exec_spawn,
+}
 
 
 def _check_tcc_audit(event: str, args: tuple[object, ...]) -> None:
     if not _tcc_guard_enabled():
         return
-    if event in _AUDIT_SINGLE_FOLLOW:
-        if not args:
-            return
-        target = args[0]
-        if target is None and event in {"os.listdir", "os.scandir"}:
-            try:
-                target = os.getcwd()
-            except OSError:
-                return
-        _check_tcc_path(target, follow_last=True, operation=event)
-    elif event == "os.remove":
-        if args:
-            _check_tcc_path(args[0], follow_last=False, operation=event)
-    elif event in _AUDIT_PAIR_NOFOLLOW:
-        for item in args[:2]:
-            _check_tcc_path(item, follow_last=False, operation=event)
-    elif event in _AUDIT_PAIR_SRC_FOLLOW:
-        if args:
-            _check_tcc_path(args[0], follow_last=True, operation=event)
-        if len(args) > 1:
-            _check_tcc_path(args[1], follow_last=False, operation=event)
-    elif event in {"pathlib.Path.glob", "pathlib.Path.rglob"}:
-        if args:
-            _check_tcc_path(args[0], follow_last=True, operation=event)
-            if len(args) > 1 and isinstance(args[1], str):
-                base = _coerce_path_text(args[0])
-                if base is not None:
-                    _check_tcc_path(
-                        os.path.join(base, args[1]), follow_last=True, operation=event
-                    )
-    elif event == "sqlite3.connect":
-        if args:
-            text = _coerce_path_text(args[0])
-            if text and text != ":memory:":
-                if text.startswith("file:"):
-                    text = text[5:].split("?", 1)[0].removeprefix("//")
-                _check_tcc_path(text, follow_last=True, operation=event)
-    elif event == "subprocess.Popen":
-        executable = args[0] if len(args) > 0 else None
-        argv = args[1] if len(args) > 1 else None
-        cwd_raw = args[2] if len(args) > 2 else None
-        cwd_text = _coerce_path_text(cwd_raw)
-        if cwd_text is not None:
-            _check_tcc_path(cwd_text, follow_last=True, operation=event)
-            if not os.path.isabs(cwd_text):
-                try:
-                    cwd_text = os.path.normpath(os.path.join(os.getcwd(), cwd_text))
-                except OSError:
-                    cwd_text = None
-        if executable is not None:
-            _check_tcc_path(executable, follow_last=True, cwd=cwd_text, operation=event)
-        if isinstance(argv, (list, tuple)):
-            for item in argv:
-                _check_subprocess_arg(item, cwd=cwd_text, operation=event)
-        elif isinstance(argv, (str, bytes)):
-            for token in os.fsdecode(argv).split():
-                _check_subprocess_arg(token, cwd=cwd_text, operation=event)
-    elif event in {"os.exec", "os.posix_spawn"}:
-        if args:
-            _check_tcc_path(args[0], follow_last=True, operation=event)
-        if len(args) > 1 and isinstance(args[1], (list, tuple)):
-            for item in args[1]:
-                _check_subprocess_arg(item, cwd=None, operation=event)
-    elif event == "os.system":
-        if args and isinstance(args[0], (str, bytes)):
-            for token in os.fsdecode(args[0]).split():
-                _check_subprocess_arg(token, cwd=None, operation=event)
+    handler = _AUDIT_HANDLERS.get(event)
+    if handler is not None:
+        handler(event, args)
+
+
+def _open_write_kind(args: tuple[object, ...]) -> str | None:
+    if not args or not isinstance(args[0], (str, bytes)):
+        return None
+    mode = args[1] if len(args) > 1 else None
+    flags = args[2] if len(args) > 2 else 0
+    if (isinstance(mode, str) and "a" in mode) or (isinstance(flags, int) and flags & os.O_APPEND):
+        return "append"
+    if (isinstance(mode, str) and any(m in mode for m in "wax+")) or (
+        isinstance(flags, int) and flags & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC)
+    ):
+        return "write"
+    return None
 
 
 def _write_event(event: str, args: tuple[object, ...]) -> None:
     ledger_value = os.environ.get("ZETA_TEST_AUDIT_LEDGER")
     if not ledger_value:
         return
-
     if event == "open":
-        if not args or not isinstance(args[0], (str, bytes)):
-            return
-        mode = args[1] if len(args) > 1 else None
-        flags = args[2] if len(args) > 2 else 0
-        if (isinstance(mode, str) and "a" in mode) or (
-            isinstance(flags, int) and flags & os.O_APPEND
-        ):
-            kind = "append"
-        elif (
-            isinstance(mode, str)
-            and any(marker in mode for marker in "wax+")
-        ) or (
-            isinstance(flags, int)
-            and flags & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC)
-        ):
-            kind = "write"
-        else:
+        kind = _open_write_kind(args)
+        if kind is None:
             return
         candidates = (args[0],)
     elif event in {"os.mkdir", "os.remove", "os.rename", "os.replace", "os.rmdir"}:
@@ -512,56 +455,16 @@ def _audit(event: str, args: tuple[object, ...]) -> None:
         return
 
 
-def _install_os_wrappers(state: dict[str, object]) -> None:
-    orig_stat = state["orig_stat"]
-    orig_lstat = state["orig_lstat"]
-    orig_access = state["orig_access"]
-    orig_readlink = state["orig_readlink"]
-
-    @wraps(orig_stat)  # type: ignore[arg-type]
-    def guarded_stat(path: object, *args: object, **kwargs: object) -> object:
-        dir_fd = kwargs.get("dir_fd")
+def _wrap_os_probe(orig: object, operation: str, *, follow_default: bool) -> object:
+    @wraps(orig)  # type: ignore[arg-type]
+    def guarded(path: object, *args: object, **kwargs: object) -> object:
         text = _coerce_path_text(path)
-        if dir_fd is None or (text is not None and os.path.isabs(text)):
-            _check_tcc_path(
-                path,
-                follow_last=bool(kwargs.get("follow_symlinks", True)),
-                operation="os.stat",
-            )
-        return orig_stat(path, *args, **kwargs)  # type: ignore[operator]
+        if kwargs.get("dir_fd") is None or (text is not None and os.path.isabs(text)):
+            follow = bool(kwargs.get("follow_symlinks", follow_default)) if follow_default else False
+            _check_tcc_path(path, follow_last=follow, operation=operation)
+        return orig(path, *args, **kwargs)  # type: ignore[operator]
 
-    @wraps(orig_lstat)  # type: ignore[arg-type]
-    def guarded_lstat(path: object, *args: object, **kwargs: object) -> object:
-        dir_fd = kwargs.get("dir_fd")
-        text = _coerce_path_text(path)
-        if dir_fd is None or (text is not None and os.path.isabs(text)):
-            _check_tcc_path(path, follow_last=False, operation="os.lstat")
-        return orig_lstat(path, *args, **kwargs)  # type: ignore[operator]
-
-    @wraps(orig_access)  # type: ignore[arg-type]
-    def guarded_access(path: object, *args: object, **kwargs: object) -> object:
-        dir_fd = kwargs.get("dir_fd")
-        text = _coerce_path_text(path)
-        if dir_fd is None or (text is not None and os.path.isabs(text)):
-            _check_tcc_path(
-                path,
-                follow_last=bool(kwargs.get("follow_symlinks", True)),
-                operation="os.access",
-            )
-        return orig_access(path, *args, **kwargs)  # type: ignore[operator]
-
-    @wraps(orig_readlink)  # type: ignore[arg-type]
-    def guarded_readlink(path: object, *args: object, **kwargs: object) -> object:
-        dir_fd = kwargs.get("dir_fd")
-        text = _coerce_path_text(path)
-        if dir_fd is None or (text is not None and os.path.isabs(text)):
-            _check_tcc_path(path, follow_last=False, operation="os.readlink")
-        return orig_readlink(path, *args, **kwargs)  # type: ignore[operator]
-
-    os.stat = guarded_stat  # type: ignore[assignment]
-    os.lstat = guarded_lstat  # type: ignore[assignment]
-    os.access = guarded_access  # type: ignore[assignment]
-    os.readlink = guarded_readlink  # type: ignore[assignment]
+    return guarded
 
 
 def _install() -> None:
@@ -570,7 +473,10 @@ def _install() -> None:
         return
     state["installed"] = True
     _blocked_roots()
-    _install_os_wrappers(state)
+    os.stat = _wrap_os_probe(state["orig_stat"], "os.stat", follow_default=True)  # type: ignore[assignment]
+    os.lstat = _wrap_os_probe(state["orig_lstat"], "os.lstat", follow_default=False)  # type: ignore[assignment]
+    os.access = _wrap_os_probe(state["orig_access"], "os.access", follow_default=True)  # type: ignore[assignment]
+    os.readlink = _wrap_os_probe(state["orig_readlink"], "os.readlink", follow_default=False)  # type: ignore[assignment]
     sys.addaudithook(_audit)
 
 

@@ -420,14 +420,6 @@ def test_runner_untracked_non_test_file_is_not_a_change(
     assert json.loads(tracked.stdout)["status"] == "no_behavioral_target"
 
 
-_EXEC_WITH_DEFAULT_SIGNALS = (
-    "import os, signal, sys; "
-    "[signal.signal(s, signal.SIG_DFL) for s in "
-    "(signal.SIGHUP, signal.SIGINT, signal.SIGTERM, signal.SIGQUIT)]; "
-    "os.execvp(sys.argv[1], sys.argv[1:])"
-)
-
-
 @pytest.mark.platform
 def test_runner_removes_temp_dir_on_normal_exit_even_with_readonly_files(
     tmp_path: Path, runner_repo: Path
@@ -462,34 +454,63 @@ def test_runner_removes_temp_dir_on_normal_exit_even_with_readonly_files(
         (signal.SIGTERM, "pid"),
         (signal.SIGINT, "pid"),
         (signal.SIGHUP, "pid"),
+        (signal.SIGQUIT, "pid"),
         (signal.SIGTERM, "pgid"),
         (signal.SIGINT, "pgid"),
     ],
 )
-def test_runner_removes_temp_dir_on_catchable_signals(
+def test_runner_kills_descendant_process_group_and_removes_temp_dir_on_catchable_signals(
     tmp_path: Path, runner_repo: Path, sig: signal.Signals, mode: str
 ) -> None:
     target = "tests/test_probe.py"
     (runner_repo / target).touch()
     record = tmp_path / "record.txt"
     temp_marker = tmp_path / "temp-dir.txt"
+    leader_pid_file = tmp_path / "leader.pid"
+    child_pid_file = tmp_path / "child.pid"
+    sibling_pid_file = tmp_path / "sibling.pid"
     gate = tmp_path / "hold"
     os.mkfifo(gate)
+
+    # Spawn a descendant that ignores catchable signals so cleanup must escalate to
+    # SIGKILL on the isolated command's owned process group.
+    child_script = (
+        "trap '' HUP INT TERM QUIT\n"
+        f"printf '%s\\n' \"$$\" > {shlex.quote(str(child_pid_file))}\n"
+        "while :; do sleep 1; done\n"
+    )
     env = fake_venv(
         tmp_path,
         runner_repo,
         f"printf '%s\\n' \"$TMPDIR\" > {shlex.quote(str(temp_marker))}\n"
+        f"printf '%s\\n' \"$$\" > {shlex.quote(str(leader_pid_file))}\n"
+        f"sh -c {shlex.quote(child_script)} </dev/null >/dev/null 2>&1 &\n"
+        f"while [ ! -s {shlex.quote(str(child_pid_file))} ]; do sleep 0.02; done\n"
         "printf 'READY\\n'\n"
         f"exec < {shlex.quote(str(gate))}\n"
         "read -r _\n",
     )
+    # Launch a sibling in the runner's own process group to prove pid-mode cleanup
+    # never signals the runner's or caller's process group.
+    launcher = (
+        "import os, signal, subprocess, sys; "
+        "[signal.signal(s, signal.SIG_DFL) for s in "
+        "(signal.SIGHUP, signal.SIGINT, signal.SIGTERM, signal.SIGQUIT)]; "
+        "sib = subprocess.Popen(['sleep', '60'], "
+        "stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); "
+        f"open({str(sibling_pid_file)!r}, 'w').write(str(sib.pid)); "
+        "os.execvp(sys.argv[1], sys.argv[1:])"
+    )
+    sibling_pid: int | None = None
+    child_pid: int | None = None
+    sibling_alive = False
     with (
         os.fdopen(os.open(gate, os.O_RDWR), "wb", buffering=0),
         subprocess.Popen(
             [
                 sys.executable,
                 "-c",
-                _EXEC_WITH_DEFAULT_SIGNALS,
+                launcher,
                 "sh",
                 "scripts/test-pr.sh",
                 "--record",
@@ -515,6 +536,14 @@ def test_runner_removes_temp_dir_on_catchable_signals(
             session_tmp = Path(temp_marker.read_text().strip()).parents[2]
             assert session_tmp.name.startswith("zeta-test-pr.")
             assert session_tmp.is_dir()
+            leader_pid = int(leader_pid_file.read_text().strip())
+            child_pid = int(child_pid_file.read_text().strip())
+            sibling_pid = int(sibling_pid_file.read_text().strip())
+            assert os.getpgid(leader_pid) == leader_pid
+            assert os.getpgid(child_pid) == leader_pid
+            assert os.getpgid(child_pid) != proc.pid
+            assert os.getpgid(sibling_pid) == proc.pid
+
             if mode == "pid":
                 os.kill(proc.pid, sig)
             else:
@@ -523,5 +552,26 @@ def test_runner_removes_temp_dir_on_catchable_signals(
         finally:
             if proc.poll() is None:
                 os.killpg(proc.pid, signal.SIGKILL)
+            if child_pid is not None:
+                try:
+                    os.kill(child_pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            if sibling_pid is not None:
+                if mode == "pid":
+                    try:
+                        os.kill(sibling_pid, 0)
+                        sibling_alive = True
+                    except ProcessLookupError:
+                        sibling_alive = False
+                try:
+                    os.kill(sibling_pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
     assert proc.returncode == -sig.value
     assert not session_tmp.exists()
+    assert child_pid is not None
+    with pytest.raises(ProcessLookupError):
+        os.kill(child_pid, 0)
+    if mode == "pid":
+        assert sibling_alive, "runner must never signal its own process group"

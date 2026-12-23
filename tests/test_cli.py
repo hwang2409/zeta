@@ -2,12 +2,16 @@ from __future__ import annotations
 
 import argparse
 import errno
+import fcntl
 import os
 import pty
+import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import threading
+import time
 import types
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
@@ -174,17 +178,33 @@ def _make_fake_uv_python(
     return base, venv, venv_python
 
 
+def _configure_fake_darwin_launch(
+    monkeypatch: pytest.MonkeyPatch,
+    zeta_home: Path | str,
+    base: Path,
+    venv: Path,
+    py: Path,
+) -> None:
+    python_name = f"python{sys.version_info.major}.{sys.version_info.minor}"
+    monkeypatch.setenv("ZETA_HOME", str(zeta_home))
+    monkeypatch.delenv("PYTHONEXECUTABLE", raising=False)
+    monkeypatch.delenv("PYTHONHOME", raising=False)
+    monkeypatch.delenv("_ZETA_ORIGINAL_PYTHON", raising=False)
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(sys, "base_prefix", str(base))
+    monkeypatch.setattr(sys, "prefix", str(venv))
+    monkeypatch.setattr(sys, "executable", str(py))
+    # test-contract: seam CPython records the resolved base executable on sys._base_executable
+    monkeypatch.setattr(sys, "_base_executable", str(base / "bin" / python_name))
+    monkeypatch.setattr(sys, "argv", ["/venv/bin/zeta", "--version"])
+    monkeypatch.setattr(sys, "orig_argv", [str(py), "/venv/bin/zeta", "--version"])
+
+
 @pytest.mark.platform
 def test_darwin_process_name_update_cleanup_and_second_pass(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     home = tmp_path / "zeta-home"
-    monkeypatch.setenv("ZETA_HOME", str(home))
-    monkeypatch.delenv("PYTHONEXECUTABLE", raising=False)
-    monkeypatch.delenv("PYTHONHOME", raising=False)
-    monkeypatch.delenv("_ZETA_ORIGINAL_PYTHON", raising=False)
-    monkeypatch.setattr(sys, "platform", "darwin")
-
     exec_calls: list[tuple[Path, list[str], dict[str, str]]] = []
 
     def fake_execve(path: os.PathLike[str] | str, argv: list[str], env: dict[str, str]) -> None:
@@ -195,13 +215,7 @@ def test_darwin_process_name_update_cleanup_and_second_pass(
     base_a, venv_a, py_a = _make_fake_uv_python(
         tmp_path / "uv", "cpython-3.14.10-macos-aarch64-none", b"#!/bin/sh\necho build-a\n"
     )
-    monkeypatch.setattr(sys, "base_prefix", str(base_a))
-    monkeypatch.setattr(sys, "prefix", str(venv_a))
-    monkeypatch.setattr(sys, "executable", str(py_a))
-    # test-contract: seam CPython records the resolved base executable on sys._base_executable
-    monkeypatch.setattr(sys, "_base_executable", str(base_a / "bin" / f"python{sys.version_info.major}.{sys.version_info.minor}"))
-    monkeypatch.setattr(sys, "argv", ["/venv/bin/zeta", "--version"])
-    monkeypatch.setattr(sys, "orig_argv", [str(py_a), "/venv/bin/zeta", "--version"])
+    _configure_fake_darwin_launch(monkeypatch, home, base_a, venv_a, py_a)
 
     process_name._name_console_process()
     assert len(exec_calls) == 1
@@ -230,12 +244,7 @@ def test_darwin_process_name_update_cleanup_and_second_pass(
     base_b, venv_b, py_b = _make_fake_uv_python(
         tmp_path / "uv", "cpython-3.14.11-macos-aarch64-none", b"#!/bin/sh\necho build-b\n"
     )
-    monkeypatch.setattr(sys, "base_prefix", str(base_b))
-    monkeypatch.setattr(sys, "prefix", str(venv_b))
-    monkeypatch.setattr(sys, "executable", str(py_b))
-    # test-contract: seam simulate CPython sys._base_executable after an interpreter update
-    monkeypatch.setattr(sys, "_base_executable", str(base_b / "bin" / f"python{sys.version_info.major}.{sys.version_info.minor}"))
-    monkeypatch.setattr(sys, "orig_argv", [str(py_b), "/venv/bin/zeta", "--version"])
+    _configure_fake_darwin_launch(monkeypatch, home, base_b, venv_b, py_b)
 
     process_name._name_console_process()
     assert len(exec_calls) == 2
@@ -265,45 +274,330 @@ def test_darwin_process_name_concurrent_copy_fallback_is_atomic(
     source = base / "bin" / f"python{sys.version_info.major}.{sys.version_info.minor}"
     real_link = os.link
 
-    def cross_device_on_source(src: os.PathLike[str] | str, dst: os.PathLike[str] | str) -> None:
+    def cross_device_on_source(
+        src: os.PathLike[str] | str, dst: os.PathLike[str] | str, **kwargs: object
+    ) -> None:
         if Path(src) == source:
             raise OSError(errno.EXDEV, "Cross-device link")
-        real_link(src, dst)
+        real_link(src, dst, **kwargs)  # type: ignore[arg-type]
 
     monkeypatch.setattr(os, "link", cross_device_on_source)
     alias_dir = home / "run" / "process-name" / "cpython-3.14.10-macos-aarch64-none-0123456789abcdef"
-    alias_dir.mkdir(parents=True)
+    alias_dir.mkdir(parents=True, mode=0o700)
     source_stat = source.stat()
     source_digest = process_name._file_sha256(source)
 
     workers = 6
     barrier = threading.Barrier(workers)
-    results: list[Path | None] = []
+    results: list[bool] = []
     errors: list[BaseException] = []
     lock = threading.Lock()
+    alias_dir_fd = os.open(alias_dir, process_name._DIR_FLAGS)
 
     def worker() -> None:
         try:
             barrier.wait(timeout=hang_guard(10))
-            alias = process_name._materialize_alias(alias_dir, source, source_stat, source_digest)
+            ok = process_name._materialize_alias(alias_dir_fd, source, source_stat, source_digest)
             with lock:
-                results.append(alias)
+                results.append(ok)
         except BaseException as exc:  # noqa: BLE001 - capture worker failures
             with lock:
                 errors.append(exc)
 
-    threads = [threading.Thread(target=worker) for _ in range(workers)]
-    for thread in threads:
-        thread.start()
-    for thread in threads:
-        thread.join(timeout=hang_guard(10))
-        assert not thread.is_alive()
+    try:
+        threads = [threading.Thread(target=worker) for _ in range(workers)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=hang_guard(10))
+            assert not thread.is_alive()
+    finally:
+        os.close(alias_dir_fd)
 
     assert not errors
-    assert len(results) == workers
-    assert set(results) == {alias_dir / "zeta"}
+    assert results == [True] * workers
     assert (alias_dir / "zeta").read_bytes() == source.read_bytes()
     assert not list(alias_dir.glob(".zeta-tmp-*"))
+
+
+@pytest.mark.platform
+def test_darwin_process_name_cross_key_interleaving_preserves_exec_alias(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path / "zeta-home"
+    monkeypatch.setenv("ZETA_HOME", str(home))
+    monkeypatch.delenv("PYTHONEXECUTABLE", raising=False)
+    monkeypatch.delenv("PYTHONHOME", raising=False)
+    monkeypatch.delenv("_ZETA_ORIGINAL_PYTHON", raising=False)
+    monkeypatch.setattr(sys, "platform", "darwin")
+
+    payload_a = b"#!/bin/sh\necho build-a\n"
+    payload_b = b"#!/bin/sh\necho build-b\n"
+    base_a, venv_a, py_a = _make_fake_uv_python(
+        tmp_path / "uv", "cpython-3.14.10-macos-aarch64-none", payload_a
+    )
+    base_b, venv_b, py_b = _make_fake_uv_python(
+        tmp_path / "uv", "cpython-3.14.11-macos-aarch64-none", payload_b
+    )
+    python_name = f"python{sys.version_info.major}.{sys.version_info.minor}"
+
+    # Part 1: While build A holds the O_CLOEXEC lock across its execve handoff,
+    # concurrent build B blocks on the lock and cannot remove build A's alias.
+    b_entered = tmp_path / "b-entered"
+    b_execed = tmp_path / "b-execed"
+    b_script = (
+        "import os, sys\n"
+        "from pathlib import Path\n"
+        "from zeta.cli import process_name\n"
+        "sys.platform = 'darwin'\n"
+        f"sys.base_prefix = {str(base_b)!r}\n"
+        f"sys.prefix = {str(venv_b)!r}\n"
+        f"sys.executable = {str(py_b)!r}\n"
+        f"sys._base_executable = {str(base_b / 'bin' / python_name)!r}\n"
+        "sys.argv = ['/venv/bin/zeta', '--version']\n"
+        f"sys.orig_argv = [{str(py_b)!r}, '/venv/bin/zeta', '--version']\n"
+        "def fake_exec(path, argv, env):\n"
+        "    p = Path(path)\n"
+        "    assert p.is_file()\n"
+        f"    assert p.read_bytes() == {payload_b!r}\n"
+        f"    Path({str(b_execed)!r}).write_text(str(p), encoding='utf-8')\n"
+        "os.execve = fake_exec\n"
+        f"Path({str(b_entered)!r}).write_text('ready', encoding='utf-8')\n"
+        "process_name._name_console_process()\n"
+    )
+    child_env = {
+        **os.environ,
+        "ZETA_HOME": str(home),
+    }
+    child_env.pop("PYTHONEXECUTABLE", None)
+    child_env.pop("PYTHONHOME", None)
+    child_env.pop("_ZETA_ORIGINAL_PYTHON", None)
+
+    real_python = sys.executable
+    child_proc: subprocess.Popen[str] | None = None
+    alias_a_seen: list[Path] = []
+
+    def fake_execve_a(path: os.PathLike[str] | str, argv: list[str], env: dict[str, str]) -> None:
+        nonlocal child_proc
+        alias_a = Path(path)
+        alias_a_seen.append(alias_a)
+        lock_file = home / "run" / "process-name" / ".lock"
+        probe_fd = os.open(lock_file, os.O_RDWR | os.O_CLOEXEC)
+        try:
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(probe_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        finally:
+            os.close(probe_fd)
+        child_proc = subprocess.Popen(
+            [real_python, "-c", b_script],
+            env=child_env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        wait_path(b_entered, what="build B reached process_name")
+        time.sleep(0.15)
+        assert child_proc.poll() is None, "build B must block while build A holds exec lock"
+        assert not b_execed.exists()
+        assert alias_a.is_file()
+        assert alias_a.read_bytes() == payload_a
+
+    monkeypatch.setattr(sys, "base_prefix", str(base_a))
+    monkeypatch.setattr(sys, "prefix", str(venv_a))
+    monkeypatch.setattr(sys, "executable", str(py_a))
+    # test-contract: seam simulate CPython sys._base_executable during cross-key race
+    monkeypatch.setattr(sys, "_base_executable", str(base_a / "bin" / python_name))
+    monkeypatch.setattr(sys, "argv", ["/venv/bin/zeta", "--version"])
+    monkeypatch.setattr(sys, "orig_argv", [str(py_a), "/venv/bin/zeta", "--version"])
+    monkeypatch.setattr(os, "execve", fake_execve_a)
+
+    try:
+        process_name._name_console_process()
+        assert child_proc is not None
+        stdout, stderr = child_proc.communicate(timeout=hang_guard(10))
+        assert child_proc.returncode == 0, stdout + stderr
+    finally:
+        if child_proc is not None:
+            if child_proc.poll() is None:
+                child_proc.kill()
+                reap_process(child_proc, timeout=5)
+            child_proc.wait()
+            if child_proc.stdout is not None:
+                child_proc.stdout.close()
+            if child_proc.stderr is not None:
+                child_proc.stderr.close()
+
+    assert len(alias_a_seen) == 1
+    alias_a = alias_a_seen[0]
+    alias_b = Path(b_execed.read_text(encoding="utf-8"))
+    assert alias_b != alias_a
+    assert alias_b.is_file()
+    assert not alias_a.exists()
+    assert not alias_a.parent.exists()
+
+    # Part 2: Real os.execve closes the O_CLOEXEC lock fd atomically, so a live
+    # execed build A process does not deadlock a subsequent build B launch.
+    gate = tmp_path / "exec-gate"
+    os.mkfifo(gate)
+    live_payload = (
+        f"#!/bin/sh\nprintf 'EXECED\\n'\nread -r _ < {shlex.quote(str(gate))}\nexit 0\n"
+    ).encode()
+    base_c, venv_c, py_c = _make_fake_uv_python(
+        tmp_path / "uv-live", "cpython-3.14.12-macos-aarch64-none", live_payload
+    )
+    live_runner = (
+        "import sys\n"
+        "from zeta.cli import process_name\n"
+        "sys.platform = 'darwin'\n"
+        f"sys.base_prefix = {str(base_c)!r}\n"
+        f"sys.prefix = {str(venv_c)!r}\n"
+        f"sys.executable = {str(py_c)!r}\n"
+        f"sys._base_executable = {str(base_c / 'bin' / python_name)!r}\n"
+        "sys.argv = ['/venv/bin/zeta', '--version']\n"
+        f"sys.orig_argv = [{str(py_c)!r}, '/venv/bin/zeta', '--version']\n"
+        "process_name._name_console_process()\n"
+    )
+    with (
+        os.fdopen(os.open(gate, os.O_RDWR), "wb", buffering=0) as release_gate,
+        subprocess.Popen(
+            [real_python, "-c", live_runner],
+            env=child_env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        ) as live_proc,
+    ):
+        try:
+            assert live_proc.stdout is not None
+            assert live_proc.stdout.readline() == b"EXECED\n"
+            # While live_proc is still running after real execve, build B must
+            # acquire the lock without blocking and complete cleanly.
+            b_execed.unlink()
+            b_entered.unlink()
+            result = subprocess.run(
+                [real_python, "-c", b_script],
+                env=child_env,
+                capture_output=True,
+                text=True,
+                timeout=hang_guard(10),
+                check=False,
+            )
+            assert result.returncode == 0, result.stdout + result.stderr
+            assert b_execed.is_file()
+            release_gate.write(b"done\n")
+            live_proc.wait(timeout=hang_guard(10))
+            assert live_proc.returncode == 0
+        finally:
+            if live_proc.poll() is None:
+                live_proc.kill()
+                reap_process(live_proc, timeout=5)
+
+
+@pytest.mark.platform
+@pytest.mark.parametrize(
+    "kind",
+    [
+        "symlink",
+        "not_directory",
+        "unsafe_mode",
+        "missing_parent",
+        "parent_unsafe",
+        "unsafe_run_subdir",
+        "symlink_alias_root",
+        "empty",
+    ],
+)
+def test_darwin_process_name_refuses_unsafe_zeta_home_without_mutation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    target = tmp_path / "target"
+    target.mkdir(mode=0o700)
+    home = tmp_path / "zeta-home"
+    if kind == "symlink":
+        home.symlink_to(target, target_is_directory=True)
+        env_home = str(home)
+    elif kind == "not_directory":
+        home.write_text("keep-me", encoding="utf-8")
+        env_home = str(home)
+    elif kind == "unsafe_mode":
+        home.mkdir()
+        home.chmod(0o755)
+        env_home = str(home)
+    elif kind == "missing_parent":
+        home = tmp_path / "missing-parent" / "zeta-home"
+        env_home = str(home)
+    elif kind == "parent_unsafe":
+        parent = tmp_path / "world-parent"
+        parent.mkdir()
+        parent.chmod(0o777)
+        home = parent / "zeta-home"
+        env_home = str(home)
+    elif kind == "unsafe_run_subdir":
+        home.mkdir(mode=0o700)
+        run_dir = home / "run"
+        run_dir.mkdir()
+        run_dir.chmod(0o755)
+        env_home = str(home)
+    elif kind == "symlink_alias_root":
+        home.mkdir(mode=0o700)
+        run_dir = home / "run"
+        run_dir.mkdir(mode=0o700)
+        (run_dir / "process-name").symlink_to(target, target_is_directory=True)
+        env_home = str(home)
+    else:
+        env_home = "   "
+
+    base, venv, py = _make_fake_uv_python(
+        tmp_path / "uv", "cpython-3.14.10-macos-aarch64-none", b"#!/bin/sh\necho unsafe\n"
+    )
+    _configure_fake_darwin_launch(monkeypatch, env_home, base, venv, py)
+
+    called = False
+
+    def unexpected_execve(*_args: object) -> None:
+        nonlocal called
+        called = True
+
+    monkeypatch.setattr(os, "execve", unexpected_execve)
+    process_name._name_console_process()
+    assert not called
+    assert list(target.iterdir()) == []
+    if kind == "not_directory":
+        assert home.read_text(encoding="utf-8") == "keep-me"
+    elif kind == "unsafe_mode":
+        assert stat.S_IMODE(home.lstat().st_mode) == 0o755
+        assert list(home.iterdir()) == []
+    elif kind in {"missing_parent", "parent_unsafe"}:
+        assert not home.exists()
+        assert not home.parent.exists() if kind == "missing_parent" else True
+    elif kind == "unsafe_run_subdir":
+        assert stat.S_IMODE((home / "run").lstat().st_mode) == 0o755
+        assert list((home / "run").iterdir()) == []
+
+
+@pytest.mark.platform
+def test_darwin_process_name_does_not_hide_exec_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path / "zeta-home"
+    base, venv, py = _make_fake_uv_python(
+        tmp_path / "uv", "cpython-3.14.10-macos-aarch64-none", b"#!/bin/sh\necho fail\n"
+    )
+    _configure_fake_darwin_launch(monkeypatch, home, base, venv, py)
+
+    def failing_execve(*_args: object) -> None:
+        raise OSError(errno.ENOEXEC, "Exec format error")
+
+    monkeypatch.setattr(os, "execve", failing_execve)
+    with pytest.raises(OSError, match="Exec format error"):
+        process_name._name_console_process()
+
+    # The O_CLOEXEC lock descriptor must be closed when execve raises.
+    lock_file = home / "run" / "process-name" / ".lock"
+    probe_fd = os.open(lock_file, os.O_RDWR | os.O_CLOEXEC)
+    try:
+        fcntl.flock(probe_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    finally:
+        os.close(probe_fd)
 
 
 @pytest.mark.platform
