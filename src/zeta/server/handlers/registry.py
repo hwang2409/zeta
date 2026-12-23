@@ -510,7 +510,7 @@ async def slash_list(client, request_id, params, controller):
             "include_unavailable must be a boolean",
         )
     return await slash_commands.list_commands(
-        controller.runtime, include_unavailable=include_unavailable
+        controller.runtime, include_unavailable=include_unavailable, mesh_enabled=mesh.FEATURE in client.features
     )
 
 
@@ -518,7 +518,7 @@ async def slash_run(client, request_id, params, controller):
     runtime = controller.runtime
     validation.active(runtime, params)
     text = validation.required_string(params, "text")
-    registry = await slash_commands.registry_for_request(runtime)
+    registry = await slash_commands.registry_for_request(runtime, mesh_enabled=mesh.FEATURE in client.features)
     control = controller.control
     busy = control.state_change_busy()
     if busy and not slash_commands.can_run_while_busy(registry, text):

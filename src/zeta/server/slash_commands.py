@@ -581,7 +581,7 @@ class ServerSlashSession:
         return state
 
 
-def build_registry(runtime: ServerRuntime) -> SlashCommandRegistry:
+def build_registry(runtime: ServerRuntime, *, mesh_enabled: bool) -> SlashCommandRegistry:
     """Build a per-request registry so custom commands and skills stay current."""
 
     opened = runtime.opened
@@ -597,23 +597,24 @@ def build_registry(runtime: ServerRuntime) -> SlashCommandRegistry:
         skill_catalog=catalog,
         project_registry_state=runtime.manager.project_registry_state,
         surface=SlashSurface.SERVE,
+        mesh_enabled=mesh_enabled,
     )
 
 
-async def registry_for_request(runtime: ServerRuntime) -> SlashCommandRegistry:
+async def registry_for_request(runtime: ServerRuntime, *, mesh_enabled: bool) -> SlashCommandRegistry:
     """Refresh live skills and build one registry for a serve request."""
 
     if runtime.loop is not None:
         await runtime.loop.refresh_live_config()
-    return await asyncio.to_thread(build_registry, runtime)
+    return await asyncio.to_thread(build_registry, runtime, mesh_enabled=mesh_enabled)
 
 
 async def list_commands(
-    runtime: ServerRuntime, *, include_unavailable: bool = False
+    runtime: ServerRuntime, *, include_unavailable: bool = False, mesh_enabled: bool
 ) -> dict[str, object]:
     """Enumerate runnable commands, with an optional complete catalog."""
 
-    registry = await registry_for_request(runtime)
+    registry = await registry_for_request(runtime, mesh_enabled=mesh_enabled)
     repair_available = transcript_repair_available(runtime.manager)
     entries = [
         entry
@@ -692,7 +693,7 @@ async def run_command(
     name = parts[0]
     tail = parts[1] if len(parts) == 2 else ""
     if registry is None:
-        registry = await registry_for_request(runtime)
+        registry = await registry_for_request(runtime, mesh_enabled=mesh_enabled)
     command = registry.command_for(name)
     if command is not None and not registry.available(command):
         return {"kind": SlashResultKindDescriptor.CLIENT_ONLY, "name": name}

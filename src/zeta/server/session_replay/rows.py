@@ -197,6 +197,7 @@ NOT_PUBLISHED = frozenset(
         EventDescriptor.SERVED_TURN_END,
         EventDescriptor.REPLAY_STREAM_ENDED,
         EventDescriptor.SERVER_CLOSING,
+        EventDescriptor.MESH_AUTHORITY_EFFECT_MISMATCH,
     }
 )
 _LIVE_KINDS = (

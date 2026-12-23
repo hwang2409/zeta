@@ -29,9 +29,9 @@ from zeta.storage_format import advance
 ])
 @pytest.mark.asyncio
 async def test_event_routing_table(tmp_path: Path, transport: Transport, case: str, monkeypatch: pytest.MonkeyPatch) -> None:
-    assert len(EventDescriptor) == 55
+    assert len(EventDescriptor) == 56
     assert Counter(event.destination for event in EventDescriptor) == {
-        "session": 51, "connection": 2, "global": 2,
+        "session": 51, "connection": 2, "global": 3,
     }
     assert EventDescriptor.SESSION_TREE_BUDGET_WINDOW_CHANGED.features == {"session_tree_budget_windows_v1"}
     if case == "notification-context":

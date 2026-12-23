@@ -1227,6 +1227,7 @@ def create_slash_registry(
     project_registry_state: ProjectRegistryState | None = None,
     surface: SlashSurface = SlashSurface.TUI,
     include_tui_only: bool = False,
+    mesh_enabled: bool = True,
 ) -> SlashCommandRegistry:
     """Register shared builtins before custom commands and skills."""
 
@@ -1240,7 +1241,7 @@ def create_slash_registry(
     project_root = None if project_eligible is False else private_project_root
     _register_builtins(
         registry, effective_home, private_project_root, project_root,
-        project_registry_state, include_tui_only,
+        project_registry_state, include_tui_only, mesh_enabled,
     )
     _register_custom_commands(registry, effective_home, project_dir or Path.cwd())
     registry.register_skills(skill_catalog)
@@ -1250,7 +1251,7 @@ def create_slash_registry(
 def home_slash_registry(home: Path) -> SlashCommandRegistry:
     """Register built-in and home commands only, with no active project."""
     registry = SlashCommandRegistry(SlashSurface.SERVE)
-    _register_builtins(registry, home, home, None, None, False)
+    _register_builtins(registry, home, home, None, None, False, False)
     _register_custom_commands(registry, home, None)
     return registry
 
@@ -1262,6 +1263,7 @@ def _register_builtins(
     project_root: Path | None,
     project_registry_state: ProjectRegistryState | None,
     include_tui_only: bool,
+    mesh_enabled: bool,
 ) -> None:
     # shortcut: until the worker migration (PR 2) these run on the loop as
     # before; each later moves to SlashCommand.worker or keeps a loop reason.
@@ -1277,11 +1279,12 @@ def _register_builtins(
             serve=ServeSlash(mutates=never, runs_while_busy=_no_args),
         )
     )
-    registry.register(SlashCommand.loop_safe(
-        "mesh", _run_mesh_status, "show mesh authority status",
-        reason="awaits the off-loop public authority projection",
-        serve=ServeSlash(mutates=never, runs_while_busy=always),
-    ))
+    if mesh_enabled:
+        registry.register(SlashCommand.loop_safe(
+            "mesh", _run_mesh_status, "show mesh authority status",
+            reason="awaits the off-loop public authority projection",
+            serve=ServeSlash(mutates=never, runs_while_busy=always),
+        ))
     safe = SlashCommand.loop_safe
     registry.register(safe("keys", _run_keys, "show keyboard shortcuts", reason=pending))
     registry.register(

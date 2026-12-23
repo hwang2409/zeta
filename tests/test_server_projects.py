@@ -691,11 +691,11 @@ async def test_serve_blocking_git_does_not_block_ping(
             registry_thread: list[int] = []
             original_build_registry = slash_commands.build_registry
 
-            def blocking_build_registry(runtime):
+            def blocking_build_registry(runtime, *, mesh_enabled):
                 registry_thread.append(threading.get_ident())
                 registry_started.set()
                 registry_release.wait(_HANG_GUARD_S)
-                return original_build_registry(runtime)
+                return original_build_registry(runtime, mesh_enabled=mesh_enabled)
 
             monkeypatch.setattr(
                 slash_commands, "build_registry", blocking_build_registry
