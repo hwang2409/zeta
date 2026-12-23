@@ -1351,10 +1351,7 @@ def _register_builtins(
             "relay-authority",
             _delegate("slash_relay_authority"),
             "show, set, or clear trusted relay assignment senders: /relay-authority [set <address>...|clear]",
-            serve=ServeSlash(
-                mutates=_has_args, runs_while_busy=_no_args,
-                required_feature="relay_assignment_senders_v1",
-            ),
+            serve=ServeSlash(mutates=_has_args, runs_while_busy=_no_args, required_feature="relay_assignment_senders_v1"),
             reason=native,
         )
     )
