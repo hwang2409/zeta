@@ -96,7 +96,14 @@ DEFS: dict[str, dict[str, object]] = {
         "in_flight": _NONNEGATIVE, "exhausted": {"type": "array", "items": _enum(*_BUDGET_METRICS), "uniqueItems": True},
         "updated_at": {"type": "string", "format": "date-time"},
     }, closed=True),
-    "SessionTreeBudgetWindowPolicy": _object(_WINDOW_POLICY, closed=True),
+    "ResidentAssignmentBudget": _object({
+        "window_id": _WINDOW_ID, "starts_at": _UTC, "ends_at": _UTC,
+        "limit": {"const": 200},
+        "used": {"type": "integer", "minimum": 0, "maximum": 200},
+        "remaining": {"type": "integer", "minimum": 0, "maximum": 200},
+        "reconciling": {"type": "integer", "minimum": 0, "maximum": 512},
+    }, closed=True),
+    "SessionTreeBudgetWindowPolicy": _object(_WINDOW_POLICY, {"assignment_limit": {"const": 200}}, closed=True),
     "SessionTreeBudgetWindow": _object({
         **_WINDOW_POLICY, "root_session_id": _BUDGET_SOURCE, "state": _enum("active", "warning", "exhausted"),
         "window_id": _WINDOW_ID, "starts_at": _UTC, "ends_at": _UTC, "updated_at": _UTC,
@@ -105,7 +112,7 @@ DEFS: dict[str, dict[str, object]] = {
         "remaining": _object(dict.fromkeys(_BUDGET_METRICS, _NONNEGATIVE), closed=True),
         "in_flight": _NONNEGATIVE, "exhausted": {"type": "array", "items": _enum(*_BUDGET_METRICS), "uniqueItems": True},
         "next_warning_percent": _nullable(_PERCENT),
-    }, closed=True),
+    }, {"assignments": _ref("ResidentAssignmentBudget")}, closed=True),
     "SessionTreeBudgetWindowEvent": {"oneOf": [
         _object({**_WINDOW_EVENT, **_WINDOW_SOURCE, "transition": {"const": "warning"},
                  "threshold_percent": _PERCENT}, closed=True),

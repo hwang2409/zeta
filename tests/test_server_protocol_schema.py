@@ -111,6 +111,33 @@ _CHILD = {"child_instance_id": "c1", "child_session_path": "agents/1", "descript
         "session_id": "s1", "agent_type": "general", "task": "do work",
         "operation_id": "op-3",
     }),
+    # ZETA-560 slice 1: resident assignment budget params and status projection
+    ("/methods/resume/params", {
+        "session_id": _HEX,
+        "session_tree_budget": {
+            "request_limit": 2**63 - 1, "token_limit": 5_000_000, "provider_turn_limit": 2**63 - 1,
+        },
+        "session_tree_budget_window": {"kind": "utc_day", "warning_percents": [80], "assignment_limit": 200},
+    }),
+    ("/methods/status/result", {
+        "session": None, "state": "idle", "explicit_finish": False,
+        "pending_approvals": [], "usage": {}, "compaction_markers": 0,
+        "session_tree_budget_window": {
+            "root_session_id": _HEX, "state": "active", "kind": "utc_day",
+            "window_id": "2026-12-17", "starts_at": "2026-12-17T00:00:00Z",
+            "ends_at": "2026-12-18T00:00:00Z", "warning_percents": [80],
+            "limits": {"requests": 2**63 - 1, "tokens": 5_000_000, "provider_turns": 2**63 - 1},
+            "used": {"requests": 0, "tokens": 0, "provider_turns": 0},
+            "remaining": {"requests": 2**63 - 1, "tokens": 5_000_000, "provider_turns": 2**63 - 1},
+            "exhausted": [], "in_flight": 0, "updated_at": "2026-12-17T00:00:00.000000Z",
+            "next_warning_percent": 80,
+            "assignments": {
+                "window_id": "2026-12-17", "starts_at": "2026-12-17T00:00:00Z",
+                "ends_at": "2026-12-18T00:00:00Z", "limit": 200, "used": 0,
+                "remaining": 200, "reconciling": 0,
+            },
+        },
+    }),
     ("/methods/child_run_spawn/result", {
         "data": {
             "accepted": True, "run_id": "s1:1", "duplicate": False,

@@ -17,8 +17,7 @@ from ..session_tree_budget import (
     BudgetError,
     BudgetLimits,
     BudgetWindowPolicy,
-    _validate_window_policy,
-    _window_policy_parts,
+    _validate_resident_config,
 )
 
 OPERATION_FILE = "new-session-operation.json"
@@ -53,6 +52,22 @@ def _canonical(value):
                       allow_nan=False).encode("utf-8")
 
 
+def _parse_operation_window(
+    raw_window: object, limits: BudgetLimits,
+) -> tuple[BudgetWindowPolicy, int | None]:
+    assignment_limit: int | None = None
+    if type(raw_window) is dict and "assignment_limit" in raw_window:
+        assignment_limit = raw_window["assignment_limit"]
+        if assignment_limit is None:
+            raise BudgetError("invalid resident session tree budget configuration")
+        window_map: object = {k: v for k, v in raw_window.items() if k != "assignment_limit"}
+    else:
+        window_map = raw_window
+    policy = BudgetWindowPolicy.from_mapping(window_map)
+    _validate_resident_config(limits, policy, assignment_limit)
+    return policy, assignment_limit
+
+
 @dataclass(frozen=True, slots=True)
 class OperationIdentity:
     operation_digest: str
@@ -75,11 +90,14 @@ class OperationIdentity:
         identity = {"version": version}
         if version == 2:
             try:
-                policy = BudgetWindowPolicy.from_mapping(params[_WINDOW])
-                BudgetLimits.from_mapping(params.get("session_tree_budget"))
+                limits = BudgetLimits.from_mapping(params.get("session_tree_budget"))
+                policy, assignment_limit = _parse_operation_window(params[_WINDOW], limits)
             except BudgetError:
                 raise ValueError("invalid session tree budget window configuration") from None
-            identity[_WINDOW] = {"present": True, "value": policy.to_wire()}
+            window_wire = policy.to_wire()
+            if assignment_limit is not None:
+                window_wire = {**window_wire, "assignment_limit": assignment_limit}
+            identity[_WINDOW] = {"present": True, "value": window_wire}
         for key in _SETTINGS_KEYS:
             if key not in params:
                 identity[key] = {"present": False}
@@ -111,6 +129,7 @@ class InitialSessionSettings:
     approval_mode: str
     session_tree_budget: BudgetLimits | None = None
     session_tree_budget_window: BudgetWindowPolicy | None = None
+    assignment_limit: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -122,10 +141,18 @@ class OperationArtifact:
     def encode(self) -> bytes:
         settings = asdict(self.settings)
         policy = self.settings.session_tree_budget_window
-        if self.identity.version == 1 and policy is None:
+        assignment_limit = settings.pop("assignment_limit")
+        if self.identity.version == 1 and policy is None and assignment_limit is None:
             del settings[_WINDOW]
         elif self.identity.version == 2 and policy is not None and self.settings.session_tree_budget is not None:
-            settings[_WINDOW] = policy.to_wire()
+            window_wire = policy.to_wire()
+            if assignment_limit is not None:
+                try:
+                    _validate_resident_config(self.settings.session_tree_budget, policy, assignment_limit)
+                except BudgetError:
+                    raise ValueError("invalid operation settings version") from None
+                window_wire = {**window_wire, "assignment_limit": assignment_limit}
+            settings[_WINDOW] = window_wire
         else:
             raise ValueError("invalid operation settings version")
         data = _canonical({**asdict(self.identity), "initial_settings": settings,
@@ -161,7 +188,7 @@ def _decode_operation(data):
         if budget is None:  # non-null limits already passed the closed budget check above
             raise ValueError("invalid operation window configuration")
         try:
-            _validate_window_policy(*_window_policy_parts(settings[_WINDOW]))
+            _parse_operation_window(settings[_WINDOW], BudgetLimits.from_mapping(budget))
         except BudgetError:
             raise ValueError("invalid operation window configuration") from None
     if _canonical(row) != data:
@@ -207,8 +234,14 @@ def read_operation(session_id: str, fd: int) -> tuple[SessionGeneration, Operati
     settings = row["initial_settings"]
     if settings["session_tree_budget"] is not None:
         settings["session_tree_budget"] = BudgetLimits.from_mapping(settings["session_tree_budget"])
+    assignment_limit: int | None = None
     if row["version"] == 2:
-        settings[_WINDOW] = BudgetWindowPolicy.from_mapping(settings[_WINDOW])
+        raw_window = settings[_WINDOW]
+        if "assignment_limit" in raw_window:
+            assignment_limit = raw_window["assignment_limit"]
+            raw_window = {k: v for k, v in raw_window.items() if k != "assignment_limit"}
+        settings[_WINDOW] = BudgetWindowPolicy.from_mapping(raw_window)
+    settings["assignment_limit"] = assignment_limit
     state = row["initial_settings_state"]
     return (
         SessionGeneration(session_id, token.directory,

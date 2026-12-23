@@ -1102,6 +1102,19 @@ class SlashHandlerMixin(TelemetryPanelMixin):
             return "relay authority unchanged: wait for the session to become idle"
         return await self.loop.slash_relay_authority(args)
 
+    async def slash_resident_budget(self, args: str) -> str:
+        tokens = args.split()
+        if tokens and tokens != ["enable"]:
+            return "usage: /resident-budget [enable]"
+        if self._viewed_session_path() != self.loop.store.session_dir:
+            return (
+                "resident budget requires an idle top-level root session"
+                if tokens else "resident budget: not enabled"
+            )
+        return await self.loop.slash_resident_budget(
+            args, busy=lambda: self.active or bool(self.pending_approvals),
+        )
+
     def slash_theme(self, args: str) -> str:
         """Show, list, or switch the active TUI theme."""
 

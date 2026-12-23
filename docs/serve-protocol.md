@@ -5583,6 +5583,7 @@ The shared slash registry has this order and surface availability:
 | `project` | yes | show or initialize the current project |
 | `inbox` | yes | list this project's inbox or send a message: `/inbox send [--in-reply-to <attention-id>] <project> <kind> <title> -- <body>` |
 | `relay-authority` | yes | show, set, or clear trusted relay assignment senders: `/relay-authority [set <address>...|clear]` |
+| `resident-budget` | yes | show or enable the resident assignment budget: `/resident-budget [enable]` |
 | `memory` | yes | show, retry, or undo automatic memory updates |
 | `repair-transcript` | yes | repair one corrupt transcript: `/repair-transcript <session> confirm` |
 | `theme` | no | list themes or switch the active theme |
@@ -5744,6 +5745,7 @@ negotiate a feature sees the behavior from before the feature existed.
 | `multi_controller` | none | none | enables up to sixteen controllers, sessionless ones included, with exclusive ownership of attached and parked sessions, connection-local parking, and exact-id reclaim of independent per-session reconnect grace; see [`multi_controller`](#multi_controller) for limits and refusals |
 | `session_in_scope` | none | none | `list_sessions` rows and `state_sessions` items add `in_scope` (`true`, `false`, or `null` when unknown): whether the [session visibility](#session-visibility) rule lets this connection read the session; rows are never hidden |
 | `relay_assignment_senders_v1` | none | none | `session_settings` and `session_settings_changed` add `relay_assignment_senders` and `set_settings` accepts standalone `relay_assignment_senders` full replacement (needs an advanced storage epoch) |
+| `resident_health_v1` | none | none | protocol 1.2 (needs an advanced storage epoch): with `session_tree_budget_windows_v1`, accepts `assignment_limit: 200` on idle-root `new_session`/`resume`, enables `/resident-budget [enable]`, and projects `session_tree_budget_window.assignments`; slice 4 adds the `resident_health` RPC under this feature |
 | `refuse_secrets_v1` | none | none | `skill_write`, `agent_profile_write`, and `home_instruction_write` accept optional `refuse_secrets: true` to refuse secret-looking documents with `-32602` `secret_detected` before any file mutation |
 <!-- /generated:features -->
 
@@ -5914,6 +5916,74 @@ retries (including reordered object keys) recover the same root. Changed valid
 limits or thresholds, or omission of a stored policy, conflict; an invalid
 kind or warning order is invalid before identity classification. Cumulative
 v1 ledger and operation bytes are unchanged and are not migrated.
+
+### Resident assignment budgets (`resident_health_v1`)
+
+Protocol 1.2 at development writer epoch 22 (storage feature
+`session_tree_budget_resident_v1`) negotiates `resident_health_v1`. Slice 1 owns
+this feature negotiation and the resident assignment-budget provisioning and
+status surface; slice 4 adds the `resident_health` RPC and full health snapshot
+under this same negotiated feature.
+
+To provision a resident assignment budget on an idle top-level root session via
+`new_session` or `resume`, negotiate `session_tree_budget_v1`,
+`session_tree_budget_windows_v1`, and `resident_health_v1`, and pass the exact
+immutable resident configuration:
+
+```json
+{
+  "session_tree_budget": {
+    "request_limit": 9223372036854775807,
+    "token_limit": 5000000,
+    "provider_turn_limit": 9223372036854775807
+  },
+  "session_tree_budget_window": {
+    "kind": "utc_day",
+    "warning_percents": [80],
+    "assignment_limit": 200
+  }
+}
+```
+
+Passing `assignment_limit` without `resident_health_v1` negotiated, with any
+value other than `200`, or with non-resident `session_tree_budget` or
+`warning_percents` returns `-32602` (`invalid params`);
+it is never silently ignored. Provisioning atomically creates version 3 of
+`session_tree_budget.json` or upgrades a matching version-2 ledger while the
+top-level root is idle; a busy or non-root session returns
+`session_tree_budget_enable_busy` (`-32004`), and conflicting limits or policy
+return `session_tree_budget_window_conflict` (`-32005`). `slash_run` also
+exposes `/resident-budget` (read-only) and `/resident-budget enable` (idle
+controller write) when `resident_health_v1` is negotiated.
+
+When both `session_tree_budget_windows_v1` and `resident_health_v1` are
+negotiated on a version-3 root, `new_session`, `resume`, and `status` include
+`session_tree_budget_window.assignments` with exact closed keys:
+
+```json
+{
+  "window_id": "2026-12-17",
+  "starts_at": "2026-12-17T00:00:00Z",
+  "ends_at": "2026-12-18T00:00:00Z",
+  "limit": 200,
+  "used": 0,
+  "remaining": 200,
+  "reconciling": 0
+}
+```
+
+Clients without `resident_health_v1` still receive the unchanged v2
+`session_tree_budget_window` object without `assignments`. Committed
+`session_tree_budget_window_changed` events and outbox rows remain unchanged and
+never include `assignments`. `assignment_limit` is distinct from provider
+`requests`, which continues to count provider attempts only.
+
+When a version-3 ledger's worst-case active-row or in-flight-settlement
+reservation blocks a provider turn or attempt mutation while actual encoded
+bytes remain within 1 MiB, the call fails before dispatch with terminal `error`
+code `session_tree_budget_capacity_reserved` (message `"session tree budget
+capacity reserved"`), leaving the committed ledger unchanged and without
+reporting exhaustion or synthesizing a crossing event.
 
 ## read-only observers
 

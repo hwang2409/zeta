@@ -9,7 +9,7 @@ import json
 import os
 import re
 import uuid
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, date, datetime, timedelta
@@ -32,6 +32,45 @@ from ..session_files import (
     session_directory,
 )
 from ..thread_call import run_must_complete_thread_call
+from ._resident import (
+    RESIDENT_ASSIGNMENT_LIMIT,
+    RESIDENT_TOKEN_LIMIT,
+    AssignmentAdmissionStatus,
+    RelayEnvelope,
+    ReplyIntent,
+    ResidentAssignmentSnapshot,
+    ResidentReconciliation,
+    ResidentReplyReason,
+    apply_admit_assignments,
+    apply_finish_assignment,
+    apply_mark_relay_accepted,
+    apply_mark_started,
+    apply_stage_terminal_reply,
+    project_publication_bytes,
+    validate_assignment_ids,
+    validate_reconciliation_list,
+)
+from ._resident import (
+    RESIDENT_RECONCILIATION_STATES as RESIDENT_RECONCILIATION_STATES,
+)
+from ._resident import (
+    RESIDENT_REPLY_REASONS as RESIDENT_REPLY_REASONS,
+)
+from ._resident import (
+    ResidentReconciliationState as ResidentReconciliationState,
+)
+from ._resident import (
+    format_budget_status_lines as format_budget_status_lines,
+)
+from ._resident import (
+    format_resident_assignment_status as format_resident_assignment_status,
+)
+from ._resident import (
+    render_resident_reply_body as render_resident_reply_body,
+)
+from ._resident import (
+    resident_reply_id as resident_reply_id,
+)
 
 _SIDECAR = "session_tree_budget.json"
 _LOCK = ".session-tree-budget.lock"
@@ -71,11 +110,19 @@ class BudgetEnableBusy(BudgetError):
 
 
 class BudgetConflict(BudgetError):
-    def __init__(self, limits: BudgetLimits, policy: BudgetWindowPolicy | None = None, *, window_conflict=False) -> None:
+    def __init__(
+        self,
+        limits: BudgetLimits,
+        policy: BudgetWindowPolicy | None = None,
+        *,
+        window_conflict: bool = False,
+        assignment_limit: int | None = None,
+    ) -> None:
         super().__init__("session tree budget limits are immutable")
         self.limits = limits
         self.policy = policy
-        self.window_conflict = window_conflict or policy is not None
+        self.assignment_limit = assignment_limit
+        self.window_conflict = window_conflict or policy is not None or assignment_limit is not None
 
 
 class BudgetRefusal(BudgetError):
@@ -90,6 +137,17 @@ class BudgetRefusal(BudgetError):
         )
         self.provider_error = False
         self.reason = reason
+        self.snapshot = snapshot
+
+
+class BudgetCapacityRefusal(BudgetError):
+    """Typed pre-dispatch refusal when version-3 active-row or settlement reservation blocks publication."""
+
+    def __init__(self, snapshot: BudgetSnapshot | BudgetWindowSnapshot) -> None:
+        super().__init__("session tree budget capacity reserved")
+        self.code = "session_tree_budget_capacity_reserved"
+        self.reason = "resident_reservation"
+        self.provider_error = False
         self.snapshot = snapshot
 
 
@@ -178,6 +236,26 @@ class BudgetLimits:
         return BudgetCounters(self.request_limit, self.token_limit, self.provider_turn_limit)
 
 
+RESIDENT_LIMITS = BudgetLimits(_MAX_LIMIT, RESIDENT_TOKEN_LIMIT, _MAX_LIMIT)
+RESIDENT_WINDOW_POLICY = BudgetWindowPolicy((80,))
+_RESIDENT_LIMIT_DICT = asdict(RESIDENT_LIMITS._counters())
+
+
+def _validate_resident_config(
+    limits: BudgetLimits | None,
+    window_policy: BudgetWindowPolicy | None,
+    assignment_limit: int | None,
+) -> None:
+    if assignment_limit is None:
+        return
+    if (
+        not _count(assignment_limit, RESIDENT_ASSIGNMENT_LIMIT, RESIDENT_ASSIGNMENT_LIMIT)
+        or limits != RESIDENT_LIMITS
+        or window_policy != RESIDENT_WINDOW_POLICY
+    ):
+        raise BudgetError("invalid resident session tree budget configuration")
+
+
 @dataclass(frozen=True, slots=True)
 class BudgetSource:
     session_id: str
@@ -249,11 +327,19 @@ class BudgetWindowSnapshot:
     in_flight: int
     updated_at: str
     next_warning_percent: int | None
+    assignments: ResidentAssignmentSnapshot | None = None
 
-    def to_wire(self) -> dict[str, Any]:
-        return {**asdict(self), "exhausted": list(self.exhausted),
-                "warning_percents": list(self.warning_percents)}
-
+    def to_wire(self, *, include_assignments: bool = False) -> dict[str, Any]:
+        wire = {
+            **asdict(self),
+            "exhausted": list(self.exhausted),
+            "warning_percents": list(self.warning_percents),
+        }
+        if include_assignments and self.assignments is not None:
+            wire["assignments"] = self.assignments.to_wire()
+        else:
+            wire.pop("assignments", None)
+        return wire
 
     @property
     def percent(self) -> int:
@@ -272,18 +358,78 @@ class BudgetWindowSnapshot:
                 or not all(_count(v, 1, _MAX_LIMIT) for v in limits.values())):
             raise _invalid()
         _Bucket(used, stamp).validate(window, stamp[:10], limits, in_flight)
-        snapshot = _WindowLedger(root, limits, policy, window, {}, [], [])._snapshot(window, used, in_flight, stamp)
-        if _ledger_bytes(value, canonical=True) != _ledger_bytes(snapshot.to_wire(), canonical=True):
+        assignments: ResidentAssignmentSnapshot | None = None
+        if "assignments" in value:
+            try:
+                assignments = ResidentAssignmentSnapshot.from_wire(value["assignments"])
+            except ValueError:
+                raise _invalid() from None
+            if (
+                limits != _RESIDENT_LIMIT_DICT
+                or policy != RESIDENT_WINDOW_POLICY
+                or assignments.window_id != window
+            ):
+                raise _invalid()
+        snapshot = _WindowLedger(root, limits, policy, window, {}, [], [])._snapshot(
+            window, used, in_flight, stamp, assignments=assignments,
+        )
+        if _ledger_bytes(value, canonical=True) != _ledger_bytes(
+            snapshot.to_wire(include_assignments=assignments is not None), canonical=True
+        ):
             raise _invalid()
         return snapshot
 
 
-def compare_budget_config(snapshot: BudgetSnapshot | BudgetWindowSnapshot, limits: BudgetLimits | None,
-                          window_policy: BudgetWindowPolicy | None) -> None:
+@dataclass(frozen=True, slots=True)
+class AssignmentAdmissionItem:
+    assignment_id: str
+    status: AssignmentAdmissionStatus
+    reconciliation: ResidentReconciliation | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class AssignmentAdmissionBatch:
+    items: tuple[AssignmentAdmissionItem, ...]
+    assignments: ResidentAssignmentSnapshot
+    available_reconciliation: int
+    window_snapshot: BudgetWindowSnapshot
+
+
+def compare_budget_config(
+    snapshot: BudgetSnapshot | BudgetWindowSnapshot,
+    limits: BudgetLimits | None,
+    window_policy: BudgetWindowPolicy | None,
+    *,
+    assignment_limit: int | None = None,
+    allow_resident_upgrade: bool = False,
+) -> None:
     current = BudgetLimits.from_counters(snapshot.limits)
     policy = BudgetWindowPolicy(snapshot.warning_percents) if isinstance(snapshot, BudgetWindowSnapshot) else None
-    if limits != current or window_policy != policy:
-        raise BudgetConflict(current, policy, window_conflict=window_policy is not None)
+    current_assignment_limit = (
+        snapshot.assignments.limit
+        if isinstance(snapshot, BudgetWindowSnapshot) and snapshot.assignments is not None
+        else None
+    )
+    if (
+        allow_resident_upgrade
+        and assignment_limit is not None
+        and current_assignment_limit is None
+        and limits == current
+        and window_policy == policy
+    ):
+        return
+    if limits != current or window_policy != policy or assignment_limit != current_assignment_limit:
+        raise BudgetConflict(
+            current,
+            policy,
+            window_conflict=(
+                window_policy is not None
+                or policy is not None
+                or assignment_limit is not None
+                or current_assignment_limit is not None
+            ),
+            assignment_limit=current_assignment_limit,
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -422,6 +568,10 @@ class _Ledger:
         }
         return _ledger_bytes(data)
 
+    def encode_checked(self) -> tuple[bytes, int]:
+        raw = self.encode()
+        return raw, len(raw)
+
     def tick(self, now: datetime) -> str:
         self.dirty = True
         self.updated_at = max(self.updated_at, _stamp(now))
@@ -448,8 +598,12 @@ class _Ledger:
         ))
 
 
+def _raw_ledger_bytes(data: dict, *, canonical: bool = False) -> bytes:
+    return (json.dumps(data, separators=(",", ":"), sort_keys=canonical) + "\n").encode()
+
+
 def _ledger_bytes(data: dict, *, canonical: bool = False) -> bytes:
-    encoded = (json.dumps(data, separators=(",", ":"), sort_keys=canonical) + "\n").encode()
+    encoded = _raw_ledger_bytes(data, canonical=canonical)
     if len(encoded) > _MAX_BYTES:
         raise BudgetError("session tree budget ledger exceeds size limit")
     return encoded
@@ -476,10 +630,15 @@ def _window_event_id(root: str, window: str, transition: str, detail: dict) -> s
     ).encode()).hexdigest()
 
 
+_V2_KEYS = ACCEPTED_KEY_SETS["zeta.session_tree_budget_windows_v1"] - {"resident_reconciliation"}
+_V3_KEYS = ACCEPTED_KEY_SETS["zeta.session_tree_budget_windows_v1"]
+
+
 @dataclass(slots=True)
 class _Bucket:
     used: dict[str, int]
     updated_at: str
+    assignment_ids: list[str] | None = None
 
     def validate(self, window: str, current: str, limits: dict, in_flight: int) -> None:
         if (not _timestamp(self.updated_at) or not window <= self.updated_at[:10] <= current
@@ -488,6 +647,12 @@ class _Bucket:
                 or not _count(self.used["tokens"], 0,
                               (self.used["requests"] - in_flight) * _MAX_ATTEMPT_TOKENS)):
             raise _invalid()
+
+    def to_stored(self) -> dict[str, Any]:
+        row: dict[str, Any] = {"used": self.used, "updated_at": self.updated_at}
+        if self.assignment_ids is not None:
+            row["assignment_ids"] = self.assignment_ids
+        return row
 
 
 @dataclass(slots=True)
@@ -499,6 +664,9 @@ class _WindowLedger:
     windows: dict[str, _Bucket]
     markers: list[dict[str, str]]
     outbox: list[dict[str, Any]]
+    version: int = 2
+    assignment_limit: int | None = None
+    reconciliation: list[dict[str, Any]] = field(default_factory=list)
     dirty: bool = field(init=False, default=False)
     _observed_at: str = field(init=False, default="")
 
@@ -511,13 +679,47 @@ class _WindowLedger:
                    {current: _Bucket(dict.fromkeys(_METRICS, 0), _stamp(now))}, [], [])
 
     @classmethod
+    def initial_resident(cls, root: str, now: datetime) -> _WindowLedger:
+        current = now.date().isoformat()
+        _window_date(current)
+        return cls(
+            root,
+            dict(_RESIDENT_LIMIT_DICT),
+            RESIDENT_WINDOW_POLICY,
+            current,
+            {current: _Bucket(dict.fromkeys(_METRICS, 0), _stamp(now), assignment_ids=[])},
+            [],
+            [],
+            version=3,
+            assignment_limit=RESIDENT_ASSIGNMENT_LIMIT,
+            reconciliation=[],
+        )
+
+    @classmethod
     def parse(cls, value: object, root: str) -> _WindowLedger:
-        data = _object(value, *ACCEPTED_KEY_SETS["zeta.session_tree_budget_windows_v1"])
-        if not _count(data["version"], 2, 2) or data["root_session_id"] != root:
+        if type(value) is not dict:
             raise _invalid()
-        config = _object(data["config"], "limits", "policy")
+        version = value.get("version")
+        if _count(version, 2, 2):
+            data = _object(value, *_V2_KEYS)
+        elif _count(version, 3, 3):
+            data = _object(value, *_V3_KEYS)
+        else:
+            raise _invalid()
+        if data["root_session_id"] != root:
+            raise _invalid()
+        if version == 2:
+            config = _object(data["config"], "limits", "policy")
+            assignment_limit = None
+        else:
+            config = _object(data["config"], "limits", "policy", "assignment_limit")
+            assignment_limit = config["assignment_limit"]
+            if not _count(assignment_limit, RESIDENT_ASSIGNMENT_LIMIT, RESIDENT_ASSIGNMENT_LIMIT):
+                raise _invalid()
         limits = _object(config["limits"], *_METRICS)
         policy = BudgetWindowPolicy.from_mapping(config["policy"])
+        if version == 3 and (limits != _RESIDENT_LIMIT_DICT or policy != RESIDENT_WINDOW_POLICY):
+            raise _invalid()
         current, windows, markers, outbox = (
             data[k] for k in ("current_window_id", "windows", "in_flight_attempts", "outbox")
         )
@@ -531,9 +733,30 @@ class _WindowLedger:
             _window_date(window)
             if window > current:
                 raise _invalid()
-            row = _object(bucket, "used", "updated_at")
-            buckets[window] = _Bucket(_object(row["used"], *_METRICS), row["updated_at"])
-        ledger = cls(root, limits, policy, current, buckets, markers, outbox)
+            if version == 3 and window == current:
+                row = _object(bucket, "used", "updated_at", "assignment_ids")
+                try:
+                    assignment_ids = validate_assignment_ids(row["assignment_ids"])
+                except ValueError:
+                    raise _invalid() from None
+                buckets[window] = _Bucket(
+                    _object(row["used"], *_METRICS), row["updated_at"], assignment_ids=list(assignment_ids),
+                )
+            else:
+                row = _object(bucket, "used", "updated_at")
+                buckets[window] = _Bucket(_object(row["used"], *_METRICS), row["updated_at"])
+        reconciliation: list[dict[str, Any]] = []
+        if version == 3:
+            try:
+                reconciliation = validate_reconciliation_list(
+                    data["resident_reconciliation"], current, _timestamp,
+                )
+            except ValueError:
+                raise _invalid() from None
+        ledger = cls(
+            root, limits, policy, current, buckets, markers, outbox,
+            version=version, assignment_limit=assignment_limit, reconciliation=reconciliation,
+        )
         counts, latest_marker = ledger._validate_markers()
         for window, bucket in buckets.items():
             bucket.validate(window, current, limits, counts.get(window, 0))
@@ -542,6 +765,10 @@ class _WindowLedger:
         referenced = ledger._validate_outbox()
         if buckets.keys() != {current, *counts, *referenced}:
             raise _invalid()
+        if version == 3:
+            raw, projected = ledger.encode_checked()
+            if len(raw) > _MAX_BYTES or projected > _MAX_BYTES:
+                raise _invalid()
         return ledger
 
     def _validate_markers(self) -> tuple[dict[str, int], dict[str, str]]:
@@ -582,13 +809,42 @@ class _WindowLedger:
             referenced.add(window)
         return referenced
 
+    def _payload(self) -> dict[str, Any]:
+        config: dict[str, Any] = {"limits": self.limits, "policy": self.policy.to_wire()}
+        if self.version == 3:
+            assert self.assignment_limit is not None
+            config["assignment_limit"] = self.assignment_limit
+        payload: dict[str, Any] = {
+            "version": self.version,
+            "root_session_id": self.root,
+            "config": config,
+            "current_window_id": self.current,
+            "windows": {k: v.to_stored() for k, v in self.windows.items()},
+            "in_flight_attempts": self.markers,
+            "outbox": self.outbox,
+        }
+        if self.version == 3:
+            payload["resident_reconciliation"] = self.reconciliation
+        return payload
+
     def encode(self) -> bytes:
-        return _ledger_bytes({
-            "version": 2, "root_session_id": self.root,
-            "config": {"limits": self.limits, "policy": self.policy.to_wire()},
-            "current_window_id": self.current, "windows": {k: asdict(v) for k, v in self.windows.items()},
-            "in_flight_attempts": self.markers, "outbox": self.outbox,
-        }, canonical=True)
+        return _ledger_bytes(self._payload(), canonical=True)
+
+    def encode_checked(self, *, extra_reconciliation: int = 0) -> tuple[bytes, int]:
+        if self.version != 3:
+            raw = self.encode()
+            return raw, len(raw)
+        raw = _raw_ledger_bytes(self._payload(), canonical=True)
+        return raw, project_publication_bytes(
+            self, raw, extra_reconciliation, max_attempt_tokens=_MAX_ATTEMPT_TOKENS, invalid=_invalid,
+        )
+
+    def can_publish(self, *, extra_reconciliation: int) -> bool:
+        try:
+            raw, projected = self.encode_checked(extra_reconciliation=extra_reconciliation)
+        except BudgetError:
+            return False
+        return len(raw) <= _MAX_BYTES and projected <= _MAX_BYTES
 
     def advance(self, now: datetime) -> None:
         self._observed_at = _stamp(now)
@@ -597,7 +853,11 @@ class _WindowLedger:
             return
         skipped = (_window_date(day) - _window_date(self.current)).days - 1
         previous, self.current = self.current, day
-        self.windows[day] = _Bucket(dict.fromkeys(_METRICS, 0), self._observed_at)
+        if self.version == 3:
+            self.windows[previous].assignment_ids = None
+            self.windows[day] = _Bucket(dict.fromkeys(_METRICS, 0), self._observed_at, assignment_ids=[])
+        else:
+            self.windows[day] = _Bucket(dict.fromkeys(_METRICS, 0), self._observed_at)
         self.dirty = True
         self._emit("renewal", self.snapshot(), previous_window_id=previous, skipped_windows=skipped)
 
@@ -616,13 +876,44 @@ class _WindowLedger:
         bucket.updated_at = max(bucket.updated_at, self._observed_at)
         return bucket.updated_at
 
+    def assignment_snapshot(self) -> ResidentAssignmentSnapshot | None:
+        if self.version != 3:
+            return None
+        bucket = self.windows[self.current]
+        assert bucket.assignment_ids is not None and self.assignment_limit is not None
+        start, end = self.current, (_window_date(self.current) + _DAY).isoformat()
+        used = len(bucket.assignment_ids)
+        return ResidentAssignmentSnapshot(
+            window_id=self.current,
+            starts_at=f"{start}T00:00:00Z",
+            ends_at=f"{end}T00:00:00Z",
+            limit=self.assignment_limit,
+            used=used,
+            remaining=self.assignment_limit - used,
+            reconciling=len(self.reconciliation),
+        )
+
     def snapshot(self, window: str | None = None) -> BudgetWindowSnapshot:
         window = window or self.current
         bucket = self.windows[window]
-        return self._snapshot(window, bucket.used,
-                              sum(m["window_id"] == window for m in self.markers), bucket.updated_at)
+        assignments = self.assignment_snapshot() if window == self.current else None
+        return self._snapshot(
+            window,
+            bucket.used,
+            sum(m["window_id"] == window for m in self.markers),
+            bucket.updated_at,
+            assignments=assignments,
+        )
 
-    def _snapshot(self, window: str, used: dict, in_flight: int, stamp: str) -> BudgetWindowSnapshot:
+    def _snapshot(
+        self,
+        window: str,
+        used: dict,
+        in_flight: int,
+        stamp: str,
+        *,
+        assignments: ResidentAssignmentSnapshot | None = None,
+    ) -> BudgetWindowSnapshot:
         exhausted = tuple(m for m in _METRICS if used[m] >= self.limits[m])
         percent = max(used[m] * 100 // self.limits[m] for m in _METRICS)
         start, end = window, (_window_date(window) + _DAY).isoformat()
@@ -633,13 +924,20 @@ class _WindowLedger:
             BudgetCounters(**{m: max(0, self.limits[m] - used[m]) for m in _METRICS}),
             exhausted, in_flight, stamp,
             next((p for p in self.policy.warning_percents if p > percent), None) if not exhausted else None,
+            assignments=assignments,
         )
 
+    def _event_payload(self, transition: str, snapshot: BudgetWindowSnapshot, **detail: Any) -> dict[str, Any]:
+        return {
+            "transition": transition,
+            "event_id": _window_event_id(self.root, snapshot.window_id, transition, detail),
+            "window_id": snapshot.window_id,
+            "session_tree_budget_window": snapshot.to_wire(),
+            **detail,
+        }
+
     def _emit(self, transition: str, snapshot: BudgetWindowSnapshot, **detail: Any) -> None:
-        self.outbox.append({
-            "transition": transition, "event_id": _window_event_id(self.root, snapshot.window_id, transition, detail),
-            "window_id": snapshot.window_id, "session_tree_budget_window": snapshot.to_wire(), **detail,
-        })
+        self.outbox.append(self._event_payload(transition, snapshot, **detail))
 
     def charge(self, metric: BudgetMetric, amount: int, source: BudgetSource,
                window: str | None = None) -> BudgetUpdate:
@@ -678,6 +976,8 @@ def parse_window_event(value: object) -> BudgetWindowSnapshot:
         case _:
             raise _invalid()
     row = _object(value, "transition", "event_id", "window_id", "session_tree_budget_window", *extra)
+    if type(row["session_tree_budget_window"]) is dict and "assignments" in row["session_tree_budget_window"]:
+        raise _invalid()
     snapshot = BudgetWindowSnapshot.from_wire(row["session_tree_budget_window"])
     window = snapshot.window_id
     if row["window_id"] != window or row["event_id"] != _window_event_id(snapshot.root_session_id, window, transition, row):
@@ -738,15 +1038,22 @@ class SessionTreeBudget:
             raise BudgetError("session tree budget clock must return aware UTC")
         return now
 
+    @staticmethod
+    def _check_private_mode(info: os.stat_result) -> None:
+        if info.st_uid != os.geteuid() or info.st_mode & 0o077:
+            raise BudgetError("unsafe session tree budget file permissions")
+
     def _read(self, fd: int, epoch: int) -> _BudgetLedger | None:
         try:
-            raw = read_session_file(fd, _SIDECAR, limit=_MAX_BYTES)
+            raw = read_session_file(fd, _SIDECAR, limit=_MAX_BYTES, check=self._check_private_mode)
         except FileNotFoundError:
             return None
         try:
             data = json.loads(raw.decode("utf-8"), object_pairs_hook=_pairs)
-            if type(data) is dict and _count(data.get("version"), 2, 2):
+            if type(data) is dict and _count(data.get("version"), 2, 3):
                 self._require_windows(epoch)
+                if data["version"] == 3:
+                    self._require_resident(epoch)
                 ledger = _WindowLedger.parse(data, self._root)
                 if ledger.encode() != raw:
                     raise _invalid()
@@ -761,6 +1068,11 @@ class SessionTreeBudget:
     def _require_windows(epoch: int) -> None:
         if not feature_enabled(epoch, StorageFeature.SESSION_TREE_BUDGET_WINDOWS):
             raise BudgetError("session tree budget windows require an advanced storage epoch")
+
+    @staticmethod
+    def _require_resident(epoch: int) -> None:
+        if not feature_enabled(epoch, StorageFeature.SESSION_TREE_BUDGET_RESIDENT_V1):
+            raise BudgetError("resident session tree budget requires an advanced storage epoch")
 
     @contextmanager
     def _locked(self, *, create: bool = False):
@@ -790,20 +1102,25 @@ class SessionTreeBudget:
             os.close(lock_fd)
 
     def _transact[T](
-        self, operation: Callable[[int, int, _BudgetLedger | None], T], *, create: bool = False,
+        self, operation: Callable[[int, int, _BudgetLedger | None], T], *,
+        create: bool = False, allow_capacity_refusal: bool = False,
     ) -> T:
         try:
             with self._locked(create=create) as (epoch, fd, ledger):
-                return self._apply(epoch, fd, ledger, operation)
+                return self._apply(epoch, fd, ledger, operation, allow_capacity_refusal=allow_capacity_refusal)
         except BudgetError:
             raise
         except (OSError, SessionError) as exc:
             raise BudgetError("session tree budget storage unavailable") from exc
 
-    def _apply[T](self, epoch: int, fd: int, ledger: _BudgetLedger | None,
-                  operation: Callable[[int, int, _BudgetLedger | None], T]) -> T:
+    def _apply[T](
+        self, epoch: int, fd: int, ledger: _BudgetLedger | None,
+        operation: Callable[[int, int, _BudgetLedger | None], T], *,
+        allow_capacity_refusal: bool = False,
+    ) -> T:
         # The unlock is after publication. A rollover never gets a separate write
         # from the accounting/outbox mutation that first observed it.
+        committed_snapshot = ledger.snapshot() if (allow_capacity_refusal and ledger is not None) else None
         if isinstance(ledger, _WindowLedger):
             ledger.advance(self._utc_now())
         try:
@@ -811,21 +1128,37 @@ class SessionTreeBudget:
         except (BudgetRefusal, BudgetUsageError):
             self._commit(fd, ledger)
             raise
-        self._commit(fd, ledger)
+        self._commit(fd, ledger, capacity_refusal_snapshot=committed_snapshot)
         return result
 
-    def _commit(self, fd: int, ledger: _BudgetLedger | None) -> None:
+    def _commit(
+        self, fd: int, ledger: _BudgetLedger | None, *,
+        capacity_refusal_snapshot: BudgetSnapshot | BudgetWindowSnapshot | None = None,
+    ) -> None:
         if ledger is not None and ledger.dirty:
             if isinstance(ledger, _WindowLedger):
                 ledger.prune()
-            self._publish(fd, ledger)
+            self._publish(fd, ledger, capacity_refusal_snapshot=capacity_refusal_snapshot)
 
     @staticmethod
-    def _publish(fd: int, ledger: _BudgetLedger) -> None:
-        atomic_publish_file(fd, _SIDECAR, ledger.encode())
+    def _publish(
+        fd: int, ledger: _BudgetLedger, *,
+        capacity_refusal_snapshot: BudgetSnapshot | BudgetWindowSnapshot | None = None,
+    ) -> None:
+        raw, projected = ledger.encode_checked()
+        if len(raw) > _MAX_BYTES or projected > _MAX_BYTES:
+            if capacity_refusal_snapshot is not None:
+                raise BudgetCapacityRefusal(capacity_refusal_snapshot)
+            if len(raw) > _MAX_BYTES:
+                raise BudgetError("session tree budget ledger exceeds size limit")
+            raise BudgetError("session tree budget ledger exceeds reserved capacity")
+        atomic_publish_file(fd, _SIDECAR, raw)
 
-    async def _update[T](self, operation: Callable[[int, int, _BudgetLedger | None], T],
-                         projection: Callable[[T], BudgetUpdate]) -> T:
+    async def _update[T](
+        self, operation: Callable[[int, int, _BudgetLedger | None], T],
+        projection: Callable[[T], BudgetUpdate], *,
+        allow_capacity_refusal: bool = False,
+    ) -> T:
         pending = ()
         result: list[T] = []
 
@@ -838,7 +1171,7 @@ class SessionTreeBudget:
                     pending = tuple(ledger.outbox)
 
         def transact() -> None:
-            result.append(self._transact(capture))
+            result.append(self._transact(capture, allow_capacity_refusal=allow_capacity_refusal))
 
         # Update the resident snapshot in commit order. Do not hold this lock
         # across conversation writes: dedupe arbitrates concurrent drainers.
@@ -861,23 +1194,48 @@ class SessionTreeBudget:
 
     def _initialize(
         self, limits: BudgetLimits | None, *, window_policy: BudgetWindowPolicy | None = None,
-        pinned: tuple[int, int] | None = None,
+        assignment_limit: int | None = None, pinned: tuple[int, int] | None = None,
     ) -> BudgetSnapshot | BudgetWindowSnapshot | None:
         """Internal initialization, optionally inside an already pinned root."""
-        if window_policy is not None and limits is None:
+        if (window_policy is not None or assignment_limit is not None) and limits is None:
             raise _invalid()
+        _validate_resident_config(limits, window_policy, assignment_limit)
 
         def initialize(epoch: int, fd: int, ledger: _BudgetLedger | None):
             if window_policy is not None:
                 self._require_windows(epoch)
+            if assignment_limit is not None:
+                self._require_resident(epoch)
             if ledger is not None:
-                compare_budget_config(ledger.snapshot(), limits, window_policy)
+                if (
+                    assignment_limit is not None
+                    and isinstance(ledger, _WindowLedger)
+                    and ledger.version == 2
+                ):
+                    compare_budget_config(
+                        ledger.snapshot(), limits, window_policy,
+                        assignment_limit=assignment_limit, allow_resident_upgrade=True,
+                    )
+                    if ledger.markers:
+                        raise BudgetEnableBusy("session tree is not idle")
+                    ledger.version = 3
+                    ledger.assignment_limit = assignment_limit
+                    ledger.windows[ledger.current].assignment_ids = []
+                    ledger.reconciliation = []
+                    ledger.dirty = True
+                else:
+                    compare_budget_config(
+                        ledger.snapshot(), limits, window_policy, assignment_limit=assignment_limit,
+                    )
             elif limits is not None:
                 requested = asdict(limits._counters())
                 now = self._utc_now()
-                ledger = (_Ledger(self._root, requested, dict.fromkeys(_METRICS, 0), [], _stamp(now))
-                          if window_policy is None else
-                          _WindowLedger.initial(self._root, requested, window_policy, now))
+                if assignment_limit is not None:
+                    ledger = _WindowLedger.initial_resident(self._root, now)
+                elif window_policy is not None:
+                    ledger = _WindowLedger.initial(self._root, requested, window_policy, now)
+                else:
+                    ledger = _Ledger(self._root, requested, dict.fromkeys(_METRICS, 0), [], _stamp(now))
                 self._publish(fd, ledger)
             return ledger.snapshot() if ledger is not None else None
 
@@ -887,9 +1245,13 @@ class SessionTreeBudget:
                 return self._apply(epoch, fd, ledger, initialize)
         return self._transact(initialize, create=limits is not None)
 
-    async def create(self, limits: BudgetLimits, *, window_policy: BudgetWindowPolicy | None = None
-                     ) -> BudgetSnapshot | BudgetWindowSnapshot:
-        snapshot = await run_must_complete_thread_call(lambda: self._initialize(limits, window_policy=window_policy))
+    async def create(
+        self, limits: BudgetLimits, *, window_policy: BudgetWindowPolicy | None = None,
+        assignment_limit: int | None = None,
+    ) -> BudgetSnapshot | BudgetWindowSnapshot:
+        snapshot = await run_must_complete_thread_call(
+            lambda: self._initialize(limits, window_policy=window_policy, assignment_limit=assignment_limit)
+        )
         assert snapshot is not None
         return snapshot
 
@@ -935,7 +1297,7 @@ class SessionTreeBudget:
             update = self._charge(ledger, "provider_turns", 1, source)
             return TurnLease(self, source, update)
 
-        return await self._update(admit, lambda lease: lease.update)
+        return await self._update(admit, lambda lease: lease.update, allow_capacity_refusal=True)
 
     @staticmethod
     def _check(ledger: _BudgetLedger, metric: BudgetMetric) -> None:
@@ -977,7 +1339,7 @@ class SessionTreeBudget:
             return lease.update
 
         try:
-            return await self._update(admit, committed)
+            return await self._update(admit, committed, allow_capacity_refusal=True)
         except BaseException:
             if result is not None:
                 # Publication may fail after admission. The requester did not
@@ -1057,3 +1419,53 @@ class SessionTreeBudget:
             return self._retire(ledger, dead_incarnations)
 
         return await self._update(retire, BudgetUpdate)
+
+    async def admit_assignments(
+        self, ids: Sequence[str], *, refusal_envelopes: Mapping[str, RelayEnvelope] | None = None,
+    ) -> AssignmentAdmissionBatch:
+        return await self._update(
+            lambda _, __, ledger: apply_admit_assignments(
+                ledger, ids, refusal_envelopes, is_timestamp=_timestamp,
+                error_factory=BudgetError, item_cls=AssignmentAdmissionItem, batch_cls=AssignmentAdmissionBatch,
+            ),
+            lambda batch: BudgetUpdate(batch.window_snapshot),
+        )
+
+    async def mark_assignments_started(self, ids: Sequence[str]) -> None:
+        await self._update(
+            lambda _, __, ledger: apply_mark_started(ledger, ids, is_timestamp=_timestamp, error_factory=BudgetError),
+            BudgetUpdate,
+        )
+
+    async def stage_terminal_reply(
+        self, assignment_id: str, reason: ResidentReplyReason, envelope: RelayEnvelope,
+    ) -> ReplyIntent:
+        intent, _ = await self._update(
+            lambda _, __, ledger: apply_stage_terminal_reply(
+                ledger, assignment_id, reason, envelope, is_timestamp=_timestamp, error_factory=BudgetError,
+            ),
+            lambda pair: BudgetUpdate(pair[1]),
+        )
+        return intent
+
+    async def mark_relay_accepted(self, assignment_id: str) -> None:
+        await self._update(
+            lambda _, __, ledger: apply_mark_relay_accepted(
+                ledger, assignment_id, is_timestamp=_timestamp, error_factory=BudgetError,
+            ),
+            BudgetUpdate,
+        )
+
+    async def finish_assignment(self, assignment_id: str) -> None:
+        await self._update(
+            lambda _, __, ledger: apply_finish_assignment(ledger, assignment_id, error_factory=BudgetError),
+            BudgetUpdate,
+        )
+
+    async def resident_reconciliation(self) -> tuple[ResidentReconciliation, ...]:
+        def read(_epoch: int, _fd: int, ledger: _BudgetLedger | None) -> tuple[ResidentReconciliation, ...]:
+            if not isinstance(ledger, _WindowLedger) or ledger.version != 3:
+                raise BudgetError("resident assignment budget is not configured")
+            return tuple(ResidentReconciliation.from_stored(row) for row in ledger.reconciliation)
+
+        return await run_must_complete_thread_call(lambda: self._transact(read))
