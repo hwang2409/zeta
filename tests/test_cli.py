@@ -1,13 +1,16 @@
 from __future__ import annotations
 
 import argparse
+import errno
 import os
 import pty
 import shutil
 import subprocess
 import sys
+import threading
+import types
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 import pytest
@@ -16,6 +19,7 @@ import zeta.cli.main as cli_main
 from tests.support.owned import hang_guard
 from tests.support.processes import read_pty_until, reap_process, wait_path
 from tests.support.sockets import short_socket_path
+from zeta.cli import process_name
 from zeta.cli.main import build_parser, main
 from zeta.core.commands.completion import completion_script
 from zeta.project_registry import ProjectRegistry
@@ -45,14 +49,26 @@ def _darwin_process_name(pid: int) -> str:
     ).strip()
 
 
+def _darwin_process_path(pid: int) -> Path:
+    return Path(
+        subprocess.check_output(
+            ["ps", "-o", "comm=", "-p", str(pid)], text=True, timeout=hang_guard(10),
+        ).strip()
+    )
+
+
+def _require_uv_darwin_python() -> None:
+    version = f"python{sys.version_info.major}.{sys.version_info.minor}"
+    marker = Path(sys.base_prefix) / "lib" / version / "EXTERNALLY-MANAGED"
+    if not marker.is_file() or b"managed by uv" not in marker.read_bytes():
+        pytest.skip("macOS process naming requires uv-managed CPython")
+
+
 @pytest.mark.platform
 @pytest.mark.skipif(sys.platform not in {"darwin", "linux"}, reason="tmux process lookup")
 def test_cli_has_zeta_foreground_command(tmp_path: Path) -> None:
     if sys.platform == "darwin":
-        version = f"python{sys.version_info.major}.{sys.version_info.minor}"
-        marker = Path(sys.base_prefix) / "lib" / version / "EXTERNALLY-MANAGED"
-        if not marker.is_file() or b"managed by uv" not in marker.read_bytes():
-            pytest.skip("macOS process naming requires uv-managed CPython")
+        _require_uv_darwin_python()
 
     with _running_zeta(tmp_path) as pid:
         # Observe the same process fields tmux reads in the foreground lookup.
@@ -63,6 +79,296 @@ def test_cli_has_zeta_foreground_command(tmp_path: Path) -> None:
         assert Path(command).name == "zeta"
         # Startup reached the CLI again after exec without a loop or a leftover alias.
         assert not list(tmp_path.glob(f"zeta-exec-{pid}-*"))
+
+
+@pytest.mark.platform
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS stable process alias")
+def test_cli_reuses_stable_darwin_process_alias_under_zeta_home(tmp_path: Path) -> None:
+    _require_uv_darwin_python()
+    home = (tmp_path / "home").resolve()
+
+    with _running_zeta(tmp_path) as first_pid:
+        assert _darwin_process_name(first_pid) == "zeta"
+        first_path = _darwin_process_path(first_pid)
+        assert first_path.name == "zeta"
+        assert first_path.is_relative_to(home), (
+            f"expected stable alias under ZETA_HOME {home}, got {first_path}"
+        )
+        assert first_path.is_file()
+        first_ino = first_path.stat().st_ino
+
+    with _running_zeta(tmp_path) as second_pid:
+        assert _darwin_process_name(second_pid) == "zeta"
+        second_path = _darwin_process_path(second_pid)
+        assert second_path == first_path
+        assert second_path.stat().st_ino == first_ino
+        assert not list(tmp_path.glob(f"zeta-exec-{second_pid}-*"))
+
+
+@pytest.mark.platform
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS concurrent stable process alias")
+def test_cli_concurrent_darwin_launches_share_one_stable_alias(tmp_path: Path) -> None:
+    _require_uv_darwin_python()
+    home = (tmp_path / "home").resolve()
+    zeta_bin = str(Path(sys.executable).with_name("zeta"))
+    sockets = [short_socket_path(tmp_path / f"s{idx}") for idx in range(4)]
+    for sock in sockets:
+        sock.parent.mkdir(parents=True, exist_ok=True)
+    env = {**os.environ, "ZETA_HOME": str(home), "TMPDIR": str(tmp_path)}
+
+    with ExitStack() as stack:
+        procs = [
+            stack.enter_context(
+                subprocess.Popen(
+                    [
+                        zeta_bin,
+                        "serve",
+                        "--provider",
+                        "ollama",
+                        "--model",
+                        "test",
+                        "--socket",
+                        str(sock),
+                    ],
+                    env=env,
+                )
+            )
+            for sock in sockets
+        ]
+        try:
+            for sock in sockets:
+                wait_path(sock, what="concurrent zeta serve startup")
+            names = {_darwin_process_name(proc.pid) for proc in procs}
+            paths = {_darwin_process_path(proc.pid) for proc in procs}
+            assert names == {"zeta"}
+            assert len(paths) == 1
+            alias = next(iter(paths))
+            assert alias.name == "zeta"
+            assert alias.is_relative_to(home)
+            assert alias.is_file()
+            assert not list(alias.parent.glob(".zeta-tmp-*"))
+            assert not list(tmp_path.glob("zeta-exec-*"))
+        finally:
+            for proc in procs:
+                proc.terminate()
+            for proc in procs:
+                reap_process(proc, timeout=10)
+
+
+def _make_fake_uv_python(
+    root: Path, version_dir: str, payload: bytes
+) -> tuple[Path, Path, Path]:
+    python_name = f"python{sys.version_info.major}.{sys.version_info.minor}"
+    base = root / version_dir
+    source = base / "bin" / python_name
+    source.parent.mkdir(parents=True, exist_ok=True)
+    source.write_bytes(payload)
+    source.chmod(0o755)
+    marker = base / "lib" / python_name / "EXTERNALLY-MANAGED"
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    marker.write_bytes(b"[externally-managed]\nError=This Python installation is managed by uv\n")
+    venv = root / f"venv-{version_dir}"
+    venv_python = venv / "bin" / "python"
+    venv_python.parent.mkdir(parents=True, exist_ok=True)
+    venv_python.symlink_to(source)
+    return base, venv, venv_python
+
+
+@pytest.mark.platform
+def test_darwin_process_name_update_cleanup_and_second_pass(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path / "zeta-home"
+    monkeypatch.setenv("ZETA_HOME", str(home))
+    monkeypatch.delenv("PYTHONEXECUTABLE", raising=False)
+    monkeypatch.delenv("PYTHONHOME", raising=False)
+    monkeypatch.delenv("_ZETA_ORIGINAL_PYTHON", raising=False)
+    monkeypatch.setattr(sys, "platform", "darwin")
+
+    exec_calls: list[tuple[Path, list[str], dict[str, str]]] = []
+
+    def fake_execve(path: os.PathLike[str] | str, argv: list[str], env: dict[str, str]) -> None:
+        exec_calls.append((Path(path), list(argv), dict(env)))
+
+    monkeypatch.setattr(os, "execve", fake_execve)
+
+    base_a, venv_a, py_a = _make_fake_uv_python(
+        tmp_path / "uv", "cpython-3.14.10-macos-aarch64-none", b"#!/bin/sh\necho build-a\n"
+    )
+    monkeypatch.setattr(sys, "base_prefix", str(base_a))
+    monkeypatch.setattr(sys, "prefix", str(venv_a))
+    monkeypatch.setattr(sys, "executable", str(py_a))
+    # test-contract: seam CPython records the resolved base executable on sys._base_executable
+    monkeypatch.setattr(sys, "_base_executable", str(base_a / "bin" / f"python{sys.version_info.major}.{sys.version_info.minor}"))
+    monkeypatch.setattr(sys, "argv", ["/venv/bin/zeta", "--version"])
+    monkeypatch.setattr(sys, "orig_argv", [str(py_a), "/venv/bin/zeta", "--version"])
+
+    process_name._name_console_process()
+    assert len(exec_calls) == 1
+    alias_a, _, env_a = exec_calls[0]
+    assert alias_a.is_relative_to(home.resolve())
+    assert alias_a.name == "zeta"
+    assert alias_a.is_file()
+
+    # Keep an unrelated entry under alias_root to prove cleanup only removes old aliases.
+    unrelated = alias_a.parent.parent / "keep-unrelated"
+    unrelated.mkdir()
+    (unrelated / "note.txt").write_text("keep", encoding="utf-8")
+
+    # Simulate the second pass after execve: restores sys._base_executable and keeps the alias.
+    monkeypatch.setenv("_ZETA_ORIGINAL_PYTHON", env_a["_ZETA_ORIGINAL_PYTHON"])
+    # test-contract: seam simulate CPython post-exec sys._base_executable pointing at the alias
+    monkeypatch.setattr(sys, "_base_executable", str(alias_a))
+    monkeypatch.setattr(sys, "orig_argv", [str(alias_a), "/venv/bin/zeta", "--version"])
+    process_name._name_console_process()
+    assert len(exec_calls) == 1
+    assert sys._base_executable == env_a["_ZETA_ORIGINAL_PYTHON"]
+    assert sys.orig_argv[0] == str(py_a)
+    assert alias_a.is_file()
+
+    # Python update to a newer build chooses a new key and removes the old alias safely.
+    base_b, venv_b, py_b = _make_fake_uv_python(
+        tmp_path / "uv", "cpython-3.14.11-macos-aarch64-none", b"#!/bin/sh\necho build-b\n"
+    )
+    monkeypatch.setattr(sys, "base_prefix", str(base_b))
+    monkeypatch.setattr(sys, "prefix", str(venv_b))
+    monkeypatch.setattr(sys, "executable", str(py_b))
+    # test-contract: seam simulate CPython sys._base_executable after an interpreter update
+    monkeypatch.setattr(sys, "_base_executable", str(base_b / "bin" / f"python{sys.version_info.major}.{sys.version_info.minor}"))
+    monkeypatch.setattr(sys, "orig_argv", [str(py_b), "/venv/bin/zeta", "--version"])
+
+    process_name._name_console_process()
+    assert len(exec_calls) == 2
+    alias_b, _, _ = exec_calls[1]
+    assert alias_b != alias_a
+    assert alias_b.parent.name != alias_a.parent.name
+    assert alias_b.is_file()
+    assert not alias_a.exists()
+    assert not alias_a.parent.exists()
+    assert (unrelated / "note.txt").read_text(encoding="utf-8") == "keep"
+
+
+@pytest.mark.platform
+def test_darwin_process_name_concurrent_copy_fallback_is_atomic(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path / "zeta-home"
+    monkeypatch.setenv("ZETA_HOME", str(home))
+    monkeypatch.delenv("PYTHONEXECUTABLE", raising=False)
+    monkeypatch.delenv("PYTHONHOME", raising=False)
+    monkeypatch.delenv("_ZETA_ORIGINAL_PYTHON", raising=False)
+    monkeypatch.setattr(sys, "platform", "darwin")
+
+    base, _venv, _py = _make_fake_uv_python(
+        tmp_path / "uv", "cpython-3.14.10-macos-aarch64-none", b"#!/bin/sh\necho copy-race\n"
+    )
+    source = base / "bin" / f"python{sys.version_info.major}.{sys.version_info.minor}"
+    real_link = os.link
+
+    def cross_device_on_source(src: os.PathLike[str] | str, dst: os.PathLike[str] | str) -> None:
+        if Path(src) == source:
+            raise OSError(errno.EXDEV, "Cross-device link")
+        real_link(src, dst)
+
+    monkeypatch.setattr(os, "link", cross_device_on_source)
+    alias_dir = home / "run" / "process-name" / "cpython-3.14.10-macos-aarch64-none-0123456789abcdef"
+    alias_dir.mkdir(parents=True)
+    source_stat = source.stat()
+    source_digest = process_name._file_sha256(source)
+
+    workers = 6
+    barrier = threading.Barrier(workers)
+    results: list[Path | None] = []
+    errors: list[BaseException] = []
+    lock = threading.Lock()
+
+    def worker() -> None:
+        try:
+            barrier.wait(timeout=hang_guard(10))
+            alias = process_name._materialize_alias(alias_dir, source, source_stat, source_digest)
+            with lock:
+                results.append(alias)
+        except BaseException as exc:  # noqa: BLE001 - capture worker failures
+            with lock:
+                errors.append(exc)
+
+    threads = [threading.Thread(target=worker) for _ in range(workers)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=hang_guard(10))
+        assert not thread.is_alive()
+
+    assert not errors
+    assert len(results) == workers
+    assert set(results) == {alias_dir / "zeta"}
+    assert (alias_dir / "zeta").read_bytes() == source.read_bytes()
+    assert not list(alias_dir.glob(".zeta-tmp-*"))
+
+
+@pytest.mark.platform
+def test_darwin_process_name_falls_back_without_rename_when_stable_alias_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path / "home"
+    home.mkdir(mode=0o700)
+    run_dir = home / "run"
+    run_dir.mkdir(mode=0o700)
+    blocking = run_dir / "process-name"
+    blocking.write_text("not a directory", encoding="utf-8")
+
+    if sys.platform == "darwin":
+        _require_uv_darwin_python()
+        with _running_zeta(tmp_path) as pid:
+            assert _darwin_process_name(pid) == _darwin_process_name(os.getpid())
+            assert not list(tmp_path.glob(f"zeta-exec-{pid}-*"))
+            assert blocking.read_text(encoding="utf-8") == "not a directory"
+        return
+
+    monkeypatch.setenv("ZETA_HOME", str(home))
+    monkeypatch.setenv("TMPDIR", str(tmp_path))
+    monkeypatch.delenv("PYTHONEXECUTABLE", raising=False)
+    monkeypatch.delenv("PYTHONHOME", raising=False)
+    monkeypatch.delenv("_ZETA_ORIGINAL_PYTHON", raising=False)
+    monkeypatch.setattr(sys, "platform", "darwin")
+    base, venv, py = _make_fake_uv_python(
+        tmp_path / "uv", "cpython-3.14.10-macos-aarch64-none", b"#!/bin/sh\necho fallback\n"
+    )
+    monkeypatch.setattr(sys, "base_prefix", str(base))
+    monkeypatch.setattr(sys, "prefix", str(venv))
+    monkeypatch.setattr(sys, "executable", str(py))
+    monkeypatch.setattr(sys, "argv", ["/venv/bin/zeta", "--version"])
+    monkeypatch.setattr(sys, "orig_argv", [str(py), "/venv/bin/zeta", "--version"])
+    called = False
+
+    def unexpected_execve(*_args: object) -> None:
+        nonlocal called
+        called = True
+
+    monkeypatch.setattr(os, "execve", unexpected_execve)
+    process_name._name_console_process()
+    assert not called
+    assert not list(tmp_path.glob("zeta-exec-*"))
+
+
+@pytest.mark.platform
+def test_linux_process_name_uses_setproctitle_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path / "home"
+    monkeypatch.setenv("ZETA_HOME", str(home))
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(sys, "argv", ["/venv/bin/zeta", "--version"])
+    monkeypatch.setattr(sys, "orig_argv", ["/venv/bin/python", "/venv/bin/zeta", "--version"])
+
+    titles: list[str] = []
+    fake_module = types.ModuleType("setproctitle")
+    fake_module.setproctitle = titles.append  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "setproctitle", fake_module)
+
+    process_name._name_console_process()
+    assert titles == ["zeta"]
+    assert not home.exists()
 
 
 @pytest.mark.platform

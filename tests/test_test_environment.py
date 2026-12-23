@@ -11,6 +11,8 @@ from pathlib import Path
 import pytest
 from rich.console import Console
 
+from tests.support.owned import hang_guard
+
 COLLECTION_HOME = Path.home()
 
 
@@ -866,3 +868,70 @@ def test_fd_guard_tolerates_crashed_xdist_worker(tmp_path: Path) -> None:
     assert "INTERNALERROR" not in output, output
     assert result.returncode == 1, output
     assert "test_probe.py::test_crash" in output
+
+
+@pytest.mark.platform
+def test_tcc_guard_blocks_protected_roots_without_touching_os(tmp_path: Path) -> None:
+    """Pure-Python TCC guard aborts reads, metadata probes, symlinks, and subprocess path args.
+
+    Unavoidable limit of a pure-Python guard: non-Python subprocesses (e.g. sh, git, native
+    binaries) do not load ``tests/sitecustomize.py`` or Python audit hooks, so once spawned with
+    safe executable/cwd/direct arguments their internal OS syscalls cannot be intercepted here.
+    """
+    synthetic_root = (tmp_path / "synthetic-tcc" / "Desktop").resolve()
+    synthetic_root.mkdir(parents=True)
+    secret_file = synthetic_root / "do-not-read.txt"
+    secret_file.write_text("sentinel", encoding="utf-8")
+    symlink_to_tcc = tmp_path / "escape-link"
+    symlink_to_tcc.symlink_to(synthetic_root, target_is_directory=True)
+    sibling = tmp_path / "sibling"
+    sibling.mkdir()
+
+    probe = (
+        "import os, pwd, subprocess, sys\n"
+        "from pathlib import Path\n"
+        "assert os.environ.get('ZETA_TEST_TCC_GUARD') == '1'\n"
+        "assert getattr(sys, '_zeta_test_sitecustomize_state', {}).get('installed') is True\n"
+        "login_home = Path(pwd.getpwuid(os.getuid()).pw_dir)\n"
+        f"synthetic = Path({str(synthetic_root)!r})\n"
+        f"secret_file = Path({str(secret_file)!r})\n"
+        f"escape_link = Path({str(symlink_to_tcc)!r})\n"
+        f"sibling = Path({str(sibling)!r})\n"
+        "cases = [\n"
+        "    ('volumes-open', lambda: open('/Volumes/blocked-probe')),\n"
+        "    ('network-listdir', lambda: os.listdir('/Network')),\n"
+        "    ('desktop-exists', lambda: (login_home / 'Desktop').exists()),\n"
+        "    ('documents-stat', lambda: os.stat(login_home / 'Documents')),\n"
+        "    ('downloads-scandir', lambda: list(os.scandir(login_home / 'Downloads'))),\n"
+        "    ('dotdot-traversal', lambda: os.stat('/Volumes/../tmp')),\n"
+        "    ('synthetic-open', lambda: open(secret_file)),\n"
+        "    ('synthetic-stat', lambda: secret_file.exists()),\n"
+        "    ('synthetic-listdir', lambda: os.listdir(synthetic)),\n"
+        "    ('synthetic-symlink-open', lambda: open(escape_link / 'do-not-read.txt')),\n"
+        "    ('synthetic-symlink-stat', lambda: (escape_link / 'do-not-read.txt').exists()),\n"
+        "    ('subprocess-arg', lambda: subprocess.run([sys.executable, '/Volumes/x'])),\n"
+        "    ('subprocess-cwd', lambda: subprocess.run([sys.executable], cwd=str(synthetic))),\n"
+        "    ('subprocess-opt-arg', lambda: subprocess.run([sys.executable, f'--dir={synthetic}'])),\n"
+        "]\n"
+        "for label, fn in cases:\n"
+        "    try:\n"
+        "        fn()\n"
+        "    except RuntimeError as exc:\n"
+        "        assert 'test TCC guard blocked' in str(exc), (label, exc)\n"
+        "    else:\n"
+        "        raise AssertionError(f'{label} was not blocked by TCC guard')\n"
+        "# Allowed path outside protected roots still works normally.\n"
+        "(sibling / 'ok.txt').write_text('ok', encoding='utf-8')\n"
+        "assert (sibling / 'ok.txt').read_text(encoding='utf-8') == 'ok'\n"
+    )
+    child_env = os.environ | {"ZETA_TEST_TCC_EXTRA_ROOTS": str(synthetic_root)}
+    result = subprocess.run(
+        [sys.executable, "-c", probe],
+        cwd=tmp_path,
+        env=child_env,
+        capture_output=True,
+        text=True,
+        timeout=hang_guard(30),
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr

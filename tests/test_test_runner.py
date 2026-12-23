@@ -12,6 +12,8 @@ from select import select
 
 import pytest
 
+from tests.support.owned import hang_guard
+
 ROOT = Path(__file__).parents[1]
 RUNNER = ROOT / "scripts" / "test-pr.sh"
 
@@ -416,3 +418,110 @@ def test_runner_untracked_non_test_file_is_not_a_change(
     tracked = run_runner(runner_repo, env, tmp_path / "tracked.txt", "--plan")
     assert tracked.returncode == 3, tracked.stdout + tracked.stderr
     assert json.loads(tracked.stdout)["status"] == "no_behavioral_target"
+
+
+_EXEC_WITH_DEFAULT_SIGNALS = (
+    "import os, signal, sys; "
+    "[signal.signal(s, signal.SIG_DFL) for s in "
+    "(signal.SIGHUP, signal.SIGINT, signal.SIGTERM, signal.SIGQUIT)]; "
+    "os.execvp(sys.argv[1], sys.argv[1:])"
+)
+
+
+@pytest.mark.platform
+def test_runner_removes_temp_dir_on_normal_exit_even_with_readonly_files(
+    tmp_path: Path, runner_repo: Path
+) -> None:
+    target = "tests/test_probe.py"
+    (runner_repo / target).touch()
+    record = tmp_path / "record.txt"
+    temp_marker = tmp_path / "temp-dir.txt"
+    env = fake_venv(
+        tmp_path,
+        runner_repo,
+        f"printf '%s\\n' \"$TMPDIR\" > {shlex.quote(str(temp_marker))}\n"
+        "mkdir -p \"$TMPDIR/ro\"\n"
+        "printf 'x' > \"$TMPDIR/ro/file\"\n"
+        "chmod 400 \"$TMPDIR/ro/file\"\n"
+        "chmod 500 \"$TMPDIR/ro\"\n"
+        "printf '1 passed\\n'\n",
+    )
+    result = run_runner(runner_repo, env, record, target)
+    assert result.returncode == 0, result.stdout + result.stderr
+    recorded_tmpdir = Path(temp_marker.read_text().strip())
+    # recorded_tmpdir is <session_tmp>/r1/s/tmp; session_tmp itself must be gone.
+    session_tmp = recorded_tmpdir.parents[2]
+    assert session_tmp.name.startswith("zeta-test-pr.")
+    assert not session_tmp.exists()
+
+
+@pytest.mark.platform
+@pytest.mark.parametrize(
+    ("sig", "mode"),
+    [
+        (signal.SIGTERM, "pid"),
+        (signal.SIGINT, "pid"),
+        (signal.SIGHUP, "pid"),
+        (signal.SIGTERM, "pgid"),
+        (signal.SIGINT, "pgid"),
+    ],
+)
+def test_runner_removes_temp_dir_on_catchable_signals(
+    tmp_path: Path, runner_repo: Path, sig: signal.Signals, mode: str
+) -> None:
+    target = "tests/test_probe.py"
+    (runner_repo / target).touch()
+    record = tmp_path / "record.txt"
+    temp_marker = tmp_path / "temp-dir.txt"
+    gate = tmp_path / "hold"
+    os.mkfifo(gate)
+    env = fake_venv(
+        tmp_path,
+        runner_repo,
+        f"printf '%s\\n' \"$TMPDIR\" > {shlex.quote(str(temp_marker))}\n"
+        "printf 'READY\\n'\n"
+        f"exec < {shlex.quote(str(gate))}\n"
+        "read -r _\n",
+    )
+    with (
+        os.fdopen(os.open(gate, os.O_RDWR), "wb", buffering=0),
+        subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                _EXEC_WITH_DEFAULT_SIGNALS,
+                "sh",
+                "scripts/test-pr.sh",
+                "--record",
+                str(record),
+                target,
+            ],
+            cwd=runner_repo,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
+        ) as proc,
+    ):
+        assert proc.stdout is not None
+        seen = b""
+        try:
+            while b"READY\n" not in seen:
+                ready, _, _ = select([proc.stdout], [], [], hang_guard(10))
+                assert ready, "runner did not reach ready marker"
+                chunk = os.read(proc.stdout.fileno(), 4096)
+                assert chunk, "runner exited before ready marker"
+                seen += chunk
+            session_tmp = Path(temp_marker.read_text().strip()).parents[2]
+            assert session_tmp.name.startswith("zeta-test-pr.")
+            assert session_tmp.is_dir()
+            if mode == "pid":
+                os.kill(proc.pid, sig)
+            else:
+                os.killpg(proc.pid, sig)
+            proc.communicate(timeout=hang_guard(10))
+        finally:
+            if proc.poll() is None:
+                os.killpg(proc.pid, signal.SIGKILL)
+    assert proc.returncode == -sig.value
+    assert not session_tmp.exists()

@@ -79,15 +79,62 @@ if [ -z "$record" ]; then
 fi
 mkdir -p "$(dirname "$record")"
 
+session_tmp=
+active_cmd=
+active_tee=
+
+cleanup() {
+    [ -n "${session_tmp:-}" ] || return 0
+    chmod -R u+rwx -- "$session_tmp" 2>/dev/null || true
+    rm -rf -- "$session_tmp" 2>/dev/null || true
+    session_tmp=
+}
+
+on_signal() {
+    sig=$1
+    trap '' HUP INT TERM QUIT
+    trap - EXIT
+    if [ -n "${active_cmd:-}" ]; then
+        kill -TERM "$active_cmd" 2>/dev/null || true
+        tries=0
+        while kill -0 "$active_cmd" 2>/dev/null && [ "$tries" -lt 20 ]; do
+            sleep 0.05
+            tries=$((tries + 1))
+        done
+        if kill -0 "$active_cmd" 2>/dev/null; then
+            kill -KILL "$active_cmd" 2>/dev/null || true
+        fi
+        wait "$active_cmd" 2>/dev/null || true
+        active_cmd=
+    fi
+    if [ -n "${active_tee:-}" ]; then
+        kill -TERM "$active_tee" 2>/dev/null || true
+        wait "$active_tee" 2>/dev/null || true
+        active_tee=
+    fi
+    cleanup
+    trap - "$sig"
+    kill -s "$sig" "$$"
+}
+
+trap cleanup EXIT
+trap 'on_signal HUP' HUP
+trap 'on_signal INT' INT
+trap 'on_signal TERM' TERM
+trap 'on_signal QUIT' QUIT
+
 isolated() (
-    scratch=$(mktemp -d /tmp/zeta-test-pr.XXXXXXXX) || exit $?
-    scratch=$(cd "$scratch" && pwd -P) || exit $?
-    trap 'rm -rf -- "$scratch"' EXIT
-    trap 'exit 1' HUP INT TERM
-    # TMPDIR here makes pytest's basetemp die with the trap; /tmp keeps AF_UNIX paths short.
+    scratch=$1
+    shift
+    mkdir -m 700 "$scratch" || exit $?
+    # TMPDIR here makes pytest's basetemp die with the cleanup; /tmp keeps AF_UNIX paths short.
     export HOME="$scratch/home" ZETA_HOME="$scratch/home/.zeta" TMUX_TMPDIR="$scratch/home/tmux" TMPDIR="$scratch/tmp"
     # What `uv run` set: tests that spawn a bare `python` must get this venv.
     export VIRTUAL_ENV="$root/.venv" PATH="$root/.venv/bin:$PATH"
+    export ZETA_TEST_TCC_GUARD=1
+    if [ -d "$root/tests" ]; then
+        export PYTHONPATH="$root/tests${PYTHONPATH:+:$PYTHONPATH}"
+    fi
     unset TMUX TMUX_PANE
     mkdir -m 700 "$HOME" "$ZETA_HOME" "$TMUX_TMPDIR" "$TMPDIR" || exit $?
     # Isolated stdlib only: validate before the venv can import project or plugin code.
@@ -101,7 +148,7 @@ for name in ("HOME", "ZETA_HOME", "TMUX_TMPDIR"):
     if Path(os.environ[name]).resolve(strict=True).is_relative_to(real_home):
         raise SystemExit(f"test-pr: refusing: {name} resolves inside the login home")
 PY
-    "$@"
+    exec "$@"
 )
 
 # The main checkout's venv can be the editable install every live zeta session imports.
@@ -110,9 +157,23 @@ PY
 # Sync under the real HOME: isolation hides uv's cache and managed Pythons.
 env -u VIRTUAL_ENV -u UV_PROJECT_ENVIRONMENT uv sync --locked --quiet ||
     { echo "test-pr: refusing: uv sync --locked failed (is uv.lock out of date with pyproject.toml?)" >&2; exit 2; }
+session_tmp=$(mktemp -d /tmp/zeta-test-pr.XXXXXXXX) || exit $?
+session_tmp=$(cd "$session_tmp" && pwd -P) || exit $?
 python="$root/.venv/bin/python"
-imported=$(isolated "$python" -c 'import zeta; print(zeta.__file__)') ||
-    { echo "test-pr: refusing: cannot import zeta with $python" >&2; exit 2; }
+import_dir="$session_tmp/i"
+import_out="$session_tmp/import.out"
+isolated "$import_dir" "$python" -c 'import zeta; print(zeta.__file__)' >"$import_out" &
+active_cmd=$!
+import_status=0
+wait "$active_cmd" || import_status=$?
+active_cmd=
+imported=$(cat "$import_out")
+chmod -R u+rwx -- "$import_dir" 2>/dev/null || true
+rm -rf -- "$import_dir" "$import_out"
+if [ "$import_status" -ne 0 ]; then
+    echo "test-pr: refusing: cannot import zeta with $python" >&2
+    exit 2
+fi
 source=$(cd "$root/src" && pwd -P)
 case "$(realpath "$imported")" in
     "$source"/*) ;;
@@ -197,35 +258,47 @@ case $status in
         ;;
 esac
 
-run() (
+run_seq=0
+run() {
     label=$1
     shift
-    capture=$(mktemp -d /tmp/zeta-test-pr-output.XXXXXXXX)
-    trap 'rm -rf -- "$capture"' EXIT
-    trap 'exit 1' HUP INT TERM
+    run_seq=$((run_seq + 1))
+    run_dir="$session_tmp/r$run_seq"
+    mkdir -m 700 "$run_dir" || exit $?
+    fifo="$run_dir/pipe"
+    mkfifo "$fifo" || exit $?
     printf '\ncommand: isolated %s\n' "$*" | tee -a "$record"
-    # POSIX sh reports tee's status for the pipeline, so save pytest's separately.
+    # Stream through a FIFO so top-level wait gets pytest's exact exit code and
+    # remains interruptible by catchable signals for reliable temp-dir cleanup.
+    tee -a "$record" "$run_dir/output" <"$fifo" &
+    active_tee=$!
+    isolated "$run_dir/s" "$@" >"$fifo" 2>&1 &
+    active_cmd=$!
+    cmd_status=0
+    wait "$active_cmd" || cmd_status=$?
+    active_cmd=
     tee_status=0
-    {
-        status=0
-        isolated "$@" || status=$?
-        printf '%s\n' "$status" >"$capture/status"
-    } 2>&1 | tee -a "$record" "$capture/output" || tee_status=$?
-    if ! IFS= read -r status <"$capture/status" || [ "$tee_status" -ne 0 ]; then
+    wait "$active_tee" || tee_status=$?
+    active_tee=
+    if [ "$tee_status" -ne 0 ]; then
+        chmod -R u+rwx -- "$run_dir" 2>/dev/null || true
+        rm -rf -- "$run_dir"
         echo "test-pr: incomplete capture: $label" >&2
         exit 1
     fi
     {
         printf '\nrun: %s\ncounts: ' "$label"
-        grep -Eo '[0-9]+ (passed|failed|skipped|xfailed|xpassed|error|errors)' "$capture/output" |
+        grep -Eo '[0-9]+ (passed|failed|skipped|xfailed|xpassed|error|errors)' "$run_dir/output" |
             awk '{printf "%s ", $0} END {if (!NR) printf "not reported"; print ""}'
-        printf 'pytest exit %s\n' "$status"
+        printf 'pytest exit %s\n' "$cmd_status"
     } >>"$record"
-    if [ "$status" -ne 0 ]; then
-        echo "test-pr: failed: $label (pytest exit $status)" >&2
+    chmod -R u+rwx -- "$run_dir" 2>/dev/null || true
+    rm -rf -- "$run_dir"
+    if [ "$cmd_status" -ne 0 ]; then
+        echo "test-pr: failed: $label (pytest exit $cmd_status)" >&2
         exit 1
     fi
-)
+}
 
 set --
 while IFS= read -r target; do
