@@ -8,13 +8,13 @@ import os
 from collections.abc import AsyncIterator, Callable, Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import httpx
 import pytest
 
 from tests.support.fake_relay import ORIGIN, FakeRelay
-from tests.support.owned import await_or_fail
+from tests.support.owned import await_or_fail, hang_guard
 from tests.test_resident_lifecycle import (
     _create_resident_fixture_async,
     _enroll_relay,
@@ -183,11 +183,11 @@ def _publish_relay_inbox_message(
     title: str = "task",
     body: str = "do work",
     created_at: str = "2027-07-01T12:00:00Z",
-) -> None:
+) -> Literal["imported", "duplicate"]:
     registry = ProjectRegistry(home / "projects")
     try:
         inbox = ProjectInbox(registry, sessions_root=home / "sessions")
-        inbox.publish_relay_information(
+        return inbox.publish_relay_information(
             {
                 "id": message_id,
                 "from": sender_address,
@@ -1869,6 +1869,276 @@ async def test_constrained_context_commits_only_staged_receipt_assignments(
 
 
 @pytest.mark.asyncio
+async def test_non_inbox_receipt_cannot_start_resident_dispatch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from zeta.agent._delivery_notifications import _notification_message
+
+    home, _, sid, pid, address = await _create_resident_fixture_async(tmp_path)
+    await asyncio.to_thread(_write_account, home)
+    wire = _RelayWire()
+    await _enroll_relay(home, wire)
+    aid = _hex_id(807)
+    observed_states: list[dict[str, str]] = []
+    backends: list[_ScriptedBackend] = []
+    tool_calls = 0
+
+    async def handler(step, messages, tool_schemas, control):
+        del step, messages, tool_schemas
+        observed_states.append({
+            row.assignment_id: row.state for row in await resident.budget.resident_reconciliation()
+        })
+        lease = await control.session_tree_turn.admit_attempt()
+        usage = {"input_tokens": 5, "output_tokens": 5}
+        try:
+            yield StreamEvent(type=StreamEventType.MESSAGE_START)
+            yield StreamEvent(
+                type=StreamEventType.MESSAGE_END,
+                message=Message(MessageRole.ASSISTANT, [TextContent("completed assignment")]),
+                data={"usage": usage, "stop_reason": "end_turn"},
+            )
+        finally:
+            await lease.settle(usage)
+
+    resident = await ResidentSession.open(
+        home, sid, pid, backend_builder=_make_backend_builder(handler, backends),
+        relay_transport=wire, clock=_MutableClock(),
+    )
+    try:
+        await await_or_fail(resident.wait_until_idle(), what="initial empty idle")
+        store = resident.loop.store
+        older = store.append_task_notification(task_id="old-task", command="old task", exit_code=1)
+        assembler = resident.loop.context_assembler
+        fit_older_only = assembler.estimate_messages((_notification_message([older], digest=True),))
+        staged: list[tuple[str, ...]] = []
+        original_barrier = resident._execution._admit_dispatch_barrier
+        original_execute = resident.loop.tool_registry.execute
+
+        async def observe_barrier(prepared, flow, state):
+            staged.append(tuple(prepared.notification_ids))
+            return await original_barrier(prepared, flow, state)
+
+        async def observe_tool(*args, **kwargs):
+            nonlocal tool_calls
+            tool_calls += 1
+            return await original_execute(*args, **kwargs)
+
+        # test-contract: seam observe exact selected receipt without replacing the barrier.
+        monkeypatch.setattr(resident._execution, "_admit_dispatch_barrier", observe_barrier)
+        monkeypatch.setattr(resident.loop.tool_registry, "execute", observe_tool)
+        with monkeypatch.context() as constrained:
+            constrained.setattr(
+                assembler._request_budget, "notification_budget", lambda _limit: fit_older_only
+            )
+            await asyncio.to_thread(
+                _publish_relay_inbox_message, home, pid, sid, address, message_id=aid
+            )
+            resident.wake_inbox()
+            await await_or_fail(resident.wait_until_idle(), what="older receipt selected")
+            assert staged[0] == (older.id,)
+            assert resident.backend_owner.dispatch_count == 0  # No assignment was in the receipt.
+            # test-contract: seam count actual backend and tool calls in the staged-only turn.
+            assert sum(backend.call_count for backend in backends) == tool_calls == 0
+            rows = await resident.budget.resident_reconciliation()
+            assert [(row.assignment_id, row.state) for row in rows] == [(aid, "reserved")]
+
+        await store.record_agent_notification_delivery_async(older.id, acknowledged=True)
+        resident.wake_inbox()
+        await await_or_fail(resident.wait_until_idle(), what="assignment receipt selected")
+        assert observed_states == [{aid: "started"}]
+        assert resident.backend_owner.dispatch_count == 1
+        assert aid in store.delivery_fold.completed_inbox_message_ids
+    finally:
+        await resident.close("done")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("fault", "seam", "record_at_stop", "setup"),
+    [
+        pytest.param(None, None, None, None, id="success"),
+        pytest.param("cancel", "validate", "reserved", None, id="cancel-validation"),
+        pytest.param("cancel", "finish_done", "reserved", "done", id="cancel-completed-cleanup"),
+        pytest.param("cancel", "ack_matching", "reserved", "blocked", id="cancel-blocked-ack"),
+        pytest.param("cancel", "ack_matching", "reserved", "revoked", id="cancel-revoked-ack"),
+        pytest.param("cancel", "ack_entries", None, "done", id="cancel-completed-ack"),
+        pytest.param("cancel", "integrity", "reserved", None, id="cancel-integrity-check"),
+        pytest.param("cancel", "start", "reserved", None, id="cancel-before-start-commit"),
+        pytest.param("cancel_after", "start", "started", None, id="cancel-after-start-commit"),
+        pytest.param("fail", "admit", None, None, id="fail-admission-commit"),
+        pytest.param("fail", "publish", "reserved", None, id="fail-notification-publication"),
+        pytest.param("fail", "stage", "reserved", None, id="fail-receipt-staging"),
+        pytest.param("fail", "start", "reserved", None, id="fail-start-commit"),
+    ],
+)
+async def test_resident_dispatch_barrier_restart_matrix(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    fault: str | None,
+    seam: str | None,
+    record_at_stop: str | None,
+    setup: str | None,
+) -> None:
+    home, _, sid, pid, address = await _create_resident_fixture_async(tmp_path)
+    await asyncio.to_thread(_write_account, home)
+    wire = _RelayWire()
+    await _enroll_relay(home, wire)
+    sender_client, _ = await _join_sender(wire)
+    await sender_client.aclose()
+    aid = _hex_id(808)
+    backends: list[_ScriptedBackend] = []
+    clock = _MutableClock()
+
+    async def handler(step, messages, tool_schemas, control):
+        del step, messages, tool_schemas
+        lease = await control.session_tree_turn.admit_attempt()
+        usage = {"input_tokens": 5, "output_tokens": 5}
+        try:
+            yield StreamEvent(type=StreamEventType.MESSAGE_START)
+            yield StreamEvent(
+                type=StreamEventType.MESSAGE_END,
+                message=Message(MessageRole.ASSISTANT, [TextContent("completed assignment")]),
+                data={"usage": usage, "stop_reason": "end_turn"},
+            )
+        finally:
+            await lease.settle(usage)
+
+    async def open_resident() -> ResidentSession:
+        return await ResidentSession.open(
+            home, sid, pid, backend_builder=_make_backend_builder(handler, backends),
+            relay_transport=wire, clock=clock,
+        )
+
+    async def publish_input() -> Literal["imported", "duplicate"]:
+        return await asyncio.to_thread(
+            _publish_relay_inbox_message, home, pid, sid, address, message_id=aid
+        )
+
+    resident = await open_resident()
+    reached = asyncio.Event()
+    release = asyncio.Event()
+    canceled = asyncio.Event()
+    try:
+        await await_or_fail(resident.wait_until_idle(), what="initial empty idle")
+        owner = resident._execution
+        if setup == "done":
+            validate = owner._validate_barrier_candidates
+
+            def complete_inbox_after_staging() -> None:
+                registry = ProjectRegistry(home / "projects")
+                try:
+                    inbox = ProjectInbox(registry, sessions_root=home / "sessions")
+                    inbox.claim(pid, aid, sid)
+                    inbox.done_with_outcome(pid, aid, sid, "completed", reply=None)
+                finally:
+                    registry._storage_lease.close()
+
+            async def validate_done(ids):
+                await asyncio.to_thread(complete_inbox_after_staging)
+                return await validate(ids)
+
+            # test-contract: seam make inbox completion land after selection.
+            monkeypatch.setattr(owner, "_validate_barrier_candidates", validate_done)
+        elif setup in {"blocked", "revoked"}:
+            # Revoke at validation, or later at the locked authority proof.
+            name = (
+                "_validate_barrier_candidates" if setup == "blocked"
+                else "_commit_started_with_authority_proof"
+            )
+            original = getattr(owner, name)
+
+            async def revoke_then_check(*args):
+                await resident.loop.set_relay_assignment_senders((f"ctrl/{_SENDER_PROJECT}/replacement",))
+                return await original(*args)
+
+            monkeypatch.setattr(owner, name, revoke_then_check)
+
+        if seam is not None:
+            target, method = {
+                "validate": (owner, "_validate_barrier_candidates"),
+                "finish_done": (owner, "_finish_already_done_barrier_ids"),
+                "ack_matching": (owner, "_ack_matching_entries"),
+                "ack_entries": (owner, "_ack_notification_entries"),
+                "integrity": (resident, "verify_budget_integrity"),
+                "start": (resident.budget, "mark_assignments_started"),
+                "admit": (resident.budget, "admit_assignments"),
+                "publish": (resident.loop.store, "commit_delivery_input"),
+                "stage": (resident.loop.store, "stage_delivery_request"),
+            }[seam]
+            operation = getattr(target, method)
+
+            async def inject_fault(*args, **kwargs):
+                if seam == "integrity" and asyncio.current_task() is not resident._notification_task:
+                    # Leave the earlier preflight check and the test's reads alone.
+                    return await operation(*args, **kwargs)
+                if fault == "cancel_after":
+                    await operation(*args, **kwargs)
+                reached.set()
+                if fault == "fail":
+                    raise OSError(f"injected {seam} write failure")
+                try:
+                    await asyncio.wait_for(release.wait(), timeout=hang_guard())
+                except asyncio.CancelledError:
+                    canceled.set()
+                    raise
+
+            monkeypatch.setattr(target, method, inject_fault)
+
+        assert await publish_input() == "imported"
+        resident.wake_inbox()
+        if fault in {"cancel", "cancel_after"}:
+            await await_or_fail(reached.wait(), what=f"reached {seam} before shutdown")
+        else:
+            await await_or_fail(resident.wait_until_idle(), what="resident settled success or failure")
+            if fault == "fail":
+                assert reached.is_set(), seam
+        assert resident.backend_owner.dispatch_count == (1 if fault is None else 0)
+        rows = await resident.budget.resident_reconciliation()
+        assert [(row.assignment_id, row.state) for row in rows] == (
+            [] if record_at_stop is None else [(aid, record_at_stop)]
+        )
+        assert _sent_replies(wire.fake, _SENDER_ADDRESS) == []
+    finally:
+        try:
+            await await_or_fail(resident.close("sigterm"), what="drain interrupted resident")
+        finally:
+            release.set()
+    if fault in {"cancel", "cancel_after"}:
+        assert canceled.is_set(), seam
+
+    reopened = await open_resident()
+    try:
+        if setup in {"blocked", "revoked"}:
+            await reopened.loop.set_relay_assignment_senders((_SENDER_ADDRESS,))
+        reopened.wake_inbox()
+        await await_or_fail(reopened.wait_until_idle(), what="resident restarted")
+        dispatches = 0 if setup == "done" or record_at_stop == "started" else 1
+        # test-contract: seam count backend calls across both resident lifetimes.
+        assert sum(backend.call_count for backend in backends) == dispatches
+        assert reopened.health().assignments["used"] == 1
+        assert await reopened.budget.resident_reconciliation() == ()
+        if record_at_stop == "started":
+            (reply,) = _sent_replies(wire.fake, _SENDER_ADDRESS)
+            assert reply["id"] == resident_reply_id(aid)
+            assert reply["body"] == render_resident_reply_body("outcome_unknown", "2027-07-01")
+        else:
+            assert _sent_replies(wire.fake, _SENDER_ADDRESS) == []
+        if dispatches:
+            assert aid in reopened.loop.store.delivery_fold.completed_inbox_message_ids
+
+        # Re-import the exact same message and check both work and charge are unchanged.
+        assert await publish_input() == "duplicate"
+        reopened.wake_inbox()
+        await await_or_fail(reopened.wait_until_idle(), what="duplicate input settled")
+        # test-contract: seam count backend calls across both resident lifetimes.
+        assert sum(backend.call_count for backend in backends) == dispatches
+        assert reopened.health().assignments["used"] == 1
+        assert await reopened.budget.resident_reconciliation() == ()
+    finally:
+        await reopened.close("done")
+
+
+@pytest.mark.asyncio
 async def test_forced_interleaving_sender_replacement_after_publication_blocks_execution(
     tmp_path: Path,
 ) -> None:
@@ -1915,6 +2185,8 @@ async def test_forced_interleaving_sender_replacement_after_publication_blocks_e
         relay_transport=wire,
         clock=clock,
     )
+    release_after_a = asyncio.Event()
+    release_lock_b = asyncio.Event()
     try:
         await await_or_fail(resident.wait_until_idle(), what="initial empty idle")
 
@@ -1930,14 +2202,13 @@ async def test_forced_interleaving_sender_replacement_after_publication_blocks_e
         # Interleaving 1: pause immediately after notification publication, replace sender A -> B,
         # release barrier, prove zero model/tool execution and zero reserved -> started transition.
         published_after_a = asyncio.Event()
-        release_after_a = asyncio.Event()
         orig_publish = resident._execution._publish_reserved_notification
 
         async def paused_publish(aid: str, state: Any) -> None:
             await orig_publish(aid, state)
             if aid == aid_a:
                 published_after_a.set()
-                await release_after_a.wait()
+                await asyncio.wait_for(release_after_a.wait(), timeout=hang_guard())
 
         resident._execution._publish_reserved_notification = paused_publish  # type: ignore[method-assign]
 
@@ -1990,13 +2261,12 @@ async def test_forced_interleaving_sender_replacement_after_publication_blocks_e
         # replace sender B -> C, release, prove locked metadata proof blocks reserved -> started.
         resident._execution._publish_reserved_notification = orig_publish  # type: ignore[method-assign]
         before_lock_b = asyncio.Event()
-        release_lock_b = asyncio.Event()
         orig_commit = resident._execution._commit_started_with_authority_proof
 
         async def paused_commit(starting_ids: tuple[str, ...], states: Any) -> tuple[bool, tuple[str, ...]]:
             if aid_b in starting_ids:
                 before_lock_b.set()
-                await release_lock_b.wait()
+                await asyncio.wait_for(release_lock_b.wait(), timeout=hang_guard())
             return await orig_commit(starting_ids, states)
 
         resident._execution._commit_started_with_authority_proof = paused_commit  # type: ignore[method-assign]
@@ -2055,4 +2325,6 @@ async def test_forced_interleaving_sender_replacement_after_publication_blocks_e
         assert aid_a not in resident.loop.store.delivery_fold.completed_inbox_message_ids
         assert aid_b not in resident.loop.store.delivery_fold.completed_inbox_message_ids
     finally:
-        await resident.close("done")
+        release_after_a.set()
+        release_lock_b.set()
+        await await_or_fail(resident.close("done"), what="drain sender replacement turn")

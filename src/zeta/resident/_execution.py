@@ -144,7 +144,6 @@ class _TurnBarrierState:
     revoked_ids: set[str] = field(default_factory=set)
     completed_existing: bool = False
     retry_pass: bool = False
-    turn_tracking_started: bool = False
     fatal_error: BaseException | None = None
     transient_error: BaseException | None = None
 
@@ -985,8 +984,9 @@ class ResidentExecutionOwner:
             mid for mid in selected_ids if mid not in barrier_state.started_set
         )
         if not pending_ids:
-            self._ensure_turn_tracking_started(barrier_state)
-            return True
+            # A receipt can contain only non-inbox notifications. Only an
+            # already-started turn may dispatch without a new assignment.
+            return bool(barrier_state.started_set)
 
         candidates = await self._validate_barrier_candidates(pending_ids)
         await self._finish_already_done_barrier_ids(candidates.already_done_ids, barrier_state)
@@ -1016,8 +1016,10 @@ class ResidentExecutionOwner:
                 await self._ack_matching_entries(selected_entries, frozenset(revoked))
             return False
 
+        first_start = not barrier_state.started_set
         barrier_state.record_started(candidates.starting_ids, candidates.states)
-        self._ensure_turn_tracking_started(barrier_state)
+        if first_start:
+            self._session._begin_turn_tracking()
         return True
 
     async def _finish_already_done_barrier_ids(
@@ -1029,11 +1031,6 @@ class ResidentExecutionOwner:
             await self._mark_started((mid,))
             await self._finish_assignment(mid)
         barrier_state.completed_existing = True
-
-    def _ensure_turn_tracking_started(self, barrier_state: _TurnBarrierState) -> None:
-        if not barrier_state.turn_tracking_started:
-            self._session._begin_turn_tracking()
-            barrier_state.turn_tracking_started = True
 
     async def _validate_barrier_candidates(
         self, pending_ids: tuple[str, ...]
@@ -1170,13 +1167,13 @@ class ResidentExecutionOwner:
 
         # Shutdown deferral: retain `started` on disk; never initiate terminal send after latch.
         if self._session._shutdown_latched:
-            if barrier_state.turn_tracking_started:
+            if barrier_state.started_set:
                 self._session._finish_turn_tracking(outcome="interrupted", error_code=None)
             return False
 
         started_ids = tuple(barrier_state.started_ids)
         if not started_ids:
-            return self._finish_unstarted_turn(observation, barrier_state)
+            return barrier_state.completed_existing or barrier_state.retry_pass
 
         # Verify live budget storage first so a lost/corrupted ledger always fails closed (exit 70).
         await self._session.verify_budget_integrity()
@@ -1204,20 +1201,6 @@ class ResidentExecutionOwner:
             error_code=classification.error_code,
         )
         return True
-
-    def _finish_unstarted_turn(
-        self, observation: _TurnObservation, barrier_state: _TurnBarrierState
-    ) -> bool:
-        if barrier_state.turn_tracking_started:
-            outcome = "completed" if observation.completed_cleanly else "failed"
-            error_code = (
-                None
-                if observation.completed_cleanly
-                else (_closed_error_code(observation.first_error) if observation.first_error else "runtime_error")
-            )
-            self._session._finish_turn_tracking(outcome=outcome, error_code=error_code)
-            return observation.provider_progressed
-        return barrier_state.completed_existing or barrier_state.retry_pass
 
     async def _consume_notification_turn(
         self,
@@ -1252,7 +1235,7 @@ class ResidentExecutionOwner:
         outcome: str,
         error_code: str | None,
     ) -> None:
-        if barrier_state.turn_tracking_started:
+        if barrier_state.started_set:
             self._session._finish_turn_tracking(outcome=outcome, error_code=error_code)
 
     async def _run_turn_task(
