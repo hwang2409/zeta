@@ -246,13 +246,9 @@ _RESIDENT_LIMIT_DICT = asdict(RESIDENT_LIMITS._counters())
 
 
 def _validate_resident_config(
-    limits: BudgetLimits | None,
-    window_policy: BudgetWindowPolicy | None,
-    assignment_limit: int | None,
+    limits: BudgetLimits | None, window_policy: BudgetWindowPolicy | None, assignment_limit: int | None,
 ) -> None:
-    if assignment_limit is None:
-        return
-    if (
+    if assignment_limit is not None and (
         not _count(assignment_limit, RESIDENT_ASSIGNMENT_LIMIT, RESIDENT_ASSIGNMENT_LIMIT)
         or limits != RESIDENT_LIMITS
         or window_policy != RESIDENT_WINDOW_POLICY

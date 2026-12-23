@@ -35,6 +35,7 @@ from ..relay.address import valid_address
 RESIDENT_HEALTH_SCHEMA: Literal["zeta.resident_health_v1"] = "zeta.resident_health_v1"
 RESIDENT_HEALTH_HEARTBEAT_SECONDS = 15.0
 RESIDENT_HEALTH_STALE_SECONDS = 60.0
+_HEALTH_WRITE_INTERVAL_SECONDS = 0.25
 _MAX_HEALTH_BYTES = 16_384
 _MAX_RELAY_ADDRESS_BYTES = 194
 
@@ -678,43 +679,50 @@ class ResidentHealthPublisher:
         self._io_lock = threading.Lock()
         self._pending: ResidentHealth | None = None
         self._drain_task: asyncio.Task[None] | None = None
-        self._last_error: BaseException | None = None
+        self._flush_requested = asyncio.Event()
+        self._next_write_at = 0.0
 
     def _write_sync(self, health: ResidentHealth) -> None:
         with self._io_lock:
             write_resident_health(self._home, health)
 
     def schedule(self, health: ResidentHealth) -> None:
-        """Schedule an off-loop atomic write without blocking the event loop."""
+        """Queue the latest snapshot without waiting for time or disk I/O."""
         self._pending = health
         if self._drain_task is None or self._drain_task.done():
             self._drain_task = asyncio.create_task(self._drain())
 
     async def _drain(self) -> None:
-        while self._pending is not None:
-            current = self._pending
-            self._pending = None
-            try:
-                await asyncio.to_thread(self._write_sync, current)
-                self._last_error = None
-            except BaseException as exc:  # noqa: BLE001 - capture write failure for flush/health
-                self._last_error = exc
+        loop = asyncio.get_running_loop()
+        try:
+            while self._pending is not None:
+                delay = self._next_write_at - loop.time()
+                if delay > 0:
+                    with contextlib.suppress(TimeoutError):
+                        await asyncio.wait_for(self._flush_requested.wait(), timeout=delay)
+                current = self._pending
+                if current is None:  # publish_now discarded queued live health
+                    break
+                self._pending = None
+                # Off-loop writes alone don't coalesce across awaits for other disk I/O.
+                # Limit diagnostic fsyncs while durable reconciliation makes progress.
+                self._next_write_at = loop.time() + _HEALTH_WRITE_INTERVAL_SECONDS
+                with contextlib.suppress(ResidentHealthError, OSError):
+                    await asyncio.to_thread(self._write_sync, current)
+        finally:
+            self._flush_requested.clear()
 
     async def publish_now(self, health: ResidentHealth) -> None:
-        """Publish ``health`` off-loop and wait until every earlier queued write completes."""
+        """Replace queued health and publish off-loop after any in-flight write."""
         self._pending = None
-        if self._drain_task is not None and not self._drain_task.done():
-            with contextlib.suppress(BaseException):
-                await asyncio.shield(self._drain_task)
-        self._pending = None
+        await self.flush()
         await asyncio.to_thread(self._write_sync, health)
-        self._last_error = None
 
     async def flush(self) -> None:
-        """Await any in-flight scheduled health write."""
+        """Publish pending health without waiting for the coalescing interval."""
         if self._drain_task is not None and not self._drain_task.done():
-            with contextlib.suppress(BaseException):
-                await asyncio.shield(self._drain_task)
+            self._flush_requested.set()
+            await asyncio.shield(self._drain_task)
 
 
 __all__ = [

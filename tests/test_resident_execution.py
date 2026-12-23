@@ -48,8 +48,12 @@ from zeta.relay.client import Join, RelayClient, exchange_enrollment
 from zeta.resident import (
     EXIT_OK,
     EXIT_STORAGE_OR_RUNTIME_ERROR,
+    ResidentHealth,
     ResidentSession,
     ResidentStartupError,
+)
+from zeta.resident import (
+    health as resident_health,
 )
 from zeta.resident._execution import terminal_reply_title
 from zeta.runtime._async_close import CloseOutcome
@@ -1445,6 +1449,7 @@ async def test_shutdown_after_started_defers_outcome_unknown_until_next_startup_
 @pytest.mark.asyncio
 async def test_relay_outage_513_backlog_utc_rollover_and_reconnect_drain(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     clock = _MutableClock(_DAY_1)
     home, _, session_id, project_id, relay_address = await _create_resident_fixture_async(
@@ -1572,9 +1577,24 @@ async def test_relay_outage_513_backlog_utc_rollover_and_reconnect_drain(
                 await lease.settle({"input_tokens": 5, "output_tokens": 5})
 
         resident.backend_owner._backend_builder = _make_backend_builder(day2_handler, [])
+        await resident.flush_health()
+        published: list[int] = []
+        write_health = resident_health.write_resident_health
+
+        def count_health(home: Path, health: ResidentHealth) -> Path:
+            path = write_health(home, health)
+            published.append(health.assignments["reconciling"])
+            return path
+
+        monkeypatch.setattr(resident_health, "write_resident_health", count_health)
         outage_active = False
         resident.wake_inbox()
         await await_or_fail(resident.wait_until_idle(), what="drained 512 intents and ran Day 2 prefix")
+        await resident.flush_health()
+        # The 250 ms interval and the final flush fit under this count even if
+        # the drain takes the full 10 s allowed by the existing hang guard.
+        assert 0 < len(published) < 64, "health writes must coalesce during the 512-intent drain"
+        assert published[-1] == 0
 
         h_after = resident.health()
         assert h_after.assignments["window_id"] == "2027-07-02"
