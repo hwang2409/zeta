@@ -43,7 +43,7 @@ from ._resident import (
     ResidentReplyReason,
     apply_admit_assignments,
     apply_finish_assignment,
-    apply_mark_relay_accepted,
+    apply_mark_replies_accepted,
     apply_mark_started,
     apply_stage_terminal_reply,
     project_publication_bytes,
@@ -1076,9 +1076,7 @@ class SessionTreeBudget:
 
     @contextmanager
     def _locked(
-        self,
-        *,
-        create: bool = False,
+        self, *, create: bool = False,
         after_writer: Callable[[], AbstractContextManager[Any]] | None = None,
     ):
         with (
@@ -1179,13 +1177,10 @@ class SessionTreeBudget:
                     pending = tuple(ledger.outbox)
 
         def transact() -> None:
-            result.append(
-                self._transact(
-                    capture,
-                    allow_capacity_refusal=allow_capacity_refusal,
-                    after_writer=around_transact,
-                )
+            committed = self._transact(
+                capture, allow_capacity_refusal=allow_capacity_refusal, after_writer=around_transact,
             )
+            result.append(committed)
 
         # Update the resident snapshot in commit order. Do not hold this lock
         # across conversation writes: dedupe arbitrates concurrent drainers.
@@ -1468,10 +1463,11 @@ class SessionTreeBudget:
         )
         return intent
 
-    async def mark_relay_accepted(self, assignment_id: str) -> None:
+    async def mark_replies_accepted(self, assignment_ids: Sequence[str]) -> None:
+        """Publish one atomic acceptance for replies already proven delivered."""
         await self._update(
-            lambda _, __, ledger: apply_mark_relay_accepted(
-                ledger, assignment_id, is_timestamp=_timestamp, error_factory=BudgetError,
+            lambda _, __, ledger: apply_mark_replies_accepted(
+                ledger, assignment_ids, is_timestamp=_timestamp, error_factory=BudgetError,
             ),
             BudgetUpdate,
         )

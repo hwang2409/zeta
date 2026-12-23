@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from datetime import date, timedelta
 from typing import TYPE_CHECKING, Any, Literal, get_args
@@ -769,30 +769,41 @@ def apply_stage_terminal_reply(
     return intent, ledger.snapshot()
 
 
-def apply_mark_relay_accepted(
-    ledger: Any, assignment_id: str, *, is_timestamp: Any, error_factory: Any,
+def apply_mark_replies_accepted(
+    ledger: Any, assignment_ids: Sequence[str], *, is_timestamp: Any, error_factory: Any,
 ) -> Any:
     _require_v3(ledger, error_factory)
-    if type(assignment_id) is not str or _UUID.fullmatch(assignment_id) is None:
+    if not all(type(aid) is str and _UUID.fullmatch(aid) for aid in assignment_ids):
         raise error_factory("invalid resident assignment id")
+    pending = set(assignment_ids)
+    updates = {}
+    now_ts = max(ledger._observed_at, ledger.windows[ledger.current].updated_at)
     for index, row in enumerate(ledger.reconciliation):
-        if row["assignment_id"] != assignment_id:
+        if row["assignment_id"] not in pending:
             continue
+        pending.remove(row["assignment_id"])
         if row["state"] == "relay_accepted":
-            return ledger.snapshot()
+            continue
         if row["state"] != "reply_intent":
             raise error_factory(f"cannot mark relay accepted from state {row['state']}")
-        now_ts = max(ledger._observed_at, ledger.windows[ledger.current].updated_at, row["reply_intent_at"])
-        updated = {**row, "state": "relay_accepted", "relay_accepted_at": now_ts}
+        updated = {
+            **row,
+            "state": "relay_accepted",
+            "relay_accepted_at": max(now_ts, row["reply_intent_at"]),
+        }
         try:
             validate_reconciliation_record(updated, ledger.current, is_timestamp)
         except ValueError as exc:
             raise error_factory(str(exc)) from None
-        ledger.reconciliation[index] = updated
+        updates[index] = updated
+    if pending:
+        raise error_factory("resident reconciliation record not found")
+    if updates:
+        for index, row in updates.items():
+            ledger.reconciliation[index] = row
         ledger.dirty = True
         ledger.tick(ledger.current)
-        return ledger.snapshot()
-    raise error_factory("resident reconciliation record not found")
+    return ledger.snapshot()
 
 
 def apply_finish_assignment(ledger: Any, assignment_id: str, *, error_factory: Any) -> Any:
