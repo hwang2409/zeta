@@ -63,6 +63,7 @@ class SentDelivery:
             # durable intent is written while the lock is held, so a crash
             # between the intent and the publish still recovers to one delivery.
             with inbox._directories(target, create=True) as dirs:
+                inbox._check_inbox_reservation(message_id)
                 if durable:
                     # A broken sender ledger saves no intent, so there is nothing
                     # to retry; drop the durable promise and let a failed publish

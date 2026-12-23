@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from contextlib import ExitStack, contextmanager, nullcontext
-from dataclasses import asdict, dataclass
+from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
+from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Protocol
 
 from ..storage_format import offline_home, verify
 from . import store as s
@@ -56,10 +56,34 @@ class Admission:
     authority: str
     policy_revision: int
     effect: dict | None
+    issuer_key_id: str
+    duplicate: bool = field(default=False, compare=False)
 
     @property
     def trust(self) -> str:
         return "trusted_assignment" if self.result == "permit" else "information"
+
+
+@dataclass(frozen=True, slots=True)
+class AuthorityRequest:
+    """Exact signed bytes and the target/facts resolved by a trusted adapter."""
+
+    policy: AuthorityPolicy
+    capability: str
+    target: AuthorityTarget
+    facts: AdmissionFacts
+    envelope: object
+    payload: bytes
+
+
+class AdmissionEffect(Protocol):
+    kind: str
+
+    def effect_id(self, receipt_id: str) -> str: ...
+
+    def prepare(self, admission: Admission) -> AbstractContextManager[Callable[[], None]]:
+        """Hold the effect-owner lock; validate before returning the durable write."""
+        ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -134,7 +158,7 @@ def _result(state: dict, row: dict) -> Admission:
     receipt = _receipt(state, row)
     return Admission(**{field: receipt[field] for field in (
         "result", "reason", "receipt_id", "principal", "authority", "policy_revision",
-    )}, effect=row["effect"])
+    )}, effect=row["effect"], issuer_key_id=row["issuer_key_id"])
 
 
 def _lookup(state: dict, issuer: str, operation: str) -> dict | None:
@@ -603,12 +627,18 @@ class AuthorityPolicy:
                     if row["state"] == "accepted":
                         session.resume_accepted(store.manager, row)
 
-    def admit(self, envelope, payload: bytes, target: AuthorityTarget, facts: AdmissionFacts) -> Admission:
+    def admit(self, envelope, payload: bytes, target: AuthorityTarget, facts: AdmissionFacts,
+              *, capability: str | None = None, effect: AdmissionEffect | None = None,
+              execution_recheck: bool = False) -> Admission:
         from . import session
 
         signed = w.signed("envelope", envelope)
         env = signed["tbs"]
         cap = env["capability"]
+        w.require(capability is None or capability == cap, "capability_mismatch")
+        if effect is not None:
+            w.require((cap, effect.kind) in {("work.request", "inbox"), ("attention.reply", "attention")},
+                      "capability_mismatch")
         w.require(type(payload) is bytes and w.sha(payload) == env["payload_digest"], "payload_mismatch")
         w.require(asdict(target) == env["target"], "target_mismatch")
         self._verify_payload(cap, payload, facts)
@@ -622,6 +652,14 @@ class AuthorityPolicy:
             if row is not None:
                 w.require(all(row[key] == value for key, value in binding.items() if value is not None), "operation_conflict")
             policy = self._active(state)
+            if execution_recheck:
+                w.require(row is not None and row["effect"] == {"kind": "admission", "id": row["receipt_id"]},
+                          "operation_conflict")
+                w.require((env["policy_id"], env["policy_revision"]) == (policy["policy_id"], policy["revision"]), "policy_mismatch")
+                self._verify_envelope(state, signed, facts, now, historical=False)
+                w.valid_at(w.interval(policy["issued_at"], policy["expires_at"]), now)
+                w.require(_decision(env, policy, facts)[0] == "permit", "policy_denied")
+                return replace(_result(state, row), duplicate=True)
             validation_time = w.timestamp(row["claimed_at"]) if row is not None else now
             self._verify_envelope(state, signed, facts, validation_time, historical=row is not None)
             if row is not None:
@@ -629,7 +667,9 @@ class AuthorityPolicy:
                     w.require(not facts.denied, "policy_denied")
                 if cap == "session.create":
                     return session.retry(self, store, state, row, env, payload, facts.session, now)
-                return _result(state, row)
+                if row["state"] == "denied":
+                    return replace(_result(state, row), duplicate=True)
+                return self._finish_admission(store, state, row, effect, duplicate=True)
             w.require((env["policy_id"], env["policy_revision"]) == (policy["policy_id"], policy["revision"]), "policy_mismatch")
             w.valid_at(w.interval(policy["issued_at"], policy["expires_at"]), now)
             self._remote_root(s.active_root(state, "recovery_root"), now)
@@ -648,8 +688,34 @@ class AuthorityPolicy:
                     elif (snapshot.total.used.tokens >= min(snapshot.total.limits.tokens, policy["budgets"]["max_tree_observed_tokens"])
                           or snapshot.utc_day.used.tokens >= min(snapshot.utc_day.limits.tokens, policy["budgets"]["max_daily_observed_tokens"])):
                         decision = "deny", "budget_exhausted"
-                # PR 1 admits but does not publish attention/inbox or execute tools.
-                effect = {"kind": "admission", "id": s.operation_key(env)} if decision[0] == "permit" else None
-                row = _claim(state, env, binding, now, decision, effect=effect)
+                if (cap == "attention.reply" and decision[0] == "permit"
+                        and (env["principal"], env["authority"]) not in {
+                            ("front_door", "operator_originated"), ("operator", "operator"),
+                        }):
+                    decision = "deny", "policy_denied"
+                reservation = ({"kind": "admission", "id": s.operation_key(env)}
+                               if decision[0] == "permit" and effect is None else None)
+                row = _claim(state, env, binding, now, decision, effect=reservation)
+                if effect is None or decision[0] != "permit":
+                    store.commit(state, w.ts(now))
+                    return _result(state, row)
+                return self._finish_admission(store, state, row, effect, duplicate=False)
+
+    def _finish_admission(self, store, state, row, owner, *, duplicate):
+        admission = replace(_result(state, row), duplicate=duplicate)
+        if owner is None:
+            w.require(row["effect"] == {"kind": "admission", "id": row["receipt_id"]}, "operation_conflict")
+            return admission
+        reservation = {"kind": owner.kind, "id": owner.effect_id(row["receipt_id"])}
+        if row["state"] == "accepted":
+            w.require(row["effect"] == reservation, "operation_conflict")
+        with owner.prepare(admission) as finalize:
+            if row["state"] == "pending":
+                if not duplicate:
+                    store.commit(state, row["claimed_at"])
+                now = self._now()
+                w.require(now < w.timestamp(row["attempt_deadline"]), "claim_expired")
+                _terminalize(state, row, now, reservation)
                 store.commit(state, w.ts(now))
-                return _result(state, row)
+            finalize()
+        return replace(admission, effect=reservation)

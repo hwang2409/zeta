@@ -8,6 +8,7 @@ import os
 import stat
 import threading
 from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import timedelta
 from pathlib import Path
 
@@ -208,6 +209,60 @@ class Transaction:
         w.require(len(raw) <= _MAX_BYTES, "authority_capacity")
         with self._mesh(True) as dfd:
             atomic_publish_file(dfd, "authority.json", raw)
+
+
+@dataclass(frozen=True, slots=True)
+class InboxReceipt:
+    receipt_id: str
+    issuer_key_id: str
+    principal: str
+    authority: str
+    policy_revision: int
+    payload_digest: str
+
+    def provenance(self) -> dict:
+        return {
+            "mesh_receipt_id": self.receipt_id,
+            "mesh_issuer_key_id": self.issuer_key_id,
+            "mesh_principal": self.principal,
+            "mesh_authority": self.authority,
+            "mesh_policy_revision": self.policy_revision,
+        }
+
+
+def inbox_receipts(home_fd: int) -> dict[str, InboxReceipt]:
+    # Atomic replacements permit a read-only snapshot under the inbox owner lock.
+    # Taking authority here would reverse the authority -> effect lock order.
+    state = Transaction(home_fd).read()
+    if state is None:
+        return {}
+    receipts = {receipt["receipt_id"]: receipt for receipt in state["receipts"]}
+    result = {}
+    for row in state["replay"]:
+        effect = row["effect"]
+        if effect is None or effect["kind"] != "inbox":
+            continue
+        mid, rid = effect["id"], row["receipt_id"]
+        w.require(mid not in result and mid == inbox_effect_id(rid), "invalid_store")
+        receipt = receipts[rid]
+        result[mid] = InboxReceipt(rid, row["issuer_key_id"], receipt["principal"],
+                                   receipt["authority"], row["policy_revision"], row["payload_digest"])
+    return result
+
+
+def attention_reserved(home: Path, item_id: str) -> bool:
+    directory = private_dir(home, create=False)
+    if isinstance(directory, Absent):
+        return False
+    with directory:
+        state = Transaction(directory.fd).read()
+    return state is not None and any(
+        row["effect"] == {"kind": "attention", "id": item_id} for row in state["replay"]
+    )
+
+
+def inbox_effect_id(receipt_id: str) -> str:
+    return w.sha(b"zeta.mesh.inbox-effect.v1\0" + receipt_id.encode())[7:39]
 
 
 def active_root(state: dict, role: str) -> dict:

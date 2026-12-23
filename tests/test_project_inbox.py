@@ -96,11 +96,10 @@ def _projects(tmp_path: Path):
     return home, registry, project_a, project_b
 
 
-def test_exact_delegation_scopes_sender_and_kind(tmp_path: Path) -> None:
+def test_legacy_delegation_file_no_longer_grants_authority(tmp_path: Path) -> None:
     home, registry, project_a, project_b = _projects(tmp_path)
     (home / "storage-format.json").write_text('{"writer_epoch":7}\n')
     inbox = ProjectInbox(registry, sessions_root=home / "sessions")
-    inbox.set_delegation(project_b.project_id, project_a.project_id, "question", enabled=True)
     question_id = inbox.send(
         from_project=project_a.project_id,
         from_session="a" * 32,
@@ -117,7 +116,10 @@ def test_exact_delegation_scopes_sender_and_kind(tmp_path: Path) -> None:
         title="bug",
         body="body",
     )
-    assert inbox.claim(project_b.project_id, question_id, "b" * 32)["authority"] == "trusted_assignment"
+    (registry.root / project_b.project_id / "inbox" / "delegations.json").write_text(json.dumps({
+        "schema_version": 1, "delegations": [{"from_project": project_a.project_id, "kind": "question"}],
+    }))
+    assert inbox.claim(project_b.project_id, question_id, "b" * 32)["authority"] == "information"
     assert inbox.claim(project_b.project_id, bug_id, "b" * 32)["authority"] == "information"
 
 
@@ -355,7 +357,7 @@ def test_send_retry_delivers_after_spilled_body_write_failed_midway(
     assert inbox.list(project_b.project_id)["new"][0]["body"] == body
 
 
-def test_corrupt_delegations_file_is_an_inbox_error(tmp_path: Path) -> None:
+def test_corrupt_legacy_delegations_file_does_not_affect_inbox(tmp_path: Path) -> None:
     home, registry, project_a, project_b = _projects(tmp_path)
     inbox = ProjectInbox(registry, sessions_root=home / "sessions")
     inbox.send(
@@ -368,8 +370,7 @@ def test_corrupt_delegations_file_is_an_inbox_error(tmp_path: Path) -> None:
     )
     (registry.root / project_b.project_id / "inbox" / "delegations.json").write_text("{not json")
 
-    with pytest.raises(InboxError, match="invalid inbox delegations"):
-        inbox.list(project_b.project_id)
+    assert inbox.list(project_b.project_id)["new"][0]["authority"] == "information"
 
 
 def test_resend_below_delegation_epoch_is_idempotent(tmp_path: Path) -> None:

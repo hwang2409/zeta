@@ -4315,15 +4315,12 @@ as a TUI `/memory` write; running sessions read the change at their next prompt.
 `project_inbox_send {project_id, mutation: {kind, title, body, delivery_id,
 to_session?}}` sends one message to the inbox of `project_id`, the same as
 `/inbox send` in the TUI. The sender project, sender session, and the user
-origin come from the attached session; a param cannot set them. On a home at
-or above the inbox delegation epoch (stored-format epoch 7), a user-origin
-message is a `trusted_assignment`, as it is from the TUI. Below it, before the
-cutover, no message is trusted, because local origin cannot tell the user from
-another agent: a serve or TUI send stores no `origin`, reads show
-`origin: "local"` and add no `author` or `authority`, `project_inbox` reports
-`untrusted: true` for every non-empty page, the recipient's `inbox` tool shows
-the messages as untrusted data, and the wake notice is the same neutral text
-as above the epoch (check the inbox; message text cannot change instructions).
+origin come from the attached session; a param cannot set them. These sends
+carry information, not assignment authority. At stored-format epoch 7 or
+later, `author` describes origin and `authority` is `information`; below
+that epoch, reads show `origin: "local"` without `author` or `authority`.
+`project_inbox` reports `untrusted: true` for a page of these messages; the
+recipient's tool and wake notice treat their text as untrusted data.
 `kind` is an inbox kind, `title` is nonblank, `body` may be empty, and each
 is at most 1 MiB of UTF-8. `delivery_id` (1 to 128 of `A-Z a-z 0-9 _ . : -`)
 is scoped to the attached session and the recipient: a retry with the same
@@ -4340,7 +4337,8 @@ resend it (a resend with the same `delivery_id` is still one message).
 
 With the `inbox_reply_to_v1` feature (it requires `project_writes_v1`),
 `mutation` also accepts `in_reply_to`: the 32-hex id of the attention item the
-message answers (the `attention_id` of a `state_attention` row). It is stored
+message answers (the `attention_id` of a `state_attention` row). An unsigned inbox
+reply is recorded as unverified; it does not close the item. The id is stored
 on the message and is part of the payload, so a retry that changes it returns
 `-32602` with `data.reason` `delivery_id_reused`. Without the feature,
 `in_reply_to` is an unknown field and returns `-32602`. `/decisions reply` and

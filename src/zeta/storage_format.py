@@ -324,7 +324,7 @@ ACCEPTED_KEY_SETS: Final[dict[str, frozenset[str]]] = {
     'tool_result_resource_contents': frozenset({'blob', 'mimeType', 'text', 'uri'}),
     'tool_result_annotations': frozenset({'audience', 'lastModified', 'priority'}),
     'attention_record': frozenset({'created_at', 'kind', 'decision', 'entry_id', 'entry_seq', 'fork_session_id', 'id', 'lane', 'options', 'project_id', 'recommendation', 'resolved_at', 'resolved_by', 'session_id', 'status', 'title', 'unverified_replies', 'why'}),
-    'attention_resolved_by': frozenset({'from_project', 'from_session', 'message_id'}),
+    'attention_resolved_by': frozenset({'from_project', 'from_session', 'message_id', 'mesh_receipt_id', 'mesh_principal', 'mesh_authority', 'mesh_issuer_key_id', 'mesh_policy_revision'}),
     'attention_unverified_reply': frozenset({'from_project', 'from_session', 'message_id', 'received_at', 'via'}),
     'attention_fork_meta': frozenset({'attention_id', 'forked_at_entry', 'forked_from_session'}),
     "transcript_recovery.evidence": frozenset(

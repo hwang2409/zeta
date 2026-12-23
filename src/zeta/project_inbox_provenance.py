@@ -5,6 +5,8 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+from .authority import wire as w
+from .authority.store import InboxReceipt
 from .core.session import read_session_metadata
 from .core.session_files import SessionError
 from .project_registry import ProjectRegistry
@@ -20,18 +22,17 @@ def delegation_enabled(registry: ProjectRegistry) -> bool:
 def is_trusted(record: dict[str, Any]) -> bool:
     """The one trust rule for every inbox surface: only provenance grants work.
 
-    Below the delegation epoch no record carries an authority, so every message
-    is information there: local origin cannot tell a user from another agent.
+    Local origin describes authorship, never permission to assign work.
     """
     return record.get("authority") == "trusted_assignment"
 
 
 def decorate(
-    registry: ProjectRegistry,
     project_id: str,
     record: dict[str, Any],
-    delegations: set[tuple[str, str]],
     sessions_root: Path,
+    receipts: dict[str, InboxReceipt],
+    *, show_origin: bool,
 ) -> dict[str, Any]:
     if record.get("origin") == "relay":
         enabled = False
@@ -48,17 +49,23 @@ def decorate(
                     and metadata.relay_authority == "trusted_assignment"
                 )
         return dict(record, author="agent", authority="trusted_assignment" if enabled else "information")
-    if not delegation_enabled(registry):
+    if not show_origin:
         return dict(record)
     author = "user" if record.get("origin") == "user" else "agent"
-    sender = record.get("from")
-    source = sender.get("project") if isinstance(sender, dict) else None
-    delegated = author == "agent" and isinstance(source, str) and (
-        source, record.get("kind")
-    ) in delegations
-    result = dict(record)
-    result["author"] = author
-    result["authority"] = (
-        "trusted_assignment" if author == "user" or delegated else "information"
-    )
+    result = dict(record, author=author, authority="information")
+    receipt = receipts.get(record["id"])
+    if receipt is not None and matches_receipt(record, receipt):
+        author = "user" if receipt.authority in {"operator", "operator_originated"} else "agent"
+        result.update(author=author, authority="trusted_assignment", **receipt.provenance())
     return result
+
+
+def inbox_payload(record: dict[str, Any]) -> bytes:
+    """Signed fields only: owner-generated ids, times and lifecycle are not wire inputs."""
+    return w.canonical({key: record[key] for key in (
+        "from", "to_project", "to_session", "kind", "title", "body", "in_reply_to",
+    )})
+
+
+def matches_receipt(record: dict[str, Any], receipt: InboxReceipt) -> bool:
+    return w.sha(inbox_payload(record)) == receipt.payload_digest
