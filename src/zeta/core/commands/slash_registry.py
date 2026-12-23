@@ -342,8 +342,9 @@ async def _await_worker(
 class SlashCommandRegistry:
     """Map registered command names to their handlers for one surface."""
 
-    def __init__(self, surface: SlashSurface = SlashSurface.TUI) -> None:
+    def __init__(self, surface: SlashSurface = SlashSurface.TUI, *, hidden_builtins: frozenset[str] = frozenset()) -> None:
         self.surface = surface
+        self._hidden_builtins = hidden_builtins
         self._commands: dict[str, SlashCommand] = {}
         self._custom_commands: dict[str, CustomCommand] = {}
         self._skills: dict[str, SkillMeta] = {}
@@ -356,7 +357,7 @@ class SlashCommandRegistry:
     def register(self, command: SlashCommand) -> None:
         if not is_slash_safe_name(command.name):
             raise ValueError("slash command name must be one nonempty word")
-        if command.name in self._commands:
+        if command.name in self._commands or command.name in self._hidden_builtins:
             raise ValueError(f"slash command already registered: {command.name}")
         self._commands[command.name] = command
 
@@ -435,7 +436,7 @@ class SlashCommandRegistry:
     def register_custom(self, command: CustomCommand) -> None:
         """Register a custom command unless a built-in owns its name."""
 
-        if command.name in self._commands:
+        if command.name in self._commands or command.name in self._hidden_builtins:
             notice = (
                 f"ignored custom command {command.path}: "
                 f"shadows built-in /{command.name}"
@@ -459,7 +460,7 @@ class SlashCommandRegistry:
         self, catalog: SkillCatalog, _agents: object
     ) -> LiveSkillProjection:
         return prepare_slash_projection(
-            catalog, self._commands, self._custom_commands
+            catalog, self._commands.keys() | self._hidden_builtins, self._custom_commands
         )
 
     def commit_live_config(self, prepared: object) -> None:
@@ -503,7 +504,7 @@ class SlashCommandRegistry:
         if not parts:
             return None
         name = parts[0]
-        if not is_slash_safe_name(name):
+        if not is_slash_safe_name(name) or name in self._hidden_builtins:
             return None
         args = parts[1] if len(parts) == 2 else ""
         label = " ".join((f"/{name}", *args.split(maxsplit=1)[:1]))

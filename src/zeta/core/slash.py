@@ -1075,7 +1075,7 @@ def create_slash_registry(
     """Register shared builtins before custom commands and skills."""
 
     effective_home = zeta_home or os.environ.get("ZETA_HOME")
-    registry = SlashCommandRegistry(surface)
+    registry = SlashCommandRegistry(surface, hidden_builtins=frozenset() if mesh_enabled else frozenset({"mesh"}))
     private_project_root = (
         Path(project_dir).expanduser().resolve()
         if project_dir is not None
@@ -1093,7 +1093,7 @@ def create_slash_registry(
 
 def home_slash_registry(home: Path) -> SlashCommandRegistry:
     """Register built-in and home commands only, with no active project."""
-    registry = SlashCommandRegistry(SlashSurface.SERVE)
+    registry = SlashCommandRegistry(SlashSurface.SERVE, hidden_builtins=frozenset({"mesh"}))
     _register_builtins(registry, home, home, None, None, False, False)
     _register_custom_commands(registry, home, None)
     return registry

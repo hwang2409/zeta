@@ -621,8 +621,7 @@ async def list_commands(
         for entry in _entries_from_registry(
             registry, include_unavailable=include_unavailable
         )
-        if (repair_available or entry.name != "repair-transcript")
-        and (mesh_enabled or entry.name != "mesh")
+        if repair_available or entry.name != "repair-transcript"
     ]
     return {
         "commands": [entry.to_dict() for entry in entries],
@@ -692,8 +691,6 @@ async def run_command(
     if not parts or not parts[0]:
         raise ProtocolError(ErrorDescriptor.INVALID_PARAMS, "text must name a command")
     name = parts[0]
-    if name == "mesh" and not mesh_enabled:
-        return {"kind": SlashResultKindDescriptor.UNKNOWN, "name": name}
     tail = parts[1] if len(parts) == 2 else ""
     if registry is None:
         registry = await registry_for_request(runtime, mesh_enabled=mesh_enabled)
