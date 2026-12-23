@@ -15,9 +15,9 @@ from zeta.server.server import ZetaServer
 from zeta.storage_format import FEATURE_EPOCHS, WRITER_EPOCH, StorageFeature, advance
 from zeta.tui.app import create_app
 
-# the newest stored features: an older home keeps them off
-_NEWEST = sorted(feature for feature, epoch in FEATURE_EPOCHS.items() if epoch == WRITER_EPOCH)
-_OLDER = WRITER_EPOCH - 1
+# verified attention stays gated at 23 even though the combined writer is 24
+_VERIFIED_EPOCH = FEATURE_EPOCHS[StorageFeature.VERIFIED_ATTENTION_REPLY]
+_OLDER = _VERIFIED_EPOCH - 1
 _COMMAND = f"zeta storage-format advance --expected-epoch {_OLDER} --target-epoch {WRITER_EPOCH}"
 # the newest home without the serve-gated features named below
 _SERVE_OLDER = FEATURE_EPOCHS[StorageFeature.TOOL_TIMING] - 1
@@ -75,7 +75,7 @@ def _render_startup(app: object) -> str:
     return Text.from_ansi(output.getvalue()).plain
 
 
-@pytest.mark.parametrize("epoch", [_OLDER, WRITER_EPOCH])
+@pytest.mark.parametrize("epoch", [_OLDER, _VERIFIED_EPOCH, WRITER_EPOCH])
 def test_tui_startup_shows_the_storage_upgrade_on_an_older_home(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, epoch: int,
 ) -> None:
@@ -88,10 +88,9 @@ def test_tui_startup_shows_the_storage_upgrade_on_an_older_home(
         shown = _render_startup(app)
     finally:
         asyncio.run(app.close())
-    if epoch == WRITER_EPOCH:
+    if epoch >= _VERIFIED_EPOCH:
         assert "storage-format advance" not in shown
         return
     assert _COMMAND in shown, "the TUI must show the advance command for an older home"
     assert f"storage epoch {_OLDER}" in shown
-    for feature in _NEWEST:
-        assert feature.value in shown
+    assert StorageFeature.VERIFIED_ATTENTION_REPLY.value in shown

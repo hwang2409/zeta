@@ -191,8 +191,8 @@ async def test_main_epoch_16_advances_all_final_shapes_to_17(tmp_path):
     predecessor, port = 16, 17
     # main's tool timing took port + 1; the telemetry port (port + 2) owns SESSION_INCARNATION only;
     # Attention replies took port + 3; the serve train shares port + 4.
-    # Mesh authority remains at 22; verified attention uses development epoch 23.
-    assert storage_format.writer_epoch() == 23
+    # The combined registry uses development writer epoch 24 without moving feature gates.
+    assert storage_format.writer_epoch() == 24
     feature = storage_format.StorageFeature
     shipped = {
         feature.SESSION_TREE_BUDGET,
