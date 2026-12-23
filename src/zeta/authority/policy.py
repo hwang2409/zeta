@@ -102,7 +102,7 @@ def _matches(row: dict, target: dict, facts: AdmissionFacts) -> bool:
         return values == ["*"] or value in values
 
     return (selector(row["projects"], target["project_id"]) and selector(row["machines"], target["device_id"])
-            and set(row["conditions"]) <= facts.merge_facts)
+            and all(condition in facts.merge_facts for condition in row["conditions"]))
 
 
 def _decision(envelope: dict, policy: dict, facts: AdmissionFacts) -> tuple[str, str]:
