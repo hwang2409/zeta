@@ -45,7 +45,7 @@ async def test_serve_hello_names_the_storage_upgrade_on_an_older_home(tmp_path: 
     assert upgrade == {
         "home_epoch": _SERVE_OLDER,
         "target_epoch": WRITER_EPOCH,
-        "unavailable_features": ["tool_timing_v1"],
+        "unavailable_features": ["idempotent_child_run_spawn_v1", "tool_timing_v1"],
         "command": _SERVE_COMMAND,
     }, "an older home must tell the client what is off and how to advance it"
     assert "tool_timing_v1" not in older["capabilities"]["features"]
