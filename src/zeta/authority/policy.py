@@ -71,6 +71,8 @@ class AuthorityProjection:
     recovery_key_id: str | None = None
     policy_revision: int | None = None
     active_certificates: int = 0
+    parent_signing: str | None = None
+    effect_mismatch: dict | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -182,13 +184,11 @@ class AuthorityPolicy:
     home: Path
 
     def __init__(self, home: Path, *, sessions: SessionManager | None = None,
-                 clock: Callable[[], datetime] = _utc_now, windows: AuthorityWindows | None = None,
-                 front_door: bool = False):
+                 clock: Callable[[], datetime] = _utc_now, windows: AuthorityWindows | None = None):
         self.home = home.absolute()
         self._sessions = sessions
         self._clock = clock
         self._windows = windows or AuthorityWindows()
-        self._front_door = front_door
         self._authorization = None
         self._startup_proved = False  # protected by the authority lock
         if sessions is not None:
@@ -408,8 +408,8 @@ class AuthorityPolicy:
             store.commit(state, stamp)
             return _result(state, row)
 
-    def _project(self, state: dict | None, now: datetime) -> AuthorityProjection:
-        signing = "not_configured" if self._front_door else "not_applicable"
+    def _project(self, state: dict | None, now: datetime, *,
+                 signer_key: str | None = None, signing: str = "not_applicable") -> AuthorityProjection:
         if state is None:
             return AuthorityProjection("setup_required", signing)
         operator, recovery = (s.active_root(state, role) for role in ("operator_root", "recovery_root"))
@@ -423,8 +423,9 @@ class AuthorityPolicy:
             tbs = state["active_policy"]["tbs"]
             w.valid_at(w.interval(tbs["issued_at"], tbs["expires_at"]), now)
         except w.AuthorityRefusal:
-            return AuthorityProjection("invalid", signing, **tips)
+            return AuthorityProjection("invalid", "unhealthy" if signing == "ready" else signing, **tips)
         count = 0
+        signer_found = False
         for row in state["certificates"]:
             if row["status"] == "active":
                 try:
@@ -432,9 +433,21 @@ class AuthorityPolicy:
                 except w.AuthorityRefusal:
                     continue
                 count += 1
+                cert = row["tbs"]
+                signer_found |= (cert["kind"] == "front_door" and cert["subject_key_id"] == signer_key
+                                 and now < w.timestamp(cert["not_after"]))
+        if signing == "ready" and not signer_found:
+            signing = "unhealthy"
         return AuthorityProjection("ready" if count else "setup_required", signing, **tips, active_certificates=count)
 
     def inspect(self) -> AuthorityProjection:
+        return self._inspect()
+
+    def _inspect(self, signer_key: str | None = None, signing: str = "not_applicable") -> AuthorityProjection:
+        if signing == "ready":
+            not_ready = "unhealthy"
+        else:
+            not_ready = signing
         try:
             epoch = verify(self.home).writer_epoch
             with s.locked(self.home, epoch) as store:
@@ -442,12 +455,58 @@ class AuthorityPolicy:
                                                 observed_storage_epoch=epoch)
                 state, now = store.read(), self._now()
                 if state is not None:
-                    self._reconcile_expired(store, state, now, offline=True)
-                return self._project(state, now)
+                    try:
+                        self._reconcile_expired(store, state, now, offline=True)
+                    except w.AuthorityRefusal as exc:
+                        if exc.code != "invalid_session_reservation":
+                            raise
+                        return AuthorityProjection("invalid", not_ready, effect_mismatch=s.mismatch_body(store.fd))
+                return self._project(state, now, signer_key=signer_key,
+                                     signing=not_ready if state is None else signing)
         except w.AuthorityRefusal as exc:
             if exc.code in {"invalid_store", "invalid_session_reservation"}:
-                return AuthorityProjection("invalid", "not_applicable")
+                return AuthorityProjection("invalid", not_ready)
             raise
+
+    def _prepare_attestation(self, issuer: str | None, signing: str, source: tuple[str, str], capability: str,
+                             target: AuthorityTarget, operation_id: str, payload_digest: str):
+        """Prove current public authority and bind one exact unsigned envelope."""
+        w.enum(capability, w.CAPABILITIES - w.ROOT_ONLY)
+        target_row = asdict(target)
+        w.target(target_row, capability)
+        w.oid(operation_id)
+        w.digest(payload_digest)
+        authority = "agent_delegated" if source[0] == "front_door_agent" else "operator_originated"
+        with self._transaction() as store:
+            state, now = self._existing(store), self._now()
+            self._reconcile_expired(store, state, now)
+            policy = self._active(state)
+            w.require(issuer is not None, f"signer_{signing}")
+            w.require(self._project(state, now).receiving == "ready", "receiving_not_ready")
+            for cert in state["certificates"]:
+                tbs = cert["tbs"]
+                if (cert["status"] != "active" or tbs["kind"] != "front_door"
+                        or tbs["subject_key_id"] != issuer):
+                    continue
+                lower, upper = s.root_bounds(tbs)
+                start = max(now, lower)
+                stop = min(start + self._windows.envelope, upper)
+                if now >= stop or stop <= start:
+                    continue
+                env = {"version": 1, "operation_id": operation_id, "issued_at": w.ts(start),
+                       "expires_at": w.ts(stop), "issuer_key_id": issuer,
+                       "certificate_id": cert["certificate_id"], "principal": "front_door",
+                       "authority": authority, "source": {"class": source[0], "event_id": source[1]},
+                       "capability": capability, "target": target_row, "policy_id": policy["policy_id"],
+                       "policy_revision": policy["revision"], "payload_digest": payload_digest}
+                w.envelope_tbs(env)
+                try:
+                    self._check_certificate_envelope(state, env, cert, AdmissionFacts(
+                        authenticated_delivery=source), now)
+                except w.AuthorityRefusal:
+                    continue
+                return env, tbs["subject_public_key"]
+            raise w.AuthorityRefusal("no_applicable_certificate")
 
     def _verify_envelope(self, state: dict, signed: dict, facts: AdmissionFacts,
                          now: datetime, *, historical: bool) -> None:
@@ -468,6 +527,13 @@ class AuthorityPolicy:
         cert = next((row for row in state["certificates"] if row["certificate_id"] == env["certificate_id"]), None)
         w.require(cert is not None, "untrusted_issuer")
         w.require(historical or cert["status"] == "active", "certificate_revoked")
+        self._check_certificate_envelope(state, env, cert, facts, now)
+        w.verify("envelope", signed, cert["tbs"]["subject_public_key"])
+
+    def _check_certificate_envelope(self, state, env, cert, facts, now):
+        issuer, source = env["issuer_key_id"], env["source"]
+        principal, authority = env["principal"], env["authority"]
+        interval = w.interval(env["issued_at"], env["expires_at"])
         tbs = cert["tbs"]
         w.require((principal, issuer) == (tbs["principal"], tbs["subject_key_id"])
                   and authority in tbs["authority_ceiling"] and source["class"] in tbs["source_ceiling"]
@@ -486,7 +552,6 @@ class AuthorityPolicy:
         w.within(interval, bounds)
         root = next(row for row in state["roots"] if row["key_id"] == tbs["issuer_root_key_id"])
         self._remote_root(root, now)
-        w.verify("envelope", signed, tbs["subject_public_key"])
 
     @staticmethod
     def _verify_payload(capability: str, payload: bytes, facts: AdmissionFacts) -> None:

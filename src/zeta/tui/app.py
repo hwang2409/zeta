@@ -20,6 +20,7 @@ from rich.console import Console, RenderableType
 from rich.padding import Padding
 from rich.text import Text
 
+from ..authority.signer import AuthoritySigner
 from ..config.settings import (
     DEFAULT_VOICE_ENGINE,
     DEFAULT_VOICE_MODEL,
@@ -221,6 +222,7 @@ class TUIApp(
         telemetry: Telemetry | None = None,
         otel_endpoint: str | None = None,
         codex_proxy_configured: bool = False,
+        authority_signer: AuthoritySigner | None = None,
         voice_engine: str = DEFAULT_VOICE_ENGINE,
         voice_model: str = DEFAULT_VOICE_MODEL,
     ) -> None:
@@ -236,6 +238,7 @@ class TUIApp(
         self.telemetry = telemetry or Telemetry.disabled()
         self._otel_endpoint = otel_endpoint
         self._codex_proxy_configured = codex_proxy_configured
+        self._authority_signer = authority_signer
         self._proxy_process_status = None
         self._status_values = None
         self._workspace_snapshot_cap = workspace_snapshot_cap

@@ -66,7 +66,18 @@ _WINDOW_SOURCE = {
     "source_kind": _enum("foreground", "background", "notification", "compaction", "memory"),
 }
 
+_MESH_SIGNING = _enum("ready", "not_configured", "unhealthy", "policy_required", "not_applicable")
+
 DEFS: dict[str, dict[str, object]] = {
+    "MeshAuthority": _object({
+        "receiving": _enum("ready", "setup_required", "policy_required", "invalid"),
+        "signing": _MESH_SIGNING, "parent_signing": _nullable(_MESH_SIGNING),
+        "state_revision": _nullable(INTEGER), "policy_revision": _nullable(INTEGER),
+        "operator_key_id": _nullable(STRING), "recovery_key_id": _nullable(STRING),
+        "active_certificates": INTEGER,
+        "effect_mismatch": _nullable(_ref("MeshEffectMismatch")),
+    }),
+    "MeshEffectMismatch": _object({"count": INTEGER, "digest": {"type": "string", "pattern": "^[0-9a-f]{64}$"}}),
     "DeliveryToolPolicySummary": {
         **_object({
             "tools": _enum("base", "restricted"),
@@ -322,6 +333,7 @@ _EVENT_FIELDS: dict[str, tuple[dict[str, object], dict[str, object]]] = {
     }),
     "notification_context_associated": ({"data": _ref("NotificationContextAssociation")}, {}),
     "notification_context_claimed": ({"data": _ref("NotificationContextClaim")}, {}),
+    "mesh_authority_effect_mismatch": ({"data": _ref("MeshEffectMismatch")}, {}),
     "delivery_tool_policy_changed": ({"data": _ref("DeliveryToolPolicySummary")}, {}),
     "session_tree_budget_window_changed": ({"data": _ref("SessionTreeBudgetWindowEvent")}, {}),
     "session_tree_budget_changed": ({"data": _object({
@@ -422,6 +434,7 @@ _SETUP_COMMON = {
     "recoveries_truncated": BOOLEAN, "retryable": {"const": False},
 }
 ERROR_DATA_FIELDS: dict[str, tuple[dict[str, object], dict[str, object]]] = {
+    "MESH_AUTHORITY_REFUSED": ({"reason": {"type": "string", "pattern": "^[a-z_]{1,64}$"}}, {}),
     "SETUP_REQUIRED": ({**_SETUP_COMMON, "reason": _enum(
         "provider_missing", "login_required", "account_default_missing", "account_unavailable",
         "account_registry_conflict", "account_registry_corrupt",

@@ -1,0 +1,107 @@
+"""Negotiated authority requests. There is no trust-import interface here."""
+
+from dataclasses import asdict
+
+from ....authority import AuthorityPolicy, AuthorityRefusal, AuthorityTarget
+from ....authority import wire as w
+from ....authority.signer import AuthoritySigner, inspect_authority
+from ....storage_format import StorageFormatError
+from ...resource_protocol import Access, ResourceMethod
+
+FEATURE = "mesh_authority_v1"
+
+
+def _policy(client) -> AuthorityPolicy:
+    signer = client.server.authority_signer
+    return signer.policy if signer is not None else AuthorityPolicy(client.server.home)
+
+
+def _inspect(client, session_id=None, parent_session_id=None) -> dict:
+    return asdict(inspect_authority(_policy(client), client.server.authority_signer, session_id, parent_session_id))
+
+
+async def _work(client, job):
+    from ...protocol import ErrorDescriptor, ProtocolError
+
+    try:
+        return await client.connections.run_blocking(job)
+    except AuthorityRefusal as exc:
+        raise ProtocolError(ErrorDescriptor.MESH_AUTHORITY_REFUSED, "mesh authority refused", {"reason": exc.code}) from None
+    except (OSError, StorageFormatError):
+        raise ProtocolError(ErrorDescriptor.MESH_AUTHORITY_REFUSED, "mesh authority refused", {"reason": "authority_unavailable"}) from None
+
+
+async def inspect(client, request_id, params, controller):
+    def job():
+        w.exact(params, "")
+        return _inspect(client)
+
+    return await _work(client, job)
+
+
+async def status(client, session: dict) -> dict:
+    return await _work(client, lambda: _inspect(client, session.get("session_id"), session.get("parent_session_id")))
+
+
+async def attest(client, request_id, params, controller):
+    signer: AuthoritySigner | None = client.server.authority_signer
+    session_id = controller.runtime.session_id
+    delivery = signer.current_delivery(client) if signer is not None and signer.session_id == session_id else None
+
+    def job():
+        w.exact(params, "capability target operation_id payload_digest")
+        target = AuthorityTarget(**w.exact(params["target"], "device_id project_id session_id attention_id"))
+        if signer is None:
+            raise AuthorityRefusal("signer_not_configured")
+        return signer.attest(delivery, params["capability"], target, params["operation_id"], params["payload_digest"])
+
+    return await _work(client, job)
+
+
+async def activate_policy(client, request_id, params, controller):
+    def job():
+        w.exact(params, "policy expected_state_revision")
+        expected = w.integer(params["expected_state_revision"], 1)
+        _policy(client).activate_policy(params["policy"], expected)
+        return _inspect(client)
+
+    return await _work(client, job)
+
+
+async def recover(client, request_id, params, controller):
+    def job():
+        w.exact(params, "recovery expected_state_revision")
+        expected = w.integer(params["expected_state_revision"], 1)
+        return asdict(_policy(client).recover(params["recovery"], expected))
+
+    return await _work(client, job)
+
+
+async def watch_mismatches(server):
+    """Relay the authority owner's existing deduplicated event, not its evidence."""
+    import asyncio
+
+    from ....authority.store import subscribe_mismatches
+    from ....storage_format import StorageFeature, feature_enabled
+    from ...protocol import EventDescriptor
+
+    if not feature_enabled(server.manager.observed_storage_epoch, StorageFeature.MESH_AUTHORITY):
+        return None
+    loop = asyncio.get_running_loop()
+
+    def publish(body):
+        for client in server.connections.clients():
+            server.connections.publish_connection(client, EventDescriptor.MESH_AUTHORITY_EFFECT_MISMATCH, None, data=body)
+
+    def receive(body):
+        loop.call_soon_threadsafe(publish, body)
+
+    return await asyncio.to_thread(subscribe_mismatches, server.home, receive)
+
+
+METHODS = (
+    ResourceMethod("mesh_inspect", Access.READ, inspect, since="1.1"),
+    ResourceMethod("mesh_attest", Access.CONTROLLER_WRITE, attest, since="1.1"),
+    ResourceMethod("mesh_activate_policy", Access.CONTROLLER_WRITE, activate_policy, since="1.1"),
+    ResourceMethod("mesh_recover", Access.CONTROLLER_WRITE, recover, since="1.1"),
+)

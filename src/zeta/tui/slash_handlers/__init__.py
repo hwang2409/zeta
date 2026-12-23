@@ -160,6 +160,19 @@ class SlashHandlerMixin(TelemetryPanelMixin):
     def slash_status(self) -> SlashStatus:
         return build_slash_status(self._status_snapshot())
 
+    def mesh_status_input(self):
+        from ...authority import AuthorityPolicy
+        from ...authority.signer import inspect_authority
+
+        home = self._zeta_home or env_home()
+        signer = self._authority_signer
+        policy = signer.policy if signer is not None else AuthorityPolicy(home)
+        if policy.home != home.absolute():
+            raise ValueError("authority signer must use the TUI home")
+        viewed = self._viewed_session_path().name
+        parent = self.loop.store.session_id
+        return lambda: inspect_authority(policy, signer, viewed, parent if viewed != parent else None)
+
     def _status_snapshot(self) -> SlashStatusSnapshot:
         pending = tuple(
             f"{request.key} ({request.label or request.tool_call.name})"
@@ -194,6 +207,7 @@ class SlashHandlerMixin(TelemetryPanelMixin):
             otel_live=freeze_live(telemetry),
             telemetry_home=self._zeta_home or env_home(),
             codex_proxy_configured=self._codex_proxy_configured,
+            mesh_status=self.mesh_status_input(),
         )
 
     def _otel_status(self) -> str:

@@ -11,6 +11,8 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Protocol
 
+from ..authority.policy import AuthorityProjection
+from ..authority.wire import AuthorityRefusal
 from ..mcp.prompt_commands import SlashPromptError
 from ..model_input import ModelInputEnvelope
 from ..protocol.types import (
@@ -37,6 +39,7 @@ from .commands.slash_registry import (
     SlashSurface,
     always,
     never,
+    run_slash_worker,
 )
 from .project_context import discover_project_root, project_instructions_command
 from .session_tree_budget import BudgetSnapshot
@@ -577,6 +580,7 @@ class SlashStatus:
     codex_proxy_configured: bool | None = None
     parent_status: bool = False
     session_tree_budget: BudgetSnapshot | None = None
+    mesh_authority: AuthorityProjection | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -588,15 +592,19 @@ class SlashStatusSnapshot:
     token_counter: Callable[[Message], int]
     status_projection: tuple[int, int, tuple[CompactionSummary, ...]] | None = None
     telemetry_home: Path | None = None
+    mesh_status: Callable[[], AuthorityProjection] | None = None
 
 
 def build_slash_status(snapshot: SlashStatusSnapshot) -> SlashStatus:
     """Finish the shared projection, including transcript-sized work."""
 
+    base = snapshot.base
+    if snapshot.mesh_status is not None:
+        base = replace(base, mesh_authority=_read_mesh_status(snapshot.mesh_status))
     if snapshot.status_projection is not None:
         marker_count, checkpoint_count, history = snapshot.status_projection
         return replace(
-            snapshot.base,
+            base,
             compaction_marker_count=marker_count,
             checkpoint_count=checkpoint_count,
             compaction_history=history,
@@ -605,7 +613,7 @@ def build_slash_status(snapshot: SlashStatusSnapshot) -> SlashStatus:
     rows = source.read() if isinstance(source, TranscriptRows) else source
     entries = copy.deepcopy(active_branch(rows))
     return replace(
-        snapshot.base,
+        base,
         compaction_marker_count=sum(entry.type == "compaction" for entry in entries),
         checkpoint_count=sum(entry.type == "checkpoint" for entry in entries),
         compaction_history=compaction_history(entries, snapshot.token_counter),
@@ -634,6 +642,8 @@ class SlashSession(Protocol):
 
     @property
     def slash_lock(self) -> SlashLock: ...
+
+    def mesh_status_input(self) -> Callable[[], AuthorityProjection] | None: ...
 
     def slash_status_input(self, args: str) -> tuple[bool, SlashStatusSnapshot]: ...
 
@@ -932,6 +942,7 @@ def _format_status(status: SlashStatus) -> str:
     proxy_label = "parent codex_proxy" if status.parent_status else "codex_proxy"
     proxy_text = "configured; absolute path, SHA-256, exact version, explicit account; restart required" if proxy else "not configured"
     lines = [
+        *(_mesh_lines(status.mesh_authority) if status.mesh_authority is not None else ()),
         *(() if proxy is None else (f"{proxy_label}: {proxy_text}",)),
         f"session_id: {status.session_id}",
         f"provider: {status.provider}",
@@ -1059,10 +1070,47 @@ def _delegate(method: str, *, strip: bool = False) -> SlashHandler:
     return handler
 
 
-def _prepare_status(
-    session: SlashSession, args: str
-) -> tuple[bool, SlashStatusSnapshot]:
-    return session.slash_status_input(args)
+def _mesh_lines(projection: AuthorityProjection) -> list[str]:
+    lines = [f"mesh: receiving={projection.receiving} signing={projection.signing}"]
+    if (mismatch := projection.effect_mismatch) is not None:
+        lines.append(f"mesh authority effect mismatch: count={mismatch['count']} digest={mismatch['digest']}")
+    if projection.parent_signing is not None:
+        lines.append(f"parent mesh: signing={projection.parent_signing}")
+    if projection.state_revision is not None:
+        lines.append(f"mesh trust: state revision {projection.state_revision}; policy revision "
+                     f"{projection.policy_revision}; {projection.active_certificates} active certificates")
+    if projection.operator_key_id is not None:
+        lines.append(f"mesh operator root: {projection.operator_key_id}")
+    if projection.recovery_key_id is not None:
+        lines.append(f"mesh recovery root: {projection.recovery_key_id}")
+    return lines
+
+
+def _read_mesh_status(read: Callable[[], AuthorityProjection]) -> AuthorityProjection | None:
+    from ..storage_format import StorageFormatError
+
+    try:
+        return read()
+    except AuthorityRefusal as exc:
+        if exc.code == "feature_disabled":
+            return None
+        return AuthorityProjection("invalid", "not_applicable")
+    except (OSError, StorageFormatError):
+        return AuthorityProjection("invalid", "not_applicable")
+
+
+async def _run_mesh_status(session: SlashSession, args: str) -> str:
+    if args.strip() != "status":
+        return "usage: /mesh status"
+    read = session.mesh_status_input()
+    projection = await session.slash_lock.offload(lambda: _read_mesh_status(read)) if read is not None else None
+    return "\n".join(_mesh_lines(projection)) if projection is not None else "mesh: unavailable"
+
+
+async def _run_status(session: SlashSession, args: str) -> str:
+    inputs = session.slash_status_input(args)
+    return await run_slash_worker(session.slash_lock, lambda: _build_status(inputs),
+                                  lambda output: _publish_status(session, output))
 
 
 def _build_status(inputs: tuple[bool, SlashStatusSnapshot]) -> tuple[bool, SlashStatus]:
@@ -1221,15 +1269,19 @@ def _register_builtins(
     loop_owned = "changes loop-owned session or UI state"
     native = "awaits native async work owned by the loop"
     registry.register(
-        SlashCommand.worker(
+        SlashCommand.loop_safe(
             "status",
-            _prepare_status,
-            _build_status,
-            _publish_status,
+            _run_status,
             "show session status",
+            reason="captures a status snapshot then awaits its off-loop projection",
             serve=ServeSlash(mutates=never, runs_while_busy=_no_args),
         )
     )
+    registry.register(SlashCommand.loop_safe(
+        "mesh", _run_mesh_status, "show mesh authority status",
+        reason="awaits the off-loop public authority projection",
+        serve=ServeSlash(mutates=never, runs_while_busy=always),
+    ))
     safe = SlashCommand.loop_safe
     registry.register(safe("keys", _run_keys, "show keyboard shortcuts", reason=pending))
     registry.register(

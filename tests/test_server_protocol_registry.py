@@ -69,6 +69,7 @@ def _documented_slash_error_codes(document: str) -> set[str]:
 # Each key is either a legacy method or feature:method for a resource method.
 _EXPECTED_OWNERSHIP = {
     Resolve.OWNED: """
+        mesh_authority_v1:mesh_attest mesh_authority_v1:mesh_activate_policy mesh_authority_v1:mesh_recover
         notification_context_v1:notification_context_register
         new_session resume send steer delete_session send_images slash_list account_list
         account_logout account_refresh account_switch login_start login_cancel run_work_list
@@ -104,6 +105,7 @@ _EXPECTED_OWNERSHIP = {
         mcp_refresh_tools
     """,
     Resolve.NONE: """
+        mesh_authority_v1:mesh_inspect
         list_sessions login_status login_providers ping list_projects
         project_show project_memory_log project_inbox state_sessions
         state_session state_agents state_background_tasks state_catalog
@@ -194,6 +196,14 @@ _REVISION = "0" * 64
 _MCP_OWNER = "zeta.mcp.management.MCPManagementService"
 # Valid inputs and the owner entry point each registered method must reach.
 _OWNER_FAILURE_CASES = {
+    "mesh_inspect": ("zeta.authority.AuthorityPolicy.inspect", {}),
+    "mesh_attest": ("zeta.authority.signer.AuthoritySigner.attest", {
+        "capability": "work.request", "target": {"device_id": "receiver", "project_id": "example",
+                                                "session_id": None, "attention_id": None},
+        "operation_id": "operation", "payload_digest": "sha256:" + "a" * 64,
+    }),
+    "mesh_activate_policy": ("zeta.authority.AuthorityPolicy.activate_policy", {"policy": {}, "expected_state_revision": 1}),
+    "mesh_recover": ("zeta.authority.AuthorityPolicy.recover", {"recovery": {}, "expected_state_revision": 1}),
     "notification_context_register": (
         "zeta.core.store.notification_context.NotificationContextRegistry.register",
         {"session_id": "test-session", "work": {"kind": "child_run", "id": "test-session:1"},
@@ -297,7 +307,7 @@ async def test_collected_resource_handler_closes_unexpected_errors(method: str, 
         logins=isolated_logins(tmp_path),
         mcp_auth_owner=None,
         server=SimpleNamespace(
-            home=tmp_path, _mcp_auth=MCPAuth(),
+            home=tmp_path, _mcp_auth=MCPAuth(), authority_signer=None,
             refresh_home_settings=refresh_home_settings, commit_home_settings=run_blocking,
             projects=ProjectRequests(home=tmp_path, manager=manager, registry=registry),
         ),
@@ -315,6 +325,11 @@ async def test_collected_resource_handler_closes_unexpected_errors(method: str, 
             state_change_busy=lambda: False,
         ),
     )
+    if method == "mesh_attest":
+        from zeta.authority import AuthorityPolicy
+        from zeta.authority.signer import AuthoritySigner
+
+        client.server.authority_signer = AuthoritySigner(AuthorityPolicy(tmp_path), "detached-session")
     failure = RuntimeError("unexpected test exception at /private/test-config with test-secret-canary")
     with patch(target, side_effect=failure) as owner:
         with pytest.raises(ProtocolError) as caught:
@@ -572,6 +587,7 @@ def test_builtin_busy_policy_is_explicit_and_read_only() -> None:
         "help",
         "inbox",
         "memory",
+        "mesh",
         "model",
         "project",
         "relay-authority",
@@ -1241,6 +1257,12 @@ def test_static_gate_rejects_committed_bypass_mutations(source: str) -> None:
 
 
 STRUCTURED_ERROR_FIXTURES = (
+    (
+        ErrorDescriptor.MESH_AUTHORITY_REFUSED,
+        "mesh authority refused",
+        {"reason": "invalid_delivery"},
+        b'{"jsonrpc":"2.0","id":7,"error":{"code":-32005,"message":"mesh authority refused","data":{"code":"mesh_authority_refused","reason":"invalid_delivery"}}}\n',
+    ),
     (
         ErrorDescriptor.NOTIFICATION_CONTEXT_INVALID,
         "invalid notification context registration",

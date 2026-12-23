@@ -44,6 +44,31 @@ def security_event() -> None:
 _MISMATCH_LOCK = threading.Lock()
 _MISMATCH_LAST = {}
 _MISMATCH_EFFECTS = {}
+_MISMATCH_SINKS = {}
+
+
+def subscribe_mismatches(home: Path, sink):
+    directory = private_dir(home, create=False)
+    w.require(not isinstance(directory, Absent), "setup_required")
+    with directory:
+        identity = _home_identity(directory.fd)
+    with _MISMATCH_LOCK:
+        _MISMATCH_SINKS.setdefault(identity, set()).add(sink)
+
+    def unsubscribe():
+        with _MISMATCH_LOCK:
+            sinks = _MISMATCH_SINKS[identity]
+            sinks.remove(sink)
+            if not sinks:
+                del _MISMATCH_SINKS[identity]
+
+    return unsubscribe
+
+
+def mismatch_body(fd):
+    with _MISMATCH_LOCK:
+        body = _MISMATCH_LAST.get(_home_identity(fd))
+        return None if body is None else dict(body)
 
 
 def _home_identity(fd):
@@ -65,12 +90,13 @@ def observe_mismatches(fd, identities):
         if digest is None:
             _MISMATCH_LAST.pop(home, None)
             _MISMATCH_EFFECTS.pop(home, None)
-        elif _MISMATCH_LAST.get(home) != digest:
-            _MISMATCH_LAST[home] = digest
+        elif _MISMATCH_LAST.get(home, {}).get("digest") != digest:
+            body = {"count": len(identities), "digest": digest}
+            _MISMATCH_LAST[home] = body
             _MISMATCH_EFFECTS[home] = frozenset(row["session_operation_digest"] for row in identities)
-            logging.getLogger(__name__).error("mesh_authority_effect_mismatch", extra={
-                "body": {"count": len(identities), "digest": digest},
-            })
+            logging.getLogger(__name__).error("mesh_authority_effect_mismatch", extra={"body": body})
+            for sink in _MISMATCH_SINKS.get(home, ()):
+                sink(dict(body))
 
 
 @contextmanager

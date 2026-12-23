@@ -264,7 +264,7 @@ def _certificate(row: dict) -> None:
     sequence(ceilings["project_ids"], project, 64, minimum=1)
 
 
-def _envelope(row: dict) -> None:
+def envelope_tbs(row: dict) -> None:
     exact(row, "version operation_id issued_at expires_at issuer_key_id certificate_id principal authority "
           "source capability target policy_id policy_revision payload_digest")
     oid(row["operation_id"])
@@ -367,7 +367,7 @@ def _recovery(row: dict) -> None:
            interval(row["replacement_not_before"], row["replacement_not_after"]))
 
 
-_VALIDATORS = {"certificate": _certificate, "envelope": _envelope, "policy": _policy, "recovery": _recovery}
+_VALIDATORS = {"certificate": _certificate, "envelope": envelope_tbs, "policy": _policy, "recovery": _recovery}
 
 
 def signed(kind: str, value: bytes | Mapping[str, object]) -> dict:

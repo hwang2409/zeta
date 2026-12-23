@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any
 
+from ..authority.policy import AuthorityProjection
 from ..context_accounting import message_token_count
 from ..core.delivery_tool_policy import PolicySummary
 from ..core.slash import (
@@ -54,6 +55,7 @@ def capture_slash_status(
     otel_live: Mapping[str, Any] | None = None,
     telemetry_home: Path | None = None,
     codex_proxy_configured: bool | None = None,
+    mesh_status: Callable[[], AuthorityProjection] | None = None,
 ) -> SlashStatusSnapshot:
     """Capture loop-owned status state without transcript-sized processing."""
 
@@ -67,6 +69,7 @@ def capture_slash_status(
     relay = loop.relay_status() if transcript_session_id in (None, session_id) else None
     return SlashStatusSnapshot(
         telemetry_home=telemetry_home,
+        mesh_status=mesh_status,
         base=SlashStatus(
             session_id=session_id,
             provider=provider,

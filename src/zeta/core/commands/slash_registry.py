@@ -304,9 +304,15 @@ async def _run_worker(
 ) -> str | ModelInputEnvelope | SlashPromptError:
     inputs = policy.prepare(session, args)
     _check_frozen(inputs, name)
-    worker = asyncio.ensure_future(lock.offload(partial(policy.run, inputs)))
+    return await run_slash_worker(lock, partial(policy.run, inputs), partial(policy.publish, session))
+
+
+async def run_slash_worker(lock: SlashLock, work: Callable[[], object],
+                           publish: Callable[[Any], SlashResult]) -> SlashResult:
+    """Finish started off-loop work and publish before propagating cancellation."""
+    worker = asyncio.ensure_future(lock.offload(work))
     output, cancelled_after_start = await _await_worker(worker, lock)
-    result = policy.publish(session, output)
+    result = publish(output)
     if cancelled_after_start:
         lock.late_output(result)
         raise asyncio.CancelledError

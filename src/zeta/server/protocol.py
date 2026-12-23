@@ -34,6 +34,7 @@ class ErrorDescriptor(Enum):
         None,
         "params have the wrong shape, value, or negotiated capability",
     )
+    MESH_AUTHORITY_REFUSED = (-32005, "mesh_authority_refused", "mesh authority refused")
     DELIVERY_TOOL_POLICY_INVALID = (
         -32602, None, "invalid delivery_tool_policy",
     )
@@ -371,6 +372,7 @@ class FeatureDescriptor(StrEnum):
     STATE_READ_V1 = "state_read_v1"
     MEMORY_PROFILE_KINDS = "memory_profile_kinds", ("state_read_v1",)
     PROJECT_MEMORY_ENTRY_OPS_V1 = "project_memory_entry_ops_v1", ("project_writes_v1",)
+    MESH_AUTHORITY_V1 = "mesh_authority_v1"
     INBOX_REPLY_TO_V1 = "inbox_reply_to_v1", ("project_writes_v1",)
     # resource family features, in handlers.resources.FAMILIES order
     HOME_SETTINGS_V1 = "home_settings_v1"
@@ -406,6 +408,7 @@ if any(not item.requires | item.implies <= set(FEATURES) for item in FeatureDesc
 
 # hello offers each of these only on a home whose epoch has the stored feature it needs
 STORAGE_GATED_FEATURES: Mapping[FeatureDescriptor, StorageFeature] = MappingProxyType({
+    FeatureDescriptor.MESH_AUTHORITY_V1: StorageFeature.MESH_AUTHORITY,
     FeatureDescriptor.DELIVERY_TOOL_POLICY_V1: StorageFeature.DELIVERY_TOOL_POLICY_ACCEPTANCE,
     FeatureDescriptor.NOTIFICATION_CONTEXT_V1: StorageFeature.NOTIFICATION_CONTEXT,
     FeatureDescriptor.NOTIFICATION_CONTEXT_TERMINAL_ASSOCIATION_V1: (
@@ -525,6 +528,9 @@ class EventDescriptor(StrEnum):
         ("session_retention",), Access.CONTROLLER_READ, legacy_observers=True,
     )
     TODO_UPDATED = "todo_updated", _EventRoute(("run_work",), Access.CONTROLLER_READ)
+    MESH_AUTHORITY_EFFECT_MISMATCH = (
+        "mesh_authority_effect_mismatch", _EventRoute(("mesh_authority_v1",), destination="global"),
+    )
     ZETA_UPDATED = "zeta_updated", _EventRoute(("zeta_updated",), destination="global")
     SERVER_CLOSING = "server_closing", _EventRoute(destination="global")
     PARKED_SESSION_CHANGED = "parked_session_changed", _EventRoute(
@@ -738,6 +744,7 @@ def served_methods() -> tuple[MethodDescriptor | ResourceDescriptor, ...]:
 
 
 RESOURCE_METHODS = collect_families()
+_MESH_METHODS = frozenset(item.wire for item in RESOURCE_METHODS if item.feature == FeatureDescriptor.MESH_AUTHORITY_V1)
 _SERVED_METHODS = (*MethodDescriptor, *(item for item in RESOURCE_METHODS if not item.extends_legacy))
 _METHODS_BY_WIRE = {item.wire: item for item in served_methods()}
 _METHOD_EXTENSIONS: dict[str, ResourceDescriptor] = {}
@@ -1004,9 +1011,18 @@ class FrameCodec:
                 f"request frame exceeds {MAX_FRAME_BYTES} bytes",
                 request_id=request_id,
             )
+        duplicate_keys = False
+
+        def pairs(items):
+            nonlocal duplicate_keys
+            row = dict(items)
+            duplicate_keys |= len(row) != len(items)
+            return row
+
         try:
             value = json.loads(
                 line,
+                object_pairs_hook=pairs,
                 parse_int=_parse_integer,
                 parse_constant=_reject_constant,
             )
@@ -1056,6 +1072,8 @@ class FrameCodec:
                 "request method must be a nonempty string",
                 request_id=request_id,
             )
+        if method in _MESH_METHODS and (duplicate_keys or b"\x00" in line):
+            raise ProtocolError(ErrorDescriptor.INVALID_PARAMS, "mesh requests require unique JSON keys in UTF-8", request_id=request_id)
         params = value.get("params", {})
         if not isinstance(params, dict):
             raise ProtocolError(
