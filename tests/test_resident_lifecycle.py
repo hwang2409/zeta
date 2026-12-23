@@ -38,7 +38,7 @@ from zeta.core.session_tree_budget import (
 from zeta.oauth import OAuthTokens
 from zeta.project_inbox import ProjectInbox
 from zeta.project_registry import ProjectRegistry
-from zeta.protocol.types import ErrorInfo
+from zeta.protocol.types import ErrorInfo, StreamEvent, StreamEventType
 from zeta.providers.completion import CompletionControl, CompletionRun
 from zeta.providers.ollama import OllamaError
 from zeta.relay.client import RelayClient, exchange_enrollment
@@ -181,6 +181,7 @@ class _FakeOwnedBackend:
         self.fail_with = fail_with
         self.retired = False
         self.closed = False
+        self.close_count = 0
         self.token_budget: int | None = None
         self.calls = 0
 
@@ -197,6 +198,7 @@ class _FakeOwnedBackend:
     async def aclose(self, *, report_failure: Any = None) -> CloseOutcome:
         del report_failure
         self.closed = True
+        self.close_count += 1
         return CloseOutcome(())
 
     def complete(
@@ -710,6 +712,193 @@ async def test_lazy_provider_credentials_missing_transient_revoked_repaired_and_
     finally:
         await resident.close("done")
     assert all(b.closed for b in built_backends)
+
+
+@pytest.mark.asyncio
+async def test_repeated_provider_failure_closes_superseded_backends_and_bounds_ownership(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home, _, session_id, project_id, _ = await _create_resident_fixture_async(tmp_path)
+    await asyncio.to_thread(_write_account, home)
+    wire = _RelayWire()
+    await _enroll_relay(home, wire)
+
+    unwind_events: list[tuple[int, bool]] = []
+    built_backends: list[_FakeOwnedBackend] = []
+
+    class _FailingRun:
+        def __init__(
+            self,
+            backend: _FakeOwnedBackend,
+            index: int,
+            *,
+            event: StreamEvent | None = None,
+            exc: BaseException | None = None,
+        ) -> None:
+            self._backend = backend
+            self._index = index
+            self._event = event
+            self._exc = exc
+            self._done = False
+            self.unwound = False
+
+        def __aiter__(self) -> _FailingRun:
+            return self
+
+        async def __anext__(self) -> StreamEvent:
+            if self._done:
+                raise StopAsyncIteration
+            self._done = True
+            if self._exc is not None:
+                raise self._exc
+            assert self._event is not None
+            return self._event
+
+        async def aclose(self) -> None:
+            # Verify the backend transport was NOT closed before the active run finished unwinding.
+            unwind_events.append((self._index, not self._backend.closed))
+            self.unwound = True
+
+    class _ScriptedOwnedBackend(_FakeOwnedBackend):
+        def __init__(self, index: int, provider: str, model: str) -> None:
+            super().__init__(provider, model)
+            self.index = index
+            self.mode: str = "error_event"
+
+        def complete(
+            self,
+            messages: Sequence[Any],
+            tool_schemas: Sequence[Any],
+            *,
+            control: CompletionControl,
+        ) -> CompletionRun:
+            del messages, tool_schemas, control
+            self.calls += 1
+            if self.mode == "sync_raise":
+                raise httpx.ConnectError("provider unreachable")
+            if self.mode == "stream_raise":
+                return _FailingRun(  # type: ignore[return-value]
+                    self, self.index, exc=httpx.ConnectError("stream disconnect")
+                )
+            return _FailingRun(  # type: ignore[return-value]
+                self,
+                self.index,
+                event=StreamEvent(
+                    type=StreamEventType.ERROR,
+                    error=ErrorInfo("auth_error", "token revoked", status_code=401, provider_error=True),
+                ),
+            )
+
+    def spy_builder(provider: str, model: str | None, **kwargs: Any):
+        del kwargs
+        backend = _ScriptedOwnedBackend(len(built_backends), provider, model or "claude-sonnet-4-6")
+        built_backends.append(backend)
+        return backend, backend.model
+
+    resident = await ResidentSession.open(
+        home,
+        session_id,
+        project_id,
+        backend_builder=spy_builder,
+        relay_transport=wire,
+    )
+    owner = resident.backend_owner
+    try:
+        # Repeat failure -> prepare/recovery across all failure surfaces.
+        for cycle in range(12):
+            res = await owner.prepare_for_turn()
+            assert res.ready is True
+            assert len(owner._owned_backends) == 1
+            assert owner._owned_backends[0] is built_backends[-1]
+            # Every previously superseded backend must already be closed without waiting for shutdown.
+            for older in built_backends[:-1]:
+                assert older.retired is True
+                assert older.closed is True
+                assert older.close_count == 1
+            current = built_backends[-1]
+            assert isinstance(current, _ScriptedOwnedBackend)
+            assert current.closed is False
+
+            mode = cycle % 4
+            if mode == 0:
+                # Stream ERROR event: run unwind must observe open backend, then aclose drains it.
+                current.mode = "error_event"
+                run = owner.complete((), (), control=None)  # type: ignore[arg-type]
+                ev = await run.__anext__()
+                assert ev.type is StreamEventType.ERROR
+                assert current.retired is True
+                assert current.closed is False  # preserved until run unwind finishes
+                await run.aclose()
+                assert unwind_events[-1] == (current.index, True)
+                assert current.closed is True
+                assert current.close_count == 1
+                assert len(owner._owned_backends) == 0
+            elif mode == 1:
+                # Stream raises exception and caller skips run.aclose(): next prepare must close it.
+                current.mode = "stream_raise"
+                run = owner.complete((), (), control=None)  # type: ignore[arg-type]
+                with pytest.raises(httpx.ConnectError):
+                    await run.__anext__()
+                assert current.retired is True
+                assert current.closed is False
+                assert len(owner._owned_backends) == 1
+            elif mode == 2:
+                # Synchronous failure from backend.complete(): next prepare must close it.
+                current.mode = "sync_raise"
+                with pytest.raises(httpx.ConnectError):
+                    owner.complete((), (), control=None)  # type: ignore[arg-type]
+                assert current.retired is True
+                assert current.closed is False
+                assert len(owner._owned_backends) == 1
+            else:
+                # Direct record_call_failure(): next prepare must close it.
+                reason = owner.record_call_failure(
+                    ErrorInfo("transport_error", "offline", provider_error=True)
+                )
+                assert reason == "provider_offline"
+                assert current.retired is True
+                assert current.closed is False
+                assert len(owner._owned_backends) == 1
+
+        # Also verify a failed prepare_for_turn() closes the previously failed inactive backend.
+        last_failed = built_backends[-1]
+        assert last_failed.retired is True
+        assert last_failed.closed is False
+
+        def lock_timeout(*args: Any, **kwargs: Any):
+            raise AccountCredentialLockTimeoutError()
+
+        monkeypatch.setattr(
+            "zeta.accounts.session.SessionAccountContext.require_active_available",
+            lock_timeout,
+        )
+        failed_res = await owner.prepare_for_turn()
+        assert failed_res.ready is False
+        assert failed_res.reason == "provider_credentials_unavailable"
+        assert last_failed.closed is True
+        assert last_failed.close_count == 1
+        assert len(owner._owned_backends) == 0
+
+        # Final recovery installs one healthy backend while keeping ownership bounded at 1.
+        monkeypatch.undo()
+        recovered = await owner.prepare_for_turn()
+        assert recovered.ready is True
+        assert len(built_backends) == 13
+        assert len(owner._owned_backends) == 1
+        assert owner._owned_backends[0] is built_backends[-1]
+        assert owner._closing_backends == {}
+        assert owner._active_runs == {}
+        for older in built_backends[:-1]:
+            assert older.retired is True
+            assert older.closed is True
+            assert older.close_count == 1
+        assert built_backends[-1].closed is False
+    finally:
+        await resident.close("done")
+    assert all(b.closed and b.close_count == 1 for b in built_backends)
+    assert owner._owned_backends == []
+    assert owner._closing_backends == {}
+    assert owner._active_runs == {}
 
 
 @pytest.mark.asyncio
