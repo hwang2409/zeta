@@ -6,7 +6,7 @@ import asyncio
 import os
 from collections.abc import Callable, Sequence
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
@@ -33,7 +33,6 @@ from ..protocol.types import (
     ContextWindowBackend,
     ErrorInfo,
     Message,
-    OwnedCompletionBackend,
     StreamEvent,
     StreamEventType,
     ToolSchema,
@@ -47,8 +46,8 @@ from ..runtime._async_close import (
     CloseFailure,
     CloseFailureReporter,
     CloseOutcome,
+    report_loop_cleanup_failure,
     retain_background_closes,
-    task_is_cancelling,
 )
 from ..runtime.composition import BackendBuilder
 
@@ -153,45 +152,72 @@ def classify_provider_failure(error: BaseException | ErrorInfo) -> ResidentProvi
     return None
 
 
+def _observe_task_failure(task: asyncio.Task[None]) -> None:
+    if not task.cancelled():
+        task.exception()
+
+
+@dataclass(slots=True, eq=False)
+class _BackendLifetime:
+    backend: CompletionBackend
+    account_context: SessionAccountContext | None = None
+    runs: int = 0
+    drained: asyncio.Event = field(default_factory=asyncio.Event)
+    close_task: asyncio.Task[CloseOutcome] | None = None
+
+
 class _ObservedCompletionRun:
-    """Proxy one CompletionRun so auth/credential failures update owner state immediately."""
+    """Hold the originating backend until the inner run has unwound."""
 
     def __init__(
         self,
         inner: CompletionRun,
         owner: ResidentBackendOwner,
-        backend: CompletionBackend,
+        lifetime: _BackendLifetime,
     ) -> None:
         self._inner = inner
         self._owner = owner
-        self._backend = backend
-        self._closed = False
+        self._lifetime = lifetime
+        self._step = asyncio.Lock()
+        self._finish_task: asyncio.Task[None] | None = None
 
     def __aiter__(self) -> _ObservedCompletionRun:
         return self
 
     async def __anext__(self) -> StreamEvent:
+        async with self._step:
+            if self._finish_task is not None:
+                raise StopAsyncIteration
+            try:
+                event = await self._inner.__anext__()
+            except BaseException as exc:
+                try:
+                    if not isinstance(exc, StopAsyncIteration):
+                        self._owner.record_call_failure(exc, backend=self._lifetime.backend)
+                finally:
+                    with suppress(Exception):
+                        await self._finish()
+                raise
+            if event.type is StreamEventType.ERROR and event.error is not None:
+                self._owner.record_call_failure(event.error, backend=self._lifetime.backend)
+            return event
+
+    async def _unwind(self) -> None:
         try:
-            event = await self._inner.__anext__()
-        except StopAsyncIteration:
-            raise
-        except BaseException as exc:
-            self._owner.record_call_failure(exc, backend=self._backend)
-            raise
-        if event.type is StreamEventType.ERROR and event.error is not None:
-            self._owner.record_call_failure(event.error, backend=self._backend)
-        return event
+            await self._inner.aclose()
+        finally:
+            await self._owner._release_run(self._lifetime)
+
+    async def _finish(self) -> None:
+        if self._finish_task is None:
+            self._finish_task = asyncio.create_task(self._unwind())
+            # An abandoned waiter must not leave an unobserved cleanup exception.
+            self._finish_task.add_done_callback(_observe_task_failure)
+        await asyncio.shield(self._finish_task)
 
     async def aclose(self) -> None:
-        try:
-            close = getattr(self._inner, "aclose", None)
-            if close is not None:
-                await close()
-        finally:
-            if not self._closed:
-                self._closed = True
-                self._owner._release_run(self._backend)
-            await self._owner._close_if_inactive(self._backend)
+        async with self._step:
+            await self._finish()
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._inner, name)
@@ -230,18 +256,19 @@ class ResidentBackendOwner:
         self._on_state_change = on_state_change
         self._provider_state: ResidentProviderState = "unknown"
         self._provider_reason: ResidentProviderFailureReason | None = None
-        self._active_backend: CompletionBackend | None = None
-        self._active_account_context: SessionAccountContext | None = None
-        self._owned_backends: list[OwnedCompletionBackend] = []
-        self._closing_backends: dict[int, asyncio.Task[CloseOutcome]] = {}
-        self._retained_close_ids: set[int] = set()
-        self._active_runs: dict[int, int] = {}
+        self._active: _BackendLifetime | None = None
+        self._backends: dict[int, _BackendLifetime] = {}
         self._retired = False
+        self._shutdown: asyncio.Task[CloseOutcome] | None = None
         self._resolve_lock = asyncio.Lock()
 
     @property
     def connection_setup_count(self) -> int:
-        return sum(backend.connection_setup_count for backend in self._owned_backends)
+        return sum(
+            entry.backend.connection_setup_count
+            for entry in self._backends.values()
+            if is_owned_completion_backend(entry.backend)
+        )
 
     @property
     def provider_state(self) -> ResidentProviderState:
@@ -253,7 +280,7 @@ class ResidentBackendOwner:
 
     @property
     def active_account_context(self) -> SessionAccountContext | None:
-        return self._active_account_context
+        return self._active.account_context if self._active is not None else None
 
     def provider_health(self) -> dict[str, str | None]:
         return {
@@ -263,8 +290,8 @@ class ResidentBackendOwner:
 
     def set_token_budget(self, token_budget: int | None) -> None:
         self._token_budget = token_budget
-        if isinstance(self._active_backend, ContextWindowBackend):
-            self._active_backend.set_token_budget(token_budget)
+        if self._active is not None and isinstance(self._active.backend, ContextWindowBackend):
+            self._active.backend.set_token_budget(token_budget)
 
     def _notify(self) -> None:
         if self._on_state_change is not None:
@@ -316,170 +343,140 @@ class ResidentBackendOwner:
                 raise _ProviderResolutionFailure("provider_credentials_unavailable") from exc
             raise _ProviderResolutionFailure(reason) from exc
 
-    def _acquire_run(self, backend: CompletionBackend) -> None:
-        if not is_owned_completion_backend(backend):
-            return
+    def _track(self, backend: CompletionBackend) -> _BackendLifetime:
         key = id(backend)
-        self._active_runs[key] = self._active_runs.get(key, 0) + 1
+        entry = self._backends.get(key)
+        if entry is None:
+            entry = self._backends[key] = _BackendLifetime(backend)
+        return entry
 
-    def _release_run(self, backend: CompletionBackend) -> None:
-        if not is_owned_completion_backend(backend):
-            return
-        key = id(backend)
-        remaining = self._active_runs.get(key, 0) - 1
-        if remaining > 0:
-            self._active_runs[key] = remaining
-        else:
-            self._active_runs.pop(key, None)
+    def _retire_backend(
+        self, entry: _BackendLifetime, report_failure: CloseFailureReporter | None = None
+    ) -> asyncio.Task[CloseOutcome]:
+        if self._active is entry:
+            self._active = None
+        if entry.close_task is None:
+            entry.close_task = asyncio.create_task(self._close_backend(entry, report_failure))
+        return entry.close_task
 
-    async def _close_owned_backend(
-        self,
-        backend: OwnedCompletionBackend,
-        *,
-        report_failure: CloseFailureReporter | None = None,
+    async def _close_backend(
+        self, entry: _BackendLifetime, report_failure: CloseFailureReporter | None
     ) -> CloseOutcome:
-        backend.retire()
-        key = id(backend)
-        task = self._closing_backends.get(key)
-        if task is None:
-
-            async def _run() -> CloseOutcome:
-                try:
-                    return await backend.aclose(report_failure=report_failure)
-                finally:
-                    if self._closing_backends.get(key) is asyncio.current_task():
-                        self._closing_backends.pop(key, None)
-                    self._retained_close_ids.discard(key)
-                    self._active_runs.pop(key, None)
-                    if not task_is_cancelling():
-                        self._owned_backends = [
-                            item for item in self._owned_backends if item is not backend
-                        ]
-
-            task = asyncio.create_task(_run())
-            self._closing_backends[key] = task
+        backend = entry.backend
         try:
-            return await asyncio.shield(task)
+            if entry.runs:
+                await entry.drained.wait()
+            # Even transport retirement can break an existing run's next borrow.
+            if not is_owned_completion_backend(backend):
+                return CloseOutcome(())
+            try:
+                backend.retire()
+                outcome = await backend.aclose(report_failure=report_failure)
+            except Exception as exc:  # noqa: BLE001 - close failures are returned to the owner
+                outcome = CloseOutcome((CloseFailure(0, exc),))
+            if self._shutdown is None:
+                for failure in outcome.failures:
+                    report_loop_cleanup_failure(
+                        failure.error, stage="resident_backend_close", index=failure.index
+                    )
+            return outcome
+        finally:
+            self._backends.pop(id(backend))
+
+    async def _release_run(self, entry: _BackendLifetime) -> None:
+        entry.runs -= 1
+        if entry.runs == 0:
+            entry.drained.set()
+            if entry.close_task is not None:
+                await asyncio.shield(entry.close_task)
+
+    async def _drain_idle_backends(self) -> None:
+        for entry in tuple(self._backends.values()):
+            if entry.close_task is not None and entry.runs == 0:
+                await asyncio.shield(entry.close_task)
+
+    def _discard_resolution(self, entry: _BackendLifetime) -> None:
+        # Shutdown collects late builds under the resolve lock, including their close outcome.
+        if entry is not self._active and self._shutdown is None:
+            self._retire_backend(entry)
+
+    async def _resolve(self) -> tuple[CompletionBackend, str, SessionAccountContext | None]:
+        result: tuple[CompletionBackend, str, SessionAccountContext | None] | _ProviderResolutionFailure | None = None
+
+        def build() -> None:
+            nonlocal result
+            try:
+                result = self._resolve_off_loop()
+            except _ProviderResolutionFailure as exc:
+                result = exc
+
+        try:
+            await run_must_complete_thread_call(build)
         except asyncio.CancelledError:
-            if not task.done():
-                if key not in self._retained_close_ids:
-                    self._retained_close_ids.add(key)
-                    retain_background_closes((task,), report_failure)  # type: ignore[arg-type]
-            elif not task.cancelled():
-                with suppress(BaseException):
-                    task.exception()
+            # The worker has finished; cancellation must not lose its backend.
+            if isinstance(result, tuple):
+                self._discard_resolution(self._track(result[0]))
             raise
+        if isinstance(result, _ProviderResolutionFailure):
+            raise result
+        assert result is not None
+        return result
 
-    async def _close_replaced_backend(self, backend: CompletionBackend | None) -> None:
-        if backend is None or not is_owned_completion_backend(backend):
-            return
-        with suppress(Exception):
-            await self._close_owned_backend(backend)
-
-    async def _close_if_inactive(self, backend: CompletionBackend) -> None:
-        if backend is self._active_backend or not is_owned_completion_backend(backend):
-            return
-        key = id(backend)
-        if self._active_runs.get(key, 0) > 0:
-            return
-        if (
-            all(item is not backend for item in self._owned_backends)
-            and key not in self._closing_backends
-        ):
-            return
-        await self._close_replaced_backend(backend)
-
-    async def _close_inactive_backends(
-        self,
-        *,
-        keep: CompletionBackend | None = None,
-        extra: CompletionBackend | None = None,
-    ) -> None:
-        targets: list[OwnedCompletionBackend] = [
-            item
-            for item in self._owned_backends
-            if item is not keep and item is not self._active_backend
-        ]
-        if (
-            extra is not None
-            and extra is not keep
-            and extra is not self._active_backend
-            and is_owned_completion_backend(extra)
-            and all(item is not extra for item in targets)
-        ):
-            targets.append(extra)
-        for backend in targets:
-            backend.retire()
-        for backend in targets:
-            await self._close_replaced_backend(backend)
+    def _unavailable(self) -> ResidentBackendResolution:
+        return ResidentBackendResolution(
+            ready=False,
+            backend=None,
+            provider_state="degraded",
+            reason=self._provider_reason or "provider_credentials_unavailable",
+        )
 
     async def prepare_for_turn(self) -> ResidentBackendResolution:
-        """Resolve credentials and construct a usable owned backend off the event loop."""
+        """Resolve credentials off-loop without waiting for runs on retired backends."""
         async with self._resolve_lock:
             if self._retired:
-                return ResidentBackendResolution(
-                    ready=False,
-                    backend=None,
-                    provider_state="degraded",
-                    reason="provider_credentials_unavailable",
-                )
-            previous = self._active_backend
-            await self._close_inactive_backends(keep=previous)
+                return self._unavailable()
+            await self._drain_idle_backends()
+            if self._retired:
+                return self._unavailable()
             try:
-                backend, selected_model, account_context = await run_must_complete_thread_call(
-                    self._resolve_off_loop
-                )
+                backend, selected_model, context = await self._resolve()
             except _ProviderResolutionFailure as exc:
-                self._active_backend = None
-                self._active_account_context = None
-                self._provider_state = "degraded"
-                self._provider_reason = exc.reason
-                await self._close_inactive_backends(extra=previous)
-                self._notify()
-                return ResidentBackendResolution(
-                    ready=False,
-                    backend=None,
-                    provider_state="degraded",
-                    reason=exc.reason,
-                )
-            if self._retired:
-                await self._close_inactive_backends(extra=backend)
-                return ResidentBackendResolution(
-                    ready=False,
-                    backend=None,
-                    provider_state="degraded",
-                    reason="provider_credentials_unavailable",
-                )
-            self.model = selected_model
-            self._active_backend = backend
-            self._active_account_context = account_context
-            if is_owned_completion_backend(backend) and all(
-                item is not backend for item in self._owned_backends
-            ):
-                self._owned_backends.append(backend)
-            await self._close_inactive_backends(
-                keep=backend,
-                extra=previous if previous is not backend else None,
-            )
-            if self._retired:
-                await self._close_inactive_backends(extra=backend)
-                return ResidentBackendResolution(
-                    ready=False,
-                    backend=None,
-                    provider_state="degraded",
-                    reason="provider_credentials_unavailable",
-                )
-            if self._token_budget is not None and isinstance(backend, ContextWindowBackend):
-                backend.set_token_budget(self._token_budget)
-            self._provider_state = "ready"
-            self._provider_reason = None
-            self._notify()
-            return ResidentBackendResolution(
-                ready=True,
-                backend=self,
-                provider_state="ready",
-                reason=None,
-            )
+                if not self._retired:
+                    self._degrade(exc.reason)
+            else:
+                entry = self._track(backend)
+                if self._retired:
+                    self._discard_resolution(entry)
+                    return self._unavailable()
+                if entry.close_task is None:
+                    self._activate(entry, selected_model, context)
+                else:
+                    self._degrade("provider_credentials_unavailable")
+            await self._drain_idle_backends()
+            if self._active is None:
+                return self._unavailable()
+            return ResidentBackendResolution(ready=True, backend=self, provider_state="ready")
+
+    def _activate(
+        self, entry: _BackendLifetime, model: str, context: SessionAccountContext | None
+    ) -> None:
+        if self._active is not None and self._active is not entry:
+            self._retire_backend(self._active)
+        self._active = entry
+        entry.account_context = context
+        self.model = model
+        if self._token_budget is not None and isinstance(entry.backend, ContextWindowBackend):
+            entry.backend.set_token_budget(self._token_budget)
+        self._provider_state = "ready"
+        self._provider_reason = None
+        self._notify()
+
+    def _degrade(self, reason: ResidentProviderFailureReason) -> None:
+        if self._active is not None:
+            self._retire_backend(self._active)
+        self._provider_state = "degraded"
+        self._provider_reason = reason
+        self._notify()
 
     def record_call_failure(
         self,
@@ -487,22 +484,12 @@ class ResidentBackendOwner:
         *,
         backend: CompletionBackend | None = None,
     ) -> ResidentProviderFailureReason | None:
-        """Update provider state when a live call detects revoked/unavailable credentials or offline error."""
+        """Stop selecting a failed backend without invalidating its existing runs."""
         reason = classify_provider_failure(error)
-        if reason is None:
-            return None
-        if backend is not None and backend is not self._active_backend:
-            if is_owned_completion_backend(backend):
-                backend.retire()
-            return reason
-        active = self._active_backend
-        if active is not None and is_owned_completion_backend(active):
-            active.retire()
-        self._active_backend = None
-        self._active_account_context = None
-        self._provider_state = "degraded"
-        self._provider_reason = reason
-        self._notify()
+        if reason is not None and not self._retired and (
+            backend is None or (self._active is not None and backend is self._active.backend)
+        ):
+            self._degrade(reason)
         return reason
 
     def complete(
@@ -512,60 +499,58 @@ class ResidentBackendOwner:
         *,
         control: CompletionControl,
     ) -> CompletionRun:
-        if self._retired or self._active_backend is None:
+        entry = self._active
+        if entry is None:
             raise ResidentProviderUnavailableError(
                 self._provider_reason or "provider_credentials_unavailable"
             )
-        backend = self._active_backend
         try:
-            run = backend.complete(messages, tool_schemas, control=control)
+            run = entry.backend.complete(messages, tool_schemas, control=control)
         except BaseException as exc:
-            self.record_call_failure(exc, backend=backend)
+            self.record_call_failure(exc, backend=entry.backend)
             raise
-        self._acquire_run(backend)
-        return _ObservedCompletionRun(run, self, backend)  # type: ignore[return-value]
+        entry.runs += 1
+        entry.drained.clear()
+        return _ObservedCompletionRun(run, self, entry)  # type: ignore[return-value]
 
     def retire(self) -> None:
+        if self._retired:
+            return
         self._retired = True
-        if self._active_backend is not None and is_owned_completion_backend(self._active_backend):
-            self._active_backend.retire()
-        self._active_backend = None
-        for backend in self._owned_backends:
-            backend.retire()
+        for entry in self._backends.values():
+            self._retire_backend(entry)
 
     async def aclose(
         self, *, report_failure: CloseFailureReporter | None = None
     ) -> CloseOutcome:
-        self.retire()
-        owners = tuple(self._owned_backends)
-        failures: list[CloseFailure] = []
-        for index, owner in enumerate(owners):
-            try:
-                outcome = await self._close_owned_backend(
-                    owner, report_failure=report_failure
+        task = self._shutdown
+        if task is None:
+            self._retired = True
+            tasks = [self._retire_backend(entry, report_failure) for entry in self._backends.values()]
+            task = self._shutdown = asyncio.create_task(self._finish_shutdown(tasks, report_failure))
+            retain_background_closes((task,), report_failure)
+        return await asyncio.shield(task)
+
+    async def _finish_shutdown(
+        self,
+        tasks: list[asyncio.Task[CloseOutcome]],
+        report_failure: CloseFailureReporter | None,
+    ) -> CloseOutcome:
+        try:
+            # A build already off-loop must hand back its result before shutdown returns.
+            async with self._resolve_lock:
+                tasks.extend(
+                    self._retire_backend(entry, report_failure)
+                    for entry in self._backends.values()
+                    if entry.close_task is None
                 )
-            except BaseException as exc:
-                if isinstance(exc, (asyncio.CancelledError, KeyboardInterrupt, SystemExit)):
-                    raise
-                failures.append(CloseFailure(index, exc))
-            else:
-                failures.extend(outcome.failures)
-        pending = tuple(self._closing_backends.items())
-        for offset, (key, task) in enumerate(pending, start=len(owners)):
-            try:
+            failures: list[CloseFailure] = []
+            for task in tasks:
                 outcome = await asyncio.shield(task)
-            except asyncio.CancelledError:
-                if not task.done() and key not in self._retained_close_ids:
-                    self._retained_close_ids.add(key)
-                    retain_background_closes((task,), report_failure)  # type: ignore[arg-type]
-                raise
-            except BaseException as exc:
-                if isinstance(exc, (KeyboardInterrupt, SystemExit)):
-                    raise
-                failures.append(CloseFailure(offset, exc))
-            else:
                 failures.extend(outcome.failures)
-        return CloseOutcome(tuple(failures))
+            return CloseOutcome(tuple(failures))
+        finally:
+            self._shutdown = None
 
 
 __all__ = [

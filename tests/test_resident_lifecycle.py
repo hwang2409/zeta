@@ -20,6 +20,7 @@ import pytest
 
 from tests.support.credentials import named_account_credentials
 from tests.support.fake_relay import ORIGIN, FakeRelay
+from tests.support.owned import await_or_fail, hang_guard
 from zeta.accounts import (
     AccountCredentialLockTimeoutError,
     AccountId,
@@ -684,7 +685,8 @@ async def test_lazy_provider_credentials_missing_transient_revoked_repaired_and_
             ErrorInfo("auth_error", "token revoked", status_code=401, provider_error=True)
         )
         assert reason == "provider_auth_failed"
-        assert built_backends[-1].retired is True
+        with pytest.raises(ResidentProviderUnavailableError):
+            resident.backend_owner.complete((), (), control=None)  # type: ignore[arg-type]
         assert resident.health().provider == {"state": "degraded", "reason": "provider_auth_failed"}
         assert resident.health().process["state"] == "degraded"
 
@@ -714,191 +716,292 @@ async def test_lazy_provider_credentials_missing_transient_revoked_repaired_and_
     assert all(b.closed for b in built_backends)
 
 
-@pytest.mark.asyncio
-async def test_repeated_provider_failure_closes_superseded_backends_and_bounds_ownership(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    home, _, session_id, project_id, _ = await _create_resident_fixture_async(tmp_path)
-    await asyncio.to_thread(_write_account, home)
+class _LifetimeBackend(_FakeOwnedBackend):
+    mode = "success"
+    close_error: Exception | None = None
+
+    def __init__(self, provider: str, model: str) -> None:
+        super().__init__(provider, model)
+        self.pending = 0
+        self.entered = asyncio.Event()
+        self.iterate = asyncio.Event()
+        self.unwinding = asyncio.Event()
+        self.unwind = asyncio.Event()
+        self.unwind.set()
+        self.closing = asyncio.Event()
+        self.finish_close = asyncio.Event()
+        self.finish_close.set()
+
+    def complete(self, messages, tool_schemas, *, control):
+        mode = self.mode
+        assert not self.retired
+        if mode == "sync-raise":
+            raise httpx.ConnectError("provider unreachable")
+
+        async def run():
+            self.pending += 1
+            try:
+                assert not self.retired and not self.closed
+                self.entered.set()
+                if mode == "block":
+                    await await_or_fail(self.iterate.wait(), what="resume backend iteration")
+                if mode == "stream-raise":
+                    raise httpx.ConnectError("stream disconnect")
+                if mode == "error-event":
+                    yield StreamEvent(type=StreamEventType.ERROR, error=ErrorInfo("transport_error", "offline"))
+                else:
+                    yield StreamEvent(type=StreamEventType.MESSAGE_UPDATE, delta="ok")
+            finally:
+                self.unwinding.set()
+                await await_or_fail(self.unwind.wait(), what="finish run unwind")
+                assert not self.retired and not self.closed
+                self.pending -= 1
+
+        return run()
+
+    async def aclose(self, *, report_failure=None) -> CloseOutcome:
+        self.closing.set()
+        assert self.pending == 0
+        await await_or_fail(self.finish_close.wait(), what="finish backend close")
+        outcome = await super().aclose(report_failure=report_failure)
+        if self.close_error is not None:
+            raise self.close_error
+        return outcome
+
+
+@pytest.fixture
+async def backend_lifetime(tmp_path: Path):
+    home, _, session_id, project_id, _ = await _create_resident_fixture_async(
+        tmp_path, provider="ollama", model="qwen3:4b"
+    )
     wire = _RelayWire()
     await _enroll_relay(home, wire)
+    backends: list[_LifetimeBackend] = []
+    build_hook = []
 
-    unwind_events: list[tuple[int, bool]] = []
-    built_backends: list[_FakeOwnedBackend] = []
-
-    class _FailingRun:
-        def __init__(
-            self,
-            backend: _FakeOwnedBackend,
-            index: int,
-            *,
-            event: StreamEvent | None = None,
-            exc: BaseException | None = None,
-        ) -> None:
-            self._backend = backend
-            self._index = index
-            self._event = event
-            self._exc = exc
-            self._done = False
-            self.unwound = False
-
-        def __aiter__(self) -> _FailingRun:
-            return self
-
-        async def __anext__(self) -> StreamEvent:
-            if self._done:
-                raise StopAsyncIteration
-            self._done = True
-            if self._exc is not None:
-                raise self._exc
-            assert self._event is not None
-            return self._event
-
-        async def aclose(self) -> None:
-            # Verify the backend transport was NOT closed before the active run finished unwinding.
-            unwind_events.append((self._index, not self._backend.closed))
-            self.unwound = True
-
-    class _ScriptedOwnedBackend(_FakeOwnedBackend):
-        def __init__(self, index: int, provider: str, model: str) -> None:
-            super().__init__(provider, model)
-            self.index = index
-            self.mode: str = "error_event"
-
-        def complete(
-            self,
-            messages: Sequence[Any],
-            tool_schemas: Sequence[Any],
-            *,
-            control: CompletionControl,
-        ) -> CompletionRun:
-            del messages, tool_schemas, control
-            self.calls += 1
-            if self.mode == "sync_raise":
-                raise httpx.ConnectError("provider unreachable")
-            if self.mode == "stream_raise":
-                return _FailingRun(  # type: ignore[return-value]
-                    self, self.index, exc=httpx.ConnectError("stream disconnect")
-                )
-            return _FailingRun(  # type: ignore[return-value]
-                self,
-                self.index,
-                event=StreamEvent(
-                    type=StreamEventType.ERROR,
-                    error=ErrorInfo("auth_error", "token revoked", status_code=401, provider_error=True),
-                ),
-            )
-
-    def spy_builder(provider: str, model: str | None, **kwargs: Any):
-        del kwargs
-        backend = _ScriptedOwnedBackend(len(built_backends), provider, model or "claude-sonnet-4-6")
-        built_backends.append(backend)
+    def build(provider: str, model: str | None, **kwargs: Any):
+        for hook in build_hook:
+            hook()
+        backend = _LifetimeBackend(provider, model or "qwen3:4b")
+        backends.append(backend)
         return backend, backend.model
 
     resident = await ResidentSession.open(
-        home,
-        session_id,
-        project_id,
-        backend_builder=spy_builder,
-        relay_transport=wire,
+        home, session_id, project_id, backend_builder=build, relay_transport=wire
     )
-    owner = resident.backend_owner
     try:
-        # Repeat failure -> prepare/recovery across all failure surfaces.
-        for cycle in range(12):
-            res = await owner.prepare_for_turn()
-            assert res.ready is True
-            assert len(owner._owned_backends) == 1
-            assert owner._owned_backends[0] is built_backends[-1]
-            # Every previously superseded backend must already be closed without waiting for shutdown.
-            for older in built_backends[:-1]:
-                assert older.retired is True
-                assert older.closed is True
-                assert older.close_count == 1
-            current = built_backends[-1]
-            assert isinstance(current, _ScriptedOwnedBackend)
-            assert current.closed is False
-
-            mode = cycle % 4
-            if mode == 0:
-                # Stream ERROR event: run unwind must observe open backend, then aclose drains it.
-                current.mode = "error_event"
-                run = owner.complete((), (), control=None)  # type: ignore[arg-type]
-                ev = await run.__anext__()
-                assert ev.type is StreamEventType.ERROR
-                assert current.retired is True
-                assert current.closed is False  # preserved until run unwind finishes
-                await run.aclose()
-                assert unwind_events[-1] == (current.index, True)
-                assert current.closed is True
-                assert current.close_count == 1
-                assert len(owner._owned_backends) == 0
-            elif mode == 1:
-                # Stream raises exception and caller skips run.aclose(): next prepare must close it.
-                current.mode = "stream_raise"
-                run = owner.complete((), (), control=None)  # type: ignore[arg-type]
-                with pytest.raises(httpx.ConnectError):
-                    await run.__anext__()
-                assert current.retired is True
-                assert current.closed is False
-                assert len(owner._owned_backends) == 1
-            elif mode == 2:
-                # Synchronous failure from backend.complete(): next prepare must close it.
-                current.mode = "sync_raise"
-                with pytest.raises(httpx.ConnectError):
-                    owner.complete((), (), control=None)  # type: ignore[arg-type]
-                assert current.retired is True
-                assert current.closed is False
-                assert len(owner._owned_backends) == 1
-            else:
-                # Direct record_call_failure(): next prepare must close it.
-                reason = owner.record_call_failure(
-                    ErrorInfo("transport_error", "offline", provider_error=True)
-                )
-                assert reason == "provider_offline"
-                assert current.retired is True
-                assert current.closed is False
-                assert len(owner._owned_backends) == 1
-
-        # Also verify a failed prepare_for_turn() closes the previously failed inactive backend.
-        last_failed = built_backends[-1]
-        assert last_failed.retired is True
-        assert last_failed.closed is False
-
-        def lock_timeout(*args: Any, **kwargs: Any):
-            raise AccountCredentialLockTimeoutError()
-
-        monkeypatch.setattr(
-            "zeta.accounts.session.SessionAccountContext.require_active_available",
-            lock_timeout,
-        )
-        failed_res = await owner.prepare_for_turn()
-        assert failed_res.ready is False
-        assert failed_res.reason == "provider_credentials_unavailable"
-        assert last_failed.closed is True
-        assert last_failed.close_count == 1
-        assert len(owner._owned_backends) == 0
-
-        # Final recovery installs one healthy backend while keeping ownership bounded at 1.
-        monkeypatch.undo()
-        recovered = await owner.prepare_for_turn()
-        assert recovered.ready is True
-        assert len(built_backends) == 13
-        assert len(owner._owned_backends) == 1
-        assert owner._owned_backends[0] is built_backends[-1]
-        assert owner._closing_backends == {}
-        assert owner._active_runs == {}
-        for older in built_backends[:-1]:
-            assert older.retired is True
-            assert older.closed is True
-            assert older.close_count == 1
-        assert built_backends[-1].closed is False
+        yield resident.backend_owner, backends, build_hook
     finally:
-        await resident.close("done")
-    assert all(b.closed and b.close_count == 1 for b in built_backends)
-    assert owner._owned_backends == []
-    assert owner._closing_backends == {}
-    assert owner._active_runs == {}
+        await await_or_fail(resident.close("done"), what="close resident")
+
+
+@pytest.mark.parametrize("mode", ["success", "sync-raise", "stream-raise", "error-event", "resolution-failure"])
+async def test_backend_lifetime_sequential(backend_lifetime, mode: str) -> None:
+    owner, backends, build_hook = backend_lifetime
+    for _ in range(3):
+        assert (await owner.prepare_for_turn()).ready
+        current = backends[-1]
+        assert owner.connection_setup_count == 1
+        current.mode = mode
+        if mode == "sync-raise":
+            with pytest.raises(httpx.ConnectError):
+                owner.complete((), (), control=None)
+        elif mode == "resolution-failure":
+            def unavailable() -> None:
+                raise ConnectionError("provider offline")
+
+            build_hook.append(unavailable)
+            try:
+                assert (await owner.prepare_for_turn()).reason == "provider_offline"
+            finally:
+                build_hook.clear()
+        else:
+            run = owner.complete((), (), control=None)
+            if mode == "stream-raise":
+                with pytest.raises(httpx.ConnectError):
+                    await anext(run)
+                # Terminal exception releases ownership without a caller aclose().
+                assert current.close_count == 1
+            else:
+                try:
+                    event = await anext(run)
+                    assert not current.closed
+                    if mode == "success":
+                        assert event.delta == "ok"
+                        with pytest.raises(StopAsyncIteration):
+                            await anext(run)
+                    else:
+                        assert event.type is StreamEventType.ERROR
+                finally:
+                    await run.aclose()
+                    await run.aclose()
+        assert (await owner.prepare_for_turn()).ready
+        assert current.close_count == 1
+        assert owner.connection_setup_count == 1
+    await owner.aclose()
+    assert owner.connection_setup_count == 0
+    assert all(b.close_count == 1 for b in backends)
+
+
+@pytest.mark.parametrize("failure", ["stream-raise", "error-event"])
+async def test_backend_recovery_does_not_close_an_overlapping_run(backend_lifetime, failure: str) -> None:
+    owner, backends, _ = backend_lifetime
+    assert (await owner.prepare_for_turn()).ready
+    original = backends[-1]
+    other = owner.complete((), (), control=None)
+    original.mode = failure
+    first = owner.complete((), (), control=None)
+    try:
+        assert (await anext(other)).delta == "ok"
+        if failure == "stream-raise":
+            with pytest.raises(httpx.ConnectError):
+                await anext(first)
+        else:
+            assert (await anext(first)).type is StreamEventType.ERROR
+        with pytest.raises(ResidentProviderUnavailableError):
+            owner.complete((), (), control=None)
+        for _ in range(3):
+            assert (await owner.prepare_for_turn()).ready
+            assert original.close_count == 0, "recovery closed a transport still owned by another run"
+            assert not original.retired
+            assert owner.connection_setup_count == 2
+        await first.aclose()
+        assert original.close_count == 0
+        with pytest.raises(StopAsyncIteration):
+            await anext(other)
+        assert original.close_count == 1
+        assert owner.connection_setup_count == 1
+    finally:
+        await first.aclose()
+        await other.aclose()
+    await owner.aclose()
+    assert all(b.close_count == 1 for b in backends)
+
+
+@pytest.mark.parametrize("seam", ["iteration", "run-close", "transport-close"])
+async def test_backend_lifetime_cancellation(backend_lifetime, seam: str) -> None:
+    owner, backends, _ = backend_lifetime
+    assert (await owner.prepare_for_turn()).ready
+    current = backends[-1]
+    current.unwind.clear()
+    current.finish_close.clear()
+    current.mode = "block" if seam == "iteration" else "success"
+    run = owner.complete((), (), control=None)
+    waiter = None
+    try:
+        if seam == "iteration":
+            waiter = asyncio.create_task(anext(run))
+            await await_or_fail(current.entered.wait(), what="start iteration")
+            waiter.cancel()
+            await await_or_fail(current.unwinding.wait(), what="enter cancelled iteration unwind")
+        else:
+            assert (await anext(run)).delta == "ok"
+            waiter = asyncio.create_task(run.aclose())
+            await await_or_fail(current.unwinding.wait(), what="enter run close")
+        owner.retire()
+        assert (await owner.prepare_for_turn()).ready is False
+        assert not current.retired and not current.closing.is_set()
+        if seam == "transport-close":
+            current.unwind.set()
+            await await_or_fail(current.closing.wait(), what="enter transport close")
+        if seam == "iteration":
+            current.unwind.set()
+            await await_or_fail(current.closing.wait(), what="retire after cancelled iteration unwinds")
+        else:
+            waiter.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await await_or_fail(waiter, what="observe cancelled run waiter")
+        assert current.close_count == 0
+        assert owner.connection_setup_count == 1
+    finally:
+        current.iterate.set()
+        current.unwind.set()
+        current.finish_close.set()
+        if waiter is not None:
+            await await_or_fail(asyncio.gather(waiter, return_exceptions=True), what="drain run waiter")
+        await await_or_fail(run.aclose(), what="join run unwind")
+    assert current.close_count == 1
+    assert owner.connection_setup_count == 0
+
+
+@pytest.mark.parametrize("close_fails", [False, True])
+async def test_backend_owner_close_joins_live_run_and_duplicate_waiters(backend_lifetime, close_fails: bool) -> None:
+    owner, backends, _ = backend_lifetime
+    assert (await owner.prepare_for_turn()).ready
+    current = backends[-1]
+    current.close_error = RuntimeError("close failed") if close_fails else None
+    run = owner.complete((), (), control=None)
+    first = duplicate = None
+    try:
+        assert (await anext(run)).delta == "ok"
+        first = asyncio.create_task(owner.aclose())
+        # Join the resolve lock via the public API after the close waiter is scheduled.
+        assert not (await await_or_fail(asyncio.create_task(owner.prepare_for_turn()), what="reject recovery")).ready
+        duplicate = asyncio.create_task(owner.aclose())
+        assert not first.done()
+        assert not current.closing.is_set()
+        first.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await await_or_fail(first, what="cancel first close waiter")
+        await await_or_fail(run.aclose(), what="unwind the owner's final run")
+        outcome = await await_or_fail(duplicate, what="join owner close")
+        assert [failure.error for failure in outcome.failures] == (
+            [current.close_error] if close_fails else []
+        )
+        assert (await owner.aclose()).failures == ()
+        assert current.close_count == 1
+        assert owner.connection_setup_count == 0
+    finally:
+        await await_or_fail(run.aclose(), what="close run")
+        if first is not None:
+            await await_or_fail(asyncio.gather(first, return_exceptions=True), what="drain first close")
+        if duplicate is not None:
+            await await_or_fail(duplicate, what="drain duplicate close")
+
+
+@pytest.mark.parametrize("interruption", ["cancel-prepare", "owner-close"])
+async def test_backend_close_claims_late_worker_result(backend_lifetime, interruption: str) -> None:
+    owner, backends, build_hook = backend_lifetime
+    entered = asyncio.Event()
+    release = threading.Event()
+    loop = asyncio.get_running_loop()
+
+    def hold_build() -> None:
+        loop.call_soon_threadsafe(entered.set)
+        assert release.wait(timeout=hang_guard()), "release off-loop build"
+
+    build_hook.append(hold_build)
+    preparing = asyncio.create_task(owner.prepare_for_turn())
+    closing = None
+    close_started = asyncio.Event()
+
+    async def close_owner():
+        close_started.set()
+        return await owner.aclose()
+
+    try:
+        await await_or_fail(entered.wait(), what="enter off-loop build")
+        if interruption == "cancel-prepare":
+            preparing.cancel()
+        else:
+            closing = asyncio.create_task(close_owner())
+            await await_or_fail(close_started.wait(), what="start owner close")
+            assert not closing.done()
+        release.set()
+        if interruption == "cancel-prepare":
+            with pytest.raises(asyncio.CancelledError):
+                await await_or_fail(preparing, what="cancel prepare after build")
+        else:
+            assert not (await await_or_fail(preparing, what="discard late backend")).ready
+            await await_or_fail(closing, what="close late backend")
+    finally:
+        release.set()
+        await await_or_fail(asyncio.gather(preparing, return_exceptions=True), what="drain prepare")
+        await await_or_fail(owner.aclose(), what="drain owner")
+        if closing is not None:
+            await await_or_fail(closing, what="drain original close")
+    assert len(backends) == 1 and backends[0].close_count == 1
+    assert owner.connection_setup_count == 0
 
 
 @pytest.mark.asyncio
