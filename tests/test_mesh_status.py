@@ -1,7 +1,12 @@
 from __future__ import annotations
 
+import fcntl
 import os
+import subprocess
+import sys
+from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
+from threading import Event, current_thread
 
 import pytest
 
@@ -20,6 +25,7 @@ from zeta.mesh_status.receiver import (
 from zeta.storage_format import StorageFormatError, advance, verify
 
 PROJECT = "p_" + "a" * 32
+OTHER_PROJECT = "p_" + "b" * 32
 SENDER = f"sender/{PROJECT}/status"
 DECLARED = {"lanes": [], "blockers": [], "recent_merges": []}
 GRANT = {"capability": "status.publish", "projects": [PROJECT], "machines": ["receiver"], "conditions": []}
@@ -58,14 +64,18 @@ class MemorySigner:
         return self.key.sign(message)
 
 
+def status_certificate(trust, **updates):
+    fields = {"kind": "device", "principal": "device", "authority_ceiling": ["trusted_agent"],
+              "capability_ceiling": ["status.publish"], "source_ceiling": ["mesh_device"],
+              "target_ceiling": {"device_ids": ["receiver"], "project_ids": [PROJECT]}}
+    return trust.certificate(**(fields | updates))
+
+
 @pytest.fixture
 def pair(tmp_path):
     trust = make_trust(tmp_path / "test-home", epoch=26)
     trust.bootstrap(grants=[GRANT])
-    cert = trust.certificate(kind="device", principal="device", authority_ceiling=["trusted_agent"],
-                             capability_ceiling=["status.publish"], source_ceiling=["mesh_device"],
-                             target_ceiling={"device_ids": ["receiver"], "project_ids": [PROJECT]})
-    certificate = trust.install(cert)
+    certificate = trust.install(status_certificate(trust))
     directory = trust.home / "test-session"
     directory.mkdir(mode=0o700)
     fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
@@ -113,6 +123,215 @@ def test_publish_retry_rotate_revoke_and_receiver_metadata(pair):
             producer.refresh("heartbeat", facts=facts())
         with pytest.raises(AuthorityRefusal, match="policy_denied"):
             deliver(receiver, second)
+    finally:
+        close()
+
+
+@pytest.mark.platform
+@pytest.mark.parametrize(("policy_updates", "certificate_updates", "code"), [
+    pytest.param({"grants": [], "defaults": dict.fromkeys(w.DEFAULTS, False) | {"new_sessions": True,
+                                                                             "cross_project_requests": True}},
+                 {}, "policy_denied", id="defaults-are-not-a-standing-grant"),
+    pytest.param({"grants": [GRANT | {"capability": "peer.request"}]}, {}, "policy_denied", id="grant-capability"),
+    pytest.param({"grants": [GRANT | {"machines": ["other"]}]}, {}, "policy_denied", id="grant-device"),
+    pytest.param({"grants": [GRANT | {"projects": [OTHER_PROJECT]}]}, {}, "policy_denied", id="grant-project"),
+    pytest.param({"grants": [GRANT], "require_tap": [{"capabilities": ["status.publish"], "projects": [PROJECT],
+                                                   "machines": ["receiver"], "conditions": []}]},
+                 {}, "policy_requires_tap", id="tap-overrides-grant"),
+    pytest.param({}, {"kind": "trusted_agent", "principal": "trusted_agent", "source_ceiling": ["mesh_agent"]},
+                 "certificate_ceiling", id="non-device-certificate"),
+    pytest.param({}, {"capability_ceiling": ["peer.request"]}, "certificate_ceiling", id="certificate-capability"),
+    pytest.param({}, {"target_ceiling": {"device_ids": ["other"], "project_ids": [PROJECT]}},
+                 "certificate_ceiling", id="certificate-device"),
+    pytest.param({}, {"target_ceiling": {"device_ids": ["receiver"], "project_ids": [OTHER_PROJECT]}},
+                 "certificate_ceiling", id="certificate-project"),
+])
+def test_status_requires_standing_grant_and_device_certificate(pair, policy_updates, certificate_updates, code):
+    trust, producer, receiver, directory = pair
+    baseline = producer.publish(DECLARED, 0, facts=facts())
+    tbs = baseline["tbs"]
+    if policy_updates:
+        policy = trust.successor(**policy_updates)
+        trust.policy.activate_policy(sign("policy", policy, trust.operator), trust.policy.inspect().state_revision)
+        tbs["observed"]["policy"].update(revision=policy["revision"], hash=w.object_digest("policy", policy))
+    if certificate_updates:
+        certificate = trust.install(status_certificate(trust, **certificate_updates))
+        tbs["signer"]["certificate_id"] = certificate
+        producer = MeshStatus(trust.home, 26, producer.directory_fd, device_id="receiver", certificate_id=certificate,
+                              signer=MemorySigner(trust.subject), clock=trust.clock)
+    local_file = directory / store.LOCAL
+    receiver_file = trust.home / "mesh" / store.RECEIVERS
+    before = local_file.read_bytes(), receiver_file.read_bytes()
+    with pytest.raises(AuthorityRefusal, match=rf"^{code}$"):
+        producer.publish(DECLARED, 1, facts=facts())
+    with pytest.raises(AuthorityRefusal, match=rf"^{code}$"):
+        deliver(receiver, sign("status", tbs, trust.subject))
+    assert (local_file.read_bytes(), receiver_file.read_bytes()) == before
+    assert receiver.list_verified() == []
+
+
+@pytest.mark.platform
+def test_receiver_capacity_prunes_expired_tombstone_before_admission(pair):
+    trust, producer, receiver, _ = pair
+    receiver_file = trust.home / "mesh" / store.RECEIVERS
+    assert w.decode(receiver_file.read_bytes())["heads"] == []
+    first = producer.publish(DECLARED, 0, facts=facts())
+    assert deliver(receiver, first) == "verified"
+
+    trust.clock.now += timedelta(seconds=1)
+
+    def rotate(previous, number):
+        tbs = previous["tbs"]
+        return sign("status", tbs | {
+            "orchestrator_id": f"{number:032x}", "observed_at": w.ts(trust.clock.now),
+            "expires_at": w.ts(trust.clock.now + schema.LIFETIME),
+            "rotation": {"kind": "controlled", "retires_orchestrator_id": tbs["orchestrator_id"],
+                         "retired_revision": tbs["revision"], "retired_digest": w.sha(w.canonical(previous))},
+        }, trust.subject)
+
+    # Controlled rotations fill the cap with one live head and 255 tombstones.
+    latest = first
+    for number in range(1, 256):
+        latest = rotate(latest, number)
+        assert deliver(receiver, latest, trust.clock.now) == "verified"
+    full = receiver_file.read_bytes()
+    assert len(w.decode(full)["heads"]) == 256
+    overflow = rotate(latest, 256)
+    with pytest.raises(AuthorityRefusal, match="^receiver_capacity$"):
+        deliver(receiver, overflow, trust.clock.now)
+    assert receiver_file.read_bytes() == full
+    assert receiver.get_verified("receiver") == latest["tbs"]
+
+    trust.clock.now = NOW + schema.LIFETIME + schema.SKEW
+    assert deliver(receiver, overflow, NOW + timedelta(seconds=1)) == "verified"
+    heads = w.decode(receiver_file.read_bytes())["heads"]
+    assert len(heads) == 256
+    assert first["tbs"]["orchestrator_id"] not in {row["orchestrator_id"] for row in heads}
+    assert receiver.get_verified("receiver") == overflow["tbs"]
+
+
+@pytest.mark.platform
+@pytest.mark.parametrize("unsafe", ["mode", "symlink", "hardlink", "directory"])
+def test_receiver_fails_closed_on_unsafe_file(pair, unsafe):
+    trust, producer, receiver, _ = pair
+    signed = producer.publish(DECLARED, 0, facts=facts())
+    close = subscribe(trust.home, lambda *_: None)
+    try:
+        assert deliver(receiver, signed) == "verified"
+        receiver_file = trust.home / "mesh" / store.RECEIVERS
+        preserved = receiver_file.read_bytes()
+        original = receiver_file.with_suffix(".original")
+        if unsafe == "mode":
+            receiver_file.chmod(0o644)
+            original = receiver_file
+        elif unsafe == "hardlink":
+            original.hardlink_to(receiver_file)
+        else:
+            receiver_file.rename(original)
+            if unsafe == "symlink":
+                receiver_file.symlink_to(original)
+            else:
+                receiver_file.mkdir(mode=0o700)
+        before = receiver_file.lstat()
+        with pytest.raises(AuthorityRefusal, match="^receiver_corrupt$"):
+            deliver(receiver, signed)
+        assert receiver.list_verified() == []
+        after = receiver_file.lstat()
+        assert (after.st_mode, after.st_ino, after.st_nlink) == (before.st_mode, before.st_ino, before.st_nlink)
+        assert original.read_bytes() == preserved
+    finally:
+        close()
+
+
+@pytest.mark.platform
+def test_exact_duplicate_reprojects_after_crash_without_new_verification(pair):
+    trust, producer, _, _ = pair
+    signed = producer.publish(DECLARED, 0, facts=facts())
+    code = """
+import os
+import sys
+from pathlib import Path
+from zeta.authority import wire
+from zeta.mesh_status.receiver import MeshStatusReceiver, authenticated_ingress, message_id, subscribe
+
+home, stamp, sender = sys.argv[1:]
+home, now = Path(home), wire.timestamp(stamp)
+raw = sys.stdin.buffer.read()
+
+def crash(event, body):
+    if event == "mesh_status_verified":
+        os._exit(42)  # Durable replay state exists, but import never returns to its caller.
+
+subscribe(home, crash)
+MeshStatusReceiver(home, 26, clock=lambda: now).import_relay(
+    authenticated_ingress(sender, "a" * 32, message_id(raw), now), raw)
+"""
+    crashed = subprocess.run([sys.executable, "-c", code, str(trust.home), w.ts(NOW), SENDER],
+                             input=w.canonical(signed), timeout=hang_guard(), check=False)
+    assert crashed.returncode == 42
+    receiver_file = trust.home / "mesh" / store.RECEIVERS
+    before = receiver_file.stat().st_ino, receiver_file.read_bytes()
+    restarted = MeshStatusReceiver(trust.home, 26, clock=trust.clock)
+    assert restarted.list_verified() == []
+    seen = []
+    close = subscribe(trust.home, lambda event, body: seen.append(event))
+    try:
+        assert deliver(restarted, signed) == "duplicate"
+        assert restarted.get_verified("receiver") == signed["tbs"]
+        assert (receiver_file.stat().st_ino, receiver_file.read_bytes()) == before
+        assert seen == []
+    finally:
+        close()
+
+
+@pytest.mark.platform
+def test_import_serializes_with_authority_write(pair, monkeypatch):
+    trust, producer, _, _ = pair
+    signed = producer.publish(DECLARED, 0, facts=facts())
+    policy = sign("policy", trust.successor(grants=[]), trust.operator)
+    revision = trust.policy.inspect().state_revision
+    fence = (trust.home / "mesh" / store.FENCE).stat()
+    importing, resume_import, writer_contended = Event(), Event(), Event()
+    real_flock = fcntl.flock
+
+    def import_clock():
+        importing.set()
+        assert resume_import.wait(hang_guard()), "import was not released"
+        return NOW
+
+    def observe_writer_flock(fd, operation):
+        info = os.fstat(fd)
+        same_fence = (info.st_dev, info.st_ino) == (fence.st_dev, fence.st_ino)
+        if current_thread().name.startswith("status-writer") and same_fence:
+            # Observe real contention, then let the production call block normally.
+            with pytest.raises(BlockingIOError):
+                real_flock(fd, operation | fcntl.LOCK_NB)
+            writer_contended.set()
+        return real_flock(fd, operation)
+
+    receiver = MeshStatusReceiver(trust.home, 26, clock=import_clock)
+    seen = []
+    close = subscribe(trust.home, lambda event, body: seen.append((event, body)))
+    monkeypatch.setattr(fcntl, "flock", observe_writer_flock)
+    try:
+        with (ThreadPoolExecutor(max_workers=1) as reader,
+              ThreadPoolExecutor(max_workers=1, thread_name_prefix="status-writer") as writer):
+            imported = reader.submit(deliver, receiver, signed)
+            try:
+                assert importing.wait(hang_guard()), "import did not reach the fenced clock"
+                written = writer.submit(trust.policy.activate_policy, policy, revision)
+                assert writer_contended.wait(hang_guard()), "authority write did not contend on the status fence"
+            finally:
+                resume_import.set()
+            assert imported.result(timeout=hang_guard()) == "verified"
+            assert written.result(timeout=hang_guard()).state_revision == revision + 1
+        assert receiver.list_verified() == []
+        assert seen == [("mesh_status_verified", signed["tbs"]), ("mesh_status_invalidated", {
+            "heads": [{"device_id": "receiver", "orchestrator_id": signed["tbs"]["orchestrator_id"]}],
+            "reason": "authority_changed", "authority_state_revision": revision + 1,
+        })]
+        with pytest.raises(AuthorityRefusal, match="^policy_denied$"):
+            deliver(receiver, signed)
     finally:
         close()
 
@@ -334,9 +553,6 @@ async def test_loopback_relay_commits_before_ack_and_never_writes_inbox(tmp_path
 
 @pytest.mark.platform
 def test_revocation_in_another_process_removes_only_the_local_projection(pair):
-    import subprocess
-    import sys
-
     trust, producer, receiver, _ = pair
     signed = producer.publish(DECLARED, 0, facts=facts())
     assert deliver(receiver, signed) == "verified"

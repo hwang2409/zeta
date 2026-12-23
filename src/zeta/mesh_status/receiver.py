@@ -128,30 +128,39 @@ def _invalidate(row, reason, head):
 
 
 def _notify(home, state, head, changes):
+    _reconcile_projections(home, state, changes)
+    if changes:
+        _publish_invalidations(home, head, changes)
+
+
+def _reconcile_projections(home, state, changes):
     # A process that missed another process's commit emits a removal only
     # for rows it actually projected. The disk transition never repeats.
-    active = {_identity(r): r["digest"] for r in state["heads"] if r["state"] == "active"} if state else {}
-    inactive = {_identity(r): r["invalidated_reason"] for r in state["heads"]
-                if r["state"] == "invalidated"} if state else {}
+    rows = {_identity(row): row for row in state["heads"]} if state else {}
+    missing_reason = "expired" if state else "authority_changed"
     projections = _PROJECTIONS[home.absolute()]
     for key, (digest, _) in tuple(projections.items()):
-        if key not in active:
-            projections.pop(key)
-            reason = inactive.get(key, "expired" if state else "authority_changed")
-            if not any(key in keys for keys in changes.values()):
-                changes.setdefault(reason, set()).add(key)
-        elif active[key] != digest:
-            projections.pop(key)
-            changes.setdefault("superseded", set()).add(key)
-    if changes:
-        # One bounded aggregate per operation, even when expiry and policy
-        # change affect different heads in the same replace.
-        reason = next(r for r in REASONS if r in changes)
-        keys = sorted(set().union(*changes.values()))
-        for offset in range(0, len(keys), MAX_HEADS):
-            batch = [{"device_id": d, "orchestrator_id": o} for d, o in keys[offset:offset + MAX_HEADS]]
-            enqueue(home, EVENT_INVALIDATED, {"heads": batch, "reason": reason,
-                                             "authority_state_revision": head.state_revision})
+        row = rows.get(key)
+        if row is not None and row["state"] == "active":
+            if row["digest"] != digest:
+                projections.pop(key)
+                changes.setdefault("superseded", set()).add(key)
+            continue
+        projections.pop(key)
+        if not any(key in keys for keys in changes.values()):
+            reason = row["invalidated_reason"] if row is not None else missing_reason
+            changes.setdefault(reason, set()).add(key)
+
+
+def _publish_invalidations(home, head, changes):
+    # One bounded aggregate per operation, even when expiry and policy
+    # change affect different heads in the same replace.
+    reason = next(r for r in REASONS if r in changes)
+    keys = sorted(set().union(*changes.values()))
+    for offset in range(0, len(keys), MAX_HEADS):
+        batch = [{"device_id": d, "orchestrator_id": o} for d, o in keys[offset:offset + MAX_HEADS]]
+        enqueue(home, EVENT_INVALIDATED, {"heads": batch, "reason": reason,
+                                         "authority_state_revision": head.state_revision})
 
 
 def _reconcile(state, head, now, *, invalid_authority=False):
