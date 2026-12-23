@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 
 _EXIT_USAGE = 2
@@ -30,7 +31,7 @@ _DISALLOWED_ROOT_FLAGS = (
 
 def add_resident_parser(commands: argparse._SubParsersAction) -> None:
     resident = commands.add_parser(
-        "resident", help="run a foreground resident relay session"
+        "resident", help="run or inspect a foreground resident relay session"
     )
     subcommands = resident.add_subparsers(dest="resident_action", required=True)
     run_parser = subcommands.add_parser(
@@ -50,6 +51,18 @@ def add_resident_parser(commands: argparse._SubParsersAction) -> None:
         help="exact registered project ID owning the session",
     )
     run_parser.set_defaults(resident_handler=run_resident_cli)
+
+    health_parser = subcommands.add_parser(
+        "health",
+        help="print the derived health snapshot JSON for an exact resident session",
+    )
+    health_parser.add_argument(
+        "--session",
+        required=True,
+        metavar="SESSION_ID",
+        help="exact 32-hex resident session ID",
+    )
+    health_parser.set_defaults(resident_handler=health_resident_cli)
 
 
 def _rejected_root_flag(args: argparse.Namespace) -> str | None:
@@ -109,4 +122,37 @@ def run_resident_cli(args: argparse.Namespace) -> int:
         return EXIT_STORAGE_OR_RUNTIME_ERROR
 
 
-__all__ = ["add_resident_parser", "run_resident_cli"]
+def health_resident_cli(args: argparse.Namespace) -> int:
+    """Execute ``zeta resident health`` and print one compact full JSON object."""
+    if (rejected := _rejected_root_flag(args)) is not None:
+        print(
+            f"zeta resident health: root flag {rejected} is not allowed with resident health",
+            file=sys.stderr,
+        )
+        return _EXIT_USAGE
+
+    from ..core.session import env_home
+    from ..resident import (
+        EXIT_OK,
+        EXIT_SESSION_INVALID,
+        ResidentHealthError,
+        read_resident_health,
+    )
+
+    try:
+        health = read_resident_health(env_home(), args.session)
+    except ResidentHealthError as exc:
+        print(f"zeta resident health: {exc}", file=sys.stderr)
+        return EXIT_SESSION_INVALID
+    print(
+        json.dumps(
+            health.to_dict(),
+            separators=(",", ":"),
+            sort_keys=True,
+            ensure_ascii=True,
+        )
+    )
+    return EXIT_OK
+
+
+__all__ = ["add_resident_parser", "health_resident_cli", "run_resident_cli"]

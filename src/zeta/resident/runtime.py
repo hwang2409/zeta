@@ -11,7 +11,7 @@ from contextlib import suppress
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any, Literal, get_args
+from typing import Any, Literal
 
 from ..accounts.home import AccountHomes
 from ..attention_forks import read_attention_fork
@@ -60,6 +60,18 @@ from ..storage_format import (
 )
 from ._execution import ResidentExecutionOwner, _InboxIntegrityError
 from .backend import ResidentBackendOwner, validate_resident_provider_model
+from .health import (
+    RESIDENT_HEALTH_HEARTBEAT_SECONDS,
+    RESIDENT_HEALTH_REASONS,
+    ResidentHealth,
+    ResidentHealthError,
+    ResidentHealthPublisher,
+    ResidentHealthReason,
+    ResidentInboxState,
+    ResidentInboxTurnState,
+    ResidentProcessState,
+    write_resident_health,
+)
 
 EXIT_OK = 0
 EXIT_USAGE = 2
@@ -73,27 +85,6 @@ EXIT_SIGINT = 130
 
 _SESSION_ID_RE = re.compile(r"[0-9a-f]{32}\Z")
 _ACTIVE_TURN_ABORT_WAIT_SECONDS = 5.0
-
-ResidentProcessState = Literal[
-    "starting", "ready", "degraded", "stopping", "stopped", "failed", "stale"
-]
-ResidentRelayState = Literal["off", "joining", "live", "reconnecting", "degraded", "closed"]
-ResidentInboxState = Literal["healthy", "degraded", "closed"]
-ResidentInboxTurnState = Literal["idle", "scheduled", "running", "stopping"]
-ResidentHealthReason = Literal[
-    "assignment_budget_missing",
-    "assignment_budget_unreadable",
-    "relay_offline",
-    "relay_credentials_unavailable",
-    "relay_credentials_invalid",
-    "project_inbox_error",
-    "provider_credentials_unavailable",
-    "provider_auth_failed",
-    "provider_offline",
-    "budget_exhausted",
-    "runtime_error",
-]
-RESIDENT_HEALTH_REASONS = frozenset(get_args(ResidentHealthReason))
 
 
 def _utc_iso(now: datetime | None = None) -> str:
@@ -146,38 +137,6 @@ class ResidentExit:
     reason: ResidentHealthReason | None = None
 
 
-@dataclass(frozen=True, slots=True)
-class ResidentHealth:
-    """Exact in-memory projection matching schema ``zeta.resident_health_v1``."""
-
-    session_id: str
-    project_id: str
-    process: dict[str, Any]
-    relay: dict[str, Any]
-    inbox: dict[str, Any]
-    provider: dict[str, Any]
-    memory: dict[str, bool]
-    assignments: dict[str, Any]
-    tokens: dict[str, Any]
-    last_turn: dict[str, Any]
-    schema: Literal["zeta.resident_health_v1"] = "zeta.resident_health_v1"
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "schema": self.schema,
-            "session_id": self.session_id,
-            "project_id": self.project_id,
-            "process": dict(self.process),
-            "relay": dict(self.relay),
-            "inbox": dict(self.inbox),
-            "provider": dict(self.provider),
-            "memory": dict(self.memory),
-            "assignments": dict(self.assignments),
-            "tokens": dict(self.tokens),
-            "last_turn": dict(self.last_turn),
-        }
-
-
 def _failed_startup_health(
     *,
     session_id: str,
@@ -187,7 +146,7 @@ def _failed_startup_health(
     reason: ResidentHealthReason,
     relay_address: str | None = None,
 ) -> ResidentHealth:
-    now = _utc_iso()
+    now = max(started_at, _utc_iso())
     window_id, starts_at, ends_at = _default_window_bounds()
     return ResidentHealth(
         session_id=session_id,
@@ -609,6 +568,7 @@ class ResidentSession:
         budget_snapshot: BudgetWindowSnapshot,
         started_at: str,
         on_health_change: Callable[[ResidentHealth], None] | None = None,
+        heartbeat_interval: float = RESIDENT_HEALTH_HEARTBEAT_SECONDS,
     ) -> None:
         self._home = home
         self._session_id = session_id
@@ -623,7 +583,10 @@ class ResidentSession:
         self._budget_snapshot = budget_snapshot
         self._started_at = started_at
         self._on_health_change = on_health_change
+        self._heartbeat_interval = heartbeat_interval
+        self._health_publisher = ResidentHealthPublisher(home)
 
+        self._starting = True
         self._process_state: ResidentProcessState = "starting"
         self._exit_code: int | None = None
         self._inbox_reason: ResidentHealthReason | None = None
@@ -645,6 +608,7 @@ class ResidentSession:
         self._relay_send_degraded = False
         self._close_task: asyncio.Task[None] | None = None
         self._notification_task: asyncio.Task[Any] | None = None
+        self._heartbeat_task: asyncio.Task[None] | None = None
         self._execution = ResidentExecutionOwner(self)
 
         self._backend_owner._on_state_change = self._refresh_health
@@ -675,6 +639,7 @@ class ResidentSession:
         relay_transport: object | None = None,
         clock: UtcWindowClock | None = None,
         on_health_change: Callable[[ResidentHealth], None] | None = None,
+        heartbeat_interval: float = RESIDENT_HEALTH_HEARTBEAT_SECONDS,
     ) -> ResidentSession:
         started_at = _utc_iso()
         resolved_home = Path(home).expanduser().absolute()
@@ -707,6 +672,7 @@ class ResidentSession:
         try:
             budget_snapshot = await budget.open_resident(target.opened.store.execution_lease)
         except ResidentBudgetMissingError as exc:
+            await cls._release_validated_target(target)
             failed = _failed_startup_health(
                 session_id=session_id,
                 project_id=project_id,
@@ -715,9 +681,10 @@ class ResidentSession:
                 reason="assignment_budget_missing",
                 relay_address=target.relay_address,
             )
+            with suppress(ResidentHealthError, OSError):
+                await asyncio.to_thread(write_resident_health, resolved_home, failed)
             if on_health_change is not None:
                 on_health_change(failed)
-            await cls._release_validated_target(target)
             raise ResidentStartupError(
                 str(exc),
                 exit_code=EXIT_POLICY_INVALID,
@@ -725,6 +692,7 @@ class ResidentSession:
                 health=failed,
             ) from exc
         except BudgetError as exc:
+            await cls._release_validated_target(target)
             failed = _failed_startup_health(
                 session_id=session_id,
                 project_id=project_id,
@@ -733,9 +701,10 @@ class ResidentSession:
                 reason="assignment_budget_unreadable",
                 relay_address=target.relay_address,
             )
+            with suppress(ResidentHealthError, OSError):
+                await asyncio.to_thread(write_resident_health, resolved_home, failed)
             if on_health_change is not None:
                 on_health_change(failed)
-            await cls._release_validated_target(target)
             raise ResidentStartupError(
                 str(exc),
                 exit_code=EXIT_STORAGE_OR_RUNTIME_ERROR,
@@ -769,14 +738,19 @@ class ResidentSession:
             budget_snapshot=budget_snapshot,
             started_at=started_at,
             on_health_change=on_health_change,
+            heartbeat_interval=heartbeat_interval,
         )
         resident._loop._relay_state_callback = resident._on_relay_state_change
         resident._loop._resident_inbox_wake = resident._execution.wake
-        resident._publish_health()
         try:
-            await resident._loop.activate()
-            resident._loop.set_background_wake_callback(None)
-            await resident._execution.reconcile_startup()
+            await resident._publish_health_now()
+            with resident._health_publisher.defer():
+                await resident._loop.activate()
+                resident._loop.set_background_wake_callback(None)
+                await resident._execution.reconcile_startup()
+                resident._starting = False
+                resident._process_state = resident._compute_live_process_state()
+                await resident._publish_health_now()
         except BudgetError as exc:
             await resident.close(
                 "budget_unreadable",
@@ -817,7 +791,7 @@ class ResidentSession:
                 health=resident.health(),
             ) from exc
         resident._execution.start()
-        resident._refresh_health()
+        resident._start_heartbeat()
         return resident
 
     @staticmethod
@@ -882,13 +856,58 @@ class ResidentSession:
         return "degraded"
 
     def _refresh_health(self) -> None:
-        if self._process_state not in {"stopping", "stopped", "failed", "stale"}:
+        if self._closed:
+            return  # Never queue live updates behind the terminal write.
+        if not self._starting and self._process_state not in {"stopping", "stopped", "failed", "stale"}:
             self._process_state = self._compute_live_process_state()
         self._publish_health()
 
     def _publish_health(self) -> None:
+        snap = self.health()
+        self._health_publisher.schedule(snap)
         if self._on_health_change is not None:
-            self._on_health_change(self.health())
+            self._on_health_change(snap)
+
+    async def _publish_health_now(self) -> None:
+        snap = self.health()
+        await self._health_publisher.publish_now(snap)
+        if self._on_health_change is not None:
+            self._on_health_change(snap)
+
+    def _start_heartbeat(self) -> None:
+        if self._heartbeat_interval <= 0 or self._heartbeat_task is not None:
+            return
+        self._heartbeat_task = asyncio.create_task(self._heartbeat_loop())
+
+    async def _heartbeat_loop(self) -> None:
+        try:
+            while not self._shutdown_latched and not self._closed:
+                try:
+                    await asyncio.wait_for(
+                        self._shutdown_event.wait(),
+                        timeout=self._heartbeat_interval,
+                    )
+                    return
+                except TimeoutError:
+                    if self._shutdown_latched or self._closed:
+                        return
+                    self._refresh_health()
+                    # Long reconciliation still gets one truthful update per heartbeat.
+                    await self.flush_health()
+        except asyncio.CancelledError:
+            return
+
+    async def _stop_heartbeat(self) -> None:
+        task = self._heartbeat_task
+        self._heartbeat_task = None
+        if task is not None and not task.done():
+            task.cancel()
+            with suppress(asyncio.CancelledError, Exception):
+                await task
+
+    async def flush_health(self) -> None:
+        """Await completion of any pending off-loop health publication."""
+        await self._health_publisher.flush()
 
     def health(self) -> ResidentHealth:
         snapshot = self._budget_snapshot
@@ -916,8 +935,10 @@ class ResidentSession:
             turn_state = self._inbox_turn_state
 
         process_state = (
-            self._compute_live_process_state()
-            if self._process_state in {"starting", "ready", "degraded"}
+            "starting"
+            if self._starting and self._process_state == "starting"
+            else self._compute_live_process_state()
+            if self._process_state in {"ready", "degraded"}
             else self._process_state
         )
         token_limit = snapshot.limits.tokens
@@ -936,7 +957,7 @@ class ResidentSession:
                 "state": process_state,
                 "pid": os.getpid(),
                 "started_at": self._started_at,
-                "updated_at": _utc_iso(),
+                "updated_at": max(self._started_at, _utc_iso()),
                 "exit_code": self._exit_code,
             },
             relay=relay,
@@ -1007,7 +1028,7 @@ class ResidentSession:
         started_at = self._last_turn.get("started_at") or _utc_iso()
         self._last_turn = {
             "started_at": started_at,
-            "ended_at": _utc_iso(),
+            "ended_at": max(started_at, _utc_iso()),
             "outcome": outcome,
             "error_code": error_code,
         }
@@ -1154,9 +1175,11 @@ class ResidentSession:
     ) -> None:
         del cause
         # 1. Latch terminal-reconciliation deferral BEFORE aborting any turn.
+        self._starting = False
         self._shutdown_latched = True
         self._admission_closed = True
         self._shutdown_event.set()
+        await self._stop_heartbeat()
         if reason is not None:
             self._inbox_reason = reason
         self._process_state = "stopping"
@@ -1210,7 +1233,11 @@ class ResidentSession:
             )
             self._inbox_turn_state = "idle"
             # 5. Publish terminal health after owned cleanup and lease release.
-            self._publish_health()
+            try:
+                await self._publish_health_now()
+            except (ResidentHealthError, OSError):
+                if self._on_health_change is not None:
+                    self._on_health_change(self.health())
 
 
 __all__ = [

@@ -50,8 +50,12 @@ from zeta.relay.client import Join, RelayClient, exchange_enrollment
 from zeta.resident import (
     EXIT_OK,
     EXIT_STORAGE_OR_RUNTIME_ERROR,
+    ResidentHealth,
     ResidentSession,
     ResidentStartupError,
+)
+from zeta.resident import (
+    health as resident_health,
 )
 from zeta.resident._execution import terminal_reply_title
 from zeta.runtime._async_close import CloseOutcome
@@ -1447,6 +1451,7 @@ async def test_shutdown_after_started_defers_outcome_unknown_until_next_startup_
 @pytest.mark.asyncio
 async def test_relay_outage_513_backlog_utc_rollover_and_reconnect_drain(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     clock = _MutableClock(_DAY_1)
     home, _, session_id, project_id, relay_address = await _create_resident_fixture_async(
@@ -1530,7 +1535,7 @@ async def test_relay_outage_513_backlog_utc_rollover_and_reconnect_drain(
     wire.handler = gated_handle  # type: ignore[assignment]
 
     resident = await ResidentSession.open(
-        home, session_id, project_id, relay_transport=wire, clock=clock
+        home, session_id, project_id, relay_transport=wire, clock=clock, heartbeat_interval=0
     )
     try:
         await await_or_fail(resident.wait_until_idle(), what="outage reached 512 bound")
@@ -1574,9 +1579,42 @@ async def test_relay_outage_513_backlog_utc_rollover_and_reconnect_drain(
                 await lease.settle({"input_tokens": 5, "output_tokens": 5})
 
         resident.backend_owner._backend_builder = _make_backend_builder(day2_handler, [])
+        await resident.flush_health()
+        published: list[int] = []
+        quiet_published = asyncio.Event()
+        loop = asyncio.get_running_loop()
+        write_health = resident_health.write_resident_health
+
+        def count_health(home: Path, health: ResidentHealth) -> Path:
+            reconciling = health.assignments["reconciling"]
+            published.append(reconciling)
+            path = write_health(home, health)
+            if reconciling == 0:
+                loop.call_soon_threadsafe(quiet_published.set)
+            return path
+
+        drain_write_counts: list[int] = []
+        drain_terminal_records = resident._execution._drain_terminal_records
+
+        async def observe_drain(ordered):
+            before = len(published)
+            progressed = await drain_terminal_records(ordered)
+            if len(ordered) == 512 and progressed:
+                drain_write_counts.append(len(published) - before)
+            return progressed
+
+        # test-contract: seam the 512-record batch has no public entry/exit signal
+        monkeypatch.setattr(resident._execution, "_drain_terminal_records", observe_drain)
+        monkeypatch.setattr(resident_health, "write_resident_health", count_health)
         outage_active = False
+        started = loop.time()
         resident.wake_inbox()
         await await_or_fail(resident.wait_until_idle(), what="drained 512 intents and ran Day 2 prefix")
+        elapsed = loop.time() - started
+        await await_or_fail(quiet_published.wait(), what="quiet health publication without flush")
+        print(f"reconnect: {elapsed:.3f}s, drain writes={drain_write_counts}, quiet writes={published}")
+        assert drain_write_counts == [0], "no durable health writes inside the 512-intent drain"
+        assert published == [0], "publish exactly one final snapshot after the productive passes"
 
         h_after = resident.health()
         assert h_after.assignments["window_id"] == "2027-07-02"

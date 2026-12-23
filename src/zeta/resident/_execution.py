@@ -652,13 +652,17 @@ class ResidentExecutionOwner:
     async def _supervisor_loop(self) -> None:
         try:
             while not self._stopping():
-                self._wake_event.clear()
-                self._idle_event.clear()
-                progressed, fatal = await self._run_pass_guarded()
-                if fatal or self._stopping():
-                    return
-                if progressed or self._wake_event.is_set():
-                    continue
+                # Keep one live snapshot for the entire run of productive passes.
+                # A wake or a pass that made progress is not a quiet boundary.
+                with self._session._health_publisher.defer():
+                    while True:
+                        self._wake_event.clear()
+                        self._idle_event.clear()
+                        progressed, fatal = await self._run_pass_guarded()
+                        if fatal or self._stopping():
+                            return
+                        if not progressed and not self._wake_event.is_set():
+                            break
                 await self._wait_for_wake()
         finally:
             self._idle_event.set()

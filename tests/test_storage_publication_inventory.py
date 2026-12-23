@@ -87,6 +87,8 @@ _RAW_PUBLICATION = {
     ("server/transport.py", "write_connection_file", "os.replace"),
     # Redacted transient process status, visible only under the active lease.
     ("subscription_proxy/status.py", "_publish", "os.replace"),
+    # Lease-checked diagnostic projection, not authoritative session or budget state.
+    ("resident/health.py", "write_resident_health", "os.replace"),
     ("remote/descriptor.py", "publish", "os.replace"),
     # Standalone enrollment secret, not session or project stored-format state.
     ("relay/credential.py", "_publish", "os.replace"),
@@ -133,6 +135,8 @@ _RAW_DELETION = {
     ("subscription_proxy/runtime.py", "_remove_descriptor", "unlink"),
     # Bounded cleanup of inactive process-status files, not stored session data.
     ("subscription_proxy/status.py", "_remove", "unlink"),
+    # Failed publication cleans up only its private staging file.
+    ("resident/health.py", "write_resident_health", "unlink"),
     # Removes only the unpublished temporary secret.
     ("relay/credential.py", "_publish", "unlink"),
     ("core/checkpoints/workspace.py", "_current_tree_sha", "unlink"),

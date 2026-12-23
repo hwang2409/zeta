@@ -272,10 +272,11 @@ FEATURE_EFFECTS: dict[FeatureDescriptor, str] = {
         'accepts standalone `relay_assignment_senders` full replacement (needs an advanced storage epoch)'
     ),
     FeatureDescriptor.RESIDENT_HEALTH_V1: (
-        'protocol 1.2 (needs an advanced storage epoch): with `session_tree_budget_windows_v1`, accepts '
-        '`assignment_limit: 200` on idle-root `new_session`/`resume`, enables `/resident-budget [enable]`, '
-        'and projects `session_tree_budget_window.assignments`; slice 4 adds the `resident_health` RPC under '
-        'this feature'
+        'protocol 1.2 (needs an advanced storage epoch): adds controller-only `resident_health` '
+        '(`zeta.resident_health_v1`) and `/resident-health <full-session-id>`; with '
+        '`session_tree_budget_windows_v1`, accepts `assignment_limit: 200` on idle-root '
+        '`new_session`/`resume`, enables `/resident-budget [enable]`, and projects '
+        '`session_tree_budget_window.assignments`'
     ),
     FeatureDescriptor.REFUSE_SECRETS_V1: (
         '`skill_write`, `agent_profile_write`, and `home_instruction_write` accept optional '

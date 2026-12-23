@@ -110,7 +110,8 @@ _zeta() {
                 resident)
                     case ${original_words[command_index+1]} in
                         run) _arguments '--session=[exact 32-hex session id]:session id:' '--project=[exact project id]:project id:' ;;
-                        *) _arguments '1:action:(run)' ;;
+                        health) _arguments '--session=[exact 32-hex session id]:session id:' ;;
+                        *) _arguments '1:action:(run health)' ;;
                     esac
                     ;;
                 completion)
@@ -264,9 +265,11 @@ def bash_script() -> str:
             ;;
         resident)
             if (( COMP_CWORD <= command_index + 1 )); then
-                COMPREPLY=( $(compgen -W "run" -- "$cur") )
+                COMPREPLY=( $(compgen -W "run health" -- "$cur") )
             elif [[ "$verb" == run && "$cur" == -* ]]; then
                 COMPREPLY=( $(compgen -W "--session --project" -- "$cur") )
+            elif [[ "$verb" == health && "$cur" == -* ]]; then
+                COMPREPLY=( $(compgen -W "--session" -- "$cur") )
             fi
             ;;
         completion)
