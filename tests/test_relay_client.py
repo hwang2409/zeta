@@ -10,6 +10,7 @@ import httpx
 import pytest
 
 from tests.support.fake_relay import ORIGIN, FakeRelay
+from tests.support.owned import await_or_fail
 from zeta.relay.client import (
     RelayClient,
     RelayError,
@@ -323,7 +324,7 @@ async def test_authority_carrier_opaque_retry_and_legacy_replay():
         carrier = ' {"x":1,"x":"é"}\n'
         assert (await client.send(*args, authority_envelope=carrier)).created
         async with aclosing(client.stream(receiver)) as frames:
-            cursor, message = await asyncio.wait_for(anext(frames), 10)
+            cursor, message = await await_or_fail(anext(frames), what="read authority carrier frame")
             assert message.authority_envelope.encode() == carrier.encode()
             assert carrier not in repr(message)
         fake.authority = False
@@ -334,7 +335,7 @@ async def test_authority_carrier_opaque_retry_and_legacy_replay():
         with pytest.raises(RelayError, match="409.*capability_unavailable"):
             await client.send(sender, "4" * 32, *args[2:], authority_envelope=carrier)
         async with aclosing(client.stream(receiver)) as frames:
-            replay_cursor, message = await asyncio.wait_for(anext(frames), 10)
+            replay_cursor, message = await await_or_fail(anext(frames), what="read authority carrier frame")
             assert replay_cursor == cursor and message.authority_envelope is None
 
 
@@ -350,5 +351,5 @@ async def test_authority_carrier_decoded_utf8_cap():
                 await client.send(*args, authority_envelope=invalid)
         assert (await client.send(*args, authority_envelope="🐱" * 2048)).created
         async with aclosing(client.stream(receiver)) as frames:
-            _, message = await asyncio.wait_for(anext(frames), 10)
+            _, message = await await_or_fail(anext(frames), what="read authority carrier frame")
             assert message.authority_envelope == "🐱" * 2048

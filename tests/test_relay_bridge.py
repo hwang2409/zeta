@@ -654,5 +654,20 @@ async def test_explicit_unsupported_authority_fallback_is_a_new_information_inte
     assert sent["authority_carried"] is False and sent["id"] != message_id
     assert "authority_envelope" not in await h.wire.next("send")
     await h.wire.next("ack")
-    records = await h.records()
+    records = (await asyncio.to_thread(h.inbox.list, h.project))["new"]
     assert [(row["id"], row["authority"]) for row in records] == [(sent["id"], "information")]
+
+
+@pytest.mark.asyncio
+async def test_negotiated_carrier_is_not_acknowledged_without_durable_verification(harness):
+    h = harness
+    h.wire.fake.authority = True
+    await h.join()
+    sent = await h.bridge.send(
+        h.address, "change_request", "relay work", "no verified effect",
+        message_id="4" * 32, authority_envelope="{}",
+    )
+    assert sent["authority_carried"] is True
+    await h.clock.pending(1)
+    assert h.wire.calls["ack"] == 0
+    assert await h.records() == []
