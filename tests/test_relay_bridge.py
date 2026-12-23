@@ -637,3 +637,22 @@ async def test_cancelled_relay_action_drains_intent_save(harness, action):
     assert h.bridge.status()["address"] == saved
     assert not h.wire.fake._active_streams(h.address)
     assert h.wire.calls["leave"] == 1
+
+
+@pytest.mark.asyncio
+async def test_explicit_unsupported_authority_fallback_is_a_new_information_intent(harness):
+    h = harness
+    await h.join()
+    message_id = "4" * 32
+    args = (h.address, "change_request", "relay work", "only information on an old relay")
+    with pytest.raises(RelayError, match="409.*capability_unavailable"):
+        await h.bridge.send(*args, message_id=message_id, authority_envelope="{}")
+    assert h.wire.calls["send"] == 0
+    sent = await h.bridge.send(
+        *args, message_id=message_id, authority_envelope="{}", allow_unsigned_fallback=True,
+    )
+    assert sent["authority_carried"] is False and sent["id"] != message_id
+    assert "authority_envelope" not in await h.wire.next("send")
+    await h.wire.next("ack")
+    records = await h.records()
+    assert [(row["id"], row["authority"]) for row in records] == [(sent["id"], "information")]

@@ -333,21 +333,38 @@ class RelayBridge:
 
     async def send(
         self, to: str, kind: str, title: str, body: str, in_reply_to: str | None = None,
+        *, message_id: str | None = None, authority_envelope: str | None = None,
+        allow_unsigned_fallback: bool = False,
     ) -> dict[str, str | bool]:
-        message_id = uuid4().hex
+        """Send a signed intent with its preselected id, or send ordinary information."""
+        if authority_envelope is not None and message_id is None:
+            raise RelayError(422, "invalid_request")
+        message_id = message_id or uuid4().hex
+        signed = authority_envelope is not None
 
         async def deliver(join: Join):
-            return await self._client.send(join, message_id, to, kind, title, body, in_reply_to)
+            return await self._client.send(
+                join, message_id, to, kind, title, body, in_reply_to, authority_envelope=authority_envelope,
+            )
 
         try:
             result = await self._request(deliver)
         except RelayTransportError:
+            # The relay may already have stored the signed intent. Retry exactly;
+            # an unsupported response on this retry cannot authorize a downgrade.
             result = await self._request(deliver)
         except RelayError as exc:
-            if (exc.status, exc.code) != (503, "busy"):
+            if (exc.status, exc.code) == (503, "busy"):
+                result = await self._request(deliver)
+            elif signed and allow_unsigned_fallback and (exc.status, exc.code) == (409, "capability_unavailable"):
+                message_id, authority_envelope = uuid4().hex, None
+                result = await self._request(deliver)
+            else:
                 raise
-            result = await self._request(deliver)
-        return {"id": result.id, "expires_at": _timestamp(result.expires_at), "retried": not result.created}
+        response = {"id": result.id, "expires_at": _timestamp(result.expires_at), "retried": not result.created}
+        if signed:
+            response["authority_carried"] = authority_envelope is not None
+        return response
 
     async def _request[T](self, call: Callable[[Join], Awaitable[T]]) -> T:
         join = self._active_join()
@@ -530,6 +547,9 @@ class RelayBridge:
                         break
                     if message.to != join.address or message.to_session_id != self._session_id:
                         raise RelayProtocolError("relay message target does not match the current join")
+                    if message.authority_envelope is not None:
+                        # Do not acknowledge a signed intent before the durable authority effect can be proved.
+                        raise RelayProtocolError("relay authority effect verification is unavailable")
                     if message.expires_at > self._now():
                         await self._import(cursor, message)
                     if not self._stream_current(join):

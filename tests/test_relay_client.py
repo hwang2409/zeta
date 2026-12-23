@@ -310,3 +310,45 @@ async def test_httpx_failures_do_not_expose_request_secrets(caplog):
     for error in (join_error.value, enroll_error.value):
         assert error.__context__ is None and error.__cause__ is None
         assert all(secret not in "".join(traceback.format_exception(error)) + caplog.text for secret in (credential.bearer, token))
+
+
+@pytest.mark.asyncio
+async def test_authority_carrier_opaque_retry_and_legacy_replay():
+    fake = FakeRelay(authority=True)
+    async with RelayClient(await _enroll(fake), transport=fake.transport) as client:
+        sender = await client.join("project", SESSION, "sender")
+        receiver = await client.join("project", OTHER_SESSION, "receiver")
+        args = (sender, MESSAGE_ID, receiver.address, "info", "title", "body")
+        # The relay must not parse, canonicalize, or normalize even malformed inner JSON.
+        carrier = ' {"x":1,"x":"é"}\n'
+        assert (await client.send(*args, authority_envelope=carrier)).created
+        async with aclosing(client.stream(receiver)) as frames:
+            cursor, message = await asyncio.wait_for(anext(frames), 10)
+            assert message.authority_envelope.encode() == carrier.encode()
+            assert carrier not in repr(message)
+        fake.authority = False
+        receiver = await client.join("project", OTHER_SESSION, "receiver")
+        assert not (await client.send(*args, authority_envelope=carrier)).created
+        with pytest.raises(RelayError, match="409.*id_conflict"):
+            await client.send(*args, authority_envelope=carrier.strip())
+        with pytest.raises(RelayError, match="409.*capability_unavailable"):
+            await client.send(sender, "4" * 32, *args[2:], authority_envelope=carrier)
+        async with aclosing(client.stream(receiver)) as frames:
+            replay_cursor, message = await asyncio.wait_for(anext(frames), 10)
+            assert replay_cursor == cursor and message.authority_envelope is None
+
+
+@pytest.mark.asyncio
+async def test_authority_carrier_decoded_utf8_cap():
+    fake = FakeRelay(authority=True)
+    async with RelayClient(await _enroll(fake), transport=fake.transport) as client:
+        sender = await client.join("project", SESSION, "sender")
+        receiver = await client.join("project", OTHER_SESSION, "receiver")
+        args = (sender, MESSAGE_ID, receiver.address, "info", "title", "body")
+        for invalid in ("", "🐱" * 2048 + "x", "\ud800", {}):
+            with pytest.raises(RelayError, match="422.*invalid_request"):
+                await client.send(*args, authority_envelope=invalid)
+        assert (await client.send(*args, authority_envelope="🐱" * 2048)).created
+        async with aclosing(client.stream(receiver)) as frames:
+            _, message = await asyncio.wait_for(anext(frames), 10)
+            assert message.authority_envelope == "🐱" * 2048

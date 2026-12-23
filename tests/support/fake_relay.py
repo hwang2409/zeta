@@ -11,6 +11,12 @@ from datetime import UTC, datetime, timedelta
 
 import httpx
 
+from zeta.relay.message import (
+    AUTHORITY_CAPABILITY,
+    AUTHORITY_FIELD,
+    valid_authority_carrier,
+)
+
 ORIGIN = "https://relay.example.test"
 _EPOCH = datetime(2026, 1, 1, tzinfo=UTC)
 _ID = re.compile(r"[0-9a-f]{32}")
@@ -47,6 +53,7 @@ class _Join:
     session_id: str
     bearer: str
     lease: float
+    authority: bool = False
     issued: int = 0
     stream: _Stream | None = None
 
@@ -96,8 +103,9 @@ class FakeRelay:
     machine ID; `issue_token` returns a fresh five-minute enrollment token.
     """
 
-    def __init__(self, clock: Callable[[], float] = lambda: 0) -> None:
+    def __init__(self, clock: Callable[[], float] = lambda: 0, *, authority: bool = False) -> None:
         self.clock = clock
+        self.authority = authority
         self.transport = httpx.MockTransport(self.handle)
         self.stream_opened = asyncio.Event()
         self._paused = False
@@ -174,8 +182,10 @@ class FakeRelay:
         elif len(live) >= 20:
             return _error(409, "join_limit")
         join = _Join(secrets.token_hex(16), machine, address, session, secrets.token_urlsafe(32), self.clock() + 90)
+        join.authority = self.authority and AUTHORITY_CAPABILITY in data.get("capabilities", [])
         self._joins[join.bearer] = join
         return httpx.Response(201, json={
+            **({"capabilities": [AUTHORITY_CAPABILITY] if join.authority else []} if self.authority else {}),
             "join_id": join.id, "address": address, "bearer": join.bearer, "lease_expires_at": _timestamp(join.lease),
         })
 
@@ -202,6 +212,10 @@ class FakeRelay:
         if not _matches(data.get("id"), _ID) or not all(isinstance(data.get(k), str) for k in ("to", "kind", "title", "body")):
             return _error(422, "invalid_request")
         request = {field: data.get(field) for field in ("id", "to", "kind", "title", "body", "in_reply_to")}
+        if AUTHORITY_FIELD in data:
+            if not valid_authority_carrier(data[AUTHORITY_FIELD]):
+                return _error(422, "invalid_request")
+            request[AUTHORITY_FIELD] = data[AUTHORITY_FIELD]
         message_id = request["id"]
         now = self.clock()
         sender = (join.address, join.session_id)
@@ -211,6 +225,8 @@ class FakeRelay:
                 return _error(409, "id_conflict")
             return httpx.Response(200, json={"id": message_id, "expires_at": _timestamp(old.expires)})
         recipient = next((j for j in self._joins.values() if j.address == request["to"] and self._live(j)), None)
+        if AUTHORITY_FIELD in request and not (join.authority and recipient and recipient.authority):
+            return _error(409, "capability_unavailable")
         if recipient is None:
             return _error(409, "recipient_not_joined")
         expires = now + 86400
@@ -256,7 +272,8 @@ class FakeRelay:
                 else:
                     cursor = message.cursor
                     join.issued = max(join.issued, cursor)
-                    data = json.dumps(message.data, ensure_ascii=False)
+                    row = message.data if join.authority else {k: v for k, v in message.data.items() if k != AUTHORITY_FIELD}
+                    data = json.dumps(row, ensure_ascii=False)
                     yield f"id: {cursor}\nevent: message\ndata: {data}\n\n".encode()
         finally:
             if join.stream is stream:
@@ -272,7 +289,9 @@ class FakeRelay:
     async def handle(self, request: httpx.Request) -> httpx.Response:
         route = (request.method, request.url.path)
         if route == ("GET", "/relay/healthz"):
-            return httpx.Response(200, json={"status": "ok"})
+            return httpx.Response(200, json={
+                "status": "ok", **({"capabilities": [AUTHORITY_CAPABILITY]} if self.authority else {}),
+            })
         if len(request.content) > 70 * 1024:
             return _error(413, "request_too_large")
         try:
