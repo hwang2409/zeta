@@ -1023,22 +1023,6 @@ class ToolRegistry(_RegistryPolicyMixin, _CallPreparationMixin, _LiveConfigRegis
             return _error_result(f"invalid arguments: {exc}", kind="invalid_arguments")
         return definition, capability, arguments
 
-    def _delivery_execution(self, call: ToolCall, definition: ToolDefinition, capability: ResolvedCapability):
-        binding = self.delivery_policy
-        if binding is None:
-            return "allow", None
-        revision = binding.current
-
-        def check() -> bool:
-            if self.delivery_policy is not binding or (
-                capability.requires_approval and binding.current is not revision
-            ) or not self.tool_is_allowed(call.name):
-                return False
-            current = self._current_execution(call)
-            return not isinstance(current, dict) and current[0] is definition
-
-        return revision.overlay.approval_mode if capability.requires_approval else "allow", check
-
     async def prepare_inline_shell_batch(
         self,
         commands: tuple[str, ...],

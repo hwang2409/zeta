@@ -270,7 +270,6 @@ ACCEPTED_KEY_SETS: Final[dict[str, frozenset[str]]] = {
     "approval_fact": frozenset({"action"}),
     "approval_display": frozenset({"effective_cwd", "resolved_path", "utf8_bytes"}),
     "child_run": frozenset({"run_id", "parent_run_id", "name", "task", "started_at"}),
-    "inbox_delegation": frozenset({"from_project", "kind"}),
     "pending_queue_closed": frozenset(),
     "client_delivery_accepted_outcome": frozenset({"accepted", "session_id", "delivery_tool_policy"}),
     "client_delivery_steer_accepted_outcome": frozenset({"accepted", "delivery_tool_policy"}),

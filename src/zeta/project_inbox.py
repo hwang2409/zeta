@@ -20,6 +20,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, TypedDict
 
+from ._unix_permissions import Absent, private_dir
 from .authority import Admission, AuthorityRefusal, AuthorityRequest
 from .authority import wire as w
 from .authority.store import (
@@ -412,10 +413,15 @@ class ProjectInbox:
     def _receipts(self, *, strict: bool = False) -> dict[str, InboxReceipt]:
         if not feature_enabled(self.observed_epoch, StorageFeature.MESH_AUTHORITY):
             return {}
-        home_fd = self.registry._storage_lease.directory_fd
         try:
-            return inbox_receipts(home_fd)
-        except AuthorityRefusal:
+            if strict:
+                return inbox_receipts(self.registry._storage_lease.directory_fd)
+            directory = private_dir(self.registry.root.parent, create=False)
+            if isinstance(directory, Absent):
+                return {}
+            with directory:
+                return inbox_receipts(directory.fd)
+        except (OSError, ValueError):
             if strict:
                 raise InboxError("cannot prove inbox effect reservations") from None
             return {}
