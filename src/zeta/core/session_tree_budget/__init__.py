@@ -1080,9 +1080,7 @@ class SessionTreeBudget:
 
     @contextmanager
     def _locked(
-        self,
-        *,
-        create: bool = False,
+        self, *, create: bool = False,
         after_writer: Callable[[], AbstractContextManager[Any]] | None = None,
     ):
         with (
@@ -1183,13 +1181,10 @@ class SessionTreeBudget:
                     pending = tuple(ledger.outbox)
 
         def transact() -> None:
-            result.append(
-                self._transact(
-                    capture,
-                    allow_capacity_refusal=allow_capacity_refusal,
-                    after_writer=around_transact,
-                )
+            committed = self._transact(
+                capture, allow_capacity_refusal=allow_capacity_refusal, after_writer=around_transact,
             )
+            result.append(committed)
 
         # Update the resident snapshot in commit order. Do not hold this lock
         # across conversation writes: dedupe arbitrates concurrent drainers.

@@ -60,7 +60,7 @@ class ProjectInboxNotificationMixin:
         self._project_inbox_owner_loop = asyncio.get_running_loop()
         self._project_inbox_publication_event = asyncio.Event()
         self._project_inbox_poll_done = asyncio.Event()
-        if self._resident_inbox_detached:
+        if getattr(self, "_resident_inbox_detached", False) is True:
             return
         self._project_inbox_poll_task = asyncio.create_task(
             self._project_inbox_supervisor()
@@ -346,7 +346,7 @@ class ProjectInboxNotificationMixin:
             or self.agent_depth > 0
         ):
             return
-        if self._resident_inbox_detached:
+        if getattr(self, "_resident_inbox_detached", False) is True:
             self.notify_project_inbox_publication()
             return
         event = getattr(self, "_project_inbox_publication_event", None)
@@ -373,7 +373,7 @@ class ProjectInboxNotificationMixin:
         into the turn: on timeout the turn goes on and the message arrives at
         the next step boundary.
         """
-        if self._resident_inbox_detached:
+        if getattr(self, "_resident_inbox_detached", False) is True:
             return
         done = getattr(self, "_project_inbox_poll_done", None)
         if done is None:
