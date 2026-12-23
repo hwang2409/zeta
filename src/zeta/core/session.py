@@ -25,7 +25,7 @@ from ..relay.address import canonical_relay_assignment_senders
 from ..skills import SkillCatalog
 from ..session_incarnation import create_incarnation
 from ..storage_format import (
-    StorageFeature, StorageFormatError, WriterLease, advance, feature_enabled, mapping_mutations, open_writer, release_later,
+    StorageFeature, StorageFormatError, WriterLease, advance, feature_enabled, open_writer, release_later,
     storage_upgrade,
 )
 from ..skills.agent_catalog import AgentCatalog
@@ -77,7 +77,6 @@ from .session_files import (
     atomic_publish_file,
     child_directory,
     copy_session_metadata,
-    write_session_file,
 )
 from ..project_registry import ProjectRegistryError
 from ..runtime.project_registry_state import (
@@ -95,8 +94,7 @@ from ..session_display import (
 )
 from .store.preview import first_user_message
 from .session_metadata import (
-    META_VERSION, OpenedSession, SessionMetadata, legacy_relay_authority_warning, prepare_metadata_publication,
-    warn_legacy_relay_authority,
+    META_VERSION, OpenedSession, SessionMetadata, legacy_relay_authority_warning, publish_metadata,
 )
 from .session_links import (
     _PROJECT_ROLES,
@@ -1003,7 +1001,10 @@ class SessionManager(PromptCompositionMixin, SessionPreferenceMixin):
             if directory_fd is None:
                 return False
             current = self._touch(self._read(session_id, directory_fd=directory_fd))
-            self._publish_metadata(directory_fd, current, sync=False)
+            publish_metadata(
+                self._storage_lease, directory_fd, current,
+                path=self.sessions_dir / current.session_id / "meta.json", sync=False,
+            )
             return True
 
     def persist_tool_policy(
@@ -1425,32 +1426,9 @@ class SessionManager(PromptCompositionMixin, SessionPreferenceMixin):
             self._write_unlocked(metadata, directory_fd=directory_fd)
 
     def _write_unlocked(self, metadata: SessionMetadata, *, directory_fd: int) -> None:
-        self._publish_metadata(directory_fd, metadata)
-
-    def _publish_metadata(self, directory_fd: int, metadata: SessionMetadata, *, sync: bool = True) -> None:
-        relay_enabled = feature_enabled(self._storage_lease.observed_epoch, StorageFeature.RELAY_ASSIGNMENT_SENDERS)
-        value, delete = prepare_metadata_publication(
-            metadata, relay_enabled=relay_enabled, path=self.sessions_dir / metadata.session_id / "meta.json"
+        publish_metadata(
+            self._storage_lease, directory_fd, metadata, path=self.sessions_dir / metadata.session_id / "meta.json",
         )
-        if relay_enabled:
-            try:
-                raw = load_session_json(read_session_file(directory_fd, "meta.json"))
-            except FileNotFoundError:
-                pass  # First publication has no legacy state.
-            else:
-                warn_legacy_relay_authority(raw, metadata.session_id)
-                if isinstance(raw, Mapping) and "relay_authority" in raw:
-                    sync = True  # The deletion is the durable migration marker.
-        self._storage_lease.publish_json(
-            directory_fd, "meta.json",
-            mapping_mutations(
-                value, delete=delete,
-                broad=("prompt_components", "selected_accounts", "account_switch_sequences", "native_context_boundaries"),
-            ),
-            lambda fd, name, data: write_session_file(fd, name, data, sync=sync),
-        )
-        if relay_enabled:
-            metadata._legacy_relay_authority = None
 
     def _metadata_lock(self, session_id: str, **kwargs):
         validate_session_id(session_id)

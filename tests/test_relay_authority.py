@@ -20,6 +20,7 @@ from tests.test_server_session_park import _until
 from tests.test_server_shared_session_interaction import FEATURES, JOIN, shared
 from zeta import project_inbox_provenance
 from zeta.core import session as session_module
+from zeta.core import session_metadata
 from zeta.core.session import (
     META_VERSION,
     SessionError,
@@ -442,7 +443,7 @@ def test_open_migrates_legacy_relay_authority_after_warning(tmp_path, monkeypatc
         f"legacy relay assignment trust for session {sid} was revoked; "
         "set exact senders with /relay-authority set <address>..."
     )
-    write = session_module.write_session_file
+    write = session_metadata.write_session_file
 
     def observe_publish(fd, name, data, **kwargs):
         if name == "meta.json":
@@ -455,7 +456,7 @@ def test_open_migrates_legacy_relay_authority_after_warning(tmp_path, monkeypatc
     fail = True
     with monkeypatch.context() as patch:
         # test-contract: seam check warning visibility before atomic metadata publication.
-        patch.setattr(session_module, "write_session_file", observe_publish)
+        patch.setattr(session_metadata, "write_session_file", observe_publish)
         with pytest.raises(OSError, match="test publication failure"):
             manager.open(sid)
         assert json.loads(path.read_text()) == raw

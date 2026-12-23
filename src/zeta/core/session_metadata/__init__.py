@@ -1,4 +1,4 @@
-"""Versioned session metadata parsing and serialization."""
+"""Versioned session metadata parsing, serialization, and publication."""
 
 from __future__ import annotations
 
@@ -15,8 +15,15 @@ from ...config.tool_policy import validate_tool_patterns
 from ...relay.address import canonical_relay_assignment_senders, valid_address
 from ...skills import SkillCatalog
 from ...skills.agent_catalog import AgentCatalog
+from ...storage_format import (
+    StorageFeature,
+    WriterLease,
+    feature_enabled,
+    mapping_mutations,
+)
+from ..checkpoints import load_session_json
 from ..session_execution import SessionExecutionLease
-from ..session_files import SessionError
+from ..session_files import SessionError, read_session_file, write_session_file
 from ..session_links import _PROJECT_ROLES
 from ..store import ConversationStore
 from ..store.prompt_composition import parse_prompt_recipe
@@ -70,21 +77,38 @@ def legacy_relay_authority_warning(session_id: str) -> str:
     )
 
 
-def prepare_metadata_publication(
-    metadata: SessionMetadata, *, relay_enabled: bool, path: Path
-) -> tuple[dict[str, Any], tuple[str, ...]]:
+def publish_metadata(
+    lease: WriterLease, directory_fd: int, metadata: SessionMetadata, *, path: Path, sync: bool = True,
+) -> None:
+    """Publish metadata under the caller's session locks for the pinned directory."""
+    relay_enabled = feature_enabled(lease.observed_epoch, StorageFeature.RELAY_ASSIGNMENT_SENDERS)
     value = metadata.to_storage_dict()
     if not relay_enabled:
         value.pop("relay_assignment_senders", None)
     # Refuse a shape the reader would reject, so no writer leaves an unreadable meta.json behind.
     SessionMetadata.from_dict(value, path=path)
     delete = tuple(field for field in ("tool_allow_layers", "relay_address") if field not in value)
-    return value, ((*delete, "relay_authority") if relay_enabled else delete)
-
-
-def warn_legacy_relay_authority(raw: object, session_id: str) -> None:
-    if isinstance(raw, Mapping) and raw.get("relay_authority") == "trusted_assignment":
-        logger.warning("%s", legacy_relay_authority_warning(session_id))
+    if relay_enabled:
+        delete = (*delete, "relay_authority")
+        try:
+            raw = load_session_json(read_session_file(directory_fd, "meta.json"))
+        except FileNotFoundError:
+            pass  # First publication has no legacy state.
+        else:
+            if isinstance(raw, Mapping) and "relay_authority" in raw:
+                if raw.get("relay_authority") == "trusted_assignment":
+                    logger.warning("%s", legacy_relay_authority_warning(metadata.session_id))
+                sync = True  # The deletion is the durable migration marker.
+    lease.publish_json(
+        directory_fd, "meta.json",
+        mapping_mutations(
+            value, delete=delete,
+            broad=("prompt_components", "selected_accounts", "account_switch_sequences", "native_context_boundaries"),
+        ),
+        lambda fd, name, data: write_session_file(fd, name, data, sync=sync),
+    )
+    if relay_enabled:
+        metadata._legacy_relay_authority = None
 
 
 @dataclass(slots=True)
