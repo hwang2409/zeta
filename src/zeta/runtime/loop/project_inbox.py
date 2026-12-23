@@ -42,6 +42,7 @@ class ProjectInboxNotificationMixin:
     _project_inbox_poll_done: asyncio.Event | None = None
     _project_inbox_owner_loop: asyncio.AbstractEventLoop | None = None
     _project_inbox_health_state: str = "healthy"
+    _resident_inbox_detached: bool = False
     tool_registry: Any
     store: Any
     agent_depth: int
@@ -57,6 +58,8 @@ class ProjectInboxNotificationMixin:
         self._project_inbox_owner_loop = asyncio.get_running_loop()
         self._project_inbox_publication_event = asyncio.Event()
         self._project_inbox_poll_done = asyncio.Event()
+        if self._resident_inbox_detached:
+            return
         self._project_inbox_poll_task = asyncio.create_task(
             self._project_inbox_supervisor()
         )
