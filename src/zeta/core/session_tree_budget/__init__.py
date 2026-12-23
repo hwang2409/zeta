@@ -42,7 +42,7 @@ from ._resident import (
     ResidentReconciliation,
     ResidentReplyReason,
     apply_admit_assignments,
-    apply_finish_assignment,
+    apply_finish_assignments,
     apply_mark_replies_accepted,
     apply_mark_started,
     apply_stage_terminal_reply,
@@ -1455,13 +1455,22 @@ class SessionTreeBudget:
     async def stage_terminal_reply(
         self, assignment_id: str, reason: ResidentReplyReason, envelope: RelayEnvelope,
     ) -> ReplyIntent:
-        intent, _ = await self._update(
-            lambda _, __, ledger: apply_stage_terminal_reply(
-                ledger, assignment_id, reason, envelope, is_timestamp=_timestamp, error_factory=BudgetError,
-            ),
-            lambda pair: BudgetUpdate(pair[1]),
-        )
-        return intent
+        return (await self.stage_terminal_replies(reason, {assignment_id: envelope}))[assignment_id]
+
+    async def stage_terminal_replies(
+        self, reason: ResidentReplyReason, envelopes: Mapping[str, RelayEnvelope],
+    ) -> dict[str, ReplyIntent]:
+        """Stage immutable terminal intents together, before any remote send."""
+        def stage(_epoch: int, _fd: int, ledger: _BudgetLedger | None):
+            return {
+                aid: apply_stage_terminal_reply(
+                    ledger, aid, reason, envelope, is_timestamp=_timestamp, error_factory=BudgetError,
+                )
+                for aid, envelope in envelopes.items()
+            }, ledger.snapshot() if ledger is not None else None
+
+        intents, _ = await self._update(stage, lambda result: BudgetUpdate(result[1]))
+        return intents
 
     async def mark_replies_accepted(self, assignment_ids: Sequence[str]) -> None:
         """Publish one atomic acceptance for replies already proven delivered."""
@@ -1473,8 +1482,12 @@ class SessionTreeBudget:
         )
 
     async def finish_assignment(self, assignment_id: str) -> None:
+        await self.finish_assignments((assignment_id,))
+
+    async def finish_assignments(self, assignment_ids: Sequence[str]) -> None:
+        """Retire a batch of assignments whose completion is already durable."""
         await self._update(
-            lambda _, __, ledger: apply_finish_assignment(ledger, assignment_id, error_factory=BudgetError),
+            lambda _, __, ledger: apply_finish_assignments(ledger, assignment_ids, error_factory=BudgetError),
             BudgetUpdate,
         )
 

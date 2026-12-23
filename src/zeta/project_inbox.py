@@ -14,7 +14,7 @@ import stat
 import time
 import uuid
 from collections import OrderedDict
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import Any, Literal, TypedDict
@@ -1098,6 +1098,93 @@ class ProjectInbox:
             )
         return completed, sent_outcome
 
+    def claim_resident_replies(
+        self, project_id: str, session_id: str, outcomes: Mapping[str, str],
+    ) -> frozenset[str]:
+        """Claim durable terminal intents; return IDs with an exact existing done record."""
+        session_id = _id(session_id, "session id")
+        with reference_publication(
+            self.registry.root.parent,
+            self.registry._storage_lease,
+            referenced_ids=(session_id,),
+        ), self._directories(project_id, create=True) as dirs:
+            records = self._resident_reply_records(dirs, session_id, outcomes)
+            pending = {
+                name: dict(record, claimer_session=session_id, claimed_at=_now())
+                for name, (status, record) in records.items() if status == "new"
+            }
+            if pending:
+                self.generation.advance(dirs[5])
+                self._publish_and_move(dirs[0], dirs[1], pending)
+            return frozenset(name[:-5] for name, (status, _) in records.items() if status == "done")
+
+    def complete_resident_replies(
+        self, project_id: str, session_id: str, outcomes: Mapping[str, str],
+    ) -> None:
+        """Make a bounded batch of accepted relay replies durable before ledger retirement."""
+        session_id = _id(session_id, "session id")
+        with self._directories(project_id, create=True) as dirs:
+            records = self._resident_reply_records(dirs, session_id, outcomes)
+            if any(status == "new" for status, _ in records.values()):
+                raise InboxError("accepted resident reply has no claimed or done record")
+            pending = {
+                name: dict(record, outcome=outcomes[name[:-5]], reply=None, reply_id=None, done_at=_now())
+                for name, (status, record) in records.items() if status == "claimed"
+            }
+            _, claimed_fd, done_fd, bodies_fd = dirs[:4]
+            if pending:
+                self.generation.advance(dirs[5])
+                self._publish_and_move(claimed_fd, done_fd, pending)
+            else:
+                # An earlier batch might have stopped between rename and fsync.
+                os.fsync(done_fd)
+                os.fsync(claimed_fd)
+            # This chunk can restart with every member still in the ledger.
+            # Never prune its proof, even if a clock change aged a done row.
+            self._prune_done(done_fd, bodies_fd, keep=set(records))
+
+    def _resident_reply_records(
+        self, dirs: tuple[int, int, int, int, int, int], session_id: str, outcomes: Mapping[str, str],
+    ) -> dict[str, tuple[str, dict[str, Any]]]:
+        if not 0 < len(outcomes) <= DONE_HISTORY_LIMIT:
+            raise ValueError("resident reply batch exceeds inbox history capacity")
+        records = {}
+        for aid, outcome in outcomes.items():
+            name = f"{_id(aid)}.json"
+            for fd, status in zip(dirs[:3], ("new", "claimed", "done"), strict=True):
+                try:
+                    record = self._read_record(fd, name, dirs[3], resolve_body=False)
+                except FileNotFoundError:
+                    continue
+                if record["origin"] != RELAY_ORIGIN or record.get("to_session") != session_id:
+                    raise InboxError("resident reply has conflicting origin or target")
+                if status != "new" and record.get("claimer_session") != session_id:
+                    raise InboxError("resident reply has conflicting claimer")
+                if status == "done" and (
+                    record.get("outcome") != outcome
+                    or record.get("reply") is not None
+                    or record.get("reply_id") is not None
+                ):
+                    raise InboxError("resident reply has conflicting completed result")
+                records[name] = (status, record)
+                break
+            else:
+                raise InboxError("resident reply is missing from inbox")
+        return records
+
+    def _publish_and_move(
+        self, src_fd: int, dst_fd: int, records: Mapping[str, dict[str, Any]],
+    ) -> None:
+        for name, record in records.items():
+            self._publish_record(src_fd, name, record, sync_directory=False)
+        # Each replacement fsyncs its file. Make all source entries durable
+        # before moving them, and persist the destination before the removals.
+        os.fsync(src_fd)
+        for name in records:
+            os.rename(name, name, src_dir_fd=src_fd, dst_dir_fd=dst_fd)
+        os.fsync(dst_fd)
+        os.fsync(src_fd)
+
     def _resolve_project(self, value: str) -> Project:
         _text(value, "project")
         try:
@@ -1186,13 +1273,14 @@ class ProjectInbox:
         record: dict[str, Any],
         *,
         delete: Iterable[str] = (),
+        sync_directory: bool = True,
     ) -> None:
         self.registry._writer_lease().publish_json(
             directory_fd,
             name,
             mapping_mutations(record, delete=delete),
             lambda fd, filename, data: atomic_publish_file(
-                fd, filename, data, sync_directory=True
+                fd, filename, data, sync_directory=sync_directory
             ),
         )
 
@@ -1367,7 +1455,9 @@ class ProjectInbox:
             os.rename(name, name, src_dir_fd=claimed_fd, dst_dir_fd=new_fd)
             os.fsync(new_fd)
 
-    def _prune_done(self, done_fd: int, bodies_fd: int) -> None:
+    def _prune_done(
+        self, done_fd: int, bodies_fd: int, *, keep: set[str] | None = None,
+    ) -> None:
         invalid: list[dict[str, str]] = []
         valid_names = []
         for name in os.listdir(done_fd):
@@ -1382,7 +1472,8 @@ class ProjectInbox:
         names = sorted(
             valid_names,
             key=lambda name: (
-                os.stat(name, dir_fd=done_fd, follow_symlinks=False).st_mtime_ns
+                keep is not None and name in keep,
+                os.stat(name, dir_fd=done_fd, follow_symlinks=False).st_mtime_ns,
             ),
             reverse=True,
         )

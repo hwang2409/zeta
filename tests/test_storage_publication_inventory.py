@@ -63,6 +63,10 @@ _RAW_PUBLICATION = {
     ("session_retention/transaction.py", "_move_to_trash", "os.rename"),
     ("project_inbox.py", "claim", "os.rename"),
     ("project_inbox.py", "done_with_outcome", "os.rename"),
+    # Batched resident-reply state moves: fsync each replacement file and the
+    # source directory before renames, then fsync the destination before the
+    # source directory again to persist removals.
+    ("project_inbox.py", "_publish_and_move", "os.rename"),
     ("project_inbox.py", "_recover_stale", "os.rename"),
     ("project_memory_history.py", "_publish_mirror_file", "os.replace"),
     ("tools/_spill.py", "_publish_staged", "os.replace"),
