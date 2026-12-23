@@ -11,9 +11,6 @@ from collections.abc import Callable, Mapping
 from datetime import UTC, date, datetime, timedelta
 from itertools import pairwise
 
-from cryptography.exceptions import InvalidSignature
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
-
 REMOTE_CLOCK_SKEW_SECONDS = 120
 _SKEW = timedelta(seconds=REMOTE_CLOCK_SKEW_SECONDS)
 MAX_INTEGER = 2**63 - 1
@@ -110,6 +107,9 @@ def signing_bytes(kind: str, tbs: dict) -> bytes:
 
 
 def verify(kind: str, signed: dict, key: str) -> None:
+    from cryptography.exceptions import InvalidSignature
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+
     try:
         Ed25519PublicKey.from_public_bytes(binary(key, 32)).verify(
             binary(signed["signature"], 64), signing_bytes(kind, signed["tbs"]),

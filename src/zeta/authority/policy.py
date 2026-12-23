@@ -190,6 +190,7 @@ class AuthorityPolicy:
         self._windows = windows or AuthorityWindows()
         self._front_door = front_door
         self._authorization = None
+        self._startup_proved = False  # protected by the authority lock
         if sessions is not None:
             w.require(sessions.home.absolute() == self.home)
 
@@ -500,7 +501,7 @@ class AuthorityPolicy:
             oids = tuple(w.pattern(row[key], r"(?:[0-9a-f]{40}|[0-9a-f]{64})") for key in ("expected_old", "new"))
             w.require(facts.resolved_force_push == (ref, *oids), "invalid_payload")
 
-    def _reconcile_expired(self, store, state, now, *, offline=False, startup=False, requested=None):
+    def _reconcile_expired(self, store, state, now, *, offline=False, requested=None):
         from . import session
 
         expired = [row for row in state.index.pending if w.timestamp(row["attempt_deadline"]) <= now]
@@ -508,14 +509,14 @@ class AuthorityPolicy:
         tbs = active["tbs"] if active else None
         pending_sessions = [row for row in expired if row["capability"] == "session.create"]
         known = s.suspect_effects(store.fd)
-        digests = state.index.sessions.keys() if startup else known | ({requested} if requested is not None else set())
+        digests = state.index.sessions.keys() if not self._startup_proved else known | ({requested} if requested is not None else set())
         accepted = [row for digest in digests if (row := state.index.sessions.get(digest)) is not None
                     and row["state"] == "accepted"]
         proofs = pending_sessions + accepted
-        failures = (session.prove_effects(store.manager, proofs, tbs, session.read_only_publication)
-                    if offline else session.prove_effects(store.manager, proofs, tbs))
+        failures = session.prove_effects(store.manager, proofs, tbs)
         s.observe_mismatches(store.fd, failures)
         w.require(not failures, "invalid_session_reservation")
+        self._startup_proved = True
         if offline:
             return
         for row in expired:
@@ -532,7 +533,7 @@ class AuthorityPolicy:
         with self._transaction() as store:
             state = store.read()
             if state is not None:
-                self._reconcile_expired(store, state, self._now(), startup=True)
+                self._reconcile_expired(store, state, self._now())
                 for row in state.index.sessions.values():
                     if row["state"] == "accepted":
                         session.resume_accepted(store.manager, row)

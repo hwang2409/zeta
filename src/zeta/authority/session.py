@@ -309,11 +309,11 @@ def read_only_publication(manager, session_id):
         yield None
 
 
-def prove_effects(manager, rows, active, publication=_publication):
+def prove_effects(manager, rows, active):
     failures = []
     for row in rows:
         try:
-            with _effect_evidence(manager, row, active, publication):
+            with _effect_evidence(manager, row, active, read_only_publication):
                 pass
         except EffectMismatch as exc:
             failures.append(exc.identity)

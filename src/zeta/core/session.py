@@ -1247,26 +1247,26 @@ class SessionManager(PromptCompositionMixin, SessionPreferenceMixin):
         """Pin exactly one exportable generation through the caller's staging copy."""
         from ..authority.session import for_open, operation_guard
 
-        with (
-            operation_guard(self) as state,
-            owned_publication_attempt(self.home, self._storage_lease, session_id) as attempt,
-            pin_directory(self, session_id) as fd,
-        ):
-            if fd is None:
-                raise SessionNotFoundError(f"session {session_id} was not found")
-            generation, artifact = read_operation(session_id, fd)
-            if artifact is not None:
-                check_epoch(self)
-                if artifact.identity.session_id != session_id:
-                    raise SessionOperationCollisionError("session operation does not own this ID")
-                if artifact.state == "pending":
-                    opened, generation = self._open_published(
-                        session_id, fd, attempt.reference(self.home, session_id), generation,
-                        mesh_row=for_open(state, session_id, artifact),
-                    )
-                    opened.store.close()
-                else:
-                    os.fsync(fd)
+        with ExitStack() as publication:
+            with operation_guard(self) as state:
+                attempt = publication.enter_context(owned_publication_attempt(self.home, self._storage_lease, session_id))
+                fd = publication.enter_context(pin_directory(self, session_id))
+                if fd is None:
+                    raise SessionNotFoundError(f"session {session_id} was not found")
+                generation, artifact = read_operation(session_id, fd)
+                if artifact is not None:
+                    check_epoch(self)
+                    if artifact.identity.session_id != session_id:
+                        raise SessionOperationCollisionError("session operation does not own this ID")
+                    if artifact.state == "pending":
+                        opened, generation = self._open_published(
+                            session_id, fd, attempt.reference(self.home, session_id), generation,
+                            mesh_row=for_open(state, session_id, artifact),
+                        )
+                        opened.store.close()
+                    else:
+                        os.fsync(fd)
+            # The stripe, not the home authority lock, pins the exported generation.
             with session_directory(self.sessions_dir, session_id) as (_, directory_fd):
                 prove(self, session_id, directory_fd, generation)
                 yield self.sessions_dir / session_id

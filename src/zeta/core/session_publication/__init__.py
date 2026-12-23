@@ -301,26 +301,18 @@ async def run_owned_operation_transaction[T](home, lease, session_id, *, guard, 
                 return busy
 
         worker = asyncio.get_running_loop().run_in_executor(None, transaction)
-        try:
-            result = await asyncio.shield(worker)
-        except asyncio.CancelledError:
-            abandoned.set()
-
-            def settle(worker=worker):
-                result = worker.result()
-                if result is not busy:
-                    close_on_cancel(result)
-
-            while not worker.done():
-                try:
-                    await asyncio.shield(worker)
-                except asyncio.CancelledError:
-                    continue
-                except Exception:  # noqa: BLE001 - transaction errors cannot mask cancellation
-                    break
-            if worker.exception() is None:
-                await run_must_complete_thread_call(settle)
-            raise
+        while not worker.done():
+            try:
+                await asyncio.shield(worker)
+            except asyncio.CancelledError:
+                abandoned.set()
+            except Exception:  # noqa: BLE001 - cancellation takes precedence over worker errors
+                break
+        if abandoned.is_set():
+            if worker.exception() is None and (result := worker.result()) is not busy:
+                await run_must_complete_thread_call(lambda result=result: close_on_cancel(result))
+            raise asyncio.CancelledError
+        result = worker.result()
         if result is not busy:
             return result
         await asyncio.sleep(_RETRY_SECONDS)

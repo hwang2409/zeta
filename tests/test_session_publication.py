@@ -316,6 +316,7 @@ def test_publisher_inventory_requires_policy_for_new_session_writes_and_copies()
         ("core/store/_store.py", "__init__", "child_directory"): "private staging or nested agent store",
         ("core/checkpoints/workspace.py", "__init__", "child_directory"): "existing directory",
         ("core/session_operation/transaction.py", "transaction", "create"): "owned deterministic claim",
+        ("authority/session.py", "_publish", "create"): "authority claim and owned deterministic publication",
         ("attention_forks.py", "_create_fork_session", "create"): "borrow fork and source owner",
         ("attention_replies.py", "_try_send_journal", "replace"): "attention record only",
 
@@ -368,9 +369,12 @@ def test_publisher_inventory_requires_policy_for_new_session_writes_and_copies()
                 found.add((relative.as_posix(), owner.name, name))
     assert found == policies.keys(), f"unregistered={sorted(found - policies.keys())} missing={sorted(policies.keys() - found)}"
 
-    for script, effect in ((ssh._SESSION_INSTALL_SCRIPT, "staging.rename(destination)"),
-                           (ssh._SESSION_FETCH_SCRIPT, "archive.add(path")):
-        assert script.index("with _publication(home, ident,") < script.index(effect)
+    install = ssh._SESSION_INSTALL_SCRIPT
+    assert (install.index("with _install_authority(home, ident, staging)")
+            < install.index("_publication(home, ident, referenced) as mark_installed")
+            < install.index("staging.rename(destination)"))
+    fetch = ssh._SESSION_FETCH_SCRIPT
+    assert fetch.index("with _publication(home, ident, exporting=True)") < fetch.index("archive.add(path")
 
 
 @pytest.mark.asyncio

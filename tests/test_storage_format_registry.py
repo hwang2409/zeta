@@ -16,6 +16,7 @@ from unittest import mock
 
 import pytest
 
+from scripts.storage_format_compatibility import compare_registry_dumps
 from zeta import storage_format
 from zeta.accounts.store import _read_publication_pending
 from zeta.acp.config import load_acp_config
@@ -83,7 +84,6 @@ from zeta.storage_format import (
     ACCEPTED_KEY_SETS,
     StorageFormatError,
     WriterLease,
-    compare_registry_dumps,
     open_writer,
     reject_unknown_keys,
     validate_retention_arm,

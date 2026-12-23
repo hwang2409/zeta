@@ -88,6 +88,8 @@ _MODULES = {
     "zeta.remote.bridge": SOCKETS,
     "zeta.remote.host": SOCKETS,
     "zeta.locking": FILE_LOCKS,
+    "zeta.authority.store": FILE_LOCKS,
+    "zeta.remote_sync.operation": FILE_LOCKS,
     "zeta.core.session_tree_budget": FILE_LOCKS,
     "zeta.core.session_publication": FILE_LOCKS,
     "zeta.core.session_operation.transaction": FILE_LOCKS,

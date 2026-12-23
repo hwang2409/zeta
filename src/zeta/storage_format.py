@@ -680,39 +680,6 @@ def registry_dump() -> dict[str, object]:
     }
 
 
-def compare_registry_dumps(
-    predecessor: Mapping[str, object], candidate: Mapping[str, object]
-) -> None:
-    """Reject registry changes unless the candidate epoch is strictly newer."""
-
-    previous_epoch = predecessor.get("writer_epoch")
-    candidate_epoch = candidate.get("writer_epoch")
-    if type(previous_epoch) is not int or type(candidate_epoch) is not int:
-        raise StorageFormatError("registry dump has an invalid writer_epoch")
-    changes: list[str] = []
-    for registry_name, label in (
-        ("closed_variants", "registry value"),
-        ("broad_owned_subtrees", "broad-owned subtree"),
-        ("accepted_key_sets", "accepted key"),
-    ):
-        before = predecessor.get(registry_name, {})
-        after = candidate.get(registry_name, {})
-        if not isinstance(before, Mapping) or not isinstance(after, Mapping):
-            raise StorageFormatError(f"registry dump has invalid {registry_name}")
-        for shape in sorted(set(before) | set(after)):
-            old = set(before.get(shape, ()))
-            new = set(after.get(shape, ()))
-            for value in sorted(old ^ new, key=repr):
-                changes.append(f"shape {shape}: {label} {value!r} changed")
-    if changes and candidate_epoch <= previous_epoch:
-        raise StorageFormatError(
-            "; ".join(changes)
-            + "; registry delta requires WRITER_EPOCH = latest origin/main + 1 "
-            "(candidate must be greater than the predecessor's); "
-            "bump the epoch in src/zeta/storage_format.py"
-        )
-
-
 @dataclass(frozen=True, slots=True)
 class VerificationReport:
     writer_epoch: int
@@ -1148,41 +1115,11 @@ def _publish_manifest(home_fd: int, epoch: int) -> None:
 
 
 @contextmanager
-def offline_home(home: Path):
-    """Exclusively pin an existing manifest, without bootstrapping or advancing it."""
+def _exclusive_home(home: Path, *, create: bool) -> Iterator[int]:
     drain_releases()
-    with format_lock():
-        directory = private_dir(home, create=False)
-        if isinstance(directory, Absent):
-            raise _missing_manifest_error(home)
-        with directory:
-            fd = _open_lock(directory.fd)
-            try:
-                try:
-                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                except BlockingIOError as exc:
-                    raise StorageFormatError("stored-format home has active writers") from exc
-                epoch = _read_manifest(home, directory.fd)
-                if epoch > WRITER_EPOCH:
-                    raise StorageFormatError("stored format is newer than writer capability")
-                yield epoch, directory.fd
-            finally:
-                os.close(fd)
-
-
-def advance(
-    home: str | Path, *, expected_epoch: int, target_epoch: int | None = None
-) -> None:
-    """Advance an idle home to a strictly newer supported writer epoch."""
-
-    if target_epoch is None:
-        target_epoch = WRITER_EPOCH
-    if target_epoch > WRITER_EPOCH or target_epoch <= expected_epoch:
-        raise StorageFormatError("stored-format target must be newer and supported")
-    path = Path(home).expanduser()
-    drain_releases()  # a lease this process dropped must not count as an active writer
-    directory = private_dir(path, create=True)
-    assert not isinstance(directory, Absent)
+    directory = private_dir(home, create=create)
+    if isinstance(directory, Absent):
+        raise _missing_manifest_error(home)
     with directory:
         fd = _open_lock(directory.fd)
         try:
@@ -1190,24 +1127,42 @@ def advance(
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError as exc:
                 raise StorageFormatError("stored-format home has active writers") from exc
-            observed = _read_manifest(path, directory.fd, absent_epoch=0)
-            migration = expected_epoch < FEATURE_EPOCHS[StorageFeature.SESSION_INCARNATION] <= target_epoch
-            if migration and observed == target_epoch:
-                # Publication may have completed before the caller observed success.
-                os.fsync(directory.fd)
-                return
-            if observed != expected_epoch:
-                raise StorageFormatError(
-                    f"stored-format epoch changed: expected {expected_epoch}, found {observed}"
-                )
-            if migration:
-                try:
-                    migrate_incarnations(directory.fd)
-                except (OSError, ValueError) as exc:
-                    raise StorageFormatError("cannot migrate session incarnations") from exc
-            _publish_manifest(directory.fd, target_epoch)
+            yield directory.fd
         finally:
             os.close(fd)
+
+
+@contextmanager
+def offline_home(home: Path):
+    """Exclusively pin an existing manifest without advancing it."""
+    with format_lock(), _exclusive_home(home, create=False) as fd:
+        epoch = _read_manifest(home, fd)
+        if epoch > WRITER_EPOCH:
+            raise StorageFormatError("stored format is newer than writer capability")
+        yield epoch, fd
+
+
+def advance(home: str | Path, *, expected_epoch: int, target_epoch: int | None = None) -> None:
+    """Advance an idle home to a strictly newer supported writer epoch."""
+    target = WRITER_EPOCH if target_epoch is None else target_epoch
+    if target > WRITER_EPOCH or target <= expected_epoch:
+        raise StorageFormatError("stored-format target must be newer and supported")
+    path = Path(home).expanduser()
+    with _exclusive_home(path, create=True) as fd:
+        observed = _read_manifest(path, fd, absent_epoch=0)
+        migration = expected_epoch < FEATURE_EPOCHS[StorageFeature.SESSION_INCARNATION] <= target
+        if migration and observed == target:
+            # Publication may have completed before the caller observed success.
+            os.fsync(fd)
+            return
+        if observed != expected_epoch:
+            raise StorageFormatError(f"stored-format epoch changed: expected {expected_epoch}, found {observed}")
+        if migration:
+            try:
+                migrate_incarnations(fd)
+            except (OSError, ValueError) as exc:
+                raise StorageFormatError("cannot migrate session incarnations") from exc
+        _publish_manifest(fd, target)
 
 
 def verify(home: str | Path, *, capability: int = WRITER_EPOCH) -> VerificationReport:

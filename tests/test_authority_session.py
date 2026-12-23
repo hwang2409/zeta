@@ -48,6 +48,7 @@ class SimulatedCrash(RuntimeError):
 def session_home(tmp_path):
     trust = make_trust(tmp_path, epoch=22)
     trust.bootstrap()
+    trust.install()
     manager = SessionManager(tmp_path)
     trust.policy = AuthorityPolicy(tmp_path, sessions=manager, clock=trust.clock)
     try:
@@ -303,3 +304,62 @@ def test_expired_mismatch_globally_refuses_and_emits_only_on_set_change(session_
     artifact.write_bytes(changed)
     assert verifier.inspect().receiving == "invalid"
     assert events() == [expected, expected]
+
+
+@pytest.mark.platform
+@pytest.mark.parametrize('damage', ['missing_artifact', 'bad_ledger'])
+@pytest.mark.parametrize('first', ['inspect', 'admit', 'activate', 'recover'])
+def test_fresh_policy_refuses_missing_or_corrupt_accepted_effect(session_home, damage, first):
+    from tests.test_authority_policy import recovery_bundle
+
+    trust, manager = session_home
+    assert mesh_admit(trust).effect == {'kind': 'admission', 'id': SESSION_ID}
+    assert AuthorityPolicy(trust.home, clock=trust.clock).inspect().receiving == 'ready'
+    if damage == 'missing_artifact':
+        session_path(trust, 'new-session-operation.json').unlink()
+    else:
+        session_path(trust, 'session_tree_budget.json').write_bytes(b'{}')
+    raw = trust.record.read_bytes()
+    revision = trust.stored()['state_revision']
+    fresh = AuthorityPolicy(trust.home, sessions=manager, clock=trust.clock)
+
+    def check(name):
+        if name == 'inspect':
+            assert fresh.inspect().receiving == 'invalid'
+            return
+        request = {
+            'admit': lambda: fresh.admit(trust.envelope('feature.first_port', b'', operation='unrelated'),
+                                         b'', TARGET, AdmissionFacts()),
+            'activate': lambda: fresh.activate_policy(sign('policy', trust.successor(), trust.operator), revision),
+            'recover': lambda: fresh.recover(recovery_bundle(trust), revision),
+        }
+        with pytest.raises(AuthorityRefusal, match='^invalid_session_reservation$'):
+            request[name]()
+
+    check(first)
+    for name in ('inspect', 'admit', 'activate', 'recover'):
+        check(name)
+    assert trust.record.read_bytes() == raw
+
+
+@pytest.mark.platform
+@pytest.mark.asyncio
+async def test_v3_invalid_usage_and_dead_attempt_recovery_do_not_charge_tokens(session_home):
+    trust, _ = session_home
+    await asyncio.to_thread(mesh_admit, trust)
+    previous = 'a' * 32
+    original = SessionTreeBudget(trust.home, SESSION_ID, previous)
+    source = BudgetSource(SESSION_ID, 'foreground')
+    for usage in ({'input_tokens': True, 'output_tokens': 2}, {'input_tokens': 1, 'output_tokens': -1},
+                  {'input_tokens': 1}):
+        attempt = await (await original.admit_turn(source)).admit_attempt()
+        with pytest.raises(BudgetUsageError):
+            await attempt.settle(usage)
+    abandoned = await (await original.admit_turn(source)).admit_attempt()
+    reopened = SessionTreeBudget(trust.home, SESSION_ID, 'b' * 32)
+    assert (await reopened.combined_snapshot()).in_flight == 1
+    await reopened.retire_stale(frozenset({previous}))
+    await abandoned.settle({'input_tokens': 9, 'output_tokens': 1})
+    recovered = await reopened.combined_snapshot()
+    assert recovered.in_flight == 0
+    assert recovered.total.used == recovered.utc_day.used == BudgetCounters(4, 0, 4)

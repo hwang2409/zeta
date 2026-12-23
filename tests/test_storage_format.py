@@ -548,7 +548,8 @@ def test_registry_matches_queued_steer_validator_shape() -> None:
 
 
 def test_registry_dump_is_deterministic_and_detects_epoch_neutral_changes() -> None:
-    from zeta.storage_format import compare_registry_dumps, registry_dump
+    from scripts.storage_format_compatibility import compare_registry_dumps
+    from zeta.storage_format import registry_dump
 
     baseline = registry_dump()
     changed = json.loads(json.dumps(baseline))

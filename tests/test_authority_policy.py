@@ -38,6 +38,16 @@ def sign(kind, tbs, key):
     return {"tbs": tbs, "signature": b64(key.sign(wire.signing_bytes(kind, tbs)))}
 
 
+def recovery_bundle(trust, key=None):
+    key = key or Ed25519PrivateKey.generate()
+    return sign("recovery", {"version": 1, "operation_id": "replacement", "issued_at": wire.ts(NOW + timedelta(seconds=120)),
+                             "expires_at": wire.ts(NOW + timedelta(minutes=3)), "current_root_key_id": key_id(trust.operator),
+                             "replacement_root_public_key": b64(public(key)), "replacement_root_key_id": key_id(key),
+                             "replacement_not_before": wire.ts(NOW + timedelta(seconds=120)),
+                             "replacement_not_after": wire.ts(NOW + timedelta(hours=1)),
+                             "action": "replace_operator_root"}, trust.recovery)
+
+
 def policy_tbs(**updates):
     return {"version": 1, "policy_id": "local-policy", "revision": 1, "issued_at": wire.ts(NOW),
             "expires_at": None, "previous_policy_digest": None, "defaults": dict.fromkeys(wire.DEFAULTS, False),
@@ -193,21 +203,16 @@ def test_revocation_and_recovery_preserve_the_head_and_retire_certificates(tmp_p
     assert trust.record.read_bytes() == raw
     with pytest.raises(AuthorityRefusal, match="^certificate_revoked$"):
         trust.install(trust.certificate(not_after=wire.ts(NOW + timedelta(minutes=3))))
-    with pytest.raises(AuthorityRefusal, match="^revocation_not_monotonic$"):
-        trust.policy.activate_policy(sign("policy", trust.successor(), trust.operator), state["state_revision"])
-
-    def recovery(key):
-        return sign("recovery", {"version": 1, "operation_id": "replacement", "issued_at": wire.ts(NOW + timedelta(seconds=120)),
-                                 "expires_at": wire.ts(NOW + timedelta(minutes=3)), "current_root_key_id": key_id(trust.operator),
-                                 "replacement_root_public_key": b64(public(key)), "replacement_root_key_id": key_id(key),
-                                 "replacement_not_before": wire.ts(NOW + timedelta(seconds=120)),
-                                 "replacement_not_after": wire.ts(NOW + timedelta(hours=1)),
-                                 "action": "replace_operator_root"}, trust.recovery)
+    for rows in ([], [dict(row, effective_at=wire.ts(NOW + timedelta(seconds=1)))]):
+        with pytest.raises(AuthorityRefusal, match="^revocation_not_monotonic$"):
+            trust.policy.activate_policy(sign("policy", trust.successor(revocations=rows), trust.operator),
+                                         state["state_revision"])
+    assert trust.record.read_bytes() == raw
 
     with pytest.raises(AuthorityRefusal, match="^role_key_conflict$"):
-        trust.policy.recover(recovery(trust.subject), state["state_revision"])
+        trust.policy.recover(recovery_bundle(trust, trust.subject), state["state_revision"])
     replacement = Ed25519PrivateKey.generate()
-    signed = recovery(replacement)
+    signed = recovery_bundle(trust, replacement)
     receipt = trust.policy.recover(signed, state["state_revision"])
     after = trust.stored()
     assert after["policy_head"] == state["policy_head"]
@@ -227,12 +232,12 @@ def test_revocation_and_recovery_preserve_the_head_and_retire_certificates(tmp_p
 
 
 @pytest.mark.platform
-@pytest.mark.parametrize("seconds,accepted", [(119.999999, True), (120, False)])
-def test_envelope_expiry_is_strict_at_negative_skew_edge(tmp_path, seconds, accepted):
+@pytest.mark.parametrize("offset,accepted", [(-120_000_001, False), (-120_000_000, True),
+                                               (179_999_999, True), (180_000_000, False)])
+def test_envelope_has_inclusive_start_and_exclusive_end_at_skew_boundary(tmp_path, offset, accepted):
     trust = make_trust(tmp_path)
     trust.bootstrap()
-    deadline = NOW + timedelta(minutes=1)
-    trust.clock.now = deadline + timedelta(seconds=seconds)
+    trust.clock.now = NOW + timedelta(microseconds=offset)
     signed = trust.envelope("feature.first_port", b"")
     if accepted:
         assert trust.policy.admit(signed, b"", TARGET, AdmissionFacts()).reason == "root_one_shot"
@@ -241,3 +246,89 @@ def test_envelope_expiry_is_strict_at_negative_skew_edge(tmp_path, seconds, acce
         with pytest.raises(AuthorityRefusal, match="^outside_validity$"):
             trust.policy.admit(signed, b"", TARGET, AdmissionFacts())
         assert trust.record.read_bytes() == before
+
+
+@pytest.mark.platform
+def test_closed_signed_shapes_refuse_before_authority_mutates(tmp_path):
+    trust = make_trust(tmp_path)
+    trust.bootstrap()
+    signed = trust.envelope('feature.first_port', b'')
+    revision = trust.policy.inspect().state_revision
+    raw = trust.record.read_bytes()
+    cert = trust.certificate(target_ceiling={'device_ids': ['receiver'], 'project_ids': ['example'], 'extra': []})
+    cases = (
+        ('invalid_schema', lambda: trust.policy.admit(dict(signed, extra=0), b'', TARGET, AdmissionFacts())),
+        ('invalid_schema', lambda: trust.policy.admit(trust.envelope('feature.first_port', b'', version=True),
+                                                     b'', TARGET, AdmissionFacts())),
+        ('object_too_large', lambda: trust.policy.admit(dict(signed, signature='A' * 8192), b'', TARGET, AdmissionFacts())),
+        ('invalid_schema', lambda: trust.policy.activate_policy(sign('policy', trust.successor(unknown=0), trust.operator),
+                                                               revision)),
+        ('invalid_schema', lambda: trust.policy.recover(dict(recovery_bundle(trust), unknown=0), revision)),
+        ('invalid_schema', lambda: trust.install(cert)),
+    )
+    for error, call in cases:
+        with pytest.raises(AuthorityRefusal, match=f'^{error}$'):
+            call()
+    assert trust.record.read_bytes() == raw
+
+
+@pytest.mark.platform
+def test_policy_decision_precedence_and_force_push_binding(tmp_path):
+    from tests.test_authority_session import mesh_admit
+    from zeta.core.session import SessionManager
+    from zeta.core.session_tree_budget import SessionTreeBudget
+
+    trust = make_trust(tmp_path)
+    scope = {'projects': ['example'], 'machines': ['receiver']}
+    trust.bootstrap(
+        defaults=dict(dict.fromkeys(wire.DEFAULTS, False), new_sessions=True, cross_project_requests=True),
+        budgets=dict(policy_tbs()['budgets'], max_daily_assignments=10),
+        grants=[dict(scope, capability='repo.merge', conditions=sorted(wire.MERGE_FACTS)),
+                dict(scope, capability='work.request', conditions=[])],
+        require_tap=[dict(scope, capabilities=['work.request'], conditions=[])],
+    )
+    cid = trust.install(trust.certificate(capability_ceiling=[
+        'feature.first_port', 'repo.force_push', 'repo.merge', 'session.create', 'work.request',
+    ]))
+    manager = SessionManager(tmp_path)
+    try:
+        trust.policy = AuthorityPolicy(tmp_path, sessions=manager, clock=trust.clock)
+        receipt = mesh_admit(trust, operation='budget-root')
+        assert receipt.result == 'permit'
+    finally:
+        manager._storage_lease.close()
+        trust.policy = AuthorityPolicy(tmp_path, clock=trust.clock)
+    budget_id = receipt.effect['id']
+    budget = SessionTreeBudget(tmp_path, budget_id, 'a' * 32)
+    facts = AdmissionFacts(merge_facts=wire.MERGE_FACTS, source_project='other', budget=budget)
+    merge = b'{"force":false}'
+    binding = ('refs/heads/branch', 'a' * 40, 'b' * 40)
+    force = wire.canonical(dict(zip(('ref', 'expected_old', 'new'), binding, strict=True)))
+    cases = (
+        ('work.request', b'', False, facts, 'policy_requires_tap'),
+        ('work.request', b'', True, facts, 'root_one_shot'),
+        ('work.request', b'', True, AdmissionFacts(denied=True), 'policy_denied'),
+        ('feature.first_port', b'', False, facts, 'one_way_root_required'),
+        ('repo.merge', merge, False, facts, 'policy_grant'),
+        ('repo.merge', merge, False, AdmissionFacts(), 'policy_denied'),
+        ('repo.merge', b'{"force":true}', True, facts, None),
+        ('repo.force_push', force, True, facts, None),
+        ('repo.force_push', force, False, AdmissionFacts(resolved_force_push=binding), 'invalid_schema'),
+        ('repo.force_push', force, True, AdmissionFacts(resolved_force_push=binding), 'root_one_shot'),
+    )
+    for i, (cap, payload, root_signed, local, reason) in enumerate(cases):
+        env = trust.envelope(cap, payload, one_shot=root_signed, operation=f'case-{i}',
+                             certificate_id=None if root_signed else cid)
+        if reason is None or reason == 'invalid_schema':
+            with pytest.raises(AuthorityRefusal, match=f'^{reason or "invalid_payload"}$'):
+                trust.policy.admit(env, payload, TARGET, local)
+        else:
+            assert trust.policy.admit(env, payload, TARGET, local).reason == reason
+
+    trust.policy.activate_policy(sign('policy', trust.successor(
+        defaults=dict(dict.fromkeys(wire.DEFAULTS, False), new_sessions=True, cross_project_requests=True)), trust.operator), trust.policy.inspect().state_revision)
+    for i, (local, reason) in enumerate(((facts, 'policy_grant'),
+                                          (AdmissionFacts(source_project='example'), 'policy_denied'))):
+        env = trust.envelope('work.request', b'', one_shot=False, operation=f'default-{i}',
+                             certificate_id=cid, policy_revision=2)
+        assert trust.policy.admit(env, b'', TARGET, local).reason == reason
