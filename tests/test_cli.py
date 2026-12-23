@@ -27,6 +27,7 @@ from tests.support.processes import (
     wait_path,
 )
 from tests.support.sockets import short_socket_path
+from zeta import _unix_permissions
 from zeta.cli import process_name
 from zeta.cli.main import build_parser, main
 from zeta.core.commands.completion import completion_script
@@ -199,6 +200,9 @@ def _configure_fake_darwin_launch(
     monkeypatch.delenv("PYTHONEXECUTABLE", raising=False)
     monkeypatch.delenv("PYTHONHOME", raising=False)
     monkeypatch.delenv("_ZETA_ORIGINAL_PYTHON", raising=False)
+    if sys.platform != "darwin":
+        # test-contract: seam the macOS ACL API is unavailable on a non-Darwin host
+        monkeypatch.setattr(_unix_permissions, "_acl_has_no_grants", lambda _: True)
     monkeypatch.setattr(sys, "platform", "darwin")
     monkeypatch.setattr(sys, "base_prefix", str(base))
     monkeypatch.setattr(sys, "prefix", str(venv))
@@ -375,11 +379,6 @@ def test_darwin_process_name_cross_key_interleaving_preserves_exec_alias(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     home = tmp_path / "zeta-home"
-    monkeypatch.setenv("ZETA_HOME", str(home))
-    monkeypatch.delenv("PYTHONEXECUTABLE", raising=False)
-    monkeypatch.delenv("PYTHONHOME", raising=False)
-    monkeypatch.delenv("_ZETA_ORIGINAL_PYTHON", raising=False)
-    monkeypatch.setattr(sys, "platform", "darwin")
 
     payload_a = b"#!/bin/sh\necho build-a\n"
     payload_b = b"#!/bin/sh\necho build-b\n"
@@ -390,6 +389,15 @@ def test_darwin_process_name_cross_key_interleaving_preserves_exec_alias(
         tmp_path / "uv", "cpython-3.14.11-macos-aarch64-none", payload_b
     )
     python_name = f"python{sys.version_info.major}.{sys.version_info.minor}"
+
+    real_python = sys.executable
+    _configure_fake_darwin_launch(monkeypatch, home, base_a, venv_a, py_a)
+    fake_darwin_platform = (
+        "if sys.platform != 'darwin':\n"
+        "    from zeta import _unix_permissions\n"
+        "    _unix_permissions._acl_has_no_grants = lambda _: True\n"
+        "sys.platform = 'darwin'\n"
+    )
 
     # Part 1: While build A holds the O_CLOEXEC lock across its execve handoff,
     # concurrent build B blocks on the lock and cannot remove build A's alias.
@@ -412,7 +420,7 @@ def test_darwin_process_name_cross_key_interleaving_preserves_exec_alias(
         "            raise AssertionError('build B acquired the lock while A held it')\n"
         "        real_flock(fd, operation)\n"
         "    fcntl.flock = observe_contention\n"
-        "sys.platform = 'darwin'\n"
+        f"{fake_darwin_platform}"
         f"sys.base_prefix = {str(base_b)!r}\n"
         f"sys.prefix = {str(venv_b)!r}\n"
         f"sys.executable = {str(py_b)!r}\n"
@@ -435,7 +443,6 @@ def test_darwin_process_name_cross_key_interleaving_preserves_exec_alias(
     child_env.pop("PYTHONHOME", None)
     child_env.pop("_ZETA_ORIGINAL_PYTHON", None)
 
-    real_python = sys.executable
     child_proc: subprocess.Popen[str] | None = None
     alias_a_seen: list[Path] = []
 
@@ -465,13 +472,6 @@ def test_darwin_process_name_cross_key_interleaving_preserves_exec_alias(
         assert alias_a.is_file()
         assert alias_a.read_bytes() == payload_a
 
-    monkeypatch.setattr(sys, "base_prefix", str(base_a))
-    monkeypatch.setattr(sys, "prefix", str(venv_a))
-    monkeypatch.setattr(sys, "executable", str(py_a))
-    # test-contract: seam simulate CPython sys._base_executable during cross-key race
-    monkeypatch.setattr(sys, "_base_executable", str(base_a / "bin" / python_name))
-    monkeypatch.setattr(sys, "argv", ["/venv/bin/zeta", "--version"])
-    monkeypatch.setattr(sys, "orig_argv", [str(py_a), "/venv/bin/zeta", "--version"])
     monkeypatch.setattr(os, "execve", fake_execve_a)
 
     try:
@@ -510,7 +510,7 @@ def test_darwin_process_name_cross_key_interleaving_preserves_exec_alias(
     live_runner = (
         "import sys\n"
         "from zeta.cli import process_name\n"
-        "sys.platform = 'darwin'\n"
+        f"{fake_darwin_platform}"
         f"sys.base_prefix = {str(base_c)!r}\n"
         f"sys.prefix = {str(venv_c)!r}\n"
         f"sys.executable = {str(py_c)!r}\n"
@@ -680,20 +680,11 @@ def test_darwin_process_name_falls_back_without_rename_when_stable_alias_fails(
             assert blocking.read_text(encoding="utf-8") == "not a directory"
         return
 
-    monkeypatch.setenv("ZETA_HOME", str(home))
     monkeypatch.setenv("TMPDIR", str(tmp_path))
-    monkeypatch.delenv("PYTHONEXECUTABLE", raising=False)
-    monkeypatch.delenv("PYTHONHOME", raising=False)
-    monkeypatch.delenv("_ZETA_ORIGINAL_PYTHON", raising=False)
-    monkeypatch.setattr(sys, "platform", "darwin")
     base, venv, py = _make_fake_uv_python(
         tmp_path / "uv", "cpython-3.14.10-macos-aarch64-none", b"#!/bin/sh\necho fallback\n"
     )
-    monkeypatch.setattr(sys, "base_prefix", str(base))
-    monkeypatch.setattr(sys, "prefix", str(venv))
-    monkeypatch.setattr(sys, "executable", str(py))
-    monkeypatch.setattr(sys, "argv", ["/venv/bin/zeta", "--version"])
-    monkeypatch.setattr(sys, "orig_argv", [str(py), "/venv/bin/zeta", "--version"])
+    _configure_fake_darwin_launch(monkeypatch, home, base, venv, py)
     called = False
 
     def unexpected_execve(*_args: object) -> None:
