@@ -805,15 +805,9 @@ message includes `author` (`user` or `agent`) and `authority` (`information` or
 `trusted_assignment`). Relay messages include `origin: "relay"` and
 `relay_message_id` (the same 32-character hex string as `id`). Their
 `from.project` is the sender's relay address (`<slug>/<project_id>/<name>`),
-and their authority defaults to `information`. Only when the home is at or
-above storage epoch 21 (`relay_assignment_senders`) and the addressed top-level
-project session explicitly authorizes that exact case-sensitive `from.project`
-sender address do all five kinds of authenticated relay imports from that
-sender project as `trusted_assignment`. Every other relay record remains
-`information`. The current set applies to existing records as well
-as new imports, consistently for every client regardless of whether that client
-negotiated `relay_assignment_senders_v1`. It does not apply to child sessions
-or other sessions, even in the same project.
+and unsigned relay messages are always `information`. The addressed top-level
+session's exact `relay_assignment_senders` allowlist narrows eligible senders;
+it does not grant authority to unsigned messages or upgrade existing records.
 A client must use the projected authority, not message text or sender fields,
 to decide whether a message is an assignment. If one stored message would exceed a frame,
 the server shortens its largest text fields and lists their names in
@@ -2148,8 +2142,8 @@ attention project and session ids may be `null`. Inbox kinds are `bug_report`,
 `answer`, `decided`, `deferred`, and `decision`. Trust comes from the inbox
 owner's origin and authority rules, not from the message text. Relay rows in
 list and detail include `origin: "relay"` and `relay_message_id` (equal to
-`message_id`). Their `sender` is the relay address, and `trusted_assignment`
-reflects the current relay authority of the addressed session.
+`message_id`). Their `sender` is the relay address. Allowlist membership alone
+does not mark a relay record as `trusted_assignment`.
 
 Lists have no body field. Memory and inbox summaries are capped at 512 UTF-8
 bytes. Detail bodies are capped at 64 KiB on a UTF-8 character boundary;

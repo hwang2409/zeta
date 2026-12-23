@@ -426,8 +426,8 @@ class ProjectInbox:
                 raise InboxError("cannot prove inbox effect reservations") from None
             return {}
 
-    def decorate(self, project_id: str, record: dict[str, Any]) -> dict[str, Any]:
-        return decorate(project_id, record, self.sessions_root, self._receipts(), registry=self.registry)
+    def decorate(self, record: dict[str, Any]) -> dict[str, Any]:
+        return decorate(record, self._receipts(), registry=self.registry)
 
     def receive(self, request: AuthorityRequest, **message: Any) -> InboxIngress:
         """Publish trusted work or ordinary information, never upgrade a prior record.
@@ -638,6 +638,9 @@ class ProjectInbox:
             except FileNotFoundError:
                 continue
             self._check_duplicate(existing, record)
+            if record.get("origin") == RELAY_ORIGIN:
+                # A previous import can fail after rename but before directory sync.
+                os.fsync(directory_fd)
             return "duplicate"
         body_bytes = body.encode("utf-8")
         if len(body_bytes) > BODY_SPILL_BYTES:
@@ -693,7 +696,7 @@ class ProjectInbox:
         receipts = self._receipts()
         for status in ("new", "claimed", "done"):
             result[status] = [
-                decorate(target.project_id, item, self.sessions_root, receipts, registry=self.registry)
+                decorate(item, receipts, registry=self.registry)
                 for item in result[status]
             ]
         return result
@@ -800,7 +803,7 @@ class ProjectInbox:
                         if record["to_project"] != project_id:
                             raise InboxError("inbox recipient does not match project")
                         body = record["body"]
-                        decorated = decorate(project_id, record, self.sessions_root, receipts, registry=self.registry)
+                        decorated = decorate(record, receipts, registry=self.registry)
                         row = {
                             "message_id": record["id"], "project_id": project_id,
                             "kind": record["kind"], "status": state,
@@ -936,7 +939,7 @@ class ProjectInbox:
             self._publish_record(claimed_fd, name, record)
             os.fsync(new_fd)
             return self.decorate(
-                target.project_id, self._read_record(claimed_fd, name, bodies_fd)
+                self._read_record(claimed_fd, name, bodies_fd)
             )
 
     def _select_terminal_records(self, project_id, remove_ids, charge):
@@ -1096,7 +1099,7 @@ class ProjectInbox:
                 os.fsync(done_fd)
                 os.fsync(claimed_fd)
             completed = self.decorate(
-                target.project_id, self._read_record(done_fd, name, bodies_fd)
+                self._read_record(done_fd, name, bodies_fd)
             )
             if not already_done:
                 self._prune_done(done_fd, bodies_fd)

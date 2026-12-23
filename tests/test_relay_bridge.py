@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import threading
 from collections import Counter, defaultdict
 from datetime import datetime, timedelta
@@ -305,6 +306,43 @@ async def _lost_ack(h):
     assert h.inbox.results == ["imported", "duplicate"]
     assert [r["id"] for r in await h.records()] == [sent["id"]]
     assert h.wakes.qsize() == 1
+
+
+@pytest.mark.platform
+@pytest.mark.asyncio
+async def test_relay_retries_directory_sync_before_ack(harness, monkeypatch):
+    h = harness
+    await h.join()
+    new = h.home / "projects" / h.project / "inbox" / "new"
+    sync = os.fsync
+    failures = 0
+
+    def sync_inbox(fd):
+        nonlocal failures
+        if new.exists() and os.path.samestat(new.stat(), os.fstat(fd)) and failures < 2:
+            failures += 1
+            raise OSError("injected inbox sync failure")
+        sync(fd)
+
+    # test-contract: seam fail the directory sync, not the file write or rename.
+    monkeypatch.setattr(os, "fsync", sync_inbox)
+    await h.send()
+    await h.clock.release(1)
+    await h.wire.next("stream")
+    retry = asyncio.create_task(h.clock.pending(2))
+    early_ack = asyncio.create_task(h.wire.next("ack"))
+    try:
+        await asyncio.wait_for(asyncio.wait((retry, early_ack), return_when=asyncio.FIRST_COMPLETED), 10)
+        assert not early_ack.done(), "visible inbox record must be synced before ack"
+        retry.result().set()
+    finally:
+        retry.cancel()
+        early_ack.cancel()
+        await asyncio.wait_for(asyncio.gather(retry, early_ack, return_exceptions=True), 10)
+    await h.wire.next("stream")
+    assert await h.wire.next("ack") == {"cursor": 1}
+    assert failures == 2 and h.inbox.results == ["duplicate"]
+    assert len(await h.records()) == 1
 
 
 async def _expired(h):

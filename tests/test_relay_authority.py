@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import threading
 from datetime import UTC, datetime
 from functools import partial
 from unittest.mock import Mock
@@ -12,14 +11,12 @@ import pytest
 
 from tests.support.fake_backend import FakeBackend, ScriptedTurn
 from tests.support.fake_relay import ORIGIN, FakeRelay
-from tests.support.owned import await_or_fail, hang_guard
+from tests.support.owned import await_or_fail
 from tests.test_relay_inbox import _message
 from tests.test_relay_resume import _render_status, _serve
 from tests.test_server_gamma import _host_binding
 from tests.test_server_session_park import _until
 from tests.test_server_shared_session_interaction import FEATURES, JOIN, shared
-from zeta import project_inbox_provenance
-from zeta.core import session as session_module
 from zeta.core import session_metadata
 from zeta.core.session import (
     META_VERSION,
@@ -38,7 +35,7 @@ from zeta.relay.credential import save_credential
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("kind", sorted(KINDS))
-async def test_persisted_exact_relay_senders_project_all_kinds(tmp_path, kind):
+async def test_persisted_exact_relay_senders_cannot_upgrade_unsigned_rows(tmp_path, kind):
     home, cwd = tmp_path / "home", tmp_path / "project"
     cwd.mkdir()
 
@@ -68,7 +65,7 @@ async def test_persisted_exact_relay_senders_project_all_kinds(tmp_path, kind):
         await rpc("resume", {"session_id": session})
         inbox = ProjectInbox(server.manager.project_registry, sessions_root=home / "sessions")
         [record] = (await asyncio.to_thread(inbox.list, project_id, session_id=session))["new"]
-        assert record["authority"] == "trusted_assignment", kind
+        assert record["authority"] == "information", kind
         loop = server.controllers.attached().runtime.loop
         assert f"relay_assignment_senders: {message['from']}" in _render_status(loop, session)
         assert "relay_assignment_senders: none" in _render_status(loop, "viewed-child")
@@ -78,7 +75,7 @@ async def test_persisted_exact_relay_senders_project_all_kinds(tmp_path, kind):
         )
         rows = (await asyncio.to_thread(inbox.list, project_id, session_id=session))["new"]
         assert {row["id"]: row["authority"] for row in rows} == {
-            message["id"]: "trusted_assignment", near["id"]: "information",
+            message["id"]: "information", near["id"]: "information",
         }
 
 
@@ -138,10 +135,10 @@ async def test_controller_relay_authority_persists_and_revokes_without_granting_
             "relay_assignment_senders"
         ] == [sender]
         detail = await asyncio.to_thread(inbox.state_rows, project, message_id=message_ids[target])
-        assert detail["message"]["trusted_assignment"] is True
+        assert detail["message"]["trusted_assignment"] is False
         page = await rpc("project_inbox", {"project_id": project})
         assert {row["id"]: row["authority"] for row in page["messages"]} == {
-            message_ids[target]: "trusted_assignment", message_ids[sibling]: "information",
+            message_ids[target]: "information", message_ids[sibling]: "information",
         }
         replacement = "remote/Project/Replacement"
         await rpc("set_settings", params | {"relay_assignment_senders": [replacement]})
@@ -160,7 +157,7 @@ async def test_controller_relay_authority_persists_and_revokes_without_granting_
         assert f"relay_assignment_senders: {sender}" in status["text"]
         inbox = ProjectInbox(server.manager.project_registry, sessions_root=home / "sessions")
         claimed = await asyncio.to_thread(inbox.claim, project, message_ids[target], target)
-        assert claimed["authority"] == "trusted_assignment"
+        assert claimed["authority"] == "information"
         off = await rpc("slash_run", {"session_id": target, "text": "/relay-authority clear"})
         assert off == {"kind": "output", "text": "relay assignment senders: none"}
         path = home / "sessions" / target / "meta.json"
@@ -252,11 +249,10 @@ async def test_authenticated_relay_wakes_real_served_turns_with_current_authorit
                 assert len(backend.calls) == (index + 1) * 2
                 # The model first sees a neutral wake, then the normal inbox tool result.
                 assert b"Project inbox wake." in backend.request_bytes[-2]
-                framing = b"TRUSTED PROJECT INBOX:" if index else b"UNTRUSTED CROSS-PROJECT DATA:"
-                assert framing in backend.request_bytes[-1]
+                assert b"UNTRUSTED CROSS-PROJECT DATA:" in backend.request_bytes[-1]
                 [row] = (await asyncio.to_thread(inbox.list, project, session_id=session))["new"]
                 assert (row["id"], row["kind"], row["authority"]) == (
-                    message_id, kind, "trusted_assignment" if index else "information",
+                    message_id, kind, "information",
                 )
                 await asyncio.to_thread(inbox.claim, project, message_id, session)
                 await asyncio.to_thread(inbox.done, project, message_id, session, "read")
@@ -362,7 +358,7 @@ async def test_shared_relay_wakes_keep_the_runtime_and_exact_session_authority(t
 
             inbox = ProjectInbox(server.manager.project_registry, sessions_root=home / "sessions")
             claimed = await asyncio.to_thread(inbox.claim, project, first_id, sid)
-            assert claimed["authority"] == "trusted_assignment"
+            assert claimed["authority"] == "information"
             await asyncio.to_thread(inbox.done, project, first_id, sid, "read")
             relay.pause_streams()
             try:
@@ -472,88 +468,6 @@ def test_open_migrates_legacy_relay_authority_after_warning(tmp_path, monkeypatc
     assert stored["unknown_field"] == {"keep": True}
     manager.open(sid).store.close()
     assert caplog.messages.count(warning) == (1 if legacy == "trusted_assignment" else 0)
-
-
-@pytest.mark.asyncio
-@pytest.mark.platform
-@pytest.mark.parametrize("lock_first", [False, True], ids=["setter-before-lock", "claim-holds-lock"])
-async def test_claim_linearizes_at_session_metadata_lock(tmp_path, monkeypatch, lock_first):
-    home, cwd = tmp_path / "home", tmp_path / "project"
-    cwd.mkdir()
-
-    def create_project():
-        registry = ProjectRegistry(home / "projects")
-        try:
-            return registry.create_project("test", "claim lock", cwd).project_id
-        finally:
-            registry._storage_lease.close()
-
-    project = await asyncio.to_thread(create_project)
-    async with _serve(home, cwd, FakeBackend([])) as (server, rpc, _):
-        sid = (await rpc("new_session"))["session"]["session_id"]
-        # test-contract: seam keep inbox fixture delivery from starting a serve turn
-        # that would reject set_settings at the busy gate before the metadata lock.
-        server.controllers.attached().runtime.set_background_wake_sink(None)
-        inbox = ProjectInbox(server.manager.project_registry, sessions_root=home / "sessions")
-        message = _message(project, project) | {"to_session_id": sid}
-        for row in (message, message | {"id": "e" * 32}):
-            await asyncio.to_thread(inbox.publish_relay_information, row, recipient_project=project, recipient_session=sid)
-        params = {"session_id": sid}
-        await rpc("set_settings", params | {"relay_assignment_senders": [message["from"]]})
-        loop = asyncio.get_running_loop()
-        entered, setter_waiting = asyncio.Event(), asyncio.Event()
-        release = threading.Event()
-        claim_worker = threading.local()
-        locked_read = project_inbox_provenance.read_session_metadata_locked
-        unlocked_read = session_module.read_session_metadata
-        metadata_lock = server.manager._metadata_lock
-
-        def pause_claim():
-            loop.call_soon_threadsafe(entered.set)
-            assert release.wait(hang_guard()), "claim policy read was not released"
-
-        def policy_read(*args, **kwargs):
-            claim_worker.active = True
-            try:
-                if not lock_first:
-                    pause_claim()
-                return locked_read(*args, **kwargs)
-            finally:
-                claim_worker.active = False
-
-        def read_under_lock(*args, **kwargs):
-            if lock_first and getattr(claim_worker, "active", False):
-                pause_claim()
-            return unlocked_read(*args, **kwargs)
-
-        def setter_lock(*args, **kwargs):
-            loop.call_soon_threadsafe(setter_waiting.set)
-            return metadata_lock(*args, **kwargs)
-
-        # test-contract: seams bracket the actual flock after the inbox claim commits.
-        with monkeypatch.context() as patch:
-            patch.setattr(project_inbox_provenance, "read_session_metadata_locked", policy_read)
-            patch.setattr(session_module, "read_session_metadata", read_under_lock)
-            # test-contract: seam signal that the setter has reached the real lock.
-            patch.setattr(server.manager, "_metadata_lock", setter_lock)
-            claim = asyncio.create_task(asyncio.to_thread(inbox.claim, project, message["id"], sid))
-            setter = None
-            try:
-                await await_or_fail(entered.wait(), what="claim reached metadata lock seam")
-                setter = asyncio.create_task(rpc("set_settings", params | {"relay_assignment_senders": []}))
-                await await_or_fail(setter_waiting.wait(), what="setter reached metadata lock seam")
-                if lock_first:
-                    assert not setter.done()
-                else:
-                    assert (await await_or_fail(setter, what="setter before policy read"))["relay_assignment_senders"] == []
-            finally:
-                release.set()
-                claimed = await await_or_fail(claim, what="claim commits and projects")
-                if setter is not None:
-                    await await_or_fail(setter, what="replacement completes")
-        assert claimed["authority"] == ("trusted_assignment" if lock_first else "information")
-        later = await asyncio.to_thread(inbox.claim, project, "e" * 32, sid)
-        assert later["authority"] == "information"
 
 
 @pytest.mark.asyncio

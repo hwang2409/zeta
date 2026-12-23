@@ -2,13 +2,10 @@
 
 from __future__ import annotations
 
-from pathlib import Path
 from typing import Any
 
 from .authority import wire as w
 from .authority.store import InboxReceipt
-from .core.session import SessionLoopThreadLockError, read_session_metadata_locked
-from .core.session_files import SessionError
 from .project_registry import ProjectRegistry
 from .storage_format import StorageFeature, feature_enabled
 
@@ -28,38 +25,12 @@ def is_trusted(record: dict[str, Any]) -> bool:
 
 
 def decorate(
-    project_id: str,
     record: dict[str, Any],
-    sessions_root: Path,
     receipts: dict[str, InboxReceipt],
     *, registry: ProjectRegistry,
 ) -> dict[str, Any]:
     if record.get("origin") == "relay":
-        enabled = False
-        recipient = record.get("to_session")
-        sender = record.get("from")
-        sender_address = sender.get("project") if isinstance(sender, dict) else None
-        if (
-            feature_enabled(
-                registry.observed_storage_epoch, StorageFeature.RELAY_ASSIGNMENT_SENDERS
-            )
-            and type(recipient) is str
-            and record.get("to_project") == project_id
-            and type(sender_address) is str
-        ):
-            try:
-                metadata = read_session_metadata_locked(sessions_root, recipient)
-            except SessionLoopThreadLockError:
-                raise
-            except (SessionError, OSError):
-                pass  # Missing, unsafe, or invalid metadata cannot grant authority.
-            else:
-                enabled = (
-                    metadata.project_id == project_id
-                    and metadata.parent_session_id is None
-                    and sender_address in metadata.relay_assignment_senders
-                )
-        return dict(record, author="agent", authority="trusted_assignment" if enabled else "information")
+        return dict(record, author="agent", authority="information")
     if not delegation_enabled(registry):
         return dict(record)
     author = "user" if record.get("origin") == "user" else "agent"
