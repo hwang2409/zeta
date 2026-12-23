@@ -109,8 +109,8 @@ _zeta() {
                     ;;
                 resident)
                     case ${original_words[command_index+1]} in
-                        run) _arguments '--session=[exact 32-hex session id]:session id:' '--project=[exact project id]:project id:' ;;
-                        health) _arguments '--session=[exact 32-hex session id]:session id:' ;;
+                        run) _arguments '1:action:(run)' '--session=[exact 32-hex session id]:session id:' '--project=[exact project id]:project id:' ;;
+                        health) _arguments '1:action:(health)' '--session=[exact 32-hex session id]:session id:' ;;
                         *) _arguments '1:action:(run health)' ;;
                     esac
                     ;;

@@ -5924,7 +5924,10 @@ v1 ledger and operation bytes are unchanged and are not migrated.
 Protocol 1.2 at development writer epoch 22 (storage feature
 `session_tree_budget_resident_v1`) negotiates `resident_health_v1`. This feature
 gates both resident assignment-budget provisioning/status and the controller-only
-`resident_health` RPC and `/resident-health` slash command.
+`resident_health` RPC and `/resident-health` slash command. For foreground CLI
+operation (`zeta resident run` / `zeta resident health`), first-run setup,
+restart/crash semantics, and feature-branch development epoch safety, see
+[resident-sessions.md](resident-sessions.md).
 
 To provision a resident assignment budget on an idle top-level root session via
 `new_session` or `resume`, negotiate `session_tree_budget_v1`,
