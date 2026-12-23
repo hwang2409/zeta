@@ -5,11 +5,11 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import selectors
 import signal
 import subprocess
 import sys
 import threading
-import time
 from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -70,6 +70,7 @@ class _RelayWire(httpx.MockTransport):
         self.fake = FakeRelay(lambda: (datetime.now(UTC) - _FAKE_RELAY_EPOCH).total_seconds())
         self.faults: dict[str, list[Any]] = {}
         self.routes: list[str] = []
+        self.acked = asyncio.Event()
         super().__init__(self._handle)
 
     async def _handle(self, request: httpx.Request) -> httpx.Response:
@@ -77,7 +78,10 @@ class _RelayWire(httpx.MockTransport):
         self.routes.append(route)
         if self.faults.get(route):
             return await self.faults[route].pop(0)(request)
-        return await self.fake.handle(request)
+        response = await self.fake.handle(request)
+        if route == "ack":
+            self.acked.set()
+        return response
 
 
 async def _enroll_relay(home: Path, wire: _RelayWire, machine: str = "node-a") -> None:
@@ -558,13 +562,8 @@ async def test_idle_relay_restore_zero_provider_calls_memory_off_and_detached_wa
             finally:
                 registry._storage_lease.close()
 
-        deadline = time.monotonic() + 3.0
-        listed: list[dict[str, Any]] = []
-        while time.monotonic() < deadline:
-            listed = await asyncio.to_thread(_list_inbox)
-            if listed:
-                break
-            await asyncio.sleep(0.05)
+        await await_or_fail(wire.acked.wait(), what="resident relay message ack")
+        listed = await asyncio.to_thread(_list_inbox)
         assert len(listed) == 1
         assert listed[0]["id"] == "1" * 32
         assert builder_calls == 0
@@ -622,7 +621,7 @@ async def test_relay_credential_and_network_degradation_stay_live(tmp_path: Path
         assert h3.relay["reason"] == "relay_offline"
     finally:
         # Must close promptly without waiting for relay recovery!
-        await asyncio.wait_for(r3.close("sigterm"), timeout=3.0)
+        await await_or_fail(r3.close("sigterm"), what="close degraded resident")
 
 
 @pytest.mark.asyncio
@@ -1179,7 +1178,10 @@ async def test_shutdown_kills_owned_background_shell_group(tmp_path: Path) -> No
             "sleep 60", cwd=str(repo)
         )
         os.kill(pid, 0)  # alive before shutdown
-        await asyncio.wait_for(resident.close("sigterm", exit_code=EXIT_OK), timeout=5.0)
+        await await_or_fail(
+            resident.close("sigterm", exit_code=EXIT_OK),
+            what="close resident and kill owned background shell",
+        )
         with pytest.raises(ProcessLookupError):
             os.kill(pid, 0)
     finally:
@@ -1201,38 +1203,75 @@ def test_subprocess_sigterm_sigint_ownership_and_clean_release(
         "ZETA_TEST_LIVE_HOME": "1",
     }
     zeta_bin = str(Path(sys.executable).with_name("zeta"))
-    proc = subprocess.Popen(
-        [
-            zeta_bin,
-            "resident",
-            "run",
-            "--session",
-            session_id,
-            "--project",
-            project_id,
-        ],
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        env=env,
+    hook_dir = tmp_path / "ready_hook"
+    hook_dir.mkdir()
+    (hook_dir / "sitecustomize.py").write_text(
+        "import asyncio, os\n"
+        "_ready_fd_str = os.environ.get('ZETA_TEST_READY_FD')\n"
+        "if _ready_fd_str is not None:\n"
+        "    _ready_fd = int(_ready_fd_str)\n"
+        "    from zeta.resident.runtime import ResidentSession\n"
+        "    _orig_open = ResidentSession.open.__func__\n"
+        "    async def _signaling_open(cls, *args, **kwargs):\n"
+        "        session = await _orig_open(cls, *args, **kwargs)\n"
+        "        os.environ.pop('ZETA_TEST_READY_FD', None)\n"
+        "        def _notify() -> None:\n"
+        "            os.write(_ready_fd, b'ready\\n')\n"
+        "            os.close(_ready_fd)\n"
+        "        asyncio.get_running_loop().call_soon(_notify)\n"
+        "        return session\n"
+        "    ResidentSession.open = classmethod(_signaling_open)\n",
+        encoding="utf-8",
     )
+    existing_pythonpath = os.environ.get("PYTHONPATH")
+    proc_pythonpath = (
+        f"{hook_dir}{os.pathsep}{existing_pythonpath}" if existing_pythonpath else str(hook_dir)
+    )
+    ready_r, ready_w = os.pipe()
+    try:
+        proc_env = {
+            **env,
+            "PYTHONPATH": proc_pythonpath,
+            "ZETA_TEST_READY_FD": str(ready_w),
+        }
+        proc = subprocess.Popen(
+            [
+                zeta_bin,
+                "resident",
+                "run",
+                "--session",
+                session_id,
+                "--project",
+                project_id,
+            ],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=proc_env,
+            pass_fds=(ready_w,),
+        )
+    except BaseException:
+        os.close(ready_r)
+        raise
+    finally:
+        os.close(ready_w)
     session_dir = home / "sessions" / session_id
     try:
-        # Wait until the child acquires the kernel execution lease.
-        deadline = time.monotonic() + 10.0
-        owned = False
-        while time.monotonic() < deadline:
-            assert proc.poll() is None, f"child exited early: {proc.stderr.read() if proc.stderr else ''}"
-            fd = os.open(session_dir, os.O_RDONLY | os.O_DIRECTORY)
-            try:
-                if execution_owner_state(fd) == "external":
-                    owned = True
-                    break
-            finally:
-                os.close(fd)
-            time.sleep(0.05)
-        assert owned, "resident process did not acquire session execution lease"
+        # Wait until the child acquires the kernel execution lease and installs signal handlers.
+        with os.fdopen(ready_r, "rb") as ready_stream:
+            with selectors.DefaultSelector() as selector:
+                selector.register(ready_stream, selectors.EVENT_READ)
+                ready_events = selector.select(timeout=hang_guard(10))
+            assert ready_events, "resident process did not signal readiness"
+            ready_line = ready_stream.readline()
+        assert proc.poll() is None, f"child exited early: {proc.stderr.read() if proc.stderr else ''}"
+        assert ready_line == b"ready\n", f"unexpected readiness signal: {ready_line!r}"
+        fd = os.open(session_dir, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            assert execution_owner_state(fd) == "external"
+        finally:
+            os.close(fd)
 
         # A second resident invocation while owned must exit 68 cleanly with empty stdout.
         dup = subprocess.run(
@@ -1249,7 +1288,7 @@ def test_subprocess_sigterm_sigint_ownership_and_clean_release(
             capture_output=True,
             text=True,
             env=env,
-            timeout=10,
+            timeout=hang_guard(10),
             check=False,
         )
         assert dup.returncode == EXIT_SESSION_OWNED
@@ -1257,7 +1296,7 @@ def test_subprocess_sigterm_sigint_ownership_and_clean_release(
 
         # Deliver signal and assert bounded clean exit and zero stdout.
         proc.send_signal(sig)
-        stdout, _stderr = proc.communicate(timeout=10)
+        stdout, _stderr = proc.communicate(timeout=hang_guard(10))
         assert proc.returncode == expected_code
         assert stdout == ""
 
@@ -1270,7 +1309,7 @@ def test_subprocess_sigterm_sigint_ownership_and_clean_release(
     finally:
         if proc.poll() is None:
             proc.kill()
-            proc.wait(timeout=5)
+            proc.wait(timeout=hang_guard(10))
         if proc.stdout is not None:
             proc.stdout.close()
         if proc.stderr is not None:
@@ -1296,7 +1335,7 @@ def test_subprocess_epoch_gate_and_advance_instruction(tmp_path: Path) -> None:
         capture_output=True,
         text=True,
         env=setup_env,
-        timeout=15,
+        timeout=hang_guard(15),
         check=True,
     )
     home_str, session_id, project_id = json.loads(setup.stdout)
@@ -1313,7 +1352,7 @@ def test_subprocess_epoch_gate_and_advance_instruction(tmp_path: Path) -> None:
         capture_output=True,
         text=True,
         env=env,
-        timeout=10,
+        timeout=hang_guard(10),
         check=False,
     )
     assert res.returncode == EXIT_STORAGE_EPOCH
@@ -1338,7 +1377,7 @@ def test_subprocess_epoch_gate_and_advance_instruction(tmp_path: Path) -> None:
         capture_output=True,
         text=True,
         env=env,
-        timeout=10,
+        timeout=hang_guard(10),
         check=False,
     )
     assert adv.returncode == 0
@@ -1348,7 +1387,7 @@ def test_subprocess_epoch_gate_and_advance_instruction(tmp_path: Path) -> None:
         capture_output=True,
         text=True,
         env=env,
-        timeout=10,
+        timeout=hang_guard(10),
         check=False,
     )
     assert res2.returncode == EXIT_POLICY_INVALID
