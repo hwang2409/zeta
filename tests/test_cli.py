@@ -11,7 +11,6 @@ import stat
 import subprocess
 import sys
 import threading
-import time
 import types
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
@@ -21,7 +20,7 @@ import pytest
 
 import zeta.cli.main as cli_main
 from tests.support.owned import hang_guard
-from tests.support.processes import read_pty_until, reap_process, wait_path
+from tests.support.processes import child_handshake, read_pty_until, reap_process, wait_path
 from tests.support.sockets import short_socket_path
 from zeta.cli import process_name
 from zeta.cli.main import build_parser, main
@@ -389,12 +388,25 @@ def test_darwin_process_name_cross_key_interleaving_preserves_exec_alias(
 
     # Part 1: While build A holds the O_CLOEXEC lock across its execve handoff,
     # concurrent build B blocks on the lock and cannot remove build A's alias.
-    b_entered = tmp_path / "b-entered"
     b_execed = tmp_path / "b-execed"
     b_script = (
-        "import os, sys\n"
+        "import fcntl, os, sys\n"
         "from pathlib import Path\n"
         "from zeta.cli import process_name\n"
+        # Signal only after the kernel rejects B's lock attempt while A holds it.
+        "if len(sys.argv) > 1:\n"
+        "    ready_fd = int(sys.argv[1])\n"
+        "    real_flock = fcntl.flock\n"
+        "    def observe_contention(fd, operation):\n"
+        "        assert operation == fcntl.LOCK_EX\n"
+        "        try:\n"
+        "            real_flock(fd, operation | fcntl.LOCK_NB)\n"
+        "        except BlockingIOError:\n"
+        "            os.write(ready_fd, b'ZETA_TEST_READY\\n')\n"
+        "        else:\n"
+        "            raise AssertionError('build B acquired the lock while A held it')\n"
+        "        real_flock(fd, operation)\n"
+        "    fcntl.flock = observe_contention\n"
         "sys.platform = 'darwin'\n"
         f"sys.base_prefix = {str(base_b)!r}\n"
         f"sys.prefix = {str(venv_b)!r}\n"
@@ -408,7 +420,6 @@ def test_darwin_process_name_cross_key_interleaving_preserves_exec_alias(
         f"    assert p.read_bytes() == {payload_b!r}\n"
         f"    Path({str(b_execed)!r}).write_text(str(p), encoding='utf-8')\n"
         "os.execve = fake_exec\n"
-        f"Path({str(b_entered)!r}).write_text('ready', encoding='utf-8')\n"
         "process_name._name_console_process()\n"
     )
     child_env = {
@@ -434,15 +445,16 @@ def test_darwin_process_name_cross_key_interleaving_preserves_exec_alias(
                 fcntl.flock(probe_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         finally:
             os.close(probe_fd)
-        child_proc = subprocess.Popen(
-            [real_python, "-c", b_script],
-            env=child_env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
-        wait_path(b_entered, what="build B reached process_name")
-        time.sleep(0.15)
+        with child_handshake() as contention:
+            child_proc = subprocess.Popen(
+                [real_python, "-c", b_script, str(contention.child_fd)],
+                env=child_env,
+                pass_fds=contention.pass_fds,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            contention.wait_sync(process=child_proc, timeout=hang_guard(10))
         assert child_proc.poll() is None, "build B must block while build A holds exec lock"
         assert not b_execed.exists()
         assert alias_a.is_file()
@@ -467,7 +479,6 @@ def test_darwin_process_name_cross_key_interleaving_preserves_exec_alias(
             if child_proc.poll() is None:
                 child_proc.kill()
                 reap_process(child_proc, timeout=5)
-            child_proc.wait()
             if child_proc.stdout is not None:
                 child_proc.stdout.close()
             if child_proc.stderr is not None:
@@ -518,7 +529,6 @@ def test_darwin_process_name_cross_key_interleaving_preserves_exec_alias(
             # While live_proc is still running after real execve, build B must
             # acquire the lock without blocking and complete cleanly.
             b_execed.unlink()
-            b_entered.unlink()
             result = subprocess.run(
                 [real_python, "-c", b_script],
                 env=child_env,
