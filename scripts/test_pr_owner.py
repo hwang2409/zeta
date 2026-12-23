@@ -131,9 +131,8 @@ class DarwinTree:
         owned = {self.root}
         previous = None
         while True:
-            pids = self.pids()
             found = {}
-            for pid in pids:
+            for pid in self.pids():
                 if (ident := self.identity(pid)) is None:
                     continue
                 responsible = self.responsible(pid)
@@ -156,17 +155,16 @@ class DarwinTree:
             running = [(pid, version) for pid, (_, version) in batch.items() if not self.stopped(pid)]
             for pid, version in running:
                 self.send(pid, version, signal.SIGSTOP)
-            # A fork or exit during the snapshot invalidates it. Require the
-            # same complete inventory across two passes with no running owners.
-            snapshot = (pids, batch)
-            if not running and previous == snapshot and pids == self.pids():
+            # Rescan after all discovered owners are stopped to catch forks
+            # that raced discovery. Unrelated PIDs do not affect convergence.
+            if not running and previous == batch:
                 if not batch:
                     return
                 for pid, (_, version) in batch.items():
                     self.send(pid, version, signal.SIGKILL)
                 previous = None
             else:
-                previous = None if running else snapshot
+                previous = None if running else batch
             try:
                 while os.waitpid(-1, os.WNOHANG)[0]:
                     pass

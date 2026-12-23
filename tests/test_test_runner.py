@@ -7,6 +7,7 @@ import shutil
 import signal
 import subprocess
 import sys
+from contextlib import ExitStack
 from pathlib import Path
 from select import select
 
@@ -426,6 +427,12 @@ def test_runner_untracked_non_test_file_is_not_a_change(
     ("stage", "sig", "expected"),
     [
         ("success", None, 0),
+        pytest.param(
+            "success-with-pid-churn", None, 0,
+            marks=pytest.mark.skipif(
+                sys.platform != "darwin", reason="Darwin uses a UID-wide PID scan"
+            ),
+        ),
         ("active", signal.SIGHUP, -signal.SIGHUP),
         ("active", signal.SIGINT, -signal.SIGINT),
         ("active", signal.SIGTERM, -signal.SIGTERM),
@@ -504,13 +511,23 @@ def test_runner_owns_lifecycle(
         "os.execvp(sys.argv[1], sys.argv[1:])\n"
     )
     try:
-        with subprocess.Popen(
+        with ExitStack() as churn, subprocess.Popen(
             [sys.executable, "-I", "-S", "-c", caller,
              "sh", "scripts/test-pr.sh", "--record", str(record), target],
             cwd=runner_repo, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             start_new_session=True,
         ) as proc:
             try:
+                churners = []
+                if stage == "success-with-pid-churn":
+                    # Sibling processes keep the same-UID inventory changing
+                    # without belonging to the runner's responsibility scope.
+                    for _ in range(4):
+                        worker = churn.enter_context(subprocess.Popen(
+                            ["/bin/sh", "-c", "while :; do /usr/bin/true; done"],
+                        ))
+                        churn.callback(worker.kill)
+                        churners.append(worker)
                 if sig:
                     assert proc.stdout is not None
                     seen = b""
@@ -526,7 +543,9 @@ def test_runner_owns_lifecycle(
                     if stage == "restart-after-duplicate-signal":
                         proc.send_signal(sig)
                 stdout, stderr = proc.communicate(timeout=hang_guard(15))
+                assert all(worker.poll() is None for worker in churners)
             finally:
+                churn.close()
                 if proc.poll() is None:
                     proc.kill()
         assert proc.returncode == expected, (stdout, stderr)
@@ -539,7 +558,7 @@ def test_runner_owns_lifecycle(
             assert "pytest exit 127" in record.read_text()
         if stage in {"sync-failure", "import-failure", "plan-publication-failure"}:
             assert not record.exists()
-        if stage == "success":
+        if stage in {"success", "success-with-pid-churn"}:
             assert "pytest exit 0" in record.read_text()
         if stage == "restart-after-duplicate-signal":
             # Reuse the same public record after an interrupted invocation;
