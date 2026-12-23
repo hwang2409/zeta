@@ -126,6 +126,7 @@ class _AttentionEffect:
         # owned by the local decisions UI and narrows any new mesh transition.
         with replies._lock():
             epoch = observed_epoch_for_session(replies.session_dir)
+            w.require(feature_enabled(epoch, StorageFeature.VERIFIED_ATTENTION_REPLY), "feature_disabled")
             store = AttentionStore(replies.session_dir, writer_epoch=epoch)
             state = store.record_state(candidate.in_reply_to)
             if isinstance(state, (Missing, Broken)):

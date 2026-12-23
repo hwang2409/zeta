@@ -119,6 +119,16 @@ class ApprovalGate:
             result = _denied(tool_call.id, "delivery tool policy changed")
         return replace(outcome, result=result) if result is not None else outcome
 
+    async def check_inline_span(self, call: ToolCall, capability: ApprovalCapability) -> ToolResult | None:
+        """A batch approval cannot supply an exact receipt for a constituent action."""
+        if self.authority is not None:
+            try:
+                if await asyncio.to_thread(self.authority, capability) is not None:
+                    return _denied(call.id, "mesh action requires a single tool call")
+            except (AuthorityRefusal, OSError, StorageFormatError):
+                return _denied(call.id, "mesh authority refused")
+        return None
+
     async def authorize(
         self,
         tool_call: ToolCall,

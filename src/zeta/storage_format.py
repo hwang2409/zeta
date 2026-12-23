@@ -27,7 +27,7 @@ from ._unix_permissions import Absent, private_dir
 from .locking import format_lock, open_created, shape_lock
 from .session_incarnation import migrate_incarnations
 
-WRITER_EPOCH: Final = 22
+WRITER_EPOCH: Final = 23
 P06_FEATURE_EPOCH: Final = 6
 CHILD_QUESTION_STATES: Final = frozenset({"pending", "answered", "withdrawn"})
 
@@ -62,6 +62,7 @@ class StorageFeature(StrEnum):
     TOOL_TIMING = "tool_timing"
     ATTENTION_MESSAGE_REPLY = "attention_message_reply"
     MESH_AUTHORITY = "mesh_authority"
+    VERIFIED_ATTENTION_REPLY = "verified_attention_reply"
     GOOGLE_ACCOUNT = "google_account"  # stored google entries stay readable; no writer
 
 
@@ -91,6 +92,7 @@ FEATURE_EPOCHS: Final[dict[StorageFeature, int]] = {
     StorageFeature.TOOL_TIMING: 18,
     StorageFeature.ATTENTION_MESSAGE_REPLY: 20,
     StorageFeature.MESH_AUTHORITY: 22,
+    StorageFeature.VERIFIED_ATTENTION_REPLY: 23,
     StorageFeature.DELIVERY_TOOL_POLICY_CHILD: 16,  # child resume lower bound and non-replayable approvals
     StorageFeature.CHILD_QUESTION_HOLD: 13,
     StorageFeature.PROVIDER_RECOVERY: 13,

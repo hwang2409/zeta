@@ -191,8 +191,8 @@ async def test_main_epoch_16_advances_all_final_shapes_to_17(tmp_path):
     predecessor, port = 16, 17
     # main's tool timing took port + 1; the telemetry port (port + 2) owns SESSION_INCARNATION only;
     # Attention message replies took port + 3. Epoch 21 is reserved for serve;
-    # the mesh feature branch uses the approved development epoch 22.
-    assert storage_format.writer_epoch() == 22
+    # mesh authority remains at 22; verified attention uses development epoch 23.
+    assert storage_format.writer_epoch() == 23
     feature = storage_format.StorageFeature
     shipped = {
         feature.SESSION_TREE_BUDGET,
@@ -214,6 +214,7 @@ async def test_main_epoch_16_advances_all_final_shapes_to_17(tmp_path):
         feature.SESSION_INCARNATION: port + 2,
         feature.ATTENTION_MESSAGE_REPLY: port + 3,
         feature.MESH_AUTHORITY: 22,
+        feature.VERIFIED_ATTENTION_REPLY: 23,
     }
     limits, policy = BudgetLimits(5, 100, 5), BudgetWindowPolicy((70, 90))
     wire = {"session_tree_budget": asdict(limits), "session_tree_budget_window": policy.to_wire()}

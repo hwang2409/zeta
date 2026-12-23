@@ -1054,10 +1054,8 @@ class ToolRegistry(_RegistryPolicyMixin, _CallPreparationMixin, _LiveConfigRegis
             if isinstance(current, dict):
                 return current
             definition, capability, _ = current
-            if self._approval_gate.authority is not None:
-                action = await asyncio.to_thread(self._approval_gate.authority, capability)
-                if action is not None:
-                    return _error_result("mesh action requires a single tool call", kind="denied")
+            if denied := await self._approval_gate.check_inline_span(call, capability):
+                return _legacy_result(denied)
             spans.append((call, capability))
         capability = replace(
             capability, subject_value=BashApprovalBatch(tuple(
@@ -1118,10 +1116,8 @@ class ToolRegistry(_RegistryPolicyMixin, _CallPreparationMixin, _LiveConfigRegis
             hook_error = await self._approval_gate.run_hook(call, dict(arguments), abort_signal)
             if hook_error is not None:
                 return _legacy_result(hook_error)
-            if self._approval_gate.authority is not None:
-                current_action = await asyncio.to_thread(self._approval_gate.authority, resolved)
-                if current_action is not None:
-                    return _error_result("mesh action requires a single tool call", kind="denied")
+            if denied := await self._approval_gate.check_inline_span(call, resolved):
+                return _legacy_result(denied)
             if not still_authorized():
                 return _error_result("tool execution denied: bash authorization changed", kind="denied")
             lifecycle("execution_start", call)

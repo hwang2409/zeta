@@ -441,8 +441,8 @@ class AttentionStore:
 
     def _check_epoch(self, record: AttentionRecord) -> None:
         if (record.resolved_by is not None and record.resolved_by.mesh is not None
-                and not feature_enabled(self.writer_epoch, StorageFeature.MESH_AUTHORITY)):
-            raise ValueError("verified attention reply needs storage epoch 22")
+                and not feature_enabled(self.writer_epoch, StorageFeature.VERIFIED_ATTENTION_REPLY)):
+            raise ValueError("verified attention reply needs a newer storage epoch")
         # Only a writer at the feature epoch stores these keys, so a home below
         # it never holds them; readers need no epoch.
         if record.has_message_reply_keys and not feature_enabled(

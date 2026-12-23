@@ -27,6 +27,7 @@ from zeta.project_inbox_replies import poll_snapshot
 from zeta.project_registry import ProjectRegistry
 from zeta.protocol.types import ToolCall
 from zeta.session_retention import RetentionPlanner
+from zeta.storage_format import StorageFormatError, open_writer, writer_epoch
 from zeta.tools.approval_gate import ApprovalAuthority, ApprovalGate
 
 pytestmark = pytest.mark.platform
@@ -37,8 +38,8 @@ class Cut(Exception):
 
 
 @pytest.fixture
-def mesh(tmp_path):
-    trust = make_trust(tmp_path / ".zeta")
+def mesh(tmp_path, request):
+    trust = make_trust(tmp_path / ".zeta", epoch=getattr(request, "param", writer_epoch()))
     scope = {"projects": ["*"], "machines": ["receiver"], "conditions": []}
     trust.bootstrap(grants=[dict(scope, capability=cap) for cap in ("attention.reply", "work.request")])
     registry = ProjectRegistry(trust.home / "projects")
@@ -280,3 +281,26 @@ async def test_approval_rechecks_narrowing_after_the_hook(mesh):
     signal = AbortGenerationRegistry().new_generation()
     result = await gate.run(call, {}, signal, lambda current: current, capability=SimpleNamespace())
     assert "mesh authority narrowed" in result.result.content
+
+
+@pytest.mark.parametrize("mesh", [22], indirect=True)
+def test_epoch_22_preserves_mesh_without_verified_attention(mesh):
+    env, trust, _, _ = mesh
+    assert trust.policy.inspect().receiving == "ready"
+    item = env.ask("B")
+    candidate, inquiry = reply(env, trust, item, operation="pre-cutover")
+    assert AttentionReplies(env.home, env.sid("B")).record_message_reply(candidate, inquiry).status == "unverified"
+    record = env.record("B", item)
+    assert record.status == "open" and record.resolved_by is None
+    assert record.unverified_replies[0].message_id == candidate.message_id
+
+
+def test_epoch_22_writer_refuses_the_cutover_home(mesh):
+    env, trust, _, _ = mesh
+    item = env.ask("B")
+    candidate, inquiry = reply(env, trust, item, operation="cutover")
+    assert AttentionReplies(env.home, env.sid("B")).record_message_reply(candidate, inquiry).status == "applied"
+    before = env.record_bytes("B", item)
+    with pytest.raises(StorageFormatError), open_writer(env.home, capability=22):
+        pytest.fail("epoch-22 writer opened an epoch-23 home")
+    assert env.record_bytes("B", item) == before
