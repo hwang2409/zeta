@@ -11,6 +11,7 @@ from contextlib import asynccontextmanager, contextmanager
 from dataclasses import asdict, dataclass
 from typing import TYPE_CHECKING, Any
 
+from ...authority.session import OperationReserved
 from ...config import home_settings
 from ...config.home_settings import HomeSettingsError
 from ...core.session_execution import SessionOwnedError
@@ -365,6 +366,9 @@ async def _operation_new_session(self, params, controller) -> dict[str, object]:
         operation = await runtime.manager.create_or_recover_operation(
             params["operation_id"], params, prepare=prepare, resident=resident,
         )
+    except OperationReserved:
+        descriptor = ErrorDescriptor.NEW_SESSION_OPERATION_RESERVED
+        raise ProtocolError(descriptor, descriptor.meaning) from None
     except SessionOperationConflictError:
         descriptor = ErrorDescriptor.NEW_SESSION_OPERATION_CONFLICT
         raise ProtocolError(descriptor, descriptor.meaning) from None

@@ -27,7 +27,7 @@ from ._unix_permissions import Absent, private_dir
 from .locking import format_lock, open_created, shape_lock
 from .session_incarnation import migrate_incarnations
 
-WRITER_EPOCH: Final = 20
+WRITER_EPOCH: Final = 22
 P06_FEATURE_EPOCH: Final = 6
 CHILD_QUESTION_STATES: Final = frozenset({"pending", "answered", "withdrawn"})
 
@@ -61,6 +61,7 @@ class StorageFeature(StrEnum):
     SESSION_TREE_BUDGET_WINDOWS = "session_tree_budget_windows"
     TOOL_TIMING = "tool_timing"
     ATTENTION_MESSAGE_REPLY = "attention_message_reply"
+    MESH_AUTHORITY = "mesh_authority"
     GOOGLE_ACCOUNT = "google_account"  # stored google entries stay readable; no writer
 
 
@@ -89,6 +90,7 @@ FEATURE_EPOCHS: Final[dict[StorageFeature, int]] = {
     StorageFeature.SESSION_TREE_BUDGET_WINDOWS: 17,
     StorageFeature.TOOL_TIMING: 18,
     StorageFeature.ATTENTION_MESSAGE_REPLY: 20,
+    StorageFeature.MESH_AUTHORITY: 22,
     StorageFeature.DELIVERY_TOOL_POLICY_CHILD: 16,  # child resume lower bound and non-replayable approvals
     StorageFeature.CHILD_QUESTION_HOLD: 13,
     StorageFeature.PROVIDER_RECOVERY: 13,
@@ -181,6 +183,7 @@ def writer_epoch() -> int:
 # startup can create it before a session exists. The lock, logs, caches, and other
 # derived or ephemeral output are intentionally not gated.
 GATED_HOME_PATHS: Final[tuple[tuple[str, str], ...]] = (
+    ("mesh/*", "zeta.authority"),
     ("sessions/*", "zeta.core.store and zeta.session_retention"),
     (
         "projects",
@@ -231,6 +234,10 @@ ACCEPTED_KEY_SETS: Final[dict[str, frozenset[str]]] = {
     "hook_record": frozenset({"event", "command", "timeout_seconds", "tools", "on_error"}),
     "notification_context_registered": frozenset({
         "version", "work", "correlation_key", "context", "ttl_seconds", "registered_at", "expires_at", "terminal_source",
+    }),
+    "zeta.session_tree_budget_v3": frozenset({
+        "version", "root_session_id", "config", "total", "current_window_id", "windows",
+        "in_flight_attempts", "outbox", "updated_at",
     }),
     "zeta.session_tree_budget_windows_v1": frozenset({
         "version", "root_session_id", "config", "current_window_id", "windows",
@@ -1138,6 +1145,29 @@ def _publish_manifest(home_fd: int, epoch: int) -> None:
             os.unlink(temporary, dir_fd=home_fd)
         except FileNotFoundError:
             pass
+
+
+@contextmanager
+def offline_home(home: Path):
+    """Exclusively pin an existing manifest, without bootstrapping or advancing it."""
+    drain_releases()
+    with format_lock():
+        directory = private_dir(home, create=False)
+        if isinstance(directory, Absent):
+            raise _missing_manifest_error(home)
+        with directory:
+            fd = _open_lock(directory.fd)
+            try:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError as exc:
+                    raise StorageFormatError("stored-format home has active writers") from exc
+                epoch = _read_manifest(home, directory.fd)
+                if epoch > WRITER_EPOCH:
+                    raise StorageFormatError("stored format is newer than writer capability")
+                yield epoch, directory.fd
+            finally:
+                os.close(fd)
 
 
 def advance(

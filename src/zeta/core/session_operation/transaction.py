@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import fcntl
 import os
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
@@ -19,7 +19,10 @@ from ..session_files import (
     session_root,
 )
 from ..session_metadata import OpenedSession
-from ..session_publication import run_owned_publication_transaction
+from ..session_publication import (
+    run_owned_operation_transaction,
+    run_owned_publication_transaction,
+)
 from ..session_tree_budget import SessionTreeBudget
 from . import (
     OPERATION_FILE,
@@ -108,8 +111,13 @@ def prove(manager, session_id, fd, expected):
     return artifact
 
 
-def finalize(manager, opened, expected):
+def finalize(manager, opened, expected, *, mesh_row=None):
     """One durable pending -> complete transition; complete never reapplies settings."""
+    from ...authority.session import finalization_proof
+    from ...authority.store import require_lock
+
+    if feature_enabled(manager.observed_storage_epoch, StorageFeature.MESH_AUTHORITY):
+        require_lock()
     session_id = expected.session_id
     store = opened.store
     fd = store.directory_fd
@@ -122,8 +130,9 @@ def finalize(manager, opened, expected):
         os.fsync(root_fd)
     if artifact.state == "complete":
         # A previous publisher may have died after replace and before fsync.
-        os.fsync(fd)
-        prove(manager, session_id, fd, expected)
+        with finalization_proof(manager, session_id, fd, artifact, mesh_row):
+            os.fsync(fd)
+            prove(manager, session_id, fd, expected)
         return opened, expected
 
     settings = artifact.settings
@@ -143,16 +152,18 @@ def finalize(manager, opened, expected):
                 metadata.approval_mode = settings.approval_mode
                 manager._write_unlocked(metadata, directory_fd=meta_fd)
         metadata._execution_lease = store.execution_lease
-        SessionTreeBudget(manager.home, session_id, store.execution_lease.epoch)._initialize(
-            settings.session_tree_budget, window_policy=settings.session_tree_budget_window,
-            pinned=(manager.observed_storage_epoch, fd),
-        )
-        prove(manager, session_id, fd, expected)
-        atomic_publish_file(fd, OPERATION_FILE, complete_bytes)
-        generation, saved = read_operation(session_id, fd)
-        if saved != complete:
-            raise SessionGenerationChangedError("session operation generation changed; retry")
-        prove(manager, session_id, fd, generation)
+        if mesh_row is None:
+            SessionTreeBudget(manager.home, session_id, store.execution_lease.epoch)._initialize(
+                settings.session_tree_budget, window_policy=settings.session_tree_budget_window,
+                pinned=(manager.observed_storage_epoch, fd),
+            )
+        with finalization_proof(manager, session_id, fd, artifact, mesh_row) if mesh_row else nullcontext():
+            prove(manager, session_id, fd, expected)
+            atomic_publish_file(fd, OPERATION_FILE, complete_bytes)
+            generation, saved = read_operation(session_id, fd)
+            if saved != complete:
+                raise SessionGenerationChangedError("session operation generation changed; retry")
+            prove(manager, session_id, fd, generation)
     return OpenedSession(metadata, store), generation
 
 
@@ -184,7 +195,11 @@ async def create_or_recover(manager, identity, prepare, resident):
     session_id = identity.session_id
     prepared = None
 
-    def transaction(attempt):
+    from ...authority.session import OperationReserved, find, operation_guard
+
+    def transaction(attempt, state=None):
+        if find(state, identity.operation_digest) is not None:
+            raise OperationReserved("operation_reserved")
         authority = attempt.reference(manager.home, session_id)
         with pin_directory(manager, session_id) as fd:
             if fd is not None:
@@ -228,6 +243,12 @@ async def create_or_recover(manager, identity, prepare, resident):
     async def classify():
         for index in range(GENERATION_RECLASSIFY_LIMIT):
             try:
+                if feature_enabled(manager.observed_storage_epoch, StorageFeature.MESH_AUTHORITY):
+                    return await run_owned_operation_transaction(
+                        manager.home, manager._storage_lease, session_id,
+                        guard=lambda: operation_guard(manager, nonblocking=True), body=transaction,
+                        close_on_cancel=lambda result: result.close() if result is not None else None,
+                    )
                 return await run_owned_publication_transaction(
                     manager.home, manager._storage_lease, session_id, body=transaction,
                     close_on_cancel=lambda result: result.close() if result is not None else None,

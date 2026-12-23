@@ -287,6 +287,21 @@ def compare_budget_config(snapshot: BudgetSnapshot | BudgetWindowSnapshot, limit
 
 
 @dataclass(frozen=True, slots=True)
+class CombinedBudgetSnapshot:
+    root_session_id: str
+    accounting_state: Literal["dual", "no_daily_counter", "no_total_counter", "unconfigured"]
+    total: BudgetSnapshot | None
+    utc_day: BudgetWindowSnapshot | None
+    in_flight: int
+    updated_at: str | None
+
+    def to_wire(self) -> dict[str, Any]:
+        return {**asdict(self),
+                "total": self.total.to_wire() if self.total else None,
+                "utc_day": self.utc_day.to_wire() if self.utc_day else None}
+
+
+@dataclass(frozen=True, slots=True)
 class BudgetCrossing:
     metric: BudgetMetric
     transition: CrossingKind
@@ -582,13 +597,16 @@ class _WindowLedger:
             referenced.add(window)
         return referenced
 
-    def encode(self) -> bytes:
-        return _ledger_bytes({
+    def _data(self) -> dict:
+        return {
             "version": 2, "root_session_id": self.root,
             "config": {"limits": self.limits, "policy": self.policy.to_wire()},
             "current_window_id": self.current, "windows": {k: asdict(v) for k, v in self.windows.items()},
             "in_flight_attempts": self.markers, "outbox": self.outbox,
-        }, canonical=True)
+        }
+
+    def encode(self) -> bytes:
+        return _ledger_bytes(self._data(), canonical=True)
 
     def advance(self, now: datetime) -> None:
         self._observed_at = _stamp(now)
@@ -656,6 +674,73 @@ class _WindowLedger:
         if before < limit <= used[metric]:
             self._emit("exhausted", snapshot, **detail)
         return BudgetUpdate(self.snapshot() if window != self.current else snapshot)
+
+
+@dataclass(slots=True)
+class _DualLedger(_WindowLedger):
+    total_limits: dict[str, int]
+    total_used: dict[str, int]
+    updated_at: str
+
+    @classmethod
+    def new(cls, root: str, config: dict, now: datetime) -> _DualLedger:
+        daily = _WindowLedger.initial(root, config["utc_day_limits"],
+                                      BudgetWindowPolicy.from_mapping(config["utc_day_policy"]), now)
+        return cls(root, daily.limits, daily.policy, daily.current, daily.windows, [], [],
+                   config["total_limits"], dict.fromkeys(_METRICS, 0), _stamp(now))
+
+    @classmethod
+    def parse(cls, value: object, root: str) -> _DualLedger:
+        data = _object(value, *ACCEPTED_KEY_SETS["zeta.session_tree_budget_v3"])
+        config = _object(data["config"], "total_limits", "utc_day_limits", "utc_day_policy")
+        total = _object(data["total"], "used", "crossed")
+        daily = _WindowLedger.parse({
+            "version": 2, "root_session_id": data["root_session_id"],
+            "config": {"limits": config["utc_day_limits"], "policy": config["utc_day_policy"]},
+            **{k: data[k] for k in ("current_window_id", "windows", "in_flight_attempts", "outbox")},
+        }, root)
+        lifetime = _Ledger.parse({
+            "version": 1, "root_session_id": root, "limits": config["total_limits"], **total,
+            "in_flight_attempts": [{k: v for k, v in m.items() if k != "window_id"} for m in daily.markers],
+            "updated_at": data["updated_at"],
+        }, root)
+        if (any(lifetime.limits[m] != daily.limits[m] for m in ("requests", "provider_turns"))
+                or any(sum(bucket.used[m] for bucket in daily.windows.values()) > lifetime.used[m]
+                       for m in _METRICS)
+                or any(bucket.updated_at > lifetime.updated_at for bucket in daily.windows.values())):
+            raise _invalid()
+        return cls(root, daily.limits, daily.policy, daily.current, daily.windows, daily.markers, daily.outbox,
+                   lifetime.limits, lifetime.used, lifetime.updated_at)
+
+    def config(self) -> dict:
+        return {"total_limits": self.total_limits, "utc_day_limits": self.limits,
+                "utc_day_policy": self.policy.to_wire()}
+
+    def encode(self) -> bytes:
+        data = self._data()
+        data.update(version=3, config=self.config(), updated_at=self.updated_at,
+                    total={"used": self.total_used, "crossed": _crossed(self.total_used, self.total_limits)})
+        return _ledger_bytes(data, canonical=True)
+
+    def advance(self, now: datetime) -> None:
+        super(_DualLedger, self).advance(now)
+        if self.dirty:
+            self.updated_at = max(self.updated_at, self._observed_at)
+
+    def tick(self, window: str) -> str:
+        stamp = super(_DualLedger, self).tick(window)
+        self.updated_at = max(self.updated_at, stamp)
+        return stamp
+
+    def total(self) -> _Ledger:
+        return _Ledger(self.root, self.total_limits, self.total_used, self.markers, self.updated_at)
+
+    def charge(self, metric: BudgetMetric, amount: int, source: BudgetSource,
+               window: str | None = None) -> BudgetUpdate:
+        # One sidecar publication includes both charges and the shared marker.
+        daily = super(_DualLedger, self).charge(metric, amount, source, window)
+        total = self.total().charge(metric, amount, source)
+        return BudgetUpdate(daily.snapshot, total.crossings)
 
 
 WINDOW_EVENT_ROW = "session_tree_budget_window_event"
@@ -745,9 +830,13 @@ class SessionTreeBudget:
             return None
         try:
             data = json.loads(raw.decode("utf-8"), object_pairs_hook=_pairs)
-            if type(data) is dict and _count(data.get("version"), 2, 2):
+            if type(data) is dict and _count(data.get("version"), 2, 3):
                 self._require_windows(epoch)
-                ledger = _WindowLedger.parse(data, self._root)
+                if data["version"] == 3:
+                    self._require_dual(epoch)
+                    ledger = _DualLedger.parse(data, self._root)
+                else:
+                    ledger = _WindowLedger.parse(data, self._root)
                 if ledger.encode() != raw:
                     raise _invalid()
                 return ledger
@@ -761,6 +850,11 @@ class SessionTreeBudget:
     def _require_windows(epoch: int) -> None:
         if not feature_enabled(epoch, StorageFeature.SESSION_TREE_BUDGET_WINDOWS):
             raise BudgetError("session tree budget windows require an advanced storage epoch")
+
+    @staticmethod
+    def _require_dual(epoch: int) -> None:
+        if not feature_enabled(epoch, StorageFeature.MESH_AUTHORITY):
+            raise BudgetError("dual session tree budgets require mesh authority storage")
 
     @contextmanager
     def _locked(self, *, create: bool = False):
@@ -870,6 +964,8 @@ class SessionTreeBudget:
         def initialize(epoch: int, fd: int, ledger: _BudgetLedger | None):
             if window_policy is not None:
                 self._require_windows(epoch)
+            if isinstance(ledger, _DualLedger):
+                raise BudgetError("dual budget requires a mesh reservation")
             if ledger is not None:
                 compare_budget_config(ledger.snapshot(), limits, window_policy)
             elif limits is not None:
@@ -886,6 +982,61 @@ class SessionTreeBudget:
             with self._locked_fd(epoch, fd, create=limits is not None) as ledger:
                 return self._apply(epoch, fd, ledger, initialize)
         return self._transact(initialize, create=limits is not None)
+
+    @staticmethod
+    def _dual_config(limits: BudgetLimits, policy: BudgetWindowPolicy, *,
+                     total_tokens: int, daily_tokens: int) -> dict:
+        requested = asdict(limits._counters())
+        return {"total_limits": {**requested, "tokens": min(requested["tokens"], total_tokens)},
+                "utc_day_limits": {**requested, "tokens": min(requested["tokens"], daily_tokens)},
+                "utc_day_policy": policy.to_wire()}
+
+    @contextmanager
+    def _dual_reservation(self, epoch: int, fd: int, config: dict | None, *, create: bool, pending: bool):
+        """Hold a pinned ledger lock through the authority reservation/finalization."""
+        self._require_dual(epoch)
+        with self._locked_fd(epoch, fd, create=create) as ledger:
+            if ledger is None and create:
+                if config is None:
+                    raise _invalid()
+                ledger = _DualLedger.new(self._root, config, self._utc_now())
+                self._publish(fd, ledger)
+            if ledger is not None:
+                if not isinstance(ledger, _DualLedger) or (config is not None and ledger.config() != config):
+                    raise BudgetError("dual budget does not match the mesh reservation")
+                if pending and (any(ledger.total_used.values()) or ledger.markers or ledger.outbox):
+                    raise BudgetError("pending mesh budget already has effects")
+            yield None if ledger is None else ledger.config()
+
+    def _project_combined(self, ledger: _BudgetLedger | None) -> CombinedBudgetSnapshot:
+        if isinstance(ledger, _DualLedger):
+            return CombinedBudgetSnapshot(self._root, "dual", ledger.total().snapshot(), ledger.snapshot(),
+                                          len(ledger.markers), ledger.updated_at)
+        if isinstance(ledger, _WindowLedger):
+            snap = ledger.snapshot()
+            return CombinedBudgetSnapshot(self._root, "no_total_counter", None, snap,
+                                          len(ledger.markers), snap.updated_at)
+        if isinstance(ledger, _Ledger):
+            snap = ledger.snapshot()
+            return CombinedBudgetSnapshot(self._root, "no_daily_counter", snap, None,
+                                          len(ledger.markers), snap.updated_at)
+
+        return CombinedBudgetSnapshot(self._root, "unconfigured", None, None, 0, None)
+
+    @contextmanager
+    def _authority_snapshot(self):
+        with self._locked() as (_epoch, fd, ledger):
+            if isinstance(ledger, _WindowLedger):
+                ledger.advance(self._utc_now())
+                self._commit(fd, ledger)
+            yield self._project_combined(ledger)
+
+    def _combined(self) -> CombinedBudgetSnapshot:
+        with self._authority_snapshot() as snapshot:
+            return snapshot
+
+    async def combined_snapshot(self) -> CombinedBudgetSnapshot:
+        return await run_must_complete_thread_call(self._combined)
 
     async def create(self, limits: BudgetLimits, *, window_policy: BudgetWindowPolicy | None = None
                      ) -> BudgetSnapshot | BudgetWindowSnapshot:
@@ -939,6 +1090,8 @@ class SessionTreeBudget:
 
     @staticmethod
     def _check(ledger: _BudgetLedger, metric: BudgetMetric) -> None:
+        if isinstance(ledger, _DualLedger):
+            SessionTreeBudget._check(ledger.total(), metric)
         if any(ledger.used[m] >= ledger.limits[m] for m in ("tokens", metric)):
             raise BudgetRefusal("exhausted", ledger.snapshot())
 

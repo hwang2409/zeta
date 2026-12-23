@@ -56,6 +56,7 @@ from . import (
     _transfer_paths,
     _tree_state,
     _write_json,
+    operation,
     project_publish,
 )
 from .errors import RemoteSessionPendingError
@@ -498,6 +499,25 @@ with _publication(home, ident, exporting=True), ExitStack() as held:
 '''
 
 
+_REMOTE_INSTALL_AUTHORITY = (
+    f"\n_MESH_EPOCH = {operation._MESH_EPOCH!r}\n"
+    f"_MAX_BYTES = {operation._MAX_BYTES!r}\n_SIDECAR = {operation._SIDECAR!r}\n"
+    + "\n".join(inspect.getsource(fn) for fn in (
+        operation.RemoteOperationRefusal, operation._authority_present,
+        operation._reject_dual_ledger, operation.install_authority,
+    ))
+    + r'''
+@contextlib.contextmanager
+def _install_authority(home, ident, staging):
+    try:
+        with install_authority(home, ident, _writer_epoch(home), staging):
+            yield
+    except RemoteOperationRefusal as exc:
+        _reject(str(exc))
+'''
+)
+
+
 _SESSION_INSTALL_BODY = r'''
 import hashlib, shutil, tarfile, tempfile
 home = pathlib.Path(sys.argv[1]).expanduser().resolve()
@@ -565,7 +585,7 @@ with tempfile.TemporaryDirectory(prefix=f".{ident}.incoming-", dir=parent) as te
     resume_cwd = pathlib.Path(manifest.get("resume_cwd", ""))
     expected_cwd = home / "remote-workspaces" / ident
     if resume_cwd != expected_cwd: _reject("transfer.json: resume_cwd does not match the remote workspace")
-    with _publication(home, ident, referenced) as mark_installed, ExitStack() as held:
+    with _install_authority(home, ident, staging), _publication(home, ident, referenced) as mark_installed, ExitStack() as held:
         if os.path.lexists(destination):
             lease = os.open(destination, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
             held.callback(os.close, lease)
@@ -616,7 +636,7 @@ with tempfile.TemporaryDirectory(prefix=f".{ident}.incoming-", dir=parent) as te
 
 _SESSION_INSTALL_SCRIPT = (
     _SESSION_REFERENCE_GATE + remote_publication_source() + _REMOTE_PUBLICATION + _REMOTE_OPERATION
-    + _SESSION_INSTALL_BODY
+    + _REMOTE_INSTALL_AUTHORITY + _SESSION_INSTALL_BODY
 )
 
 

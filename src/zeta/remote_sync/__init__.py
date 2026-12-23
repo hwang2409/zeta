@@ -56,6 +56,7 @@ from .memory import (
     resolve_project_memory,
     sync_project_memory,
 )
+from .operation import RemoteOperationRefusal, local_install_authority
 
 _SCHEMA = "zeta.session-transfer.v1"
 _MAX_CONVERSATION_HEADER_BYTES = 1024 * 1024
@@ -122,9 +123,12 @@ class LocalTransport:
             )
             try:
                 _validate_operation_snapshot(snapshot, installed_ids[0], lease.observed_epoch)
-                with owned_publication_attempt(
-                    self.home, lease, installed_ids[0], referenced_ids=referenced_ids,
-                ) as attempt:
+                with (
+                    local_install_authority(self.home, installed_ids[0], lease.observed_epoch, snapshot),
+                    owned_publication_attempt(
+                        self.home, lease, installed_ids[0], referenced_ids=referenced_ids,
+                    ) as attempt,
+                ):
                     return self._publish_session(
                         snapshot, force=force, attempt=attempt, epoch=lease.observed_epoch,
                     )
@@ -132,7 +136,7 @@ class LocalTransport:
                 raise RemoteSyncError("remote session is changing; retry") from exc
             except SessionReferenceUnavailable:
                 raise
-            except SessionError as exc:
+            except (SessionError, RemoteOperationRefusal) as exc:
                 raise RemoteSyncError(str(exc)) from exc
 
     def _publish_session(self, snapshot: Path, *, force: bool, attempt, epoch: int) -> Path:
@@ -354,6 +358,7 @@ def _pull_session(
         installed_ids, referenced_ids = _snapshot_reference_ids(snapshot, safe_id)
         try:
             with ExitStack() as install:
+                install.enter_context(local_install_authority(local_home, safe_id, storage_lease.observed_epoch, snapshot))
                 attempt = install.enter_context(owned_publication_attempt(
                     local_home, storage_lease, safe_id, referenced_ids=referenced_ids,
                 ))
@@ -391,7 +396,7 @@ def _pull_session(
             raise RemoteSyncError(
                 "local session is active; stop it before replacement"
             ) from exc
-        except SessionError as exc:
+        except (SessionError, RemoteOperationRefusal) as exc:
             raise RemoteSyncError(str(exc)) from exc
     return _result(manifest)
 

@@ -261,3 +261,54 @@ async def run_owned_publication_transaction[T](
     finally:
         if not started:
             owner.close()
+
+
+async def run_owned_operation_transaction[T](home, lease, session_id, *, guard, body, close_on_cancel) -> T:
+    """Acquire authority before publication in the worker that owns the result."""
+    expires = time.monotonic() + 30.0
+    busy = object()
+    while time.monotonic() < expires:
+        abandoned = threading.Event()
+
+        def transaction(abandoned=abandoned):
+            if abandoned.is_set():
+                return busy
+            entered = False
+            try:
+                with guard() as state:
+                    entered = True
+                    owner = try_owned_publication_attempt(home, lease, session_id)
+                    if owner is None:
+                        return busy
+                    with owner:
+                        return body(owner, state)
+            except BlockingIOError:
+                if entered:
+                    raise
+                return busy
+
+        worker = asyncio.get_running_loop().run_in_executor(None, transaction)
+        try:
+            result = await asyncio.shield(worker)
+        except asyncio.CancelledError:
+            abandoned.set()
+
+            def settle(worker=worker):
+                result = worker.result()
+                if result is not busy:
+                    close_on_cancel(result)
+
+            while not worker.done():
+                try:
+                    await asyncio.shield(worker)
+                except asyncio.CancelledError:
+                    continue
+                except Exception:  # noqa: BLE001 - transaction errors cannot mask cancellation
+                    break
+            if worker.exception() is None:
+                await run_must_complete_thread_call(settle)
+            raise
+        if result is not busy:
+            return result
+        await asyncio.sleep(_RETRY_SECONDS)
+    raise SessionPublicationInProgressError("session is changing; retry")

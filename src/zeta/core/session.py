@@ -544,20 +544,25 @@ class SessionManager(PromptCompositionMixin, SessionPreferenceMixin):
                 )
             return OpenedSession(metadata, store)
 
-        with owned_publication_attempt(self.home, self._storage_lease, session_id) as attempt:
-            return self._open_with_authority(session_id, attempt.reference(self.home, session_id))
+        from ..authority.session import operation_guard
 
-    def _open_with_authority(self, session_id, authority):
+        with (operation_guard(self) as state,
+              owned_publication_attempt(self.home, self._storage_lease, session_id) as attempt):
+            return self._open_with_authority(session_id, attempt.reference(self.home, session_id), state)
+
+    def _open_with_authority(self, session_id, authority, state):
+        from ..authority.session import for_open
+
         with pin_directory(self, session_id) as fd:
             if fd is None:
                 raise SessionNotFoundError(f"session {session_id} was not found")
-            generation, _ = read_operation(session_id, fd)
-            opened, _ = self._open_published(session_id, fd, authority, generation)
+            generation, artifact = read_operation(session_id, fd)
+            opened, _ = self._open_published(session_id, fd, authority, generation, mesh_row=for_open(state, artifact))
             return opened
 
     def _open_published(
         self, session_id: str, fd: int, authority: SessionReferenceAuthority,
-        generation: SessionGeneration,
+        generation: SessionGeneration, *, mesh_row=None,
     ) -> tuple[OpenedSession, SessionGeneration]:
         artifact = prove(self, session_id, fd, generation)
         if artifact is not None:
@@ -566,6 +571,11 @@ class SessionManager(PromptCompositionMixin, SessionPreferenceMixin):
                 raise SessionOperationCollisionError("session operation does not own this ID")
             if artifact.state == "pending":
                 replace(artifact, state="complete").encode()
+        if mesh_row is not None:
+            from ..authority.session import finalization_proof
+
+            with finalization_proof(self, session_id, fd, artifact, mesh_row):
+                prove(self, session_id, fd, generation)
         existing_metadata = self._read(session_id, directory_fd=fd)
         execution_lease = SessionExecutionLease.acquire(
             fd, session_id=session_id, owner=OwnerHint(self._owner_surface), home=self.home,
@@ -611,7 +621,7 @@ class SessionManager(PromptCompositionMixin, SessionPreferenceMixin):
         try:
             opened = OpenedSession(opened_metadata, store)
             if generation.artifact is not None:
-                opened, generation = finalize(self, opened, generation)
+                opened, generation = finalize(self, opened, generation, mesh_row=mesh_row)
             self._complete_root_recovery(opened.metadata, store)
             prove(self, session_id, store.directory_fd, generation)
             return opened, generation
@@ -1232,7 +1242,10 @@ class SessionManager(PromptCompositionMixin, SessionPreferenceMixin):
     @contextmanager
     def _publication_export(self, session_id: str):
         """Pin exactly one exportable generation through the caller's staging copy."""
+        from ..authority.session import for_open, operation_guard
+
         with (
+            operation_guard(self) as state,
             owned_publication_attempt(self.home, self._storage_lease, session_id) as attempt,
             pin_directory(self, session_id) as fd,
         ):
@@ -1246,6 +1259,7 @@ class SessionManager(PromptCompositionMixin, SessionPreferenceMixin):
                 if artifact.state == "pending":
                     opened, generation = self._open_published(
                         session_id, fd, attempt.reference(self.home, session_id), generation,
+                        mesh_row=for_open(state, artifact),
                     )
                     opened.store.close()
                 else:

@@ -1,0 +1,282 @@
+"""The private, locked public-authority store and its consistency proof."""
+
+from __future__ import annotations
+
+import fcntl
+import logging
+import os
+import stat
+import threading
+from contextlib import contextmanager
+from datetime import timedelta
+from pathlib import Path
+
+from .._unix_permissions import Absent, private_dir
+from ..core.session_files import atomic_publish_file
+from ..storage_format import StorageFeature, feature_enabled
+from . import wire as w
+
+_MAX_BYTES = 64 << 20
+CAPACITY = {"roots": 1024, "certificates": 4096, "replay": 50_000, "receipts": 50_000}
+REASONS = {
+    "permit": {"policy_grant", "root_one_shot"},
+    "tap_required": {"policy_requires_tap", "one_way_root_required"},
+    "deny": {"policy_denied", "assignment_limit", "budget_exhausted", "budget_counter_unavailable", "effect_not_started"},
+}
+LEASE = timedelta(minutes=10)
+_ROW = "issuer_key_id operation_id capability target_digest envelope_digest payload_digest session_operation_digest preparation_digest policy_id policy_revision state receipt_id claimed_at attempt_deadline accepted_at denied_at assignment_day effect"
+_LOCKS = threading.local()
+
+
+def require_lock() -> None:
+    if not getattr(_LOCKS, "authority", False):
+        raise RuntimeError("session operation requires authority before publication")
+
+
+def operation_key(row: dict) -> str:
+    return w.sha(b"zeta.mesh.operation-key.v1\0" + w.canonical([row["issuer_key_id"], row["operation_id"]]))
+
+
+def security_event() -> None:
+    logging.getLogger(__name__).error("mesh_authority_invalid_state")
+
+
+@contextmanager
+def locked(home: Path, epoch: int, *, pinned_fd: int | None = None, nonblocking=False):
+    """Lock the private home directory inode; do not create a lock artifact."""
+    w.require(feature_enabled(epoch, StorageFeature.MESH_AUTHORITY), "feature_disabled")
+    if pinned_fd is not None:
+        with _locked_fd(pinned_fd, nonblocking) as store:
+            yield store
+        return
+    directory = private_dir(home, create=False)
+    w.require(not isinstance(directory, Absent), "setup_required")
+    with directory, _locked_fd(directory.fd, nonblocking) as store:
+        yield store
+
+
+@contextmanager
+def _locked_fd(fd: int, nonblocking: bool):
+    # A fresh open file description is necessary even for callers sharing a fd.
+    guard = os.open(".", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=fd)
+    try:
+        w.require(not getattr(_LOCKS, "authority", False), "authority_lock_reentry")
+        fcntl.flock(guard, fcntl.LOCK_EX | (fcntl.LOCK_NB if nonblocking else 0))
+        _LOCKS.authority = True
+        transaction = Transaction(guard)
+        try:
+            yield transaction
+        finally:
+            transaction.fd = -1
+            _LOCKS.authority = False
+    finally:
+        os.close(guard)
+
+
+def _qualify(info: os.stat_result, *, directory: bool) -> None:
+    kind, mode = (stat.S_ISDIR, 0o700) if directory else (stat.S_ISREG, 0o600)
+    w.require(kind(info.st_mode) and info.st_uid == os.geteuid() and stat.S_IMODE(info.st_mode) == mode
+              and (directory or info.st_nlink == 1), "invalid_store")
+
+
+class Transaction:
+    def __init__(self, fd: int):
+        self.fd = fd
+
+    @contextmanager
+    def _mesh(self, create: bool):
+        if create:
+            try:
+                os.mkdir("mesh", mode=0o700, dir_fd=self.fd)
+            except FileExistsError:
+                pass
+            else:
+                os.fsync(self.fd)
+        dfd = os.open("mesh", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=self.fd)
+        try:
+            _qualify(os.fstat(dfd), directory=True)
+            yield dfd
+        finally:
+            os.close(dfd)
+
+    def read(self) -> dict | None:
+        try:
+            try:
+                with self._mesh(False) as dfd:
+                    fd = os.open("authority.json", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+                                 dir_fd=dfd)
+                    with os.fdopen(fd, "rb") as stream:
+                        info = os.fstat(stream.fileno())
+                        _qualify(info, directory=False)
+                        w.require(info.st_size <= _MAX_BYTES)
+                        data = stream.read(_MAX_BYTES + 1)
+            except FileNotFoundError:
+                return None
+            w.require(len(data) <= _MAX_BYTES)
+            state = w.decode(data)
+            w.require(w.canonical(state) == data)
+            validate(state)
+            return state
+        except (OSError, w.AuthorityRefusal, OverflowError, RecursionError, TypeError, KeyError):
+            security_event()
+            raise w.AuthorityRefusal("invalid_store") from None
+
+    def commit(self, state: dict, now: str) -> None:
+        state["state_revision"] += 1
+        state["updated_at"] = now
+        validate(state)
+        raw = w.canonical(state)
+        w.require(len(raw) <= _MAX_BYTES, "authority_capacity")
+        with self._mesh(True) as dfd:
+            atomic_publish_file(dfd, "authority.json", raw)
+
+
+def active_root(state: dict, role: str) -> dict:
+    return next(row for row in state["roots"] if row["role"] == role and row["status"] == "active")
+
+
+def root_bounds(row: dict):
+    return w.interval(row["not_before"], row["not_after"])
+
+
+def matched_revocations(cert: dict, rows: dict) -> list[str]:
+    return [rows[key] for key in (("certificate", cert["certificate_id"]),
+                                  ("subject_key", cert["tbs"]["subject_key_id"])) if key in rows]
+
+
+def revocation_map(rows: list[dict]) -> dict:
+    return {(row["kind"], row["id"]): row["effective_at"] for row in rows}
+
+
+def validate_revocation_targets(state: dict, rows: dict) -> None:
+    cert_ids = {row["certificate_id"] for row in state["certificates"]}
+    subject_ids = {row["tbs"]["subject_key_id"] for row in state["certificates"]}
+    subject_ids.difference_update(row["key_id"] for row in state["roots"])
+    w.require(all(key in (cert_ids if kind == "certificate" else subject_ids) for kind, key in rows),
+              "invalid_revocation_target")
+
+
+def validate(state: dict) -> None:
+    w.exact(state, "version state_revision updated_at roots certificates policy_head active_policy replay receipts")
+    w.require(w.integer(state["version"]) == 1)
+    w.integer(state["state_revision"], 1)
+    w.timestamp(state["updated_at"])
+    for name, limit in CAPACITY.items():
+        w.require(type(state[name]) is list)
+        w.require(len(state[name]) <= limit, "authority_capacity")
+    root_ids = {}
+    active = {}
+    for row in state["roots"]:
+        w.exact(row, "role key_id public_key status not_before not_after installed_at retired_at")
+        role = w.enum(row["role"], {"operator_root", "recovery_root"})
+        w.root({k: v for k, v in row.items() if k not in {"status", "installed_at", "retired_at"}}, role)
+        key = row["key_id"]
+        w.require(key not in root_ids)
+        root_ids[key] = row
+        installed = w.timestamp(row["installed_at"])
+        if w.enum(row["status"], {"active", "retired"}) == "active":
+            w.require(row["retired_at"] is None and role not in active)
+            active[role] = row
+        else:
+            w.require(role == "operator_root" and w.timestamp(row["retired_at"]) >= installed)
+    w.require(active.keys() == {"operator_root", "recovery_root"})
+    operator = active["operator_root"]
+    head = w.exact(state["policy_head"], "policy_digest revision revocations")
+    w.digest(head["policy_digest"])
+    w.integer(head["revision"], 1)
+    w.revocations(head["revocations"])
+    revoked = revocation_map(head["revocations"])
+    policy = state["active_policy"]
+    if policy is not None:
+        w.exact(policy, "policy_digest tbs signature activated_at")
+        w.timestamp(policy["activated_at"])
+        sig = w.signed("policy", {"tbs": policy["tbs"], "signature": policy["signature"]})
+        tbs = sig["tbs"]
+        w.require(head == {"policy_digest": w.object_digest("policy", tbs), "revision": tbs["revision"],
+                           "revocations": tbs["revocations"]} and policy["policy_digest"] == head["policy_digest"])
+        w.verify("policy", sig, operator["public_key"])
+    cert_ids = set()
+    for cert in state["certificates"]:
+        w.exact(cert, "certificate_id tbs signature status recorded_at status_at")
+        w.timestamp(cert["recorded_at"])
+        w.timestamp(cert["status_at"])
+        signed = w.signed("certificate", {"tbs": cert["tbs"], "signature": cert["signature"]})
+        tbs = signed["tbs"]
+        cid = w.object_digest("certificate", tbs)
+        w.require(cert["certificate_id"] == cid and cid not in cert_ids and tbs["subject_key_id"] not in root_ids)
+        cert_ids.add(cid)
+        issuer = root_ids.get(tbs["issuer_root_key_id"])
+        w.require(issuer is not None and issuer["role"] == "operator_root")
+        w.within(root_bounds(tbs), root_bounds(issuer))
+        w.verify("certificate", signed, issuer["public_key"])
+        status = w.enum(cert["status"], {"active", "revoked", "expired", "retired"})
+        if status == "retired":
+            w.require(issuer["retired_at"] == cert["status_at"])
+        else:
+            w.require(policy is not None and issuer is operator)
+            rows = matched_revocations(cert, revoked)
+            if rows:
+                w.require(status == "revoked" and cert["status_at"] == min(rows))
+            elif status == "active":
+                w.require(cert["status_at"] == cert["recorded_at"])
+            else:
+                w.require(status == "expired" and cert["status_at"] == tbs["not_after"])
+    validate_revocation_targets(state, revoked)
+    _validate_replay(state)
+
+
+def _validate_replay(state: dict) -> None:
+    receipts = {}
+    for row in state["receipts"]:
+        w.exact(row, "receipt_id operation_key_digest result reason principal authority policy_revision created_at")
+        rid = w.oid(row["receipt_id"])
+        w.require(rid not in receipts)
+        w.digest(row["operation_key_digest"])
+        w.enum(row["reason"], REASONS[w.enum(row["result"], REASONS)])
+        w.enum(row["principal"], w.PRINCIPALS)
+        w.enum(row["authority"], w.AUTHORITIES)
+        w.integer(row["policy_revision"], 1)
+        w.timestamp(row["created_at"])
+        receipts[rid] = row
+    seen, sessions = set(), set()
+    for row in state["replay"]:
+        w.exact(row, _ROW)
+        for key in ("issuer_key_id", "target_digest", "envelope_digest", "payload_digest"):
+            w.digest(row[key])
+        w.oid(row["operation_id"])
+        w.oid(row["policy_id"])
+        w.integer(row["policy_revision"], 1)
+        locked_key = operation_key(row)
+        w.require(locked_key not in seen)
+        seen.add(locked_key)
+        cap = w.enum(row["capability"], w.CAPABILITIES | {"root.recover"})
+        if cap == "session.create":
+            key = w.pattern(row["session_operation_digest"], r"[0-9a-f]{64}")
+            w.require(key not in sessions)
+            w.pattern(row["preparation_digest"], r"[0-9a-f]{64}")
+            sessions.add(key)
+        else:
+            w.require(row["session_operation_digest"] is None and row["preparation_digest"] is None)
+        claimed = w.timestamp(row["claimed_at"])
+        if cap in w.ASSIGNMENTS:
+            w.require(w.day(row["assignment_day"]) == claimed.date().isoformat())
+        else:
+            w.require(row["assignment_day"] is None)
+        receipt = receipts.pop(w.oid(row["receipt_id"]), None)
+        w.require(receipt is not None and receipt["operation_key_digest"] == locked_key
+                  and receipt["policy_revision"] == row["policy_revision"] and receipt["created_at"] == row["claimed_at"])
+        status = w.enum(row["state"], {"pending", "accepted", "denied"})
+        if status == "pending":
+            w.require(w.timestamp(row["attempt_deadline"]) == claimed + LEASE
+                      and row["accepted_at"] is row["denied_at"] is row["effect"] is None
+                      and receipt["result"] == "permit" and cap != "root.recover")
+        elif status == "accepted":
+            effect = w.exact(row["effect"], "kind id")
+            w.enum(effect["kind"], {"inbox", "attention", "admission", "recovery"} if cap != "root.recover" else {"recovery"})
+            w.oid(effect["id"])
+            w.require(w.timestamp(row["accepted_at"]) >= claimed and row["attempt_deadline"] is row["denied_at"] is None
+                      and receipt["result"] == "permit")
+        else:
+            w.require(w.timestamp(row["denied_at"]) >= claimed and row["accepted_at"] is row["attempt_deadline"] is row["effect"] is None
+                      and receipt["result"] != "permit" and cap != "root.recover")
+    w.require(not receipts)
