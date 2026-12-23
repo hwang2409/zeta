@@ -510,8 +510,10 @@ def apply_admit_assignments(
         if total_rows > _MAX_RESIDENT_RECONCILIATION:
             return False
         try:
-            _, projected = ledger.encode_checked()
+            raw, projected = ledger.encode_checked()
         except error_factory:
+            return False
+        if len(raw) > max_bytes:
             return False
         if extra_rows > 0:
             existing_count = len(ledger.reconciliation)

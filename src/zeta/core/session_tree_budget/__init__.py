@@ -601,8 +601,12 @@ class _Ledger:
         ))
 
 
+def _raw_ledger_bytes(data: dict, *, canonical: bool = False) -> bytes:
+    return (json.dumps(data, separators=(",", ":"), sort_keys=canonical) + "\n").encode()
+
+
 def _ledger_bytes(data: dict, *, canonical: bool = False) -> bytes:
-    encoded = (json.dumps(data, separators=(",", ":"), sort_keys=canonical) + "\n").encode()
+    encoded = _raw_ledger_bytes(data, canonical=canonical)
     if len(encoded) > _MAX_BYTES:
         raise BudgetError("session tree budget ledger exceeds size limit")
     return encoded
@@ -769,8 +773,8 @@ class _WindowLedger:
         if buckets.keys() != {current, *counts, *referenced}:
             raise _invalid()
         if version == 3:
-            _, projected = ledger.encode_checked()
-            if projected > _MAX_BYTES:
+            raw, projected = ledger.encode_checked()
+            if len(raw) > _MAX_BYTES or projected > _MAX_BYTES:
                 raise _invalid()
         return ledger
 
@@ -839,9 +843,10 @@ class _WindowLedger:
         )
 
     def encode_checked(self) -> tuple[bytes, int]:
-        raw = self.encode()
         if self.version != 3:
+            raw = self.encode()
             return raw, len(raw)
+        raw = _raw_ledger_bytes(self._payload(), canonical=True)
         if len(self.reconciliation) > _MAX_RESIDENT_RECONCILIATION:
             raise _invalid()
         active_row_delta = 0
@@ -1153,9 +1158,11 @@ class SessionTreeBudget:
         capacity_refusal_snapshot: BudgetSnapshot | BudgetWindowSnapshot | None = None,
     ) -> None:
         raw, projected = ledger.encode_checked()
-        if projected > _MAX_BYTES:
+        if len(raw) > _MAX_BYTES or projected > _MAX_BYTES:
             if capacity_refusal_snapshot is not None:
                 raise BudgetCapacityRefusal(capacity_refusal_snapshot)
+            if len(raw) > _MAX_BYTES:
+                raise BudgetError("session tree budget ledger exceeds size limit")
             raise BudgetError("session tree budget ledger exceeds reserved capacity")
         atomic_publish_file(fd, _SIDECAR, raw)
 

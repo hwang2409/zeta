@@ -599,6 +599,107 @@ async def test_near_ceiling_provider_attempt_capacity_refusal_and_terminal_recov
     await attempt.settle(None)
 
 
+async def test_near_ceiling_zero_active_rows_actual_oversize_returns_capacity_refusal(tmp_path):
+    """Zero-active-row v3 ledger near 1 MiB maps actual-byte oversize on turn/attempt admission to BudgetCapacityRefusal."""
+    home, sidecar = _setup_home(tmp_path)
+    clock = Clock(_T1)
+    owner = SessionTreeBudget(home, _ROOT_ID, _OWNER_INC, clock=clock)
+    await owner.create(RESIDENT_LIMITS, window_policy=RESIDENT_WINDOW_POLICY, assignment_limit=200)
+
+    # Obtain a valid TurnLease before filling the ledger near 1 MiB.
+    turn_lease = await owner.admit_turn(_ROOT_SRC)
+
+    # Build a valid v3 ledger with ZERO active reconciliation rows and committed outbox right below 1 MiB.
+    # provider_turns is 1 below 80% warning so admit_turn adds a warning event (>400 bytes), and
+    # admit_attempt adds an in-flight marker (~190 bytes); leave < 120 actual bytes spare so BOTH
+    # fail on actual encoded bytes > _MAX_BYTES (not merely projected headroom).
+    one_below_turn_warn = (_MAX_LIMIT * 80) // 100
+    assert one_below_turn_warn * 100 < _MAX_LIMIT * 80 <= (one_below_turn_warn + 1) * 100
+    base = _v3_payload(
+        used={"requests": 0, "tokens": 0, "provider_turns": one_below_turn_warn},
+        assignment_ids=[],
+        reconciliation=[],
+    )
+    _padding_outbox_events(_ROOT_ID, 0, base)
+    extra_idx = 1
+    while True:
+        raw_now, proj_now = _WindowLedger.parse(copy.deepcopy(base), _ROOT_ID).encode_checked()
+        assert len(raw_now) == proj_now
+        if _MAX_BYTES - len(raw_now) < 120:
+            break
+        base["windows"][_DAY_1]["assignment_ids"].append(_hex_id(extra_idx))
+        base["windows"][_DAY_1]["assignment_ids"].sort()
+        extra_idx += 1
+
+    raw_before, proj_before = _WindowLedger.parse(copy.deepcopy(base), _ROOT_ID).encode_checked()
+    assert len(raw_before) == proj_before <= _MAX_BYTES
+    assert _MAX_BYTES - len(raw_before) < 120
+    on_disk_before = _write_sidecar(sidecar, base)
+
+    updates_seen: list = []
+    window_events_seen: list = []
+    owner.on_update = updates_seen.append
+
+    async def _capture_events(events):
+        window_events_seen.append(events)
+
+    owner.on_window_events = _capture_events
+
+    # 1. Provider turn admission exceeds actual 1 MiB -> typed BudgetCapacityRefusal, unchanged disk.
+    with pytest.raises(BudgetCapacityRefusal) as turn_exc_info:
+        await owner.admit_turn(_ROOT_SRC)
+    turn_exc = turn_exc_info.value
+    assert turn_exc.code == "session_tree_budget_capacity_reserved"
+    assert turn_exc.reason == "resident_reservation"
+    assert turn_exc.provider_error is False
+    assert turn_exc.snapshot.used.provider_turns == one_below_turn_warn
+    assert turn_exc.snapshot.in_flight == 0
+    assert sidecar.read_bytes() == on_disk_before
+    assert updates_seen == [] and window_events_seen == []
+
+    # 2. Provider attempt admission exceeds actual 1 MiB -> typed BudgetCapacityRefusal, unchanged disk.
+    with pytest.raises(BudgetCapacityRefusal) as attempt_exc_info:
+        await turn_lease.admit_attempt()
+    attempt_exc = attempt_exc_info.value
+    assert attempt_exc.code == "session_tree_budget_capacity_reserved"
+    assert attempt_exc.reason == "resident_reservation"
+    assert attempt_exc.provider_error is False
+    assert attempt_exc.snapshot.used.requests == 0
+    assert attempt_exc.snapshot.in_flight == 0
+    assert sidecar.read_bytes() == on_disk_before
+    assert updates_seen == [] and window_events_seen == []
+
+    # 3. Provider request admission refuses pre-dispatch with typed error and zero backend calls.
+    backend = _Backend(_Attempt([_end()]))
+    admission = SessionRequestAdmission(
+        estimate=lambda *_: 1, budget=lambda: 100, begin_attempt=lambda *_: None,
+        backend=backend, inference_span=lambda _: Telemetry.disabled().inference_span(
+            "offline", provider="codex", stream=True, conversation_id=_ROOT_ID,
+        ),
+    )
+    admission.tree_budget = owner
+    admission.source_session_id = _ROOT_ID
+    with pytest.raises(BudgetCapacityRefusal) as dispatch_exc_info:
+        await admission.dispatch(backend, [], [], control=_control(), purpose="background")
+    assert dispatch_exc_info.value.code == "session_tree_budget_capacity_reserved"
+    assert backend.dispatched == 0 and backend.opened == []
+    assert sidecar.read_bytes() == on_disk_before
+
+    # 4. Non-admission actual oversize (no capacity_refusal_snapshot) remains generic BudgetError.
+    aid = _hex_id(999)
+    with pytest.raises(BudgetError, match="size limit") as generic_exc_info:
+        await owner.stage_terminal_reply(aid, "assignment_limit", _envelope(aid))
+    assert not isinstance(generic_exc_info.value, BudgetCapacityRefusal)
+    assert sidecar.read_bytes() == on_disk_before
+
+    # 5. Parser still fails closed on an oversized v3 payload.
+    oversized = copy.deepcopy(base)
+    oversized["windows"][_DAY_1]["assignment_ids"].extend(_hex_id(i) for i in range(500, 510))
+    oversized["windows"][_DAY_1]["assignment_ids"].sort()
+    with pytest.raises(BudgetError, match="invalid session tree budget data"):
+        _WindowLedger.parse(oversized, _ROOT_ID)
+
+
 async def test_ordinary_provider_owners_handle_capacity_refusal_non_retryably(tmp_path):
     """Foreground, background, notification, compaction, and memory all refuse cleanly without backend dispatch."""
     home = tmp_path / "home"
