@@ -6,7 +6,7 @@ from pathlib import Path
 # Direct durability callbacks are permitted only behind a gated writer, for
 # immutable payloads, or for an intrinsic append format.
 _DURABILITY_CALLBACKS = {
-    ("authority/store.py", "commit", "atomic_publish_file"),  # validated under the private-home authority lock
+    ("authority/store.py", "_publish", "atomic_publish_file"),  # commit and migration hold the private-home authority lock
     ("core/session.py", "create", "atomic_publish_file"),  # private operation staging
     ("core/session_operation/transaction.py", "finalize", "atomic_publish_file"),  # under stripe and generation pin, gated for v1/v2
     ("core/child_spawn_operation/__init__.py", "_publish_aggregate_locked", "atomic_publish_file"),  # under operation owner + aggregate flock, epoch 21 gated

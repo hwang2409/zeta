@@ -20,7 +20,6 @@ from zeta.protocol.types import (
     is_visible_harness_notice,
 )
 from zeta.relay.bridge import RelayBridge
-from zeta.relay.client import RelayTransportError
 from zeta.relay.credential import Credential, save_credential
 from zeta.runtime.loop import AgentLoop
 from zeta.server.event_contract import notification_wire_event, tool_end
@@ -72,7 +71,12 @@ async def test_relay_transport_error_does_not_expose_authorization(tmp_path):
     save_credential(tmp_path, Credential("https://relay.invalid", uuid4().hex, "runner", bearer))
 
     def fail(request):
-        raise RelayTransportError(f"Authorization: {request.headers['Authorization']}")
+        if request.url.path == "/relay/healthz":
+            assert "Authorization" not in request.headers
+            return httpx.Response(200, json={"status": "ok"})
+        assert request.url.path == "/relay/api/join"
+        assert request.headers["Authorization"] == f"Bearer {bearer}"
+        raise httpx.ConnectError(f"Authorization: {request.headers['Authorization']}", request=request)
 
     transport = httpx.MockTransport(fail)
     bridge = _bridge(tmp_path, transport=transport)

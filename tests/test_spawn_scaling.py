@@ -181,13 +181,17 @@ async def _fan_out(tmp_path, monkeypatch, spawns: int) -> list[dict[str, float]]
         )
         try:
 
+            spawn_errors: dict[str, str] = {}
+
             async def drive() -> None:
-                async for _event in loop.run_turn(_PARENT_PROMPT, origin=MessageOrigin.USER):
-                    pass
+                async for event in loop.run_turn(_PARENT_PROMPT, origin=MessageOrigin.USER):
+                    result = event.tool_result
+                    if event.type is StreamEventType.TOOL_EXECUTION_END and result is not None and result.is_error:
+                        spawn_errors[result.tool_call_id] = result.content
 
             await await_or_fail(drive(), timeout=600, what="parent fan-out turn")
             assert backend.next_child == spawns
-            assert len(store.agent_children()) == spawns
+            assert len(store.agent_children()) == spawns, spawn_errors
         finally:
             backend.release.set()
             await await_or_fail(loop.close(), timeout=300, what="close the fan-out parent")

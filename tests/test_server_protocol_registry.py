@@ -1932,4 +1932,9 @@ def test_idempotent_child_run_spawn_feature_requires_control_and_is_epoch_21_gat
     upgrade_21 = storage_upgrade(21)
     assert upgrade_21 is not None
     assert storage_upgrade_signal(upgrade_21)["unavailable_features"] == ["mesh_authority_v1"]
-    assert storage_upgrade(23) is None
+    upgrade_23 = storage_upgrade(23)
+    assert upgrade_23 is not None
+    assert upgrade_23.target_epoch == 25
+    assert upgrade_23.features == (StorageFeature.RELAY_INBOX_EFFECT,)
+    assert storage_upgrade_signal(upgrade_23)["unavailable_features"] == []
+    assert storage_upgrade(25) is None
