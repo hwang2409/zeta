@@ -1686,14 +1686,52 @@ async def test_scoped_inline_abort_keeps_other_submission_alive(
     async with owned_app(app) as owner:
         app._input_loop_active = True
 
-        approvals_presented = _approval_presentation_event(
+        first_presented = _approval_presentation_event(
+            monkeypatch, app, app.console.file, "printf first"
+        )
+        second_presented = _approval_presentation_event(
             monkeypatch, app, app.console.file, "printf second"
         )
-        first_task = asyncio.create_task(app._handle_prompt_value("/first"))
-        owner.task(first_task)
-        second_task = asyncio.create_task(app._handle_prompt_value("/second"))
-        owner.task(second_task)
-        await asyncio.wait_for(approvals_presented.wait(), timeout=10)
+        first_resolution_started = asyncio.Event()
+        release_first_resolution = asyncio.Event()
+        resolve_inline_shell = app._submissions._resolve_inline_shell
+
+        async def gated_resolve_inline_shell(
+            submission: Any,
+            commands: tuple[str, ...],
+            signal: Any,
+        ) -> Any:
+            if commands == ("printf first",):
+                first_resolution_started.set()
+                await await_or_fail(
+                    release_first_resolution.wait(),
+                    what="first inline-shell gate release",
+                )
+            return await resolve_inline_shell(submission, commands, signal)
+
+        # test-contract: seam force concurrent approval publication order before assertion.
+        monkeypatch.setattr(
+            app._submissions, "_resolve_inline_shell", gated_resolve_inline_shell
+        )
+        try:
+            first_task = asyncio.create_task(app._handle_prompt_value("/first"))
+            owner.task(first_task)
+            await await_or_fail(
+                first_resolution_started.wait(),
+                what="first inline-shell resolution start",
+            )
+            second_task = asyncio.create_task(app._handle_prompt_value("/second"))
+            owner.task(second_task)
+            await await_or_fail(
+                second_presented.wait(),
+                what="second approval presentation",
+            )
+        finally:
+            release_first_resolution.set()
+        await await_or_fail(
+            first_presented.wait(),
+            what="first approval presentation",
+        )
         assert len(app.pending_approvals) == 2
 
         first_id, second_id = app._inline_abort_signals
@@ -1712,11 +1750,18 @@ async def test_scoped_inline_abort_keeps_other_submission_alive(
         await app._handle_prompt_value(
             f"/approve {app.pending_approvals[0].key}"
         )
-        await asyncio.gather(first_task, second_task)
-        await asyncio.gather(
-            *app._preprocessing_tasks.values(), return_exceptions=True
+        await await_or_fail(
+            asyncio.gather(first_task, second_task),
+            what="concurrent command submissions",
         )
-        await app._active_task
+        await await_or_fail(
+            asyncio.gather(
+                *app._preprocessing_tasks.values(), return_exceptions=True
+            ),
+            what="command preprocessing drain",
+        )
+        assert app._active_task is not None
+        await await_or_fail(app._active_task, what="surviving command turn")
 
         user_message = next(
             message
