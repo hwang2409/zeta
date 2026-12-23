@@ -6,7 +6,10 @@ from enum import Enum, auto
 from functools import partial
 from typing import Any
 
+from ...core.session_files import SessionError
 from ...mcp import MCPManagementError, MCPToolRefreshError
+from ...relay.address import canonical_relay_assignment_senders
+from ...storage_format import StorageFeature, StorageFormatError, storage_upgrade
 from .. import abort_scope, accounts, model_selection, slash_commands
 from ..protocol import (
     APPROVAL_SCOPES,
@@ -188,6 +191,11 @@ RESOLVE: dict[MethodDescriptor | tuple[str, str], Resolve] = {
     ("library_write_v1", "skill_delete"): _O,
     ("library_write_v1", "agent_profile_write"): _O,
     ("library_write_v1", "agent_profile_delete"): _O,
+    # home_instruction_v1
+    ("home_instruction_v1", "home_instruction_read"): _V,
+    ("home_instruction_v1", "home_instruction_write"): _O,
+    ("home_instruction_v1", "home_instruction_delete"): _O,
+    ("home_instruction_v1", "home_instruction_refresh"): _O,
     # mcp_management_v1
     ("mcp_management_v1", "mcp_server_list"): _V,
     ("mcp_management_v1", "mcp_server_add"): _O,
@@ -435,7 +443,10 @@ async def session_settings(client, request_id, params, controller):
         return await client.connections.read_settings(client, params, controller)
     validation.active(controller.runtime, params)
     return settings.settings(
-        controller.runtime, include_plan_mode=True, telemetry=settings.telemetry(client)
+        controller.runtime,
+        include_plan_mode=True,
+        include_relay_assignment_senders="relay_assignment_senders_v1" in client.features,
+        telemetry=settings.telemetry(client),
     )
 
 
@@ -443,12 +454,74 @@ async def set_settings(client, request_id, params, controller):
     runtime, _store = await _mutable_store(controller, params)
     authorize_commit = controller.interaction_is_current
     participant = authorize_commit is not None
+    include_senders = "relay_assignment_senders_v1" in client.features
+    if "relay_assignment_senders" in params:
+        if participant:
+            raise ProtocolError(ErrorDescriptor.INVALID_PARAMS, "participants can only set approval_mode")
+        if not include_senders:
+            upgrade = storage_upgrade(runtime.manager.observed_storage_epoch)
+            if upgrade is not None and StorageFeature.RELAY_ASSIGNMENT_SENDERS in upgrade.features:
+                raise ProtocolError(ErrorDescriptor.INVALID_PARAMS, upgrade.notice())
+            raise ProtocolError(
+                ErrorDescriptor.INVALID_PARAMS,
+                "relay_assignment_senders requires the negotiated relay_assignment_senders_v1 feature",
+            )
+        if set(params) != {"session_id", "relay_assignment_senders"}:
+            raise ProtocolError(
+                ErrorDescriptor.INVALID_PARAMS,
+                "relay_assignment_senders must be set separately from model and approval_mode",
+            )
+        raw_senders = params["relay_assignment_senders"]
+        if type(raw_senders) is not list:
+            raise ProtocolError(
+                ErrorDescriptor.INVALID_PARAMS,
+                "relay_assignment_senders must be a list of relay addresses",
+            )
+        try:
+            canonical = canonical_relay_assignment_senders(raw_senders)
+        except ValueError as exc:
+            raise ProtocolError(ErrorDescriptor.INVALID_PARAMS, str(exc)) from None
+        if runtime.loop is None or runtime.opened is None:
+            raise ProtocolError(ErrorDescriptor.NO_ACTIVE_SESSION, "session is not active")
+        before = runtime.opened.metadata.relay_assignment_senders
+        try:
+            updated, warning = await runtime.loop.set_relay_assignment_senders(canonical)
+        except StorageFormatError as exc:
+            raise ProtocolError(ErrorDescriptor.INVALID_PARAMS, str(exc)) from None
+        except SessionError as exc:
+            if "top-level project session" in str(exc):
+                raise ProtocolError(ErrorDescriptor.INVALID_PARAMS, str(exc)) from None
+            raise ProtocolError(ErrorDescriptor.INTERNAL_ERROR, str(exc)) from None
+        except OSError as exc:
+            raise ProtocolError(ErrorDescriptor.INTERNAL_ERROR, str(exc)) from None
+        event_data = settings.settings(runtime, include_relay_assignment_senders=True)
+        if warning is not None:
+            event_data["warning"] = warning
+        if updated != before or warning is not None:
+            client.server.publish_session_event(
+                controller.control.event_source(runtime.session_id),
+                EventDescriptor.SESSION_SETTINGS_CHANGED,
+                data=event_data,
+            )
+        result = settings.settings(
+            runtime,
+            include_relay_assignment_senders=True,
+            telemetry=settings.telemetry(client),
+        )
+        if warning is not None:
+            result["warning"] = warning
+        return result
     if participant:
         if params.keys() - {"session_id", "approval_mode"}:
             raise ProtocolError(ErrorDescriptor.INVALID_PARAMS, "participants can only set approval_mode")
         model = None
         mode = validation.required_string(params, "approval_mode")
     else:
+        if params.keys() - {"session_id", "model", "approval_mode"}:
+            raise ProtocolError(
+                ErrorDescriptor.INVALID_PARAMS,
+                "set_settings accepts model and approval_mode, or standalone relay_assignment_senders",
+            )
         model = validation.required_string(params, "model")
         mode = validation.approval_mode(runtime, params, required=True)
     model_selection.validate(model, mode)
@@ -459,14 +532,17 @@ async def set_settings(client, request_id, params, controller):
             error = ErrorDescriptor.APPROVAL_MODE_ENFORCED
             raise ProtocolError(error, error.meaning)
     changed = await model_selection.apply_rpc(runtime, model, mode, authorize_commit=authorize_commit)
-    applied = settings.settings(runtime, include_relay_authority=False)
+    event_data = settings.settings(runtime, include_relay_assignment_senders=True)
     if changed:
         client.server.publish_session_event(
             controller.control.event_source(runtime.session_id),
-            EventDescriptor.SESSION_SETTINGS_CHANGED, data=applied,
+            EventDescriptor.SESSION_SETTINGS_CHANGED, data=event_data,
         )
-    telemetry = settings.telemetry(client)
-    return applied if telemetry is None else {**applied, "telemetry": telemetry}
+    return settings.settings(
+        runtime,
+        include_relay_assignment_senders=include_senders,
+        telemetry=settings.telemetry(client),
+    )
 
 
 async def set_compaction(client, request_id, params, controller):
@@ -504,7 +580,7 @@ async def slash_list(client, request_id, params, controller):
             "include_unavailable must be a boolean",
         )
     return await slash_commands.list_commands(
-        controller.runtime, include_unavailable=include_unavailable
+        controller.runtime, include_unavailable=include_unavailable, features=frozenset(client.features),
     )
 
 
@@ -512,12 +588,12 @@ async def slash_run(client, request_id, params, controller):
     runtime = controller.runtime
     validation.active(runtime, params)
     text = validation.required_string(params, "text")
-    registry = await slash_commands.registry_for_request(runtime)
+    registry = await slash_commands.registry_for_request(runtime, features=frozenset(client.features))
     control = controller.control
     busy = control.state_change_busy()
     if busy and not slash_commands.can_run_while_busy(registry, text):
         raise ProtocolError(ErrorDescriptor.OPERATION_BUSY, "a turn is already running")
-    before = settings.settings(runtime, include_relay_authority=False)
+    before = settings.settings(runtime, include_relay_assignment_senders=True)
     result = await slash_commands.run_command(
         runtime,
         text,
@@ -527,8 +603,8 @@ async def slash_run(client, request_id, params, controller):
         busy=busy,
         registry=registry,
     )
-    applied = settings.settings(runtime, include_relay_authority=False)
-    if applied != before:  # /model publishes like set_settings
+    applied = settings.settings(runtime, include_relay_assignment_senders=True)
+    if applied != before:  # /model and /relay-authority publish like set_settings
         client.server.publish_session_event(
             control.event_source(runtime.session_id),
             EventDescriptor.SESSION_SETTINGS_CHANGED, data=applied,

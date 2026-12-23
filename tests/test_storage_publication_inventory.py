@@ -8,6 +8,7 @@ from pathlib import Path
 _DURABILITY_CALLBACKS = {
     ("core/session.py", "create", "atomic_publish_file"),  # private operation staging
     ("core/session_operation/transaction.py", "finalize", "atomic_publish_file"),  # under stripe and generation pin, gated for v1/v2
+    ("core/child_spawn_operation/__init__.py", "_publish_aggregate_locked", "atomic_publish_file"),  # under operation owner + aggregate flock, epoch 21 gated
     # Both ledger versions publish through this root-scoped, epoch-gated flock.
     ("core/session_tree_budget/__init__.py", "_publish", "atomic_publish_file"),
     ("core/transcript_recovery/__init__.py", "_abandon_recovery", "write_json_file"),
@@ -30,6 +31,8 @@ _DURABILITY_CALLBACKS = {
     ("project_inbox.py", "_publish_once", "write_session_file_if_absent"),
     ("core/agent_state.py", "ensure_turn_limit_handoff", "write_session_file_if_absent"),
     ("skills/resource_store.py", "write", "write_session_file_if_absent"),
+    ("config/home_instruction.py", "write", "write_session_file_if_absent"),
+    ("config/home_instruction.py", "read_or_seed_for_composition", "write_session_file_if_absent"),
     ("project_inbox_sent/__init__.py", "publish", "atomic_publish_file"),
     ("project_inbox_sent/__init__.py", "_write_spill", "atomic_publish_file"),
     ("project_inbox.py", "_publish_record", "atomic_publish_file"),
@@ -64,7 +67,7 @@ _RAW_PUBLICATION = {
     ("project_memory_history.py", "_publish_mirror_file", "os.replace"),
     ("tools/_spill.py", "_publish_staged", "os.replace"),
     # worktree receipts live in the repository's git dir, not the zeta home.
-    ("worktrees/__init__.py", "create", "os.replace"),
+    ("worktrees/__init__.py", "_write_receipt_atomic", "os.replace"),
     ("core/session.py", "_publish_created_session", "os.replace"),
     ("core/session_links.py", "_quarantine_entry", "os.rename"),
     ("core/session_files.py", "write_session_file", "os.replace"),
@@ -109,6 +112,7 @@ _RAW_PUBLICATION = {
 _RAW_DELETION = {
     ("session_incarnation/__init__.py", "_create", "unlink"),
     # a removed worktree's receipt, in the repository's git dir
+    ("worktrees/__init__.py", "_write_receipt_atomic", "unlink"),
     ("worktrees/__init__.py", "remove", "unlink"),
     # Private temporary executable alias; not stored session or project data.
     ("cli/process_name.py", "_name_darwin_process", "unlink"),

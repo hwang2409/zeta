@@ -78,6 +78,9 @@ _EXPECTED_OWNERSHIP = {
         home_settings_v1:home_settings_update library_write_v1:skill_write
         library_write_v1:skill_delete library_write_v1:agent_profile_write
         library_write_v1:agent_profile_delete
+        home_instruction_v1:home_instruction_write
+        home_instruction_v1:home_instruction_delete
+        home_instruction_v1:home_instruction_refresh
         mcp_management_v1:mcp_server_add mcp_management_v1:mcp_server_remove
         mcp_management_v1:mcp_server_set_enabled mcp_management_v1:mcp_server_set_trusted
         mcp_management_v1:mcp_server_test mcp_management_v1:mcp_auth_start
@@ -90,6 +93,7 @@ _EXPECTED_OWNERSHIP = {
         status content_read model_catalog session_settings delivery_status session_grants
         library_read_v1:skill_catalog library_read_v1:skill_read
         library_read_v1:agent_profile_catalog library_read_v1:agent_profile_read
+        home_instruction_v1:home_instruction_read
         mcp_management_v1:mcp_server_list session_history_read_v1:session_history_read
     """,
     Resolve.INTERACTION_JOIN: "shared_session_interaction:session_interaction_join",
@@ -225,6 +229,17 @@ _OWNER_FAILURE_CASES = {
     "agent_profile_delete": (
         "zeta.skills.resource_store.delete", {"name": "test", "scope": "project", "revision": _REVISION},
     ),
+    "home_instruction_read": ("zeta.config.home_instruction.read", {}),
+    "home_instruction_write": (
+        "zeta.config.home_instruction.write", {"mutation": {"document": "x"}},
+    ),
+    "home_instruction_delete": (
+        "zeta.config.home_instruction.delete", {"revision": _REVISION},
+    ),
+    "home_instruction_refresh": (
+        "zeta.server.handlers.resources.home_instruction.refresh_resident_home_instruction",
+        {"session_id": "test-session"},
+    ),
     "project_init": ("zeta.project_registry.ProjectRegistry.find_for_directory", {"directory": "/tmp"}),
     "session_history_read": ("zeta.server.handlers.resources.session_read._read", {"session_id": "other-session"}),
     "mcp_server_list": (f"{_MCP_OWNER}.read_disk", {}),
@@ -307,6 +322,7 @@ async def test_collected_resource_handler_closes_unexpected_errors(method: str, 
             opened=SimpleNamespace(store=object(), metadata=SimpleNamespace(project_id="test-project", cwd=tmp_path)),
             project_dir=tmp_path, session_id="test-session", attachment_generation=0,
             manager=manager, launch_scope=ReadScope("test-project"),
+            state=SimpleNamespace(home_instruction_revision=None),
             loop=SimpleNamespace(_mcp_project_dir_value=tmp_path, tool_registry=None),
         ),
         control=SimpleNamespace(
@@ -455,7 +471,6 @@ async def test_every_observer_request_has_transport_parity(
         assert settings["result"] == {
             "model": "gpt-5.6-luna",
             "approval_mode": "ask",
-            "relay_authority": "information",
         }
         ping = await observer.request("observer-ping", "ping")
         assert ping["result"] == {"pong": True}
@@ -1648,10 +1663,46 @@ STRUCTURED_ERROR_FIXTURES = (
         b'{"jsonrpc":"2.0","id":7,"error":{"code":-32000,"message":"settings.toml is a link or not a regular, unshared file","data":{"code":"settings_unsafe"}}}\n',
     ),
     (
+        ErrorDescriptor.HOME_INSTRUCTION_UNSAFE,
+        "home instruction file is unsafe or invalid",
+        {"reason": "unsafe_path"},
+        b'{"jsonrpc":"2.0","id":7,"error":{"code":-32000,"message":"home instruction file is unsafe or invalid","data":{"code":"unsafe_path","reason":"unsafe_path"}}}\n',
+    ),
+    (
+        ErrorDescriptor.HOME_INSTRUCTION_REFRESH_BUSY,
+        "session is busy and cannot refresh home instructions",
+        {"reason": "home_instruction_refresh_busy"},
+        b'{"jsonrpc":"2.0","id":7,"error":{"code":-32004,"message":"session is busy and cannot refresh home instructions","data":{"code":"home_instruction_refresh_busy","reason":"home_instruction_refresh_busy"}}}\n',
+    ),
+    (
+        ErrorDescriptor.HOME_INSTRUCTION_NOT_APPLICABLE,
+        "session prompt recipe is not eligible for home instruction refresh",
+        {"reason": "home_instruction_not_applicable"},
+        b'{"jsonrpc":"2.0","id":7,"error":{"code":-32005,"message":"session prompt recipe is not eligible for home instruction refresh","data":{"code":"home_instruction_not_applicable","reason":"home_instruction_not_applicable"}}}\n',
+    ),
+    (
         ErrorDescriptor.TELEMETRY_UNAVAILABLE,
         "telemetry cannot start in this zeta install or environment",
         {"detail": "OpenTelemetry support is not installed; install zeta[otel]"},
         b'{"jsonrpc":"2.0","id":7,"error":{"code":-32602,"message":"telemetry cannot start in this zeta install or environment","data":{"code":"telemetry_unavailable","detail":"OpenTelemetry support is not installed; install zeta[otel]"}}}\n',
+    ),
+    (
+        ErrorDescriptor.SECRET_DETECTED,
+        "document looks like it contains a secret",
+        None,
+        b'{"jsonrpc":"2.0","id":7,"error":{"code":-32602,"message":"document looks like it contains a secret","data":{"code":"secret_detected"}}}\n',
+    ),
+    (
+        ErrorDescriptor.CHILD_RUN_SPAWN_OPERATION_CONFLICT,
+        "child spawn operation request differs",
+        None,
+        b'{"jsonrpc":"2.0","id":7,"error":{"code":-32005,"message":"child spawn operation request differs","data":{"code":"child_run_spawn_operation_conflict"}}}\n',
+    ),
+    (
+        ErrorDescriptor.CHILD_RUN_SPAWN_OPERATION_CAPACITY,
+        "child spawn operation capacity reached",
+        None,
+        b'{"jsonrpc":"2.0","id":7,"error":{"code":-32005,"message":"child spawn operation capacity reached","data":{"code":"child_run_spawn_operation_capacity"}}}\n',
     ),
 )
 
@@ -1790,14 +1841,64 @@ async def test_session_settings_telemetry_is_negotiated_on_every_reply(
 
     extra = {} if telemetry is None else {"telemetry": telemetry}
     assert [json.loads(reply)["result"] for reply in raw] == [
-        {"model": "gpt-5.6-luna", "approval_mode": "ask", **extra, "plan_mode": False, "relay_authority": "information"},
+        {"model": "gpt-5.6-luna", "approval_mode": "ask", **extra, "plan_mode": False},
         {"model": "gpt-5.6-luna", "approval_mode": "ask", **extra},
-        {"model": "gpt-5.6-luna", "approval_mode": "ask", **extra, "relay_authority": "information"},
+        {"model": "gpt-5.6-luna", "approval_mode": "ask", **extra},
     ]
     if not negotiated:
         # no telemetry fields on the wire unless negotiated
         assert raw == [
-            '{"jsonrpc":"2.0","id":"get","result":{"model":"gpt-5.6-luna","approval_mode":"ask","relay_authority":"information","plan_mode":false}}\n',
+            '{"jsonrpc":"2.0","id":"get","result":{"model":"gpt-5.6-luna","approval_mode":"ask","plan_mode":false}}\n',
             '{"jsonrpc":"2.0","id":"set","result":{"model":"gpt-5.6-luna","approval_mode":"ask"}}\n',
-            '{"jsonrpc":"2.0","id":"observe","result":{"model":"gpt-5.6-luna","approval_mode":"ask","relay_authority":"information"}}\n',
+            '{"jsonrpc":"2.0","id":"observe","result":{"model":"gpt-5.6-luna","approval_mode":"ask"}}\n',
         ]
+
+
+def test_refuse_secrets_feature_is_stateless_and_not_storage_gated() -> None:
+    from zeta.server.protocol import (
+        STORAGE_GATED_FEATURES,
+        FeatureDescriptor,
+        negotiated_features,
+        storage_gated_off,
+    )
+
+    feature = FeatureDescriptor.REFUSE_SECRETS_V1
+    assert feature.value == "refuse_secrets_v1"
+    assert feature.requires == frozenset()
+    assert feature.implies == frozenset()
+    assert feature not in STORAGE_GATED_FEATURES
+    assert "refuse_secrets_v1" not in storage_gated_off(0)
+    assert negotiated_features(["refuse_secrets_v1"]) == ["refuse_secrets_v1"]
+
+
+def test_idempotent_child_run_spawn_feature_requires_control_and_is_epoch_21_gated() -> None:
+    from zeta.server.protocol import (
+        STORAGE_GATED_FEATURES,
+        FeatureDescriptor,
+        negotiated_features,
+        storage_gated_off,
+        storage_upgrade_signal,
+    )
+    from zeta.storage_format import StorageFeature, storage_upgrade
+
+    feature = FeatureDescriptor.IDEMPOTENT_CHILD_RUN_SPAWN_V1
+    assert feature.value == "idempotent_child_run_spawn_v1"
+    assert feature.requires == frozenset({"child_run_control_v1"})
+    assert feature.implies == frozenset()
+    assert STORAGE_GATED_FEATURES[feature] is StorageFeature.IDEMPOTENT_CHILD_RUN_SPAWN
+    assert "idempotent_child_run_spawn_v1" in storage_gated_off(20)
+    assert "idempotent_child_run_spawn_v1" not in storage_gated_off(21)
+    assert negotiated_features(["idempotent_child_run_spawn_v1"]) == []
+    assert negotiated_features(["child_run_control_v1", "idempotent_child_run_spawn_v1"]) == [
+        "child_run_control_v1",
+        "idempotent_child_run_spawn_v1",
+    ]
+    upgrade_19 = storage_upgrade(19)
+    assert upgrade_19 is not None
+    assert "idempotent_child_run_spawn_v1" in storage_upgrade_signal(upgrade_19)["unavailable_features"]
+    upgrade_20 = storage_upgrade(20)
+    assert upgrade_20 is not None
+    assert {"relay_assignment_senders_v1", "idempotent_child_run_spawn_v1"} == set(
+        storage_upgrade_signal(upgrade_20)["unavailable_features"]
+    )
+    assert storage_upgrade(21) is None

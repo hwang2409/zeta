@@ -164,6 +164,9 @@
         },
         "turns_used": {
           "type": "integer"
+        },
+        "worktree": {
+          "$ref": "#/$defs/ChildRunWorktree"
         }
       },
       "required": [
@@ -183,6 +186,30 @@
         "status",
         "tool_count",
         "turns_used"
+      ],
+      "type": "object"
+    },
+    "ChildRunWorktree": {
+      "properties": {
+        "base": {
+          "type": "string"
+        },
+        "base_sha": {
+          "type": "string"
+        },
+        "branch": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        },
+        "state": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "branch",
+        "path"
       ],
       "type": "object"
     },
@@ -1251,11 +1278,8 @@
           "type": "string"
         },
         "relay_authority": {
-          "description": "authority of relay messages delivered to this session; \"information\" by default",
-          "enum": [
-            "information",
-            "trusted_assignment"
-          ]
+          "const": "information",
+          "description": "generic wire compatibility projection; always \"information\""
         },
         "resident": {
           "type": "boolean"
@@ -1879,6 +1903,43 @@
       ],
       "type": "object"
     },
+    "ToolMemoryExclusion": {
+      "additionalProperties": false,
+      "properties": {
+        "excluded_items": {
+          "minimum": 1,
+          "type": "integer"
+        },
+        "structured_content_omitted": {
+          "type": "boolean"
+        },
+        "types": {
+          "additionalProperties": false,
+          "minProperties": 1,
+          "properties": {
+            "image": {
+              "minimum": 1,
+              "type": "integer"
+            },
+            "resource": {
+              "minimum": 1,
+              "type": "integer"
+            },
+            "text": {
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          "type": "object"
+        }
+      },
+      "required": [
+        "excluded_items",
+        "structured_content_omitted",
+        "types"
+      ],
+      "type": "object"
+    },
     "ToolResult": {
       "properties": {
         "content": {
@@ -1896,6 +1957,9 @@
         "is_error": {
           "type": "boolean"
         },
+        "memory_exclusion": {
+          "$ref": "#/$defs/ToolMemoryExclusion"
+        },
         "started_at": {
           "type": "string"
         },
@@ -1912,6 +1976,9 @@
         },
         "tool_call_id": {
           "type": "string"
+        },
+        "visible_response": {
+          "const": true
         }
       },
       "required": [
@@ -5382,6 +5449,38 @@
       "data_code": "child_run_not_found",
       "meaning": "child run was not found"
     },
+    "child_run_spawn_operation_capacity": {
+      "code": -32005,
+      "data": {
+        "properties": {
+          "code": {
+            "const": "child_run_spawn_operation_capacity"
+          }
+        },
+        "required": [
+          "code"
+        ],
+        "type": "object"
+      },
+      "data_code": "child_run_spawn_operation_capacity",
+      "meaning": "child spawn operation capacity reached"
+    },
+    "child_run_spawn_operation_conflict": {
+      "code": -32005,
+      "data": {
+        "properties": {
+          "code": {
+            "const": "child_run_spawn_operation_conflict"
+          }
+        },
+        "required": [
+          "code"
+        ],
+        "type": "object"
+      },
+      "data_code": "child_run_spawn_operation_conflict",
+      "meaning": "child spawn operation request differs"
+    },
     "connection_capacity": {
       "code": -32001,
       "data": {
@@ -5554,6 +5653,66 @@
       },
       "data_code": "stale_history_snapshot",
       "meaning": "session history snapshot is stale"
+    },
+    "home_instruction_not_applicable": {
+      "code": -32005,
+      "data": {
+        "properties": {
+          "code": {
+            "const": "home_instruction_not_applicable"
+          },
+          "reason": {
+            "const": "home_instruction_not_applicable"
+          }
+        },
+        "required": [
+          "code",
+          "reason"
+        ],
+        "type": "object"
+      },
+      "data_code": "home_instruction_not_applicable",
+      "meaning": "session prompt recipe is not eligible for home instruction refresh"
+    },
+    "home_instruction_refresh_busy": {
+      "code": -32004,
+      "data": {
+        "properties": {
+          "code": {
+            "const": "home_instruction_refresh_busy"
+          },
+          "reason": {
+            "const": "home_instruction_refresh_busy"
+          }
+        },
+        "required": [
+          "code",
+          "reason"
+        ],
+        "type": "object"
+      },
+      "data_code": "home_instruction_refresh_busy",
+      "meaning": "session is busy and cannot refresh home instructions"
+    },
+    "home_instruction_unsafe": {
+      "code": -32000,
+      "data": {
+        "properties": {
+          "code": {
+            "const": "unsafe_path"
+          },
+          "reason": {
+            "const": "unsafe_path"
+          }
+        },
+        "required": [
+          "code",
+          "reason"
+        ],
+        "type": "object"
+      },
+      "data_code": "unsafe_path",
+      "meaning": "home instruction file is unsafe or invalid"
     },
     "home_unsafe": {
       "code": -32000,
@@ -6390,6 +6549,23 @@
       },
       "data_code": "result_too_large",
       "meaning": "not even one item fits one frame"
+    },
+    "secret_detected": {
+      "code": -32602,
+      "data": {
+        "additionalProperties": false,
+        "properties": {
+          "code": {
+            "const": "secret_detected"
+          }
+        },
+        "required": [
+          "code"
+        ],
+        "type": "object"
+      },
+      "data_code": "secret_detected",
+      "meaning": "document looks like it contains a secret"
     },
     "session_controlled": {
       "code": -32014,
@@ -8474,6 +8650,19 @@
                   "agents": {
                     "type": "object"
                   },
+                  "home_instruction": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "active_revision": {
+                        "pattern": "^[0-9a-f]{64}$",
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "active_revision"
+                    ],
+                    "type": "object"
+                  },
                   "skills": {
                     "type": "object"
                   }
@@ -9316,6 +9505,18 @@
                 "type": "string"
               },
               "model": {
+                "type": "string"
+              },
+              "relay_assignment_senders": {
+                "description": "canonical ascending exact relay sender addresses (`<slug>/<project_id>/<name>`) authorized for trusted_assignment",
+                "items": {
+                  "type": "string"
+                },
+                "maxItems": 64,
+                "type": "array",
+                "uniqueItems": true
+              },
+              "warning": {
                 "type": "string"
               }
             },
@@ -10643,9 +10844,21 @@
       "implies": [],
       "requires": []
     },
+    "home_instruction_v1": {
+      "implies": [],
+      "requires": [
+        "live_config_changed"
+      ]
+    },
     "home_settings_v1": {
       "implies": [],
       "requires": []
+    },
+    "idempotent_child_run_spawn_v1": {
+      "implies": [],
+      "requires": [
+        "child_run_control_v1"
+      ]
     },
     "idempotent_new_session_v1": {
       "implies": [],
@@ -10772,6 +10985,14 @@
       "requires": [
         "projects"
       ]
+    },
+    "refuse_secrets_v1": {
+      "implies": [],
+      "requires": []
+    },
+    "relay_assignment_senders_v1": {
+      "implies": [],
+      "requires": []
     },
     "resume_attach": {
       "implies": [],
@@ -11904,6 +12125,9 @@
           "name": {
             "type": "string"
           },
+          "refuse_secrets": {
+            "const": true
+          },
           "revision": {
             "pattern": "^[0-9a-f]{64}$",
             "type": "string"
@@ -12385,6 +12609,12 @@
       "feature": "child_run_control_v1",
       "params": {
         "additionalProperties": false,
+        "not": {
+          "required": [
+            "cwd",
+            "worktree"
+          ]
+        },
         "properties": {
           "agent_type": {
             "minLength": 1,
@@ -12401,6 +12631,11 @@
             "minLength": 1,
             "type": "string"
           },
+          "operation_id": {
+            "maxLength": 128,
+            "minLength": 1,
+            "type": "string"
+          },
           "session_id": {
             "minLength": 1,
             "type": "string"
@@ -12408,6 +12643,28 @@
           "task": {
             "minLength": 1,
             "type": "string"
+          },
+          "worktree": {
+            "additionalProperties": false,
+            "properties": {
+              "base": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "branch": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "name": {
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "base",
+              "name"
+            ],
+            "type": "object"
           }
         },
         "required": [
@@ -12424,8 +12681,34 @@
               "accepted": {
                 "const": true
               },
+              "duplicate": {
+                "type": "boolean"
+              },
               "run_id": {
                 "type": "string"
+              },
+              "worktree": {
+                "properties": {
+                  "base": {
+                    "type": "string"
+                  },
+                  "base_sha": {
+                    "type": "string"
+                  },
+                  "branch": {
+                    "type": "string"
+                  },
+                  "path": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "base",
+                  "base_sha",
+                  "branch",
+                  "path"
+                ],
+                "type": "object"
               }
             },
             "required": [
@@ -12680,6 +12963,142 @@
         "type": "object"
       },
       "since": "1.1"
+    },
+    "home_instruction_delete": {
+      "access": "controller_write",
+      "control_lane": false,
+      "feature": "home_instruction_v1",
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "revision": {
+            "pattern": "^[0-9a-f]{64}$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "revision"
+        ],
+        "type": "object"
+      },
+      "result": {
+        "type": "object"
+      },
+      "since": "1.0"
+    },
+    "home_instruction_read": {
+      "access": "read",
+      "control_lane": false,
+      "feature": "home_instruction_v1",
+      "params": {
+        "additionalProperties": false,
+        "type": "object"
+      },
+      "result": {
+        "properties": {
+          "active_revision": {
+            "pattern": "^[0-9a-f]{64}$",
+            "type": "string"
+          },
+          "document": {
+            "type": "string"
+          },
+          "redacted": {
+            "type": "boolean"
+          },
+          "revision": {
+            "pattern": "^[0-9a-f]{64}$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "redacted",
+          "revision"
+        ],
+        "type": "object"
+      },
+      "since": "1.0"
+    },
+    "home_instruction_refresh": {
+      "access": "controller_write",
+      "control_lane": false,
+      "feature": "home_instruction_v1",
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "session_id": {
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "session_id"
+        ],
+        "type": "object"
+      },
+      "result": {
+        "properties": {
+          "active_revision": {
+            "pattern": "^[0-9a-f]{64}$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "active_revision"
+        ],
+        "type": "object"
+      },
+      "since": "1.0"
+    },
+    "home_instruction_write": {
+      "access": "controller_write",
+      "control_lane": false,
+      "feature": "home_instruction_v1",
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "mutation": {
+            "additionalProperties": false,
+            "properties": {
+              "document": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "document"
+            ],
+            "type": "object"
+          },
+          "refuse_secrets": {
+            "const": true
+          },
+          "revision": {
+            "pattern": "^[0-9a-f]{64}$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "mutation"
+        ],
+        "type": "object"
+      },
+      "result": {
+        "properties": {
+          "redacted": {
+            "type": "boolean"
+          },
+          "revision": {
+            "pattern": "^[0-9a-f]{64}$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "redacted",
+          "revision"
+        ],
+        "type": "object"
+      },
+      "since": "1.0"
     },
     "home_settings_get": {
       "access": "read",
@@ -13083,11 +13502,8 @@
                       "type": "string"
                     },
                     "relay_authority": {
-                      "description": "authority of relay messages delivered to this session; \"information\" by default",
-                      "enum": [
-                        "information",
-                        "trusted_assignment"
-                      ]
+                      "const": "information",
+                      "description": "generic wire compatibility projection; always \"information\""
                     },
                     "resident": {
                       "type": "boolean"
@@ -15995,15 +16411,20 @@
           "plan_mode": {
             "type": "boolean"
           },
-          "relay_authority": {
-            "description": "authority of relay messages delivered to this session; \"information\" by default",
-            "enum": [
-              "information",
-              "trusted_assignment"
-            ]
+          "relay_assignment_senders": {
+            "description": "canonical ascending exact relay sender addresses (`<slug>/<project_id>/<name>`) authorized for trusted_assignment",
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 64,
+            "type": "array",
+            "uniqueItems": true
           },
           "telemetry": {
             "type": "object"
+          },
+          "warning": {
+            "type": "string"
           }
         },
         "required": [
@@ -16075,23 +16496,62 @@
       "control_lane": false,
       "feature": null,
       "params": {
-        "properties": {
-          "approval_mode": {
-            "type": "string"
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "anyOf": [
+              {
+                "required": [
+                  "approval_mode"
+                ]
+              },
+              {
+                "required": [
+                  "model"
+                ]
+              }
+            ],
+            "properties": {
+              "approval_mode": {
+                "type": "string"
+              },
+              "model": {
+                "type": "string"
+              },
+              "session_id": {
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "session_id"
+            ],
+            "type": "object"
           },
-          "model": {
-            "type": "string"
-          },
-          "session_id": {
-            "minLength": 1,
-            "type": "string"
+          {
+            "additionalProperties": false,
+            "properties": {
+              "relay_assignment_senders": {
+                "description": "canonical ascending exact relay sender addresses (`<slug>/<project_id>/<name>`) authorized for trusted_assignment",
+                "items": {
+                  "type": "string"
+                },
+                "maxItems": 64,
+                "type": "array",
+                "uniqueItems": true
+              },
+              "session_id": {
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "relay_assignment_senders",
+              "session_id"
+            ],
+            "type": "object"
           }
-        },
-        "required": [
-          "approval_mode",
-          "session_id"
-        ],
-        "type": "object"
+        ]
       },
       "result": {
         "properties": {
@@ -16115,15 +16575,20 @@
           "plan_mode": {
             "type": "boolean"
           },
-          "relay_authority": {
-            "description": "authority of relay messages delivered to this session; \"information\" by default",
-            "enum": [
-              "information",
-              "trusted_assignment"
-            ]
+          "relay_assignment_senders": {
+            "description": "canonical ascending exact relay sender addresses (`<slug>/<project_id>/<name>`) authorized for trusted_assignment",
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 64,
+            "type": "array",
+            "uniqueItems": true
           },
           "telemetry": {
             "type": "object"
+          },
+          "warning": {
+            "type": "string"
           }
         },
         "required": [
@@ -16350,6 +16815,9 @@
           },
           "name": {
             "type": "string"
+          },
+          "refuse_secrets": {
+            "const": true
           },
           "revision": {
             "pattern": "^[0-9a-f]{64}$",

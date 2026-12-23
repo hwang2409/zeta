@@ -4,7 +4,11 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 
-from ..protocol.types import ToolResult, flatten_tool_content
+from ..protocol.types import (
+    ToolResult,
+    consume_visible_response_meta,
+    flatten_tool_content,
+)
 from ..tools.registry import validate_tool_result
 
 
@@ -31,11 +35,15 @@ def validated_tool_result(result: object, expected_id: str) -> ToolResult:
         structured_result = validate_tool_result(result)
     except ValueError as exc:
         return ToolResult(expected_id, f"invalid tool result: {exc}", True)
+    clean_blocks, marked = consume_visible_response_meta(structured_result["content"])
+    is_error = structured_result["isError"]
+    is_canceled = structured_result.get("isCanceled", False)
     return ToolResult(
         expected_id,
-        flatten_tool_content(structured_result["content"]),
-        structured_result["isError"],
-        content_blocks=structured_result["content"],
+        flatten_tool_content(clean_blocks),
+        is_error,
+        content_blocks=clean_blocks,
         structured_content=structured_result["structuredContent"],
-        is_canceled=structured_result.get("isCanceled", False),
+        is_canceled=is_canceled,
+        visible_response=marked and not is_error and not is_canceled,
     )

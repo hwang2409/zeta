@@ -37,7 +37,7 @@ from .shapes import (
     BOOLEAN,
     INTEGER,
     OBJECT,
-    RELAY_AUTHORITY,
+    RELAY_ASSIGNMENT_SENDERS,
     STRING,
     STRINGS,
     _enum,
@@ -105,7 +105,7 @@ _LIBRARY_DETAIL = _revisioned(_object(
 ))
 _LIBRARY_WRITE = _params(
     {"name": STRING, "scope": _enum("home", "project"), "mutation": _params({"document": STRING})},
-    {"revision": _REVISION},
+    {"revision": _REVISION, "refuse_secrets": {"const": True}},
 )
 _LIBRARY_DELETE = _params({"name": STRING, "scope": _enum("home", "project"), "revision": _REVISION})
 _MCP_SERVERS = _object({"items": _array(_ref("McpServer"))})
@@ -192,6 +192,10 @@ DEFS: dict[str, dict[str, object]] = {
         {"next_before": _nullable(INTEGER), "history_validator": OBJECT},
     ),
     "RestartReport": _object({"serve": BOOLEAN, "sessions": STRINGS, "complete": BOOLEAN}),
+    "ChildRunWorktree": _object(
+        {"path": STRING, "branch": STRING},
+        {"base": STRING, "base_sha": STRING, "state": STRING},
+    ),
     "ChildRun": _object(
         {
             "run_id": STRING, "execution_kind": _enum("native", "external"), "harness": _nullable(STRING),
@@ -203,7 +207,7 @@ DEFS: dict[str, dict[str, object]] = {
             "elapsed_seconds": {"type": "number"},
         },
         {"account_status": OBJECT, "terminal_error": True, "final_result": STRING, "latest_update": STRING,
-         "delivery_tool_policy": _ref("DeliveryToolPolicySummary")},
+         "delivery_tool_policy": _ref("DeliveryToolPolicySummary"), "worktree": _ref("ChildRunWorktree")},
     ),
     "McpServer": _object({
         "name": STRING, "scope": _MCP_SCOPE, "enabled": BOOLEAN, "trusted": BOOLEAN, "status": STRING,
@@ -620,8 +624,8 @@ _PROVIDER = _object(optional={"provider": STRING})
 _SETTINGS = _object(
     {"model": _nullable(STRING), "approval_mode": _enum("ask", "allow", "deny")},
     {
-        "relay_authority": RELAY_AUTHORITY,
-        "plan_mode": BOOLEAN, "telemetry": OBJECT,
+        "relay_assignment_senders": RELAY_ASSIGNMENT_SENDERS,
+        "plan_mode": BOOLEAN, "telemetry": OBJECT, "warning": STRING,
     },
 )
 _GRANTS = _object({
@@ -750,7 +754,14 @@ _SESSION = {
         _object({"models": STRINGS, "providers": {"type": "object", "additionalProperties": STRING}}),
     ),
     "session_settings": (_object(_SESSION_ID), _SETTINGS),
-    "set_settings": (_object({**_SESSION_ID, "approval_mode": STRING}, {"model": STRING}), _SETTINGS),
+    "set_settings": (
+        {"oneOf": [
+            {**_object(_SESSION_ID, {"approval_mode": STRING, "model": STRING}, closed=True),
+             "anyOf": [{"required": ["approval_mode"]}, {"required": ["model"]}]},
+            _object({**_SESSION_ID, "relay_assignment_senders": RELAY_ASSIGNMENT_SENDERS}, closed=True),
+        ]},
+        _SETTINGS,
+    ),
     # every request is rejected: eviction is the only compaction mode
     "set_compaction": (_object({**_SESSION_ID, "mode": _TEXT}), False),
     "path_complete": (
@@ -838,11 +849,28 @@ METHODS: dict[str, dict[str, dict[str, object]]] = {
         "result": _revisioned(_object({"items": _array(_ref("ChildRun"))}, {"next_cursor": STRING})),
     },
     "child_run_spawn": {
-        "params": _params(
-            {"session_id": _TEXT, "agent_type": _TEXT, "task": _TEXT},
-            {"cwd": _TEXT, "background": {"const": True}, "model": _TEXT},
+        "params": {
+            **_params(
+                {"session_id": _TEXT, "agent_type": _TEXT, "task": _TEXT},
+                {
+                    "cwd": _TEXT,
+                    "worktree": _params({"name": _TEXT, "base": _TEXT}, {"branch": _TEXT}),
+                    "background": {"const": True},
+                    "model": _TEXT,
+                    "operation_id": {"type": "string", "minLength": 1, "maxLength": 128},
+                },
+            ),
+            "not": {"required": ["cwd", "worktree"]},
+        },
+        "result": _data(
+            {"accepted": {"const": True}, "run_id": STRING},
+            {
+                "duplicate": BOOLEAN,
+                "worktree": _object(
+                    {"path": STRING, "branch": STRING, "base": STRING, "base_sha": STRING}
+                ),
+            },
         ),
-        "result": _data({"accepted": {"const": True}, "run_id": STRING}),
     },
     "child_run_cancel": {
         "params": _params({"session_id": _TEXT, "run_id": _TEXT}, {"reason": {"const": "user_cancelled"}}),
@@ -881,6 +909,28 @@ METHODS: dict[str, dict[str, dict[str, object]]] = {
     "skill_delete": {"params": _LIBRARY_DELETE, "result": _data({"name": STRING, "scope": _enum("home", "project")})},
     "agent_profile_delete": {
         "params": _LIBRARY_DELETE, "result": _data({"name": STRING, "scope": _enum("home", "project")}),
+    },
+    "home_instruction_read": {
+        "params": _params(),
+        "result": _object(
+            {"revision": _REVISION, "redacted": BOOLEAN},
+            {"document": STRING, "active_revision": _REVISION},
+        ),
+    },
+    "home_instruction_write": {
+        "params": _params(
+            {"mutation": _params({"document": STRING})},
+            {"revision": _REVISION, "refuse_secrets": {"const": True}},
+        ),
+        "result": _object({"revision": _REVISION, "redacted": BOOLEAN}),
+    },
+    "home_instruction_delete": {
+        "params": _params({"revision": _REVISION}),
+        "result": _object(),
+    },
+    "home_instruction_refresh": {
+        "params": _params({"session_id": _TEXT}),
+        "result": _object({"active_revision": _REVISION}),
     },
     "session_history_read": {
         "params": _params({"session_id": _TEXT}, {

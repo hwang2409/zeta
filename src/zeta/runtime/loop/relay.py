@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Sequence
 
 from ...core.session import (
     SessionError,
@@ -12,7 +13,14 @@ from ...core.session import (
 )
 from ...project_inbox import ProjectInbox
 from ...protocol.types import StreamEvent, StreamEventType, TextContent, harness_notice
+from ...relay.address import (
+    canonical_relay_assignment_senders,
+    format_relay_assignment_senders,
+)
 from ...relay.bridge import RelayBridge, RelayNotice, RelayPersistenceError
+from ...storage_format import StorageFeature, StorageFormatError, feature_enabled
+
+_RELAY_AUTHORITY_USAGE = "usage: /relay-authority [set <address>...|clear]"
 
 _NOTICE_TEXT = {
     "revoked": "access was revoked; ask henry to check machine enrollment",
@@ -37,28 +45,60 @@ class RelayMixin:
         self._relay_metadata_lock = asyncio.Lock()
 
     @property
-    def relay_authority(self) -> str:
-        return self._relay_session[1].relay_authority if self._relay_session is not None else "information"
+    def relay_assignment_senders(self) -> tuple[str, ...]:
+        if self._relay_session is None:
+            return ()
+        manager, metadata = self._relay_session
+        if not feature_enabled(manager.observed_storage_epoch, StorageFeature.RELAY_ASSIGNMENT_SENDERS):
+            return ()
+        return metadata.relay_assignment_senders
+
+    async def set_relay_assignment_senders(
+        self, senders: Sequence[str]
+    ) -> tuple[tuple[str, ...], str | None]:
+        canonical = canonical_relay_assignment_senders(senders)
+        if self._relay_session is None or self.tool_registry.project_registry is None:
+            raise SessionError("relay authority requires a top-level project session")
+        manager, metadata = self._relay_session
+        if not metadata.project_id or metadata.parent_session_id is not None:
+            raise SessionError("relay authority requires a top-level project session")
+        async with self._relay_metadata_lock:
+            warning = await persist_metadata_change(
+                manager,
+                metadata,
+                lambda candidate: manager.set_relay_assignment_senders(candidate, canonical),
+            )
+        return metadata.relay_assignment_senders, warning
 
     async def slash_relay_authority(self, args: str) -> str:
-        mode = args.strip()
-        if not mode:
-            return f"relay authority: {self.relay_authority}"
-        if mode not in {"on", "off"}:
-            return "usage: /relay-authority [on|off]"
-        if self._relay_session is None or self.tool_registry.project_registry is None:
-            return "relay authority requires a top-level project session"
-        manager, metadata = self._relay_session
-        authority = "trusted_assignment" if mode == "on" else "information"
-        async with self._relay_metadata_lock:
-            try:
-                await persist_metadata_change(
-                    manager, metadata,
-                    lambda candidate: manager.set_relay_authority(candidate, authority),
-                )
-            except (SessionError, OSError):
-                return "cannot save relay authority"
-        return f"relay authority: {authority}"
+        tokens = args.split()
+        if not tokens:
+            return f"relay assignment senders: {format_relay_assignment_senders(self.relay_assignment_senders)}"
+        verb = tokens[0]
+        if verb == "clear":
+            if len(tokens) != 1:
+                return _RELAY_AUTHORITY_USAGE
+            requested: tuple[str, ...] = ()
+        elif verb == "set":
+            if len(tokens) < 2:
+                return _RELAY_AUTHORITY_USAGE
+            requested = tuple(tokens[1:])
+        else:
+            return _RELAY_AUTHORITY_USAGE
+        try:
+            updated, warning = await self.set_relay_assignment_senders(requested)
+        except StorageFormatError as exc:
+            return str(exc)
+        except SessionError as exc:
+            if "top-level project session" in str(exc):
+                return str(exc)
+            return "cannot save relay assignment senders"
+        except ValueError as exc:
+            return f"invalid relay assignment senders: {exc}"
+        except OSError:
+            return "cannot save relay assignment senders"
+        text = f"relay assignment senders: {format_relay_assignment_senders(updated)}"
+        return f"{text}\n{warning}" if warning is not None else text
 
     async def _save_relay_address(self, address: str | None) -> None:
         assert self._relay_session is not None

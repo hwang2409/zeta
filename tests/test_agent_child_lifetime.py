@@ -8,7 +8,7 @@ import pytest
 from tests.support.fake_backend import FakeBackend
 from tests.support.owned import await_or_fail
 from zeta.accounts.registry import AccountError
-from zeta.agent import child_run_owner, run_consumer, runner
+from zeta.agent import child_context, child_run_owner, run_consumer, runner
 from zeta.agent.child_run_owner import ChildRunTransitionOwner
 from zeta.core.abort import AbortGenerationRegistry
 from zeta.core.child_runs import LoadedAgentLifecycle, read_child_lifecycle
@@ -87,6 +87,7 @@ async def test_child_owner_lifetime(tmp_path, monkeypatch, action, point):
 
         # test-contract: seam pause at the real owner operation, not a timed race.
         monkeypatch.setattr(runner, "await_joined_offload", offload)
+        monkeypatch.setattr(child_context, "await_joined_offload", offload)
         monkeypatch.setattr(child_run_owner, "await_joined_offload", offload)
         if point == "lineage":
             def publish(link):

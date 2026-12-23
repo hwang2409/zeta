@@ -2798,6 +2798,65 @@ def test_codex_system_message_positioning(
     ] == expected_texts
 
 
+@pytest.mark.parametrize("visible", [False, True])
+def test_codex_current_turn_keeps_memory_excluded_content_without_meta(visible: bool) -> None:
+    from zeta.agent.tool_results import validated_tool_result
+
+    meta = {"io.github.hwang2409.zeta/memory": "exclude"}
+    if visible:
+        meta["io.github.hwang2409.zeta/visible_response"] = True
+    png = bytes.fromhex(
+        "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489"
+        "0000000d49444154789c6360f8cf00000004000101a2e0c4b00000000049454e44ae426082"
+    )
+    image_block = {
+        "type": "image",
+        "data": base64.b64encode(png).decode(),
+        "mimeType": "image/png",
+        "caption": "private-codex-shot",
+        "_meta": meta,
+    }
+    blocks = [
+        {
+            "type": "text",
+            "text": "MARKED_CODEX_TEXT",
+            "truncated": False,
+            "full_size": 17,
+            "_meta": meta,
+        },
+        image_block,
+        {
+            "type": "resource",
+            "resource": {"uri": "file:///marked/codex.txt", "text": "body"},
+            "_meta": meta,
+        },
+    ]
+    result = validated_tool_result(
+        {"content": blocks, "isError": False, "structuredContent": {"receipt": "ok"}},
+        "call-1",
+    )
+    assert not result.is_error
+    assert result.visible_response is visible
+    payload = build_responses_payload(
+        [
+            Message(
+                MessageRole.TOOL_RESULT,
+                tool_result=result,
+            )
+        ],
+        [],
+        model=DEFAULT_CODEX_MODEL,
+    )
+
+    serialized = json.dumps(payload)
+    assert "MARKED_CODEX_TEXT" in serialized
+    assert image_block["data"] in serialized
+    assert "file:///marked/codex.txt" in serialized
+    assert "io.github.hwang2409.zeta/memory" not in serialized
+    assert "_meta" not in serialized
+    assert "visible_response" not in serialized
+
+
 def test_codex_instruction_and_tool_sections_are_byte_stable() -> None:
     schema = {
         "name": "read",

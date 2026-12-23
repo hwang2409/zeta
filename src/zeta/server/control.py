@@ -361,6 +361,9 @@ class ServeControl:
                 ErrorDescriptor.OPERATION_BUSY, "a turn is already running"
             )
 
+    def idle_state_change(self, *, busy_error: Callable[[], ProtocolError]):
+        return self.deliveries.idle_state_change(busy_error=busy_error)
+
     @contextmanager
     def reserve_session_swap(self, *, check_busy: bool = True) -> Iterator[None]:
         if check_busy and (self.state_change_busy() or (

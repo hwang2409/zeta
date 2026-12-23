@@ -55,7 +55,7 @@ FEATURE_EFFECTS: dict[FeatureDescriptor, str] = {
     ),
     FeatureDescriptor.LIST_SESSIONS_PAGING: '`list_sessions` accepts `offset` and `limit` and always returns `next_offset`',
     FeatureDescriptor.MEMORY_UPDATED: 'automatic reconciliation emits `memory_updated` with a short `message`',
-    FeatureDescriptor.LIVE_CONFIG_CHANGED: 'live skill and agent-profile reloads emit `config_changed`',
+    FeatureDescriptor.LIVE_CONFIG_CHANGED: 'live skill, agent-profile, and home-instruction reloads emit `config_changed`',
     FeatureDescriptor.PING: 'the `ping` request exists and appears in `capabilities.requests`',
     FeatureDescriptor.ASSISTANT_RESET: (
         'enables post-stream provider retry and the `assistant_reset` event, which removes failed attempt '
@@ -112,8 +112,9 @@ FEATURE_EFFECTS: dict[FeatureDescriptor, str] = {
     ),
     FeatureDescriptor.SESSION_HISTORY_FIDELITY: (
         'preserves bounded tool arguments and structured results in live tool events and `session_history`; '
-        'with `delivery_id`, adds dropped-steer `delivery_status` events; adds terminal steer history rows and '
-        'tool-result image metadata stubs'
+        'with `delivery_id`, adds dropped-steer `delivery_status` events; adds terminal steer history rows, '
+        'tool-result image metadata stubs, bounded `memory_exclusion` summaries for MCP memory-excluded spans, '
+        'and live `visible_response: true` receipts when a successful MCP result delivered the visible response'
     ),
     FeatureDescriptor.SESSION_REPLAY_SEQ: (
         'enables the atomic `session_history_and_subscribe` join; its result includes `replay.stream_id` and '
@@ -226,6 +227,11 @@ FEATURE_EFFECTS: dict[FeatureDescriptor, str] = {
     FeatureDescriptor.HOME_SETTINGS_V1: 'enables the [home settings](#home-settings-home_settings_v1-feature) resource family',
     FeatureDescriptor.AGENT_RUN_CATALOG_V1: 'enables the [agent run catalog](#agent-run-catalog-agent_run_catalog_v1-feature) resource family',
     FeatureDescriptor.CHILD_RUN_CONTROL_V1: 'enables the [child run control](#child-run-control-child_run_control_v1-feature) resource family',
+    FeatureDescriptor.IDEMPOTENT_CHILD_RUN_SPAWN_V1: (
+        '`child_run_spawn` accepts optional `worktree {name, base, branch?}` (mutually exclusive with `cwd`) '
+        'and optional `operation_id` (1-128 UTF-8 bytes) for durable idempotent spawn and worktree recovery; '
+        'returns `duplicate` and `worktree {path, branch, base, base_sha}` (needs storage epoch 21)'
+    ),
     FeatureDescriptor.MCP_MANAGEMENT_V1: 'enables the [MCP management](#mcp-management-mcp_management_v1-feature) resource family',
     FeatureDescriptor.MCP_AUTH_COMPLETE_V1: (
         'enables `mcp_auth_complete` and `mcp_auth_start` `remote:true`, which returns the provider URL in the start '
@@ -237,6 +243,7 @@ FEATURE_EFFECTS: dict[FeatureDescriptor, str] = {
     ),
     FeatureDescriptor.LIBRARY_READ_V1: 'enables the [skills and agent profiles](#skills-and-agent-profiles-library_read_v1-feature) resource family',
     FeatureDescriptor.LIBRARY_WRITE_V1: 'enables the [skill and agent profile writes](#skill-and-agent-profile-writes-library_write_v1-feature) resource family',
+    FeatureDescriptor.HOME_INSTRUCTION_V1: 'enables the [home instructions](#home-instructions-home_instruction_v1-feature) resource family and `config_changed` `changes.home_instruction`',
     FeatureDescriptor.SESSION_HISTORY_READ_V1: 'enables the [session history read](#session-history-read-session_history_read_v1-feature) resource family',
     FeatureDescriptor.PROJECT_WRITES_V1: 'enables the [project writes](#project-writes-project_writes_v1-feature) resource family',
     FeatureDescriptor.PROJECT_INIT_V1: 'enables the [project init](#project-init-project_init_v1-feature) resource family',
@@ -259,6 +266,15 @@ FEATURE_EFFECTS: dict[FeatureDescriptor, str] = {
         '`list_sessions` rows and `state_sessions` items add `in_scope` (`true`, `false`, or `null` when '
         'unknown): whether the [session visibility](#session-visibility) rule lets this connection read the '
         'session; rows are never hidden'
+    ),
+    FeatureDescriptor.RELAY_ASSIGNMENT_SENDERS_V1: (
+        '`session_settings` and `session_settings_changed` add `relay_assignment_senders` and `set_settings` '
+        'accepts standalone `relay_assignment_senders` full replacement (needs an advanced storage epoch)'
+    ),
+    FeatureDescriptor.REFUSE_SECRETS_V1: (
+        '`skill_write`, `agent_profile_write`, and `home_instruction_write` accept optional '
+        '`refuse_secrets: true` to refuse secret-looking documents with `-32602` `secret_detected` '
+        'before any file mutation'
     ),
 }
 
@@ -332,7 +348,11 @@ def render(document: str) -> str:
 def _error_data(item: ErrorDescriptor) -> dict[str, object]:
     """JSON Schema of ``error.data``; a declared data code is always ``data.code``."""
     schema: dict[str, object] = {"type": "object"}
-    if item.name.startswith("NEW_SESSION_OPERATION_") or item is ErrorDescriptor.SESSION_TREE_BUDGET_WINDOW_CONFLICT:
+    if (
+        item.name.startswith("NEW_SESSION_OPERATION_")
+        or item is ErrorDescriptor.SESSION_TREE_BUDGET_WINDOW_CONFLICT
+        or item is ErrorDescriptor.SECRET_DETECTED
+    ):
         schema["additionalProperties"] = False
     fields = ERROR_DATA_FIELDS.get(item.name, ({}, {}))
     required = {**fields[0], **({"code": {"const": item.data_code}} if item.data_code else {})}

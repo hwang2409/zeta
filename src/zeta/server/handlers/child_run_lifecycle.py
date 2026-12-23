@@ -12,6 +12,7 @@ from ...core.child_runs import (
     provider_switch_field,
     read_child_lifecycle,
     run_row_identity,
+    worktree_field,
 )
 
 BASELINE_ROW_RESERVE = 4_096
@@ -61,6 +62,7 @@ def started_entry(store: Any, entry: Any, runs: set[str]) -> Any:
             "finished_at": None,
             "elapsed": 0.0,
             **provider_switch_field(record),
+            **worktree_field(record),
         },
         session_id=session_id,
         parent_run_id=parent_run_id,

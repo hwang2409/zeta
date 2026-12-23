@@ -52,6 +52,8 @@ _STORE_EFFECT_LABELS: dict[type[_async_writes._StoreMutationCommand], StoreMutat
     _async_writes._SetBashCwdCommand: "set_bash_cwd",
     _async_writes._MarkAgentCanceledCommand: "mark_agent_cancelled",
     _async_writes._AllocateAgentIndexCommand: "allocate_agent_index",
+    _async_writes._ReserveChildSpawnOperationCommand: "allocate_agent_index",
+    _async_writes._EnsureReservedChildDirectoryCommand: "allocate_agent_index",
     _async_writes._RegisterAgentChildCommand: "register_agent_child",
     _async_writes._CheckpointExternalChildCommand: "checkpoint_external_child",
     _async_writes._SelectChildAccountsCommand: "select_child_accounts",

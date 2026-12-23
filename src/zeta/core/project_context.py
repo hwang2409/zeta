@@ -34,6 +34,7 @@ SUPPORTED_MEMORY_FORMATS = frozenset({1, 2})
 import asyncio
 import hashlib
 import inspect
+import io
 import logging
 import os
 import shlex
@@ -102,6 +103,7 @@ class ProjectContext:
     prompt_recipe: str | None = None
     prompt_components: dict[str, dict[str, int | str]] = field(default_factory=dict)
     health: ProjectContextHealth | None = None
+    home_instruction_revision: str | None = None
 
 
 def _git_env() -> dict[str, str]:
@@ -477,34 +479,49 @@ def _read_optional(path: Path) -> str | None:
         return None
 
 
-def _load_home_identity(home: Path) -> tuple[str, str | None]:
+def _decode_legacy_utf8(raw: bytes) -> str:
+    return io.TextIOWrapper(io.BytesIO(raw), encoding="utf-8").read()
+
+
+def _load_home_identity(
+    home: Path, *, _revision_out: list[str] | None = None
+) -> tuple[str, str | None]:
     """Load or atomically seed the user-editable base identity."""
 
     path = home / AGENTS_FILENAME
     try:
-        return path.read_text(encoding="utf-8"), None
+        raw = path.read_bytes()
+        text = _decode_legacy_utf8(raw)
+        if _revision_out is not None:
+            _revision_out.append(hashlib.sha256(raw).hexdigest())
+        return text, None
     except FileNotFoundError:
         packaged = load_packaged_identity()
+        packaged_raw = packaged.encode("utf-8")
         temporary: Path | None = None
         identity = packaged
         seed_notice: str | None = None
         try:
             home.mkdir(parents=True, exist_ok=True)
             with tempfile.NamedTemporaryFile(
-                mode="w",
-                encoding="utf-8",
+                mode="wb",
                 dir=home,
                 prefix=f".{AGENTS_FILENAME}.",
                 delete=False,
             ) as stream:
                 temporary = Path(stream.name)
-                stream.write(packaged)
+                stream.write(packaged_raw)
                 stream.flush()
                 os.fsync(stream.fileno())
             try:
                 os.link(temporary, path)
+                if _revision_out is not None:
+                    _revision_out.append(hashlib.sha256(packaged_raw).hexdigest())
             except FileExistsError:
-                identity = path.read_text(encoding="utf-8")
+                winner_raw = path.read_bytes()
+                identity = _decode_legacy_utf8(winner_raw)
+                if _revision_out is not None:
+                    _revision_out.append(hashlib.sha256(winner_raw).hexdigest())
         except OSError as exc:
             seed_notice = (
                 f"context · could not seed {path}: {exc}; using packaged identity"
@@ -942,11 +959,14 @@ def _instruction_files(
     return files, dropped
 
 
-def load_project_context(
+def compose_project_context(
     *,
     cwd: str | Path | None = None,
     repo_root: str | Path | None = None,
     zeta_home: str | Path | None = None,
+    home_identity_text: str,
+    home_instruction_revision: str | None = None,
+    seed_notice: str | None = None,
     system_override: str | None = None,
     system_append: str | None = None,
     byte_cap: int = CONTEXT_BYTE_CAP,
@@ -957,14 +977,7 @@ def load_project_context(
     registry: ProjectRegistry | ProjectRegistryState,
     project_projection: ProjectContextProjection | None = None,
 ) -> ProjectContext:
-    """Load the composed system prompt for one session.
-
-    ``system_override`` and ``system_append`` come from CLI flags after any
-    ``@file`` shorthand has been resolved by the caller. When either is
-    ``None`` this function falls back to ``~/.zeta/SYSTEM.md`` and
-    ``~/.zeta/APPEND_SYSTEM.md`` respectively; the resulting content is used
-    as-is (no further escape, since the user is authoring their own prompt).
-    """
+    """Compose the system prompt from an already-loaded home identity without touching ``AGENTS.md``."""
 
     working_dir = Path(cwd or Path.cwd()).expanduser().resolve()
     home = Path(zeta_home or Path.home() / ".zeta").expanduser().resolve()
@@ -975,7 +988,7 @@ def load_project_context(
     if system_append is None:
         system_append = _read_optional(home / APPEND_SYSTEM_FILENAME)
 
-    home_identity, seed_notice = _load_home_identity(home)
+    home_identity = home_identity_text
     notices: list[str] = []
     if seed_notice is not None:
         notices.append(seed_notice)
@@ -1179,6 +1192,53 @@ def load_project_context(
         prompt_recipe="custom" if has_override else "default",
         prompt_components=components,
         health=(project_projection.health if project_projection is not None else None),
+        home_instruction_revision=None if has_override else home_instruction_revision,
+    )
+
+
+def load_project_context(
+    *,
+    cwd: str | Path | None = None,
+    repo_root: str | Path | None = None,
+    zeta_home: str | Path | None = None,
+    system_override: str | None = None,
+    system_append: str | None = None,
+    byte_cap: int = CONTEXT_BYTE_CAP,
+    catalog: SkillCatalog,
+    session_project: Project | None = None,
+    cwd_project: Project | None = None,
+    inbox_enabled: bool = True,
+    registry: ProjectRegistry | ProjectRegistryState,
+    project_projection: ProjectContextProjection | None = None,
+) -> ProjectContext:
+    """Load the composed system prompt for one session.
+
+    ``system_override`` and ``system_append`` come from CLI flags after any
+    ``@file`` shorthand has been resolved by the caller. When either is
+    ``None`` this function falls back to ``~/.zeta/SYSTEM.md`` and
+    ``~/.zeta/APPEND_SYSTEM.md`` respectively; the resulting content is used
+    as-is (no further escape, since the user is authoring their own prompt).
+    """
+
+    home = Path(zeta_home or Path.home() / ".zeta").expanduser().resolve()
+    revision_out: list[str] = []
+    home_identity, seed_notice = _load_home_identity(home, _revision_out=revision_out)
+    return compose_project_context(
+        cwd=cwd,
+        repo_root=repo_root,
+        zeta_home=home,
+        home_identity_text=home_identity,
+        home_instruction_revision=revision_out[0] if revision_out else None,
+        seed_notice=seed_notice,
+        system_override=system_override,
+        system_append=system_append,
+        byte_cap=byte_cap,
+        catalog=catalog,
+        session_project=session_project,
+        cwd_project=cwd_project,
+        inbox_enabled=inbox_enabled,
+        registry=registry,
+        project_projection=project_projection,
     )
 
 
@@ -1192,6 +1252,7 @@ __all__ = [
     "ProjectDiscovery",
     "PromptArgumentError",
     "associate_project_discovery",
+    "compose_project_context",
     "discover_project",
     "discover_project_root",
     "discover_repo_root",

@@ -39,6 +39,7 @@ from zeta.project_inbox_replies import hook as attention_reply_hook
 from zeta.project_inbox_replies import poll_snapshot
 from zeta.project_inbox_replies.hook import AttentionReplyHook
 from zeta.runtime.project_registry_state import ProjectRegistryState
+from zeta.storage_format import writer_epoch
 
 
 @dataclass
@@ -223,7 +224,9 @@ def test_a_relay_reply_never_closes_the_item(tmp_path: Path, authority: str) -> 
 
     with _env(tmp_path) as env:
         item = env.ask("B")
-        env.manager.set_relay_authority(env.sessions["B"].metadata, authority)
+        env.manager.set_relay_assignment_senders(
+            env.sessions["B"].metadata, ["remote/remote/Agent-1"] if authority == "trusted_assignment" else [],
+        )
         record = _message("remote", env.project) | {
             "to": f"local/{env.project}/receiver", "to_session_id": env.sid("B"), "in_reply_to": item,
             "kind": "reply",
@@ -392,7 +395,7 @@ def test_below_the_feature_epoch_a_user_reply_is_refused_and_the_journal_still_c
         journal = env.record("B", relayed)
         assert (journal.status, journal.resolved_by) == ("resolved", None)
         [notice] = notices
-        assert "storage-format advance --expected-epoch 19 --target-epoch 20" in notice.text
+        assert f"storage-format advance --expected-epoch 19 --target-epoch {writer_epoch()}" in notice.text
 
 
 def test_a_restart_repeats_no_notice_and_other_sessions_never_speak_for_a_dead_owner(tmp_path: Path) -> None:
