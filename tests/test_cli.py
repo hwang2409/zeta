@@ -20,7 +20,12 @@ import pytest
 
 import zeta.cli.main as cli_main
 from tests.support.owned import hang_guard
-from tests.support.processes import child_handshake, read_pty_until, reap_process, wait_path
+from tests.support.processes import (
+    child_handshake,
+    read_pty_until,
+    reap_process,
+    wait_path,
+)
 from tests.support.sockets import short_socket_path
 from zeta.cli import process_name
 from zeta.cli.main import build_parser, main
