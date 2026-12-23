@@ -153,6 +153,9 @@ async def test_mesh_wire_is_opt_in_and_epoch_gated(tmp_path, epoch):
     commands_dir = tmp_path / "commands"
     commands_dir.mkdir()
     (commands_dir / "mesh.md").write_text("A colliding custom prompt must not run.", encoding="utf-8")
+    skill_dir = tmp_path / "skills" / "mesh"
+    skill_dir.mkdir(parents=True)
+    (skill_dir / "SKILL.md").write_text("---\nname: mesh\ndescription: colliding skill\n---\n\nSkill body.\n", encoding="utf-8")
     server = ZetaServer(home=tmp_path, cwd=tmp_path, socket_path=short_socket_path(tmp_path),
                         provider="codex", backend_factory=lambda *_: (FakeBackend([]), "offline"))
     writer = None
@@ -163,8 +166,12 @@ async def test_mesh_wire_is_opt_in_and_epoch_gated(tmp_path, epoch):
         assert FEATURE not in hello["result"]["capabilities"]["features"]
         created = (await request(reader, writer, "new", "new_session", {"provider": "codex"}))[-1]["result"]
         session = {"session_id": created["session"]["session_id"]}
-        commands = (await request(reader, writer, "list", "slash_list", session))[-1]["result"]["commands"]
-        assert "mesh" not in {command["name"] for command in commands}
+        for include_unavailable in (False, True):
+            listed = (await request(reader, writer, "list", "slash_list", session | {
+                "include_unavailable": include_unavailable,
+            }))[-1]
+            assert "result" in listed
+            assert "mesh" not in json.dumps(listed)
         rejected = (await request(reader, writer, "slash", "slash_run", session | {"text": "/mesh status"}))[-1]
         assert rejected["result"] == {"kind": "unknown", "name": "mesh"}
         assert "mesh_authority" not in (await request(reader, writer, 2, "status"))[-1]["result"]

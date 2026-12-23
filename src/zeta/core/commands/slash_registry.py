@@ -436,7 +436,9 @@ class SlashCommandRegistry:
     def register_custom(self, command: CustomCommand) -> None:
         """Register a custom command unless a built-in owns its name."""
 
-        if command.name in self._commands or command.name in self._hidden_builtins:
+        if command.name in self._hidden_builtins:
+            return
+        if command.name in self._commands:
             notice = (
                 f"ignored custom command {command.path}: "
                 f"shadows built-in /{command.name}"
@@ -460,7 +462,7 @@ class SlashCommandRegistry:
         self, catalog: SkillCatalog, _agents: object
     ) -> LiveSkillProjection:
         return prepare_slash_projection(
-            catalog, self._commands.keys() | self._hidden_builtins, self._custom_commands
+            catalog, self._commands, self._custom_commands, hidden_builtins=self._hidden_builtins
         )
 
     def commit_live_config(self, prepared: object) -> None:
