@@ -746,8 +746,6 @@ async def test_event_loop_blocking_guard_and_async_offload(tmp_path: Path) -> No
 
 
 def test_epoch_20_refuses_writes_and_parent_deletion_removes_aggregate(tmp_path: Path) -> None:
-    from zeta.storage_format import advance
-
     home = tmp_path / "home"
     advance(home, expected_epoch=0, target_epoch=20)
     manager = SessionManager(home)
