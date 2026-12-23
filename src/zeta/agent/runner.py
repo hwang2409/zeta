@@ -8,7 +8,6 @@ import logging
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextlib import nullcontext
 from functools import partial
-from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
@@ -26,16 +25,13 @@ from ..core.store._async_writes import (
     _FinishAgentChildCommand,
     _RegisterAgentChildCommand,
 )
-from ..media.image_policy import image_policy_for_provider
 from ..models.catalog import provider_for_model
-from ..path_identity import same_physical_path
 from ..project_registry import ProjectRegistryError
 from ..protocol.terminal_error import (
     TerminalError,
     read_terminal_error,
 )
 from ..protocol.types import (
-    CompletionBackend,
     ErrorInfo,
     Message,
     MessageOrigin,
@@ -56,13 +52,9 @@ from ..providers.rate_limit_hold import (
     rate_limit_hold_text,
 )
 from ..runtime.offload import await_joined_offload
-from ..runtime.prompt import RuntimePrompt
 from ..telemetry.final_body import current_effect_link, tool_observation_scope
-from ..tools import ToolRegistry, ToolStreamPublisher
+from ..tools import ToolStreamPublisher
 from ..tools.agent import ChildApprovalPolicy, agent_stats
-from ..tools.ask_parent import register_ask_parent
-from ..tools.finish import bind_finish_checks
-from ..tools.finish import register as register_finish
 from ..tools.registry import ToolExecutionContext
 from ..worktrees import child as child_worktree
 from . import _child_spawn, budget, run_consumer
@@ -79,10 +71,7 @@ from .background_lifecycle import (
     finish_background_child,
 )
 from .child_context import (
-    _child_base_system_prompt,
-    _child_model_and_budget,
-    _compose_child_project_context,
-    _prepare_child_project_context,
+    _build_child_loop,
     external_spawn_refusal,
     refuse_held_child_backend,
     resolve_child_backend,
@@ -92,14 +81,12 @@ from .child_run_owner import ChildControlError, ChildRunTransitionOwner
 from .child_stream import ChildStream
 from .conversation_channel import NO_HOLD_WAKE, HoldWake, StallWake, has_follow_up_loop
 from .explicit_finish import eligible as explicit_finish_eligible
-from .explicit_finish import register_handoff
 from .finish_gate import FinishGateControl, FinishGateState, run_finish_gate
 from .pending_delivery import delivery_preview
 from .presets import (
     GENERAL_PRESET,
     RUN_PRESET,
     AgentPreset,
-    resolve_child_profile_tools,
     valid_max_turns,
 )
 from .provider_failover import ChildFailover
@@ -113,7 +100,6 @@ from .result_payload import _foreground_terminal_stats
 from .resume_descriptor import child_resume_descriptor
 from .tool_results import validated_tool_result
 from .turn_limit import (
-    ChildTurnControl,
     build_turn_limit_result,
     finalize_exhausted_child,
     forward_nested_agent_start,
@@ -399,222 +385,6 @@ async def consume_child(
     if child_loop.explicit_finish:
         return terminal_result(state="idle", text=final_text, status="running")
     return terminal_result(state="completed", text=final_text)
-
-
-class ChildRecoveryPolicyError(ValueError):
-    """A policy conflict with a safe, user-facing recovery reason."""
-
-
-async def _build_child_loop(
-    loop: AgentLoop,
-    *,
-    child_backend: CompletionBackend | None,
-    child_store: ConversationStore,
-    child_instance_id: str,
-    child_depth: int,
-    preset: AgentPreset,
-    model: object,
-    cwd_override: Path | None,
-    follow_up_loop: bool,
-    description: str,
-    child_account_context: Any,
-    run_owner: ChildRunTransitionOwner,
-    child_turn_control: ChildTurnControl | None = None,
-    recovered_explicit_finish: bool | None = None,
-) -> tuple[AgentLoop, ChildApprovalPolicy | None]:
-    """Build the child under current policy for both spawn and recovery."""
-    child_registry: ToolRegistry | None = None
-    child_policy: ChildApprovalPolicy | None = None
-    child_loop: AgentLoop | None = None
-
-    async def close_construction(*, background_task_cause: str) -> None:
-        if child_loop is not None:
-            await child_loop.close(background_task_cause=background_task_cause)
-        elif is_owned_completion_backend(child_backend):
-            await loop.close_backend(child_backend, stage="child_construction")
-        if child_registry is not None:
-            await child_registry.close(background_task_cause=background_task_cause)
-
-    try:
-        recovering = recovered_explicit_finish is not None
-        explicit_finish = (
-            explicit_finish_eligible(
-                global_enabled=loop.explicit_finish,
-                preset=preset,
-                background=follow_up_loop,
-            )
-            if recovered_explicit_finish is None
-            else recovered_explicit_finish
-        )
-        runtime_tool_names = {"ask_parent"} if follow_up_loop and preset.harness is None else set()
-        if explicit_finish and preset.harness is None:
-            runtime_tool_names.update(("finish", "agent_handoff"))
-        policy_allowed_runtime_names = frozenset(
-            name
-            for name in runtime_tool_names
-            if loop.tool_registry.tool_is_allowed_by_policy(name)
-        )
-        try:
-            excluded_names, profile_tool_allow = resolve_child_profile_tools(
-                preset=preset,
-                policy_allowed_names=loop.tool_registry.policy_allowed_registered_names,
-                runtime_tool_names=policy_allowed_runtime_names,
-            )
-        except ValueError as exc:
-            if recovering:
-                raise ChildRecoveryPolicyError(
-                    "current tool policy cannot satisfy the saved profile's required tools"
-                ) from exc
-            raise
-        if preset.harness is not None:
-            excluded_names = loop.tool_registry.registered_names
-            profile_tool_allow = frozenset()
-        child_provider = getattr(child_backend, "provider", None)
-        child_image_policy = (
-            image_policy_for_provider(child_provider)
-            if isinstance(child_provider, str)
-            else loop.tool_registry.image_policy
-        )
-        child_registry = loop.tool_registry.clone_for_session(
-            child_store,
-            exclude_names=excluded_names,
-            exclude_mcp_servers=set(loop._mcp_bindings),
-            profile_tool_allow=profile_tool_allow,
-            cwd=cwd_override,
-            image_policy=child_image_policy,
-        )
-        if child_account_context is not None:
-            child_registry.account_context = child_account_context
-        loop._background_owner.store_leases.callback(
-            child_registry.background_tasks.release_directory
-        )
-        if follow_up_loop and preset.harness is None:
-            register_ask_parent(
-                child_registry,
-                channel=loop._background_owner.conversation_channel,
-                child_instance_id=child_instance_id,
-            )
-        parent_policy = loop.tool_registry.approval_policy
-        if parent_policy is not None:
-            child_policy = ChildApprovalPolicy(
-                parent_policy,
-                child_store,
-                description,
-                child_instance_id,
-                parent_cwd=loop.tool_registry.cwd,
-                child_cwd=child_registry.cwd,
-            )
-            child_registry.set_approval_policy(child_policy)
-        from ..runtime.loop import AgentLoop
-
-        child_model, child_budget = _child_model_and_budget(
-            loop, child_backend, child_provider, model
-        )
-
-        def record_child_usage(usage: Mapping[str, Any]) -> None:
-            model = getattr(child_loop.backend, "model", None) if child_loop is not None else None  # after a switch, the new model
-            loop.context_assembler.record_descendant_usage(
-                {**usage, "_zeta_model": usage.get("_zeta_model", model or child_model)}
-            )
-
-        child_context = await await_joined_offload(
-            _child_base_system_prompt, loop, cwd_override, child_registry
-        )
-        child_scope = getattr(loop, "_live_config_scope", None)
-        child_context = _compose_child_project_context(
-            child_context,
-            preset,
-            explicit_finish=explicit_finish,
-        )
-        child_loop = AgentLoop(
-            child_backend,
-            child_store,
-            registry=child_registry,
-            skill_catalog=child_registry.skill_catalog,
-            max_turns=None,
-            token_budget=child_budget,
-            retained_tail=loop.context_assembler.retained_tail,
-            runtime_prompt=RuntimePrompt(
-                child_context.system_prompt, child_context.prompt_components
-            ),
-            agent_catalog=child_registry.agent_catalog,
-            skip_mcp_mount=True,
-            agent_depth=child_depth,
-            max_agent_depth=budget.depth_limit(
-                loop.max_agent_depth, preset.max_child_depth
-            ),
-            agent_instance_id=child_instance_id,
-            root_project_id=loop.root_project_id,
-            root_session_dir=loop.root_session_dir,
-            session_tree_budget=await loop.prepare_session_tree_budget(),
-            project_registry=loop.project_registry,
-            child_lineage_publisher=loop._child_lineage_publisher,
-            background_owner=loop._background_owner,
-            usage_sink=record_child_usage,
-            child_turn_control=child_turn_control,
-            live_config_home=child_scope.home if child_scope is not None else None,
-            live_config_project_dir=(
-                child_scope.project_dir if child_scope is not None else None
-            ),
-            freeze_live_config=child_scope is None or preset.harness is not None,
-            configured_model=loop.configured_model,
-            telemetry=loop.telemetry,
-            capture_recorder=loop.capture_recorder,
-        )
-
-        if not recovering:
-            child_loop.agent_profile = preset.name
-            if preset.harness is None:
-                await child_loop.refresh_live_config(publish=False)
-
-        inherited_prompt = cwd_override is None or same_physical_path(
-            cwd_override, loop.store.cwd
-        )
-        child_loop._configure_project_context_recovery(
-            registry=loop.project_registry,
-            project_id=loop.root_project_id,
-            health=child_context.health,
-            prepare=partial(
-                _prepare_child_project_context,
-                loop, cwd_override, child_registry, preset, explicit_finish,
-            ),
-            replace_component=("project_memory" if inherited_prompt else None),
-        )
-        child_loop._child_run_owner = run_owner
-        child_loop.explicit_finish = explicit_finish
-        child_loop.stall_notice_minutes = loop.stall_notice_minutes
-        child_loop.one_shot = getattr(loop, "one_shot", False)
-        child_loop.account_context = child_registry.account_context
-        if child_loop.explicit_finish and preset.harness is not None:
-            # An external child reports with a closing zeta-report block; it has no zeta tools.
-            bind_finish_checks(child_loop)
-        elif child_loop.explicit_finish:
-            register_finish(child_registry, child_loop=child_loop)
-            register_handoff(child_loop)
-            # Only finish is required to complete the saved contract.
-            if recovering and "finish" not in child_registry.registered_names:
-                raise ChildRecoveryPolicyError(
-                    "current policy blocks required explicit-finish tools: finish"
-                )
-        loop._background_owner.conversation_channel.register_loop(child_instance_id)
-        await child_loop._ensure_step_delivery()
-        if not recovering:
-            # Fresh stores have no descendants to recover. Native children do
-            # not run the frontend activation hook that marks the root ready.
-            loop._background_owner.notification_recovery_ready(child_store)
-        if loop.plan_mode:
-            child_loop.set_plan_mode(True)
-        child_loop.set_background_event_sink(loop._publish_background_event)
-        return child_loop, child_policy
-    except asyncio.CancelledError:
-        cleanup = asyncio.create_task(
-            close_construction(background_task_cause="child spawn setup canceled")
-        )
-        await _complete_despite_cancellation(cleanup)
-        raise
-    except BaseException:
-        await close_construction(background_task_cause="child spawn setup failed")
-        raise
 
 
 async def run_agent_tool(

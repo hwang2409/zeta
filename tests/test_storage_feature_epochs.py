@@ -190,8 +190,8 @@ async def test_main_epoch_16_advances_all_final_shapes_to_17(tmp_path):
 
     predecessor, port = 16, 17
     # main's tool timing took port + 1; the telemetry port (port + 2) owns SESSION_INCARNATION only;
-    # attention message replies took port + 3.
-    assert storage_format.writer_epoch() == port + 3
+    # attention message replies took port + 3; child-run spawn took port + 4.
+    assert storage_format.writer_epoch() == port + 4
     feature = storage_format.StorageFeature
     shipped = {
         feature.SESSION_TREE_BUDGET,
@@ -208,10 +208,11 @@ async def test_main_epoch_16_advances_all_final_shapes_to_17(tmp_path):
         feature.IDEMPOTENT_NEW_SESSION,
         feature.SESSION_TREE_BUDGET_WINDOWS,
     }
-    assert {key: epoch for key, epoch in storage_format.FEATURE_EPOCHS.items() if port < epoch <= port + 3} == {
+    assert {key: epoch for key, epoch in storage_format.FEATURE_EPOCHS.items() if port < epoch <= port + 4} == {
         feature.TOOL_TIMING: port + 1,
         feature.SESSION_INCARNATION: port + 2,
         feature.ATTENTION_MESSAGE_REPLY: port + 3,
+        feature.IDEMPOTENT_CHILD_RUN_SPAWN: port + 4,
     }
     limits, policy = BudgetLimits(5, 100, 5), BudgetWindowPolicy((70, 90))
     wire = {"session_tree_budget": asdict(limits), "session_tree_budget_window": policy.to_wire()}
@@ -328,9 +329,10 @@ def test_idempotent_child_run_spawn_fixed_at_shared_epoch_21() -> None:
     feature = storage_format.StorageFeature.IDEMPOTENT_CHILD_RUN_SPAWN
     assert literal_epochs["StorageFeature.IDEMPOTENT_CHILD_RUN_SPAWN"] == 21
     assert storage_format.FEATURE_EPOCHS[feature] == 21
-    assert storage_format.writer_epoch() == 20
+    assert storage_format.writer_epoch() == 21
     assert not storage_format.feature_enabled(20, feature)
     assert storage_format.feature_enabled(21, feature)
-    upgrade = storage_format.storage_upgrade(19)
+    upgrade = storage_format.storage_upgrade(20)
     assert upgrade is not None
-    assert feature not in upgrade.features
+    assert upgrade.target_epoch == 21
+    assert upgrade.features == (feature,)

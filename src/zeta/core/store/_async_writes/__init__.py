@@ -12,11 +12,11 @@ from dataclasses import dataclass, replace
 from dataclasses import field as dataclass_field
 from typing import TYPE_CHECKING, Any, ClassVar
 
-from ...agent.receipt import encode_json
-from ...protocol.terminal_error import TerminalError
-from ..agent_progress import remove_live_agent_lifecycle
-from ..checkpoints import ConversationIntegrityError
-from ..checkpoints.mutation import (
+from ....agent.receipt import encode_json
+from ....protocol.terminal_error import TerminalError
+from ...agent_progress import remove_live_agent_lifecycle
+from ...checkpoints import ConversationIntegrityError
+from ...checkpoints.mutation import (
     AppendConversationRows,
     CommittedDelta,
     ConversationDedupeKey,
@@ -29,19 +29,20 @@ from ..checkpoints.mutation import (
     _ResidentPatch,
     execute_mutation,
 )
-from ..session_tree_budget import WINDOW_EVENT_KEY, WINDOW_EVENT_ROW
-from ._pending_prompts import (
+from ...session_tree_budget import WINDOW_EVENT_KEY, WINDOW_EVENT_ROW
+from .._pending_prompts import (
     PendingPromptsClosedError,
     PendingPromptWriterReloadedError,
 )
-from ._step_delivery import TerminalTargetSealedError
-from ._validation import _ValidatedAgentNotification
+from .._step_delivery import TerminalTargetSealedError
+from .._validation import _ValidatedAgentNotification
+from ._write_gate import _MutationCancellation
 
 if TYPE_CHECKING:
-    from ..checkpoints import ConversationEntry
-    from ._log import _DetachedLogState
-    from ._mutation_effect import StoreMutationEffect
-    from ._store import ConversationStore
+    from ...checkpoints import ConversationEntry
+    from .._log import _DetachedLogState
+    from .._mutation_effect import StoreMutationEffect
+    from .._store import ConversationStore
 
 
 _PATCH_FIELDS = (
@@ -529,8 +530,8 @@ class _ReserveQuestionSettlementCommand(_StoreMutationCommand):
     turn: int
 
     def apply(self, store: ConversationStore) -> None:
-        from ...protocol.types import Message, MessageRole, TextContent
-        from ._pending_prompts import PENDING_PROMPT_ID_METADATA
+        from ....protocol.types import Message, MessageRole, TextContent
+        from .._pending_prompts import PENDING_PROMPT_ID_METADATA
 
         with store.pending_prompt_queue._lock():
             fold = store._delivery_fold
@@ -596,9 +597,9 @@ class _RepairChildInterruptionCommand(_StoreMutationCommand):
     notes: Mapping[str, str] = dataclass_field(default_factory=dict)
 
     def apply(self, store: Any) -> None:
-        from ...protocol.types import Message, MessageRole, TextContent
-        from ...runtime.approval_recovery import recover_store_approvals
-        from ..approval import canceled_result
+        from ....protocol.types import Message, MessageRole, TextContent
+        from ....runtime.approval_recovery import recover_store_approvals
+        from ...approval import canceled_result
 
         pending = store.unresolved_tool_call_ids()
         recover_store_approvals(store, store._storage_lease.observed_epoch)
@@ -707,33 +708,6 @@ class _AppendPendingPromptCommand(_StoreMutationCommand):
 
     def apply(self, store: Any) -> Any:
         return store.append_pending_prompt(self.text)
-
-
-class _MutationCancellation:
-    def __init__(self, context: object | None = None) -> None:
-        self.context = context
-        self.cancelled = threading.Event()
-        self.write_started = threading.Event()
-        self._lock = threading.Lock()
-
-    def abort_before_write(self) -> bool:
-        with self._lock:
-            if self.write_started.is_set():
-                return False
-            self.cancelled.set()
-            return True
-
-    def begin_write(self) -> None:
-        with self._lock:
-            if self.cancelled.is_set():
-                raise asyncio.CancelledError
-            self.write_started.set()
-
-    def is_set(self) -> bool:
-        return self.cancelled.is_set()
-
-    def wait(self, timeout: float | None = None) -> bool:
-        return self.cancelled.wait(timeout)
 
 
 def _mutation_cancellation_observed(
@@ -1289,7 +1263,7 @@ class AsyncDurableWritesMixin:
 
     async def _commit_storage_command(self: ConversationStore, command: _StoreMutationCommand) -> Any:
         # Telemetry reaches the tool registry; keep it out of store initialization.
-        from ._mutation_effect import observe_storage_command
+        from .._mutation_effect import observe_storage_command
 
         return await observe_storage_command(self._async_write_lock, command, self._commit_storage_command_unlocked)
 

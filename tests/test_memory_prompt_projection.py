@@ -11,7 +11,7 @@ from types import SimpleNamespace
 import pytest
 from rich.console import Console
 
-from zeta.agent.runner import _child_base_system_prompt
+from zeta.agent.child_context import _child_base_system_prompt
 from zeta.agent.tool_results import validated_tool_result
 from zeta.core.project_context import load_project_context
 from zeta.core.session import SessionManager

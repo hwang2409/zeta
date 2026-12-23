@@ -1045,6 +1045,8 @@ async def test_exact_store_command_labels_before_lock(tmp_path, monkeypatch):
         SetBashCwd set_bash_cwd
         MarkAgentCanceled mark_agent_cancelled
         AllocateAgentIndex allocate_agent_index
+        ReserveChildSpawnOperation allocate_agent_index
+        EnsureReservedChildDirectory allocate_agent_index
         RegisterAgentChild register_agent_child
         CheckpointExternalChild checkpoint_external_child
         SelectChildAccounts select_child_accounts

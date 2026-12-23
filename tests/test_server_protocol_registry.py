@@ -1894,6 +1894,6 @@ def test_idempotent_child_run_spawn_feature_requires_control_and_is_epoch_21_gat
         "child_run_control_v1",
         "idempotent_child_run_spawn_v1",
     ]
-    upgrade = storage_upgrade(19)
+    upgrade = storage_upgrade(20)
     assert upgrade is not None
-    assert "idempotent_child_run_spawn_v1" not in storage_upgrade_signal(upgrade)["unavailable_features"]
+    assert "idempotent_child_run_spawn_v1" in storage_upgrade_signal(upgrade)["unavailable_features"]
