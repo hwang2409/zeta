@@ -744,9 +744,13 @@ class ResidentSession:
         resident._loop._resident_inbox_wake = resident._execution.wake
         try:
             await resident._publish_health_now()
-            await resident._loop.activate()
-            resident._loop.set_background_wake_callback(None)
-            await resident._execution.reconcile_startup()
+            with resident._health_publisher.defer():
+                await resident._loop.activate()
+                resident._loop.set_background_wake_callback(None)
+                await resident._execution.reconcile_startup()
+                resident._starting = False
+                resident._process_state = resident._compute_live_process_state()
+                await resident._publish_health_now()
         except BudgetError as exc:
             await resident.close(
                 "budget_unreadable",
@@ -786,9 +790,6 @@ class ResidentSession:
                 reason="runtime_error",
                 health=resident.health(),
             ) from exc
-        resident._starting = False
-        resident._process_state = resident._compute_live_process_state()
-        await resident._publish_health_now()
         resident._execution.start()
         resident._start_heartbeat()
         return resident
@@ -855,6 +856,8 @@ class ResidentSession:
         return "degraded"
 
     def _refresh_health(self) -> None:
+        if self._closed:
+            return  # Never queue live updates behind the terminal write.
         if not self._starting and self._process_state not in {"stopping", "stopped", "failed", "stale"}:
             self._process_state = self._compute_live_process_state()
         self._publish_health()
@@ -889,6 +892,8 @@ class ResidentSession:
                     if self._shutdown_latched or self._closed:
                         return
                     self._refresh_health()
+                    # Long reconciliation still gets one truthful update per heartbeat.
+                    await self.flush_health()
         except asyncio.CancelledError:
             return
 

@@ -9,6 +9,7 @@ import stat
 from datetime import UTC, datetime, timedelta
 from io import StringIO
 from pathlib import Path
+from threading import Event
 from typing import Any
 
 import httpx
@@ -51,6 +52,7 @@ from zeta.resident import (
     validate_resident_health,
     write_resident_health,
 )
+from zeta.resident import health as resident_health
 from zeta.runtime.loop import AgentLoop
 from zeta.skills import SkillCatalog
 from zeta.storage_format import WRITER_EPOCH, advance, open_writer
@@ -377,6 +379,54 @@ def test_resident_health_private_atomic_file_and_unsafe_rejection(tmp_path: Path
         read_resident_health(home, sid)
     with pytest.raises(ResidentHealthInvalidError):
         write_resident_health(home, snap)
+
+
+@pytest.mark.platform
+@pytest.mark.asyncio
+async def test_cancelled_close_waiter_keeps_terminal_health_last(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    home, _repo, sid, project_id, _addr = await asyncio.to_thread(_create_resident_fixture, tmp_path)
+    wire = _RelayWire()
+    await _enroll_relay(home, wire)
+    resident = await ResidentSession.open(
+        home, sid, project_id, relay_transport=wire, heartbeat_interval=0,
+    )
+    loop = asyncio.get_running_loop()
+    write_started = asyncio.Event()
+    release_write = Event()
+    writes: list[str] = []
+
+    def gate_write(home: Path, health: ResidentHealth) -> Path:
+        state = health.process["state"]
+        if state == "stopping":
+            loop.call_soon_threadsafe(write_started.set)
+            assert release_write.wait(timeout=hang_guard(10)), "stopping write was not released"
+        path = write_resident_health(home, health)
+        writes.append(state)
+        return path
+
+    close_waiter: asyncio.Task[None] | None = None
+    try:
+        await await_or_fail(resident.wait_until_idle(), what="resident idle before shutdown")
+        await resident.flush_health()
+        monkeypatch.setattr(resident_health, "write_resident_health", gate_write)
+        close_waiter = asyncio.create_task(resident.close("shutdown"))
+        await await_or_fail(write_started.wait(), what="off-loop stopping write started")
+        close_waiter.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await await_or_fail(close_waiter, what="cancelled close waiter returns")
+    finally:
+        release_write.set()
+        await await_or_fail(resident.close("shutdown"), what="owned close publishes terminal health")
+        if close_waiter is not None:
+            await await_or_fail(asyncio.gather(close_waiter, return_exceptions=True), what="close waiter joined")
+
+    snap = await asyncio.to_thread(read_resident_health, home, sid)
+    assert writes[-1] == "stopped"
+    assert set(writes[:-1]) == {"stopping"}
+    assert snap.process["state"] == "stopped"
+    assert snap.process["exit_code"] == EXIT_OK
 
 
 @pytest.mark.platform

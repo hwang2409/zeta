@@ -1533,7 +1533,7 @@ async def test_relay_outage_513_backlog_utc_rollover_and_reconnect_drain(
     wire.handler = gated_handle  # type: ignore[assignment]
 
     resident = await ResidentSession.open(
-        home, session_id, project_id, relay_transport=wire, clock=clock
+        home, session_id, project_id, relay_transport=wire, clock=clock, heartbeat_interval=0
     )
     try:
         await await_or_fail(resident.wait_until_idle(), what="outage reached 512 bound")
@@ -1579,22 +1579,40 @@ async def test_relay_outage_513_backlog_utc_rollover_and_reconnect_drain(
         resident.backend_owner._backend_builder = _make_backend_builder(day2_handler, [])
         await resident.flush_health()
         published: list[int] = []
+        quiet_published = asyncio.Event()
+        loop = asyncio.get_running_loop()
         write_health = resident_health.write_resident_health
 
         def count_health(home: Path, health: ResidentHealth) -> Path:
+            reconciling = health.assignments["reconciling"]
+            published.append(reconciling)
             path = write_health(home, health)
-            published.append(health.assignments["reconciling"])
+            if reconciling == 0:
+                loop.call_soon_threadsafe(quiet_published.set)
             return path
 
+        drain_write_counts: list[int] = []
+        drain_terminal_records = resident._execution._drain_terminal_records
+
+        async def observe_drain(ordered):
+            before = len(published)
+            progressed = await drain_terminal_records(ordered)
+            if len(ordered) == 512 and progressed:
+                drain_write_counts.append(len(published) - before)
+            return progressed
+
+        # test-contract: seam the 512-record batch has no public entry/exit signal
+        monkeypatch.setattr(resident._execution, "_drain_terminal_records", observe_drain)
         monkeypatch.setattr(resident_health, "write_resident_health", count_health)
         outage_active = False
+        started = loop.time()
         resident.wake_inbox()
         await await_or_fail(resident.wait_until_idle(), what="drained 512 intents and ran Day 2 prefix")
-        await resident.flush_health()
-        # The 250 ms interval and the final flush fit under this count even if
-        # the drain takes the full 10 s allowed by the existing hang guard.
-        assert 0 < len(published) < 64, "health writes must coalesce during the 512-intent drain"
-        assert published[-1] == 0
+        elapsed = loop.time() - started
+        await await_or_fail(quiet_published.wait(), what="quiet health publication without flush")
+        print(f"reconnect: {elapsed:.3f}s, drain writes={drain_write_counts}, quiet writes={published}")
+        assert drain_write_counts == [0], "no durable health writes inside the 512-intent drain"
+        assert published == [0], "publish exactly one final snapshot after the productive passes"
 
         h_after = resident.health()
         assert h_after.assignments["window_id"] == "2027-07-02"
