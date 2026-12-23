@@ -1191,7 +1191,7 @@ async def test_project_requests_show_memory_history_and_inbox_read_only(
         assert result == {
             "status": "new",
             "messages": [result["messages"][0]],
-            "untrusted": False,
+            "untrusted": True,
             "invalid": [],
             "next_offset": None,
         }
@@ -1322,7 +1322,7 @@ async def test_project_requests_bound_large_views_and_report_unknown_project(
         inbox_result = inbox_frames[-1]["result"]
         message = inbox_result["messages"][0]
         assert message["origin"] == "user"
-        assert inbox_result["untrusted"] is False
+        assert inbox_result["untrusted"] is True
         assert "body" in message["truncated_fields"]
         assert len(str(inbox_frames[-1]).encode()) < 1_048_576
 
@@ -1384,7 +1384,7 @@ async def test_project_inbox_isolates_and_reports_invalid_messages(
 
 
 @pytest.mark.asyncio
-async def test_project_inbox_trust_is_derived_from_returned_page(
+async def test_unsigned_project_inbox_pages_are_untrusted_regardless_of_origin(
     tmp_path: Path,
 ) -> None:
     server = _server(tmp_path)
@@ -1440,7 +1440,7 @@ async def test_project_inbox_trust_is_derived_from_returned_page(
         )[-1]["result"]
         assert [message["id"] for message in local_page["messages"]] == [local_id]
         assert local_page["messages"][0]["origin"] == "user"
-        assert local_page["untrusted"] is False
+        assert local_page["untrusted"] is True
         assert local_page["next_offset"] == 1
 
         external_page = (

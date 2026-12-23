@@ -16,9 +16,19 @@ import uuid
 from collections import OrderedDict
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, TypedDict
 
+from ._unix_permissions import Absent, private_dir
+from .authority import Admission, AuthorityRefusal, AuthorityRequest
+from .authority import wire as w
+from .authority.store import (
+    InboxReceipt,
+    inbox_effect_id,
+    inbox_receipts,
+    security_event,
+)
 from .core.session_files import (
     SessionError,
     SessionFileTooLarge,
@@ -30,7 +40,12 @@ from .core.session_files import (
     write_session_file_if_absent,
 )
 from .project_errors import ProjectNotFoundError, ProjectRegistryBusyError
-from .project_inbox_provenance import decorate, delegation_enabled, is_trusted
+from .project_inbox_provenance import (
+    decorate,
+    delegation_enabled,
+    inbox_payload,
+    is_trusted,
+)
 from .project_inbox_sent import SentLedgerOutcome, SentMessageTracker
 from .project_inbox_sent.delivery import SentDelivery
 from .project_inbox_sent.generation import InboxGeneration
@@ -41,12 +56,9 @@ from .session_liveness import session_is_live
 from .state_snapshot import timestamp_ns
 from .storage_format import (
     CLOSED_VARIANTS,
-    FEATURE_EPOCHS,
     StorageFeature,
     feature_enabled,
     mapping_mutations,
-    open_writer,
-    reject_unknown_keys,
     require_closed_variant,
 )
 
@@ -73,6 +85,46 @@ _LOG = logging.getLogger(__name__)
 _LOGGED_INVALID: OrderedDict[
     tuple[str, int, int, str, str, str, int, int, int], None
 ] = OrderedDict()
+
+
+@dataclass(frozen=True, slots=True)
+class InboxIngress:
+    message_id: str
+    admission: Admission | None
+    refusal: str | None = None
+
+
+@dataclass(slots=True)
+class _InboxEffect:
+    inbox: ProjectInbox
+    record: dict[str, Any]
+    kind = "inbox"
+    effect_id = staticmethod(inbox_effect_id)
+
+    @contextmanager
+    def prepare(self, admission: Admission):
+        message_id = self.effect_id(admission.receipt_id)
+        record = dict(self.record, id=message_id)
+        referenced = tuple(filter(None, (record["from"]["session"], record["to_session"])))
+        with (reference_publication(self.inbox.registry.root.parent, self.inbox.registry._storage_lease,
+                                    referenced_ids=referenced),
+              self.inbox._directories(record["to_project"], create=True) as dirs):
+            # Before acceptance, no file is evidence of this effect. Reject even
+            # byte-equal preexisting messages rather than retroactively trust them.
+            for directory_fd in dirs[:3]:
+                try:
+                    existing = self.inbox._read_record(directory_fd, f"{message_id}.json", dirs[3])
+                except FileNotFoundError:
+                    continue
+                try:
+                    w.require(admission.effect is not None, "effect_conflict")
+                    self.inbox._check_duplicate(existing, record)
+                except (AuthorityRefusal, InboxError):
+                    security_event()
+                    raise AuthorityRefusal("effect_conflict") from None
+            yield lambda: self.inbox._publish_outgoing(
+                dirs, message_id, record["body"], record, receipt_id=admission.receipt_id,
+            )
 
 
 class InboxError(ValueError):
@@ -350,25 +402,7 @@ class ProjectInbox:
                 to_session=to_session,
             )
             return f"inbox message sent: {message_id}"
-        if parts[0] not in {"delegate", "revoke", "delegations"}:
-            raise InboxError("usage: /inbox [send|delegate|revoke|delegations]")
-        if parts[0] == "delegations":
-            if len(parts) != 1:
-                raise InboxError("usage: /inbox delegations")
-            rows = [
-                {"from_project": source, "kind": kind}
-                for source, kind in sorted(self._delegations(self._resolve_project(project).project_id))
-            ]
-            return json.dumps({"delegations": rows}, indent=2, sort_keys=True)
-        if len(parts) != 3:
-            raise InboxError(f"usage: /inbox {parts[0]} <sender-project> <kind>")
-        self.set_delegation(
-            project,
-            parts[1],
-            parts[2],
-            enabled=parts[0] == "delegate",
-        )
-        return f"inbox delegation {parts[0]}d: {parts[1]} {parts[2]}"
+        raise InboxError("usage: /inbox [send]")
 
     def known_projects(self) -> list[dict[str, str]]:
         return [
@@ -376,39 +410,52 @@ class ProjectInbox:
             for project in self.registry.list_projects()
         ]
 
-    def _delegations(self, project_id: str) -> set[tuple[str, str]]:
-        path = self.registry.root / project_id / "inbox" / "delegations.json"
+    def _receipts(self, *, strict: bool = False) -> dict[str, InboxReceipt]:
+        if not feature_enabled(self.observed_epoch, StorageFeature.MESH_AUTHORITY):
+            return {}
         try:
-            with path.open(encoding="utf-8") as stream:
-                value = json.load(stream)
-        except FileNotFoundError:
-            return set()
-        except ValueError as exc:
-            raise InboxError("invalid inbox delegations") from exc
-        if not isinstance(value, dict) or set(value) != {"schema_version", "delegations"}:
-            raise InboxError("invalid inbox delegations")
-        if value["schema_version"] != 1 or not isinstance(value["delegations"], list):
-            raise InboxError("invalid inbox delegations")
-        result: set[tuple[str, str]] = set()
-        for item in value["delegations"]:
-            if not isinstance(item, dict):
-                raise InboxError("invalid inbox delegations")
-            try:
-                reject_unknown_keys(item, "inbox_delegation")
-            except ValueError as exc:
-                raise InboxError("invalid inbox delegations") from exc
-            source, kind = item.get("from_project"), item.get("kind")
-            if not isinstance(source, str) or not isinstance(kind, str):
-                raise InboxError("invalid inbox delegations")
-            try:
-                require_closed_variant("inbox.kind", kind)
-            except ValueError as exc:
-                raise InboxError("invalid inbox delegations") from exc
-            result.add((source, kind))
-        return result
+            if strict:
+                return inbox_receipts(self.registry._storage_lease.directory_fd)
+            directory = private_dir(self.registry.root.parent, create=False)
+            if isinstance(directory, Absent):
+                return {}
+            with directory:
+                return inbox_receipts(directory.fd)
+        except (OSError, ValueError):
+            if strict:
+                raise InboxError("cannot prove inbox effect reservations") from None
+            return {}
 
     def decorate(self, project_id: str, record: dict[str, Any]) -> dict[str, Any]:
-        return decorate(self.registry, project_id, record, self._delegations(project_id), self.sessions_root)
+        return decorate(project_id, record, self.sessions_root, self._receipts(), show_origin=delegation_enabled(self.registry))
+
+    def receive(self, request: AuthorityRequest, **message: Any) -> InboxIngress:
+        """Publish trusted work or ordinary information, never upgrade a prior record.
+
+        The adapter resolves the local target and facts. `message` is the ordinary
+        outgoing shape; the signed payload must bind every immutable message field.
+        """
+        _, project_id, message_id, session_id, body, record = self._outgoing(**message)
+        admission = None
+        try:
+            w.require(request.policy.home == self.registry.root.parent.absolute(), "target_mismatch")
+            w.require(request.capability == "work.request", "capability_mismatch")
+            w.require((request.target.project_id, request.target.session_id, request.target.attention_id)
+                      == (project_id, session_id, None), "target_mismatch")
+            w.require(len(body.encode()) <= BODY_SPILL_BYTES and request.payload == inbox_payload(record),
+                      "payload_mismatch")
+            admission = request.policy.admit(request.envelope, request.payload, request.target, request.facts,
+                                             capability="work.request", effect=_InboxEffect(self, record))
+        except AuthorityRefusal as exc:
+            if exc.code in {"operation_conflict", "effect_conflict"}:
+                raise
+            refusal = exc.code
+        else:
+            if admission.result == "permit":
+                return InboxIngress(admission.effect["id"], admission)
+            refusal = admission.reason
+        sent = self.send(**{**message, "message_id": message_id})
+        return InboxIngress(sent, admission, refusal)
 
     def send(
         self,
@@ -439,46 +486,6 @@ class ProjectInbox:
             to_session=to_session,
         )
         return message_id
-
-    def set_delegation(self, recipient: str, sender: str, kind: str, *, enabled: bool) -> None:
-        with open_writer(self.registry.root.parent) as lease, self.registry._lease_context(lease):
-            if not feature_enabled(lease.observed_epoch, StorageFeature.INBOX_DELEGATION):
-                raise InboxError(
-                    "inbox delegations require stored-format epoch "
-                    f"{FEATURE_EPOCHS[StorageFeature.INBOX_DELEGATION]}"
-                )
-            return self._set_delegation(recipient, sender, kind, enabled=enabled)
-
-    def _set_delegation(self, recipient: str, sender: str, kind: str, *, enabled: bool) -> None:
-        recipient_project = self._resolve_project(recipient).project_id
-        sender_project = self._resolve_project(sender).project_id
-        try:
-            require_closed_variant("inbox.kind", kind)
-        except ValueError as exc:
-            raise InboxError(f"unknown message kind: {kind}") from exc
-        with self._lock(recipient_project, exclusive=True) as project_fd:
-            current = self._delegations(recipient_project)
-            key = (sender_project, kind)
-            if enabled:
-                current.add(key)
-            else:
-                current.discard(key)
-            rows = [
-                {"from_project": source, "kind": message_kind}
-                for source, message_kind in sorted(current)
-            ]
-            payload = json.dumps(
-                {"schema_version": 1, "delegations": rows},
-                separators=(",", ":"),
-                sort_keys=True,
-            ).encode()
-            inbox_fd = os.open(
-                "inbox", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=project_fd
-            )
-            try:
-                atomic_publish_file(inbox_fd, "delegations.json", payload, sync_directory=True)
-            finally:
-                os.close(inbox_fd)
 
     def send_agent(self, **kwargs: Any) -> str:
         return self.send(**kwargs, _origin=AGENT_ORIGIN)
@@ -608,14 +615,21 @@ class ProjectInbox:
                 raise InboxError("relay title or body exceeds its size limit")
             return self._publish_outgoing(dirs, message_id, local["body"], local)
 
+    def _check_inbox_reservation(self, message_id: str, receipt_id: str | None = None) -> None:
+        reservation = self._receipts(strict=True).get(message_id)
+        if reservation is not None and reservation.receipt_id != receipt_id:
+            raise InboxConflictError("message id is reserved by mesh authority")
+
     def _publish_outgoing(
         self,
         dirs: tuple[int, int, int, int, int, int],
         message_id: str,
         body: str,
         record: dict[str, Any],
+        *, receipt_id: str | None = None,
     ) -> Literal["imported", "duplicate"]:
         """Publish one message; the caller already holds the target inbox authority."""
+        self._check_inbox_reservation(message_id, receipt_id)
         new_fd, claimed_fd, done_fd, bodies_fd = dirs[:4]
         name = f"{message_id}.json"
         for directory_fd in (new_fd, claimed_fd, done_fd):
@@ -676,10 +690,10 @@ class ProjectInbox:
                     if record.get("to_session") in {None, session_id}
                 ]
         result["done"].sort(key=lambda item: item.get("done_at", ""), reverse=True)
-        delegations = self._delegations(target.project_id)
+        receipts = self._receipts()
         for status in ("new", "claimed", "done"):
             result[status] = [
-                decorate(self.registry, target.project_id, item, delegations, self.sessions_root)
+                decorate(target.project_id, item, self.sessions_root, receipts, show_origin=delegation_enabled(self.registry))
                 for item in result[status]
             ]
         return result
@@ -756,7 +770,7 @@ class ProjectInbox:
         inbox = project / "inbox"
         return (
             self.generation.project_generation(project_id),
-            stamps([project, project / "project.json", inbox, inbox / "delegations.json",
+            stamps([project, project / "project.json", inbox,
                     *(inbox / status for status in ("new", "claimed", "done", "bodies"))]),
         )
 
@@ -770,7 +784,7 @@ class ProjectInbox:
             _id(message_id)
         try:
             with self.registry.state_project_fd(project_id) as fd, self._directory_handles(fd, create=False) as dirs:
-                delegations = self._delegations(project_id)
+                receipts = self._receipts()
                 rows = []
                 for index, state in enumerate(("new", "claimed", "done")):
                     if status is not None and state != status:
@@ -786,7 +800,7 @@ class ProjectInbox:
                         if record["to_project"] != project_id:
                             raise InboxError("inbox recipient does not match project")
                         body = record["body"]
-                        decorated = decorate(self.registry, project_id, record, delegations, self.sessions_root)
+                        decorated = decorate(project_id, record, self.sessions_root, receipts, show_origin=delegation_enabled(self.registry))
                         row = {
                             "message_id": record["id"], "project_id": project_id,
                             "kind": record["kind"], "status": state,
@@ -968,8 +982,11 @@ class ProjectInbox:
     def _delete_terminal_records(self, project_id, selected, charge) -> None:
         with self._held_directories(project_id) as dirs:
             _new_fd, _claimed_fd, done_fd, bodies_fd = dirs[:4]
+            receipts = self._receipts(strict=True)
             for selected_record in selected:
                 charge()
+                if selected_record["id"] in receipts:
+                    raise InboxError("session references a reserved inbox effect")
                 name = f"{selected_record['id']}.json"
                 record = self._read_record(
                     done_fd, name, bodies_fd, resolve_body=False
@@ -1078,10 +1095,11 @@ class ProjectInbox:
                     raise InboxError("could not complete message") from exc
                 os.fsync(done_fd)
                 os.fsync(claimed_fd)
-                self._prune_done(done_fd, bodies_fd)
             completed = self.decorate(
                 target.project_id, self._read_record(done_fd, name, bodies_fd)
             )
+            if not already_done:
+                self._prune_done(done_fd, bodies_fd)
         sent_outcome = None
         if reply is not None:
             sender = record["from"]
@@ -1370,6 +1388,7 @@ class ProjectInbox:
     def _prune_done(self, done_fd: int, bodies_fd: int) -> None:
         invalid: list[dict[str, str]] = []
         valid_names = []
+        reserved = self._receipts(strict=True)
         for name in os.listdir(done_fd):
             if not name.endswith(".json"):
                 continue
@@ -1378,7 +1397,8 @@ class ProjectInbox:
             except InboxError as exc:
                 self._report_invalid(invalid, done_fd, "done", name, exc)
                 continue
-            valid_names.append(name)
+            if name.removesuffix(".json") not in reserved:
+                valid_names.append(name)
         names = sorted(
             valid_names,
             key=lambda name: (

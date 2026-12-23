@@ -13,6 +13,8 @@ from pathlib import Path
 
 from ..attention_forks import read_attention_fork
 from ..attention_records import AttentionRecord
+from ..authority import AuthorityRefusal
+from ..authority.store import inbox_receipts
 from ..core.agent_state import _parse_agent_state
 from ..core.child_lifecycle import ChildRunPhase, parse_legacy_child_lifecycle
 from ..core.session import SessionMetadata
@@ -31,6 +33,7 @@ from ..core.todo import parse_todo_items
 from ..core.transcript_recovery import RepairTarget, classify_recovery_records
 from ..memory.reconciliation_state import classify_reconciliation_records
 from ..project_inbox import InboxError, validate_inbox_record
+from ..project_inbox_provenance import matches_receipt
 from ..project_inbox_sent import SentMessageTracker, _Broken, _Loaded
 from ..storage_format import StorageFormatError, validate_retention_reservation
 from . import (
@@ -379,21 +382,38 @@ def _authority_parent_id(sessions_fd, session_id, scan) -> str | None:
 
 
 def _authority_inbox_reason(home_fd, ids, scan: _ClosureBudget) -> str | None:
-    for status_fd, bodies_fd in _authority_inbox_dirs(home_fd, scan):
+    try:
+        reserved = inbox_receipts(home_fd)
+    except AuthorityRefusal:
+        raise PlannerError("cannot prove reserved inbox effects") from None
+    seen = set()
+    for status, status_fd, bodies_fd in _authority_inbox_dirs(home_fd, scan, include_done=bool(reserved)):
         with scan.iter_entries(status_fd) as entries:
             for entry in entries:
                 name = entry.name
                 if not name.endswith(".json"):
                     raise PlannerError("unexpected inbox file")
-                if _classify_inbox_record(
-                    _read_json(status_fd, name, scan), name, ids, bodies_fd
-                ):
+                message_id = name.removesuffix(".json")
+                receipt = reserved.get(message_id)
+                if status == "done" and receipt is None:
+                    continue
+                try:
+                    record = validate_inbox_record(_read_json(status_fd, name, scan), name, bodies_fd=bodies_fd)
+                except (InboxError, TypeError, ValueError) as exc:
+                    raise PlannerError("malformed inbox record") from exc
+                if receipt is not None:
+                    if message_id in seen or not matches_receipt(record, receipt):
+                        raise PlannerError("cannot prove reserved inbox effect")
+                    seen.add(message_id)
+                if _references_inbox_session(record, ids):
                     return "pending inbox reference"
-    return None
+    # A reserved, not-yet-published effect has no durable sender/recipient
+    # witness. Defer retention until exact retry publishes it.
+    return "pending inbox reference" if seen != reserved.keys() else None
 
 
-def _authority_inbox_dirs(home_fd, scan):
-    """Yield each project's inbox ``new`` and ``claimed`` fds, never following links."""
+def _authority_inbox_dirs(home_fd, scan, *, include_done):
+    """Yield existing inbox status descriptors without following links."""
     with ExitStack() as stack:
         projects_fd = _open_dir(stack, home_fd, "projects")
         if projects_fd is None:
@@ -404,15 +424,18 @@ def _authority_inbox_dirs(home_fd, scan):
                 if entry.is_symlink():
                     raise PlannerError("unsafe project directory")
                 if not entry.is_dir(follow_symlinks=False):
-                    continue  # e.g. projects/.lock
+                    continue
                 with ExitStack() as inner:
                     project_fd = _open_dir(inner, projects_fd, project)
                     inbox_fd = _open_dir(inner, project_fd, "inbox") if project_fd is not None else None
-                    bodies_fd = _open_dir(inner, inbox_fd, "bodies") if inbox_fd is not None else None
-                    for status in ("new", "claimed") if inbox_fd is not None else ():
+                    if inbox_fd is None:
+                        continue
+                    bodies_fd = _open_dir(inner, inbox_fd, "bodies")
+                    statuses = ("new", "claimed", "done") if include_done else ("new", "claimed")
+                    for status in statuses:
                         status_fd = _open_dir(inner, inbox_fd, status)
                         if status_fd is not None:
-                            yield status_fd, bodies_fd
+                            yield status, status_fd, bodies_fd
 
 
 def _open_dir(stack, directory_fd, name) -> int | None:
@@ -554,11 +577,7 @@ def _pending_child_link(directory_fd, scan) -> bool:
     return False
 
 
-def _classify_inbox_record(record, name, ids, bodies_fd) -> bool:
-    try:
-        record = validate_inbox_record(record, name, bodies_fd=bodies_fd)
-    except (InboxError, TypeError, ValueError) as exc:
-        raise PlannerError("malformed inbox record") from exc
+def _references_inbox_session(record, ids) -> bool:
     sender = record["from"]
     return (
         sender["session"] in ids

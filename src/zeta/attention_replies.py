@@ -21,9 +21,13 @@ from .attention_records import (
     Missing,
     ResolvedBy,
     UnverifiedReply,
+    VerifiedResolution,
     broken_record_refusal,
     observed_epoch_for_session,
 )
+from .authority import Admission, AuthorityRefusal, AuthorityRequest
+from .authority import wire as w
+from .authority.store import attention_reserved, security_event
 from .project_inbox import AGENT_ORIGIN, USER_ORIGIN, ProjectInbox
 from .project_inbox_replies import ReplyCandidate
 from .runtime.project_registry_state import (
@@ -80,6 +84,7 @@ class MessageReplyOutcome:
     status: MessageReplyStatus
     title: str = ""
     reason: str = ""
+    admission: Admission | None = None
 
 
 def resolved_outcome(record: AttentionRecord, candidate: ReplyCandidate) -> MessageReplyOutcome:
@@ -89,10 +94,6 @@ def resolved_outcome(record: AttentionRecord, candidate: ReplyCandidate) -> Mess
         known.add(record.resolved_by.message_id)
     if candidate.message_id in known:
         return MessageReplyOutcome("duplicate", record.title)
-    # Without resolved_by the close predates this feature or its epoch; its own
-    # message cannot be told from a late reply, so stay silent.
-    if candidate.is_user and record.resolved_by is not None:
-        return MessageReplyOutcome("already-resolved", record.title)
     return MessageReplyOutcome("ignored", record.title)
 
 
@@ -104,6 +105,78 @@ class TerminalReplyConflict(ReplyConflict):
     def __init__(self, record: AttentionRecord) -> None:
         super().__init__("attention item is already resolved with a different reply")
         self.record = record
+
+
+@dataclass(slots=True)
+class _AttentionEffect:
+    replies: AttentionReplies
+    candidate: ReplyCandidate
+    request: AuthorityRequest
+    title: str = ""
+    status: MessageReplyStatus = "applied"
+    kind = "attention"
+
+    def effect_id(self, receipt_id: str) -> str:
+        return self.candidate.in_reply_to
+
+    @contextmanager
+    def prepare(self, admission: Admission):
+        replies, candidate = self.replies, self.candidate
+        # Do not run journal replay while holding authority. A staged intent is
+        # owned by the local decisions UI and narrows any new mesh transition.
+        with replies._lock():
+            epoch = observed_epoch_for_session(replies.session_dir)
+            w.require(feature_enabled(epoch, StorageFeature.VERIFIED_ATTENTION_REPLY), "feature_disabled")
+            store = AttentionStore(replies.session_dir, writer_epoch=epoch)
+            state = store.record_state(candidate.in_reply_to)
+            if isinstance(state, (Missing, Broken)):
+                self._refuse("attention_unavailable", admission)
+            record = state.value
+            if (record.session_id != replies.source_session_id
+                    or record.project_id != self.request.target.project_id):
+                self._refuse("target_mismatch", admission)
+            self.title = record.title
+            provenance = ResolvedBy(candidate.message_id, candidate.from_project, candidate.from_session,
+                                    VerifiedResolution(admission.receipt_id, admission.principal,
+                                                       admission.authority, admission.issuer_key_id,
+                                                       admission.policy_revision))
+            w.require(len(self.request.payload) <= 65_536, "invalid_payload")
+            message = w.exact(w.decode(self.request.payload),
+                              "id from to_project to_session kind title body in_reply_to")
+            body = message["body"]
+            if (message["id"] != candidate.message_id
+                    or message["from"] != {"project": candidate.from_project, "session": candidate.from_session}
+                    or message["in_reply_to"] != record.id or message["to_project"] != record.project_id
+                    or message["to_session"] != candidate.to_session or message["kind"] != "reply"
+                    or self.request.payload != w.canonical(message)):
+                raise AuthorityRefusal("payload_mismatch")
+            if type(body) is not str or not body.strip() or len(body.encode()) > _MAX_REPLY_BYTES:
+                raise AuthorityRefusal("invalid_payload")
+            if record.status == "resolved":
+                if admission.effect is None:
+                    raise AuthorityRefusal("attention_resolved")
+                if record.resolved_by != provenance or record.decision != replies._validate_reply(body):
+                    self._refuse("effect_conflict", admission)
+                self.status = "duplicate"
+                yield lambda: None
+                return
+            if admission.effect is None:
+                if attention_reserved(replies.home, record.id):
+                    raise AuthorityRefusal("attention_reserved")
+                if (any(item == record.id for item, _ in replies._staged_locked())
+                        or any(replies.attention_dir.glob("sending-*-*"))):
+                    raise AuthorityRefusal("attention_staged")
+            yield lambda: store.replace(replace(
+                record, status="resolved", resolved_at=_now(), decision=replies._validate_reply(body),
+                resolved_by=provenance,
+            ))
+
+    @staticmethod
+    def _refuse(reason: str, admission: Admission) -> None:
+        if admission.effect is not None:
+            security_event()
+            raise AuthorityRefusal("effect_conflict")
+        raise AuthorityRefusal(reason)
 
 
 class AttentionReplies:
@@ -168,6 +241,7 @@ class AttentionReplies:
                     recovered,
                     items=(ReplyItemOutcome(attention_id, "already-resolved"),),
                 )
+            self._check_mesh_reservation(record.id)
             AttentionStore(self.session_dir, writer_epoch=observed_epoch_for_session(self.session_dir)).replace(
                 replace(record, status="resolved", resolved_at=_now(), decision=reply)
             )
@@ -175,14 +249,27 @@ class AttentionReplies:
                 recovered, items=(ReplyItemOutcome(attention_id, "applied"),)
             )
 
-    def record_message_reply(self, candidate: ReplyCandidate) -> MessageReplyOutcome:
-        """Apply an inbox message that names an item of this session (the close hook).
-
-        Only a user message closes the item; any other message is recorded as an
-        unverified reply and the item stays open.
-        """
+    def record_message_reply(
+        self, candidate: ReplyCandidate, request: AuthorityRequest | None = None,
+    ) -> MessageReplyOutcome:
+        """Only a verified exact attention reply may close an item from inbox."""
         attention_id = self._validate_attention_id(candidate.in_reply_to)
-        with self._operation() as recovered:
+        if request is not None:
+            try:
+                w.require(request.policy.home == self.home.absolute(), "target_mismatch")
+                w.require(request.capability == "attention.reply", "capability_mismatch")
+                w.require(request.target.attention_id == attention_id
+                          and request.target.session_id in (None, self.source_session_id)
+                          and candidate.to_session in (None, self.source_session_id), "target_mismatch")
+                effect = _AttentionEffect(self, candidate, request)
+                admitted = request.policy.admit(request.envelope, request.payload, request.target, request.facts,
+                                                capability="attention.reply", effect=effect)
+                if admitted.result == "permit":
+                    return MessageReplyOutcome(effect.status, effect.title, admission=admitted)
+            except AuthorityRefusal as exc:
+                if exc.code in {"operation_conflict", "effect_conflict"}:
+                    raise
+        with self._operation():
             epoch = observed_epoch_for_session(self.session_dir)
             store = AttentionStore(self.session_dir, writer_epoch=epoch)
             state = store.record_state(attention_id)
@@ -201,41 +288,7 @@ class AttentionReplies:
                 return self._refusal(
                     candidate, record.title, f"this zeta home is at storage epoch {epoch}; run: {command}"
                 )
-            if not candidate.is_user:
-                return self._record_unverified(store, record, candidate)
-            if any(item_id == attention_id for item_id, _ in recovered.staged):
-                return self._refusal(
-                    candidate, record.title, "a reply to it is staged in a TUI decisions popup"
-                )
-            reply = self._message_body(record, candidate)
-            if isinstance(reply, MessageReplyOutcome):
-                return reply
-            store.replace(replace(
-                record,
-                status="resolved",
-                resolved_at=_now(),
-                decision=reply,
-                resolved_by=ResolvedBy(candidate.message_id, candidate.from_project, candidate.from_session),
-            ))
-            return MessageReplyOutcome("applied", record.title)
-
-    def _message_body(
-        self, record: AttentionRecord, candidate: ReplyCandidate
-    ) -> str | MessageReplyOutcome:
-        state = self.registry_state or available_project_registry(self.home / "projects")
-        if state.registry is None:
-            raise ValueError("project registry is unavailable")
-        found = ProjectInbox(state.registry, sessions_root=self.home / "sessions").message(
-            record.project_id or "", candidate.message_id
-        )
-        if found is None:
-            return self._refusal(candidate, record.title, "the message is no longer readable")
-        body = found[1]["body"]
-        if not body.strip():
-            return self._refusal(candidate, record.title, "the reply is empty")
-        if len(body.encode()) > _MAX_REPLY_BYTES:
-            return self._refusal(candidate, record.title, f"the reply is over {_MAX_REPLY_BYTES:,} bytes")
-        return self._validate_reply(body)
+            return self._record_unverified(store, record, candidate)
 
     @staticmethod
     def _record_unverified(
@@ -470,6 +523,7 @@ class AttentionReplies:
                 )
             if record.kind == "decision":
                 self._raise_conflict("decision attention items require a reply")
+            self._check_mesh_reservation(record.id)
             AttentionStore(self.session_dir, writer_epoch=observed_epoch_for_session(self.session_dir)).replace(
                 replace(record, status="resolved", resolved_at=_now(), decision=None)
             )
@@ -549,6 +603,11 @@ class AttentionReplies:
         if record.session_id != self.source_session_id:
             raise ValueError("attention record does not belong to this session")
 
+    def _check_mesh_reservation(self, attention_id: str) -> None:
+        if (feature_enabled(observed_epoch_for_session(self.session_dir), StorageFeature.MESH_AUTHORITY)
+                and attention_reserved(self.home, attention_id)):
+            raise ReplyConflict("attention_reserved")
+
     def _check_open(self, record: AttentionRecord) -> None:
         self._check_session(record)
         if record.status == "resolved":
@@ -614,6 +673,7 @@ class AttentionReplies:
     ) -> Path:
         for item_id, reply in pairs:
             self._check_open(self._record(item_id))
+            self._check_mesh_reservation(item_id)
         sequence = 0
         for path in self.attention_dir.glob("sending-*"):
             try:
@@ -748,6 +808,7 @@ class AttentionReplies:
             )
             current = self._record(record.id)
             if current.status == "open":
+                self._check_mesh_reservation(current.id)
                 epoch = observed_epoch_for_session(self.session_dir)
                 resolved_by = (
                     ResolvedBy(_item_message_id(record.id, reply), record.project_id, sender)

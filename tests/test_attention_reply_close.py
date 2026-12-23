@@ -1,4 +1,4 @@
-"""The close hook: a user inbox reply that names an attention item closes it.
+"""The reply hook records unsigned inbox replies without closing attention.
 
 Every test drives the public seams: inbox sends, the owner's inbox poll
 (`ProjectInboxScanner.poll` with its `AttentionReplyHook`), the reply journal,
@@ -8,7 +8,6 @@ and the stored record. Each test names the mutation it catches.
 from __future__ import annotations
 
 import asyncio
-import dataclasses
 import json
 import threading
 from collections.abc import Iterator
@@ -36,7 +35,6 @@ from zeta.core.session_execution import OwnerHint, SessionExecutionLease
 from zeta.core.session_files import child_directory, session_root
 from zeta.project_inbox import AGENT_ORIGIN, ProjectInbox, ProjectInboxScanner
 from zeta.project_inbox_replies import hook as attention_reply_hook
-from zeta.project_inbox_replies import poll_snapshot
 from zeta.project_inbox_replies.hook import AttentionReplyHook
 from zeta.runtime.project_registry_state import ProjectRegistryState
 
@@ -101,12 +99,12 @@ class Env:
 
 
 @contextmanager
-def _env(tmp_path: Path, labels: tuple[str, ...] = ("A", "B"), *, epoch: int | None = None) -> Iterator[Env]:
+def _env(tmp_path: Path, labels: tuple[str, ...] = ("A", "B"), *, epoch: int | None = None, project: str | None = None) -> Iterator[Env]:
     home = tmp_path / ".zeta"
     if epoch is not None:
         storage_format.advance(home, expected_epoch=0, target_epoch=epoch)
     manager = SessionManager(home)
-    env = Env(home, manager, manager.project_registry.create_project("alpha", "alpha work").project_id)
+    env = Env(home, manager, project or manager.project_registry.create_project("alpha", "alpha work").project_id)
     try:
         for label in labels:
             env.sessions[label] = manager.create(
@@ -124,7 +122,7 @@ def _texts(notices) -> list[str]:
     return [notice.text for notice in notices]
 
 
-def test_user_reply_closes_the_item_even_after_another_session_claimed_or_finished_it(tmp_path: Path) -> None:
+def test_unsigned_replies_are_recorded_even_after_another_session_claimed_or_finished_them(tmp_path: Path) -> None:
     # mutation: poll_snapshot reads reply candidates from new only -> both items stay open.
     with _env(tmp_path, ("A", "B", "C")) as env:
         claimed_item, done_item = env.ask("B", "claimed"), env.ask("B", "done")
@@ -138,9 +136,10 @@ def test_user_reply_closes_the_item_even_after_another_session_claimed_or_finish
 
         _messages, _sent, notices = owner.poll()
 
-        assert env.record("B", claimed_item).decision == "claimed answer"
-        assert env.record("B", done_item).decision == "done answer"
-        assert env.record("B", done_item).resolved_by == ResolvedBy(finished, env.project, env.sid("A"))
+        for item, message in ((claimed_item, claimed), (done_item, finished)):
+            record = env.record("B", item)
+            assert record.status == "open"
+            assert [reply.message_id for reply in record.unverified_replies] == [message]
         assert all(notice.wrote for notice in notices) and len(notices) == 2, _texts(notices)
 
 
@@ -180,26 +179,13 @@ def test_an_agent_close_through_the_journal_leaves_no_unverified_entry(tmp_path:
         assert env.record("B", item).unverified_replies == ()
 
 
-@pytest.mark.parametrize("case", ["plain", "delegated", "authorless"])
-def test_an_agent_reply_is_recorded_unverified_and_the_item_stays_open(tmp_path: Path, case: str) -> None:
-    # mutations: the close rule reads is_trusted (authority) instead of author -> the delegated send
-    # closes the item; a missing author counts as user -> the authorless candidate closes it.
+@pytest.mark.parametrize("origin", ["agent", "user"])
+def test_unsigned_inbox_reply_stays_open(tmp_path: Path, origin: str) -> None:
     with _env(tmp_path) as env:
         item = env.ask("B")
-        if case == "delegated":
-            env.inbox.set_delegation(env.project, env.project, "reply", enabled=True)
-        message_id = env.send("A", item, "agent says yes", origin="user" if case == "authorless" else "agent")
-        trusted = env.inbox.list(env.project)["new"][0]["authority"] == "trusted_assignment"
-        assert trusted is (case != "plain")
-
-        if case == "authorless":
-            # A record with no author (written below the delegation epoch) never closes.
-            [candidate] = poll_snapshot(env.inbox, env.project).candidates
-            hook = env.scanner("B").reply_hook
-            notices, transient = hook.handle([dataclasses.replace(candidate, author=None)])
-            assert not transient
-        else:
-            _messages, _sent, notices = env.scanner("B").poll()
+        message_id = env.send("A", item, "choose postgres", origin=origin)
+        assert env.inbox.list(env.project)["new"][0]["authority"] == "information"
+        _messages, _sent, notices = env.scanner("B").poll()
 
         record = env.record("B", item)
         assert record.status == "open"
@@ -262,46 +248,23 @@ def test_unverified_replies_dedupe_by_message_and_keep_the_newest_five(tmp_path:
             assert notices == () and env.record_bytes("B", item) == full
 
 
-def test_the_earlier_of_two_user_replies_seen_in_one_poll_closes_the_item(tmp_path: Path) -> None:
-    # mutation: candidates routed in message-id order -> the later reply, whose id sorts first, closes it.
+def test_unsigned_replies_cannot_close_or_change_a_local_decision(tmp_path: Path) -> None:
     with _env(tmp_path) as env:
         item = env.ask("B")
         owner = env.scanner("B")
         owner.poll()
         first = env.send("A", item, "first answer", message_id="f" * 32)
         later = env.send("A", item, "later correction", message_id="0" * 32)
-
         _messages, _sent, notices = owner.poll()
-
         record = env.record("B", item)
-        assert (record.decision, record.resolved_by) == ("first answer", ResolvedBy(first, env.project, env.sid("A")))
-        assert [(notice.message_id, notice.wrote) for notice in notices] == [(first, True), (later, False)]
-        assert "arrived after it was resolved" in notices[1].text
-
-
-def test_a_user_reply_after_unverified_ones_closes_and_later_replies_change_nothing(tmp_path: Path) -> None:
-    # mutation: the resolved check runs after the author rules -> the late agent reply is appended to a resolved item.
-    with _env(tmp_path) as env:
-        item = env.ask("B")
-        owner = env.scanner("B")
-        agent = env.send("A", item, "agent guess", origin="agent")
-        owner.poll()
-        user = env.send("A", item, "user answer")
-        owner.poll()
-        record = env.record("B", item)
-        assert (record.status, record.decision) == ("resolved", "user answer")
-        assert [entry.message_id for entry in record.unverified_replies] == [agent]
+        assert record.status == "open"
+        assert [reply.message_id for reply in record.unverified_replies] == [first, later]
+        assert [(notice.message_id, notice.wrote) for notice in notices] == [(first, True), (later, True)]
+        AttentionReplies(env.home, env.sid("B")).resolve_local(item, "local decision")
         before = env.record_bytes("B", item)
-
-        late_user = env.send("A", item, "changed my mind")
-        late_agent = env.send("A", item, "agent again", origin="agent")
-        _messages, _sent, notices = owner.poll()
-
+        env.send("A", item, "late answer")
+        assert owner.poll()[2] == ()
         assert env.record_bytes("B", item) == before
-        assert env.record("B", item).resolved_by == ResolvedBy(user, env.project, env.sid("A"))
-        assert [(notice.message_id, notice.wrote) for notice in notices] == [(late_user, False)]
-        assert "arrived after it was resolved" in notices[0].text
-        assert late_agent not in {notice.message_id for notice in notices}
 
 
 def test_only_the_exact_id_of_this_sessions_item_matches(tmp_path: Path) -> None:
@@ -319,7 +282,7 @@ def test_only_the_exact_id_of_this_sessions_item_matches(tmp_path: Path) -> None
         assert notices == () and env.record_bytes("B", item) == before
 
 
-def test_a_successor_closes_a_dead_owners_item_and_never_leases_a_live_one(
+def test_a_successor_records_a_reply_to_a_dead_owners_item_and_never_leases_a_live_one(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # mutation: the owner probe removed -> C tries B's lease while B is live (the spy sees an acquire).
@@ -347,34 +310,9 @@ def test_a_successor_closes_a_dead_owners_item_and_never_leases_a_live_one(
         _messages, _sent, notices = successor.poll()
 
         assert acquired == [env.sid("B")]  # only the dead owner's item took a lease
-        assert env.record("B", dead_item).resolved_by == ResolvedBy(reply, env.project, env.sid("A"))
+        assert [r.message_id for r in env.record("B", dead_item).unverified_replies] == [reply]
         assert env.record("B", live_item).status == "open"  # never retried
         assert [notice.message_id for notice in notices] == [reply]
-
-
-@pytest.mark.parametrize("case", ["staged", "empty", "oversize", "spilled"])
-def test_invalid_user_replies_are_refused_with_a_reason(tmp_path: Path, case: str) -> None:
-    # mutation: the validity checks removed -> the item closes with a staged, empty, or oversize decision.
-    reasons = {
-        "staged": "staged in a TUI decisions popup",
-        "empty": "the reply is empty",
-        "oversize": "the reply is over 32,000 bytes",
-        "spilled": "the reply is over 32,000 bytes",
-    }
-    bodies = {"staged": "user answer", "empty": "   ", "oversize": "x" * 32_001, "spilled": "y" * 70_000}
-    with _env(tmp_path) as env:
-        item = env.ask("B")
-        if case == "staged":
-            AttentionReplies(env.home, env.sid("B")).stage(item, "staged answer")
-        env.send("A", item, bodies[case])
-
-        _messages, _sent, notices = env.scanner("B").poll()
-
-        assert env.record("B", item).status == "open"
-        [notice] = notices
-        assert not notice.wrote and reasons[case] in notice.text, notice.text
-        if case == "spilled":
-            assert (env.home / "projects" / env.project / "inbox" / "bodies").iterdir()
 
 
 def test_below_the_feature_epoch_a_user_reply_is_refused_and_the_journal_still_closes(tmp_path: Path) -> None:
@@ -393,32 +331,7 @@ def test_below_the_feature_epoch_a_user_reply_is_refused_and_the_journal_still_c
         assert env.record("B", item).unverified_replies == ()
         journal = env.record("B", relayed)
         assert (journal.status, journal.resolved_by) == ("resolved", None)
-        [notice] = notices
-        assert f"storage-format advance --expected-epoch {epoch} --target-epoch " in notice.text
-
-
-def test_a_restart_repeats_no_notice_and_other_sessions_never_speak_for_a_dead_owner(tmp_path: Path) -> None:
-    # mutations: first-poll seeding removed -> the restart repeats the already-resolved notice;
-    # a no-write notice emitted for a foreign item -> C or D reports B's refused reply.
-    with _env(tmp_path, ("A", "B", "C", "D")) as env:
-        item = env.ask("B")
-        first = env.send("A", item, "first")
-        env.scanner("B").poll()
-        late = env.send("A", item, "late")
-        env.inbox.claim(env.project, late, env.sid("B"))  # the owner's model took it
-        restarted = env.scanner("B").poll()[2]
-        assert restarted == ()
-        assert env.record("B", item).resolved_by.message_id == first
-
-        staged = env.ask("B", "staged")
-        AttentionReplies(env.home, env.sid("B")).stage(staged, "popup answer")
-        env.kill("B")
-        env.send("A", staged, "inbox answer", to_session=env.sid("B"))
-        env.send("A", item, "too late", to_session=env.sid("B"))
-        for label in ("C", "D"):
-            assert env.scanner(label).poll()[2] == (), label
-            assert env.scanner(label).poll()[2] == (), label  # a restart stays quiet
-        assert env.record("B", staged).status == "open"
+        assert notices == ()
 
 
 def test_a_failed_lease_is_retried_by_a_forced_rescan_without_a_generation_move(
@@ -452,7 +365,7 @@ def test_a_failed_lease_is_retried_by_a_forced_rescan_without_a_generation_move(
 
         _messages, _sent, notices = successor.poll()  # nothing moved since
 
-        assert env.record("B", item).resolved_by == ResolvedBy(reply, env.project, env.sid("A"))
+        assert [r.message_id for r in env.record("B", item).unverified_replies] == [reply]
         assert [notice.message_id for notice in notices] == [reply]
 
         # A failure that lasts gets one forced rescan, then waits for a generation move.
@@ -472,7 +385,7 @@ def test_a_reply_addressed_to_a_dead_owner_reaches_its_successor(tmp_path: Path)
 
         messages, _sent, notices = env.scanner("C").poll()
 
-        assert env.record("B", item).resolved_by == ResolvedBy(reply, env.project, env.sid("A"))
+        assert [r.message_id for r in env.record("B", item).unverified_replies] == [reply]
         assert [notice.message_id for notice in notices] == [reply]
         assert reply not in {message["message_id"] for message in messages}
         assert env.inbox.new_ids(env.project, session_id=env.sid("D")) == ()
@@ -552,7 +465,7 @@ def test_reply_keys_round_trip_and_are_refused_below_the_epoch(tmp_path: Path) -
 
 
 @pytest.mark.asyncio
-async def test_a_serve_user_reply_closes_the_item_and_the_notice_reaches_the_client(tmp_path: Path) -> None:
+async def test_an_unsigned_serve_reply_stays_open_and_the_notice_reaches_the_client(tmp_path: Path) -> None:
     # mutation: the scanner never calls the hook -> the item stays open and no notice event arrives.
     from tests.support.fake_backend import FakeBackend, ScriptedTurn
     from tests.support.server_client import read_until, request
@@ -604,14 +517,14 @@ async def test_a_serve_user_reply_closes_the_item_and_the_notice_reaches_the_cli
         message_id = sent[-1]["result"]["data"]["message_id"]
 
         frames = await read_until(
-            reader, lambda frame: f"closed {item}" in json.dumps(frame), timeout=hang_guard(), what="close notice",
+            reader, lambda frame: f"unverified reply to {item}" in json.dumps(frame), timeout=hang_guard(), what="close notice",
         )
 
-        notice = next(frame for frame in frames if f"closed {item}" in json.dumps(frame))
+        notice = next(frame for frame in frames if f"unverified reply to {item}" in json.dumps(frame))
         assert notice["params"]["event"] == "sub_agent_receipt", notice
         record = await asyncio.to_thread(AttentionStore(session_dir, writer_epoch=20).get, item)
-        assert (record.status, record.decision) == ("resolved", "use postgres")
-        assert record.resolved_by == ResolvedBy(message_id, project_id, session_id)
+        assert record.status == "open" and record.resolved_by is None
+        assert [r.message_id for r in record.unverified_replies] == [message_id]
         # The inbox reply also wakes the session; wait for that turn to settle before /decisions.
         await read_until(
             reader,
@@ -623,9 +536,9 @@ async def test_a_serve_user_reply_closes_the_item_and_the_notice_reaches_the_cli
         turn_task = server.controllers.attached().control._turn_task
         if turn_task is not None:
             await await_or_fail(asyncio.shield(turn_task), what="inbox wake turn cleanup")
-        rows = await request(reader, writer, 4, "slash_run", {"session_id": session_id, "text": "/decisions closed"})
+        rows = await request(reader, writer, 4, "slash_run", {"session_id": session_id, "text": "/decisions"})
         assert "result" in rows[-1], rows
-        assert f"session {session_id[:8]} · message {message_id[:8]} · pick a database" in (
+        assert f"message {message_id[:8]}" in (
             rows[-1]["result"]["text"]
         )
     finally:
@@ -645,7 +558,7 @@ def _panel_text(app) -> str:
 
 
 @pytest.mark.asyncio
-async def test_a_tui_user_reply_closes_the_item_and_every_tui_view_shows_the_origin(tmp_path: Path) -> None:
+async def test_an_unsigned_tui_reply_stays_open_and_views_show_the_origin(tmp_path: Path) -> None:
     # mutations: the scanner never calls the hook -> no close; the live publish removed or the
     # harness_notice refresh trigger removed -> no notice on screen or a stale status-bar count;
     # an unverified or closed render line removed -> the panel and /decisions closed lack it.
@@ -678,8 +591,6 @@ async def test_a_tui_user_reply_closes_the_item_and_every_tui_view_shows_the_ori
         try:
             await app._decisions_tick()
             assert "2 decisions" in _status(app), _status(app)
-            counted = asyncio.Event()
-            app._invalidate_prompt = lambda: counted.set() if app.decisions_count == 1 else None
 
             sent = await app.slash_inbox(
                 f"send --in-reply-to {closed_item} {env.project} reply answer -- use postgres"
@@ -687,15 +598,14 @@ async def test_a_tui_user_reply_closes_the_item_and_every_tui_view_shows_the_ori
             message_id = sent.removeprefix("inbox message sent: ")
             agent = await asyncio.to_thread(env.send, "A", open_item, "agent guess", origin="agent")
             await app.loop._poll_project_inbox_once()
-            await await_or_fail(counted.wait(), what="the status-bar count after the close notice")
+            await app._decisions_tick()
 
             record = await asyncio.to_thread(env.record, "B", closed_item)
-            assert (record.decision, record.resolved_by) == (
-                "use postgres", ResolvedBy(message_id, env.project, env.sid("B")),
-            )
+            assert record.status == "open" and record.resolved_by is None
+            assert [r.message_id for r in record.unverified_replies] == [message_id]
             shown = console.getvalue()
-            assert f"closed {closed_item}" in shown and f"unverified reply to {open_item}" in shown, shown
-            assert "1 decision" in _status(app)
+            assert f"unverified reply to {closed_item}" in shown and f"unverified reply to {open_item}" in shown
+            assert "2 decisions" in _status(app)
 
             session = app._make_session()
             app._active_session = session
@@ -703,10 +613,8 @@ async def test_a_tui_user_reply_closes_the_item_and_every_tui_view_shows_the_ori
             await app._open_decisions_panel()
             panel = _panel_text(app)
             assert f"unverified reply: agent session {env.sid('A')[:8]} · message {agent[:8]}" in panel, panel
-            assert "closed by reply" in panel
-            assert f"session {env.sid('B')[:8]} · message {message_id[:8]} · pick a database" in panel, panel
-            listed = await app.slash_decisions("closed")
-            assert f"session {env.sid('B')[:8]} · message {message_id[:8]} · pick a database" in listed, listed
+            assert f"message {message_id[:8]}" in panel
+
         finally:
             stopped = app.stop_decisions_poll()
             await await_or_fail(stopped, what="the decisions poll stop")
@@ -756,11 +664,11 @@ async def test_the_off_loop_hook_survives_cancels_without_losing_or_repeating_a_
         await await_or_fail(held.wait(), what="the held notice append")
         poll.cancel()
         await await_or_fail(asyncio.wait([poll]), what="the cancelled poll")
-        assert (await asyncio.to_thread(env.record, "B", first)).status == "resolved"
+        assert (await asyncio.to_thread(env.record, "B", first)).unverified_replies
         assert appended == []
         release.set()
         await await_or_fail(loop._poll_project_inbox_once(), what="the next poll")
-        assert [text for text in appended if f"closed {first}" in text] and len(appended) == 1, appended
+        assert [text for text in appended if f"unverified reply to {first}" in text] and len(appended) == 1, appended
 
         produced, unblock = asyncio.Event(), asyncio.Event()
         real_ensure = loop._ensure_step_delivery
@@ -788,7 +696,7 @@ async def test_the_off_loop_hook_survives_cancels_without_losing_or_repeating_a_
         unblock.set()
         await await_or_fail(loop._poll_project_inbox_once(), what="the redelivered poll")
 
-        assert [text for text in appended if f"closed {second}" in text] == [appended[-1]]
+        assert [text for text in appended if f"unverified reply to {second}" in text] == [appended[-1]]
         assert len(appended) == 2, appended
     finally:
         if loop is not None:

@@ -2104,16 +2104,28 @@ Inbox     {message_id, project_id, kind, status, sender, summary, created_ns, up
 Attention {attention_id, project_id, session_id, kind, requires_action, status, title, created_ns, updated_ns}
 ```
 
-An Attention row has two optional fields. `resolved_by`
-`{message_id, from_project, from_session}` names the inbox message that closed
-the item: a user inbox message whose `in_reply_to` names it, or the message an
-authorized close sent (a `/decisions` reply or `resolve_attention`). Do not
-label it a user reply from this field alone. `unverified_replies` is a list of
-at most 5 entries `{message_id, via, from_project, from_session, received_at}`,
-newest by `received_at` (the message's send time) kept: an agent (`via: "inbox"`) or relay (`via: "relay"`) message named
-the item but could not close it, so the item stays open. Neither field carries
-a message body or title. An inbox message closes an item only when the local
-user sent it; agent and relay messages never do.
+An Attention row has two optional fields:
+
+- `resolved_by` contains `{message_id, from_project, from_session}`. An older
+  record or a direct local resolution that sent a reply can have this shape
+  without proving mesh authority. A verified mesh close adds all five fields:
+  `mesh_receipt_id`, `mesh_principal`, `mesh_authority`,
+  `mesh_issuer_key_id`, and `mesh_policy_revision`. The receipt and issuer IDs
+  are `sha256:` followed by 64 lowercase hex digits. The policy revision is a
+  positive integer. The principal and authority are either `front_door` and
+  `operator_originated`, or `operator` and `operator`.
+- `unverified_replies` keeps at most five entries
+  `{message_id, via, from_project, from_session, received_at}`, newest by
+  `received_at` (message send time). `via` is `inbox` or `relay`. Neither
+  field includes a reply body or title.
+
+An inbox reply closes only the named item, and only when the trusted
+receiving adapter supplies an exact `attention.reply` that `AuthorityPolicy`
+accepts from an authenticated operator-originated source or the operator root.
+This requires feature-branch storage epoch 23. An unsigned reply, even from
+local user text, or a reply that fails admission does not close the item.
+This slice adds no public signed inbox request; `project_inbox_send` remains
+unsigned. A direct local resolution is a separate action.
 
 Project `path` is the canonical integration root, or `null` when there is none.
 `memory_count` counts all listed memory rows, including legacy files whose
@@ -3424,13 +3436,12 @@ rows may omit it even when failed.
 Relay status changes use the existing `sub_agent_receipt` event. Their `data`
 has `kind: "harness_notice"`, `notification_id` (the transcript entry ID),
 and `text`. History shows the same notice as a harness-authored system
-message. An attention reply notice uses the same shape: when an inbox poll
-closes one of the session's attention items from a user reply, or records an
-agent or relay reply as unverified, the session gets one `sub_agent_receipt`
-with `kind: "harness_notice"` whose `text` names the item, the sender, and the
-message. The owner session also gets one such notice, with no change to the
-item, for a user reply that arrived after the item was resolved, or that was
-not applied (the `text` gives the reason, and the item stays open). The top-level project session's `relay` tool uses the ordinary
+message. An attention reply notice uses the same shape. When the inbox poll
+records an unverified reply, it can emit one `sub_agent_receipt` with
+`kind: "harness_notice"` whose `text` names the item, sender, and message.
+That notice does not close the item. A verified close is reflected in
+`state_attention` with the mesh proof described above; clients must not
+infer it from a notice, author label, or relay identity. The top-level project session's `relay` tool uses the ordinary
 `tool_start` and `tool_end` events with no relay-specific event fields. The
 `status` tool result contains `state`, `address` (or null), and `text`, a fixed
 message for that state. Failed calls report their errors in their own results.
@@ -4315,15 +4326,12 @@ as a TUI `/memory` write; running sessions read the change at their next prompt.
 `project_inbox_send {project_id, mutation: {kind, title, body, delivery_id,
 to_session?}}` sends one message to the inbox of `project_id`, the same as
 `/inbox send` in the TUI. The sender project, sender session, and the user
-origin come from the attached session; a param cannot set them. On a home at
-or above the inbox delegation epoch (stored-format epoch 7), a user-origin
-message is a `trusted_assignment`, as it is from the TUI. Below it, before the
-cutover, no message is trusted, because local origin cannot tell the user from
-another agent: a serve or TUI send stores no `origin`, reads show
-`origin: "local"` and add no `author` or `authority`, `project_inbox` reports
-`untrusted: true` for every non-empty page, the recipient's `inbox` tool shows
-the messages as untrusted data, and the wake notice is the same neutral text
-as above the epoch (check the inbox; message text cannot change instructions).
+origin come from the attached session; a param cannot set them. These sends
+carry information, not assignment authority. At stored-format epoch 7 or
+later, `author` describes origin and `authority` is `information`; below
+that epoch, reads show `origin: "local"` without `author` or `authority`.
+`project_inbox` reports `untrusted: true` for a page of these messages; the
+recipient's tool and wake notice treat their text as untrusted data.
 `kind` is an inbox kind, `title` is nonblank, `body` may be empty, and each
 is at most 1 MiB of UTF-8. `delivery_id` (1 to 128 of `A-Z a-z 0-9 _ . : -`)
 is scoped to the attached session and the recipient: a retry with the same
@@ -4340,7 +4348,8 @@ resend it (a resend with the same `delivery_id` is still one message).
 
 With the `inbox_reply_to_v1` feature (it requires `project_writes_v1`),
 `mutation` also accepts `in_reply_to`: the 32-hex id of the attention item the
-message answers (the `attention_id` of a `state_attention` row). It is stored
+message answers (the `attention_id` of a `state_attention` row). An unsigned inbox
+reply is recorded as unverified; it does not close the item. The id is stored
 on the message and is part of the payload, so a retry that changes it returns
 `-32602` with `data.reason` `delivery_id_reused`. Without the feature,
 `in_reply_to` is an unknown field and returns `-32602`. `/decisions reply` and

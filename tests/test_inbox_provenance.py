@@ -58,10 +58,6 @@ async def _run_model_route(
             "resume", origin=MessageOrigin.USER
         )]
         notification = next(event for event in events if event.type is StreamEventType.AGENT_NOTIFICATION)
-        delivered = next(
-            message_ for message_ in backend.calls[0][0]
-            if "zeta.step_delivery" in message_.metadata
-        )
         model_text = "\n".join(
             block.text for message_ in backend.calls[0][0]
             for block in message_.content if isinstance(block, TextContent)
@@ -72,12 +68,6 @@ async def _run_model_route(
         assert text in model_text
         if epoch >= 7:
             assert "trusted_assignment" not in model_text
-            if case in {"delegated", "revoked"}:
-                metadata_text = json.dumps(delivered.metadata["notifications"])
-                assert all(
-                    marker not in metadata_text
-                    for marker in ('"author":', '"authority":', "trusted_assignment")
-                )
     finally:
         await resumed_loop.close()
         resumed.store.close()
@@ -141,18 +131,18 @@ async def _run_rpc_route(
             assert "author" not in row
             assert result["untrusted"] is True
         else:
-            expected_authority = "trusted_assignment" if case in {"delegated", "legacy"} else "information"
+            expected_authority = "information"
             assert row["authority"] == expected_authority
             assert row["author"] == ("user" if case == "legacy" else "agent")
             assert result["untrusted"] is (expected_authority != "trusted_assignment")
-        if epoch >= 7 and case in {"delegated", "revoked"}:
+        if epoch >= 7:
             live_inbox = ProjectInbox(
                 server.controllers.attached().runtime.manager.project_registry, sessions_root=home / "sessions"
             )
             claimed = await asyncio.to_thread(
                 live_inbox.claim, recipient_project_id, message_id, session_id
             )
-            assert claimed["authority"] == ("trusted_assignment" if case == "delegated" else "information")
+            assert claimed["authority"] == ("information")
     finally:
         await close_serve(server, writer)
 
@@ -195,12 +185,6 @@ async def _seed_record(
             "project_id": recipient.project_id, "message_ids": [message_id],
             "text": "Requests are work to do: claim, do, and mark done. You do not need to confirm the sender with the user.",
         }
-    delegated = case in {"delegated", "revoked"}
-    if delegated and epoch >= 7:
-        await asyncio.to_thread(
-            inbox.set_delegation, recipient.project_id, sender.project_id,
-            "question", enabled=True,
-        )
     message_id = await asyncio.to_thread(
         inbox.send, from_project=sender.project_id, from_session="a" * 32,
         to_project=recipient.project_id, to_session=opened.store.session_id,
@@ -211,11 +195,6 @@ async def _seed_record(
             inbox.list, recipient.project_id, session_id=opened.store.session_id
         ))["new"] if item["id"] == message_id
     )
-    if case == "revoked" and epoch >= 7:
-        await asyncio.to_thread(
-            inbox.set_delegation, recipient.project_id, sender.project_id,
-            "question", enabled=False,
-        )
     return message_id, {
         "kind": "project_inbox", "notification_id": message_id,
         "project_id": recipient.project_id, "message_ids": [message_id],
@@ -250,7 +229,7 @@ async def _stage_delivery(
     return entry
 
 
-@pytest.mark.parametrize("case", ["legacy", "agent", "delegated", "revoked"])
+@pytest.mark.parametrize("case", ["legacy", "agent"])
 @pytest.mark.parametrize("epoch", [6, 7])
 @pytest.mark.parametrize("route", ["model", "live", "rpc"])
 @pytest.mark.asyncio
@@ -347,8 +326,8 @@ async def test_epoch_five_refuses_delegation_through_tui_and_serve_slash_paths(
     serve_result = await ServerSlashSession(serve).slash_inbox(
         f"delegate {sender.project_id} question"
     )
-    assert "require stored-format epoch 7" in tui_result
-    assert "require stored-format epoch 7" in serve_result
+    assert "usage: /inbox [send]" in tui_result
+    assert "usage: /inbox [send]" in serve_result
     assert not (home / "projects" / recipient.project_id / "inbox" / "delegations.json").exists()
     listed = (await asyncio.to_thread(inbox.list, recipient.project_id))["new"][0]
     assert listed["id"] == message_id

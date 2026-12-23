@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, cast
 
 from ..config.tool_policy import ResolvedToolCapability, ToolPolicy, filter_tool_schema
 from ..core.delivery_tool_policy import DeliveryPolicyBinding
-from ..protocol.types import ToolSchema
+from ..protocol.types import ToolCall, ToolSchema
 
 if TYPE_CHECKING:
     from .registry import ToolDefinition, ToolRegistry
@@ -41,6 +41,22 @@ class _RegistryPolicyMixin:
             yield
         finally:
             _turn_policy.reset(token)
+
+    def _delivery_execution(self: ToolRegistry, call: ToolCall, definition: ToolDefinition, capability: ResolvedToolCapability):
+        binding = self.delivery_policy
+        if binding is None:
+            return "allow", None
+        revision = binding.current
+
+        def check() -> bool:
+            if self.delivery_policy is not binding or (
+                capability.requires_approval and binding.current is not revision
+            ) or not self.tool_is_allowed(call.name):
+                return False
+            current = self._current_execution(call)
+            return not isinstance(current, dict) and current[0] is definition
+
+        return revision.overlay.approval_mode if capability.requires_approval else "allow", check
 
     def _allows_call(self, capability: ResolvedToolCapability) -> bool:
         binding = self.delivery_policy

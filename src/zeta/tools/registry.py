@@ -108,7 +108,7 @@ from ._validation import (
     validate_tool_result,
 )
 from ._web_clients import SessionWebClients
-from .approval_gate import ApprovalGate
+from .approval_gate import ApprovalAuthorityAdapter, ApprovalGate
 from .code import inner_text_limit
 from .wire_schema import wire_parameters
 
@@ -235,6 +235,7 @@ class ToolRegistry(_RegistryPolicyMixin, _CallPreparationMixin, _LiveConfigRegis
         hook: ToolHook | None = None,
         abort_signal: ToolAbortSignal | None = None,
         approval_policy: ApprovalPolicy | None = None,
+        approval_authority: ApprovalAuthorityAdapter | None = None,
         approval_store: ConversationStore | None = None,
         session_store: ConversationStore | None = None,
         max_output_chars: int = 10_000,
@@ -306,7 +307,7 @@ class ToolRegistry(_RegistryPolicyMixin, _CallPreparationMixin, _LiveConfigRegis
         self._owns_approval_policy = True
         self._approval_origins: dict[str, str] = {}
         self._tool_starts: dict[str, tuple[datetime, int]] = {}  # call id -> (wall UTC, monotonic ns)
-        self._approval_gate = ApprovalGate(self.approval_policy, self.pre_execute_hook)
+        self._approval_gate = ApprovalGate(self.approval_policy, self.pre_execute_hook, approval_authority)
         if self.approval_policy is not None and approval_store is not None:
             self.approval_policy.bind_store(approval_store)
         self.max_output_chars = max_output_chars
@@ -777,6 +778,7 @@ class ToolRegistry(_RegistryPolicyMixin, _CallPreparationMixin, _LiveConfigRegis
         clone._approval_gate = ApprovalGate(
             clone.approval_policy,
             clone.pre_execute_hook,
+            self._approval_gate.authority,
         )
         clone._agent_runner = None
         clone.delivery_flow = None
@@ -1021,22 +1023,6 @@ class ToolRegistry(_RegistryPolicyMixin, _CallPreparationMixin, _LiveConfigRegis
             return _error_result(f"invalid arguments: {exc}", kind="invalid_arguments")
         return definition, capability, arguments
 
-    def _delivery_execution(self, call: ToolCall, definition: ToolDefinition, capability: ResolvedCapability):
-        binding = self.delivery_policy
-        if binding is None:
-            return "allow", None
-        revision = binding.current
-
-        def check() -> bool:
-            if self.delivery_policy is not binding or (
-                capability.requires_approval and binding.current is not revision
-            ) or not self.tool_is_allowed(call.name):
-                return False
-            current = self._current_execution(call)
-            return not isinstance(current, dict) and current[0] is definition
-
-        return revision.overlay.approval_mode if capability.requires_approval else "allow", check
-
     async def prepare_inline_shell_batch(
         self,
         commands: tuple[str, ...],
@@ -1068,6 +1054,8 @@ class ToolRegistry(_RegistryPolicyMixin, _CallPreparationMixin, _LiveConfigRegis
             if isinstance(current, dict):
                 return current
             definition, capability, _ = current
+            if denied := await self._approval_gate.check_inline_span(call, capability):
+                return _legacy_result(denied)
             spans.append((call, capability))
         capability = replace(
             capability, subject_value=BashApprovalBatch(tuple(
@@ -1083,6 +1071,7 @@ class ToolRegistry(_RegistryPolicyMixin, _CallPreparationMixin, _LiveConfigRegis
                 batch, abort_signal, lambda _: abort_signal,
                 lambda kind: lifecycle(kind, batch),
                 skip_approval=not self.enforce_approvals and not capability.requires_approval,
+                mesh_prompt_skip=not self.enforce_approvals,
                 persist_request=False, execution_token=token, capability=capability, floor=floor, check=check,
             )
             if outcome.result is not None:
@@ -1127,6 +1116,8 @@ class ToolRegistry(_RegistryPolicyMixin, _CallPreparationMixin, _LiveConfigRegis
             hook_error = await self._approval_gate.run_hook(call, dict(arguments), abort_signal)
             if hook_error is not None:
                 return _legacy_result(hook_error)
+            if denied := await self._approval_gate.check_inline_span(call, resolved):
+                return _legacy_result(denied)
             if not still_authorized():
                 return _error_result("tool execution denied: bash authorization changed", kind="denied")
             lifecycle("execution_start", call)
@@ -1255,7 +1246,7 @@ class ToolRegistry(_RegistryPolicyMixin, _CallPreparationMixin, _LiveConfigRegis
                 ),
                 persist_request=_persist_approval,
                 capability=capability,
-                span=_span, floor=floor, check=check,
+                span=_span, floor=floor, check=check, mesh_prompt_skip=not self.enforce_approvals,
             )
             gate_result = gate_outcome.result
             execution_signal = gate_outcome.signal

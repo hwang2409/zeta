@@ -472,7 +472,7 @@ async def test_inbox_send_is_the_user_send_and_idempotent(
         assert rows[message_id]["from"] == {"project": alpha, "session": session_id}
         assert rows[message_id]["origin"] == "user" and rows[message_id]["body"] == "hello"
         # Same trust as `/inbox send` from the TUI: a user-origin message is an assignment.
-        assert rows[message_id]["authority"] == "trusted_assignment"
+        assert rows[message_id]["authority"] == "information"
 
         params = {"project_id": beta, "mutation": {**message, "delivery_id": "lost-response"}}
         with monkeypatch.context() as patch:

@@ -102,8 +102,7 @@ class AttentionReplyHook:
             reason = "the item id is stored by several sessions: " + ", ".join(
                 match.session_id[:8] for match in matches
             )
-            status = "refused" if candidate.is_user else "ignored"
-            return MessageReplyOutcome(status, reason=reason), own
+            return MessageReplyOutcome("refused", reason=reason), own
         match = matches[0]
         if match.record is not None:
             if not match.owns:
@@ -145,13 +144,13 @@ def _notice_text(candidate: ReplyCandidate, outcome: MessageReplyOutcome, projec
     message = f"(message {candidate.message_id[:8]})"
     sender = f"session {candidate.from_session[:8]}"
     if outcome.status == "applied":
-        return f"closed {item} by user reply from {sender} {message}"
+        return f"closed {item} by verified reply from {sender} {message}"
     if outcome.status == "unverified":
         origin = reply_origin(candidate.via, candidate.from_project, candidate.from_session, project_id)
         return f"unverified reply to {item} from {origin} {message}; item stays open"
     if outcome.status == "already-resolved":
-        return f"user reply to {item} from {sender} {message} arrived after it was resolved; not applied"
-    return f"user reply to {item} from {sender} {message} was not applied: {outcome.reason}; item stays open"
+        return f"reply to {item} from {sender} {message} arrived after it was resolved; not applied"
+    return f"reply to {item} from {sender} {message} was not applied: {outcome.reason}; item stays open"
 
 
 __all__ = ["AttentionReplyHook", "ReplyNotice"]

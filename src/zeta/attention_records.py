@@ -9,11 +9,12 @@ import stat
 import uuid
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 
+from .authority import wire as w
 from .storage_format import (
     FEATURE_EPOCHS,
     StorageFeature,
@@ -107,12 +108,37 @@ def _nonempty_texts(value: dict[str, Any], names: tuple[str, ...]) -> None:
 
 
 @dataclass(frozen=True, slots=True)
+class VerifiedResolution:
+    mesh_receipt_id: str
+    mesh_principal: str
+    mesh_authority: str
+    mesh_issuer_key_id: str
+    mesh_policy_revision: int
+
+    @classmethod
+    def from_dict(cls, value: dict[str, Any]) -> VerifiedResolution | None:
+        required = frozenset(cls.__dataclass_fields__)
+        present = value.keys() & required
+        if not present:
+            return None
+        w.require(present == required)
+        w.require((value["mesh_principal"], value["mesh_authority"]) in (
+            ("front_door", "operator_originated"), ("operator", "operator"),
+        ))
+        w.digest(value["mesh_receipt_id"])
+        w.digest(value["mesh_issuer_key_id"])
+        w.integer(value["mesh_policy_revision"], 1)
+        return cls(**{key: value[key] for key in required})
+
+
+@dataclass(frozen=True, slots=True)
 class ResolvedBy:
-    """The user inbox message that closed an item."""
+    """The exact message that closed an item, with optional mesh proof."""
 
     message_id: str
     from_project: str
     from_session: str
+    mesh: VerifiedResolution | None = None
 
     @classmethod
     def from_dict(cls, value: object) -> ResolvedBy:
@@ -122,10 +148,12 @@ class ResolvedBy:
         _nonempty_texts(value, ("from_project", "from_session"))
         if not _is_hex_id(value.get("message_id")):
             raise ValueError("invalid resolved_by message id")
-        return cls(value["message_id"], value["from_project"], value["from_session"])
+        return cls(value["message_id"], value["from_project"], value["from_session"],
+                   VerifiedResolution.from_dict(value))
 
-    def to_dict(self) -> dict[str, str]:
+    def to_dict(self) -> dict[str, Any]:
         return {
+            **(asdict(self.mesh) if self.mesh is not None else {}),
             "message_id": self.message_id,
             "from_project": self.from_project,
             "from_session": self.from_session,
@@ -412,6 +440,9 @@ class AttentionStore:
         return self._broken(path, reason, raw)
 
     def _check_epoch(self, record: AttentionRecord) -> None:
+        if (record.resolved_by is not None and record.resolved_by.mesh is not None
+                and not feature_enabled(self.writer_epoch, StorageFeature.VERIFIED_ATTENTION_REPLY)):
+            raise ValueError("verified attention reply needs a newer storage epoch")
         # Only a writer at the feature epoch stores these keys, so a home below
         # it never holds them; readers need no epoch.
         if record.has_message_reply_keys and not feature_enabled(

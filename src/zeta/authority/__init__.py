@@ -5,6 +5,7 @@ from .policy import (
            AdmissionFacts,
            AuthorityPolicy,
            AuthorityProjection,
+           AuthorityRequest,
            AuthorityTarget,
            TrustedRootPins,
 )
@@ -17,6 +18,7 @@ __all__ = [
            "AuthorityPolicy",
            "AuthorityProjection",
            "AuthorityRefusal",
+           "AuthorityRequest",
            "AuthorityTarget",
            "TrustedRootPins",
 ]

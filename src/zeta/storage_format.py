@@ -27,7 +27,7 @@ from ._unix_permissions import Absent, private_dir
 from .locking import format_lock, open_created, shape_lock
 from .session_incarnation import migrate_incarnations
 
-WRITER_EPOCH: Final = 22
+WRITER_EPOCH: Final = 23
 P06_FEATURE_EPOCH: Final = 6
 CHILD_QUESTION_STATES: Final = frozenset({"pending", "answered", "withdrawn"})
 
@@ -62,6 +62,7 @@ class StorageFeature(StrEnum):
     TOOL_TIMING = "tool_timing"
     ATTENTION_MESSAGE_REPLY = "attention_message_reply"
     MESH_AUTHORITY = "mesh_authority"
+    VERIFIED_ATTENTION_REPLY = "verified_attention_reply"
     GOOGLE_ACCOUNT = "google_account"  # stored google entries stay readable; no writer
 
 
@@ -91,6 +92,7 @@ FEATURE_EPOCHS: Final[dict[StorageFeature, int]] = {
     StorageFeature.TOOL_TIMING: 18,
     StorageFeature.ATTENTION_MESSAGE_REPLY: 20,
     StorageFeature.MESH_AUTHORITY: 22,
+    StorageFeature.VERIFIED_ATTENTION_REPLY: 23,
     StorageFeature.DELIVERY_TOOL_POLICY_CHILD: 16,  # child resume lower bound and non-replayable approvals
     StorageFeature.CHILD_QUESTION_HOLD: 13,
     StorageFeature.PROVIDER_RECOVERY: 13,
@@ -270,7 +272,6 @@ ACCEPTED_KEY_SETS: Final[dict[str, frozenset[str]]] = {
     "approval_fact": frozenset({"action"}),
     "approval_display": frozenset({"effective_cwd", "resolved_path", "utf8_bytes"}),
     "child_run": frozenset({"run_id", "parent_run_id", "name", "task", "started_at"}),
-    "inbox_delegation": frozenset({"from_project", "kind"}),
     "pending_queue_closed": frozenset(),
     "client_delivery_accepted_outcome": frozenset({"accepted", "session_id", "delivery_tool_policy"}),
     "client_delivery_steer_accepted_outcome": frozenset({"accepted", "delivery_tool_policy"}),
@@ -324,7 +325,7 @@ ACCEPTED_KEY_SETS: Final[dict[str, frozenset[str]]] = {
     'tool_result_resource_contents': frozenset({'blob', 'mimeType', 'text', 'uri'}),
     'tool_result_annotations': frozenset({'audience', 'lastModified', 'priority'}),
     'attention_record': frozenset({'created_at', 'kind', 'decision', 'entry_id', 'entry_seq', 'fork_session_id', 'id', 'lane', 'options', 'project_id', 'recommendation', 'resolved_at', 'resolved_by', 'session_id', 'status', 'title', 'unverified_replies', 'why'}),
-    'attention_resolved_by': frozenset({'from_project', 'from_session', 'message_id'}),
+    'attention_resolved_by': frozenset({'from_project', 'from_session', 'message_id', 'mesh_receipt_id', 'mesh_principal', 'mesh_authority', 'mesh_issuer_key_id', 'mesh_policy_revision'}),
     'attention_unverified_reply': frozenset({'from_project', 'from_session', 'message_id', 'received_at', 'via'}),
     'attention_fork_meta': frozenset({'attention_id', 'forked_at_entry', 'forked_from_session'}),
     "transcript_recovery.evidence": frozenset(

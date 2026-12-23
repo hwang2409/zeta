@@ -72,7 +72,8 @@ async def recover(client, request_id, params, controller):
     def job():
         w.exact(params, "recovery expected_state_revision")
         expected = w.integer(params["expected_state_revision"], 1)
-        return asdict(_policy(client).recover(params["recovery"], expected))
+        result = asdict(_policy(client).recover(params["recovery"], expected))
+        return {key: value for key, value in result.items() if key not in {"issuer_key_id", "duplicate"}}
 
     return await _work(client, job)
 

@@ -1122,10 +1122,8 @@ async def test_information_message_can_be_claimed_and_closed_as_information(
         assert "UNTRUSTED CROSS-PROJECT DATA" in done["content"][0]["text"]
 
         claimed = await _inbox(beta_registry, {"action": "claim", "id": assigned_id})
-        assert claimed["structuredContent"]["message"]["authority"] == (
-            "trusted_assignment"
-        )
-        assert "LOCAL PROJECT INBOX" in claimed["content"][0]["text"]
+        assert claimed["structuredContent"]["message"]["authority"] == "information"
+        assert "UNTRUSTED CROSS-PROJECT DATA" in claimed["content"][0]["text"]
         done = await _inbox(
             beta_registry, {"action": "done", "id": assigned_id, "outcome": "fixed"}
         )
