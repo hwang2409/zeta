@@ -719,6 +719,8 @@ class SlashSession(Protocol):
 
     async def slash_resident_budget(self, args: str) -> str: ...
 
+    async def slash_resident_health(self, args: str) -> str: ...
+
     def slash_theme(self, args: str) -> str: ...
 
     async def slash_exec_macro(self, command: CustomCommand, args: str) -> str: ...
@@ -1354,6 +1356,12 @@ def _register_builtins(
         "resident-budget", _delegate("slash_resident_budget"),
         "show or enable the resident assignment budget: /resident-budget [enable]",
         serve=ServeSlash(mutates=_has_args, runs_while_busy=_no_args, required_feature="resident_health_v1"),
+        reason=native,
+    ))
+    registry.register(safe(
+        "resident-health", _delegate("slash_resident_health"),
+        "inspect resident session health: /resident-health <full-session-id>",
+        serve=ServeSlash(mutates=never, runs_while_busy=always, required_feature="resident_health_v1"),
         reason=native,
     ))
     registry.register(

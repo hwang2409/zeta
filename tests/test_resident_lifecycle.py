@@ -232,12 +232,18 @@ def test_cli_exact_syntax_and_rejects_disallowed_root_flags(
     assert parsed.session == "a" * 32
     assert parsed.project == "p_" + "b" * 32
 
+    parsed_health = parser.parse_args(["resident", "health", "--session", "a" * 32])
+    assert parsed_health.command == "resident"
+    assert parsed_health.resident_action == "health"
+    assert parsed_health.session == "a" * 32
+
     for bad_argv in (
         ["resident"],
         ["resident", "run"],
         ["resident", "run", "--session", "a" * 32],
         ["resident", "run", "--project", "p_" + "b" * 32],
-        ["resident", "health", "--session", "a" * 32],
+        ["resident", "health"],
+        ["resident", "unknown"],
     ):
         with pytest.raises(SystemExit) as exc:
             parser.parse_args(bad_argv)

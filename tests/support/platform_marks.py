@@ -102,6 +102,7 @@ _MODULES = {
     "zeta.voice.audio": PROCESSES,
     "zeta.subscription_proxy.codex_command": SIGNALS,
     "zeta.subscription_proxy.runtime": SIGNALS,
+    "zeta.resident.health": FILESYSTEM,
     "zeta.resident.runtime": SIGNALS,
     "zeta.core.login_flow": SOCKETS,
     "zeta.remote.descriptor": SOCKETS,

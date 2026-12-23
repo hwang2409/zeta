@@ -119,6 +119,7 @@ _EXPECTED_OWNERSHIP = {
         telemetry_session_detail
         agent_run_catalog_v1:agent_run_catalog home_settings_v1:home_settings_get
         mcp_management_v1:mcp_auth_status process_status_v1:process_status
+        resident_health_v1:resident_health
         telemetry_content_v1:telemetry_operation_evidence telemetry_content_v1:telemetry_content
     """,
 }
@@ -265,6 +266,10 @@ _OWNER_FAILURE_CASES = {
     ),
     "account_list": ("zeta.accounts.AccountStore.catalog_snapshot", {}),
     "process_status": ("zeta.server.handlers.resources.process_status.read_process_status", {}),
+    "resident_health": (
+        "zeta.server.handlers.resources.resident_health.read_resident_health",
+        {"session_id": "0" * 32},
+    ),
     "telemetry_operation_evidence": (
         "zeta.server.session_visibility.require_session_visible",
         {"session_id": "0" * 32, "operation_id": "1" * 32},
@@ -591,6 +596,7 @@ def test_builtin_busy_policy_is_explicit_and_read_only() -> None:
         "project",
         "relay-authority",
         "resident-budget",
+        "resident-health",
         "retention",
         "status",
         "vim",
@@ -605,6 +611,8 @@ def test_builtin_busy_policy_is_explicit_and_read_only() -> None:
     assert not registry.command_for("relay-authority").serve.can_run_while_busy("off")
     assert registry.command_for("resident-budget").serve.can_run_while_busy("")
     assert not registry.command_for("resident-budget").serve.can_run_while_busy("enable")
+    assert registry.command_for("resident-health").serve.can_run_while_busy("")
+    assert registry.command_for("resident-health").serve.can_run_while_busy("0" * 32)
     assert not registry.command_for("plan").serve.can_run_while_busy("")
     assert not registry.command_for("plan").serve.can_run_while_busy("on")
     assert not registry.command_for("plan").serve.can_run_while_busy("write a plan")

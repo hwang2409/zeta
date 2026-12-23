@@ -57,6 +57,7 @@ from ...project_memory_commands import run_memory_command
 from ...project_registry import ProjectRegistryError
 from ...protocol.types import StreamEvent, StreamEventType
 from ...providers.factory import build_backend
+from ...resident.health import run_resident_health_slash
 from ...runtime.status import capture_slash_status
 from ...session_retention import (
     disarm_retention,
@@ -1114,6 +1115,10 @@ class SlashHandlerMixin(TelemetryPanelMixin):
         return await self.loop.slash_resident_budget(
             args, busy=lambda: self.active or bool(self.pending_approvals),
         )
+
+    async def slash_resident_health(self, args: str) -> str:
+        home = self._zeta_home or env_home()
+        return await asyncio.to_thread(run_resident_health_slash, home, args)
 
     def slash_theme(self, args: str) -> str:
         """Show, list, or switch the active TUI theme."""

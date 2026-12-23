@@ -138,6 +138,32 @@ _CHILD = {"child_instance_id": "c1", "child_session_path": "agents/1", "descript
             },
         },
     }),
+    # ZETA-560 slice 4: resident_health params and full zeta.resident_health_v1 result
+    ("/methods/resident_health/params", {"session_id": _HEX}),
+    ("/methods/resident_health/result", {
+        "schema": "zeta.resident_health_v1",
+        "session_id": _HEX,
+        "project_id": f"p_{_HEX}",
+        "process": {
+            "state": "ready", "pid": 1234, "started_at": "2026-12-23T00:00:00.000000Z",
+            "updated_at": "2026-12-23T00:00:15.000000Z", "exit_code": None,
+        },
+        "relay": {"state": "live", "address": f"node-a/p_{_HEX}/resident", "reason": None},
+        "inbox": {"state": "healthy", "reason": None, "turn": "idle"},
+        "provider": {"state": "unknown", "reason": None},
+        "memory": {"automatic": False},
+        "assignments": {
+            "window_id": "2026-12-23", "starts_at": "2026-12-23T00:00:00Z",
+            "ends_at": "2026-12-24T00:00:00Z", "limit": 200, "used": 0,
+            "remaining": 200, "reconciling": 0,
+        },
+        "tokens": {
+            "window_id": "2026-12-23", "starts_at": "2026-12-23T00:00:00Z",
+            "ends_at": "2026-12-24T00:00:00Z", "limit": 5_000_000, "used": 0,
+            "remaining": 5_000_000, "in_flight": 0, "state": "active",
+        },
+        "last_turn": {"started_at": None, "ended_at": None, "outcome": None, "error_code": None},
+    }),
     ("/methods/child_run_spawn/result", {
         "data": {
             "accepted": True, "run_id": "s1:1", "duplicate": False,
@@ -219,6 +245,26 @@ def test_telemetry_session_detail_schema_rejects_invalid_params(params: dict[str
     ("/errors/secret_detected/data", {"code": "secret_detected", "detail": "matched"}),
 ])
 def test_refuse_secrets_schema_rejects_invalid_params_and_open_error_data(
+    pointer: str, value: dict[str, object],
+) -> None:
+    from tests.support.serve_contract import check_schema
+
+    with pytest.raises(AssertionError):
+        check_schema(value, pointer)
+
+
+@pytest.mark.parametrize(("pointer", "value"), [
+    ("/methods/resident_health/params", {}),
+    ("/methods/resident_health/params", {"session_id": "short"}),
+    ("/methods/resident_health/params", {"session_id": "A" * 32}),
+    ("/methods/resident_health/params", {"session_id": _HEX, "extra": True}),
+    ("/methods/resident_health/result", {
+        "schema": "zeta.resident_health_v1",
+        "session_id": _HEX,
+        "project_id": f"p_{_HEX}",
+    }),
+])
+def test_resident_health_schema_rejects_invalid_params_and_redacted_results(
     pointer: str, value: dict[str, object],
 ) -> None:
     from tests.support.serve_contract import check_schema
