@@ -33,8 +33,6 @@ from ..session_files import (
 )
 from ..thread_call import run_must_complete_thread_call
 from ._resident import (
-    _MAX_RESIDENT_RECONCILIATION,
-    _MAX_RESIDENT_RECORD_BYTES,
     RESIDENT_ASSIGNMENT_LIMIT,
     RESIDENT_TOKEN_LIMIT,
     AssignmentAdmissionStatus,
@@ -48,7 +46,7 @@ from ._resident import (
     apply_mark_relay_accepted,
     apply_mark_started,
     apply_stage_terminal_reply,
-    canonical_record_bytes,
+    project_publication_bytes,
     validate_assignment_ids,
     validate_reconciliation_list,
 )
@@ -634,10 +632,6 @@ def _window_event_id(root: str, window: str, transition: str, detail: dict) -> s
 
 _V2_KEYS = ACCEPTED_KEY_SETS["zeta.session_tree_budget_windows_v1"] - {"resident_reconciliation"}
 _V3_KEYS = ACCEPTED_KEY_SETS["zeta.session_tree_budget_windows_v1"]
-_RENEWAL_BUCKET_BYTES = len(
-    ',"9999-12-30":{"updated_at":"9999-12-30T23:59:59.999999Z",'
-    '"used":{"provider_turns":0,"requests":0,"tokens":0}}'
-)
 
 
 @dataclass(slots=True)
@@ -841,7 +835,9 @@ class _WindowLedger:
             raw = self.encode()
             return raw, len(raw)
         raw = _raw_ledger_bytes(self._payload(), canonical=True)
-        return raw, self._project_v3_publication(raw, extra_reconciliation)
+        return raw, project_publication_bytes(
+            self, raw, extra_reconciliation, max_attempt_tokens=_MAX_ATTEMPT_TOKENS, invalid=_invalid,
+        )
 
     def can_publish(self, *, extra_reconciliation: int) -> bool:
         try:
@@ -849,82 +845,6 @@ class _WindowLedger:
         except BudgetError:
             return False
         return len(raw) <= _MAX_BYTES and projected <= _MAX_BYTES
-
-    def _project_v3_publication(self, raw: bytes, extra_reconciliation: int) -> int:
-        """Own all v3 capacity reservations for a candidate canonical publication."""
-        existing = len(self.reconciliation)
-        active = existing + extra_reconciliation
-        if active > _MAX_RESIDENT_RECONCILIATION:
-            raise _invalid()
-        projected = len(raw)
-        for row in self.reconciliation:
-            encoded_len = len(canonical_record_bytes(row))
-            if encoded_len > _MAX_RESIDENT_RECORD_BYTES:
-                raise _invalid()
-            projected += _MAX_RESIDENT_RECORD_BYTES - encoded_len
-        projected += extra_reconciliation * _MAX_RESIDENT_RECORD_BYTES
-        projected += max(0, active - 1) - max(0, existing - 1)
-
-        # An outbox renewal is already counted in raw. It cannot pay for the next
-        # bucket/event pair, even when it describes the current UTC window.
-        # A backlog that cannot fit both the next event and a fresh reservation
-        # fails closed at publication; no unacknowledged event is discarded.
-        renewals = len(self.markers) + bool(active)
-        if renewals:
-            projected += renewals * self._worst_case_renewal_bytes()
-        return projected + self._settlement_headroom_bytes()
-
-    def _worst_case_renewal_bytes(self) -> int:
-        """Return the exact worst-case byte growth of one UTC-day rollover bucket and renewal event."""
-        renewal_snap = self._snapshot(
-            "9999-12-30", dict.fromkeys(_METRICS, 0), 0, "9999-12-30T23:59:59.999999Z",
-        )
-        renewal_event = self._event_payload(
-            "renewal", renewal_snap, previous_window_id="0001-01-01", skipped_windows=date.max.toordinal(),
-        )
-        return _RENEWAL_BUCKET_BYTES + len(canonical_record_bytes(renewal_event)) + 1
-
-    def _settlement_headroom_bytes(self) -> int:
-        headroom = 0
-        by_window: dict[str, list[dict[str, str]]] = {}
-        for marker in self.markers:
-            by_window.setdefault(marker["window_id"], []).append(marker)
-        for window_id, window_markers in by_window.items():
-            bucket = self.windows[window_id]
-            count = len(window_markers)
-            max_tokens = bucket.used["tokens"] + count * _MAX_ATTEMPT_TOKENS
-            headroom += len(str(max_tokens)) - len(str(bucket.used["tokens"]))
-            worst_marker = max(
-                window_markers,
-                key=lambda item: len(item["source_session_id"]) + len(item["source_kind"]),
-            )
-            source = BudgetSource(worst_marker["source_session_id"], worst_marker["source_kind"])
-            detail = {"metric": "tokens", "source_session_id": source.session_id, "source_kind": source.kind}
-            exhausted_snap = self._snapshot(
-                window_id, {**bucket.used, "tokens": max_tokens}, count, "9999-12-30T23:59:59.999999Z",
-            )
-            for threshold in self.policy.warning_percents:
-                if bucket.used["tokens"] * 100 < self.limits["tokens"] * threshold:
-                    warn_tokens = (self.limits["tokens"] * threshold + 99) // 100
-                    warn_snap = self._snapshot(
-                        window_id,
-                        {**bucket.used, "tokens": max(bucket.used["tokens"], warn_tokens)},
-                        count,
-                        "9999-12-30T23:59:59.999999Z",
-                    )
-                    warn_size = max(
-                        len(canonical_record_bytes(self._event_payload(
-                            "warning", snap, threshold_percent=threshold, **detail
-                        )))
-                        for snap in (warn_snap, exhausted_snap)
-                    )
-                    headroom += warn_size + 1
-            if bucket.used["tokens"] < self.limits["tokens"]:
-                exhausted_size = len(canonical_record_bytes(
-                    self._event_payload("exhausted", exhausted_snap, **detail)
-                ))
-                headroom += exhausted_size + 1
-        return headroom
 
     def advance(self, now: datetime) -> None:
         self._observed_at = _stamp(now)

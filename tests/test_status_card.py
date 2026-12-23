@@ -788,7 +788,7 @@ async def test_resident_budget_command_reaches_viewed_tui_status_card_and_bar(tm
                 assert "reconciling: 1" not in rendered
             app.close_status_card()
 
-        # In child view, /resident-budget never exposes parent assignment state and refuses enable.
+        # test-contract: seam select the child view for /resident-budget without changing the live root loop.
         monkeypatch.setattr(app, "_viewed_session_path", lambda: child_dir)
         monkeypatch.setattr(
             app._agent_navigation, "child_metadata",

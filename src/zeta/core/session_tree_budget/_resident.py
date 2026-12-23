@@ -1,16 +1,19 @@
-"""Version-3 resident assignment budget value types, validation, and reply rendering."""
+"""Version-3 resident assignment budget value types, validation, reply rendering, and capacity projection."""
 
 from __future__ import annotations
 
 import hashlib
 import json
 import re
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass
 from datetime import date, timedelta
-from typing import Any, Literal, get_args
+from typing import TYPE_CHECKING, Any, Literal, get_args
 
 from ...relay.message import address_project
+
+if TYPE_CHECKING:
+    from . import _WindowLedger
 
 RESIDENT_ASSIGNMENT_LIMIT = 200
 RESIDENT_TOKEN_LIMIT = 5_000_000
@@ -422,6 +425,91 @@ def format_budget_status_lines(budget: Any, *, parent_status: bool = False) -> t
         lines.extend(format_resident_assignment_status(assignments, header=False).splitlines())
     return tuple(lines)
 
+
+_RENEWAL_BUCKET_BYTES = len(
+    ',"9999-12-30":{"updated_at":"9999-12-30T23:59:59.999999Z",'
+    '"used":{"provider_turns":0,"requests":0,"tokens":0}}'
+)
+
+
+def project_publication_bytes(
+    ledger: _WindowLedger, raw: bytes, extra_reconciliation: int, *,
+    max_attempt_tokens: int, invalid: Callable[[], Exception],
+) -> int:
+    """Own all v3 capacity reservations for a candidate canonical publication."""
+    existing = len(ledger.reconciliation)
+    active = existing + extra_reconciliation
+    if active > _MAX_RESIDENT_RECONCILIATION:
+        raise invalid()
+    projected = len(raw)
+    for row in ledger.reconciliation:
+        encoded_len = len(canonical_record_bytes(row))
+        if encoded_len > _MAX_RESIDENT_RECORD_BYTES:
+            raise invalid()
+        projected += _MAX_RESIDENT_RECORD_BYTES - encoded_len
+    projected += extra_reconciliation * _MAX_RESIDENT_RECORD_BYTES
+    projected += max(0, active - 1) - max(0, existing - 1)
+
+    # An outbox renewal is already counted in raw. It cannot pay for the next
+    # bucket/event pair, even when it describes the current UTC window.
+    # A backlog that cannot fit both the next event and a fresh reservation
+    # fails closed at publication; no unacknowledged event is discarded.
+    renewals = len(ledger.markers) + bool(active)
+    if renewals:
+        projected += renewals * _worst_case_renewal_bytes(ledger)
+    return projected + _settlement_headroom_bytes(ledger, max_attempt_tokens)
+
+def _worst_case_renewal_bytes(ledger: _WindowLedger) -> int:
+    """Return the exact worst-case byte growth of one UTC-day rollover bucket and renewal event."""
+    renewal_snap = ledger._snapshot(
+        "9999-12-30", dict.fromkeys(ledger.limits, 0), 0, "9999-12-30T23:59:59.999999Z",
+    )
+    renewal_event = ledger._event_payload(
+        "renewal", renewal_snap, previous_window_id="0001-01-01", skipped_windows=date.max.toordinal(),
+    )
+    return _RENEWAL_BUCKET_BYTES + len(canonical_record_bytes(renewal_event)) + 1
+
+def _settlement_headroom_bytes(ledger: _WindowLedger, max_attempt_tokens: int) -> int:
+    headroom = 0
+    by_window: dict[str, list[dict[str, str]]] = {}
+    for marker in ledger.markers:
+        by_window.setdefault(marker["window_id"], []).append(marker)
+    for window_id, window_markers in by_window.items():
+        bucket = ledger.windows[window_id]
+        count = len(window_markers)
+        max_tokens = bucket.used["tokens"] + count * max_attempt_tokens
+        headroom += len(str(max_tokens)) - len(str(bucket.used["tokens"]))
+        worst_marker = max(
+            window_markers,
+            key=lambda item: len(item["source_session_id"]) + len(item["source_kind"]),
+        )
+        detail = {"metric": "tokens", "source_session_id": worst_marker["source_session_id"],
+                  "source_kind": worst_marker["source_kind"]}
+        exhausted_snap = ledger._snapshot(
+            window_id, {**bucket.used, "tokens": max_tokens}, count, "9999-12-30T23:59:59.999999Z",
+        )
+        for threshold in ledger.policy.warning_percents:
+            if bucket.used["tokens"] * 100 < ledger.limits["tokens"] * threshold:
+                warn_tokens = (ledger.limits["tokens"] * threshold + 99) // 100
+                warn_snap = ledger._snapshot(
+                    window_id,
+                    {**bucket.used, "tokens": max(bucket.used["tokens"], warn_tokens)},
+                    count,
+                    "9999-12-30T23:59:59.999999Z",
+                )
+                warn_size = max(
+                    len(canonical_record_bytes(ledger._event_payload(
+                        "warning", snap, threshold_percent=threshold, **detail
+                    )))
+                    for snap in (warn_snap, exhausted_snap)
+                )
+                headroom += warn_size + 1
+        if bucket.used["tokens"] < ledger.limits["tokens"]:
+            exhausted_size = len(canonical_record_bytes(
+                ledger._event_payload("exhausted", exhausted_snap, **detail)
+            ))
+            headroom += exhausted_size + 1
+    return headroom
 
 def _require_v3(ledger: Any, error_factory: Any) -> None:
     if ledger is None or getattr(ledger, "version", None) != 3:
