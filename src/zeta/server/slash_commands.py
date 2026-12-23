@@ -12,7 +12,7 @@ import asyncio
 import inspect
 import json
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Protocol
 
 from ..accounts.store import rename_account_command
@@ -59,6 +59,7 @@ from .handlers.session import repair_stored_transcript
 from .model_selection import apply as apply_settings
 from .protocol import (
     ErrorDescriptor,
+    FeatureDescriptor,
     ProtocolError,
     SlashErrorCodeDescriptor,
     SlashResultKindDescriptor,
@@ -125,11 +126,13 @@ class ServerSlashSession:
         *,
         mesh_enabled: bool = False,
         authority_signer: AuthoritySigner | None = None,
+        include_relay_assignment_senders: bool = False,
     ) -> None:
         self._runtime = runtime
         self._mesh_enabled = mesh_enabled
         self._authority_signer = authority_signer
         self._approval_control = approval_control
+        self._include_relay_assignment_senders = include_relay_assignment_senders
         self.slash_lock = SlashLock() if slash_lock is None else slash_lock
 
     # --- runnable server-side ---
@@ -372,7 +375,7 @@ class ServerSlashSession:
             if self._approval_control is not None
             else ()
         )
-        return capture_slash_status(
+        snapshot = capture_slash_status(
             loop,
             session_id=opened.metadata.session_id,
             provider=opened.metadata.provider,
@@ -388,6 +391,10 @@ class ServerSlashSession:
                 else None
             ),
         )
+
+        if not self._include_relay_assignment_senders:
+            snapshot = replace(snapshot, base=replace(snapshot.base, relay_assignment_senders=()))
+        return snapshot
 
     def slash_status(self) -> SlashStatus:
         return build_slash_status(self.status_snapshot())
@@ -601,20 +608,26 @@ def build_registry(runtime: ServerRuntime, *, mesh_enabled: bool) -> SlashComman
     )
 
 
-async def registry_for_request(runtime: ServerRuntime, *, mesh_enabled: bool) -> SlashCommandRegistry:
+async def registry_for_request(
+    runtime: ServerRuntime, *, features: frozenset[str] = frozenset(),
+) -> SlashCommandRegistry:
     """Refresh live skills and build one registry for a serve request."""
 
     if runtime.loop is not None:
         await runtime.loop.refresh_live_config()
-    return await asyncio.to_thread(build_registry, runtime, mesh_enabled=mesh_enabled)
+    registry = await asyncio.to_thread(
+        build_registry, runtime, mesh_enabled=FeatureDescriptor.MESH_AUTHORITY_V1 in features,
+    )
+    registry.serve_features = features
+    return registry
 
 
 async def list_commands(
-    runtime: ServerRuntime, *, include_unavailable: bool = False, mesh_enabled: bool
+    runtime: ServerRuntime, *, include_unavailable: bool = False, features: frozenset[str] = frozenset()
 ) -> dict[str, object]:
     """Enumerate runnable commands, with an optional complete catalog."""
 
-    registry = await registry_for_request(runtime, mesh_enabled=mesh_enabled)
+    registry = await registry_for_request(runtime, features=features)
     repair_available = transcript_repair_available(runtime.manager)
     entries = [
         entry
@@ -679,7 +692,6 @@ async def run_command(
     slash_lock: SlashLock | None = None,
     busy: bool = False,
     registry: SlashCommandRegistry | None = None,
-    mesh_enabled: bool = False,
     authority_signer: AuthoritySigner | None = None,
 ) -> dict[str, object]:
     """Dispatch one slash invocation through the shared registry."""
@@ -693,7 +705,7 @@ async def run_command(
     name = parts[0]
     tail = parts[1] if len(parts) == 2 else ""
     if registry is None:
-        registry = await registry_for_request(runtime, mesh_enabled=mesh_enabled)
+        registry = await registry_for_request(runtime)
     command = registry.command_for(name)
     if command is not None and not registry.available(command):
         return {"kind": SlashResultKindDescriptor.CLIENT_ONLY, "name": name}
@@ -721,8 +733,12 @@ async def run_command(
         return _model_input_result(envelope, register_model_input)
     if name in {entry[0] for entry in registry.mcp_prompt_entries}:
         return {"kind": SlashResultKindDescriptor.CLIENT_ONLY, "name": name}
-    session = ServerSlashSession(runtime, approval_control, slash_lock=slash_lock,
-                                 mesh_enabled=mesh_enabled, authority_signer=authority_signer)
+    session = ServerSlashSession(
+        runtime, approval_control, slash_lock=slash_lock,
+        mesh_enabled=FeatureDescriptor.MESH_AUTHORITY_V1 in registry.serve_features,
+        authority_signer=authority_signer,
+        include_relay_assignment_senders=FeatureDescriptor.RELAY_ASSIGNMENT_SENDERS_V1 in registry.serve_features,
+    )
     result = await registry.dispatch_async(session, text)
     if result is None:
         return {"kind": SlashResultKindDescriptor.UNKNOWN, "name": name}

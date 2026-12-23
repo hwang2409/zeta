@@ -62,7 +62,10 @@ from zeta.agent.background_lifecycle import (
     recover_agent_children,
 )
 from zeta.agent.background_owner import BackgroundAgentOwner, CancellationRequest
-from zeta.agent.child_context import _compose_child_system_prompt
+from zeta.agent.child_context import (
+    _child_base_system_prompt,
+    _compose_child_system_prompt,
+)
 from zeta.agent.child_run_owner import ChildRunTransitionOwner
 from zeta.agent.conversation_channel import ConversationChannel, child_stalled_prefix
 from zeta.agent.finish_gate import (
@@ -76,7 +79,6 @@ from zeta.agent.presets import (
     GENERAL_PRESET,
     AgentPreset,
 )
-from zeta.agent.runner import _child_base_system_prompt
 from zeta.config.settings import SettingsError, load_settings
 from zeta.core.abort import AbortGenerationRegistry
 from zeta.core.approval import ApprovalDecision, ApprovalPolicy
@@ -9966,14 +9968,16 @@ async def test_child_setup_cancellation_closes_registry_cwd_descriptor(
     )
     entered = threading.Event()
     release = threading.Event()
-    original_prompt = agent_runner_module._child_base_system_prompt
+    original_prompt = _child_base_system_prompt
 
     def block_prompt(*args: object, **kwargs: object) -> str | Message:
         entered.set()
         release.wait(5)
         return original_prompt(*args, **kwargs)
 
-    monkeypatch.setattr(agent_runner_module, "_child_base_system_prompt", block_prompt)
+    # test-contract: seam pause construction while it owns the cloned registry.
+    monkeypatch.setattr(agent_runner_module._child_context, "_child_base_system_prompt", block_prompt)
+    # test-contract: seam retain the child registry to inspect its closed cwd fd.
     original_clone = registry.clone_for_session
     clone_fds: list[int] = []
     cwd_fds: list[int] = []
@@ -9994,7 +9998,7 @@ async def test_child_setup_cancellation_closes_registry_cwd_descriptor(
     task.cancel()
     release.set()
     with pytest.raises(asyncio.CancelledError):
-        await task
+        await await_or_fail(task, what="child setup cancellation")
     assert clone_fds
     with pytest.raises(OSError):
         os.fstat(cwd_fds[0])
@@ -24965,3 +24969,330 @@ async def test_child_update_digest_follows_user_boundaries(tmp_path: Path, monke
             assert not store.delivery_fold.active_notifications
         finally:
             await loop.close()
+
+
+_VISIBLE_RESPONSE_META = {"io.github.hwang2409.zeta/visible_response": True}
+_MEMORY_EXCLUDE_META = {"io.github.hwang2409.zeta/memory": "exclude"}
+
+
+def _mcp_structured_result(
+    text: str,
+    *,
+    visible: bool = False,
+    memory_exclude: bool = False,
+    is_error: bool = False,
+    is_canceled: bool = False,
+) -> dict[str, object]:
+    meta: dict[str, object] = {}
+    if memory_exclude:
+        meta.update(_MEMORY_EXCLUDE_META)
+    if visible:
+        meta.update(_VISIBLE_RESPONSE_META)
+    block: dict[str, object] = {
+        "type": "text",
+        "text": text,
+        "truncated": False,
+        "full_size": len(text.encode("utf-8")),
+    }
+    if meta:
+        block["_meta"] = meta
+    result: dict[str, object] = {
+        "content": [block],
+        "isError": is_error,
+        "structuredContent": {"text": text},
+    }
+    if is_canceled:
+        result["isCanceled"] = True
+    return result
+
+
+@pytest.mark.asyncio
+async def test_visible_response_marker_suppresses_empty_turn_nudge_and_preserves_content(
+    tmp_path: Path,
+) -> None:
+    backend = FakeBackend(
+        [
+            ScriptedTurn(tool_calls=[ToolCall("deliver-1", "chat__send", {"body": "hi"})]),
+            ScriptedTurn([ThinkingContent("already delivered", "sig-1")], stop_reason="end_turn"),
+            ScriptedTurn([ThinkingContent("empty next turn", "sig-2")], stop_reason="end_turn"),
+            ScriptedTurn([TextContent("recovered next turn")], stop_reason="end_turn"),
+        ]
+    )
+    store = ConversationStore(tmp_path)
+    registry = ToolRegistry(tmp_path, skill_catalog=SkillCatalog.empty())
+    registry.register(
+        "chat__send",
+        lambda *_args, **_kwargs: _mcp_structured_result(
+            "delivered receipt body", visible=True, memory_exclude=True
+        ),
+        description="deliver reply",
+        requires_approval=False,
+    )
+    loop = AgentLoop(
+        backend, store, registry=registry, max_turns=None, skill_catalog=SkillCatalog.empty()
+    )
+    try:
+        events = await _collect(loop.run_turn("reply to user", origin=MessageOrigin.USER))
+        # Exactly 2 provider calls: initial tool call + final thinking-only completion; no nudge call.
+        assert len(backend.calls) == 2
+        assert not any(
+            m.metadata.get("zeta_event") == "empty_turn_nudge" for m in branch_messages(store)
+        )
+        assert not any(
+            event.type is StreamEventType.ERROR
+            and event.error is not None
+            and event.error.code == "empty_turn"
+            for event in events
+        )
+        transcript = branch_messages(store)
+        assert [m.role for m in transcript] == [
+            MessageRole.USER, MessageRole.ASSISTANT, MessageRole.TOOL_RESULT, MessageRole.ASSISTANT,
+        ]
+        assert transcript[-1].content == [ThinkingContent("already delivered", "sig-1")]
+        # Live TOOL_EXECUTION_END carries the transient visible_response flag.
+        tool_end_event = next(e for e in events if e.type is StreamEventType.TOOL_EXECUTION_END)
+        assert tool_end_event.tool_result is not None
+        assert tool_end_event.tool_result.visible_response is True
+        # Current-turn model content is unchanged and stripped of the visible marker.
+        second_call_messages = backend.calls[1][0]
+        tool_msg = next(m for m in second_call_messages if m.role is MessageRole.TOOL_RESULT)
+        assert tool_msg.tool_result is not None
+        assert "delivered receipt body" in tool_msg.tool_result.content
+        assert tool_msg.tool_result.structured_content == {"text": "delivered receipt body"}
+        assert tool_msg.tool_result.content_blocks is not None
+        assert tool_msg.tool_result.content_blocks[0]["_meta"] == _MEMORY_EXCLUDE_META
+        # Stored transcript never persists visible_response or the visible marker.
+        stored_tool_entry = next(
+            store.entry(ref)
+            for ref in store.branch_refs()
+            if store.entry(ref).type == "message"
+            and store.entry(ref).data["message"]["role"] == "tool_result"
+        )
+        encoded_row = json.dumps(stored_tool_entry.data)
+        assert "visible_response" not in encoded_row
+        assert "io.github.hwang2409.zeta/visible_response" not in encoded_row
+        assert "io.github.hwang2409.zeta/memory" in encoded_row
+
+        # A subsequent user turn starts clear and still nudges on a thinking-only reply.
+        await _collect(loop.run_turn("follow up", origin=MessageOrigin.USER))
+        nudges = [
+            m
+            for m in branch_messages(store)
+            if m.metadata.get("zeta_event") == "empty_turn_nudge"
+        ]
+        assert len(nudges) == 1
+    finally:
+        await loop.close()
+        store.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("scenario", "tool_sequence", "expect_nudge"),
+    [
+        ("unmarked_success", [("plain", False, False, False)], True),
+        ("marked_error", [("err", True, True, False)], True),
+        ("marked_canceled", [("cancel", True, True, True)], True),
+        (
+            "failure_after_marked_success",
+            [("deliver", True, False, False), ("fail", False, True, False)],
+            False,
+        ),
+        (
+            "cancel_after_marked_success",
+            [("deliver", True, False, False), ("cancel", False, True, True)],
+            False,
+        ),
+        (
+            "unmarked_success_supersedes_marked_success",
+            [("deliver", True, False, False), ("plain", False, False, False)],
+            True,
+        ),
+        (
+            "marked_success_supersedes_unmarked_success",
+            [("plain", False, False, False), ("deliver", True, False, False)],
+            False,
+        ),
+    ],
+)
+async def test_visible_response_last_successful_result_selection_rules(
+    tmp_path: Path,
+    scenario: str,
+    tool_sequence: list[tuple[str, bool, bool, bool]],
+    expect_nudge: bool,
+) -> None:
+    turns = [
+        ScriptedTurn(tool_calls=[ToolCall(f"call-{idx}", name, {})])
+        for idx, (name, *_rest) in enumerate(tool_sequence)
+    ]
+    turns.append(ScriptedTurn([ThinkingContent("done thinking", "sig-1")], stop_reason="end_turn"))
+    if expect_nudge:
+        turns.append(ScriptedTurn([TextContent("nudge reply")], stop_reason="end_turn"))
+    backend = FakeBackend(turns)
+    store = ConversationStore(tmp_path / scenario)
+    registry = ToolRegistry(tmp_path / scenario, skill_catalog=SkillCatalog.empty())
+    for name, visible, is_error, is_canceled in tool_sequence:
+        registry.register(
+            name,
+            lambda *_args, _v=visible, _e=is_error, _c=is_canceled, _n=name: _mcp_structured_result(
+                f"out:{_n}", visible=_v, is_error=_e, is_canceled=_c
+            ),
+            description=name,
+            requires_approval=False,
+        )
+    loop = AgentLoop(
+        backend, store, registry=registry, max_turns=None, skill_catalog=SkillCatalog.empty()
+    )
+    try:
+        await _collect(loop.run_turn("go", origin=MessageOrigin.USER))
+        nudges = [
+            m
+            for m in branch_messages(store)
+            if m.metadata.get("zeta_event") == "empty_turn_nudge"
+        ]
+        if expect_nudge:
+            assert len(nudges) == 1
+            assert len(backend.calls) == len(tool_sequence) + 2
+        else:
+            assert len(nudges) == 0
+            assert len(backend.calls) == len(tool_sequence) + 1
+    finally:
+        await loop.close()
+        store.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("first_marked", "second_marked", "first_waits_for_second", "expect_nudge"),
+    [
+        # Call 0 (marked) finishes AFTER call 1 (unmarked) -> emitted [call1, call0] -> marked wins.
+        (True, False, True, False),
+        # Call 0 (unmarked) finishes AFTER call 1 (marked) -> emitted [call1, call0] -> unmarked wins.
+        (False, True, True, True),
+        # Same-wave completion -> tie-break by provider call index [call0, call1].
+        (True, False, False, True),
+        (False, True, False, False),
+    ],
+)
+async def test_visible_response_parallel_emitted_order(
+    tmp_path: Path,
+    first_marked: bool,
+    second_marked: bool,
+    first_waits_for_second: bool,
+    expect_nudge: bool,
+) -> None:
+    second_emitted = asyncio.Event()
+
+    async def tool_first(*_args: object, **_kwargs: object) -> dict[str, object]:
+        if first_waits_for_second:
+            await asyncio.wait_for(second_emitted.wait(), hang_guard(10))
+        return _mcp_structured_result("first", visible=first_marked)
+
+    async def tool_second(*_args: object, **_kwargs: object) -> dict[str, object]:
+        return _mcp_structured_result("second", visible=second_marked)
+
+    turns = [
+        ScriptedTurn(
+            tool_calls=[
+                ToolCall("par-0", "par_first", {}),
+                ToolCall("par-1", "par_second", {}),
+            ]
+        ),
+        ScriptedTurn([ThinkingContent("parallel done", "sig-p")], stop_reason="end_turn"),
+    ]
+    if expect_nudge:
+        turns.append(ScriptedTurn([TextContent("nudged")], stop_reason="end_turn"))
+    backend = FakeBackend(turns)
+    store = ConversationStore(tmp_path)
+    registry = ToolRegistry(tmp_path, skill_catalog=SkillCatalog.empty())
+    registry.register(
+        "par_first",
+        tool_first,
+        description="first parallel",
+        requires_approval=False,
+        parallel_safe=True,
+    )
+    registry.register(
+        "par_second",
+        tool_second,
+        description="second parallel",
+        requires_approval=False,
+        parallel_safe=True,
+    )
+    loop = AgentLoop(
+        backend, store, registry=registry, max_turns=None, skill_catalog=SkillCatalog.empty()
+    )
+    try:
+        emitted: list[str] = []
+        async for event in loop.run_turn("run parallel", origin=MessageOrigin.USER):
+            if event.type is StreamEventType.TOOL_EXECUTION_END:
+                assert event.tool_call is not None
+                emitted.append(event.tool_call.id)
+                if event.tool_call.id == "par-1":
+                    second_emitted.set()
+        assert emitted == (["par-1", "par-0"] if first_waits_for_second else ["par-0", "par-1"])
+        nudges = [
+            m
+            for m in branch_messages(store)
+            if m.metadata.get("zeta_event") == "empty_turn_nudge"
+        ]
+        assert (len(nudges) == 1) is expect_nudge
+        assert len(backend.calls) == (3 if expect_nudge else 2)
+    finally:
+        second_emitted.set()
+        await loop.close()
+        store.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stop_reason", ["end_turn", "max_tokens", "refusal", "content_filter"])
+async def test_visible_response_preserves_other_completion_rules(
+    tmp_path: Path, stop_reason: str,
+) -> None:
+    backend = FakeBackend(
+        [
+            ScriptedTurn(tool_calls=[ToolCall("child-deliver", "chat__send", {})]),
+            ScriptedTurn([ThinkingContent("sent", "sig-c")], stop_reason=stop_reason),
+            *([ScriptedTurn([TextContent("recovered")])] if stop_reason == "max_tokens" else []),
+        ]
+    )
+    store = ConversationStore(tmp_path)
+    registry = ToolRegistry(tmp_path, skill_catalog=SkillCatalog.empty())
+    registry.register(
+        "chat__send",
+        lambda *_args, **_kwargs: _mcp_structured_result("sent", visible=True),
+        description="send",
+        requires_approval=False,
+    )
+    loop = AgentLoop(
+        backend,
+        store,
+        registry=registry,
+        max_turns=None,
+        agent_depth=1,
+        agent_instance_id="child-vis",
+        skill_catalog=SkillCatalog.empty(),
+    )
+    try:
+        events = await _collect(loop.run_turn("deliver", origin=MessageOrigin.USER))
+        assert len(backend.calls) == (3 if stop_reason == "max_tokens" else 2)
+        recoveries = [
+            event for event in events
+            if event.type is StreamEventType.RETRY and event.data.get("kind") == "output_limit_recovery"
+        ]
+        assert len(recoveries) == (1 if stop_reason == "max_tokens" else 0)
+        final_turn = [event for event in events if event.type is StreamEventType.TURN_END][-1]
+        expected = {"end_turn": "empty", "refusal": "refusal", "content_filter": "content_filter"}
+        assert final_turn.data.get("completion") == expected.get(stop_reason)
+        assert not any(
+            event.type is StreamEventType.ERROR
+            and event.error is not None
+            and event.error.code == "empty_turn"
+            for event in events
+        )
+        assert not any(
+            m.metadata.get("zeta_event") == "empty_turn_nudge" for m in branch_messages(store)
+        )
+    finally:
+        await loop.close()
+        store.close()

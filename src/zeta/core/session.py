@@ -12,7 +12,7 @@ import pwd
 import sys
 import uuid
 import weakref
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
@@ -21,10 +21,12 @@ from tempfile import TemporaryDirectory
 from typing import IO, Mapping
 
 from ..locking import execution_lock
+from ..relay.address import canonical_relay_assignment_senders
 from ..skills import SkillCatalog
 from ..session_incarnation import create_incarnation
 from ..storage_format import (
-    StorageFeature, WriterLease, advance, feature_enabled, mapping_mutations, open_writer, release_later,
+    StorageFeature, StorageFormatError, WriterLease, advance, feature_enabled, open_writer, release_later,
+    storage_upgrade,
 )
 from ..skills.agent_catalog import AgentCatalog
 from .checkpoints import ConversationIntegrityError, load_session_json
@@ -75,7 +77,6 @@ from .session_files import (
     atomic_publish_file,
     child_directory,
     copy_session_metadata,
-    write_session_file,
 )
 from ..project_registry import ProjectRegistryError
 from ..runtime.project_registry_state import (
@@ -92,7 +93,9 @@ from ..session_display import (
     preview_text as _preview_text,
 )
 from .store.preview import first_user_message
-from .session_metadata import META_VERSION, OpenedSession, SessionMetadata
+from .session_metadata import (
+    META_VERSION, OpenedSession, SessionMetadata, legacy_relay_authority_warning, publish_metadata,
+)
 from .session_links import (
     _PROJECT_ROLES,
     associate_project as associate_project_link,
@@ -195,6 +198,17 @@ def read_session_metadata(
             f"session metadata id mismatch for {session_id}: {metadata.session_id}"
         )
     return metadata
+
+
+def read_session_metadata_locked(sessions_dir: Path, session_id: str, *, timeout: float | None = None) -> SessionMetadata:
+    """Read session metadata while holding its per-session metadata lock."""
+    validate_session_id(session_id)
+    with session_metadata_lock(
+        sessions_dir, session_id, blocking=True, timeout=timeout,
+        authority=None, after_shape=None, loop_error=SessionLoopThreadLockError,
+    ) as directory_fd:
+        assert directory_fd is not None
+        return read_session_metadata(sessions_dir, session_id, directory_fd=directory_fd)
 
 
 def list_session_metadata_read_only(sessions_dir: Path) -> list[SessionMetadata]:
@@ -625,6 +639,15 @@ class SessionManager(PromptCompositionMixin, SessionPreferenceMixin):
             opened = OpenedSession(opened_metadata, store)
             if generation.artifact is not None:
                 opened, generation = finalize(self, opened, generation, mesh_row=mesh_row)
+            if (
+                opened.metadata._legacy_relay_authority is not None
+                and feature_enabled(self.observed_storage_epoch, StorageFeature.RELAY_ASSIGNMENT_SENDERS)
+            ):
+                migrated = self._mutate(
+                    session_id, lambda current: current,
+                    execution_lease=store.execution_lease,
+                )
+                self._copy_metadata(opened.metadata, migrated)
             self._complete_root_recovery(opened.metadata, store)
             prove(self, session_id, store.directory_fd, generation)
             return opened, generation
@@ -945,13 +968,24 @@ class SessionManager(PromptCompositionMixin, SessionPreferenceMixin):
         current = self._mutate(metadata.session_id, update, execution_lease=metadata._execution_lease)
         self._copy_metadata(metadata, current)
 
-    def set_relay_authority(self, metadata: SessionMetadata, authority: str) -> None:
-        def update(item: SessionMetadata) -> SessionMetadata:
-            item.relay_authority = authority
-            return item
+    def set_relay_assignment_senders(self, metadata: SessionMetadata, senders: Sequence[str]) -> str | None:
+        epoch = self._storage_lease.observed_epoch
+        if not feature_enabled(epoch, StorageFeature.RELAY_ASSIGNMENT_SENDERS):
+            upgrade = storage_upgrade(epoch)
+            raise StorageFormatError(upgrade.notice() if upgrade is not None else "relay_assignment_senders requires epoch 21")
+        canonical = canonical_relay_assignment_senders(senders)
+        warning: str | None = None
 
-        current = self._mutate(metadata.session_id, update, execution_lease=metadata._execution_lease)
-        self._copy_metadata(metadata, current)
+        def update(item: SessionMetadata) -> SessionMetadata:
+            nonlocal warning
+            if not item.project_id or item.parent_session_id is not None:
+                raise SessionError("relay authority requires a top-level project session")
+            if item._legacy_relay_authority == "trusted_assignment":
+                warning = legacy_relay_authority_warning(item.session_id)
+            item.relay_assignment_senders, item._relay_assignment_senders_stored = canonical, True
+            return item
+        self._copy_metadata(metadata, self._mutate(metadata.session_id, update, execution_lease=metadata._execution_lease))
+        return warning
 
     def refresh_recency(
         self,
@@ -967,7 +1001,10 @@ class SessionManager(PromptCompositionMixin, SessionPreferenceMixin):
             if directory_fd is None:
                 return False
             current = self._touch(self._read(session_id, directory_fd=directory_fd))
-            self._publish_metadata(directory_fd, current, sync=False)
+            publish_metadata(
+                self._storage_lease, directory_fd, current,
+                path=self.sessions_dir / current.session_id / "meta.json", sync=False,
+            )
             return True
 
     def persist_tool_policy(
@@ -1389,32 +1426,8 @@ class SessionManager(PromptCompositionMixin, SessionPreferenceMixin):
             self._write_unlocked(metadata, directory_fd=directory_fd)
 
     def _write_unlocked(self, metadata: SessionMetadata, *, directory_fd: int) -> None:
-        self._publish_metadata(directory_fd, metadata)
-
-    def _publish_metadata(
-        self, directory_fd: int, metadata: SessionMetadata, *, sync: bool = True
-    ) -> None:
-        value = metadata.to_storage_dict()
-        # Refuse a shape the reader would reject, so no writer leaves an
-        # unreadable meta.json behind.
-        SessionMetadata.from_dict(
-            value, path=self.sessions_dir / metadata.session_id / "meta.json"
-        )
-        delete = tuple(field for field in ("tool_allow_layers", "relay_address") if field not in value)
-        self._storage_lease.publish_json(
-            directory_fd,
-            "meta.json",
-            mapping_mutations(
-                value,
-                delete=delete,
-                broad=(
-                    "prompt_components",
-                    "selected_accounts",
-                    "account_switch_sequences",
-                    "native_context_boundaries",
-                ),
-            ),
-            lambda fd, name, data: write_session_file(fd, name, data, sync=sync),
+        publish_metadata(
+            self._storage_lease, directory_fd, metadata, path=self.sessions_dir / metadata.session_id / "meta.json",
         )
 
     def _metadata_lock(self, session_id: str, **kwargs):
@@ -1439,22 +1452,21 @@ def _delete_artifact_token(session_id: str, directory_fd: int) -> tuple:
         return (info.st_dev, info.st_ino, info.st_ctime_ns)
 
 
-async def persist_metadata_change(
-    manager: SessionManager,
-    metadata: SessionMetadata,
-    change: Callable[[SessionMetadata], None],
-) -> None:
+async def persist_metadata_change[T](
+    manager: SessionManager, metadata: SessionMetadata, change: Callable[[SessionMetadata], T],
+) -> T:
     """Run durable metadata work off-loop, then apply its result on-loop."""
 
     candidate = copy.deepcopy(metadata)
     candidate._execution_lease = metadata._execution_lease
     try:
-        await run_must_complete_thread_call(lambda: change(candidate))
+        result = await run_must_complete_thread_call(lambda: change(candidate))
     except asyncio.CancelledError:
         # the change completed before the cancel propagates: keep its result
         manager._copy_metadata(metadata, candidate)
         raise
     manager._copy_metadata(metadata, candidate)
+    return result
 
 
 __all__ = [
@@ -1471,9 +1483,11 @@ __all__ = [
     "env_home",
     "find_most_recent",
     "format_relative_age",
+    "legacy_relay_authority_warning",
     "list_sessions",
     "normalize_session_name",
     "persist_metadata_change",
+    "read_session_metadata_locked",
 ]
 
 

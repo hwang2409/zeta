@@ -882,7 +882,7 @@ def _read_json(path: Path) -> dict[str, object]:
 
 
 def _write_metadata(path: Path, value: dict[str, object]) -> None:
-    # The same reader validation SessionManager._publish_metadata applies, so a
+    # The same reader validation session_metadata.publish_metadata applies, so a
     # transferred session never lands with a meta.json the reader rejects.
     try:
         SessionMetadata.from_dict(value, path=path)

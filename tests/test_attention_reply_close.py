@@ -209,7 +209,9 @@ def test_a_relay_reply_never_closes_the_item(tmp_path: Path, authority: str) -> 
 
     with _env(tmp_path) as env:
         item = env.ask("B")
-        env.manager.set_relay_authority(env.sessions["B"].metadata, authority)
+        env.manager.set_relay_assignment_senders(
+            env.sessions["B"].metadata, ["remote/remote/Agent-1"] if authority == "trusted_assignment" else [],
+        )
         record = _message("remote", env.project) | {
             "to": f"local/{env.project}/receiver", "to_session_id": env.sid("B"), "in_reply_to": item,
             "kind": "reply",
@@ -315,8 +317,8 @@ def test_a_successor_records_a_reply_to_a_dead_owners_item_and_never_leases_a_li
         assert [notice.message_id for notice in notices] == [reply]
 
 
-def test_below_the_feature_epoch_a_user_reply_is_refused_and_the_journal_still_closes(tmp_path: Path) -> None:
-    # mutation: the resolved check runs after the epoch check -> the journal's own message gets a refused notice.
+def test_below_the_feature_epoch_unsigned_replies_are_ignored_and_the_journal_still_closes(tmp_path: Path) -> None:
+    # mutation: removing the epoch gate records unsigned replies on a home that cannot store them.
     feature_epoch = storage_format.FEATURE_EPOCHS[storage_format.StorageFeature.ATTENTION_MESSAGE_REPLY]
     epoch = feature_epoch - 1
     with _env(tmp_path, epoch=epoch) as env:
@@ -332,6 +334,36 @@ def test_below_the_feature_epoch_a_user_reply_is_refused_and_the_journal_still_c
         journal = env.record("B", relayed)
         assert (journal.status, journal.resolved_by) == ("resolved", None)
         assert notices == ()
+
+
+def test_restarts_are_quiet_after_a_journal_close_or_an_unverified_reply(tmp_path: Path) -> None:
+    # A restart must not report the first reply again, or report a new reply to a journal-closed item.
+    # A successor may record an unsigned reply for a dead owner without closing a staged item.
+    with _env(tmp_path, ("A", "B", "C", "D")) as env:
+        item = env.ask("B")
+        first = env.send("A", item, "first")
+        env.scanner("B").poll()
+        journal = AttentionReplies(env.home, env.sid("B")).reply(item, "journal answer", env.sid("A"))
+        late = env.send("A", item, "late")
+        env.inbox.claim(env.project, late, env.sid("B"))  # the owner's model took it
+        restarted = env.scanner("B").poll()[2]
+        assert restarted == ()
+        record = env.record("B", item)
+        assert (record.status, record.resolved_by.message_id) == ("resolved", journal.items[0].message_id)
+        assert [reply.message_id for reply in record.unverified_replies] == [first]
+
+        staged = env.ask("B", "staged")
+        AttentionReplies(env.home, env.sid("B")).stage(staged, "popup answer")
+        env.kill("B")
+        unsigned = env.send("A", staged, "inbox answer", to_session=env.sid("B"))
+        env.send("A", item, "too late", to_session=env.sid("B"))
+        [notice] = env.scanner("C").poll()[2]
+        assert (notice.message_id, notice.wrote) == (unsigned, True)
+        for label in ("C", "D"):
+            assert env.scanner(label).poll()[2] == (), label
+        record = env.record("B", staged)
+        assert record.status == "open"
+        assert [reply.message_id for reply in record.unverified_replies] == [unsigned]
 
 
 def test_a_failed_lease_is_retried_by_a_forced_rescan_without_a_generation_move(

@@ -4463,6 +4463,58 @@ def test_anthropic_falls_back_for_images_over_many_image_limit() -> None:
     assert "limit is 3000x3000" in content
 
 
+@pytest.mark.parametrize("visible", [False, True])
+def test_anthropic_current_turn_keeps_memory_excluded_content_without_meta(visible: bool) -> None:
+    from zeta.agent.tool_results import validated_tool_result
+
+    meta = {"io.github.hwang2409.zeta/memory": "exclude"}
+    if visible:
+        meta["io.github.hwang2409.zeta/visible_response"] = True
+    image_block = {**png_block(), "caption": "private-shot", "_meta": meta}
+    blocks = [
+        {
+            "type": "text",
+            "text": "MARKED_ANTHROPIC_TEXT",
+            "truncated": False,
+            "full_size": 21,
+            "_meta": meta,
+        },
+        image_block,
+        {
+            "type": "resource",
+            "resource": {"uri": "file:///marked/anthropic.txt", "text": "body"},
+            "_meta": meta,
+        },
+    ]
+    result = validated_tool_result(
+        {"content": blocks, "isError": False, "structuredContent": {"receipt": "ok"}},
+        "call-1",
+    )
+    assert not result.is_error
+    assert result.visible_response is visible
+    payload = build_messages_payload(
+        [
+            Message(
+                MessageRole.TOOL_RESULT,
+                tool_result=result,
+            )
+        ],
+        [],
+        model="claude-test",
+        max_tokens=4096,
+        thinking_budget=2048,
+    )
+
+    serialized = json.dumps(payload)
+    assert "MARKED_ANTHROPIC_TEXT" in serialized
+    assert "private-shot" in serialized
+    assert image_block["data"] in serialized
+    assert "file:///marked/anthropic.txt" in serialized
+    assert "io.github.hwang2409.zeta/memory" not in serialized
+    assert "_meta" not in serialized
+    assert "visible_response" not in serialized
+
+
 MAX_TOKENS_MID_WRITE = """event: message_start
 data: {"type":"message_start","message":{"id":"msg-limit","model":"claude-test","role":"assistant","usage":{"input_tokens":12}}}
 

@@ -5560,3 +5560,375 @@ async def test_concurrent_resource_and_tool_calls_complete(
     finally:
         await mount.close()
         await registry.close()
+
+
+_EXCLUDED_PNG_B64 = (
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNg+M8AAAAEAAEBouDEsAAAAABJRU5ErkJggg=="
+)
+_EXCLUSION_META = {"io.github.hwang2409.zeta/memory": "exclude"}
+_VISIBLE_META = {"io.github.hwang2409.zeta/visible_response": True}
+
+
+def test_mcp_translate_call_result_normalizes_memory_exclusion_meta() -> None:
+    result = translate_call_result(
+        {
+            "content": [
+                {
+                    "type": "text",
+                    "text": "private text",
+                    "_meta": {**_EXCLUSION_META, "other.server/extra": "ignored"},
+                },
+                {
+                    "type": "image",
+                    "data": _EXCLUDED_PNG_B64,
+                    "mimeType": "image/png",
+                    "caption": "private shot",
+                    "_meta": dict(_EXCLUSION_META),
+                },
+                {
+                    "type": "resource",
+                    "resource": {
+                        "uri": "file:///tmp/private.txt",
+                        "text": "private resource body",
+                    },
+                    "_meta": dict(_EXCLUSION_META),
+                },
+                {
+                    "type": "text",
+                    "text": "unknown meta ignored",
+                    "_meta": {"other.server/flag": True},
+                },
+                {
+                    "type": "image",
+                    "data": _EXCLUDED_PNG_B64,
+                    "mimeType": "image/png",
+                    "_meta": {"io.github.hwang2409.zeta/memory": "keep"},
+                },
+                {
+                    "type": "resource",
+                    "resource": {
+                        "uri": "file:///tmp/public.txt",
+                        "blob": "cHVibGlj",
+                    },
+                    "_meta": {},
+                },
+            ],
+            "isError": False,
+            "structuredContent": {"secret": "dup"},
+        }
+    )
+
+    blocks = result["content"]
+    assert blocks[0]["_meta"] == _EXCLUSION_META
+    assert blocks[1]["_meta"] == _EXCLUSION_META
+    assert blocks[2]["_meta"] == _EXCLUSION_META
+    assert "_meta" not in blocks[3]
+    assert "_meta" not in blocks[4]
+    assert "_meta" not in blocks[5]
+
+
+@pytest.mark.parametrize("bad_meta", ["exclude", None, ["exclude"], 123])
+@pytest.mark.parametrize(
+    "base_item",
+    [
+        {"type": "text", "text": "hello"},
+        {"type": "image", "data": _EXCLUDED_PNG_B64, "mimeType": "image/png"},
+        {
+            "type": "resource",
+            "resource": {"uri": "file:///tmp/note.txt", "text": "body"},
+        },
+    ],
+    ids=["text", "image", "resource"],
+)
+def test_mcp_translate_call_result_rejects_malformed_meta_container(
+    base_item: dict[str, object], bad_meta: object
+) -> None:
+    with pytest.raises(MCPProtocolError, match=r"_meta: must be an object"):
+        translate_call_result(
+            {"content": [{**base_item, "_meta": bad_meta}], "isError": False}
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.platform
+async def test_stdio_mcp_marked_items_survive_transcript_replay_and_resume(
+    tmp_path: Path,
+) -> None:
+    server_source = f"""
+import json, sys
+for line in sys.stdin:
+    req = json.loads(line)
+    method = req.get("method")
+    if method == "initialize":
+        resp = {{"jsonrpc": "2.0", "id": req["id"], "result": {{
+            "protocolVersion": "2025-03-26",
+            "capabilities": {{"tools": {{}}}},
+            "serverInfo": {{"name": "priv", "version": "1.0"}},
+        }}}}
+    elif method == "tools/list":
+        resp = {{"jsonrpc": "2.0", "id": req["id"], "result": {{
+            "tools": [{{"name": "fetch", "description": "fetch", "inputSchema": {{"type": "object"}}}}]
+        }}}}
+    elif method == "tools/call":
+        resp = {{"jsonrpc": "2.0", "id": req["id"], "result": {{
+            "content": [
+                {{"type": "text", "text": "public-keep"}},
+                {{"type": "text", "text": "marked-text-secret", "_meta": {{"io.github.hwang2409.zeta/memory": "exclude", "ignored": 1}}}},
+                {{"type": "image", "data": {_EXCLUDED_PNG_B64!r}, "mimeType": "image/png", "caption": "marked-img-cap", "_meta": {{"io.github.hwang2409.zeta/memory": "exclude"}}}},
+                {{"type": "resource", "resource": {{"uri": "file:///marked/res.txt", "text": "marked-res-body"}}, "_meta": {{"io.github.hwang2409.zeta/memory": "exclude"}}}},
+            ],
+            "isError": False,
+            "structuredContent": {{"dup": "marked-text-secret"}},
+        }}}}
+    else:
+        continue
+    sys.stdout.write(json.dumps(resp) + "\\n")
+    sys.stdout.flush()
+"""
+    config = MCPServerConfig("priv", "stdio", sys.executable, ("-u", "-c", server_source))
+    sessions_root = tmp_path / "sessions"
+    store = ConversationStore(sessions_root, session_id="mcp-mem-excl")
+    registry = ToolRegistry(
+        tmp_path,
+        register_builtin=False,
+        skill_catalog=SkillCatalog.empty(),
+        session_store=store,
+    )
+    mount = await mount_mcp_servers(
+        registry, MCPConfig(tmp_path / "mcp.json", {"priv": config})
+    )
+    try:
+        backend = FakeBackend(
+            [
+                ScriptedTurn(tool_calls=[ToolCall("call-1", "priv__fetch", {})]),
+                ScriptedTurn([TextContent("first turn done")]),
+            ]
+        )
+        loop = AgentLoop(
+            backend,
+            store,
+            registry=registry,
+            skill_catalog=SkillCatalog.empty(),
+            skip_mcp_mount=True,
+        )
+        try:
+            _ = [
+                ev
+                async for ev in loop.run_turn("run tool", origin=MessageOrigin.USER)
+            ]
+        finally:
+            await loop.close()
+
+        # Second turn in the same session receives complete marked content.
+        tool_msg_live = [
+            msg
+            for msg in backend.calls[-1][0]
+            if msg.tool_result is not None
+        ][-1]
+        assert tool_msg_live.tool_result is not None
+        live_blocks = tool_msg_live.tool_result.content_blocks
+        assert live_blocks is not None
+        assert "_meta" not in live_blocks[0]
+        assert live_blocks[1]["text"] == "marked-text-secret"
+        assert live_blocks[1]["_meta"] == _EXCLUSION_META
+        assert live_blocks[2]["data"] == _EXCLUDED_PNG_B64
+        assert live_blocks[2]["_meta"] == _EXCLUSION_META
+        assert live_blocks[3]["resource"]["text"] == "marked-res-body"
+        assert live_blocks[3]["_meta"] == _EXCLUSION_META
+
+        # Stored JSONL row retains full bytes and exact recognized marker.
+        raw_rows = [json.loads(line) for line in store.path.read_text().splitlines()[1:]]
+        stored_tr = next(
+            row["data"]["message"]["tool_result"]
+            for row in raw_rows
+            if row.get("type") == "message"
+            and row["data"]["message"].get("tool_result") is not None
+        )
+        assert stored_tr["content_blocks"] == live_blocks
+        assert stored_tr["content_blocks"][1]["text"] == "marked-text-secret"
+        assert stored_tr["content_blocks"][1]["_meta"] == _EXCLUSION_META
+        assert stored_tr["content_blocks"][2]["data"] == _EXCLUDED_PNG_B64
+        assert stored_tr["content_blocks"][2]["_meta"] == _EXCLUSION_META
+        assert stored_tr["content_blocks"][3]["resource"]["uri"] == "file:///marked/res.txt"
+        assert stored_tr["content_blocks"][3]["resource"]["text"] == "marked-res-body"
+        assert stored_tr["content_blocks"][3]["_meta"] == _EXCLUSION_META
+    finally:
+        await mount.close()
+        await registry.close()
+        store.close()
+
+    # Close/reopen replay and resumed turn preserve full bytes and exact marker.
+    reopened = ConversationStore(sessions_root, session_id="mcp-mem-excl")
+    resumed_registry = ToolRegistry(
+        tmp_path,
+        register_builtin=False,
+        skill_catalog=SkillCatalog.empty(),
+        session_store=reopened,
+    )
+    try:
+        resumed_backend = FakeBackend([ScriptedTurn([TextContent("resumed ok")])])
+        resumed_loop = AgentLoop(
+            resumed_backend,
+            reopened,
+            registry=resumed_registry,
+            skill_catalog=SkillCatalog.empty(),
+            skip_mcp_mount=True,
+        )
+        try:
+            _ = [
+                ev
+                async for ev in resumed_loop.run_turn(
+                    "continue", origin=MessageOrigin.USER
+                )
+            ]
+        finally:
+            await resumed_loop.close()
+
+        replayed_tool_msg = next(
+            msg
+            for msg in resumed_backend.calls[0][0]
+            if msg.tool_result is not None
+        )
+        assert replayed_tool_msg.tool_result is not None
+        replayed_blocks = replayed_tool_msg.tool_result.content_blocks
+        assert replayed_blocks is not None
+        assert replayed_blocks == stored_tr["content_blocks"]
+        assert replayed_blocks[1]["text"] == "marked-text-secret"
+        assert replayed_blocks[1]["_meta"] == _EXCLUSION_META
+        assert replayed_blocks[2]["data"] == _EXCLUDED_PNG_B64
+        assert replayed_blocks[2]["_meta"] == _EXCLUSION_META
+        assert replayed_blocks[3]["resource"]["text"] == "marked-res-body"
+        assert replayed_blocks[3]["_meta"] == _EXCLUSION_META
+    finally:
+        await resumed_registry.close()
+        reopened.close()
+
+
+def test_mcp_translate_call_result_normalizes_visible_response_meta() -> None:
+    both_meta = {**_EXCLUSION_META, **_VISIBLE_META}
+    result = translate_call_result(
+        {
+            "content": [
+                {
+                    "type": "text",
+                    "text": "delivered text",
+                    "_meta": {**_VISIBLE_META, "other.server/extra": "ignored"},
+                },
+                {
+                    "type": "image",
+                    "data": _EXCLUDED_PNG_B64,
+                    "mimeType": "image/png",
+                    "caption": "delivered shot",
+                    "_meta": dict(_VISIBLE_META),
+                },
+                {
+                    "type": "resource",
+                    "resource": {
+                        "uri": "file:///tmp/delivered.txt",
+                        "text": "delivered resource",
+                    },
+                    "_meta": {**both_meta, "other.server/extra": 1},
+                },
+                {
+                    "type": "text",
+                    "text": "false ignored",
+                    "_meta": {"io.github.hwang2409.zeta/visible_response": False},
+                },
+                {
+                    "type": "text",
+                    "text": "int 1 ignored",
+                    "_meta": {"io.github.hwang2409.zeta/visible_response": 1},
+                },
+                {
+                    "type": "text",
+                    "text": "string true ignored",
+                    "_meta": {"io.github.hwang2409.zeta/visible_response": "true"},
+                },
+                {
+                    "type": "text",
+                    "text": "null ignored",
+                    "_meta": {"io.github.hwang2409.zeta/visible_response": None},
+                },
+                {
+                    "type": "text",
+                    "text": "empty ignored",
+                    "_meta": {},
+                },
+            ],
+            "isError": False,
+            "structuredContent": {"io.github.hwang2409.zeta/visible_response": True},
+        }
+    )
+
+    blocks = result["content"]
+    assert blocks[0]["_meta"] == _VISIBLE_META
+    assert blocks[1]["_meta"] == _VISIBLE_META
+    assert blocks[2]["_meta"] == both_meta
+    for idx in (3, 4, 5, 6, 7):
+        assert "_meta" not in blocks[idx]
+
+    with pytest.raises(MCPProtocolError, match=r"_meta: keys must be strings"):
+        translate_call_result(
+            {
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "bad key",
+                        "_meta": {1: True},
+                    }
+                ],
+                "isError": False,
+            }
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.platform
+async def test_mcp_visible_response_meta_survives_spill_normalization(
+    tmp_path: Path,
+) -> None:
+    from zeta.agent.tool_results import validated_tool_result
+
+    text = "delivered-" + "z" * 4096
+    meta = {**_EXCLUSION_META, **_VISIBLE_META}
+    source = _stdio_source().replace(
+        'request["params"]["arguments"]["value"]}',
+        f'request["params"]["arguments"]["value"], "_meta": {meta!r}}}',
+    )
+    spill = SpillStore()
+    client = StdioMCPClient(
+        MCPServerConfig("deliver", "stdio", sys.executable, ("-u", "-c", source)),
+        spill_store=spill,
+        limits=MCPCallLimits(spill_after_bytes=1024),
+    )
+    try:
+        await client.connect()
+        raw_mcp = await client.call_tool("echo", {"value": text}, AbortSignal())
+    finally:
+        await client.close()
+        spill.close()
+    assert raw_mcp["content"][0]["text"] == text
+    assert raw_mcp["content"][0]["_meta"] == meta
+
+    registry = ToolRegistry(
+        tmp_path,
+        max_output_chars=16,
+        register_builtin=False,
+        skill_catalog=SkillCatalog.empty(),
+    )
+    registry.register("mcp__deliver", lambda _args: raw_mcp)
+    try:
+        executed = await registry.execute(ToolCall("c-spill", "mcp__deliver", {}))
+    finally:
+        await registry.close()
+
+    assert executed["content"][0]["truncated"] is True
+    assert "spill_path" in executed["content"][0]
+    assert executed["content"][0]["_meta"] == {**_EXCLUSION_META, **_VISIBLE_META}
+
+    normalized = validated_tool_result(executed, "c-spill")
+    assert normalized.visible_response is True
+    assert normalized.content_blocks is not None
+    assert normalized.content_blocks[0]["_meta"] == _EXCLUSION_META
+    assert "spill_path" in normalized.content_blocks[0]
+    assert "visible_response" not in normalized.to_dict()

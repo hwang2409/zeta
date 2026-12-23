@@ -85,6 +85,72 @@ _CHILD = {"child_instance_id": "c1", "child_session_path": "agents/1", "descript
         }],
         "next_cursor": None,
     }),
+    # ZETA-558: home_instruction_v1 methods and config_changed optional home_instruction delta
+    ("/methods/home_instruction_read/params", {}),
+    ("/methods/home_instruction_read/result", {
+        "revision": "a" * 64, "document": "be helpful\n", "redacted": False, "active_revision": "b" * 64,
+    }),
+    ("/methods/home_instruction_read/result", {"revision": "a" * 64, "redacted": True}),
+    ("/methods/home_instruction_write/params", {"mutation": {"document": "be helpful\n"}}),
+    ("/methods/home_instruction_write/params", {"revision": "a" * 64, "mutation": {"document": "be helpful\n"}}),
+    ("/methods/home_instruction_write/params", {"mutation": {"document": "be helpful\n"}, "refuse_secrets": True}),
+    ("/methods/skill_write/params", {"name": "alpha", "scope": "home", "mutation": {"document": "x"}, "refuse_secrets": True}),
+    ("/methods/agent_profile_write/params", {"name": "alpha", "scope": "home", "mutation": {"document": "x"}, "refuse_secrets": True}),
+    ("/errors/secret_detected/data", {"code": "secret_detected"}),
+    # ZETA-565: idempotent_child_run_spawn_v1 params, replies, errors, and ChildRun worktree
+    ("/methods/child_run_spawn/params", {
+        "session_id": "s1", "agent_type": "general", "task": "do work",
+        "worktree": {"name": "wt-1", "base": "origin/main", "branch": "feat/wt-1"},
+        "operation_id": "op-1",
+    }),
+    ("/methods/child_run_spawn/params", {
+        "session_id": "s1", "agent_type": "general", "task": "do work",
+        "cwd": "/tmp/work", "operation_id": "op-2",
+    }),
+    ("/methods/child_run_spawn/params", {
+        "session_id": "s1", "agent_type": "general", "task": "do work",
+        "operation_id": "op-3",
+    }),
+    ("/methods/child_run_spawn/result", {
+        "data": {
+            "accepted": True, "run_id": "s1:1", "duplicate": False,
+            "worktree": {
+                "path": "/repo/.worktrees/wt-1",
+                "branch": "feat/wt-1",
+                "base": "origin/main",
+                "base_sha": "a" * 40,
+            },
+        },
+    }),
+    ("/methods/child_run_spawn/result", {
+        "data": {"accepted": True, "run_id": "s1:2", "duplicate": True},
+    }),
+    ("/errors/child_run_spawn_operation_conflict/data", {
+        "code": "child_run_spawn_operation_conflict",
+        "reason": "child_run_spawn_operation_conflict",
+    }),
+    ("/errors/child_run_spawn_operation_capacity/data", {
+        "code": "child_run_spawn_operation_capacity",
+        "reason": "child_run_spawn_operation_capacity",
+    }),
+    ("/methods/home_instruction_write/result", {"revision": "a" * 64, "redacted": False}),
+    ("/methods/home_instruction_delete/params", {"revision": "a" * 64}),
+    ("/methods/home_instruction_delete/result", {}),
+    ("/methods/home_instruction_refresh/params", {"session_id": _HEX}),
+    ("/methods/home_instruction_refresh/result", {"active_revision": "a" * 64}),
+    ("/events/config_changed/params", {
+        "event": "config_changed",
+        "session_id": "s",
+        "data": {
+            "changes": {
+                "skills": {"added_count": 0, "added": [], "removed_count": 0, "removed": [], "updated_count": 0, "updated": []},
+                "agents": {"added_count": 0, "added": [], "removed_count": 0, "removed": [], "updated_count": 0, "updated": []},
+                "home_instruction": {"active_revision": "a" * 64},
+            },
+            "diagnostics": [],
+            "message": "home instructions refreshed",
+        },
+    }),
 ])
 def test_schema_accepts_real_wire_payloads(pointer: str, value: dict[str, object]) -> None:
     from tests.support.serve_contract import check_schema
@@ -112,3 +178,50 @@ def test_telemetry_session_detail_schema_rejects_invalid_params(params: dict[str
 
     with pytest.raises(AssertionError):
         check_schema(params, "/methods/telemetry_session_detail/params")
+
+
+@pytest.mark.parametrize(("pointer", "value"), [
+    ("/methods/skill_write/params", {"name": "alpha", "scope": "home", "mutation": {"document": "x"}, "refuse_secrets": False}),
+    ("/methods/skill_write/params", {"name": "alpha", "scope": "home", "mutation": {"document": "x"}, "refuse_secrets": 1}),
+    ("/methods/agent_profile_write/params", {"name": "alpha", "scope": "home", "mutation": {"document": "x"}, "refuse_secrets": "true"}),
+    ("/methods/home_instruction_write/params", {"mutation": {"document": "x"}, "refuse_secrets": False}),
+    ("/methods/home_instruction_write/params", {"mutation": {"document": "x"}, "refuse_secrets": None}),
+    ("/methods/skill_delete/params", {"name": "alpha", "scope": "home", "revision": "a" * 64, "refuse_secrets": True}),
+    ("/methods/home_instruction_delete/params", {"revision": "a" * 64, "refuse_secrets": True}),
+    ("/errors/secret_detected/data", {"code": "secret_detected", "reason": "secret_detected"}),
+    ("/errors/secret_detected/data", {"code": "secret_detected", "detail": "matched"}),
+])
+def test_refuse_secrets_schema_rejects_invalid_params_and_open_error_data(
+    pointer: str, value: dict[str, object],
+) -> None:
+    from tests.support.serve_contract import check_schema
+
+    with pytest.raises(AssertionError):
+        check_schema(value, pointer)
+
+
+@pytest.mark.parametrize(("pointer", "value"), [
+    ("/methods/child_run_spawn/params", {
+        "session_id": "s1", "agent_type": "general", "task": "x",
+        "cwd": "/tmp/a", "worktree": {"name": "w1", "base": "main"},
+    }),
+    ("/methods/child_run_spawn/params", {
+        "session_id": "s1", "agent_type": "general", "task": "x",
+        "worktree": {"name": "w1", "base": "main", "extra": "bad"},
+    }),
+    ("/methods/child_run_spawn/params", {
+        "session_id": "s1", "agent_type": "general", "task": "x",
+        "operation_id": "",
+    }),
+    ("/methods/child_run_spawn/params", {
+        "session_id": "s1", "agent_type": "general", "task": "x",
+        "operation_id": "a" * 129,
+    }),
+])
+def test_idempotent_child_run_spawn_schema_rejects_invalid_params(
+    pointer: str, value: dict[str, object],
+) -> None:
+    from tests.support.serve_contract import check_schema
+
+    with pytest.raises(AssertionError):
+        check_schema(value, pointer)

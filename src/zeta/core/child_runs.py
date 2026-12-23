@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 import os
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import ExitStack
 from datetime import UTC, datetime
 from pathlib import Path
@@ -363,6 +363,7 @@ def project_agent_status(
         **progress_age(lifecycle),
         **_provider_retry_fields(lifecycle),
         **provider_switch_field(lifecycle),
+        **worktree_field(lifecycle),
         "depth": depth,
         "agent_type": agent_type,
         "description": description,
@@ -469,6 +470,37 @@ def provider_switch_field(lifecycle: dict) -> dict[str, dict]:
     return {"provider_switch": dict(record)} if type(record) is dict else {}
 
 
+def project_child_worktree(lifecycle: Mapping[str, Any] | None) -> dict[str, str] | None:
+    """Project public bounded worktree fields from a child lifecycle or status mapping."""
+    raw = lifecycle.get("worktree") if isinstance(lifecycle, Mapping) else None
+    if type(raw) is not dict:
+        return None
+    path = raw.get("path")
+    branch = raw.get("branch")
+    if type(path) is not str or not path or type(branch) is not str or not branch:
+        return None
+    projected: dict[str, str] = {
+        "path": _bounded_text(path, 4096),
+        "branch": _bounded_text(branch, 1024),
+    }
+    base = raw.get("base")
+    if type(base) is str and base:
+        projected["base"] = _bounded_text(base, 1024)
+    base_sha = raw.get("base_sha")
+    if type(base_sha) is str and base_sha:
+        projected["base_sha"] = _bounded_text(base_sha, 64)
+    state = raw.get("state")
+    if type(state) is str and state:
+        projected["state"] = _bounded_text(state, 512)
+    return projected
+
+
+def worktree_field(lifecycle: Mapping[str, Any] | None) -> dict[str, dict[str, str]]:
+    """Return ``{"worktree": ...}`` when ``lifecycle`` carries a valid worktree record."""
+    projected = project_child_worktree(lifecycle)
+    return {"worktree": projected} if projected is not None else {}
+
+
 _PROVIDER_RETRY_FIELDS = ("suspension_reason", "retry_state", "retry_started_at", "retry_deadline_at", "next_retry_at")
 
 
@@ -522,6 +554,7 @@ def project_child_run_row(
         **progress_age(item),
         **_provider_retry_fields(item),
         **provider_switch_field(item),
+        **worktree_field(item),
         **({"terminal_error": item["terminal_error"]} if "terminal_error" in item else {}),
         **({"final_result": _bounded_text(item["final_result"], 3_998)} if "final_result" in item else {}),
         "started_at": _bounded_text(item["started_at"], 3_998),

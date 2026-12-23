@@ -698,6 +698,9 @@ def _history_entry_rows(
     result = message.get("tool_result")
     if result:
         result = project_tool_result_data(result)
+        result = event_contract.project_tool_result_metadata_for_serve(
+            result, include_memory_exclusion=fidelity
+        )
         blocks = []
         if fidelity:
             for index, block in enumerate(result.get("content_blocks") or []):

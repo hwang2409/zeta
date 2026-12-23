@@ -1,4 +1,4 @@
-"""Versioned session metadata parsing and serialization."""
+"""Versioned session metadata parsing, serialization, and publication."""
 
 from __future__ import annotations
 
@@ -12,11 +12,18 @@ from pathlib import Path
 from typing import Any
 
 from ...config.tool_policy import validate_tool_patterns
-from ...relay.address import valid_address
+from ...relay.address import canonical_relay_assignment_senders, valid_address
 from ...skills import SkillCatalog
 from ...skills.agent_catalog import AgentCatalog
+from ...storage_format import (
+    StorageFeature,
+    WriterLease,
+    feature_enabled,
+    mapping_mutations,
+)
+from ..checkpoints import load_session_json
 from ..session_execution import SessionExecutionLease
-from ..session_files import SessionError
+from ..session_files import SessionError, read_session_file, write_session_file
 from ..session_links import _PROJECT_ROLES
 from ..store import ConversationStore
 from ..store.prompt_composition import parse_prompt_recipe
@@ -63,6 +70,47 @@ def _now() -> str:
     return datetime.now(UTC).isoformat()
 
 
+def legacy_relay_authority_warning(session_id: str) -> str:
+    return (
+        f"legacy relay assignment trust for session {session_id} was revoked; "
+        "set exact senders with /relay-authority set <address>..."
+    )
+
+
+def publish_metadata(
+    lease: WriterLease, directory_fd: int, metadata: SessionMetadata, *, path: Path, sync: bool = True,
+) -> None:
+    """Publish metadata under the caller's session locks for the pinned directory."""
+    relay_enabled = feature_enabled(lease.observed_epoch, StorageFeature.RELAY_ASSIGNMENT_SENDERS)
+    value = metadata.to_storage_dict()
+    if not relay_enabled:
+        value.pop("relay_assignment_senders", None)
+    # Refuse a shape the reader would reject, so no writer leaves an unreadable meta.json behind.
+    SessionMetadata.from_dict(value, path=path)
+    delete = tuple(field for field in ("tool_allow_layers", "relay_address") if field not in value)
+    if relay_enabled:
+        delete = (*delete, "relay_authority")
+        try:
+            raw = load_session_json(read_session_file(directory_fd, "meta.json"))
+        except FileNotFoundError:
+            pass  # First publication has no legacy state.
+        else:
+            if isinstance(raw, Mapping) and "relay_authority" in raw:
+                if raw.get("relay_authority") == "trusted_assignment":
+                    logger.warning("%s", legacy_relay_authority_warning(metadata.session_id))
+                sync = True  # The deletion is the durable migration marker.
+    lease.publish_json(
+        directory_fd, "meta.json",
+        mapping_mutations(
+            value, delete=delete,
+            broad=("prompt_components", "selected_accounts", "account_switch_sequences", "native_context_boundaries"),
+        ),
+        lambda fd, name, data: write_session_file(fd, name, data, sync=sync),
+    )
+    if relay_enabled:
+        metadata._legacy_relay_authority = None
+
+
 @dataclass(slots=True)
 class SessionMetadata:
     version: int
@@ -90,7 +138,13 @@ class SessionMetadata:
     project_role: str | None = None
     parent_session_id: str | None = None
     relay_address: str | None = None
-    relay_authority: str = "information"
+    relay_assignment_senders: tuple[str, ...] = ()
+    _relay_assignment_senders_stored: bool = field(
+        default=False, repr=False, compare=False
+    )
+    _legacy_relay_authority: str | None = field(
+        default=None, repr=False, compare=False
+    )
     # Structured location of the owned project-memory block within
     # ``system_prompt`` during conservative resume.  Absent on
     # legacy sessions, which are refreshed by never touching their prompt.
@@ -278,13 +332,33 @@ class SessionMetadata:
             or relay_address.split("/")[1] != project_id
         ):
             raise SessionError(f"session relay address is invalid: {path}")
-        relay_authority = value.get("relay_authority", "information")
-        if (
-            type(relay_authority) is not str
-            or relay_authority not in {"information", "trusted_assignment"}
-            or (relay_authority == "trusted_assignment" and (not project_id or parent_session_id is not None))
-        ):
-            raise SessionError(f"session relay assignment setting is invalid: {path}")
+        legacy_relay_authority: str | None = None
+        if "relay_authority" in value:
+            raw_legacy = value["relay_authority"]
+            if (
+                type(raw_legacy) is not str
+                or raw_legacy not in {"information", "trusted_assignment"}
+            ):
+                raise SessionError(f"session relay assignment setting is invalid: {path}")
+            legacy_relay_authority = raw_legacy
+        has_relay_senders = "relay_assignment_senders" in value
+        relay_assignment_senders: tuple[str, ...] = ()
+        if has_relay_senders:
+            raw_senders = value["relay_assignment_senders"]
+            if (
+                type(raw_senders) is not list
+                or not project_id
+                or parent_session_id is not None
+            ):
+                raise SessionError(f"session relay assignment senders are invalid: {path}")
+            try:
+                relay_assignment_senders = canonical_relay_assignment_senders(
+                    raw_senders, require_sorted=True
+                )
+            except ValueError as exc:
+                raise SessionError(
+                    f"session relay assignment senders are invalid: {path}"
+                ) from exc
         raw_offset = (
             value.get("project_memory_offset") if has_context_snapshot else None
         )
@@ -393,7 +467,9 @@ class SessionMetadata:
             project_role=project_role,
             parent_session_id=parent_session_id,
             relay_address=relay_address,
-            relay_authority=relay_authority,
+            relay_assignment_senders=relay_assignment_senders,
+            _relay_assignment_senders_stored=has_relay_senders,
+            _legacy_relay_authority=legacy_relay_authority,
             project_memory_offset=memory_offset,
             project_memory_length=memory_length,
             project_memory_digest=memory_digest,
@@ -432,7 +508,7 @@ class SessionMetadata:
             "project_role": self.project_role,
             "parent_session_id": self.parent_session_id,
             **({"relay_address": self.relay_address} if self.relay_address is not None else {}),
-            "relay_authority": self.relay_authority,
+            "relay_authority": "information",
             "project_memory_offset": self.project_memory_offset,
             "project_memory_length": self.project_memory_length,
             "project_memory_digest": self.project_memory_digest,
@@ -456,12 +532,16 @@ class SessionMetadata:
         return {**self.to_dict(), "system_prompt": self.system_prompt[:512]}
 
     def to_storage_dict(self) -> dict[str, Any]:
-        return {
+        payload = {
             **self.to_dict(),
             "model_fallback": list(self.model_fallback)
             if self.model_fallback
             else None,
         }
+        payload.pop("relay_authority", None)
+        if self._relay_assignment_senders_stored or self.relay_assignment_senders:
+            payload["relay_assignment_senders"] = list(self.relay_assignment_senders)
+        return payload
 
 
 @dataclass(frozen=True, slots=True)

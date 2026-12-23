@@ -27,7 +27,7 @@ from ._unix_permissions import Absent, private_dir
 from .locking import format_lock, open_created, shape_lock
 from .session_incarnation import migrate_incarnations
 
-WRITER_EPOCH: Final = 23
+WRITER_EPOCH: Final = 24
 P06_FEATURE_EPOCH: Final = 6
 CHILD_QUESTION_STATES: Final = frozenset({"pending", "answered", "withdrawn"})
 
@@ -61,6 +61,9 @@ class StorageFeature(StrEnum):
     SESSION_TREE_BUDGET_WINDOWS = "session_tree_budget_windows"
     TOOL_TIMING = "tool_timing"
     ATTENTION_MESSAGE_REPLY = "attention_message_reply"
+    RELAY_ASSIGNMENT_SENDERS = "relay_assignment_senders"
+    MCP_MEMORY_EXCLUSION = "mcp_memory_exclusion"
+    IDEMPOTENT_CHILD_RUN_SPAWN = "idempotent_child_run_spawn"
     MESH_AUTHORITY = "mesh_authority"
     VERIFIED_ATTENTION_REPLY = "verified_attention_reply"
     GOOGLE_ACCOUNT = "google_account"  # stored google entries stay readable; no writer
@@ -91,6 +94,9 @@ FEATURE_EPOCHS: Final[dict[StorageFeature, int]] = {
     StorageFeature.SESSION_TREE_BUDGET_WINDOWS: 17,
     StorageFeature.TOOL_TIMING: 18,
     StorageFeature.ATTENTION_MESSAGE_REPLY: 20,
+    StorageFeature.RELAY_ASSIGNMENT_SENDERS: 21,
+    StorageFeature.MCP_MEMORY_EXCLUSION: 21,
+    StorageFeature.IDEMPOTENT_CHILD_RUN_SPAWN: 21,
     StorageFeature.MESH_AUTHORITY: 22,
     StorageFeature.VERIFIED_ATTENTION_REPLY: 23,
     StorageFeature.DELIVERY_TOOL_POLICY_CHILD: 16,  # child resume lower bound and non-replayable approvals
@@ -140,7 +146,9 @@ def storage_upgrade(home_epoch: int) -> StorageUpgrade | None:
     # GOOGLE_ACCOUNT has no writer, so an older home loses nothing by not having it.
     off = tuple(
         feature for feature in StorageFeature
-        if feature is not StorageFeature.GOOGLE_ACCOUNT and not feature_enabled(home_epoch, feature)
+        if feature is not StorageFeature.GOOGLE_ACCOUNT
+        and FEATURE_EPOCHS[feature] <= WRITER_EPOCH
+        and not feature_enabled(home_epoch, feature)
     )
     return StorageUpgrade(home_epoch, WRITER_EPOCH, off) if off else None
 
@@ -150,13 +158,7 @@ def storage_upgrade(home_epoch: int) -> StorageUpgrade | None:
 # is written by restart recovery at or above APPROVAL_RESTART_REASON's epoch.
 # This is the one owner; _incremental_validation and the registry import it.
 APPROVAL_RESOLUTION_REASONS: Final[frozenset[str]] = frozenset(
-    {
-        "controller_disconnected",
-        "turn_canceled",
-        "child_cleanup",
-        "grace_expired",
-        "server_restarted",
-    }
+    {"controller_disconnected", "turn_canceled", "child_cleanup", "grace_expired", "server_restarted"}
 )
 
 
@@ -246,24 +248,23 @@ ACCEPTED_KEY_SETS: Final[dict[str, frozenset[str]]] = {
         "in_flight_attempts", "outbox",
     }),
     "zeta.new_session_operation_v1": frozenset({
-        "version", "operation_digest", "request_identity_digest", "initial_settings",
-        "initial_settings_state",
+        "version", "operation_digest", "request_identity_digest", "initial_settings", "initial_settings_state",
     }),
+    "zeta.child_run_spawn_operation_v1": frozenset({"version", "records"}),
+    "zeta.child_run_spawn_operation_v1.worktree": frozenset({"name", "path", "branch", "base", "base_sha"}),
+    "agent_lifecycle.worktree": frozenset({"name", "path", "branch", "base", "base_sha", "state"}),
     "zeta.session_tree_budget_window_event_v1": frozenset({
         "transition", "event_id", "window_id", "session_tree_budget_window", "metric", "threshold_percent",
         "source_session_id", "source_kind", "previous_window_id", "skipped_windows",
     }),
     "zeta.new_session_operation_v2": frozenset({
-        "version", "operation_digest", "request_identity_digest", "initial_settings",
-        "initial_settings_state",
+        "version", "operation_digest", "request_identity_digest", "initial_settings", "initial_settings_state",
     }),
     "zeta.new_session_operation_initial_settings_v2": frozenset({
         "provider", "model", "cwd", "approval_mode", "session_tree_budget", "session_tree_budget_window",
     }),
     "zeta.notification_context_v1": frozenset({"version", "matches"}),
-    "notification_context_match": frozenset({
-        "registration_row_id", "work", "correlation_key", "notification_ids",
-    }),
+    "notification_context_match": frozenset({"registration_row_id", "work", "correlation_key", "notification_ids"}),
     "notification_context_work": frozenset({"kind", "id"}),
     "notification_context_envelope": frozenset({"data", "label"}),
     "notification_marker": frozenset({"notification_id"}),
@@ -319,45 +320,25 @@ ACCEPTED_KEY_SETS: Final[dict[str, frozenset[str]]] = {
     'client_delivery_queued_steer_acceptance_message': frozenset({'accepted_message', 'delivery_id', 'method', 'outcome', 'status', "delivery_tool_policy", "policy_request_digest"}),
     'client_delivery_delivered_transition': frozenset({'delivery_id', 'method', 'status'}),
     'client_delivery_dropped_transition': frozenset({'delivery_id', 'method', 'reason', 'status'}),
-    'tool_result_text': frozenset({'annotations', 'full_size', 'full_size_chars', 'next_offset', 'spill_path', 'text', 'truncated', 'type'}),
-    'tool_result_image': frozenset({'annotations', 'caption', 'data', 'height', 'mimeType', 'path', 'size', 'type', 'width'}),
-    'tool_result_resource': frozenset({'annotations', 'resource', 'type'}),
+    'tool_result_text': frozenset({'_meta', 'annotations', 'full_size', 'full_size_chars', 'next_offset', 'spill_path', 'text', 'truncated', 'type'}),
+    'tool_result_image': frozenset({'_meta', 'annotations', 'caption', 'data', 'height', 'mimeType', 'path', 'size', 'type', 'width'}),
+    'tool_result_resource': frozenset({'_meta', 'annotations', 'resource', 'type'}),
     'tool_result_resource_contents': frozenset({'blob', 'mimeType', 'text', 'uri'}),
     'tool_result_annotations': frozenset({'audience', 'lastModified', 'priority'}),
+    'tool_result_meta': frozenset({'io.github.hwang2409.zeta/memory'}),
     'attention_record': frozenset({'created_at', 'kind', 'decision', 'entry_id', 'entry_seq', 'fork_session_id', 'id', 'lane', 'options', 'project_id', 'recommendation', 'resolved_at', 'resolved_by', 'session_id', 'status', 'title', 'unverified_replies', 'why'}),
     'attention_resolved_by': frozenset({'from_project', 'from_session', 'message_id', 'mesh_receipt_id', 'mesh_principal', 'mesh_authority', 'mesh_issuer_key_id', 'mesh_policy_revision'}),
     'attention_unverified_reply': frozenset({'from_project', 'from_session', 'message_id', 'received_at', 'via'}),
     'attention_fork_meta': frozenset({'attention_id', 'forked_at_entry', 'forked_from_session'}),
-    "transcript_recovery.evidence": frozenset(
-        {
-            "schema",
-            "quarantine_id",
-            "target",
-            "source_digest",
-            "source_size",
-            "first_bad_row",
-            "first_bad_offset",
-            "valid_prefix_end",
-            "retained_last_sequence",
-            "repaired_digest",
-            "diagnosed_at",
-            "payload_digest",
-            "payload_size",
-        }
-    ),
-    "transcript_recovery.state": frozenset(
-        {
-            "schema",
-            "quarantine_id",
-            "target",
-            "state",
-            "expected_source_digest",
-            "repaired_digest",
-            "cutoff_sequence",
-            "diagnosis_timestamp",
-            "memory_step",
-        }
-    ),
+    "transcript_recovery.evidence": frozenset({
+        "schema", "quarantine_id", "target", "source_digest", "source_size",
+        "first_bad_row", "first_bad_offset", "valid_prefix_end", "retained_last_sequence",
+        "repaired_digest", "diagnosed_at", "payload_digest", "payload_size",
+    }),
+    "transcript_recovery.state": frozenset({
+        "schema", "quarantine_id", "target", "state", "expected_source_digest",
+        "repaired_digest", "cutoff_sequence", "diagnosis_timestamp", "memory_step",
+    }),
     "transcript_recovery.target": frozenset({"root_session_id", "child_run_id"}),
     "retention_arm": frozenset({
         "schema_version", "gate_version", "armed_by_zeta_version", "armed_at", "preview_id"
@@ -375,21 +356,10 @@ ACCEPTED_KEY_SETS: Final[dict[str, frozenset[str]]] = {
     "sent_message_ledger.v2_record": frozenset(
         {"id", "created_at", "target_project", "publication", "envelope", "reported"}
     ),
-    "sent_message_ledger.envelope": frozenset(
-        {
-            "schema_version",
-            "id",
-            "origin",
-            "from",
-            "to_project",
-            "to_session",
-            "kind",
-            "title",
-            "body",
-            "in_reply_to",
-            "created_at",
-        }
-    ),
+    "sent_message_ledger.envelope": frozenset({
+        "schema_version", "id", "origin", "from", "to_project", "to_session",
+        "kind", "title", "body", "in_reply_to", "created_at",
+    }),
     "sent_message_ledger.from": frozenset({"project", "session"}),
     "sent_message_ledger.recipient_body_ref": frozenset({"file"}),
     "sent_message_ledger.sender_spill_ref": frozenset({"file", "length", "sha256"}),
@@ -428,26 +398,12 @@ CLOSED_VARIANTS: Final[dict[str, frozenset[object]]] = {
         "quarantined", "projects", "inbox", "attention", "indexes",
         "references-clean", "removing", "removed", "id_republished"
     }),
-    "conversation.entry_type": frozenset(
-        {
-            "message",
-            "child_run_started",
-            "compaction",
-            "client_delivery",
-            "warning",
-            "checkpoint",
-            "fork",
-            "approval_resolution",
-            "approval_history",
-            "notification",
-            "notification_ack",
-            "notification_tui_presented",
-            "pending_prompt",
-            "pending_prompt_ack",
-            "pending_queue_closed",
-            "terminal_transition",
-        }
-    ),
+    "conversation.entry_type": frozenset({
+        "message", "child_run_started", "compaction", "client_delivery", "warning",
+        "checkpoint", "fork", "approval_resolution", "approval_history", "notification",
+        "notification_ack", "notification_tui_presented", "pending_prompt",
+        "pending_prompt_ack", "pending_queue_closed", "terminal_transition",
+    }),
     "inbox.kind": frozenset(
         {"bug_report", "change_request", "question", "info", "reply"}
     ),
@@ -468,6 +424,7 @@ CLOSED_VARIANTS: Final[dict[str, frozenset[object]]] = {
         {"not_required", "review_pending", "resumed"}
     ),
     "warning.transcript_recovery.kind": frozenset({"transcript_recovery"}),
+    "tool_result_meta.memory": frozenset({"exclude"}),
 }
 
 RECOVERY_STATE_MEMORY_PAIRS: Final[frozenset[tuple[str, str]]] = frozenset(
