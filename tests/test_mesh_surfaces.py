@@ -150,6 +150,9 @@ async def test_negotiated_serve_signing_and_signed_cas(tmp_path):
 @pytest.mark.parametrize("epoch", [20, 21, 22])
 async def test_mesh_wire_is_opt_in_and_epoch_gated(tmp_path, epoch):
     make_trust(tmp_path, epoch=epoch)
+    commands_dir = tmp_path / "commands"
+    commands_dir.mkdir()
+    (commands_dir / "mesh.md").write_text("A colliding custom prompt must not run.", encoding="utf-8")
     server = ZetaServer(home=tmp_path, cwd=tmp_path, socket_path=short_socket_path(tmp_path),
                         provider="codex", backend_factory=lambda *_: (FakeBackend([]), "offline"))
     writer = None
@@ -162,6 +165,8 @@ async def test_mesh_wire_is_opt_in_and_epoch_gated(tmp_path, epoch):
         session = {"session_id": created["session"]["session_id"]}
         commands = (await request(reader, writer, "list", "slash_list", session))[-1]["result"]["commands"]
         assert "mesh" not in {command["name"] for command in commands}
+        rejected = (await request(reader, writer, "slash", "slash_run", session | {"text": "/mesh status"}))[-1]
+        assert rejected["result"] == {"kind": "unknown", "name": "mesh"}
         assert "mesh_authority" not in (await request(reader, writer, 2, "status"))[-1]["result"]
         assert "error" in (await request(reader, writer, 3, "mesh_inspect"))[-1]
     finally:
