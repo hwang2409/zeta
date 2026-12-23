@@ -301,7 +301,8 @@ def _selectors(values: object, validator: Callable, *, wildcard: bool = True) ->
 def _conditions(values: object, capabilities: list[str]) -> None:
     sequence(values, lambda value: enum(value, MERGE_FACTS), 5)
     for capability in capabilities:
-        require(set(values) == (MERGE_FACTS if capability == "repo.merge" else set()))
+        # The sequence above is unique and contains only merge facts.
+        require(len(values) == (len(MERGE_FACTS) if capability == "repo.merge" else 0))
 
 
 def _grant(row: dict) -> None:
