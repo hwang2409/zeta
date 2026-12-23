@@ -27,7 +27,8 @@ from ._unix_permissions import Absent, private_dir
 from .locking import format_lock, open_created, shape_lock
 from .session_incarnation import migrate_incarnations
 
-WRITER_EPOCH: Final = 24
+WRITER_EPOCH: Final = 25
+RELAY_EFFECT_EPOCH: Final = 25
 P06_FEATURE_EPOCH: Final = 6
 CHILD_QUESTION_STATES: Final = frozenset({"pending", "answered", "withdrawn"})
 
@@ -65,6 +66,7 @@ class StorageFeature(StrEnum):
     MCP_MEMORY_EXCLUSION = "mcp_memory_exclusion"
     IDEMPOTENT_CHILD_RUN_SPAWN = "idempotent_child_run_spawn"
     MESH_AUTHORITY = "mesh_authority"
+    RELAY_INBOX_EFFECT = "relay_inbox_effect"
     VERIFIED_ATTENTION_REPLY = "verified_attention_reply"
     GOOGLE_ACCOUNT = "google_account"  # stored google entries stay readable; no writer
 
@@ -98,6 +100,7 @@ FEATURE_EPOCHS: Final[dict[StorageFeature, int]] = {
     StorageFeature.MCP_MEMORY_EXCLUSION: 21,
     StorageFeature.IDEMPOTENT_CHILD_RUN_SPAWN: 21,
     StorageFeature.MESH_AUTHORITY: 22,
+    StorageFeature.RELAY_INBOX_EFFECT: 25,
     StorageFeature.VERIFIED_ATTENTION_REPLY: 23,
     StorageFeature.DELIVERY_TOOL_POLICY_CHILD: 16,  # child resume lower bound and non-replayable approvals
     StorageFeature.CHILD_QUESTION_HOLD: 13,
@@ -1106,10 +1109,19 @@ def advance(home: str | Path, *, expected_epoch: int, target_epoch: int | None =
     if target > WRITER_EPOCH or target <= expected_epoch:
         raise StorageFormatError("stored-format target must be newer and supported")
     path = Path(home).expanduser()
-    with _exclusive_home(path, create=True) as fd:
+    with format_lock(), _exclusive_home(path, create=True) as fd:
         observed = _read_manifest(path, fd, absent_epoch=0)
         migration = expected_epoch < FEATURE_EPOCHS[StorageFeature.SESSION_INCARNATION] <= target
-        if migration and observed == target:
+        relay_migration = expected_epoch < RELAY_EFFECT_EPOCH <= target
+        if relay_migration and observed in {expected_epoch, target}:
+            from .authority.store import migrate_relay_effects
+            from .authority.wire import AuthorityRefusal
+
+            try:
+                migrate_relay_effects(fd, observed)
+            except (OSError, AuthorityRefusal) as exc:
+                raise StorageFormatError("cannot migrate relay authority effects") from exc
+        if (migration or relay_migration) and observed == target:
             # Publication may have completed before the caller observed success.
             os.fsync(fd)
             return

@@ -94,7 +94,7 @@ def _inbox_message(message: Message) -> dict[str, Any]:
         "id": message.id, "from": message.from_address, "from_session_id": message.from_session_id,
         "to": message.to, "to_session_id": message.to_session_id, "kind": message.kind,
         "title": message.title, "body": message.body, "in_reply_to": message.in_reply_to,
-        "created_at": _timestamp(message.created_at), "expires_at": _timestamp(message.expires_at),
+        "created_at": message.wire_created_at or _timestamp(message.created_at), "expires_at": _timestamp(message.expires_at),
     }
 
 
@@ -270,6 +270,7 @@ class RelayBridge:
             raise RelayNotEnrolled("this machine is not enrolled; henry runs `zeta relay enroll ...`")
         if expected is not None and expected != f"{credential.slug}/{self._project_id}/{name}":
             raise CredentialError(_ENROLLMENT)
+        self._device = credential.slug
         self._client = RelayClient(credential, transport=self._transport)
         try:
             return await self._client.join(self._project_id, self._session_id, name)
@@ -333,21 +334,38 @@ class RelayBridge:
 
     async def send(
         self, to: str, kind: str, title: str, body: str, in_reply_to: str | None = None,
+        *, message_id: str | None = None, authority_envelope: str | None = None,
+        allow_unsigned_fallback: bool = False,
     ) -> dict[str, str | bool]:
-        message_id = uuid4().hex
+        """Send a signed intent with its preselected id, or send ordinary information."""
+        if authority_envelope is not None and message_id is None:
+            raise RelayError(422, "invalid_request")
+        message_id = message_id or uuid4().hex
+        signed = authority_envelope is not None
 
         async def deliver(join: Join):
-            return await self._client.send(join, message_id, to, kind, title, body, in_reply_to)
+            return await self._client.send(
+                join, message_id, to, kind, title, body, in_reply_to, authority_envelope=authority_envelope,
+            )
 
         try:
             result = await self._request(deliver)
         except RelayTransportError:
+            # The relay may already have stored the signed intent. Retry exactly;
+            # an unsupported response on this retry cannot authorize a downgrade.
             result = await self._request(deliver)
         except RelayError as exc:
-            if (exc.status, exc.code) != (503, "busy"):
+            if (exc.status, exc.code) == (503, "busy"):
+                result = await self._request(deliver)
+            elif signed and allow_unsigned_fallback and (exc.status, exc.code) == (409, "capability_unavailable"):
+                message_id, authority_envelope = uuid4().hex, None
+                result = await self._request(deliver)
+            else:
                 raise
-            result = await self._request(deliver)
-        return {"id": result.id, "expires_at": _timestamp(result.expires_at), "retried": not result.created}
+        response = {"id": result.id, "expires_at": _timestamp(result.expires_at), "retried": not result.created}
+        if signed:
+            response["authority_carried"] = authority_envelope is not None
+        return response
 
     async def _request[T](self, call: Callable[[Join], Awaitable[T]]) -> T:
         join = self._active_join()
@@ -528,8 +546,10 @@ class RelayBridge:
                 async for cursor, message in frames:
                     if not self._stream_current(join):
                         break
-                    if message.expires_at > self._now():
-                        await self._import(cursor, message)
+                    if message.to != join.address or message.to_session_id != self._session_id:
+                        raise RelayProtocolError("relay message target does not match the current join")
+                    if message.expires_at > self._now() or self._signed_receive_enabled():
+                        await self._import(join, cursor, message)
                     if not self._stream_current(join):
                         break
                     await self._client.ack(join, cursor)
@@ -556,8 +576,8 @@ class RelayBridge:
             return None
         return await self._reauthenticate(failed)
 
-    async def _import(self, cursor: int, message: Message) -> None:
-        worker = asyncio.create_task(asyncio.to_thread(self._publish, message))
+    async def _import(self, join: Join, cursor: int, message: Message) -> None:
+        worker = asyncio.create_task(asyncio.to_thread(self._publish, join, message))
         try:
             await asyncio.shield(worker)
         except InboxError:
@@ -569,8 +589,29 @@ class RelayBridge:
             await _drain(worker)
             raise
 
-    def _publish(self, message: Message) -> None:
-        if self._inbox.publish_relay_information(
-            _inbox_message(message), recipient_project=self._project_id, recipient_session=self._session_id,
-        ) == "imported":
+    def _signed_receive_enabled(self) -> bool:
+        from ..storage_format import StorageFeature, feature_enabled
+
+        return feature_enabled(self._inbox.observed_epoch, StorageFeature.RELAY_INBOX_EFFECT)
+
+    def _publish(self, join: Join, message: Message) -> None:
+        from ..authority import AuthorityRefusal
+        from .authority import receive
+
+        if not self._signed_receive_enabled():
+            if message.authority_envelope is not None:
+                raise InboxError("relay authority requires the relay inbox effect epoch")
+            imported = self._inbox.publish_relay_information(
+                _inbox_message(message), recipient_project=self._project_id, recipient_session=self._session_id,
+            ) == "imported"
+        else:
+            try:
+                imported = receive(
+                    self._inbox, _inbox_message(message), message.authority_envelope, address=join.address,
+                    device=self._device, project=self._project_id, session=self._session_id,
+                    expired=message.expires_at <= self._now(),
+                )
+            except (AuthorityRefusal, OSError):
+                raise InboxError("cannot prove relay authority effect") from None
+        if imported:
             self._notify()

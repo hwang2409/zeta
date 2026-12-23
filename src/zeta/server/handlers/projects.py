@@ -284,7 +284,7 @@ class ProjectRequests:
         )
         state = self.inbox.read(project.project_id)
         projected = [
-            self.inbox.decorate(project.project_id, item) for item in state[status]
+            self.inbox.decorate(item) for item in state[status]
         ]
         messages = [self._bounded_message(fits, item) for item in projected]
         projected_by_id = {item["id"]: item for item in projected}

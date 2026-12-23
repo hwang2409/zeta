@@ -91,7 +91,7 @@ def install_authority(home, destination_session_id, operation_digest, *, epoch, 
         raise RemoteOperationRefusal("incompatible session operation record")
 
     def validate_present(fd):
-        state = Transaction(fd).read()
+        state = Transaction(fd, epoch).read()
         if state is None:
             raise RemoteOperationRefusal("mesh authority state is unsafe or unavailable")
         if destination_session_id in state.index.destinations:

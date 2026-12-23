@@ -13,6 +13,7 @@ import httpx
 
 from .address import valid_address
 from .credential import BEARER, ID, Credential, validate_origin
+from .message import AUTHORITY_CAPABILITY, AUTHORITY_FIELD, valid_authority_carrier
 
 KINDS = frozenset({"bug_report", "change_request", "question", "info", "reply"})
 _MAX_CURSOR = 2**63 - 1
@@ -23,7 +24,7 @@ _LINE_END = re.compile(rb"\r\n?|\n")
 _CODES = frozenset({
     "unauthorized", "address_in_use", "join_limit", "recipient_not_joined", "id_conflict",
     "cursor_not_issued", "capacity", "busy", "request_too_large", "invalid_request",
-    "machine_slug_in_use", "forbidden",
+    "machine_slug_in_use", "forbidden", "capability_unavailable", "idempotency_conflict",
 })
 
 
@@ -50,6 +51,7 @@ class Join:
     address: str
     bearer: str = field(repr=False)
     lease_expires_at: datetime
+    capabilities: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -78,6 +80,8 @@ class Message:
     in_reply_to: str | None
     created_at: datetime
     expires_at: datetime
+    authority_envelope: str | None = field(default=None, repr=False)
+    wire_created_at: str | None = field(default=None, compare=False, repr=False)
 
 
 def _object(raw: bytes) -> dict[str, Any]:
@@ -134,7 +138,20 @@ def _valid_text(kind: str, title: str, body: str) -> bool:
         return False
 
 
-def _message(row: dict) -> Message:
+def _capabilities(value: object) -> tuple[str, ...]:
+    if (not isinstance(value, list) or len(value) > 16
+            or not all(isinstance(name, str) and 1 <= len(name) <= 64 and name.isascii() for name in value)
+            or value != sorted(set(value))):
+        return ()
+    return tuple(value)
+
+
+def _message(row: dict, *, authority: bool) -> Message:
+    envelope = None
+    if authority and AUTHORITY_FIELD in row:
+        envelope = row[AUTHORITY_FIELD]
+        if not valid_authority_carrier(envelope):
+            raise RelayProtocolError("invalid relay authority carrier")
     kind, title, body = row.get("kind"), row.get("title"), row.get("body")
     if not all(isinstance(value, str) for value in (kind, title, body)) or not _valid_text(kind, title, body):
         raise RelayProtocolError("invalid relay message content")
@@ -144,7 +161,7 @@ def _message(row: dict) -> Message:
     return Message(
         _matched(row, "id", ID), _address(row, "from"), _matched(row, "from_session_id", ID),
         _address(row, "to"), _matched(row, "to_session_id", ID), kind, title, body, reply,
-        _timestamp(row, "created_at"), _timestamp(row, "expires_at"),
+        _timestamp(row, "created_at"), _timestamp(row, "expires_at"), envelope, row["created_at"],
     )
 
 
@@ -176,7 +193,7 @@ async def _lines(response: httpx.Response) -> AsyncIterator[bytes]:
         raise RelayProtocolError("incomplete relay stream line")
 
 
-async def _frames(response: httpx.Response) -> AsyncIterator[tuple[int, Message]]:
+async def _frames(response: httpx.Response, *, authority: bool) -> AsyncIterator[tuple[int, Message]]:
     fields: dict[bytes, bytes] = {}
     last_cursor = 0
     async for line in _lines(response):
@@ -187,7 +204,7 @@ async def _frames(response: httpx.Response) -> AsyncIterator[tuple[int, Message]
             if cursor <= last_cursor:
                 raise RelayProtocolError("relay stream cursors must increase")
             last_cursor = cursor
-            yield cursor, _message(_object(fields[b"data"]))
+            yield cursor, _message(_object(fields[b"data"]), authority=authority)
             fields.clear()
             continue
         key, separator, value = line.partition(b":")
@@ -264,14 +281,26 @@ class RelayClient:
         raise RelayTransportError("relay HTTP close failed")
 
     async def join(self, project_id: str, session_id: str, name: str) -> Join:
+        request = {"project_id": project_id, "session_id": session_id, "name": name}
+        try:
+            health = await self._health()
+        except (RelayError, RelayTransportError, RelayProtocolError):
+            health = {}
+        offered = (AUTHORITY_CAPABILITY,) if AUTHORITY_CAPABILITY in _capabilities(health.get("capabilities")) else ()
+        if offered:
+            request["capabilities"] = list(offered)
         data, _ = await _request(
             self._http, "POST", "/relay/api/join", (201,), headers=_auth(self._credential.bearer),
-            json={"project_id": project_id, "session_id": session_id, "name": name},
+            json=request,
         )
         address = _address(data, "address")
         if address != f"{self._credential.slug}/{project_id}/{name}":
             raise RelayProtocolError("joined relay address does not match")
-        return Join(_matched(data, "join_id", ID), address, _matched(data, "bearer", BEARER), _timestamp(data, "lease_expires_at"))
+        echo = _capabilities(data.get("capabilities"))
+        return Join(
+            _matched(data, "join_id", ID), address, _matched(data, "bearer", BEARER),
+            _timestamp(data, "lease_expires_at"), offered if echo == offered else (),
+        )
 
     async def renew(self, join: Join) -> datetime:
         data, _ = await _request(self._http, "POST", "/relay/api/renew", (200,), headers=_auth(join.bearer))
@@ -296,14 +325,24 @@ class RelayClient:
             raise RelayProtocolError("invalid relay page cursor")
         return AddressPage(tuple(_address(item, "address") for item in items), next_cursor)
 
-    async def send(self, join: Join, id: str, to: str, kind: str, title: str, body: str, in_reply_to: str | None = None) -> Sent:
+    async def send(
+        self, join: Join, id: str, to: str, kind: str, title: str, body: str,
+        in_reply_to: str | None = None, *, authority_envelope: str | None = None,
+    ) -> Sent:
         if not ID.fullmatch(id) or (in_reply_to is not None and not ID.fullmatch(in_reply_to)):
             raise RelayError(422, "invalid_request")
         if not _valid_text(kind, title, body):
             raise RelayError(422, "invalid_request")
+        request = {"id": id, "to": to, "kind": kind, "title": title, "body": body, "in_reply_to": in_reply_to}
+        if authority_envelope is not None:
+            if not valid_authority_carrier(authority_envelope):
+                raise RelayError(422, "invalid_request")
+            if AUTHORITY_CAPABILITY not in join.capabilities:
+                raise RelayError(409, "capability_unavailable")
+            request[AUTHORITY_FIELD] = authority_envelope
         try:
             content = json.dumps(
-                {"id": id, "to": to, "kind": kind, "title": title, "body": body, "in_reply_to": in_reply_to},
+                request,
                 ensure_ascii=False, separators=(",", ":"),
             ).encode("utf-8")
         except UnicodeError:
@@ -332,7 +371,7 @@ class RelayClient:
                     raise RelayProtocolError("relay stream must be text/event-stream")
                 if on_open is not None:
                     on_open()
-                async for frame in _frames(response):
+                async for frame in _frames(response, authority=AUTHORITY_CAPABILITY in join.capabilities):
                     yield frame
             return
         except (httpx.HTTPError, httpx.InvalidURL, httpx.StreamError):
@@ -347,7 +386,10 @@ class RelayClient:
         return acked
 
     async def healthz(self) -> str:
+        return (await self._health())["status"]
+
+    async def _health(self) -> dict[str, Any]:
         data, _ = await _request(self._http, "GET", "/relay/healthz", (200,))
         if data.get("status") != "ok":
             raise RelayProtocolError("invalid relay health response")
-        return "ok"
+        return data

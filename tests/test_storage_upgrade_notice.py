@@ -15,10 +15,9 @@ from zeta.server.server import ZetaServer
 from zeta.storage_format import FEATURE_EPOCHS, WRITER_EPOCH, StorageFeature, advance
 from zeta.tui.app import create_app
 
-# verified attention stays gated at 23 even though the combined writer is 24
+# Verified attention is available from epoch 23, before the relay effect.
 _VERIFIED_EPOCH = FEATURE_EPOCHS[StorageFeature.VERIFIED_ATTENTION_REPLY]
 _OLDER = _VERIFIED_EPOCH - 1
-_COMMAND = f"zeta storage-format advance --expected-epoch {_OLDER} --target-epoch {WRITER_EPOCH}"
 # the newest home without the serve-gated features named below
 _SERVE_OLDER = FEATURE_EPOCHS[StorageFeature.TOOL_TIMING] - 1
 _SERVE_COMMAND = f"zeta storage-format advance --expected-epoch {_SERVE_OLDER} --target-epoch {WRITER_EPOCH}"
@@ -88,9 +87,10 @@ def test_tui_startup_shows_the_storage_upgrade_on_an_older_home(
         shown = _render_startup(app)
     finally:
         asyncio.run(app.close())
-    if epoch >= _VERIFIED_EPOCH:
+    if epoch == WRITER_EPOCH:
         assert "storage-format advance" not in shown
         return
-    assert _COMMAND in shown, "the TUI must show the advance command for an older home"
-    assert f"storage epoch {_OLDER}" in shown
-    assert StorageFeature.VERIFIED_ATTENTION_REPLY.value in shown
+    assert f"zeta storage-format advance --expected-epoch {epoch} --target-epoch {WRITER_EPOCH}" in shown
+    assert f"storage epoch {epoch}" in shown
+    assert StorageFeature.RELAY_INBOX_EFFECT.value in shown
+    assert (StorageFeature.VERIFIED_ATTENTION_REPLY.value in shown) == (epoch < _VERIFIED_EPOCH)

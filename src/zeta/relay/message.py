@@ -5,6 +5,9 @@ from __future__ import annotations
 import datetime as dt
 import re
 
+AUTHORITY_CAPABILITY = "relay_authority_envelope_v1"
+AUTHORITY_FIELD = "authority_envelope"
+
 MESSAGE_FIELDS = frozenset({
     "id", "from", "from_session_id", "to", "to_session_id", "kind", "title",
     "body", "in_reply_to", "created_at", "expires_at",
@@ -29,3 +32,12 @@ def is_timestamp(value: object) -> bool:
     except ValueError:
         return False
     return True
+
+
+def valid_authority_carrier(value: object) -> bool:
+    if not isinstance(value, str) or not 1 <= len(value) <= 8192:
+        return False
+    try:
+        return len(value.encode("utf-8")) <= 8192
+    except UnicodeEncodeError:
+        return False

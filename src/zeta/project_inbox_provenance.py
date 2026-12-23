@@ -2,13 +2,10 @@
 
 from __future__ import annotations
 
-from pathlib import Path
 from typing import Any
 
 from .authority import wire as w
 from .authority.store import InboxReceipt
-from .core.session import SessionLoopThreadLockError, read_session_metadata_locked
-from .core.session_files import SessionError
 from .project_registry import ProjectRegistry
 from .storage_format import StorageFeature, feature_enabled
 
@@ -28,40 +25,12 @@ def is_trusted(record: dict[str, Any]) -> bool:
 
 
 def decorate(
-    project_id: str,
     record: dict[str, Any],
-    sessions_root: Path,
     receipts: dict[str, InboxReceipt],
     *, registry: ProjectRegistry,
 ) -> dict[str, Any]:
-    if record.get("origin") == "relay":
-        enabled = False
-        recipient = record.get("to_session")
-        sender = record.get("from")
-        sender_address = sender.get("project") if isinstance(sender, dict) else None
-        if (
-            feature_enabled(
-                registry.observed_storage_epoch, StorageFeature.RELAY_ASSIGNMENT_SENDERS
-            )
-            and type(recipient) is str
-            and record.get("to_project") == project_id
-            and type(sender_address) is str
-        ):
-            try:
-                metadata = read_session_metadata_locked(sessions_root, recipient)
-            except SessionLoopThreadLockError:
-                raise
-            except (SessionError, OSError):
-                pass  # Missing, unsafe, or invalid metadata cannot grant authority.
-            else:
-                enabled = (
-                    metadata.project_id == project_id
-                    and metadata.parent_session_id is None
-                    and sender_address in metadata.relay_assignment_senders
-                )
-        return dict(record, author="agent", authority="trusted_assignment" if enabled else "information")
     if not delegation_enabled(registry):
-        return dict(record)
+        return dict(record, author="agent", authority="information") if record.get("origin") == "relay" else dict(record)
     author = "user" if record.get("origin") == "user" else "agent"
     result = dict(record, author=author, authority="information")
     receipt = receipts.get(record["id"])
@@ -79,4 +48,14 @@ def inbox_payload(record: dict[str, Any]) -> bytes:
 
 
 def matches_receipt(record: dict[str, Any], receipt: InboxReceipt) -> bool:
-    return w.sha(inbox_payload(record)) == receipt.payload_digest
+    if receipt.effect_digest is not None:
+        return record.get("origin") == "relay" and relay_effect_digest(record) == receipt.effect_digest
+    return record.get("origin") != "relay" and w.sha(inbox_payload(record)) == receipt.payload_digest
+
+
+def relay_effect_digest(record: dict[str, Any]) -> str:
+    effect = {key: record[key] for key in (
+        "schema_version", "origin", "id", "relay_message_id", "from", "to_project",
+        "to_session", "kind", "title", "body", "in_reply_to", "created_at",
+    )}
+    return w.sha(b"zeta.mesh.relay-inbox-effect.v1\0" + w.canonical(dict(effect, version=1)))[7:]
