@@ -450,8 +450,8 @@ async def test_admit_assignments_199_200_201_concurrency_duplicates_and_transiti
     # Cannot finish before relay_accepted.
     with pytest.raises(BudgetError):
         await owner_a.finish_assignment(loser)
-    await owner_a.mark_relay_accepted(loser)
-    await owner_a.mark_relay_accepted(loser)  # idempotent
+    await owner_a.mark_replies_accepted((loser,))
+    await owner_a.mark_replies_accepted((loser,))  # idempotent
     await owner_a.finish_assignment(loser)
     assert len(await owner_a.resident_reconciliation()) == 199
 
@@ -474,7 +474,7 @@ async def test_513_backlog_stable_prefix_and_utc_rollover_preservation(tmp_path)
 
     # Transition diverse states before UTC rollover: reserved, started, reply_intent, relay_accepted.
     await owner.mark_assignments_started([_hex_id(1)])
-    await owner.mark_relay_accepted(_hex_id(201))
+    await owner.mark_replies_accepted((_hex_id(201),))
 
     # Backward clock movement does not reopen an older day.
     clock.now = _T1 - timedelta(days=2)
@@ -590,7 +590,7 @@ async def test_near_ceiling_provider_attempt_capacity_refusal_and_terminal_recov
     max_env = RelayEnvelope(to=_MAX_ADDR, in_reply_to=aid, title=_MAX_TITLE)
     intent = await root_owner.stage_terminal_reply(aid, "ledger_capacity", max_env)
     assert intent.body_code == "ledger_capacity"
-    await root_owner.mark_relay_accepted(aid)
+    await root_owner.mark_replies_accepted((aid,))
     await root_owner.finish_assignment(aid)
 
     # 5. Now the previously refused attempt admission commits its marker and warning outbox!
@@ -935,7 +935,7 @@ async def test_active_reconciliation_zero_markers_rollover_stage_terminal_reply_
     assert stored["resident_reconciliation"][0]["state"] == "reply_intent"
 
     # 5. Subsequent terminalization steps on the new day also succeed and leave disk valid.
-    await owner.mark_relay_accepted(aid)
+    await owner.mark_replies_accepted((aid,))
     await owner.finish_assignment(aid)
     final_stored = json.loads(sidecar.read_bytes())
     final_raw, final_proj = _WindowLedger.parse(final_stored, _ROOT_ID).encode_checked()
@@ -962,7 +962,7 @@ async def test_unacknowledged_renewal_does_not_reserve_the_second_rollover(tmp_p
         completed = _hex_id(i)
         assert (await owner.admit_assignments([completed])).items[0].status == "admitted"
         await owner.stage_terminal_reply(completed, "ledger_capacity", _envelope(completed))
-        await owner.mark_relay_accepted(completed)
+        await owner.mark_replies_accepted((completed,))
         await owner.finish_assignment(completed)
     batch = await owner.admit_assignments([_hex_id(i) for i in range(2, 8)])
     assert batch.items[-1].status == "capacity_deferred"
@@ -978,7 +978,7 @@ async def test_unacknowledged_renewal_does_not_reserve_the_second_rollover(tmp_p
         failure = str(exc)
     assert failure is None, f"terminalization must survive the second midnight: {failure}"
     assert intent.window_id == _DAY_3
-    await owner.mark_relay_accepted(aid)
+    await owner.mark_replies_accepted((aid,))
     await owner.finish_assignment(aid)
 
     reopened = SessionTreeBudget(home, _ROOT_ID, _hex_id(100), clock=clock)
@@ -1132,7 +1132,7 @@ async def test_v3_publication_capacity_lifetime(tmp_path, monkeypatch, stop, pub
     ]
     intent = await owner.stage_terminal_reply(aid, "ledger_capacity", _envelope(aid))
     assert intent.window_id == _DAY_2
-    await owner.mark_relay_accepted(aid)
+    await owner.mark_replies_accepted((aid,))
     await owner.finish_assignment(aid)
     assert not await owner.resident_reconciliation()
     assert (await owner.admit_assignments([next_id])).items[0].status == "admitted"

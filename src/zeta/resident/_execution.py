@@ -41,6 +41,8 @@ if TYPE_CHECKING:
     from .runtime import ResidentSession
 
 _POLL_INTERVAL_SECONDS = 2.0
+# Bound the number of accepted sends that can need stable-ID replay after a crash.
+_REPLY_ACCEPTANCE_BATCH_SIZE = 32
 _CLOSED_ERROR_CODE_RE = re.compile(r"[a-z0-9_]{1,64}\Z")
 _PROVIDER_UNAVAILABLE_CODES = frozenset({
     "provider_credentials_unavailable",
@@ -540,8 +542,8 @@ class ResidentExecutionOwner:
                     rec, state, relay_send_blocked=relay_send_blocked
                 )
             elif rec.state in {"reply_intent", "relay_accepted"}:
-                relay_send_blocked, _progressed = await self._reconcile_terminal_record(
-                    rec, relay_send_blocked=relay_send_blocked
+                relay_send_blocked, _progressed = await self._reconcile_terminal_batch(
+                    (rec,), relay_send_blocked=relay_send_blocked
                 )
         self._started_reconciliation_done = True
 
@@ -625,88 +627,98 @@ class ResidentExecutionOwner:
         updated = await self._find_reconciliation_record(assignment_id)
         if updated is None:
             return relay_send_blocked
-        relay_send_blocked, _progressed = await self._reconcile_terminal_record(
-            updated, relay_send_blocked=relay_send_blocked
+        relay_send_blocked, _progressed = await self._reconcile_terminal_batch(
+            (updated,), relay_send_blocked=relay_send_blocked
         )
         return relay_send_blocked
 
-    async def _reconcile_terminal_record(
+    async def _reconcile_terminal_batch(
         self,
-        rec: ResidentReconciliation,
+        records: Sequence[ResidentReconciliation],
         *,
-        relay_send_blocked: bool,
+        relay_send_blocked: bool = False,
     ) -> tuple[bool, bool]:
-        intent = rec.reply_intent()
-        if intent is None:
-            return relay_send_blocked, False
-        aid = rec.assignment_id
+        accepted: list[str] = []
+        ready: list[tuple[str, ReplyIntent, bool]] = []
         inbox = self._inbox()
-        try:
-            claim_status = await asyncio.to_thread(
-                _ensure_claimed_or_done_sync,
-                inbox,
-                self._session.project_id,
-                aid,
-                self._session.session_id,
-                intent.body_code,
-            )
-        except InboxBusyError:
-            self._mark_inbox_degraded()
-            return relay_send_blocked, False
+        session = self._session
+        claim_busy = False
+        for rec in records:
+            if self._stopping():
+                break
+            intent = rec.reply_intent()
+            if intent is None:
+                continue
+            aid = rec.assignment_id
+            try:
+                claim_status = await asyncio.to_thread(
+                    _ensure_claimed_or_done_sync,
+                    inbox,
+                    session.project_id,
+                    aid,
+                    session.session_id,
+                    intent.body_code,
+                )
+            except InboxBusyError:
+                claim_busy = True
+                if rec.state == "reply_intent":
+                    # Do not send a later reply ahead of a busy inbox item.
+                    relay_send_blocked = True
+                    break
+                continue
 
-        if claim_status == "already_done":
+            already_done = claim_status == "already_done"
             if rec.state == "reply_intent":
-                await self._mark_relay_accepted(aid)
+                if not already_done:
+                    if self._stopping() or relay_send_blocked:
+                        break
+                    if not await self._dispatch_reply_intent(intent):
+                        relay_send_blocked = True
+                        break
+                accepted.append(aid)
+            ready.append((aid, intent, already_done))
+
+        # The only shared durability boundary: these immutable replies were all
+        # accepted (or already done). Until this commit, a crash replays the same
+        # relay IDs. After it, none of these rows needs another remote send.
+        if accepted:
+            try:
+                await session.budget.mark_replies_accepted(accepted)
+            except BudgetError:
+                session._fail_runtime_budget()
+                raise
+
+        progressed = bool(accepted)
+        for aid, intent, already_done in ready:
+            if not already_done:
+                try:
+                    await asyncio.to_thread(
+                        _complete_inbox_sync,
+                        inbox,
+                        session.project_id,
+                        aid,
+                        session.session_id,
+                        intent.body_code,
+                    )
+                except InboxBusyError:
+                    self._mark_inbox_degraded()
+                    continue
+            # Keep cleanup per item: do not let subsequent completions prune
+            # the done record needed to recover this row after a crash.
             await self._finish_and_ack(aid)
             self._clear_inbox_degraded()
-            return relay_send_blocked, True
-
-        progressed = False
-        if rec.state == "reply_intent":
-            relay_send_blocked, sent = await self._dispatch_reply_intent(
-                aid, intent, relay_send_blocked=relay_send_blocked
-            )
-            if not sent:
-                return relay_send_blocked, False
             progressed = True
-
-        # Now in relay_accepted: local inbox completion requires no remote delivery.
-        try:
-            await asyncio.to_thread(
-                _complete_inbox_sync,
-                inbox,
-                self._session.project_id,
-                aid,
-                self._session.session_id,
-                intent.body_code,
-            )
-        except InboxBusyError:
+        if claim_busy:
             self._mark_inbox_degraded()
-            return relay_send_blocked, progressed
+        return relay_send_blocked, progressed
 
-        await self._finish_and_ack(aid)
-        self._clear_inbox_degraded()
-        return relay_send_blocked, True
-
-    async def _dispatch_reply_intent(
-        self,
-        assignment_id: str,
-        intent: ReplyIntent,
-        *,
-        relay_send_blocked: bool,
-    ) -> tuple[bool, bool]:
-        if self._session._shutdown_latched or relay_send_blocked:
-            return relay_send_blocked, False
+    async def _dispatch_reply_intent(self, intent: ReplyIntent) -> bool:
         if not self._relay_is_live():
             self._session._refresh_health()
-            return True, False
+            return False
         sent_ok = await self._send_terminal_reply(intent)
-        if not sent_ok:
-            self._session._set_relay_send_degraded(True)
-            return True, False
-        self._session._set_relay_send_degraded(False)
-        await self._mark_relay_accepted(assignment_id)
-        return False, True
+        self._session._set_relay_send_degraded(not sent_ok)
+        return sent_ok
 
     def _relay_is_live(self) -> bool:
         relay_status = self._session.loop.relay_status()
@@ -783,13 +795,13 @@ class ResidentExecutionOwner:
     ) -> bool:
         """Drain relay_accepted locally first, then reply_intent when relay is live."""
         if await self._drain_reconciliation_state(
-            ordered, target_state="relay_accepted", stop_on_relay_block=False
+            ordered, target_state="relay_accepted"
         ):
             return True
         if self._stopping() or not self._relay_is_live():
             return False
         return await self._drain_reconciliation_state(
-            ordered, target_state="reply_intent", stop_on_relay_block=True
+            ordered, target_state="reply_intent"
         )
 
     async def _drain_reconciliation_state(
@@ -797,21 +809,18 @@ class ResidentExecutionOwner:
         ordered: list[tuple[ResidentReconciliation, _InboxRecordState | None]],
         *,
         target_state: Literal["relay_accepted", "reply_intent"],
-        stop_on_relay_block: bool,
     ) -> bool:
+        records = [rec for rec, _ in ordered if rec.state == target_state]
         progressed = False
-        relay_send_blocked = False
-        for rec, _state in ordered:
+        batch_size = _REPLY_ACCEPTANCE_BATCH_SIZE if target_state == "reply_intent" else 1
+        for offset in range(0, len(records), batch_size):
             if self._stopping():
-                return False
-            if rec.state != target_state:
-                continue
-            relay_send_blocked, item_progressed = await self._reconcile_terminal_record(
-                rec, relay_send_blocked=relay_send_blocked
+                break
+            blocked, batch_progressed = await self._reconcile_terminal_batch(
+                records[offset : offset + batch_size]
             )
-            if item_progressed:
-                progressed = True
-            if stop_on_relay_block and relay_send_blocked:
+            progressed |= batch_progressed
+            if blocked:
                 break
         return progressed
 
@@ -1412,13 +1421,6 @@ class ResidentExecutionOwner:
             return await self._session.budget.stage_terminal_reply(
                 assignment_id, reason, envelope
             )
-        except BudgetError:
-            self._session._fail_runtime_budget()
-            raise
-
-    async def _mark_relay_accepted(self, assignment_id: str) -> None:
-        try:
-            await self._session.budget.mark_relay_accepted(assignment_id)
         except BudgetError:
             self._session._fail_runtime_budget()
             raise

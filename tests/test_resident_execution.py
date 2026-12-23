@@ -21,6 +21,7 @@ from tests.test_resident_lifecycle import (
     _RelayWire,
     _write_account,
 )
+from zeta.core import session_tree_budget
 from zeta.core.session import SessionManager
 from zeta.core.session_tree_budget import (
     RESIDENT_ASSIGNMENT_LIMIT,
@@ -1092,7 +1093,7 @@ async def test_restart_crash_matrix_reserved_started_intent_accept_and_done_auth
         await r2.close("done")
         await sender2.aclose()
 
-    # Case 3: `reply_intent` where relay ALREADY accepted 201 before `mark_relay_accepted` ->
+    # Case 3: `reply_intent` where relay ALREADY accepted 201 before `mark_replies_accepted` ->
     # restart resends SAME reply_id, relay returns 200 (zero duplicate!), completes inbox!
     home3, _, sid3, pid3, addr3 = await _create_resident_fixture_async(tmp_path / "replay_200")
     wire3 = _RelayWire()
@@ -1185,7 +1186,7 @@ async def test_restart_crash_matrix_reserved_started_intent_accept_and_done_auth
             asyncio.run(b.admit_assignments([aid4]))
             asyncio.run(b.mark_assignments_started([aid4]))
             asyncio.run(b.stage_terminal_reply(aid4, "outcome_unknown", env))
-            asyncio.run(b.mark_relay_accepted(aid4))
+            asyncio.run(b.mark_replies_accepted((aid4,)))
         finally:
             opened.store.close()
             mgr._storage_lease.close()
@@ -1581,10 +1582,99 @@ async def test_relay_outage_513_backlog_utc_rollover_and_reconnect_drain(
         assert h_after.assignments["used"] == 3
         assert h_after.assignments["reconciling"] == 0
         assert len(executed_day2) == 3
-        assert len(_sent_replies(wire.fake, _SENDER_ADDRESS)) == 512
+        replies = _sent_replies(wire.fake, _SENDER_ADDRESS)
+        assert len(replies) == 512
+        assert [reply["in_reply_to"] for reply in replies] == pre_ids + new_ids[:2]
+        assert [reply["id"] for reply in replies] == [
+            resident_reply_id(aid) for aid in pre_ids + new_ids[:2]
+        ]
     finally:
         await resident.close("done")
         await sender_client.aclose()
+
+
+@pytest.mark.platform
+@pytest.mark.asyncio
+@pytest.mark.parametrize("published", [False, True], ids=["before-publish", "after-publish"])
+async def test_reconnect_recovers_both_sides_of_reply_acceptance_batch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, published: bool,
+) -> None:
+    clock = _MutableClock(_DAY_1)
+    home, _, sid, pid, addr = await _create_resident_fixture_async(tmp_path)
+    wire = _RelayWire()
+    await _enroll_relay(home, wire)
+    sender, _ = await _join_sender(wire)
+    ids = [_hex_id(n) for n in (603, 602, 601)]  # inbox order, not ledger sort order
+    outage = True
+    block_tail = True
+    attempts: list[str] = []
+
+    async def gated_handle(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/send"):
+            aid = json.loads(request.content)["in_reply_to"]
+            if outage:
+                raise httpx.ConnectError("relay send outage")
+            attempts.append(aid)
+            if aid == ids[-1] and block_tail:
+                raise httpx.ConnectError("relay accepted only the prefix")
+        return await wire._handle(request)
+
+    wire.handler = gated_handle  # type: ignore[assignment]
+    for i, aid in enumerate(ids):
+        await asyncio.to_thread(
+            _publish_relay_inbox_message, home, pid, sid, addr,
+            message_id=aid, created_at=f"2027-07-01T12:00:0{i}Z",
+        )
+
+    publish = session_tree_budget.atomic_publish_file
+
+    def interrupt_acceptance(fd: int, filename: str, raw: bytes) -> None:
+        if filename == "session_tree_budget.json":
+            rows = json.loads(raw)["resident_reconciliation"]
+            accepted = {row["assignment_id"] for row in rows if row["state"] == "relay_accepted"}
+            if accepted == set(ids[:2]):
+                if published:
+                    publish(fd, filename, raw)
+                raise OSError("lost resident at acceptance publication")
+        publish(fd, filename, raw)
+
+    try:
+        resident = await ResidentSession.open(home, sid, pid, relay_transport=wire, clock=clock)
+        try:
+            await await_or_fail(resident.wait_until_idle(), what="three pending replies under outage")
+            assert resident.health().assignments["reconciling"] == 3
+            with monkeypatch.context() as fault:
+                fault.setattr(session_tree_budget, "atomic_publish_file", interrupt_acceptance)
+                outage = False
+                resident.wake_inbox()
+                await await_or_fail(resident.wait_until_idle(), what="acceptance publication interrupted")
+            assert attempts == [*ids, ids[-1]]  # bridge retries the tail transport error once
+            rows = await resident.budget.resident_reconciliation()
+            assert {row.assignment_id: row.state for row in rows} == {
+                aid: "relay_accepted" if published and aid in ids[:2] else "reply_intent"
+                for aid in ids
+            }
+            assert (await asyncio.to_thread(_read_inbox_snapshot, home, pid))["done"] == []
+            outcome = await await_or_fail(resident.run(), what="resident fails closed on publication loss")
+            assert outcome.exit_code == EXIT_STORAGE_OR_RUNTIME_ERROR
+            assert outcome.reason == "assignment_budget_unreadable"
+        finally:
+            await resident.close("done")
+
+        attempts.clear()
+        block_tail = False
+        reopened = await ResidentSession.open(home, sid, pid, relay_transport=wire, clock=clock)
+        try:
+            await await_or_fail(reopened.wait_until_idle(), what="batch recovered after restart")
+            assert attempts == (ids[-1:] if published else ids)
+            assert not await reopened.budget.resident_reconciliation()
+            assert [reply["id"] for reply in _sent_replies(wire.fake, _SENDER_ADDRESS)] == [
+                resident_reply_id(aid) for aid in ids
+            ]
+        finally:
+            await reopened.close("done")
+    finally:
+        await sender.aclose()
 
 
 @pytest.mark.asyncio
