@@ -5,27 +5,30 @@ import copy
 import json
 import os
 import stat
+import threading
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
-from tests.support.owned import await_or_fail
+from tests.support.owned import await_or_fail, hang_guard
 from tests.test_session_tree_budget_enforcement import (
     _Attempt,
     _Backend,
     _control,
     _end,
 )
+from zeta.core import session_files, session_tree_budget
 from zeta.core.context_parts.admission import SessionRequestAdmission
 from zeta.core.session import SessionManager
 from zeta.core.session_tree_budget import (
     _MAX_ATTEMPT_TOKENS,
     _MAX_BYTES,
     _MAX_LIMIT,
-    _MAX_RESIDENT_RECONCILIATION,
-    _MAX_RESIDENT_RECORD_BYTES,
     RESIDENT_ASSIGNMENT_LIMIT,
     RESIDENT_LIMITS,
     RESIDENT_WINDOW_POLICY,
@@ -41,9 +44,13 @@ from zeta.core.session_tree_budget import (
     RelayEnvelope,
     SessionTreeBudget,
     _WindowLedger,
-    canonical_record_bytes,
     render_resident_reply_body,
     resident_reply_id,
+)
+from zeta.core.session_tree_budget._resident import (
+    _MAX_RESIDENT_RECONCILIATION,
+    _MAX_RESIDENT_RECORD_BYTES,
+    canonical_record_bytes,
 )
 from zeta.memory.provider import complete_reconciliation
 from zeta.protocol.types import MessageOrigin, StreamEventType
@@ -874,7 +881,7 @@ async def test_active_reconciliation_zero_markers_rollover_stage_terminal_reply_
         source_kind="foreground",
     )
     base["outbox"] = list(seed_ledger.outbox)
-    _padding_outbox_events(_ROOT_ID, 0, base)
+    older_events = _padding_outbox_events(_ROOT_ID, 0, base)
 
     # Fine-tune with current-day assignment_ids (35 bytes each) until right at the projected 1 MiB ceiling.
     extra_idx = 200
@@ -899,10 +906,20 @@ async def test_active_reconciliation_zero_markers_rollover_stage_terminal_reply_
     with pytest.raises(BudgetError, match="invalid session tree budget data"):
         _WindowLedger.parse(over_boundary, _ROOT_ID)
 
-    # 3. Commit valid near-ceiling ledger, advance UTC day with zero markers, and stage max-size terminal reply.
-    _write_sidecar(sidecar, base)
+    # Without draining, the bounded outbox can block a rollover: it cannot append
+    # the new event and still leave room for another. The prior file stays intact.
+    before = _write_sidecar(sidecar, base)
     clock.now = _T2
     max_env = RelayEnvelope(to=_MAX_ADDR, in_reply_to=aid, title=_MAX_TITLE)
+    with pytest.raises(BudgetError, match="ledger exceeds reserved capacity"):
+        await owner.stage_terminal_reply(aid, "ledger_capacity", max_env)
+    assert sidecar.read_bytes() == before
+
+    # Acknowledge one old event before midnight to make room for both the new
+    # event and the renewed reservation. The day-one warning stays unacknowledged.
+    clock.now = _T1
+    await owner._ack_window_event(older_events[0]["event_id"])
+    clock.now = _T2
     intent = await owner.stage_terminal_reply(aid, "ledger_capacity", max_env)
     assert intent.assignment_id == aid
     assert intent.body_code == "ledger_capacity"
@@ -924,6 +941,201 @@ async def test_active_reconciliation_zero_markers_rollover_stage_terminal_reply_
     final_raw, final_proj = _WindowLedger.parse(final_stored, _ROOT_ID).encode_checked()
     assert len(final_raw) == final_proj <= _MAX_BYTES
     assert final_stored["resident_reconciliation"] == []
+
+
+async def test_unacknowledged_renewal_does_not_reserve_the_second_rollover(tmp_path, monkeypatch):
+    # test-contract: seam lower only the ceiling to reach capacity with public admissions.
+    monkeypatch.setattr(session_tree_budget, "_MAX_BYTES", 3780)
+    home, sidecar = _setup_home(tmp_path)
+    clock = Clock()
+    owner = SessionTreeBudget(home, _ROOT_ID, _OWNER_INC, clock=clock)
+    await owner.create(RESIDENT_LIMITS, window_policy=RESIDENT_WINDOW_POLICY, assignment_limit=200)
+    aid = _hex_id(1)
+    assert (await owner.admit_assignments([aid])).items[0].status == "admitted"
+    await owner.mark_assignments_started([aid])
+
+    clock.now = _T2
+    assert (await owner.snapshot()).window_id == _DAY_2
+    # Retain a few completed IDs for day two only. These occupy admission space,
+    # but fall away at the next midnight so a fresh reservation can fit.
+    for i in range(20, 23):
+        completed = _hex_id(i)
+        assert (await owner.admit_assignments([completed])).items[0].status == "admitted"
+        await owner.stage_terminal_reply(completed, "ledger_capacity", _envelope(completed))
+        await owner.mark_relay_accepted(completed)
+        await owner.finish_assignment(completed)
+    batch = await owner.admit_assignments([_hex_id(i) for i in range(2, 8)])
+    assert batch.items[-1].status == "capacity_deferred"
+    before = json.loads(sidecar.read_bytes())
+    assert before["in_flight_attempts"] == []
+    assert [(ev["transition"], ev["window_id"]) for ev in before["outbox"]] == [("renewal", _DAY_2)]
+
+    clock.now = _T3
+    failure = None
+    try:
+        intent = await owner.stage_terminal_reply(aid, "ledger_capacity", _envelope(aid))
+    except BudgetError as exc:
+        failure = str(exc)
+    assert failure is None, f"terminalization must survive the second midnight: {failure}"
+    assert intent.window_id == _DAY_3
+    await owner.mark_relay_accepted(aid)
+    await owner.finish_assignment(aid)
+
+    reopened = SessionTreeBudget(home, _ROOT_ID, _hex_id(100), clock=clock)
+    assert (await reopened.snapshot()).window_id == _DAY_3
+    assert aid not in {row.assignment_id for row in await reopened.resident_reconciliation()}
+    after = json.loads(sidecar.read_bytes())
+    assert after["in_flight_attempts"] == []
+    assert [(ev["transition"], ev["window_id"]) for ev in after["outbox"]] == [
+        ("renewal", _DAY_2), ("renewal", _DAY_3),
+    ]
+
+
+@pytest.mark.parametrize(("stop", "published"), [
+    ("success", True),
+    ("cancel-lock", False),
+    ("cancel-worker", True),
+    ("cancel-delivery", True),
+    ("open", False),
+    ("fdopen", False),
+    ("write", False),
+    ("flush", False),
+    ("file-fsync", False),
+    ("replace", False),
+    ("directory-fsync", True),  # rename is visible even if the durability barrier fails
+    ("restart", True),
+    ("duplicate", True),
+])
+async def test_v3_publication_capacity_lifetime(tmp_path, monkeypatch, stop, published):
+    # test-contract: seam one reserved row fits with the stored renewal, but two do not.
+    monkeypatch.setattr(session_tree_budget, "_MAX_BYTES", 3100)
+    home, sidecar = _setup_home(tmp_path)
+    clock = Clock()
+    owner = SessionTreeBudget(home, _ROOT_ID, _OWNER_INC, clock=clock)
+    await owner.create(RESIDENT_LIMITS, window_policy=RESIDENT_WINDOW_POLICY, assignment_limit=200)
+    clock.now = _T2
+    assert (await owner.snapshot()).window_id == _DAY_2
+    before = sidecar.read_bytes()
+    aid, next_id = _hex_id(1), _hex_id(2)
+    updates, deliveries = [], []
+    owner.on_update = updates.append
+
+    async def deliver(events):
+        deliveries.extend(events)
+
+    owner.on_window_events = deliver
+    entered = asyncio.Event()
+    released = threading.Event()
+    loop = asyncio.get_running_loop()
+
+    async def cancel_at_seam():
+        task = asyncio.create_task(owner.admit_assignments([aid]))
+        if stop == "cancel-lock":
+            # Task dispatch queues on the held lock before this callback.
+            loop.call_soon(entered.set)
+        try:
+            await await_or_fail(entered.wait(), what=stop)
+        finally:
+            task.cancel()
+            released.set()
+            with pytest.raises(asyncio.CancelledError):
+                await await_or_fail(task, what=f"drain {stop}")
+
+    def disk_failure(*args, **kwargs):
+        raise OSError(f"injected {stop}")
+
+    def patch_publication(patch):
+        # Replace only the filesystem calls made by the real atomic writer.
+        writer_os = SimpleNamespace(**vars(os))
+        patch.setattr(session_files, "os", writer_os)
+        open_session_file = session_files.open_session_file
+
+        def open_file(fd, name, flags):
+            if name.startswith(f".{sidecar.name}."):
+                disk_failure()
+            return open_session_file(fd, name, flags)
+
+        @contextmanager
+        def open_stream(fd, mode):
+            with os.fdopen(fd, mode) as stream:
+                handle = Mock(wraps=stream)
+                setattr(handle, stop, disk_failure)
+                yield handle
+
+        def sync(fd):
+            is_directory = stat.S_ISDIR(os.fstat(fd).st_mode)
+            if is_directory == (stop == "directory-fsync"):
+                disk_failure()
+            os.fsync(fd)
+
+        match stop:
+            case "open":
+                patch.setattr(session_files, "open_session_file", open_file)
+            case "fdopen" | "replace":
+                setattr(writer_os, stop, disk_failure)
+            case "write" | "flush":
+                writer_os.fdopen = open_stream
+            case "file-fsync" | "directory-fsync":
+                writer_os.fsync = sync
+            case _:
+                pytest.fail(f"unknown publication step: {stop}")
+
+    if stop == "cancel-lock":
+        async with owner._updates:
+            await cancel_at_seam()
+    elif stop == "cancel-worker":
+        publish = session_tree_budget.atomic_publish_file
+
+        def blocked_publish(*args):
+            loop.call_soon_threadsafe(entered.set)
+            assert released.wait(timeout=hang_guard(10)), "publication worker was not released"
+            publish(*args)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(session_tree_budget, "atomic_publish_file", blocked_publish)
+            await cancel_at_seam()
+    elif stop == "cancel-delivery":
+        async def blocked_delivery(events):
+            entered.set()
+            await asyncio.wait_for(asyncio.Event().wait(), timeout=hang_guard(10))
+
+        owner.on_window_events = blocked_delivery
+        await cancel_at_seam()
+    elif stop in {"success", "restart", "duplicate"}:
+        inputs = [aid, aid] if stop == "duplicate" else [aid]
+        batch = await owner.admit_assignments(inputs)
+        assert [item.status for item in batch.items] == (
+            ["admitted", "duplicate"] if stop == "duplicate" else ["admitted"]
+        )
+        assert len(deliveries) == 1
+    else:
+        with monkeypatch.context() as patch:
+            patch_publication(patch)
+            with pytest.raises(BudgetError, match="storage unavailable"):
+                await owner.admit_assignments([aid])
+        assert not deliveries
+
+    assert len(updates) == int(published and stop != "directory-fsync")
+    assert not list(sidecar.parent.glob(f".{sidecar.name}.*.tmp"))
+    if not published:
+        assert sidecar.read_bytes() == before
+    if stop == "restart" or not published or stop == "directory-fsync":
+        owner = SessionTreeBudget(home, _ROOT_ID, _hex_id(100), clock=clock)
+    else:
+        owner.on_window_events = None
+
+    rows = await owner.resident_reconciliation()
+    assert [row.assignment_id for row in rows] == ([aid] if published else [])
+    batch = await owner.admit_assignments([aid, next_id])
+    assert [item.status for item in batch.items] == [
+        "duplicate" if published else "admitted", "capacity_deferred",
+    ]
+    intent = await owner.stage_terminal_reply(aid, "ledger_capacity", _envelope(aid))
+    assert intent.window_id == _DAY_2
+    await owner.mark_relay_accepted(aid)
+    await owner.finish_assignment(aid)
+    assert not await owner.resident_reconciliation()
+    assert (await owner.admit_assignments([next_id])).items[0].status == "admitted"
 
 
 async def test_relay_bridge_send_supports_caller_message_id_and_preserves_old_callers(tmp_path):

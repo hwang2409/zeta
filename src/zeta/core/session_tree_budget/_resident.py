@@ -481,7 +481,6 @@ def apply_admit_assignments(
     ids: Any,
     refusal_envelopes: Mapping[str, RelayEnvelope] | None,
     *,
-    max_bytes: int,
     is_timestamp: Any,
     error_factory: Any,
     item_cls: Any,
@@ -505,22 +504,6 @@ def apply_admit_assignments(
     by_id = {row["assignment_id"]: row for row in ledger.reconciliation}
     now_ts = max(ledger._observed_at, bucket.updated_at)
 
-    def _fits(extra_rows: int) -> bool:
-        total_rows = len(ledger.reconciliation) + extra_rows
-        if total_rows > _MAX_RESIDENT_RECONCILIATION:
-            return False
-        try:
-            raw, projected = ledger.encode_checked(extra_reconciliation=extra_rows)
-        except error_factory:
-            return False
-        if len(raw) > max_bytes:
-            return False
-        if extra_rows > 0:
-            existing_count = len(ledger.reconciliation)
-            commas = extra_rows if existing_count > 0 else max(0, extra_rows - 1)
-            projected += extra_rows * _MAX_RESIDENT_RECORD_BYTES + commas
-        return projected <= max_bytes
-
     results: list[Any] = []
     seen_in_batch: set[str] = set()
     staged = 0
@@ -540,7 +523,7 @@ def apply_admit_assignments(
             row = {"assignment_id": aid, "state": "reserved", "reserved_at": now_ts}
             id_pos = _sorted_insert_str(bucket.assignment_ids, aid)
             row_pos = _sorted_insert(ledger.reconciliation, row)
-            if _fits(hypothetical_over_limit):
+            if ledger.can_publish(extra_reconciliation=hypothetical_over_limit):
                 current_ids.add(aid)
                 by_id[aid] = row
                 seen_in_batch.add(aid)
@@ -562,7 +545,7 @@ def apply_admit_assignments(
             except ValueError as exc:
                 raise error_factory(str(exc)) from None
             row_pos = _sorted_insert(ledger.reconciliation, row)
-            if _fits(hypothetical_over_limit):
+            if ledger.can_publish(extra_reconciliation=hypothetical_over_limit):
                 by_id[aid] = row
                 seen_in_batch.add(aid)
                 ledger.dirty = True
@@ -574,7 +557,7 @@ def apply_admit_assignments(
                 stopped = True
                 results.append(item_cls(aid, "capacity_deferred", None))
         else:
-            if _fits(hypothetical_over_limit + 1):
+            if ledger.can_publish(extra_reconciliation=hypothetical_over_limit + 1):
                 hypothetical_over_limit += 1
                 seen_in_batch.add(aid)
                 staged += 1
@@ -722,90 +705,6 @@ def apply_mark_relay_accepted(
         ledger.tick(ledger.current)
         return ledger.snapshot()
     raise error_factory("resident reconciliation record not found")
-
-
-def worst_case_renewal_bytes(
-    ledger: Any,
-    metrics: tuple[str, ...],
-    renewal_bucket_bytes: int,
-) -> int:
-    """Return the exact worst-case byte growth of one UTC-day rollover bucket and renewal event."""
-    renewal_snap = ledger._snapshot(
-        "9999-12-30", dict.fromkeys(metrics, 0), 0, "9999-12-30T23:59:59.999999Z",
-    )
-    renewal_event = ledger._event_payload(
-        "renewal", renewal_snap, previous_window_id="0001-01-01", skipped_windows=date.max.toordinal(),
-    )
-    return renewal_bucket_bytes + len(canonical_record_bytes(renewal_event)) + 1
-
-
-def has_current_window_renewal(ledger: Any) -> bool:
-    """Return whether the ledger outbox already holds a renewal event for the current UTC window."""
-    return any(
-        ev["transition"] == "renewal" and ev["window_id"] == ledger.current
-        for ev in ledger.outbox
-    )
-
-
-def settlement_headroom_bytes(
-    ledger: Any,
-    metrics: tuple[str, ...],
-    max_attempt_tokens: int,
-    renewal_bucket_bytes: int,
-    budget_source_cls: Any,
-    *,
-    extra_reconciliation: int = 0,
-) -> int:
-    """Derive exact worst-case settlement and rollover headroom for a version-3 ledger."""
-    needs_reconciliation_renewal = (
-        (bool(ledger.reconciliation) or extra_reconciliation > 0)
-        and not has_current_window_renewal(ledger)
-    )
-    if not ledger.markers and not needs_reconciliation_renewal:
-        return 0
-    headroom = 0
-    if ledger.markers:
-        by_window: dict[str, list[dict[str, str]]] = {}
-        for marker in ledger.markers:
-            by_window.setdefault(marker["window_id"], []).append(marker)
-        for window_id, window_markers in by_window.items():
-            bucket = ledger.windows[window_id]
-            count = len(window_markers)
-            max_tokens = bucket.used["tokens"] + count * max_attempt_tokens
-            headroom += len(str(max_tokens)) - len(str(bucket.used["tokens"]))
-            worst_marker = max(
-                window_markers,
-                key=lambda item: len(item["source_session_id"]) + len(item["source_kind"]),
-            )
-            source = budget_source_cls(worst_marker["source_session_id"], worst_marker["source_kind"])
-            detail = {"metric": "tokens", "source_session_id": source.session_id, "source_kind": source.kind}
-            exhausted_snap = ledger._snapshot(
-                window_id, {**bucket.used, "tokens": max_tokens}, count, "9999-12-30T23:59:59.999999Z",
-            )
-            for threshold in ledger.policy.warning_percents:
-                if bucket.used["tokens"] * 100 < ledger.limits["tokens"] * threshold:
-                    warn_tokens = (ledger.limits["tokens"] * threshold + 99) // 100
-                    warn_snap = ledger._snapshot(
-                        window_id,
-                        {**bucket.used, "tokens": max(bucket.used["tokens"], warn_tokens)},
-                        count,
-                        "9999-12-30T23:59:59.999999Z",
-                    )
-                    warn_size = max(
-                        len(canonical_record_bytes(ledger._event_payload(
-                            "warning", snap, threshold_percent=threshold, **detail
-                        )))
-                        for snap in (warn_snap, exhausted_snap)
-                    )
-                    headroom += warn_size + 1
-            if bucket.used["tokens"] < ledger.limits["tokens"]:
-                exhausted_size = len(canonical_record_bytes(
-                    ledger._event_payload("exhausted", exhausted_snap, **detail)
-                ))
-                headroom += exhausted_size + 1
-    one_renewal = worst_case_renewal_bytes(ledger, metrics, renewal_bucket_bytes)
-    headroom += (len(ledger.markers) + (1 if needs_reconciliation_renewal else 0)) * one_renewal
-    return headroom
 
 
 def apply_finish_assignment(ledger: Any, assignment_id: str, *, error_factory: Any) -> Any:
