@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import os
 from collections.abc import Callable
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
 
 from ..core.session_files import SessionError
@@ -19,7 +19,12 @@ from ..core.session_operation.transaction import (
     pin_directory,
     prove,
 )
-from ..core.session_publication import owned_publication_attempt
+from ..core.session_publication import (
+    SessionPublicationInProgressError,
+    lock_stripes,
+    owned_publication_attempt,
+    stripe_index,
+)
 from ..core.session_tree_budget import (
     BudgetError,
     BudgetLimits,
@@ -95,7 +100,6 @@ def _publication(manager, session_id):
 
 
 def _invalid():
-    s.security_event()
     raise w.AuthorityRefusal("invalid_session_reservation")
 
 
@@ -180,7 +184,7 @@ def claim(policy, transaction, state, env, payload, preparation, binding, decisi
                    preparation_digest=preparation_digest(pending, session_id, config))
     manager = policy._sessions
     with _publication(manager, session_id) as attempt, pin_directory(manager, session_id) as fd:
-        w.require(not any(other["session_operation_digest"] == artifact.identity.operation_digest for other in state["replay"]),
+        w.require(session_id not in state.index.destinations,
                   "operation_reserved")
         # The ordinary winner may have completed while claim creation waited.
         w.require(fd is None, "operation_reserved")
@@ -221,30 +225,107 @@ def retry(policy, transaction, state, row, env, payload, preparation, now):
     return _result(state, row)
 
 
+class EffectMismatch(w.AuthorityRefusal):
+    def __init__(self, row, reason, artifact=None, budget=None):
+        super().__init__("invalid_session_reservation")
+        self.identity = {"operation_key_digest": s.operation_key(row).removeprefix("sha256:"),
+                         "session_operation_digest": row["session_operation_digest"], "reason": reason,
+                         "artifact_digest": artifact, "budget_config_digest": budget}
+
+
+@contextmanager
+def _effect_evidence(manager, row, active, publication):
+    session_id = row["session_operation_digest"][:32]
+    pending = row["state"] == "pending"
+    artifact_digest = budget_digest = None
+
+    def mismatch(reason):
+        return EffectMismatch(row, reason, artifact_digest, budget_digest)
+
+    # Only evidence-reading errors enter the mismatch set, not errors applying
+    # the already-proved outcome (for example an interrupted atomic replace).
+    from ..core.session import read_session_metadata
+
+    with ExitStack() as stack:
+        try:
+            attempt = stack.enter_context(publication(manager, session_id))
+            fd = stack.enter_context(pin_directory(manager, session_id))
+            prepared = False
+            generation = None
+            if fd is None:
+                if not pending:
+                    raise mismatch("effect_ambiguous")
+            else:
+                generation, artifact = read_operation(session_id, fd)
+                if artifact is None:
+                    if not pending or {"meta.json", "session_tree_budget.json"}.intersection(os.listdir(fd)):
+                        raise mismatch("effect_ambiguous")
+                else:
+                    artifact_digest = generation.artifact[2]
+                    raw = replace(artifact, state="pending").encode()
+                    if hashlib.sha256(artifact.encode()).hexdigest() != artifact_digest:
+                        raise mismatch("artifact_mismatch")
+                    if pending and artifact.state != "pending":
+                        raise mismatch("completed_before_acceptance")
+                    if artifact.identity.operation_digest != row["session_operation_digest"]:
+                        raise mismatch("artifact_mismatch")
+                    if pending:
+                        expected = _config(artifact, active)
+                        if preparation_digest(raw, session_id, expected) != row["preparation_digest"]:
+                            raise mismatch("artifact_mismatch")
+                    config, effective = stack.enter_context(_budget(manager, session_id)._dual_evidence(
+                        manager.observed_storage_epoch, fd))
+                    if config is not None:
+                        budget_digest = hashlib.sha256(w.canonical(config)).hexdigest()
+                        if preparation_digest(raw, session_id, config) != row["preparation_digest"]:
+                            raise mismatch("budget_mismatch")
+                        if pending and effective:
+                            raise mismatch("effect_ambiguous")
+                        metadata = read_session_metadata(manager.sessions_dir, session_id, directory_fd=fd)
+                        if (metadata.session_id, metadata.provider, metadata.model, metadata.cwd) != (
+                            session_id, artifact.settings.provider, artifact.settings.model, artifact.settings.cwd,
+                        ):
+                            raise mismatch("effect_ambiguous")
+                        prepared = True
+                    elif not pending:
+                        raise mismatch("budget_mismatch")
+                    prove(manager, session_id, fd, generation)
+        except (EffectMismatch, SessionPublicationInProgressError):
+            raise
+        except (OSError, SessionError, BudgetError, ValueError, RecursionError) as exc:
+            raise mismatch("effect_unreadable") from exc
+        yield attempt, fd, generation, prepared
+
+
+@contextmanager
+def read_only_publication(manager, session_id):
+    # Authority excludes epoch-22 publishers. Borrow an existing stripe, but
+    # never create one just to diagnose an absent or invalid claim.
+    with ExitStack() as stack:
+        try:
+            lock_stripes(manager.home, (stripe_index(session_id),), stack, create=False)
+        except BlockingIOError as exc:
+            raise SessionPublicationInProgressError("session is changing; retry") from exc
+        yield None
+
+
+def prove_effects(manager, rows, active, publication=_publication):
+    failures = []
+    for row in rows:
+        try:
+            with _effect_evidence(manager, row, active, publication):
+                pass
+        except EffectMismatch as exc:
+            failures.append(exc.identity)
+    return failures
+
+
 def reconcile(manager, transaction, state, row, now, active):
     session_id = row["session_operation_digest"][:32]
-    with _publication(manager, session_id) as attempt, pin_directory(manager, session_id) as fd:
-        accepted = None
-        if fd is not None:
-            generation, artifact = read_operation(session_id, fd)
-            if artifact is None:
-                # Metadata without a binding cannot be privately published prep.
-                if "meta.json" in os.listdir(fd) or "session_tree_budget.json" in os.listdir(fd):
-                    _invalid()
-                manager._delete_generation(session_id, attempt, expected=os.fstat(fd))
-            else:
-                config = _config(artifact, active)
-                with _ledger_proof(manager, session_id, fd, artifact, row, config) as existing:
-                    prove(manager, session_id, fd, generation)
-                    if existing is not None:
-                        manager._read(session_id, directory_fd=fd)
-                        accepted = _effect(session_id)
-                    else:
-                        manager._delete_generation(session_id, attempt, expected=os.fstat(fd))
-                    _terminalize(state, row, now, accepted)
-                    transaction.commit(state, w.ts(now))
-                    return
-        _terminalize(state, row, now, None)
+    with _effect_evidence(manager, row, active, _publication) as (attempt, fd, generation, prepared):
+        if fd is not None and not prepared:
+            manager._delete_generation(session_id, attempt, expected=os.fstat(fd), artifact=(generation.artifact,))
+        _terminalize(state, row, now, _effect(session_id) if prepared else None)
         transaction.commit(state, w.ts(now))
 
 
@@ -258,15 +339,14 @@ def operation_guard(manager, *, nonblocking=False):
         yield transaction.read()
 
 
-def find(state, operation_digest):
-    return next((row for row in state["replay"] if row["session_operation_digest"] == operation_digest), None) if state else None
+def reserved(state, session_id):
+    return state.index.destinations.get(session_id) if state is not None else None
 
 
-def for_open(state, artifact):
-    if artifact is None:
-        return None
-    row = find(state, artifact.identity.operation_digest)
-    if row is not None and row["state"] != "accepted":
+def for_open(state, session_id, artifact):
+    row = reserved(state, session_id)
+    if row is not None and (row["state"] != "accepted" or artifact is None
+                            or row["session_operation_digest"] != artifact.identity.operation_digest):
         raise OperationReserved("operation_reserved")
     return row
 

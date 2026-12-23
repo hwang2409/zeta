@@ -24,7 +24,7 @@ from ..locking import execution_lock
 from ..skills import SkillCatalog
 from ..session_incarnation import create_incarnation
 from ..storage_format import (
-    StorageFeature, advance, feature_enabled, mapping_mutations, open_writer, release_later,
+    StorageFeature, WriterLease, advance, feature_enabled, mapping_mutations, open_writer, release_later,
 )
 from ..skills.agent_catalog import AgentCatalog
 from .checkpoints import ConversationIntegrityError, load_session_json
@@ -231,10 +231,13 @@ class SessionManager(PromptCompositionMixin, SessionPreferenceMixin):
         user_home: str | Path | None = None,
         project_registry_state: ProjectRegistryState | None = None,
         owner_surface: OwnerSurface = "tui",
+        _storage_lease: WriterLease | None = None,
     ) -> None:
         self.home = Path(home) if home is not None else env_home()
         self._owner_surface = owner_surface
-        self._storage_lease = open_writer(self.home)
+        if _storage_lease is not None and _storage_lease.home.absolute() != self.home.absolute():
+            raise SessionError("storage lease does not own this home")
+        self._storage_lease = open_writer(self.home) if _storage_lease is None else _storage_lease.retain()
         self._release_storage_lease = weakref.finalize(
             self, release_later, self._storage_lease.close
         )
@@ -557,7 +560,7 @@ class SessionManager(PromptCompositionMixin, SessionPreferenceMixin):
             if fd is None:
                 raise SessionNotFoundError(f"session {session_id} was not found")
             generation, artifact = read_operation(session_id, fd)
-            opened, _ = self._open_published(session_id, fd, authority, generation, mesh_row=for_open(state, artifact))
+            opened, _ = self._open_published(session_id, fd, authority, generation, mesh_row=for_open(state, session_id, artifact))
             return opened
 
     def _open_published(
@@ -1259,7 +1262,7 @@ class SessionManager(PromptCompositionMixin, SessionPreferenceMixin):
                 if artifact.state == "pending":
                     opened, generation = self._open_published(
                         session_id, fd, attempt.reference(self.home, session_id), generation,
-                        mesh_row=for_open(state, artifact),
+                        mesh_row=for_open(state, session_id, artifact),
                     )
                     opened.store.close()
                 else:

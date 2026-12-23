@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
 from ..storage_format import offline_home, verify
@@ -135,7 +136,7 @@ def _result(state: dict, row: dict) -> Admission:
 
 
 def _lookup(state: dict, issuer: str, operation: str) -> dict | None:
-    return next((row for row in state["replay"] if (row["issuer_key_id"], row["operation_id"]) == (issuer, operation)), None)
+    return state.index.operations.get((issuer, operation))
 
 
 def _claim(state: dict, envelope: dict, binding: dict, now: datetime,
@@ -195,7 +196,24 @@ class AuthorityPolicy:
     @contextmanager
     def _transaction(self):
         epoch = verify(self.home).writer_epoch
-        with s.locked(self.home, epoch) as transaction:
+        with ExitStack() as stack:
+            manager = self._sessions
+            if manager is None:
+                from ..core.session import SessionManager
+                from ..runtime.project_registry_state import ProjectRegistryState
+                from ..storage_format import (
+                    StorageFeature,
+                    feature_enabled,
+                    open_writer,
+                )
+
+                w.require(feature_enabled(epoch, StorageFeature.MESH_AUTHORITY), "feature_disabled")
+                lease = stack.enter_context(open_writer(self.home))
+                manager = SessionManager(self.home, project_registry_state=ProjectRegistryState(None),
+                                         _storage_lease=lease)
+                stack.callback(manager._storage_lease.close)
+            transaction = stack.enter_context(s.locked(self.home, epoch))
+            transaction.manager = manager
             yield transaction
 
     @contextmanager
@@ -205,6 +223,8 @@ class AuthorityPolicy:
             w.digest(pins.recovery_key_id)
             w.require(pins.operator_key_id != pins.recovery_key_id, "pin_mismatch")
         with offline_home(self.home) as (epoch, fd), s.locked(self.home, epoch, pinned_fd=fd) as transaction:
+            transaction.manager = SimpleNamespace(home=self.home, sessions_dir=self.home / "sessions",
+                                                  observed_storage_epoch=epoch)
             auth = OfflineSetupAuthorization(transaction, pins)
             self._authorization = auth
             try:
@@ -245,7 +265,10 @@ class AuthorityPolicy:
         operator, recovery, policy = (parsed[k] for k in ("operator_root", "recovery_root", "policy"))
         w.require(pins == auth._pins and (operator["key_id"], recovery["key_id"]) ==
                   (pins.operator_key_id, pins.recovery_key_id), "pin_mismatch")
-        w.require(store.read() is None, "already_initialized")
+        previous = store.read()
+        if previous is not None:
+            self._reconcile_expired(store, previous, self._now(), offline=True)
+            raise w.AuthorityRefusal("already_initialized")
         now = self._now()
         stamp = w.ts(now)
         self._remote_root(recovery, now)
@@ -264,9 +287,10 @@ class AuthorityPolicy:
         tbs = signed["tbs"]
         cid = w.object_digest("certificate", tbs)
         state = self._existing(store)
+        now = self._now()
+        self._reconcile_expired(store, state, now, offline=True)
         self._cas(state, expected_state_revision)
         self._active(state)
-        now = self._now()
         operator = s.active_root(state, "operator_root")
         w.require(tbs["issuer_root_key_id"] == operator["key_id"], "untrusted_issuer")
         w.require(all(row["key_id"] != tbs["subject_key_id"] for row in state["roots"]), "role_key_conflict")
@@ -299,15 +323,15 @@ class AuthorityPolicy:
     def _cas(state: dict, expected: int) -> None:
         w.require(w.integer(expected, 1) == state["state_revision"], "state_revision_conflict")
 
-    def _live_claims(self, store: s.Transaction, state: dict, now: datetime) -> None:
-        self._reconcile_expired(store, state, now)
-        w.require(not any(row["state"] == "pending" for row in state["replay"]), "operation_in_progress")
+    def _live_claims(self, state: dict) -> None:
+        w.require(not any(row["state"] == "pending" for row in state.index.pending), "operation_in_progress")
 
     def activate_policy(self, policy, expected_state_revision: int) -> AuthorityProjection:
         signed = w.signed("policy", policy)
         tbs = signed["tbs"]
         with self._transaction() as store:
             state, now = self._existing(store), self._now()
+            self._reconcile_expired(store, state, now)
             operator = s.active_root(state, "operator_root")
             digest = self._validate_policy(signed, operator, now)
             head = state["policy_head"]
@@ -320,7 +344,7 @@ class AuthorityPolicy:
             w.require(prev.items() <= current.items(), "revocation_not_monotonic")
             w.require(all(when == tbs["issued_at"] for key, when in current.items() if key not in prev), "invalid_revocation_time")
             s.validate_revocation_targets(state, current)
-            self._live_claims(store, state, now)
+            self._live_claims(state)
             for row in state["certificates"]:
                 if row["status"] != "retired" and (matches := s.matched_revocations(row, current)):
                     when = min(matches)
@@ -337,6 +361,7 @@ class AuthorityPolicy:
         env_digest = w.object_digest("recovery", tbs)
         with self._transaction() as store:
             state, now = self._existing(store), self._now()
+            self._reconcile_expired(store, state, now)
             recovery_root = s.active_root(state, "recovery_root")
             w.verify("recovery", signed, recovery_root["public_key"])
             replay = _lookup(state, recovery_root["key_id"], tbs["operation_id"])
@@ -360,7 +385,7 @@ class AuthorityPolicy:
                       and all(cert["tbs"]["subject_key_id"] != replacement for cert in state["certificates"])
                       and ("subject_key", replacement) not in s.revocation_map(state["policy_head"]["revocations"]),
                       "role_key_conflict")
-            self._live_claims(store, state, now)
+            self._live_claims(state)
             stamp = w.ts(now)
             operator.update(status="retired", retired_at=stamp)
             for cert in state["certificates"]:
@@ -410,10 +435,16 @@ class AuthorityPolicy:
 
     def inspect(self) -> AuthorityProjection:
         try:
-            with self._transaction() as store:
-                return self._project(store.read(), self._now())
+            epoch = verify(self.home).writer_epoch
+            with s.locked(self.home, epoch) as store:
+                store.manager = SimpleNamespace(home=self.home, sessions_dir=self.home / "sessions",
+                                                observed_storage_epoch=epoch)
+                state, now = store.read(), self._now()
+                if state is not None:
+                    self._reconcile_expired(store, state, now, offline=True)
+                return self._project(state, now)
         except w.AuthorityRefusal as exc:
-            if exc.code == "invalid_store":
+            if exc.code in {"invalid_store", "invalid_session_reservation"}:
                 return AuthorityProjection("invalid", "not_applicable")
             raise
 
@@ -469,16 +500,30 @@ class AuthorityPolicy:
             oids = tuple(w.pattern(row[key], r"(?:[0-9a-f]{40}|[0-9a-f]{64})") for key in ("expected_old", "new"))
             w.require(facts.resolved_force_push == (ref, *oids), "invalid_payload")
 
-    def _reconcile_expired(self, store: s.Transaction, state: dict, now: datetime) -> None:
+    def _reconcile_expired(self, store, state, now, *, offline=False, startup=False, requested=None):
         from . import session
 
-        for row in state["replay"]:
-            if row["state"] == "pending" and w.timestamp(row["attempt_deadline"]) <= now:
-                if row["capability"] == "session.create":
-                    session.reconcile(self._sessions, store, state, row, now, self._active(state))
-                else:
-                    _terminalize(state, row, now, None)
-                    store.commit(state, w.ts(now))
+        expired = [row for row in state.index.pending if w.timestamp(row["attempt_deadline"]) <= now]
+        active = state["active_policy"]
+        tbs = active["tbs"] if active else None
+        pending_sessions = [row for row in expired if row["capability"] == "session.create"]
+        known = s.suspect_effects(store.fd)
+        digests = state.index.sessions.keys() if startup else known | ({requested} if requested is not None else set())
+        accepted = [row for digest in digests if (row := state.index.sessions.get(digest)) is not None
+                    and row["state"] == "accepted"]
+        proofs = pending_sessions + accepted
+        failures = (session.prove_effects(store.manager, proofs, tbs, session.read_only_publication)
+                    if offline else session.prove_effects(store.manager, proofs, tbs))
+        s.observe_mismatches(store.fd, failures)
+        w.require(not failures, "invalid_session_reservation")
+        if offline:
+            return
+        for row in expired:
+            if row["capability"] == "session.create":
+                session.reconcile(store.manager, store, state, row, now, tbs)
+            else:
+                _terminalize(state, row, now, None)
+                store.commit(state, w.ts(now))
 
     def reconcile(self) -> None:
         """Prove expired claims without trusting retry input."""
@@ -487,10 +532,10 @@ class AuthorityPolicy:
         with self._transaction() as store:
             state = store.read()
             if state is not None:
-                self._reconcile_expired(store, state, self._now())
-                for row in state["replay"]:
-                    if row["state"] == "accepted" and row["capability"] == "session.create":
-                        session.resume_accepted(self._sessions, row)
+                self._reconcile_expired(store, state, self._now(), startup=True)
+                for row in state.index.sessions.values():
+                    if row["state"] == "accepted":
+                        session.resume_accepted(store.manager, row)
 
     def admit(self, envelope, payload: bytes, target: AuthorityTarget, facts: AdmissionFacts) -> Admission:
         from . import session
@@ -504,6 +549,7 @@ class AuthorityPolicy:
         with self._transaction() as store:
             state, now = self._existing(store), self._now()
             row = _lookup(state, env["issuer_key_id"], env["operation_id"])
+            self._reconcile_expired(store, state, now, requested=row["session_operation_digest"] if row else None)
             binding = {"capability": cap, "target_digest": w.object_digest("target", env["target"]),
                        "envelope_digest": w.object_digest("envelope", env), "payload_digest": env["payload_digest"],
                        "session_operation_digest": None, "preparation_digest": None}
@@ -521,7 +567,6 @@ class AuthorityPolicy:
             w.require((env["policy_id"], env["policy_revision"]) == (policy["policy_id"], policy["revision"]), "policy_mismatch")
             w.valid_at(w.interval(policy["issued_at"], policy["expires_at"]), now)
             self._remote_root(s.active_root(state, "recovery_root"), now)
-            self._reconcile_expired(store, state, now)
             decision = _decision(env, policy, facts)
             if cap in w.ASSIGNMENTS and decision[0] == "permit" and sum(
                 row["state"] != "denied" and row["assignment_day"] == now.date().isoformat() for row in state["replay"]

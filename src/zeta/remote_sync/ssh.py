@@ -504,13 +504,13 @@ _REMOTE_INSTALL_AUTHORITY = (
     f"_MAX_BYTES = {operation._MAX_BYTES!r}\n_SIDECAR = {operation._SIDECAR!r}\n"
     + "\n".join(inspect.getsource(fn) for fn in (
         operation.RemoteOperationRefusal, operation._authority_present,
-        operation._reject_dual_ledger, operation.install_authority,
+        operation._reject_dual_ledger, operation._install_guard,
     ))
     + r'''
 @contextlib.contextmanager
 def _install_authority(home, ident, staging):
     try:
-        with install_authority(home, ident, _writer_epoch(home), staging):
+        with _install_guard(home, _writer_epoch(home), staging):
             yield
     except RemoteOperationRefusal as exc:
         _reject(str(exc))

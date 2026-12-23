@@ -165,11 +165,8 @@ def test_exact_retry_and_expired_reconciler_own_each_crash_cut(session_home, mon
     assert entry["state"] == ("accepted" if cut == "before-finalize" else "pending")
     assert (len(entry["preparation_digest"]), entry["session_operation_digest"][:32]) == (64, SESSION_ID)
     trust.clock.now += timedelta(minutes=10)
-    if cut != "before-finalize":
-        with pytest.raises(AuthorityRefusal, match="^claim_expired$"):
-            mesh_admit(trust)
-    trust.policy.reconcile()
     admission = mesh_admit(trust)
+    trust.policy.reconcile()
     after, = trust.stored()["replay"]
     assert after["preparation_digest"] == entry["preparation_digest"]
     if cut in {"before-artifact", "before-v3"}:
@@ -251,3 +248,58 @@ def test_terminal_denial_retry_does_not_depend_on_current_policy_or_local_prepar
     assert second.reason == "policy_denied"
     assert trust.record.read_bytes() == raw
     assert not session_path(trust, "new-session-operation.json").exists()
+
+
+@pytest.mark.platform
+def test_expired_mismatch_globally_refuses_and_emits_only_on_set_change(session_home, monkeypatch, caplog):
+    import hashlib
+
+    trust, _ = session_home
+    unrelated = trust.envelope("work.request", b"work", operation="unrelated")
+    previous = trust.policy.admit(unrelated, b"work", TARGET, AdmissionFacts())
+    commit = store.Transaction.commit
+
+    def before_accept(transaction, state, now):
+        if any(row["capability"] == "session.create" and row["state"] == "accepted" for row in state["replay"]):
+            raise SimulatedCrash
+        return commit(transaction, state, now)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(store.Transaction, "commit", before_accept)
+        with pytest.raises(SimulatedCrash):
+            mesh_admit(trust)
+    artifact = session_path(trust, "new-session-operation.json")
+    original = artifact.read_bytes()
+    changed = original.replace(b'test-model', b'changed-model')
+    artifact.write_bytes(changed)
+    trust.clock.now += timedelta(minutes=10)
+    stored = trust.record.read_bytes()
+    row = next(row for row in trust.stored()["replay"] if row["capability"] == "session.create")
+    identity = {"operation_key_digest": row["receipt_id"].removeprefix("sha256:"),
+                "session_operation_digest": row["session_operation_digest"], "reason": "artifact_mismatch",
+                "artifact_digest": hashlib.sha256(changed).hexdigest(), "budget_config_digest": None}
+    expected = {"count": 1, "digest": hashlib.sha256(b"zeta.mesh.mismatch-set.v1\0" + wire.canonical([identity])).hexdigest()}
+
+    def events():
+        return [record.body for record in caplog.records if record.message == "mesh_authority_effect_mismatch"]
+
+    verifier = AuthorityPolicy(trust.home, clock=trust.clock)
+    assert verifier.inspect().receiving == "invalid"
+    for operation in (
+        lambda: trust.policy.admit(unrelated, b"work", TARGET, AdmissionFacts()),
+        lambda: trust.policy.activate_policy(sign("policy", trust.successor(), trust.operator), 1),
+        lambda: mesh_admit(trust), trust.policy.reconcile,
+    ):
+        with pytest.raises(AuthorityRefusal, match="^invalid_session_reservation$"):
+            operation()
+    assert events() == [expected]
+    assert (trust.record.read_bytes(), artifact.read_bytes()) == (stored, changed)
+
+    # Restore the evidence, then replay the original crash image.
+    artifact.write_bytes(original)
+    assert verifier.inspect().receiving != "invalid"
+    assert trust.policy.admit(unrelated, b"work", TARGET, AdmissionFacts()) == previous
+    trust.record.write_bytes(stored)  # test-contract: durability replay the exact crash image
+    artifact.write_bytes(changed)
+    assert verifier.inspect().receiving == "invalid"
+    assert events() == [expected, expected]

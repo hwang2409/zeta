@@ -41,6 +41,38 @@ def security_event() -> None:
     logging.getLogger(__name__).error("mesh_authority_invalid_state")
 
 
+_MISMATCH_LOCK = threading.Lock()
+_MISMATCH_LAST = {}
+_MISMATCH_EFFECTS = {}
+
+
+def _home_identity(fd):
+    info = os.fstat(fd)
+    return os.getpid(), info.st_dev, info.st_ino
+
+
+def suspect_effects(fd):
+    with _MISMATCH_LOCK:
+        return _MISMATCH_EFFECTS.get(_home_identity(fd), frozenset())
+
+
+def observe_mismatches(fd, identities):
+    """Deduplicate an aggregate transition per home and process, never on disk."""
+    home = _home_identity(fd)
+    digest = (w.sha(b"zeta.mesh.mismatch-set.v1\0" + w.canonical(sorted(identities, key=w.canonical))).removeprefix("sha256:")
+              if identities else None)
+    with _MISMATCH_LOCK:
+        if digest is None:
+            _MISMATCH_LAST.pop(home, None)
+            _MISMATCH_EFFECTS.pop(home, None)
+        elif _MISMATCH_LAST.get(home) != digest:
+            _MISMATCH_LAST[home] = digest
+            _MISMATCH_EFFECTS[home] = frozenset(row["session_operation_digest"] for row in identities)
+            logging.getLogger(__name__).error("mesh_authority_effect_mismatch", extra={
+                "body": {"count": len(identities), "digest": digest},
+            })
+
+
 @contextmanager
 def locked(home: Path, epoch: int, *, pinned_fd: int | None = None, nonblocking=False):
     """Lock the private home directory inode; do not create a lock artifact."""
@@ -77,6 +109,27 @@ def _qualify(info: os.stat_result, *, directory: bool) -> None:
     kind, mode = (stat.S_ISDIR, 0o700) if directory else (stat.S_ISREG, 0o600)
     w.require(kind(info.st_mode) and info.st_uid == os.geteuid() and stat.S_IMODE(info.st_mode) == mode
               and (directory or info.st_nlink == 1), "invalid_store")
+
+
+class ReplayIndex:
+    def __init__(self, rows):
+        self.operations = {}
+        self.sessions = {}
+        self.destinations = {}
+        self.pending = []
+        for row in rows:
+            self.operations[row["issuer_key_id"], row["operation_id"]] = row
+            if (digest := row["session_operation_digest"]) is not None:
+                self.sessions[digest] = row
+                self.destinations[digest[:32]] = row
+            if row["state"] == "pending":
+                self.pending.append(row)
+
+
+class AuthorityState(dict):
+    def __init__(self, state):
+        super().__init__(state)
+        self.index = ReplayIndex(self["replay"])
 
 
 class Transaction:
@@ -116,7 +169,7 @@ class Transaction:
             state = w.decode(data)
             w.require(w.canonical(state) == data)
             validate(state)
-            return state
+            return AuthorityState(state)
         except (OSError, w.AuthorityRefusal, OverflowError, RecursionError, TypeError, KeyError):
             security_event()
             raise w.AuthorityRefusal("invalid_store") from None
@@ -157,7 +210,7 @@ def validate_revocation_targets(state: dict, rows: dict) -> None:
 
 
 def validate(state: dict) -> None:
-    w.exact(state, "version state_revision updated_at roots certificates policy_head active_policy replay receipts")
+    w.exact(dict(state), "version state_revision updated_at roots certificates policy_head active_policy replay receipts")
     w.require(w.integer(state["version"]) == 1)
     w.integer(state["state_revision"], 1)
     w.timestamp(state["updated_at"])
@@ -252,9 +305,9 @@ def _validate_replay(state: dict) -> None:
         cap = w.enum(row["capability"], w.CAPABILITIES | {"root.recover"})
         if cap == "session.create":
             key = w.pattern(row["session_operation_digest"], r"[0-9a-f]{64}")
-            w.require(key not in sessions)
+            w.require(key[:32] not in sessions)
             w.pattern(row["preparation_digest"], r"[0-9a-f]{64}")
-            sessions.add(key)
+            sessions.add(key[:32])
         else:
             w.require(row["session_operation_digest"] is None and row["preparation_digest"] is None)
         claimed = w.timestamp(row["claimed_at"])

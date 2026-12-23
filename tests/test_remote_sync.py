@@ -4081,20 +4081,29 @@ def test_install_rejects_unusable_operation_before_replacing_session(tmp_path, m
 
 @pytest.mark.platform
 @pytest.mark.parametrize("route", ["push-local", "push-ssh", "pull"])
-@pytest.mark.parametrize("fault", [None, "unsafe", "reserved", "retire", "install", "sync"])
+@pytest.mark.parametrize("fault", [None, "unsafe", "reserved", "retire", "install", "sync", "bare", "bare-reserved", "bare-pending", "prefix-denied"])
 def test_transfer_serializes_ordinary_install_with_authority(tmp_path, monkeypatch, route, fault):
     from dataclasses import replace
 
     from tests.test_authority_policy import make_trust
-    from tests.test_authority_session import ID, PARAMS, SESSION_ID, mesh_admit, prepare
-    from zeta.authority import AuthorityPolicy
+    from tests.test_authority_session import (
+        ID,
+        PARAMS,
+        SESSION_ID,
+        SimulatedCrash,
+        mesh_admit,
+        prepare,
+    )
+    from zeta.authority import AdmissionFacts, AuthorityPolicy, wire
+    from zeta.authority.session import SessionPreparation
     from zeta.core.session_operation import OPERATION_FILE
 
     source, destination = tmp_path / "source", tmp_path / "destination"
     with open_writer(source):
         pass
     trust = make_trust(destination)
-    if fault == "reserved":
+    reserved_faults = {"reserved", "bare-reserved", "bare-pending", "prefix-denied"}
+    if fault in reserved_faults:
         trust.bootstrap()
     manager = SessionManager(source)
     opened = asyncio.run(manager.create_or_recover_operation(ID, PARAMS, prepare=lambda: replace(prepare(source), project_id=None)))
@@ -4103,6 +4112,9 @@ def test_transfer_serializes_ordinary_install_with_authority(tmp_path, monkeypat
     incoming = source / "sessions" / SESSION_ID / OPERATION_FILE
     installed = destination / "sessions" / SESSION_ID / OPERATION_FILE
     expected = incoming.read_bytes()
+    if fault in {"bare", "bare-reserved", "bare-pending"}:
+        incoming.unlink()  # test-contract: durability an ordinary artifact-less source at the same destination
+        expected = None
 
     if route == "pull":
         publisher = LocalTransport(tmp_path / "published")
@@ -4120,29 +4132,50 @@ def test_transfer_serializes_ordinary_install_with_authority(tmp_path, monkeypat
         def transfer():
             return push_session(source, transport, session_id=SESSION_ID, force=True)
 
-    if fault in {"reserved", "unsafe"}:
-        if fault == "reserved":
+    if fault in reserved_faults | {"unsafe"}:
+        if fault != "unsafe":
             target = SessionManager(destination)
             try:
                 trust.policy = AuthorityPolicy(destination, sessions=target, clock=trust.clock)
-                mesh_admit(trust)
+                if fault == "bare-pending":
+                    with monkeypatch.context() as crash:
+                        def fail_before_session(*args, **kwargs):
+                            raise SimulatedCrash
+
+                        crash.setattr(SessionManager, "create", fail_before_session)
+                        with pytest.raises(SimulatedCrash):
+                            mesh_admit(trust)
+                elif fault == "prefix-denied":
+                    result = mesh_admit(trust, facts=AdmissionFacts(
+                        denied=True, session=SessionPreparation(lambda _: prepare(destination)),
+                    ))
+                    assert result.reason == "policy_denied"
+                    state = trust.stored()
+                    # test-contract: durability synthesize a prefix collision without a hash search
+                    state["replay"][0]["session_operation_digest"] = SESSION_ID + "0" * 32
+                    trust.record.write_bytes(wire.canonical(state))
+                else:
+                    mesh_admit(trust)
             finally:
                 target._storage_lease.close()
-            before = installed.read_bytes()
+            before = installed.read_bytes() if installed.exists() else None
         else:
             mesh = destination / "mesh"
             mesh.mkdir(mode=0o700)
             (mesh / "authority.json").write_bytes(b"{}")
             before = None
         expected_error = ("SSH import unavailable on a configured mesh home" if route == "push-ssh"
-                          else "operation_reserved" if fault == "reserved" else "unsafe or unavailable")
+                          else "operation_reserved" if fault != "unsafe" else "unsafe or unavailable")
         with pytest.raises(RemoteSyncError, match=expected_error):
             transfer()
         assert (installed.read_bytes() if installed.exists() else None) == before
         return
 
     transfer()
-    assert installed.read_bytes() == expected
+    assert (installed.read_bytes() if installed.exists() else None) == expected
+    if fault == "bare":
+        assert (installed.parent / "meta.json").is_file()
+        return
     if fault is not None:
         directory = installed.parent
         before = directory.stat().st_ino

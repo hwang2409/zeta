@@ -430,12 +430,13 @@ def bootstrap_tui_storage_format(monkeypatch: pytest.MonkeyPatch):
             if args and args[0] is not None
             else Path(os.environ["ZETA_HOME"])
         )
-        lease = open_test_writer(home)
+        lease = None if kwargs.get("_storage_lease") is not None else open_test_writer(home)
         try:
             manager_init(manager, *args, **kwargs)
             managers.append(manager)
         finally:
-            lease.close()
+            if lease is not None:
+                lease.close()
 
     @wraps(registry_init)
     def tracked_registry_init(registry, *args, **kwargs):
@@ -566,7 +567,8 @@ async def close_direct_test_runtime_owners(monkeypatch: pytest.MonkeyPatch):
             if args and args[0] is not None
             else Path(os.environ["ZETA_HOME"])
         )
-        ensure_format(home)
+        if kwargs.get("_storage_lease") is None:
+            ensure_format(home)
         manager_init(manager, *args, **kwargs)
         managers.append(manager)
 

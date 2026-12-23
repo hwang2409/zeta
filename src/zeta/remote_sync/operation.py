@@ -4,6 +4,7 @@ import contextlib
 import fcntl
 import json
 import os
+import re
 import stat
 
 from ..core.session_tree_budget import _MAX_BYTES, _SIDECAR
@@ -34,12 +35,6 @@ def _authority_present(home_fd):
     return True
 
 
-def _read_authority(home_fd):
-    from ..authority.store import Transaction
-
-    return Transaction(home_fd).read()
-
-
 def _reject_dual_ledger(snapshot):
     try:
         fd = os.open(snapshot / _SIDECAR, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
@@ -55,7 +50,7 @@ def _reject_dual_ledger(snapshot):
 
 
 @contextlib.contextmanager
-def install_authority(home, session_id, epoch, snapshot, *, read_authority=None):
+def _install_guard(home, epoch, snapshot, validate_present=None):
     """Keep the authority absence proof until the adapter commits publication."""
     if epoch < _MESH_EPOCH:
         yield
@@ -70,18 +65,10 @@ def install_authority(home, session_id, epoch, snapshot, *, read_authority=None)
             if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o700:
                 raise RemoteOperationRefusal("mesh authority state is unsafe or unavailable")
             fcntl.flock(fd, fcntl.LOCK_EX)
-            state = None
             if _authority_present(fd):
-                if read_authority is None:
+                if validate_present is None:
                     raise RemoteOperationRefusal("SSH import unavailable on a configured mesh home")
-                state = read_authority(fd)
-                if state is None:
-                    raise RemoteOperationRefusal("mesh authority state is unsafe or unavailable")
-            if state is not None and any(
-                row["session_operation_digest"] is not None and row["session_operation_digest"][:32] == session_id
-                for row in state["replay"]
-            ):
-                raise RemoteOperationRefusal("operation_reserved")
+                validate_present(fd)
             _reject_dual_ledger(snapshot)
         except RemoteOperationRefusal:
             raise
@@ -92,5 +79,23 @@ def install_authority(home, session_id, epoch, snapshot, *, read_authority=None)
         os.close(fd)
 
 
-def local_install_authority(home, session_id, epoch, snapshot):
-    return install_authority(home, session_id, epoch, snapshot, read_authority=_read_authority)
+@contextlib.contextmanager
+def install_authority(home, destination_session_id, operation_digest, *, epoch, snapshot):
+    """Keep the destination-only absence proof through local publication."""
+    from ..authority.store import Transaction
+
+    if epoch >= _MESH_EPOCH and operation_digest is not None and (
+        not re.fullmatch(r"[0-9a-f]{64}", operation_digest)
+        or operation_digest[:32] != destination_session_id
+    ):
+        raise RemoteOperationRefusal("incompatible session operation record")
+
+    def validate_present(fd):
+        state = Transaction(fd).read()
+        if state is None:
+            raise RemoteOperationRefusal("mesh authority state is unsafe or unavailable")
+        if destination_session_id in state.index.destinations:
+            raise RemoteOperationRefusal("operation_reserved")
+
+    with _install_guard(home, epoch, snapshot, validate_present):
+        yield

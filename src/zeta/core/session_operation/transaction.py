@@ -195,10 +195,10 @@ async def create_or_recover(manager, identity, prepare, resident):
     session_id = identity.session_id
     prepared = None
 
-    from ...authority.session import OperationReserved, find, operation_guard
+    from ...authority.session import OperationReserved, operation_guard, reserved
 
     def transaction(attempt, state=None):
-        if find(state, identity.operation_digest) is not None:
+        if reserved(state, session_id) is not None:
             raise OperationReserved("operation_reserved")
         authority = attempt.reference(manager.home, session_id)
         with pin_directory(manager, session_id) as fd:

@@ -56,7 +56,7 @@ from .memory import (
     resolve_project_memory,
     sync_project_memory,
 )
-from .operation import RemoteOperationRefusal, local_install_authority
+from .operation import RemoteOperationRefusal, install_authority
 
 _SCHEMA = "zeta.session-transfer.v1"
 _MAX_CONVERSATION_HEADER_BYTES = 1024 * 1024
@@ -122,9 +122,9 @@ class LocalTransport:
                 snapshot, str(manifest["session_id"])
             )
             try:
-                _validate_operation_snapshot(snapshot, installed_ids[0], lease.observed_epoch)
+                digest = _validate_operation_snapshot(snapshot, installed_ids[0], lease.observed_epoch)
                 with (
-                    local_install_authority(self.home, installed_ids[0], lease.observed_epoch, snapshot),
+                    install_authority(self.home, installed_ids[0], digest, epoch=lease.observed_epoch, snapshot=snapshot),
                     owned_publication_attempt(
                         self.home, lease, installed_ids[0], referenced_ids=referenced_ids,
                     ) as attempt,
@@ -342,23 +342,25 @@ def _pull_session(
     ) as temporary:
         snapshot = Path(temporary) / safe_id
         transport.fetch_session(safe_id, snapshot)
-        _validate_snapshot(snapshot, safe_id, storage_lease)
+        digest = _validate_snapshot(snapshot, safe_id, storage_lease)
         metadata = _read_json(snapshot / "meta.json")
         project_id = metadata.get("project_id")
-        if project_id is not None:
-            if not isinstance(project_id, str):
-                raise RemoteSyncError("session project id is invalid")
-            sync_project_memory(
-                local_home,
-                transport,
-                project_id=_safe_component(project_id, "project id"),
-                direction="pull",
-            )
         destination = sessions / safe_id
         installed_ids, referenced_ids = _snapshot_reference_ids(snapshot, safe_id)
         try:
             with ExitStack() as install:
-                install.enter_context(local_install_authority(local_home, safe_id, storage_lease.observed_epoch, snapshot))
+                install.enter_context(install_authority(
+                    local_home, safe_id, digest, epoch=storage_lease.observed_epoch, snapshot=snapshot,
+                ))
+                if project_id is not None:
+                    if not isinstance(project_id, str):
+                        raise RemoteSyncError("session project id is invalid")
+                    sync_project_memory(
+                        local_home,
+                        transport,
+                        project_id=_safe_component(project_id, "project id"),
+                        direction="pull",
+                    )
                 attempt = install.enter_context(owned_publication_attempt(
                     local_home, storage_lease, safe_id, referenced_ids=referenced_ids,
                 ))
@@ -665,7 +667,7 @@ def _map_missing_cwd(snapshot: Path, placeholder: Path) -> None:
         _write_json(snapshot / "transfer.json", updated)
 
 
-def _validate_operation_snapshot(snapshot: Path, session_id: str, epoch: int) -> None:
+def _validate_operation_snapshot(snapshot: Path, session_id: str, epoch: int) -> str | None:
     fd = os.open(snapshot, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         _, artifact = read_operation(session_id, fd)
@@ -676,12 +678,13 @@ def _validate_operation_snapshot(snapshot: Path, session_id: str, epoch: int) ->
         or artifact.identity.session_id != session_id or artifact.state != "complete"
     ):
         raise RemoteSyncError("incompatible or pending session operation record")
+    return artifact.identity.operation_digest if artifact is not None else None
 
 
 def _validate_snapshot(
     snapshot: Path, session_id: str, storage_lease: WriterLease
-) -> None:
-    _validate_operation_snapshot(snapshot, session_id, storage_lease.observed_epoch)
+) -> str | None:
+    digest = _validate_operation_snapshot(snapshot, session_id, storage_lease.observed_epoch)
     manifest = _read_manifest(snapshot)
     if manifest.get("session_id") != session_id:
         raise RemoteSyncError(
@@ -709,6 +712,7 @@ def _validate_snapshot(
                 store.close()
     except (OSError, ValueError) as exc:
         raise RemoteSyncError(f"session transcript is invalid: {target_label}") from exc
+    return digest
 
 
 def _snapshot_reference_ids(

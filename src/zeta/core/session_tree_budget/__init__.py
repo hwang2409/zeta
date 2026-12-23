@@ -1008,6 +1008,32 @@ class SessionTreeBudget:
                     raise BudgetError("pending mesh budget already has effects")
             yield None if ledger is None else ledger.config()
 
+    @contextmanager
+    def _dual_evidence(self, epoch: int, fd: int):
+        """Read pending or accepted evidence without creating a lock or ledger."""
+        self._require_dual(epoch)
+        try:
+            lock_fd = open_session_file(fd, _LOCK, os.O_RDWR)
+        except FileNotFoundError:
+            if self._read(fd, epoch) is not None:
+                raise BudgetError("mesh budget is missing its lock") from None
+            yield None, False
+            return
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX)
+            locked = os.fstat(lock_fd)
+            if locked.st_nlink != 1 or not os.path.samestat(locked, os.stat(_LOCK, dir_fd=fd, follow_symlinks=False)):
+                raise BudgetError("session tree budget lock was replaced")
+            ledger = self._read(fd, epoch)
+            if ledger is None:
+                yield None, False
+            elif isinstance(ledger, _DualLedger):
+                yield ledger.config(), bool(any(ledger.total_used.values()) or ledger.markers or ledger.outbox)
+            else:
+                raise BudgetError("not a dual budget")
+        finally:
+            os.close(lock_fd)
+
     def _project_combined(self, ledger: _BudgetLedger | None) -> CombinedBudgetSnapshot:
         if isinstance(ledger, _DualLedger):
             return CombinedBudgetSnapshot(self._root, "dual", ledger.total().snapshot(), ledger.snapshot(),
