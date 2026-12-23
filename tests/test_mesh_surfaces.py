@@ -27,6 +27,7 @@ from zeta.core.store import ConversationStore
 from zeta.runtime.loop import AgentLoop
 from zeta.server import ZetaServer
 from zeta.skills import SkillCatalog
+from zeta.storage_format import advance
 from zeta.tui.app import TUIApp
 from zeta.tui.slash_handlers.status_card import status_card_lines
 
@@ -82,6 +83,29 @@ def test_active_delivery_cannot_be_forged_reused_or_inherited(tmp_path):
         envelope = attest(follow_on)
         assert envelope["tbs"]["authority"] == "agent_delegated"
         assert envelope["tbs"]["source"] == {"class": "front_door_agent", "event_id": "follow-on"}
+
+
+@pytest.mark.asyncio
+async def test_negotiated_mesh_attest_without_active_session(tmp_path):
+    advance(tmp_path, expected_epoch=0, target_epoch=25)
+    server = ZetaServer(home=tmp_path, cwd=tmp_path, socket_path=short_socket_path(tmp_path))
+    writer = None
+    try:
+        await server.start()
+        reader, writer = await asyncio.wait_for(asyncio.open_unix_connection(str(server.socket_path)), hang_guard(10))
+        hello = (await request(reader, writer, "hello", "hello", {
+            "protocol_version": "1.1", "features": [FEATURE],
+        }))[-1]
+        assert FEATURE in hello["result"]["capabilities"]["features"]
+
+        reply = (await request(reader, writer, "attest", "mesh_attest", INPUT))[-1]
+        assert reply == {
+            "jsonrpc": "2.0",
+            "id": "attest",
+            "error": {"code": -32003, "message": "no active session"},
+        }
+    finally:
+        await close_serve(server, writer)
 
 
 @pytest.mark.asyncio
