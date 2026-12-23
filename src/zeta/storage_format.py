@@ -336,36 +336,15 @@ ACCEPTED_KEY_SETS: Final[dict[str, frozenset[str]]] = {
     'attention_resolved_by': frozenset({'from_project', 'from_session', 'message_id'}),
     'attention_unverified_reply': frozenset({'from_project', 'from_session', 'message_id', 'received_at', 'via'}),
     'attention_fork_meta': frozenset({'attention_id', 'forked_at_entry', 'forked_from_session'}),
-    "transcript_recovery.evidence": frozenset(
-        {
-            "schema",
-            "quarantine_id",
-            "target",
-            "source_digest",
-            "source_size",
-            "first_bad_row",
-            "first_bad_offset",
-            "valid_prefix_end",
-            "retained_last_sequence",
-            "repaired_digest",
-            "diagnosed_at",
-            "payload_digest",
-            "payload_size",
-        }
-    ),
-    "transcript_recovery.state": frozenset(
-        {
-            "schema",
-            "quarantine_id",
-            "target",
-            "state",
-            "expected_source_digest",
-            "repaired_digest",
-            "cutoff_sequence",
-            "diagnosis_timestamp",
-            "memory_step",
-        }
-    ),
+    "transcript_recovery.evidence": frozenset({
+        "schema", "quarantine_id", "target", "source_digest", "source_size",
+        "first_bad_row", "first_bad_offset", "valid_prefix_end", "retained_last_sequence",
+        "repaired_digest", "diagnosed_at", "payload_digest", "payload_size",
+    }),
+    "transcript_recovery.state": frozenset({
+        "schema", "quarantine_id", "target", "state", "expected_source_digest",
+        "repaired_digest", "cutoff_sequence", "diagnosis_timestamp", "memory_step",
+    }),
     "transcript_recovery.target": frozenset({"root_session_id", "child_run_id"}),
     "retention_arm": frozenset({
         "schema_version", "gate_version", "armed_by_zeta_version", "armed_at", "preview_id"
@@ -383,21 +362,10 @@ ACCEPTED_KEY_SETS: Final[dict[str, frozenset[str]]] = {
     "sent_message_ledger.v2_record": frozenset(
         {"id", "created_at", "target_project", "publication", "envelope", "reported"}
     ),
-    "sent_message_ledger.envelope": frozenset(
-        {
-            "schema_version",
-            "id",
-            "origin",
-            "from",
-            "to_project",
-            "to_session",
-            "kind",
-            "title",
-            "body",
-            "in_reply_to",
-            "created_at",
-        }
-    ),
+    "sent_message_ledger.envelope": frozenset({
+        "schema_version", "id", "origin", "from", "to_project", "to_session",
+        "kind", "title", "body", "in_reply_to", "created_at",
+    }),
     "sent_message_ledger.from": frozenset({"project", "session"}),
     "sent_message_ledger.recipient_body_ref": frozenset({"file"}),
     "sent_message_ledger.sender_spill_ref": frozenset({"file", "length", "sha256"}),
@@ -436,26 +404,12 @@ CLOSED_VARIANTS: Final[dict[str, frozenset[object]]] = {
         "quarantined", "projects", "inbox", "attention", "indexes",
         "references-clean", "removing", "removed", "id_republished"
     }),
-    "conversation.entry_type": frozenset(
-        {
-            "message",
-            "child_run_started",
-            "compaction",
-            "client_delivery",
-            "warning",
-            "checkpoint",
-            "fork",
-            "approval_resolution",
-            "approval_history",
-            "notification",
-            "notification_ack",
-            "notification_tui_presented",
-            "pending_prompt",
-            "pending_prompt_ack",
-            "pending_queue_closed",
-            "terminal_transition",
-        }
-    ),
+    "conversation.entry_type": frozenset({
+        "message", "child_run_started", "compaction", "client_delivery", "warning",
+        "checkpoint", "fork", "approval_resolution", "approval_history", "notification",
+        "notification_ack", "notification_tui_presented", "pending_prompt",
+        "pending_prompt_ack", "pending_queue_closed", "terminal_transition",
+    }),
     "inbox.kind": frozenset(
         {"bug_report", "change_request", "question", "info", "reply"}
     ),
