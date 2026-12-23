@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import re
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
@@ -23,6 +23,7 @@ from ..core.session_tree_budget import (
     ResidentReconciliation,
     ResidentReplyReason,
 )
+from ..core.thread_call import run_must_complete_thread_call
 from ..project_errors import ProjectRegistryError
 from ..project_inbox import (
     RELAY_ORIGIN,
@@ -42,7 +43,7 @@ if TYPE_CHECKING:
 
 _POLL_INTERVAL_SECONDS = 2.0
 # Bound the number of accepted sends that can need stable-ID replay after a crash.
-_REPLY_ACCEPTANCE_BATCH_SIZE = 32
+_TERMINAL_BATCH_SIZE = 32
 _CLOSED_ERROR_CODE_RE = re.compile(r"[a-z0-9_]{1,64}\Z")
 _PROVIDER_UNAVAILABLE_CODES = frozenset({
     "provider_credentials_unavailable",
@@ -387,83 +388,6 @@ def _inspect_inbox_record_sync(
     )
 
 
-def _matches_resident_done(
-    record: dict[str, Any],
-    *,
-    session_id: str,
-    expected_outcome: str,
-) -> bool:
-    return (
-        record.get("claimer_session") == session_id
-        and record.get("outcome") == expected_outcome
-        and record.get("reply") is None
-        and record.get("reply_id") is None
-    )
-
-
-def _ensure_claimed_or_done_sync(
-    inbox: ProjectInbox,
-    project_id: str,
-    assignment_id: str,
-    session_id: str,
-    expected_outcome: str,
-) -> Literal["claimed", "already_done"]:
-    found = inbox.message(project_id, assignment_id, resolve_body=False)
-    if found is None:
-        raise _InboxIntegrityError(
-            f"inbox assignment {assignment_id} is missing during reconciliation"
-        )
-    status, record = found
-    if status == "done":
-        if _matches_resident_done(
-            record, session_id=session_id, expected_outcome=expected_outcome
-        ):
-            return "already_done"
-        raise _InboxIntegrityError(
-            f"inbox assignment {assignment_id} has conflicting completed result"
-        )
-    if status == "claimed":
-        if record.get("claimer_session") != session_id:
-            raise _InboxIntegrityError(
-                f"inbox assignment {assignment_id} is claimed by another session"
-            )
-        return "claimed"
-    claimed = inbox.claim(project_id, assignment_id, session_id)
-    if claimed is not None:
-        return "claimed"
-    # Re-check after a race: either claimed by us or completed with our exact outcome.
-    found_after = inbox.message(project_id, assignment_id, resolve_body=False)
-    if found_after is None:
-        raise _InboxIntegrityError(
-            f"inbox assignment {assignment_id} disappeared during claim"
-        )
-    status_after, record_after = found_after
-    if status_after == "claimed" and record_after.get("claimer_session") == session_id:
-        return "claimed"
-    if status_after == "done" and _matches_resident_done(
-        record_after, session_id=session_id, expected_outcome=expected_outcome
-    ):
-        return "already_done"
-    raise _InboxIntegrityError(
-        f"inbox assignment {assignment_id} has conflicting claimer or outcome"
-    )
-
-
-def _complete_inbox_sync(
-    inbox: ProjectInbox,
-    project_id: str,
-    assignment_id: str,
-    session_id: str,
-    outcome: str,
-) -> None:
-    try:
-        inbox.done_with_outcome(project_id, assignment_id, session_id, outcome, reply=None)
-    except InboxBusyError:
-        raise
-    except InboxError as exc:
-        raise _InboxIntegrityError(str(exc)) from exc
-
-
 class ResidentExecutionOwner:
     """Internal coordinator for trusted-assignment admission, start barrier, and reconciliation."""
 
@@ -534,17 +458,26 @@ class ResidentExecutionOwner:
 
         ordered = await self._order_reconciliation_records(records)
         relay_send_blocked = False
-        for rec, state in ordered:
+        for offset in range(0, len(ordered), _TERMINAL_BATCH_SIZE):
             if self._stopping():
                 return
-            if rec.state == "started":
-                relay_send_blocked = await self._reconcile_startup_started(
-                    rec, state, relay_send_blocked=relay_send_blocked
-                )
-            elif rec.state in {"reply_intent", "relay_accepted"}:
-                relay_send_blocked, _progressed = await self._reconcile_terminal_batch(
-                    (rec,), relay_send_blocked=relay_send_blocked
-                )
+            work: dict[str, ReplyIntent | RelayEnvelope] = {}
+            finished: list[str] = []
+            for rec, state in ordered[offset : offset + _TERMINAL_BATCH_SIZE]:
+                aid = rec.assignment_id
+                if rec.state == "started":
+                    envelope = self._started_terminal_envelope(aid, state, None, "outcome_unknown")
+                    if envelope is None:
+                        finished.append(aid)
+                    else:
+                        work[aid] = envelope
+                elif (intent := rec.reply_intent()) is not None:
+                    work[aid] = intent
+            if finished:
+                await self._finish_and_ack(finished)
+            relay_send_blocked = await self._publish_and_reconcile_terminal(
+                work, "outcome_unknown", relay_send_blocked=relay_send_blocked
+            )
         self._started_reconciliation_done = True
 
     async def _order_reconciliation_records(
@@ -577,110 +510,92 @@ class ResidentExecutionOwner:
             return timestamp_ns(fallback_ts)
         return 0
 
-    async def _reconcile_startup_started(
+    def _started_terminal_envelope(
         self,
-        rec: ResidentReconciliation,
+        aid: str,
         state: _InboxRecordState | None,
-        *,
-        relay_send_blocked: bool,
-    ) -> bool:
-        aid = rec.assignment_id
-        completed_ids = self._session.loop.store.delivery_fold.completed_inbox_message_ids
+        cached_state: _InboxRecordState | None,
+        reason: ResidentReplyReason,
+    ) -> RelayEnvelope | None:
         if state is not None and state.status == "done":
             if state.record.get("claimer_session") != self._session.session_id:
-                raise _InboxIntegrityError(
-                    f"completed assignment {aid} was claimed by another session"
-                )
-            await self._finish_and_ack(aid)
-            return relay_send_blocked
+                raise _InboxIntegrityError(f"assignment {aid} was completed by another session")
+            return None
+        if aid in self._session.loop.store.delivery_fold.completed_inbox_message_ids:
+            return None
+        resolved = state if state is not None else cached_state
+        if resolved is None:
+            raise _InboxIntegrityError(f"started assignment {aid} is missing from project inbox")
+        if resolved.status == "claimed" and resolved.record.get("claimer_session") != self._session.session_id:
+            raise _InboxIntegrityError(f"started assignment {aid} is claimed by another session")
+        return resolved.envelope(aid, reason)
 
-        if aid in completed_ids:
-            await self._finish_and_ack(aid)
-            return relay_send_blocked
-
-        if state is None:
-            raise _InboxIntegrityError(
-                f"started assignment {aid} is missing from project inbox"
-            )
-        if state.status == "claimed" and state.record.get("claimer_session") != self._session.session_id:
-            raise _InboxIntegrityError(
-                f"started assignment {aid} is claimed by another session"
-            )
-
-        return await self._stage_and_reconcile_terminal(
-            aid,
-            "outcome_unknown",
-            state.envelope(aid, "outcome_unknown"),
-            relay_send_blocked=relay_send_blocked,
-        )
-
-    async def _stage_and_reconcile_terminal(
+    async def _publish_and_reconcile_terminal(
         self,
-        assignment_id: str,
+        work: Mapping[str, ReplyIntent | RelayEnvelope],
         reason: ResidentReplyReason,
-        envelope: RelayEnvelope,
         *,
         relay_send_blocked: bool = False,
     ) -> bool:
-        await self._stage_terminal_reply(assignment_id, reason, envelope)
-        await self._ack_stale_inbox_notifications({assignment_id})
-        updated = await self._find_reconciliation_record(assignment_id)
-        if updated is None:
+        if self._stopping() or not work:
             return relay_send_blocked
-        relay_send_blocked, _progressed = await self._reconcile_terminal_batch(
-            (updated,), relay_send_blocked=relay_send_blocked
+        envelopes = {aid: value for aid, value in work.items() if isinstance(value, RelayEnvelope)}
+        staged = {}
+        if envelopes:
+            try:
+                staged = await self._session.budget.stage_terminal_replies(reason, envelopes)
+            except BudgetError:
+                self._session._fail_runtime_budget()
+                raise
+            await self._ack_stale_inbox_notifications(set(staged))
+        intents = tuple(value if isinstance(value, ReplyIntent) else staged[aid] for aid, value in work.items())
+        relay_send_blocked, _ = await self._reconcile_terminal_batch(
+            intents, relay_send_blocked=relay_send_blocked
         )
         return relay_send_blocked
 
     async def _reconcile_terminal_batch(
         self,
-        records: Sequence[ResidentReconciliation],
+        intents: Sequence[ReplyIntent],
         *,
         relay_send_blocked: bool = False,
     ) -> tuple[bool, bool]:
-        accepted: list[str] = []
-        ready: list[tuple[str, ReplyIntent, bool]] = []
+        if self._stopping() or not intents:
+            return relay_send_blocked, False
         inbox = self._inbox()
         session = self._session
-        claim_busy = False
-        for rec in records:
+        # Keep the first occurrence, including its position in relay order.
+        unique: dict[str, ReplyIntent] = {}
+        for intent in intents:
+            unique.setdefault(intent.assignment_id, intent)
+        outcomes = {aid: intent.body_code for aid, intent in unique.items()}
+        try:
+            done = await run_must_complete_thread_call(
+                lambda: inbox.claim_resident_replies(session.project_id, session.session_id, outcomes)
+            )
+        except InboxBusyError:
+            self._mark_inbox_degraded()
+            return True, False
+        except InboxError as exc:
+            raise _InboxIntegrityError(str(exc)) from exc
+
+        accepted: list[str] = []
+        ready: dict[str, str] = {}
+        for aid, intent in unique.items():
             if self._stopping():
                 break
-            intent = rec.reply_intent()
-            if intent is None:
-                continue
-            aid = rec.assignment_id
-            try:
-                claim_status = await asyncio.to_thread(
-                    _ensure_claimed_or_done_sync,
-                    inbox,
-                    session.project_id,
-                    aid,
-                    session.session_id,
-                    intent.body_code,
-                )
-            except InboxBusyError:
-                claim_busy = True
-                if rec.state == "reply_intent":
-                    # Do not send a later reply ahead of a busy inbox item.
-                    relay_send_blocked = True
-                    break
-                continue
-
-            already_done = claim_status == "already_done"
-            if rec.state == "reply_intent":
-                if not already_done:
-                    if self._stopping() or relay_send_blocked:
-                        break
+            if intent.relay_accepted_at is None:
+                if aid not in done:
+                    if relay_send_blocked:
+                        continue
                     if not await self._dispatch_reply_intent(intent):
                         relay_send_blocked = True
-                        break
+                        continue
                 accepted.append(aid)
-            ready.append((aid, intent, already_done))
+            ready[aid] = intent.body_code
 
-        # The only shared durability boundary: these immutable replies were all
-        # accepted (or already done). Until this commit, a crash replays the same
-        # relay IDs. After it, none of these rows needs another remote send.
+        # Until acceptance commits, a crash can replay the immutable relay IDs.
+        # Afterward, the inbox batch is local-only, even if no done row survived.
         if accepted:
             try:
                 await session.budget.mark_replies_accepted(accepted)
@@ -689,27 +604,21 @@ class ResidentExecutionOwner:
                 raise
 
         progressed = bool(accepted)
-        for aid, intent, already_done in ready:
-            if not already_done:
-                try:
-                    await asyncio.to_thread(
-                        _complete_inbox_sync,
-                        inbox,
-                        session.project_id,
-                        aid,
-                        session.session_id,
-                        intent.body_code,
+        if ready:
+            try:
+                await run_must_complete_thread_call(
+                    lambda: inbox.complete_resident_replies(
+                        session.project_id, session.session_id, ready
                     )
-                except InboxBusyError:
-                    self._mark_inbox_degraded()
-                    continue
-            # Keep cleanup per item: do not let subsequent completions prune
-            # the done record needed to recover this row after a crash.
-            await self._finish_and_ack(aid)
-            self._clear_inbox_degraded()
-            progressed = True
-        if claim_busy:
-            self._mark_inbox_degraded()
+                )
+            except InboxBusyError:
+                self._mark_inbox_degraded()
+            except InboxError as exc:
+                raise _InboxIntegrityError(str(exc)) from exc
+            else:
+                await self._finish_and_ack(ready)
+                self._clear_inbox_degraded()
+                progressed = True
         return relay_send_blocked, progressed
 
     async def _dispatch_reply_intent(self, intent: ReplyIntent) -> bool:
@@ -812,12 +721,11 @@ class ResidentExecutionOwner:
     ) -> bool:
         records = [rec for rec, _ in ordered if rec.state == target_state]
         progressed = False
-        batch_size = _REPLY_ACCEPTANCE_BATCH_SIZE if target_state == "reply_intent" else 1
-        for offset in range(0, len(records), batch_size):
+        for offset in range(0, len(records), _TERMINAL_BATCH_SIZE):
             if self._stopping():
                 break
             blocked, batch_progressed = await self._reconcile_terminal_batch(
-                records[offset : offset + batch_size]
+                self._reply_intents(records[offset : offset + _TERMINAL_BATCH_SIZE])
             )
             progressed |= batch_progressed
             if blocked:
@@ -911,7 +819,7 @@ class ResidentExecutionOwner:
         )
         if verdict == "finish_done":
             await self._mark_started((aid,))
-            await self._finish_and_ack(aid)
+            await self._finish_and_ack((aid,))
             return "progressed", None
         if verdict == "revoked" or state is None:
             await self._ack_stale_inbox_notifications({aid})
@@ -920,16 +828,16 @@ class ResidentExecutionOwner:
         # Pre-barrier token exhaustion check (never crosses `started`, zero provider calls).
         snapshot = await self._session.verify_budget_integrity()
         if snapshot.used.tokens >= snapshot.limits.tokens:
-            await self._stage_and_reconcile_terminal(
-                aid, "token_limit", state.envelope(aid, "token_limit")
+            await self._publish_and_reconcile_terminal(
+                {aid: state.envelope(aid, "token_limit")}, "token_limit"
             )
             return "progressed", None
 
         # Pre-barrier lazy off-loop provider/credential resolution (never crosses `started`).
         resolution = await self._session.backend_owner.prepare_for_turn()
         if not resolution.ready:
-            await self._stage_and_reconcile_terminal(
-                aid, "provider_unavailable", state.envelope(aid, "provider_unavailable")
+            await self._publish_and_reconcile_terminal(
+                {aid: state.envelope(aid, "provider_unavailable")}, "provider_unavailable"
             )
             return "progressed", None
 
@@ -1036,9 +944,8 @@ class ResidentExecutionOwner:
     ) -> None:
         if not ids:
             return
-        for mid in ids:
-            await self._mark_started((mid,))
-            await self._finish_assignment(mid)
+        await self._mark_started(ids)
+        await self._finish_assignments(ids)
         barrier_state.completed_existing = True
 
     async def _validate_barrier_candidates(
@@ -1197,8 +1104,7 @@ class ResidentExecutionOwner:
             dispatch_after=self._session.backend_owner.dispatch_count,
         )
         if classification.refusal_reason is None:
-            for aid in started_ids:
-                await self._finish_assignment(aid)
+            await self._finish_assignments(started_ids)
         else:
             await self._settle_started_assignments(
                 started_ids,
@@ -1289,67 +1195,34 @@ class ResidentExecutionOwner:
         *,
         fallback_reason: ResidentReplyReason,
     ) -> None:
-        completed_ids = self._session.loop.store.delivery_fold.completed_inbox_message_ids
         relay_send_blocked = False
-        for aid in turn_ids:
-            if self._session._shutdown_latched:
+        inbox = self._inbox()
+        for offset in range(0, len(turn_ids), _TERMINAL_BATCH_SIZE):
+            if self._stopping():
                 return
-            relay_send_blocked = await self._settle_one_started_assignment(
-                aid,
-                states_by_id,
-                completed_ids=completed_ids,
-                fallback_reason=fallback_reason,
-                relay_send_blocked=relay_send_blocked,
-            )
-
-    async def _settle_one_started_assignment(
-        self,
-        aid: str,
-        states_by_id: Mapping[str, _InboxRecordState],
-        *,
-        completed_ids: frozenset[str],
-        fallback_reason: ResidentReplyReason,
-        relay_send_blocked: bool,
-    ) -> bool:
-        state = await asyncio.to_thread(
-            _inspect_inbox_record_sync,
-            self._inbox(),
-            self._session.project_id,
-            aid,
-        )
-        if state is not None and state.status == "done":
-            if state.record.get("claimer_session") != self._session.session_id:
-                raise _InboxIntegrityError(
-                    f"assignment {aid} was completed by another session"
+            work: dict[str, ReplyIntent | RelayEnvelope] = {}
+            finished: list[str] = []
+            for aid in turn_ids[offset : offset + _TERMINAL_BATCH_SIZE]:
+                state = await asyncio.to_thread(
+                    _inspect_inbox_record_sync, inbox, self._session.project_id, aid
                 )
-            await self._finish_and_ack(aid)
-            return relay_send_blocked
-        if aid in completed_ids:
-            await self._finish_and_ack(aid)
-            return relay_send_blocked
-
-        resolved = state if state is not None else states_by_id.get(aid)
-        if resolved is None:
-            raise _InboxIntegrityError(
-                f"started assignment {aid} is missing from project inbox"
+                envelope = self._started_terminal_envelope(aid, state, states_by_id.get(aid), fallback_reason)
+                if envelope is None:
+                    finished.append(aid)
+                else:
+                    work[aid] = envelope
+            if self._stopping():
+                return
+            if finished:
+                await self._finish_and_ack(finished)
+            relay_send_blocked = await self._publish_and_reconcile_terminal(
+                work, fallback_reason, relay_send_blocked=relay_send_blocked
             )
-        if (
-            resolved.status == "claimed"
-            and resolved.record.get("claimer_session") != self._session.session_id
-        ):
-            raise _InboxIntegrityError(
-                f"started assignment {aid} is claimed by another session"
-            )
-        return await self._stage_and_reconcile_terminal(
-            aid,
-            fallback_reason,
-            resolved.envelope(aid, fallback_reason),
-            relay_send_blocked=relay_send_blocked,
-        )
 
-    async def _finish_and_ack(self, assignment_id: str) -> None:
-        await self._finish_assignment(assignment_id)
-        await self._ack_stale_inbox_notifications({assignment_id})
+    async def _finish_and_ack(self, assignment_ids: Iterable[str]) -> None:
+        ids = tuple(assignment_ids)
+        await self._finish_assignments(ids)
+        await self._ack_stale_inbox_notifications(set(ids))
 
     async def _ack_notification_entries(
         self, entries: Sequence[ConversationEntry]
@@ -1391,14 +1264,9 @@ class ResidentExecutionOwner:
                     entry.id, acknowledged=True
                 )
 
-    async def _find_reconciliation_record(
-        self, assignment_id: str
-    ) -> ResidentReconciliation | None:
-        records = await self._session.budget.resident_reconciliation()
-        for row in records:
-            if row.assignment_id == assignment_id:
-                return row
-        return None
+    @staticmethod
+    def _reply_intents(records: Sequence[ResidentReconciliation]) -> tuple[ReplyIntent, ...]:
+        return tuple(intent for rec in records if (intent := rec.reply_intent()) is not None)
 
     async def _mark_started(
         self, ids: tuple[str, ...], *, authority_guard: Any | None = None
@@ -1411,23 +1279,9 @@ class ResidentExecutionOwner:
             self._session._fail_runtime_budget()
             raise
 
-    async def _stage_terminal_reply(
-        self,
-        assignment_id: str,
-        reason: ResidentReplyReason,
-        envelope: RelayEnvelope,
-    ) -> ReplyIntent:
+    async def _finish_assignments(self, assignment_ids: Sequence[str]) -> None:
         try:
-            return await self._session.budget.stage_terminal_reply(
-                assignment_id, reason, envelope
-            )
-        except BudgetError:
-            self._session._fail_runtime_budget()
-            raise
-
-    async def _finish_assignment(self, assignment_id: str) -> None:
-        try:
-            await self._session.budget.finish_assignment(assignment_id)
+            await self._session.budget.finish_assignments(assignment_ids)
         except BudgetError:
             self._session._fail_runtime_budget()
             raise

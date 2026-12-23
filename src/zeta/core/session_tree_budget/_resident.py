@@ -701,7 +701,7 @@ def apply_stage_terminal_reply(
     *,
     is_timestamp: Any,
     error_factory: Any,
-) -> tuple[ReplyIntent, Any]:
+) -> ReplyIntent:
     _require_v3(ledger, error_factory)
     if (
         type(assignment_id) is not str
@@ -728,7 +728,7 @@ def apply_stage_terminal_reply(
                 raise error_factory("conflicting resident terminal reply intent")
             intent = ResidentReconciliation.from_stored(row).reply_intent()
             assert intent is not None
-            return intent, ledger.snapshot()
+            return intent
         prev_ts = row.get("started_at") or row["reserved_at"]
         now_ts = max(ledger._observed_at, ledger.windows[ledger.current].updated_at, prev_ts)
         updated = _build_reply_intent_row(
@@ -749,7 +749,7 @@ def apply_stage_terminal_reply(
         ledger.tick(ledger.current)
         intent = ResidentReconciliation.from_stored(updated).reply_intent()
         assert intent is not None
-        return intent, ledger.snapshot()
+        return intent
 
     if reason != "assignment_limit":
         raise error_factory("cannot stage terminal reply without active reconciliation row")
@@ -766,7 +766,7 @@ def apply_stage_terminal_reply(
     ledger.tick(ledger.current)
     intent = ResidentReconciliation.from_stored(new_row).reply_intent()
     assert intent is not None
-    return intent, ledger.snapshot()
+    return intent
 
 
 def apply_mark_replies_accepted(
@@ -806,17 +806,21 @@ def apply_mark_replies_accepted(
     return ledger.snapshot()
 
 
-def apply_finish_assignment(ledger: Any, assignment_id: str, *, error_factory: Any) -> Any:
+def apply_finish_assignments(
+    ledger: Any, assignment_ids: Sequence[str], *, error_factory: Any,
+) -> Any:
     _require_v3(ledger, error_factory)
-    if type(assignment_id) is not str or _UUID.fullmatch(assignment_id) is None:
+    if not all(type(aid) is str and _UUID.fullmatch(aid) for aid in assignment_ids):
         raise error_factory("invalid resident assignment id")
-    for index, row in enumerate(ledger.reconciliation):
-        if row["assignment_id"] != assignment_id:
-            continue
-        if row["state"] not in {"started", "relay_accepted"}:
+    finished = set(assignment_ids)
+    remaining = []
+    for row in ledger.reconciliation:
+        if row["assignment_id"] not in finished:
+            remaining.append(row)
+        elif row["state"] not in {"started", "relay_accepted"}:
             raise error_factory(f"cannot finish assignment in state {row['state']}")
-        del ledger.reconciliation[index]
+    if len(remaining) != len(ledger.reconciliation):
+        ledger.reconciliation[:] = remaining
         ledger.dirty = True
         ledger.tick(ledger.current)
-        return ledger.snapshot()
     return ledger.snapshot()

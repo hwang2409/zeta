@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import threading
 from collections.abc import AsyncIterator, Callable, Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -1595,19 +1596,37 @@ async def test_relay_outage_513_backlog_utc_rollover_and_reconnect_drain(
 
 @pytest.mark.platform
 @pytest.mark.asyncio
-@pytest.mark.parametrize("published", [False, True], ids=["before-publish", "after-publish"])
-async def test_reconnect_recovers_both_sides_of_reply_acceptance_batch(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, published: bool,
+@pytest.mark.parametrize(
+    ("size", "failure"),
+    [
+        (1, "accept-before"),
+        (3, "accept-before"),
+        (3, "accept-after"),
+        (3, "done-replace"),
+        (3, "done-rename"),
+        (3, "retire-before"),
+        (3, "retire-after"),
+        (3, "cancel-done"),
+        (34, "retire-before"),
+    ],
+)
+async def test_reconnect_recovers_terminal_publication_batch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, size: int, failure: str,
 ) -> None:
     clock = _MutableClock(_DAY_1)
     home, _, sid, pid, addr = await _create_resident_fixture_async(tmp_path)
     wire = _RelayWire()
     await _enroll_relay(home, wire)
     sender, _ = await _join_sender(wire)
-    ids = [_hex_id(n) for n in (603, 602, 601)]  # inbox order, not ledger sort order
+    ids = [_hex_id(603 - n) for n in range(size)]  # inbox order, not ledger sort order
+    prefix = ids[:min(32, size - 1)] if size > 1 else ids
+    tail = ids[len(prefix):]
     outage = True
     block_tail = True
     attempts: list[str] = []
+    reached = asyncio.Event()
+    release = threading.Event()
+    loop = asyncio.get_running_loop()
 
     async def gated_handle(request: httpx.Request) -> httpx.Response:
         if request.url.path.endswith("/send"):
@@ -1615,49 +1634,103 @@ async def test_reconnect_recovers_both_sides_of_reply_acceptance_batch(
             if outage:
                 raise httpx.ConnectError("relay send outage")
             attempts.append(aid)
-            if aid == ids[-1] and block_tail:
+            if tail and aid == tail[0] and block_tail:
                 raise httpx.ConnectError("relay accepted only the prefix")
         return await wire._handle(request)
 
-    wire.handler = gated_handle  # type: ignore[assignment]
-    for i, aid in enumerate(ids):
-        await asyncio.to_thread(
+    async def deliver(i: int) -> str:
+        return await asyncio.to_thread(
             _publish_relay_inbox_message, home, pid, sid, addr,
-            message_id=aid, created_at=f"2027-07-01T12:00:0{i}Z",
+            message_id=ids[i], created_at=f"2027-07-01T12:00:{i:02}Z",
         )
 
+    wire.handler = gated_handle  # type: ignore[assignment]
     publish = session_tree_budget.atomic_publish_file
+    publish_record = ProjectInbox._publish_record
+    rename = os.rename
 
-    def interrupt_acceptance(fd: int, filename: str, raw: bytes) -> None:
-        if filename == "session_tree_budget.json":
-            rows = json.loads(raw)["resident_reconciliation"]
-            accepted = {row["assignment_id"] for row in rows if row["state"] == "relay_accepted"}
-            if accepted == set(ids[:2]):
-                if published:
-                    publish(fd, filename, raw)
-                raise OSError("lost resident at acceptance publication")
+    def interrupt_budget(fd: int, filename: str, raw: bytes) -> None:
+        rows = json.loads(raw)["resident_reconciliation"]
+        accepted = {row["assignment_id"] for row in rows if row["state"] == "relay_accepted"}
+        remaining = {row["assignment_id"] for row in rows}
+        if (failure.startswith("accept") and accepted == set(prefix)) or (
+            failure.startswith("retire") and remaining == set(tail)
+        ):
+            if failure.endswith("after"):
+                publish(fd, filename, raw)
+            raise OSError("lost resident at budget publication")
         publish(fd, filename, raw)
 
+    def interrupt_done(inbox, fd, name, record, **kwargs):
+        if record.get("done_at") and record["id"] == prefix[1]:
+            if failure == "done-replace":
+                raise OSError("lost resident replacing the second result")
+            if failure == "cancel-done":
+                loop.call_soon_threadsafe(reached.set)
+                if not release.wait(hang_guard()):
+                    raise RuntimeError("test did not release done publication")
+        publish_record(inbox, fd, name, record, **kwargs)
+
+    def interrupt_rename(src, dst, **kwargs):
+        if dst == f"{prefix[1]}.json":
+            raise OSError("lost resident moving the second result")
+        rename(src, dst, **kwargs)
+
     try:
+        for i in range(size):
+            assert await deliver(i) == "imported"
         resident = await ResidentSession.open(home, sid, pid, relay_transport=wire, clock=clock)
         try:
-            await await_or_fail(resident.wait_until_idle(), what="three pending replies under outage")
-            assert resident.health().assignments["reconciling"] == 3
+            await await_or_fail(resident.wait_until_idle(), what="terminal replies queued under outage")
+            assert resident.health().assignments["reconciling"] == size
             with monkeypatch.context() as fault:
-                fault.setattr(session_tree_budget, "atomic_publish_file", interrupt_acceptance)
+                if failure.startswith(("accept", "retire")):
+                    fault.setattr(session_tree_budget, "atomic_publish_file", interrupt_budget)
+                elif failure == "done-rename":
+                    fault.setattr(os, "rename", interrupt_rename)
+                else:
+                    # test-contract: durability interrupt a real record write, not the reconciliation result
+                    fault.setattr(ProjectInbox, "_publish_record", interrupt_done)
                 outage = False
                 resident.wake_inbox()
-                await await_or_fail(resident.wait_until_idle(), what="acceptance publication interrupted")
-            assert attempts == [*ids, ids[-1]]  # bridge retries the tail transport error once
-            rows = await resident.budget.resident_reconciliation()
-            assert {row.assignment_id: row.state for row in rows} == {
-                aid: "relay_accepted" if published and aid in ids[:2] else "reply_intent"
-                for aid in ids
-            }
-            assert (await asyncio.to_thread(_read_inbox_snapshot, home, pid))["done"] == []
-            outcome = await await_or_fail(resident.run(), what="resident fails closed on publication loss")
-            assert outcome.exit_code == EXIT_STORAGE_OR_RUNTIME_ERROR
-            assert outcome.reason == "assignment_budget_unreadable"
+                if failure == "cancel-done":
+                    try:
+                        await await_or_fail(reached.wait(), what="worker reached done publication")
+                        async with asyncio.TaskGroup() as tasks:
+                            closing = tasks.create_task(resident.close("shutdown"))
+                            await asyncio.sleep(0)  # let close latch shutdown before release
+                            # test-contract: durability shutdown must join the in-flight writer
+                            assert not closing.done()
+                            release.set()
+                            await await_or_fail(closing, what="shutdown joins completion worker")
+                    finally:
+                        release.set()
+                else:
+                    await await_or_fail(resident.wait_until_idle(), what="publication interrupted")
+                    outcome = await await_or_fail(resident.run(), what="resident fails closed")
+                    assert outcome.exit_code == EXIT_STORAGE_OR_RUNTIME_ERROR
+                    assert outcome.reason == (
+                        "assignment_budget_unreadable" if failure.startswith(("accept", "retire"))
+                        else "project_inbox_error"
+                    )
+            # The relay bridge retries a transport error once; a full chunk
+            # retires before it gets as far as the next chunk's first send.
+            assert attempts == [*prefix, *([tail[0]] * 2 if tail and size < 32 else [])]
+            if failure != "cancel-done":
+                rows = await resident.budget.resident_reconciliation()
+                assert {row.assignment_id: row.state for row in rows} == {
+                    **dict.fromkeys(tail, "reply_intent"),
+                    **({} if failure == "retire-after" else dict.fromkeys(
+                        prefix, "reply_intent" if failure == "accept-before" else "relay_accepted"
+                    )),
+                }
+            done = (await asyncio.to_thread(_read_inbox_snapshot, home, pid))["done"]
+            expected_done = (
+                prefix if failure.startswith("retire") or failure == "cancel-done"
+                else prefix[:1] if failure == "done-rename" else []
+            )
+            assert {row["id"] for row in done} == set(expected_done)
+            assert await deliver(0) == "duplicate"
         finally:
             await resident.close("done")
 
@@ -1666,11 +1739,12 @@ async def test_reconnect_recovers_both_sides_of_reply_acceptance_batch(
         reopened = await ResidentSession.open(home, sid, pid, relay_transport=wire, clock=clock)
         try:
             await await_or_fail(reopened.wait_until_idle(), what="batch recovered after restart")
-            assert attempts == (ids[-1:] if published else ids)
+            assert attempts == (ids if failure == "accept-before" else tail)
             assert not await reopened.budget.resident_reconciliation()
             assert [reply["id"] for reply in _sent_replies(wire.fake, _SENDER_ADDRESS)] == [
                 resident_reply_id(aid) for aid in ids
             ]
+            assert await deliver(0) == "duplicate"
         finally:
             await reopened.close("done")
     finally:
