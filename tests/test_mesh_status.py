@@ -706,12 +706,12 @@ def test_same_identity_certificate_rotation_reuses_shell_and_revocation_frees_it
     assert shell["first_verified_at"] == w.ts(NOW)
     assert shell["last_verified_at"] == w.ts(trust.clock.now)
     old_revocation = {"kind": "certificate", "id": old, "effective_at": w.ts(trust.clock.now)}
-    successor = sign("policy", trust.successor(grants=[GRANT], revocations=[old_revocation]), trust.operator)
+    successor = sign("policy", trust.successor(grants=[GRANT], revocations=[old_revocation], issued_at=w.ts(trust.clock.now)), trust.operator)
     trust.policy.activate_policy(successor, trust.policy.inspect().state_revision)
     assert len(w.decode(path.read_bytes())["shells"]) == 1
     current_revocation = old_revocation | {"id": producer.certificate_id}
     revocations = sorted([old_revocation, current_revocation], key=lambda row: row["id"])
-    successor = sign("policy", trust.successor(grants=[GRANT], revocations=revocations), trust.operator)
+    successor = sign("policy", trust.successor(grants=[GRANT], revocations=revocations, issued_at=w.ts(trust.clock.now)), trust.operator)
     trust.policy.activate_policy(successor, trust.policy.inspect().state_revision)
     state = w.decode(path.read_bytes())
     assert state["heads"] == state["shells"] == []
