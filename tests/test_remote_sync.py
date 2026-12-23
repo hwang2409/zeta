@@ -4077,3 +4077,149 @@ def test_install_rejects_unusable_operation_before_replacing_session(tmp_path, m
             LocalTransport(target).publish_session(snapshot, force=True)
     assert (destination.stat().st_ino, remote_sync_module._directory_digest(destination)) == before
     assert list(manager.sessions_dir.iterdir()) == [destination]
+
+
+@pytest.mark.platform
+@pytest.mark.parametrize("route", ["push-local", "push-ssh", "pull"])
+@pytest.mark.parametrize("fault", [None, "unsafe", "reserved", "retire", "install", "sync", "bare", "bare-reserved", "bare-pending", "prefix-denied"])
+def test_transfer_serializes_ordinary_install_with_authority(tmp_path, monkeypatch, route, fault):
+    from dataclasses import replace
+
+    from tests.test_authority_policy import make_trust
+    from tests.test_authority_session import (
+        ID,
+        PARAMS,
+        SESSION_ID,
+        SimulatedCrash,
+        mesh_admit,
+        prepare,
+    )
+    from zeta.authority import AdmissionFacts, AuthorityPolicy, wire
+    from zeta.authority.session import SessionPreparation
+    from zeta.core.session_operation import OPERATION_FILE
+
+    source, destination = tmp_path / "source", tmp_path / "destination"
+    with open_writer(source):
+        pass
+    trust = make_trust(destination)
+    reserved_faults = {"reserved", "bare-reserved", "bare-pending", "prefix-denied"}
+    if fault in reserved_faults:
+        trust.bootstrap()
+    manager = SessionManager(source)
+    opened = asyncio.run(manager.create_or_recover_operation(ID, PARAMS, prepare=lambda: replace(prepare(source), project_id=None)))
+    opened.close()
+    manager._storage_lease.close()
+    incoming = source / "sessions" / SESSION_ID / OPERATION_FILE
+    installed = destination / "sessions" / SESSION_ID / OPERATION_FILE
+    expected = incoming.read_bytes()
+    if fault in {"bare", "bare-reserved", "bare-pending"}:
+        incoming.unlink()  # test-contract: durability an ordinary artifact-less source at the same destination
+        expected = None
+
+    if route == "pull":
+        publisher = LocalTransport(tmp_path / "published")
+        push_session(source, publisher, session_id=SESSION_ID)
+
+        def transfer():
+            return pull_session(destination, publisher, session_id=SESSION_ID, force=True)
+    else:
+        if route == "push-ssh":
+            _install_ssh_shim(tmp_path, monkeypatch)
+            transport = SshTransport("fake", str(destination))
+        else:
+            transport = LocalTransport(destination)
+
+        def transfer():
+            return push_session(source, transport, session_id=SESSION_ID, force=True)
+
+    if fault in reserved_faults | {"unsafe"}:
+        if fault != "unsafe":
+            target = SessionManager(destination)
+            try:
+                trust.policy = AuthorityPolicy(destination, sessions=target, clock=trust.clock)
+                if fault == "bare-pending":
+                    with monkeypatch.context() as crash:
+                        def fail_before_session(*args, **kwargs):
+                            raise SimulatedCrash
+
+                        crash.setattr(SessionManager, "create", fail_before_session)
+                        with pytest.raises(SimulatedCrash):
+                            mesh_admit(trust)
+                elif fault == "prefix-denied":
+                    result = mesh_admit(trust, facts=AdmissionFacts(
+                        denied=True, session=SessionPreparation(lambda _: prepare(destination)),
+                    ))
+                    assert result.reason == "policy_denied"
+                    state = trust.stored()
+                    # test-contract: durability synthesize a prefix collision without a hash search
+                    state["replay"][0]["session_operation_digest"] = SESSION_ID + "0" * 32
+                    trust.record.write_bytes(wire.canonical(state))
+                else:
+                    mesh_admit(trust)
+            finally:
+                target._storage_lease.close()
+            before = installed.read_bytes() if installed.exists() else None
+        else:
+            mesh = destination / "mesh"
+            mesh.mkdir(mode=0o700)
+            (mesh / "authority.json").write_bytes(b"{}")
+            before = None
+        expected_error = ("SSH import unavailable on a configured mesh home" if route == "push-ssh"
+                          else "operation_reserved" if fault != "unsafe" else "unsafe or unavailable")
+        with pytest.raises(RemoteSyncError, match=expected_error):
+            transfer()
+        assert (installed.read_bytes() if installed.exists() else None) == before
+        return
+
+    transfer()
+    assert (installed.read_bytes() if installed.exists() else None) == expected
+    if fault == "bare":
+        assert (installed.parent / "meta.json").is_file()
+        return
+    if fault is not None:
+        directory = installed.parent
+        before = directory.stat().st_ino
+        with monkeypatch.context() as inject:
+            if route == "push-ssh":
+                script = ssh_module._SESSION_INSTALL_SCRIPT
+                points = {"retire": "destination.rename(backup)", "install": "staging.rename(destination)",
+                          "sync": "installed = True"}
+                point = points[fault]
+                indent = " " * (16 if fault == "retire" else 12)
+                original = indent + point
+                failure = indent + "raise OSError('injected publication failure')"
+                replace = original + "\n" + failure if fault == "sync" else failure
+                # test-contract: seam inject this fault in the real SSH install body
+                assert original in script
+                # test-contract: seam run the same SSH body with one injected write fault
+                inject.setattr(ssh_module, "_SESSION_INSTALL_SCRIPT", script.replace(original, replace, 1))
+            elif fault == "sync":
+                fsync = remote_sync_module._fsync_directory
+                calls = 0
+
+                def fail_sync(path):
+                    nonlocal calls
+                    calls += 1
+                    if calls == 2:
+                        raise OSError("injected publication failure")
+                    return fsync(path)
+
+                # test-contract: durability fail the post-rename fsync to prove rollback
+                inject.setattr(remote_sync_module, "_fsync_directory", fail_sync)
+            else:
+                rename = Path.rename
+
+                def fail_rename(path, target):
+                    if (fault == "retire" and path == directory) or (fault == "install" and target == directory
+                            and ".replaced-" not in path.name):
+                        raise OSError("injected publication failure")
+                    return rename(path, target)
+
+                inject.setattr(Path, "rename", fail_rename)
+            with pytest.raises((RemoteSyncError, OSError), match="injected publication failure"):
+                transfer()
+        assert directory.stat().st_ino == before
+        assert installed.read_bytes() == expected
+    # A new call opens its own guard after success/rollback; exact bytes survive.
+    transfer()
+    assert installed.read_bytes() == expected

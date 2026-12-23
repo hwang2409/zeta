@@ -16,6 +16,7 @@ from unittest import mock
 
 import pytest
 
+from scripts.storage_format_compatibility import compare_registry_dumps
 from zeta import storage_format
 from zeta.accounts.store import _read_publication_pending
 from zeta.acp.config import load_acp_config
@@ -30,6 +31,7 @@ from zeta.core.checkpoints import ConversationEntry
 from zeta.core.hooks import _parse_hooks
 from zeta.core.session_operation import _canonical, _decode_operation
 from zeta.core.session_tree_budget import (
+    _DualLedger,
     _window_event_id,
     _WindowLedger,
     parse_window_event,
@@ -82,7 +84,6 @@ from zeta.storage_format import (
     ACCEPTED_KEY_SETS,
     StorageFormatError,
     WriterLease,
-    compare_registry_dumps,
     open_writer,
     reject_unknown_keys,
     validate_retention_arm,
@@ -623,6 +624,17 @@ def test_strict_production_validators_are_bound_to_registry(
     operation_v2 = {"version": 2, "operation_digest": "a" * 64, "request_identity_digest": "b" * 64,
                     "initial_settings": window_settings, "initial_settings_state": "pending"}
     counters = {"requests": 20, "tokens": 100, "provider_turns": 20}
+    dual_limits = {"requests": 1, "tokens": 1, "provider_turns": 1}
+    dual_used = dict.fromkeys(dual_limits, 0)
+    dual_stamp = "2026-12-17T00:00:00.000000Z"
+    dual_ledger = {
+        "version": 3, "root_session_id": "root", "current_window_id": "2026-12-17",
+        "config": {"total_limits": dual_limits, "utc_day_limits": dual_limits,
+                   "utc_day_policy": {"kind": "utc_day", "warning_percents": [80]}},
+        "windows": {"2026-12-17": {"used": dual_used, "updated_at": dual_stamp}},
+        "total": {"used": dual_used, "crossed": {"warning": [], "exhausted": []}},
+        "in_flight_attempts": [], "outbox": [], "updated_at": dual_stamp,
+    }
     window_event = {
         "transition": "renewal", "window_id": "2026-12-17", "previous_window_id": "2026-12-16",
         "skipped_windows": 0, "session_tree_budget_window": {
@@ -1620,6 +1632,10 @@ def test_strict_production_validators_are_bound_to_registry(
             },
             frozenset({"version", "root_session_id", "config", "current_window_id", "windows",
                        "in_flight_attempts", "outbox"}),
+        ),
+        ShapeCase(
+            "zeta.session_tree_budget_v3", lambda row: _DualLedger.parse(row, "root"),
+            dual_ledger, frozenset(dual_ledger),
         ),
         ShapeCase("zeta.session_tree_budget_window_event_v1", parse_window_event,
                   window_event, frozenset(window_event)),

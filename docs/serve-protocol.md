@@ -998,6 +998,7 @@ omitted. An attachment failure does not delete the durable session.
 | `-32602` | — | Invalid request, including `operation_id` without negotiation or outside its UTF-8 bound. |
 | `-32005` | `new_session_operation_conflict` | The same key was used with different persisted wire values. |
 | `-32005` | `new_session_operation_collision` | The deterministic ID is occupied by another generation. |
+| `-32005` | `operation_reserved` | Mesh authority already reserved this operation. |
 | `-32004` | `new_session_operation_in_progress` | Publication remains contended after 30 seconds, or generation proof cannot settle. Includes `data.retryable: true`. |
 | `-32602` | `new_session_operation_settings_too_large` | Initial settings cannot fit the canonical record. |
 
@@ -4430,6 +4431,7 @@ Error descriptors are:
 | `delivery_tool_policy_invalid` | `-32602` | none | invalid delivery_tool_policy |
 | `new_session_operation_conflict` | `-32005` | `new_session_operation_conflict` | session operation request differs |
 | `new_session_operation_collision` | `-32005` | `new_session_operation_collision` | session ID belongs to another generation |
+| `new_session_operation_reserved` | `-32005` | `operation_reserved` | session operation is reserved by mesh authority |
 | `new_session_operation_in_progress` | `-32004` | `new_session_operation_in_progress` | session operation in progress; retry |
 | `new_session_operation_settings_too_large` | `-32602` | `new_session_operation_settings_too_large` | initial session settings exceed the artifact limit |
 | `session_tree_budget_conflict` | `-32005` | `session_tree_budget_conflict` | session tree budget limits are immutable |

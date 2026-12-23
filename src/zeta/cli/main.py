@@ -27,6 +27,7 @@ from ..storage_format import (
     feature_enabled,
     writer_epoch,
 )
+from .mesh import add_mesh_parser, run_mesh
 from .relay import add_relay_parser
 from .retention import create_tui_app
 
@@ -482,6 +483,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     add_remote_parser(commands)
     add_relay_parser(commands)
+    add_mesh_parser(commands)
     storage_format_parser = commands.add_parser(
         "storage-format", help="manage the home stored-format gate"
     )
@@ -1360,6 +1362,8 @@ def _main(argv: list[str] | None = None) -> int:
         return 0
     if args.command == "remote":
         return run_remote_update(args.host)
+    if args.command == "mesh":
+        return run_mesh(args, env_home())
     if args.command == "storage-format":
         try:
             advance(

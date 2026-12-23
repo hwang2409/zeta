@@ -52,34 +52,47 @@ def _check_entry(fd, parent_fd, name, *, directory):
         raise OSError("unsafe session publication inode: " + name)
 
 
-def lock_stripes(home, indices, owner):
+def lock_stripes(home, indices, owner, *, create=True):
     """Add the sorted, nonblocking stripe set to the caller's owned stack."""
     with ExitStack() as setup:
         flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
         home_fd = os.open(home, flags)
         setup.callback(os.close, home_fd)
+        if create:
+            try:
+                os.mkdir(SESSION_PUBLICATION_ROOT, 0o700, dir_fd=home_fd)
+            except FileExistsError:
+                pass
         try:
-            os.mkdir(SESSION_PUBLICATION_ROOT, 0o700, dir_fd=home_fd)
-        except FileExistsError:
-            pass
-        root_fd = os.open(SESSION_PUBLICATION_ROOT, flags, dir_fd=home_fd)
+            root_fd = os.open(SESSION_PUBLICATION_ROOT, flags, dir_fd=home_fd)
+        except FileNotFoundError:
+            if create:
+                raise
+            return
         setup.callback(os.close, root_fd)
         _check_entry(root_fd, home_fd, SESSION_PUBLICATION_ROOT, directory=True)
         # Sync even on a racing open: the creator may not have synced yet.
-        os.fsync(home_fd)
+        if create:
+            os.fsync(home_fd)
         locked = []
         for index in sorted(set(indices)):
             name = f"stripe-{index:03d}.lock"
-            fd = open_created(
-                name, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK,
-                0o600, dir_fd=root_fd,
-            )
+            flags = os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
+            if create:
+                fd = open_created(name, flags | os.O_CREAT, 0o600, dir_fd=root_fd)
+            else:
+                try:
+                    fd = os.open(name, flags, dir_fd=root_fd)
+                except FileNotFoundError:
+                    continue
             owner.callback(os.close, fd)
             _check_entry(fd, root_fd, name, directory=False)
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             locked.append((name, fd))
-            os.fsync(fd)
-        os.fsync(root_fd)
+            if create:
+                os.fsync(fd)
+        if create:
+            os.fsync(root_fd)
         for name, fd in locked:
             _check_entry(fd, root_fd, name, directory=False)
         _check_entry(root_fd, home_fd, SESSION_PUBLICATION_ROOT, directory=True)
@@ -261,3 +274,46 @@ async def run_owned_publication_transaction[T](
     finally:
         if not started:
             owner.close()
+
+
+async def run_owned_operation_transaction[T](home, lease, session_id, *, guard, body, close_on_cancel) -> T:
+    """Acquire authority before publication in the worker that owns the result."""
+    expires = time.monotonic() + 30.0
+    busy = object()
+    while time.monotonic() < expires:
+        abandoned = threading.Event()
+
+        def transaction(abandoned=abandoned):
+            if abandoned.is_set():
+                return busy
+            entered = False
+            try:
+                with guard() as state:
+                    entered = True
+                    owner = try_owned_publication_attempt(home, lease, session_id)
+                    if owner is None:
+                        return busy
+                    with owner:
+                        return body(owner, state)
+            except BlockingIOError:
+                if entered:
+                    raise
+                return busy
+
+        worker = asyncio.get_running_loop().run_in_executor(None, transaction)
+        while not worker.done():
+            try:
+                await asyncio.shield(worker)
+            except asyncio.CancelledError:
+                abandoned.set()
+            except Exception:  # noqa: BLE001 - cancellation takes precedence over worker errors
+                break
+        if abandoned.is_set():
+            if worker.exception() is None and (result := worker.result()) is not busy:
+                await run_must_complete_thread_call(lambda result=result: close_on_cancel(result))
+            raise asyncio.CancelledError
+        result = worker.result()
+        if result is not busy:
+            return result
+        await asyncio.sleep(_RETRY_SECONDS)
+    raise SessionPublicationInProgressError("session is changing; retry")

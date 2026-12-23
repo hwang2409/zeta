@@ -6067,6 +6067,23 @@
       "data_code": "new_session_operation_in_progress",
       "meaning": "session operation in progress; retry"
     },
+    "new_session_operation_reserved": {
+      "code": -32005,
+      "data": {
+        "additionalProperties": false,
+        "properties": {
+          "code": {
+            "const": "operation_reserved"
+          }
+        },
+        "required": [
+          "code"
+        ],
+        "type": "object"
+      },
+      "data_code": "operation_reserved",
+      "meaning": "session operation is reserved by mesh authority"
+    },
     "new_session_operation_settings_too_large": {
       "code": -32602,
       "data": {

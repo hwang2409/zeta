@@ -1588,6 +1588,12 @@ STRUCTURED_ERROR_FIXTURES = (
         b'{"jsonrpc":"2.0","id":7,"error":{"code":-32005,"message":"session ID belongs to another generation","data":{"code":"new_session_operation_collision"}}}\n',
     ),
     (
+        ErrorDescriptor.NEW_SESSION_OPERATION_RESERVED,
+        "session operation is reserved by mesh authority",
+        None,
+        b'{"jsonrpc":"2.0","id":7,"error":{"code":-32005,"message":"session operation is reserved by mesh authority","data":{"code":"operation_reserved"}}}\n',
+    ),
+    (
         ErrorDescriptor.NEW_SESSION_OPERATION_IN_PROGRESS,
         "session operation in progress; retry",
         {'retryable': True},

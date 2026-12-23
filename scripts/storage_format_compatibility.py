@@ -10,19 +10,52 @@ import os
 import shutil
 import subprocess
 import tempfile
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any
 
 from zeta._unix_permissions import private_temp_parent
 from zeta.core.store._history_index import HistoryIndex
-from zeta.storage_format import WRITER_EPOCH, StorageFormatError, compare_registry_dumps
+from zeta.storage_format import WRITER_EPOCH, StorageFormatError
 
 # The history index is disposable derived state: every zeta version rebuilds it to
 # its own sidecar schema on open, so an older reader rewrites a newer sidecar (and
 # vice versa). The design guarantees only the sidecar may differ across versions,
 # authoritative bytes stay identical, so the compatibility digest ignores it.
 _DISPOSABLE_SIDECAR = HistoryIndex._NAME
+
+def compare_registry_dumps(
+    predecessor: Mapping[str, object], candidate: Mapping[str, object]
+) -> None:
+    """Reject registry changes unless the candidate epoch is strictly newer."""
+
+    previous_epoch = predecessor.get("writer_epoch")
+    candidate_epoch = candidate.get("writer_epoch")
+    if type(previous_epoch) is not int or type(candidate_epoch) is not int:
+        raise StorageFormatError("registry dump has an invalid writer_epoch")
+    changes: list[str] = []
+    for registry_name, label in (
+        ("closed_variants", "registry value"),
+        ("broad_owned_subtrees", "broad-owned subtree"),
+        ("accepted_key_sets", "accepted key"),
+    ):
+        before = predecessor.get(registry_name, {})
+        after = candidate.get(registry_name, {})
+        if not isinstance(before, Mapping) or not isinstance(after, Mapping):
+            raise StorageFormatError(f"registry dump has invalid {registry_name}")
+        for shape in sorted(set(before) | set(after)):
+            old = set(before.get(shape, ()))
+            new = set(after.get(shape, ()))
+            for value in sorted(old ^ new, key=repr):
+                changes.append(f"shape {shape}: {label} {value!r} changed")
+    if changes and candidate_epoch <= previous_epoch:
+        raise StorageFormatError(
+            "; ".join(changes)
+            + "; registry delta requires WRITER_EPOCH = latest origin/main + 1 "
+            "(candidate must be greater than the predecessor's); "
+            "bump the epoch in src/zeta/storage_format.py"
+        )
+
 
 PROBE_PATHS = ("src/zeta/storage_format.py", "tests/compatibility/storage_probe.py")
 ROUNDTRIP = Path(__file__).resolve().parents[1] / "tests/compatibility/storage_roundtrip.py"

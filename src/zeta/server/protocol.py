@@ -39,6 +39,7 @@ class ErrorDescriptor(Enum):
     )
     NEW_SESSION_OPERATION_CONFLICT = (-32005, "new_session_operation_conflict", "session operation request differs")
     NEW_SESSION_OPERATION_COLLISION = (-32005, "new_session_operation_collision", "session ID belongs to another generation")
+    NEW_SESSION_OPERATION_RESERVED = (-32005, "operation_reserved", "session operation is reserved by mesh authority")
     NEW_SESSION_OPERATION_IN_PROGRESS = (-32004, "new_session_operation_in_progress", "session operation in progress; retry")
     NEW_SESSION_OPERATION_SETTINGS_TOO_LARGE = (-32602, "new_session_operation_settings_too_large", "initial session settings exceed the artifact limit")
     SESSION_TREE_BUDGET_CONFLICT = (-32005, "session_tree_budget_conflict", "session tree budget limits are immutable")

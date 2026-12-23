@@ -379,7 +379,9 @@ def test_invalid_user_replies_are_refused_with_a_reason(tmp_path: Path, case: st
 
 def test_below_the_feature_epoch_a_user_reply_is_refused_and_the_journal_still_closes(tmp_path: Path) -> None:
     # mutation: the resolved check runs after the epoch check -> the journal's own message gets a refused notice.
-    with _env(tmp_path, epoch=19) as env:
+    feature_epoch = storage_format.FEATURE_EPOCHS[storage_format.StorageFeature.ATTENTION_MESSAGE_REPLY]
+    epoch = feature_epoch - 1
+    with _env(tmp_path, epoch=epoch) as env:
         item, relayed = env.ask("B", "by inbox"), env.ask("B", "by journal")
         env.send("A", item, "user answer")
         env.send("A", item, "agent answer", origin="agent")
@@ -392,7 +394,7 @@ def test_below_the_feature_epoch_a_user_reply_is_refused_and_the_journal_still_c
         journal = env.record("B", relayed)
         assert (journal.status, journal.resolved_by) == ("resolved", None)
         [notice] = notices
-        assert "storage-format advance --expected-epoch 19 --target-epoch 20" in notice.text
+        assert f"storage-format advance --expected-epoch {epoch} --target-epoch " in notice.text
 
 
 def test_a_restart_repeats_no_notice_and_other_sessions_never_speak_for_a_dead_owner(tmp_path: Path) -> None:
