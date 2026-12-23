@@ -532,15 +532,16 @@ async def test_idle_relay_restore_zero_provider_calls_memory_off_and_detached_wa
         assert health.assignments["used"] == 0
         assert health.tokens["limit"] == 5_000_000
 
-        # Deliver an incoming relay message while idle: imported durably as `new`,
-        # zero inbox notifications produced, and zero model turns run (wake detached until slice 3).
+        # Deliver an incoming relay message from an unauthorized sender while idle:
+        # imported durably as `new` (information), zero inbox notifications produced,
+        # and zero provider/model calls run.
         sender_cred = await exchange_enrollment(
-            ORIGIN, "ctrl", wire.fake.issue_token(), transport=wire
+            ORIGIN, "other", wire.fake.issue_token(), transport=wire
         )
         sender_client = RelayClient(sender_cred, transport=wire)
         try:
             sender_join = await sender_client.join(
-                "p_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "e" * 32, "lead"
+                "p_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "e" * 32, "rogue"
             )
             await sender_client.send(
                 sender_join,
@@ -563,6 +564,8 @@ async def test_idle_relay_restore_zero_provider_calls_memory_off_and_detached_wa
                 registry._storage_lease.close()
 
         await await_or_fail(wire.acked.wait(), what="resident relay message ack")
+        resident.wake_inbox()
+        await await_or_fail(resident.wait_until_idle(), what="resident idle after untrusted relay")
         listed = await asyncio.to_thread(_list_inbox)
         assert len(listed) == 1
         assert listed[0]["id"] == "1" * 32

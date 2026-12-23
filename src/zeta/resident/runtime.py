@@ -58,6 +58,7 @@ from ..storage_format import (
     feature_enabled,
     storage_upgrade,
 )
+from ._execution import ResidentExecutionOwner, _InboxIntegrityError
 from .backend import ResidentBackendOwner, validate_resident_provider_model
 
 EXIT_OK = 0
@@ -641,8 +642,10 @@ class ResidentSession:
         self._shutdown_latched = False
         self._admission_closed = False
         self._closed = False
+        self._relay_send_degraded = False
         self._close_task: asyncio.Task[None] | None = None
         self._notification_task: asyncio.Task[Any] | None = None
+        self._execution = ResidentExecutionOwner(self)
 
         self._backend_owner._on_state_change = self._refresh_health
         self._bind_budget_callbacks()
@@ -755,7 +758,8 @@ class ResidentSession:
             await cls._release_validated_target(target)
             raise
 
-        # Stage D: publish starting health, activate relay/inbox with wake detached.
+        # Stage D: publish starting health, activate relay/inbox, reconcile durable records,
+        # then permit new trusted-assignment admission.
         resident = cls(
             home=resolved_home,
             session_id=session_id,
@@ -766,11 +770,13 @@ class ResidentSession:
             started_at=started_at,
             on_health_change=on_health_change,
         )
+        resident._loop._relay_state_callback = resident._on_relay_state_change
+        resident._loop._resident_inbox_wake = resident._execution.wake
         resident._publish_health()
         try:
             await resident._loop.activate()
-            # Keep resident wake detached until slice 3.
             resident._loop.set_background_wake_callback(None)
+            await resident._execution.reconcile_startup()
         except BudgetError as exc:
             await resident.close(
                 "budget_unreadable",
@@ -781,6 +787,18 @@ class ResidentSession:
                 str(exc),
                 exit_code=EXIT_STORAGE_OR_RUNTIME_ERROR,
                 reason="assignment_budget_unreadable",
+                health=resident.health(),
+            ) from exc
+        except _InboxIntegrityError as exc:
+            await resident.close(
+                "inbox_integrity_error",
+                exit_code=EXIT_STORAGE_OR_RUNTIME_ERROR,
+                reason="project_inbox_error",
+            )
+            raise ResidentStartupError(
+                str(exc),
+                exit_code=EXIT_STORAGE_OR_RUNTIME_ERROR,
+                reason="project_inbox_error",
                 health=resident.health(),
             ) from exc
         except BaseException as exc:
@@ -798,6 +816,7 @@ class ResidentSession:
                 reason="runtime_error",
                 health=resident.health(),
             ) from exc
+        resident._execution.start()
         resident._refresh_health()
         return resident
 
@@ -851,6 +870,8 @@ class ResidentSession:
             fallback_address=self._relay_address,
             closed=False,
         )
+        if self._relay_send_degraded and relay["state"] == "live":
+            relay = {"state": "degraded", "address": relay["address"], "reason": "relay_offline"}
         inbox_degraded = (
             getattr(self._loop, "_project_inbox_health_state", "healthy") != "healthy"
             or self._inbox_reason is not None
@@ -879,6 +900,8 @@ class ResidentSession:
             fallback_address=self._relay_address,
             closed=closed,
         )
+        if not closed and self._relay_send_degraded and relay["state"] == "live":
+            relay = {"state": "degraded", "address": relay["address"], "reason": "relay_offline"}
         if closed:
             inbox_state: ResidentInboxState = "closed"
             inbox_reason = self._inbox_reason
@@ -952,6 +975,52 @@ class ResidentSession:
             self._shutdown_cause = cause
         self._shutdown_event.set()
 
+    def _set_relay_send_degraded(self, degraded: bool) -> None:
+        if self._relay_send_degraded != degraded:
+            self._relay_send_degraded = degraded
+        self._refresh_health()
+
+    def _on_relay_state_change(self) -> None:
+        status = self._loop.relay_status()
+        if status is not None and status.get("state") == "live":
+            self._relay_send_degraded = False
+            self._execution.wake()
+        self._refresh_health()
+
+    def _set_inbox_turn_state(self, state: ResidentInboxTurnState) -> None:
+        if self._process_state in {"stopping", "stopped", "failed", "stale"} and state != "stopping":
+            return
+        self._inbox_turn_state = state
+        self._refresh_health()
+
+    def _begin_turn_tracking(self) -> None:
+        self._inbox_turn_state = "running"
+        self._last_turn = {
+            "started_at": _utc_iso(),
+            "ended_at": None,
+            "outcome": None,
+            "error_code": None,
+        }
+        self._refresh_health()
+
+    def _finish_turn_tracking(self, *, outcome: str, error_code: str | None) -> None:
+        started_at = self._last_turn.get("started_at") or _utc_iso()
+        self._last_turn = {
+            "started_at": started_at,
+            "ended_at": _utc_iso(),
+            "outcome": outcome,
+            "error_code": error_code,
+        }
+        self._refresh_health()
+
+    def wake_inbox(self) -> None:
+        """Request an immediate resident inbox scan and reconciliation pass."""
+        self._execution.wake()
+
+    async def wait_until_idle(self) -> None:
+        """Wait until the current resident scan/reconciliation/turn pass reaches idle."""
+        await self._execution.idle_event.wait()
+
     def _fail_runtime_budget(self) -> ResidentExit:
         self._admission_closed = True
         self._inbox_reason = "assignment_budget_unreadable"
@@ -963,6 +1032,21 @@ class ResidentSession:
         self._fatal_exit = fatal
         self._shutdown_cause = "budget_unreadable"
         self._shutdown_event.set()
+        self._refresh_health()
+        return fatal
+
+    def _fail_runtime_inbox_integrity(self) -> ResidentExit:
+        self._admission_closed = True
+        self._inbox_reason = "project_inbox_error"
+        fatal = ResidentExit(
+            exit_code=EXIT_STORAGE_OR_RUNTIME_ERROR,
+            cause="inbox_integrity_error",
+            reason="project_inbox_error",
+        )
+        self._fatal_exit = fatal
+        self._shutdown_cause = "inbox_integrity_error"
+        self._shutdown_event.set()
+        self._refresh_health()
         return fatal
 
     async def verify_budget_integrity(self) -> BudgetWindowSnapshot:
@@ -1034,6 +1118,8 @@ class ResidentSession:
     def _detach_inbox_scheduling(self) -> None:
         self._loop.set_background_wake_callback(None)
         self._loop._resident_inbox_detached = True
+        self._loop._resident_inbox_wake = None
+        self._loop._relay_state_callback = None
 
     async def close(
         self,
@@ -1089,6 +1175,11 @@ class ResidentSession:
                     timeout=_ACTIVE_TURN_ABORT_WAIT_SECONDS,
                 )
         self._notification_task = None
+        with suppress(TimeoutError, asyncio.CancelledError, Exception):
+            await asyncio.wait_for(
+                self._execution.stop(),
+                timeout=_ACTIVE_TURN_ABORT_WAIT_SECONDS,
+            )
 
         # 3. Run existing AgentLoop.close order while retaining the execution lease.
         try:

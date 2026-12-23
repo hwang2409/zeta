@@ -261,6 +261,11 @@ class ResidentBackendOwner:
         self._retired = False
         self._shutdown: asyncio.Task[CloseOutcome] | None = None
         self._resolve_lock = asyncio.Lock()
+        self._dispatch_count = 0
+
+    @property
+    def dispatch_count(self) -> int:
+        return self._dispatch_count
 
     @property
     def connection_setup_count(self) -> int:
@@ -504,6 +509,7 @@ class ResidentBackendOwner:
             raise ResidentProviderUnavailableError(
                 self._provider_reason or "provider_credentials_unavailable"
             )
+        self._dispatch_count += 1
         try:
             run = entry.backend.complete(messages, tool_schemas, control=control)
         except BaseException as exc:
