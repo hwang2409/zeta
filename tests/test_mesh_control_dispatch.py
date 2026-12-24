@@ -549,7 +549,7 @@ def test_initial_work_terminal_custody_requires_the_unique_exact_payload(tmp_pat
             with trust.policy._transaction() as transaction:
                 joined = reopened.prove_publication(transaction, inbox=inbox)
             assert joined == stored[1]
-            assert inbox.read(project.project_id)["new"][0]["authority"] == "trusted_assignment"
+            assert inbox.read(project.project_id, project_authority=True)["new"][0]["authority"] == "trusted_assignment"
             assert inbox.state_rows(project.project_id, message_id=message_id)["message"]["trusted_assignment"]
             assert message_id in inbox.new_ids(project.project_id, session_id=session)
             with inbox._held_directories(project.project_id) as dirs:
