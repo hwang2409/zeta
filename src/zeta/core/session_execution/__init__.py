@@ -73,6 +73,7 @@ class _OwnedLease:
     pid: int
     refs: int
     state: Literal["owned", "recovery", "releasing"]
+    adopted_surface: OwnerSurface | None = None
     mutation_lock: threading.RLock = field(default_factory=threading.RLock)
     active_runtimes: int = 0
     relay_owner: object | None = None
@@ -212,6 +213,9 @@ class SessionExecutionLease:
             if local is not None:
                 if local.state not in {"owned", "recovery"} or require_unowned:
                     raise SessionOwnedError(session_id)
+                if local.adopted_surface is not None and owner != OwnerHint(local.adopted_surface, local.pid):
+                    raise SessionOwnedError(session_id, owner_surface=local.adopted_surface,
+                                            owner_pid=local.pid, owner_epoch=local.epoch)
                 local.refs += 1
                 return cls(local, local.epoch)
             fd = open_session_file(
@@ -323,7 +327,7 @@ class SessionExecutionLease:
                 if not os.path.samestat(os.fstat(probe), os.stat(RUNTIME_LEASE_NAME, dir_fd=directory_fd,
                                                                follow_symlinks=False)):
                     raise StaleSessionOwnerError("session execution capability was replaced")
-                owned = _OwnedLease(fd, identity, epoch, owner.pid, 1, "owned")
+                owned = _OwnedLease(fd, identity, epoch, owner.pid, 1, "owned", adopted_surface=owner.surface)
                 _REGISTRY[identity] = owned
                 return cls(owned, epoch)
             finally:

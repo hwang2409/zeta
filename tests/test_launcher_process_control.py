@@ -96,6 +96,7 @@ import socket
 import sys
 from pathlib import Path
 from zeta.core.session import SessionManager
+from zeta.core.session_execution import OwnerHint, SessionExecutionLease, SessionOwnedError
 from zeta.orchestrator_launcher.bootstrap import adopt, connect_rendezvous
 home, session, locator, parent, epoch, generation, surface = sys.argv[1:]
 
@@ -107,6 +108,18 @@ try:
     manager = SessionManager(home, owner_surface=surface)
     with adopt(connection, sessions=manager.sessions_dir, session_id=session,
                surface=surface, generation=int(generation), expected_parent=int(parent), prove=prove):
+        wrong_surface = "headless" if surface == "tui" else "tui"
+        directory = os.open(manager.sessions_dir / session, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            try:
+                wrong = SessionExecutionLease.acquire(directory, session_id=session, owner=OwnerHint(wrong_surface))
+            except SessionOwnedError:
+                pass
+            else:
+                wrong.close()
+                raise AssertionError("wrong runtime surface retained the adopted lease")
+        finally:
+            os.close(directory)
         opened = manager.open(session)
         try:
             lease = opened.store.execution_lease
