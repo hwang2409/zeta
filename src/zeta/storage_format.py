@@ -27,7 +27,7 @@ from .locking import format_lock, open_created, shape_lock
 from .mesh_status.bootstrap import _initialize_fresh_mesh_status, _publish_format_file
 from .session_incarnation import migrate_incarnations
 
-WRITER_EPOCH: Final = 29
+WRITER_EPOCH: Final = 30
 STATUS_FACTS_EPOCH: Final = 26
 RELAY_EFFECT_EPOCH: Final = 25
 P06_FEATURE_EPOCH: Final = 6
@@ -73,6 +73,7 @@ class StorageFeature(StrEnum):
     MESH_STATUS_RECEIVERS = "mesh_status_receivers"
     VERIFIED_ATTENTION_REPLY = "verified_attention_reply"
     SESSION_TREE_BUDGET_RESIDENT_V1 = "session_tree_budget_resident_v1"
+    MESH_CONTROL_DISPATCH = "mesh_control_dispatch"
     GOOGLE_ACCOUNT = "google_account"  # stored google entries stay readable; no writer
 
 
@@ -111,6 +112,7 @@ FEATURE_EPOCHS: Final[dict[StorageFeature, int]] = {
     StorageFeature.MESH_STATUS_RECEIVERS: 27,
     StorageFeature.VERIFIED_ATTENTION_REPLY: 23,
     StorageFeature.SESSION_TREE_BUDGET_RESIDENT_V1: 29,
+    StorageFeature.MESH_CONTROL_DISPATCH: 30,
     StorageFeature.DELIVERY_TOOL_POLICY_CHILD: 16,  # child resume lower bound and non-replayable approvals
     StorageFeature.CHILD_QUESTION_HOLD: 13,
     StorageFeature.PROVIDER_RECOVERY: 13,
@@ -224,6 +226,8 @@ ACCEPTED_KEY_SETS: Final[dict[str, frozenset[str]]] = {
         "authorized_at", "consumed_at", "canceled_at", "invalidated_at", "effect_result_digest",
     }),
     "wake_retry_message_metadata": frozenset({"zeta.step_delivery"}),
+    "zeta.mesh_control_dispatch_v1": frozenset({"key", "version", "action", "capability",
+        "canonical_request", "created_at", "expires_at"}),
     "zeta.mesh_status.v1": frozenset({"tbs", "signature"}),
     "zeta.mesh_status_receivers.v1": frozenset({"version", "state", "rebuild_started_at",
                                                "authority_digest", "heads", "shells", "authority_generation",

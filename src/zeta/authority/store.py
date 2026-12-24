@@ -42,7 +42,11 @@ _LOCKS = threading.local()
 
 def relay_id(row: dict) -> str | None:
     operation = row["operation_id"]
-    if row["capability"] == "work.request" and re.fullmatch(r"relay:[0-9a-f]{32}", operation):
+    capability = row["capability"]
+    relay_capability = capability == "work.request" or (
+        capability == "child.spawn" and ("state" not in row or row.get("effect_digest") is not None)
+    )
+    if relay_capability and re.fullmatch(r"relay:[0-9a-f]{32}", operation):
         return operation[6:]
     return None
 
@@ -278,7 +282,8 @@ class Transaction:
                 w.require(len(presence) <= 1 and (not witnessed or presence != {False}))
                 witnessed = presence == {True}
             join_errors = set() if witnessed and not migrating else None
-            validate(state, witnessed=witnessed, relay_join_errors=join_errors, status_facts=self.epoch >= STATUS_FACTS_EPOCH, rooted=rooted)
+            validate(state, witnessed=witnessed, relay_join_errors=join_errors, status_facts=self.epoch >= STATUS_FACTS_EPOCH, rooted=rooted,
+                     control=feature_enabled(self.epoch, StorageFeature.MESH_CONTROL_DISPATCH))
             if migrating and self.epoch < RELAY_EFFECT_EPOCH:
                 w.require(all(relay_id(row) is None for row in state["replay"]))
             if feature_enabled(self.epoch, StorageFeature.MESH_STATUS_RECEIVERS):
@@ -302,7 +307,8 @@ class Transaction:
 
     def _publish(self, state, *, witnessed):
         validate(state, witnessed=witnessed, status_facts=self.epoch >= STATUS_FACTS_EPOCH,
-                 rooted=self.epoch >= ROOT_AUTHORIZATION_EPOCH)
+                 rooted=self.epoch >= ROOT_AUTHORIZATION_EPOCH,
+                 control=feature_enabled(self.epoch, StorageFeature.MESH_CONTROL_DISPATCH))
         raw = w.canonical(state)
         w.require(len(raw) <= _MAX_BYTES, "authority_capacity")
         with self._mesh(True) as dfd:
@@ -427,7 +433,7 @@ def validate_revocation_targets(state: dict, rows: dict) -> None:
               "invalid_revocation_target")
 
 
-def validate(state: dict, *, witnessed: bool, relay_join_errors=None, status_facts=False, rooted=False) -> None:
+def validate(state: dict, *, witnessed: bool, relay_join_errors=None, status_facts=False, rooted=False, control=False) -> None:
     w.exact(dict(state), "version state_revision updated_at roots certificates policy_head active_policy replay receipts"
             + (" root_authorizations" if rooted else ""))
     w.require(w.integer(state["version"]) == (2 if rooted else 1))
@@ -521,7 +527,7 @@ def validate(state: dict, *, witnessed: bool, relay_join_errors=None, status_fac
             else:
                 w.require(status == "expired" and cert["status_at"] == tbs["not_after"])
     validate_revocation_targets(state, revoked)
-    _validate_replay(state, witnessed=witnessed, relay_join_errors=relay_join_errors, status_facts=status_facts)
+    _validate_replay(state, witnessed=witnessed, relay_join_errors=relay_join_errors, status_facts=status_facts, control=control)
 
 
 def validate_proof_receipt(kind, tbs, receipt, root):
@@ -539,7 +545,7 @@ def validate_proof_receipt(kind, tbs, receipt, root):
         w.require(receipt["counter"] is receipt["condition"] is None)
 
 
-def _validate_replay(state: dict, *, witnessed: bool, relay_join_errors, status_facts) -> None:
+def _validate_replay(state: dict, *, witnessed: bool, relay_join_errors, status_facts, control) -> None:
     receipts = defaultdict(list)
     relay_rows = defaultdict(list)
     for row in state["receipts"]:
@@ -574,6 +580,7 @@ def _validate_replay(state: dict, *, witnessed: bool, relay_join_errors, status_
             w.require(row["session_operation_digest"] is None and row["preparation_digest"] is None)
         mid = relay_id(row) if witnessed else None
         if mid is not None:
+            w.require(cap != "child.spawn" or control)
             relay_rows[mid].append(row)
             w.pattern(row["effect_digest"], r"[0-9a-f]{64}")
         else:
@@ -599,7 +606,13 @@ def _validate_replay(state: dict, *, witnessed: bool, relay_join_errors, status_
                       and result == "permit" and cap != "root.recover")
         elif status == "accepted":
             effect = w.exact(row["effect"], "kind id")
-            w.enum(effect["kind"], {"inbox", "attention", "admission", "recovery"} if cap != "root.recover" else {"recovery"})
+            if mid is not None and control and effect["kind"] == "control":
+                w.pattern(effect["id"], r"[0-9a-f]{64}")
+            elif mid is not None:
+                w.require(cap == "work.request" and effect == {"kind": "inbox", "id": mid})
+            else:
+                w.enum(effect["kind"], {"inbox", "attention", "admission", "recovery"}
+                       if cap != "root.recover" else {"recovery"})
             w.oid(effect["id"])
             w.require(w.timestamp(row["accepted_at"]) >= claimed and row["attempt_deadline"] is row["denied_at"] is None
                       and result == "permit")

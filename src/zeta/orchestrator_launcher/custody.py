@@ -1,0 +1,189 @@
+"""The epoch-30 durable control owner; stores no relay or executable configuration."""
+
+from __future__ import annotations
+
+import fcntl
+import os
+from contextlib import contextmanager
+from dataclasses import asdict
+from datetime import timedelta
+
+from ..authority import store, wire
+from ..core.session_files import atomic_publish_file, open_session_file
+from ..memory.safety import contains_secret
+from ..storage_format import StorageFeature, feature_enabled
+from .dispatch_request import body_digest, capability_for, decode_control
+from .state import Failure, ReceiptJoin, Refusal, State
+
+FILE = "control-operations.json"
+LOCK = "control-operations.lock"
+DISPATCH_KEY = "zeta.mesh_control_dispatch_v1"
+MAX_BYTES = 9 << 20
+MAX_PENDING = 128
+KEEP = timedelta(days=7)
+_RESULTS = {s.value for s in State} | {s.value for s in Failure} | {s.value for s in Refusal} | {
+    "delivery_pending", "cancelling", "completed", "canceled", "child_run_not_found",
+    "child_run_spawn_operation_conflict", "child_run_spawn_operation_capacity",
+}
+
+
+def enabled(epoch):
+    return feature_enabled(epoch, StorageFeature.MESH_CONTROL_DISPATCH)
+
+
+def digest(carrier, action, capability, target, body):
+    identity = wire.canonical([carrier, action, capability, target, body])
+    return wire.sha(b"zeta.mesh.control-effect.v1\0" + identity)[7:]
+
+
+def receipt_join(authority, effect_id):
+    return ReceiptJoin(authority["receipt_id"], store.operation_key(authority)[7:],
+                       authority["payload_digest"], authority["effect_digest"],
+                       store.relay_id(authority), effect_id)
+
+
+def _validate_row(row):
+    pending = row.get("custody") == "dispatch_pending"
+    wire.exact(row, "join target action capability accepted_at custody state" + (" dispatch" if pending else ""))
+    wire.enum(row["custody"], {"dispatch_pending", "handed_off", "expired"})
+    join = ReceiptJoin(**wire.exact(row["join"], "receipt_id operation_key_digest payload_digest effect_digest "
+                                               "carrier_id body_digest"))
+    wire.require(join.receipt_id == "sha256:" + join.operation_key_digest)
+    action, cap, target = row["action"], row["capability"], row["target"]
+    wire.require(capability_for(action) == cap)
+    wire.target(target, cap)
+    wire.pattern(target["session_id"], r"[0-9a-f]{32}")
+    wire.require(join.effect_digest == digest(join.carrier_id, action, cap, target, join.body_digest))
+    accepted = wire.timestamp(row["accepted_at"])
+    wire.enum(row["state"], _RESULTS)
+    wire.require(row["custody"] != "expired" or row["state"] == "state_unavailable")
+    if pending:
+        payload = wire.exact(row["dispatch"], "key version action capability canonical_request created_at expires_at")
+        wire.require(payload["key"] == DISPATCH_KEY and type(payload["version"]) is int and payload["version"] == 1)
+        wire.require((payload["action"], payload["capability"], payload["created_at"]) ==
+                     (action, cap, row["accepted_at"]))
+        wire.require(wire.timestamp(payload["expires_at"]) == accepted + KEEP)
+        text = payload["canonical_request"]
+        wire.require(type(text) is str)
+        body = text.encode("utf-8")
+        request = decode_control(body)
+        wire.require(request.action == action and body_digest(body) == join.body_digest)
+        request.require_binding(capability=cap, project=target["project_id"], session=target["session_id"])
+    return join
+
+
+class ControlOwner:
+    def __init__(self, transaction):
+        self._transaction = transaction
+
+    @contextmanager
+    def locked(self, *, create=False):
+        wire.require(enabled(self._transaction.epoch), "feature_disabled")
+        with self._transaction._mesh(create) as directory:
+            flags = os.O_RDWR | os.O_CREAT if create else os.O_RDONLY
+            fd = open_session_file(directory, LOCK, flags)
+            try:
+                store._qualify(os.fstat(fd), directory=False)
+                fcntl.flock(fd, fcntl.LOCK_EX)
+                wire.require(os.path.samestat(os.fstat(fd), os.stat(LOCK, dir_fd=directory, follow_symlinks=False)),
+                             "effect_unreadable")
+                data = self._transaction.read_json(FILE, MAX_BYTES)
+                if data is None:
+                    data = {"version": 1, "rows": {}}
+                wire.exact(data, "version rows")
+                wire.require(type(data["version"]) is int and data["version"] == 1 and type(data["rows"]) is dict)
+                rows = data["rows"]
+                carriers = set()
+                for rid, row in rows.items():
+                    wire.require(type(row) is dict)
+                    join = _validate_row(row)
+                    wire.require(rid == join.receipt_id and join.carrier_id not in carriers, "effect_ambiguous")
+                    carriers.add(join.carrier_id)
+                wire.require(sum(row["custody"] == "dispatch_pending" for row in rows.values()) <= MAX_PENDING)
+                yield directory, rows
+            finally:
+                os.close(fd)
+
+    @staticmethod
+    def _matches(row, authority):
+        effect = authority["effect"]
+        return (
+            row["join"] == asdict(receipt_join(authority, effect["id"]))
+            and row["capability"] == authority["capability"]
+            and row["accepted_at"] == authority["accepted_at"]
+            and wire.object_digest("target", row["target"]) == authority["target_digest"]
+        )
+
+    @staticmethod
+    def _encoded(rows):
+        raw = wire.canonical({"version": 1, "rows": rows})
+        wire.require(len(raw) <= MAX_BYTES, "authority_capacity")
+        return raw
+
+    @contextmanager
+    def prepare(self, authority, target, request, *, accepted_at):
+        """Stage in memory; the returned publisher is the post-commit ack barrier."""
+        store.require_lock()
+        body = request.canonical.decode("utf-8")
+        wire.require(not contains_secret(body), "secret_detected")
+        expected = {**authority, "accepted_at": accepted_at,
+                    "effect": {"kind": "control", "id": body_digest(request.canonical)}}
+        join = receipt_join(expected, expected["effect"]["id"])
+        with self.locked(create=True) as (directory, rows):
+            existing = rows.get(join.receipt_id)
+            if existing is not None:
+                wire.require(self._matches(existing, expected), "effect_conflict")
+                # A previous publish may have been interrupted after rename.
+                yield lambda: os.fsync(directory)
+                return
+            wire.require(not any(row["join"]["carrier_id"] == join.carrier_id for row in rows.values()),
+                         "effect_conflict")
+            wire.require(sum(row["custody"] == "dispatch_pending" for row in rows.values()) < MAX_PENDING,
+                         "authority_capacity")
+            rows[join.receipt_id] = {
+                "join": asdict(join), "target": target, "action": request.action,
+                "capability": request.capability, "accepted_at": accepted_at,
+                "custody": "dispatch_pending", "state": "delivery_pending",
+                "dispatch": {"key": DISPATCH_KEY, "version": 1, "action": request.action,
+                             "capability": request.capability, "canonical_request": body,
+                             "created_at": accepted_at,
+                             "expires_at": wire.ts(wire.timestamp(accepted_at) + KEEP)},
+            }
+            _validate_row(rows[join.receipt_id])
+            raw = self._encoded(rows)
+            yield lambda: atomic_publish_file(directory, FILE, raw)
+
+    def prove(self, authorities, *, sync=False):
+        """Return only exact join failures; never create state on this path."""
+        if not authorities:
+            return []
+        try:
+            with self.locked() as (directory, rows):
+                failures = self._failures(authorities, rows)
+                if sync and not failures:
+                    os.fsync(directory)
+                return failures
+        except FileNotFoundError:
+            try:
+                reason = "effect_missing" if self._transaction.read_json(FILE, MAX_BYTES) is None else "effect_unreadable"
+            except (OSError, ValueError):
+                reason = "effect_unreadable"
+        except (OSError, ValueError, OverflowError) as exc:
+            reason = "effect_ambiguous" if getattr(exc, "code", None) == "effect_ambiguous" else "effect_unreadable"
+        return [self._failure(row, reason) for row in authorities]
+
+    def _failures(self, authorities, rows):
+        by_carrier = {row["join"]["carrier_id"]: row for row in rows.values()}
+        failures = []
+        for authority in authorities:
+            row = by_carrier.get(store.relay_id(authority))
+            if row is None:
+                failures.append(self._failure(authority, "effect_missing"))
+            elif not self._matches(row, authority):
+                failures.append(self._failure(authority, "effect_digest_mismatch"))
+        return failures
+
+    @staticmethod
+    def _failure(authority, reason):
+        return {"operation_key_digest": store.operation_key(authority), "session_operation_digest": None,
+                "reason": reason, "artifact_digest": None, "budget_config_digest": None}
