@@ -4632,8 +4632,15 @@ flowchart LR
   is not history, events, or telemetry. never store its material on the client.
 - keep root controls disabled without a pending row from list. this slice registers
   no production domain effect owners. the test canary uses a fake durable owner and
-  throwaway webauthn keys. the local secure enclave producer is not wired here;
-  the host refuses that invocation without accepting a caller-supplied enclave proof.
+  throwaway proof adapters. `invoke_local: true` uses the enrolled Secure Enclave key
+  on macOS with an interactive user-presence check. a caller-supplied enclave proof
+  is never accepted.
+- `root_authorization_required`, `root_authorization_changed`, and
+  `root_authorization_availability_changed` are live reconciliation hints, not
+  authorization or delivery acknowledgements. they do not enter session replay.
+- `mesh_inspect` and `status` use the same root projection as the list. a child
+  status separates `root_authorization` from `parent_root_authorization`. an
+  unavailable projection contains only `availability` and `code`; discard old rows.
 
 ### mesh status (`mesh_status_v1` feature)
 
@@ -4899,6 +4906,9 @@ Event routing is:
 | `background_task_updated` | `run_work` | `controller_read` | session | no | none | none |
 | `session_retention` | `session_retention` | `controller_read` | session | yes | none | none |
 | `todo_updated` | `run_work` | `controller_read` | session | no | none | none |
+| `root_authorization_required` | `mesh_authority_v1` | `read` | global | no | none | none |
+| `root_authorization_changed` | `mesh_authority_v1` | `read` | global | no | none | none |
+| `root_authorization_availability_changed` | `mesh_authority_v1` | `read` | global | no | none | none |
 | `mesh_status_changed` | `mesh_status_v1` | `read` | global | no | none | none |
 | `mesh_status_verified` | `mesh_status_v1` | `read` | global | no | none | none |
 | `mesh_status_invalidated` | `mesh_status_v1` | `read` | global | no | none | none |

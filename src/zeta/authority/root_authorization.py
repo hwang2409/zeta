@@ -13,11 +13,11 @@ import ipaddress
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from hmac import compare_digest
+from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 
-from cryptography.exceptions import InvalidSignature
-from cryptography.hazmat.primitives import hashes
-from cryptography.hazmat.primitives.asymmetric import ec, utils
+if TYPE_CHECKING:
+    from cryptography.hazmat.primitives.asymmetric import ec
 
 from . import wire as w
 
@@ -78,6 +78,8 @@ def _origin(value: object, rp: str) -> str:
 
 
 def _public(point: bytes) -> ec.EllipticCurvePublicKey:
+    from cryptography.hazmat.primitives.asymmetric import ec
+
     w.require(len(point) == 65 and point[0] == 4)
     try:
         return ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(), point)
@@ -165,6 +167,10 @@ def replacement_possession(tbs: dict) -> dict:
 
 
 def _verify_es256(key: ec.EllipticCurvePublicKey, signature: bytes, data: bytes) -> None:
+    from cryptography.exceptions import InvalidSignature
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.asymmetric import ec, utils
+
     # The library DER reader is strict; a canonical round trip additionally
     # pins minimal positive INTEGER encoding and forbids ignored bytes.
     try:
@@ -409,13 +415,8 @@ def recovery_bundle(value, recovery: dict, now: datetime) -> tuple[dict, dict, d
     recovery_bounds = w.interval(recovery["not_before"], recovery["not_after"])
     w.within(bounds, recovery_bounds)
     w.require(bounds[1] is not None and bounds[0] <= now < bounds[1], "object_expired")
-    try:
-        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
-
-        Ed25519PublicKey.from_public_bytes(w.binary(recovery["public_key"], 32)).verify(
-            w.binary(bundle["signature"], 64), b"zeta.mesh.recovery.v2\0" + w.canonical(tbs))
-    except (ValueError, InvalidSignature):
-        raise w.AuthorityRefusal("invalid_signature") from None
+    w.verify_ed25519(w.binary(recovery["public_key"], 32), w.binary(bundle["signature"], 64),
+                     b"zeta.mesh.recovery.v2\0" + w.canonical(tbs))
     new = root_row(descriptor(tbs["replacement_operator_root"]), w.ts(now))
     proof = accept_proof(new, "bootstrap_possession", replacement_possession(tbs),
                          bundle["replacement_root_possession"], now)

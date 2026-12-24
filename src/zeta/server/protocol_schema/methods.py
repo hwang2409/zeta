@@ -33,6 +33,7 @@ from ..handlers.history import HISTORY_FIRST_PAGE_ENTRIES
 from ..protocol import MAX_FRAME_BYTES
 from ..read_catalog import _DIRECTORIES as CATALOG_KINDS
 from ..read_sessions import _AGENT_STATES, _COLLECTIONS, _TASK_STATES, SESSION_STATES
+from . import root_authorization as root
 from .shapes import (
     BOOLEAN,
     INTEGER,
@@ -143,6 +144,7 @@ _NOTIFICATION_RESULT = {
 }
 
 DEFS: dict[str, dict[str, object]] = {
+    **root.DEFS,
     "NotificationContextAssociation": _params({"items": {
         "type": "array", "minItems": 1, "maxItems": 256,
         "items": _params({"work": _NOTIFICATION_WORK, "correlation_key": _NOTIFICATION_CORRELATION,
@@ -644,9 +646,6 @@ _AUTH_GENERATION = {"type": "integer", "minimum": 1, "maximum": 2**63 - 1}
 _ROOT_CID = {"type": "string", "pattern": "^[0-9a-f]{32}$"}
 _ROOT_ARGS = {"challenge_id": _ROOT_CID, "expected_revision": _AUTH_GENERATION}
 _ROOT_COMPLETE_ARGS = {"challenge_id": _ROOT_CID, "handoff_secret": _AUTH_ID}
-_ROOT_SAFE = {"challenge_id": _ROOT_CID, "challenge_revision": _AUTH_GENERATION,
-              "capability": STRING, "device_id": STRING, "project_id": _nullable(STRING),
-              "confirmation_facts": OBJECT, "expires_at": STRING, "state": STRING, "receipt_id": _nullable(STRING)}
 _MESH_IDENTITY = {"mesh_id": STRING, "device_id": STRING, "orchestrator_id": STRING}
 _MESH_DAY = {"type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"}
 _MESH_CELL = _object({
@@ -686,17 +685,14 @@ _SESSION = {
         "type": "string", "pattern": "^[A-Za-z0-9_-]{86}$", "x-sensitive": True},
     }), _object({"authenticated": {"const": True}, "class": {"const": "trusted_controller"},
                  "name": _AUTH_NAME, "generation": _AUTH_GENERATION}, closed=True)),
-    "mesh_root_authorization_list": (_params(), {"oneOf": [
-        _object({"availability": {"const": "available"}, "rows": _array(_object(_ROOT_SAFE, closed=True))}, closed=True),
-        _object({"availability": {"const": "unavailable"}, "code": {"const": "authority_unavailable"}}, closed=True),
-    ]}),
-    "mesh_root_authorization_begin": (_params(_ROOT_ARGS), _object(
-        _ROOT_SAFE | {"public_options": {**OBJECT, "x-sensitive": True}, "handoff_secret": _AUTH_ID}, closed=True)),
+    "mesh_root_authorization_list": (_params(), _ref("RootAuthorizationProjection")),
+    "mesh_root_authorization_begin": (_params(_ROOT_ARGS), root.result(
+        public_options={**OBJECT, "x-sensitive": True}, handoff_secret=_AUTH_ID)),
     "mesh_root_authorization_complete": ({"oneOf": [
         _params(_ROOT_COMPLETE_ARGS | {"root_proof": {**OBJECT, "x-sensitive": True}}),
         _params(_ROOT_COMPLETE_ARGS | {"invoke_local": {"const": True}}),
-    ]}, _object(_ROOT_SAFE | {"duplicate": BOOLEAN}, closed=True)),
-    "mesh_root_authorization_cancel": (_params(_ROOT_ARGS), _object(_ROOT_SAFE | {"duplicate": BOOLEAN}, closed=True)),
+    ]}, root.result(duplicate=BOOLEAN)),
+    "mesh_root_authorization_cancel": (_params(_ROOT_ARGS), root.result(duplicate=BOOLEAN)),
     "mesh_inspect": (_params(), _ref("MeshAuthority")),
     "mesh_attest": (_params({"capability": STRING, "target": _MESH_TARGET, "operation_id": STRING,
                              "payload_digest": STRING}), _MESH_SIGNED),

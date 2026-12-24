@@ -575,6 +575,15 @@ class EventDescriptor(StrEnum):
         ("session_retention",), Access.CONTROLLER_READ, legacy_observers=True,
     )
     TODO_UPDATED = "todo_updated", _EventRoute(("run_work",), Access.CONTROLLER_READ)
+    ROOT_AUTHORIZATION_REQUIRED = (
+        "root_authorization_required", _EventRoute(("mesh_authority_v1",), destination="global"),
+    )
+    ROOT_AUTHORIZATION_CHANGED = (
+        "root_authorization_changed", _EventRoute(("mesh_authority_v1",), destination="global"),
+    )
+    ROOT_AUTHORIZATION_AVAILABILITY_CHANGED = (
+        "root_authorization_availability_changed", _EventRoute(("mesh_authority_v1",), destination="global"),
+    )
     MESH_STATUS_CHANGED = (
         "mesh_status_changed", _EventRoute(("mesh_status_v1",), destination="global"),
     )

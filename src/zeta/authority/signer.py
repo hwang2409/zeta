@@ -126,12 +126,16 @@ class AuthoritySigner:
 def inspect_authority(policy: AuthorityPolicy, signer: AuthoritySigner | None = None,
                       session_id: str | None = None, parent_session_id: str | None = None) -> AuthorityProjection:
     """Home-wide receiving; signing belongs only to the selected runtime."""
-    if signer is None:
-        return policy.inspect()
-    if session_id is None or session_id == signer.session_id:
-        return signer.inspect()
-    if parent_session_id == signer.session_id:
+    from ..storage_format import StorageFeature, feature_enabled, verify
+
+    if signer is not None and (session_id is None or session_id == signer.session_id):
+        projection = signer.inspect()
+    elif signer is not None and parent_session_id == signer.session_id:
         parent = signer.inspect()
         signing = "policy_required" if parent.signing == "policy_required" else "not_applicable"
-        return replace(parent, signing=signing, parent_signing=parent.signing)
-    return policy.inspect()
+        projection = replace(parent, signing=signing, parent_signing=parent.signing)
+    else:
+        projection = policy.inspect()
+    if feature_enabled(verify(policy.home).writer_epoch, StorageFeature.ROOT_AUTHORIZATION):
+        return replace(projection, **policy._root_effects.view(session_id, parent_session_id))
+    return projection

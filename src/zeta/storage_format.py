@@ -216,6 +216,11 @@ GATED_HOME_PATHS: Final[tuple[tuple[str, str], ...]] = (
 # Persisted mappings that reject unknown keys.  Names are wire-shape names, not
 # Python type names, so a conditional variant can be compared independently.
 ACCEPTED_KEY_SETS: Final[dict[str, frozenset[str]]] = {
+    "mesh.root_authorization.v1": frozenset({
+        "version", "challenge_id", "challenge_revision", "challenge_tbs", "handoff_secret_digest",
+        "root_proof_digest", "verification_kind", "authenticator_counter", "state", "receipt_id",
+        "authorized_at", "consumed_at", "canceled_at", "invalidated_at", "effect_result_digest",
+    }),
     "wake_retry_message_metadata": frozenset({"zeta.step_delivery"}),
     "zeta.mesh_status.v1": frozenset({"tbs", "signature"}),
     "zeta.mesh_status_receivers.v1": frozenset({"version", "state", "rebuild_started_at",

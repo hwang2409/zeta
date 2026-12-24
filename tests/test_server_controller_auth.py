@@ -173,3 +173,34 @@ def test_offline_controller_compare_and_swap_and_unsafe_policy(tmp_path):
 
     with pytest.raises(PolicyUnavailable):
         offline_command(home, "list")
+
+
+@pytest.mark.asyncio
+async def test_negotiated_root_event_is_live_and_reconciles_from_list(mesh, tmp_path):
+    from zeta.authority import AuthorityPolicy, root_effects
+
+    trust, _, _, domain = mesh
+    server = ZetaServer(home=trust.home, cwd=trust.home, socket_path=short_socket_path(tmp_path))
+    owner = TestDeployOperation(domain)
+    server.authority_policy = AuthorityPolicy(trust.home, clock=trust.clock, _root_owners=root_effects.RootEffectRegistry({
+        CAP: root_effects.Registration(INTENT["effect_kind"], lambda: owner),
+    }))
+    try:
+        await server.start()
+        reader, writer = await await_or_fail(asyncio.open_unix_connection(str(server.socket_path)), what="test socket")
+        client = ServeClient(reader=reader, writer=writer)
+        try:
+            await client.request("hello", "hello", {"protocol_version": "1.1", "features": ["mesh_authority_v1"]})
+            coordinator = server.authority_policy._root_effects
+            projection = await asyncio.to_thread(coordinator.reserve, CAP, INTENT)
+            hint = await client.event("root_authorization_required")
+            assert hint["data"]["confirmation_facts"] == FACTS
+            assert hint["data"]["challenge_id"] == projection["challenge_id"]
+            listed = await client.request("list", ROOT + "list", {})
+            assert listed["result"]["rows"] == [projection]
+            inspected = await client.request("inspect", "mesh_inspect", {})
+            assert inspected["result"]["root_authorization"] == listed["result"]
+        finally:
+            await client.close()
+    finally:
+        await server.close()

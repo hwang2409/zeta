@@ -17,7 +17,11 @@ def _policy(client) -> AuthorityPolicy:
 
 
 def _inspect(client, session_id=None, parent_session_id=None) -> dict:
-    return asdict(inspect_authority(_policy(client), client.server.authority_signer, session_id, parent_session_id))
+    result = asdict(inspect_authority(_policy(client), client.server.authority_signer, session_id, parent_session_id))
+    for key in ("root_authorization", "parent_root_authorization"):
+        if result[key] is None:
+            del result[key]
+    return result
 
 
 async def _work(client, job):
@@ -104,6 +108,36 @@ async def watch_mismatches(server):
 
     return await asyncio.to_thread(subscribe_mismatches, server.home, receive)
 
+
+
+async def watch_root_authorizations(server):
+    import asyncio
+
+    from ....protocol.types import StreamEventType
+    from ....storage_format import StorageFeature, feature_enabled
+    from ...event_contract import STREAM_EVENT_WIRE_EVENTS
+    from ...protocol import EventDescriptor
+
+    if not feature_enabled(server.manager.observed_storage_epoch, StorageFeature.ROOT_AUTHORIZATION):
+        return None
+    loop = asyncio.get_running_loop()
+    connections = server.connections
+    policy = server.authority_signer.policy if server.authority_signer is not None else server.authority_policy
+
+    def publish(event: EventDescriptor, body):
+        for client in connections.clients():
+            connections.publish_connection(client, event, None, data=body)
+
+    def receive(kind, body):
+        if not loop.is_closed():
+            loop.call_soon_threadsafe(publish, STREAM_EVENT_WIRE_EVENTS[StreamEventType(kind)], body)
+
+    close = await asyncio.to_thread(policy._root_effects.subscribe, receive)
+
+    async def stop():
+        await asyncio.to_thread(close)
+
+    return stop
 
 
 async def root_list(client, request_id, params, controller):

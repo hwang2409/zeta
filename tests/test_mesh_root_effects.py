@@ -193,3 +193,134 @@ def test_restarted_owner_repairs_half_state_without_replaying_effect(mesh, monke
     assert reopened.consume(CAP, cid, exact_binding(tbs), auth["receipt_id"]) == result
     with pytest.raises(w.AuthorityRefusal, match="^too_late$"):
         reopened.cancel(cid, auth["challenge_revision"])
+
+
+@pytest.mark.platform
+def test_secure_enclave_completion_verifies_mocked_os_bytes(mesh, monkeypatch):
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.asymmetric import utils
+
+    from zeta.authority import _mac_secure_enclave as mac
+    from zeta.authority import root_authorization as r
+
+    _, key, _, domain = mesh
+    trust = make_trust(domain.parent / "enclave-home", epoch=28)
+    root = bootstrap_v2(trust, key, kind="secure_enclave")
+    coordinator = runtime(trust, TestDeployOperation(domain))
+    challenge = coordinator.reserve(CAP, INTENT)
+    cid = challenge["challenge_id"]
+    began = coordinator.begin(cid, challenge["challenge_revision"])
+    tbs = trust.stored()["root_authorizations"][0]["challenge_tbs"]
+    expected = r.expectation("root_authorization", tbs)
+    signature = None
+
+    class OS:
+        def sign(self, tag, public_key, message):
+            assert not store.authority_held()
+            assert tag == w.binary(root["keychain_application_tag"], 32)
+            assert public_key == w.binary(root["public_key_x963"], 65)
+            assert message == expected.message
+            return signature or utils.encode_dss_signature(1, 1)
+
+    # test-contract: seam isolate Security.framework and LocalAuthentication from the machine.
+    monkeypatch.setattr(mac, "_Security", OS)
+    monkeypatch.setattr(effects.sys, "platform", "darwin")
+    secret = began["handoff_secret"]
+    with pytest.raises(w.AuthorityRefusal, match="^invalid_signature$"):
+        coordinator.complete(cid, secret, None, invoke_local=True)
+    assert coordinator.list()["rows"][0]["state"] == "pending"
+    r_value, s = utils.decode_dss_signature(key.sign(expected.message, ec.ECDSA(hashes.SHA256())))
+    signature = utils.encode_dss_signature(r_value, max(s, r._P256_ORDER - s))
+    receipt = coordinator.complete(cid, secret, None, invoke_local=True)
+    assert receipt["state"] == "authorized"
+    assert r.b64(signature).encode() not in trust.record.read_bytes()
+
+
+@pytest.mark.platform
+def test_durable_root_events_reach_wire_and_real_tui_render(mesh):
+    from tests.support.serve_contract import check_schema
+    from zeta.authority.signer import inspect_authority
+    from zeta.core.slash import _mesh_lines
+    from zeta.protocol.types import StreamEvent, StreamEventType
+    from zeta.server.event_contract import STREAM_EVENT_WIRE_EVENTS
+    from zeta.tui.render import render_event
+
+    trust, key, root, domain = mesh
+    owner = TestDeployOperation(domain)
+    policy = AuthorityPolicy(trust.home, clock=trust.clock, _root_owners=effects.RootEffectRegistry({
+        CAP: effects.Registration(KIND, lambda: owner),
+    }))
+    coordinator = policy._root_effects
+    events = []
+    close = coordinator.subscribe(lambda kind, data: events.append((kind, data)))
+    try:
+        _, began, assertion = authorize(coordinator, trust, key, root)
+        cid = began["challenge_id"]
+        result = coordinator.complete(cid, began["handoff_secret"], assertion)
+        child = inspect_authority(policy, session_id="child", parent_session_id="parent")
+        assert child.root_authorization == {"availability": "available", "rows": []}
+        assert child.parent_root_authorization == coordinator.list()
+        lines = _mesh_lines(child)
+        assert "root authorization: none" in lines
+        assert "parent root authorization:" in lines
+        assert lines.index("root authorization: none") < lines.index("parent root authorization:")
+        coordinator.cancel(cid, result["challenge_revision"])
+    finally:
+        close()
+    assert [kind for kind, _ in events] == ["root_authorization_required", "root_authorization_changed",
+                                            "root_authorization_changed"]
+    for kind, data in events:
+        event = StreamEvent(StreamEventType(kind), data=data)
+        descriptor = STREAM_EVENT_WIRE_EVENTS[event.type]
+        check_schema({"event": descriptor.value, "data": data}, f"/events/{kind}/params")
+        assert w.canonical(data["confirmation_facts"]) == w.canonical(FACTS)
+        text = render_event(event).plain
+        assert all(value in text for value in ("production", "revision-1", "revision-0", "receiver", "example"))
+        assert began["handoff_secret"] not in text
+        assert "credential_id" not in data and "payload_digest" not in data
+        with pytest.raises(AssertionError):
+            check_schema({"event": descriptor.value, "data": {**data, "confirmation_facts": {**FACTS, "extra": "no"}}},
+                         f"/events/{kind}/params")
+
+
+@pytest.mark.platform
+def test_failed_owner_commit_latches_projection_until_repair(mesh):
+    from threading import Event
+
+    from tests.support.owned import hang_guard
+    from zeta.authority.root_projection import render_view_lines
+
+    trust, key, root, domain = mesh
+    owner = TestDeployOperation(domain)
+    coordinator = runtime(trust, owner)
+    events, recovered = [], Event()
+
+    def receive(kind, data):
+        events.append((kind, data))
+        if data.get("availability") == "available":
+            recovered.set()
+
+    def fail(changes):
+        if changes.get("state") == "authorized":
+            raise OSError("test A2 cut")
+
+    close = coordinator.subscribe(receive)
+    try:
+        _, began, assertion = authorize(coordinator, trust, key, root)
+        owner.injector = fail
+        with pytest.raises(w.AuthorityRefusal, match="^authority_unavailable$"):
+            coordinator.complete(began["challenge_id"], began["handoff_secret"], assertion)
+        unavailable = {"availability": "unavailable", "code": "authority_unavailable"}
+        assert coordinator.list() == unavailable
+        assert render_view_lines("root authorization", unavailable) == [
+            "root authorization: unavailable (authority_unavailable)",
+        ]
+        assert [kind for kind, _ in events] == ["root_authorization_required", "root_authorization_availability_changed"]
+        assert events[-1][1] == unavailable
+    finally:
+        owner.injector = lambda _changes: None
+        assert recovered.wait(timeout=hang_guard(10))
+        close()
+    assert recovered.is_set()
+    assert events[-1] == ("root_authorization_availability_changed", {"availability": "available", "code": None})
+    assert coordinator.list()["rows"][0]["state"] == "authorized"

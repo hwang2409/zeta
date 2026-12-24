@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import copy
 import secrets
+import sys
 import threading
 from collections.abc import Callable, Mapping
 from contextlib import AbstractContextManager, contextmanager
@@ -17,6 +18,7 @@ from hmac import compare_digest
 from types import MappingProxyType
 from typing import Protocol
 
+from ..storage_format import ACCEPTED_KEY_SETS
 from . import root_authorization as proof
 from . import wire as w
 
@@ -26,9 +28,7 @@ _BOUND = "operation_id target_digest payload_digest effect_kind effect_id confir
 _BINDING = _BOUND + " effect_digest capability"
 _TBS = ("version challenge_id challenge_nonce created_at expires_at root_key_id authority_security_digest "
         "policy_id policy_revision " + _BINDING)
-_ROW = ("version challenge_id challenge_revision challenge_tbs handoff_secret_digest root_proof_digest "
-        "verification_kind authenticator_counter state receipt_id authorized_at consumed_at canceled_at "
-        "invalidated_at effect_result_digest")
+_ROW = ACCEPTED_KEY_SETS["mesh.root_authorization.v1"]
 _TERMINAL = {"complete", "canceled", "canceled_after_authorization", "expired", "security_invalidated"}
 _CONSUMED = {"consumed", "complete"}
 _AUTHORIZED = _CONSUMED | {"authorized", "canceled_after_authorization"}
@@ -138,7 +138,7 @@ def validate_rows(rows, roots) -> None:
     w.require(type(rows) is list and len(rows) <= LIMIT, "root_authorization_capacity")
     order, ids, bindings = [], set(), set()
     for row in rows:
-        w.exact(row, _ROW)
+        w.require(type(row) is dict and row.keys() == _ROW)
         w.require(len(w.canonical(row)) <= 16 << 10 and w.integer(row["version"]) == 1)
         tbs = w.exact(row["challenge_tbs"], _TBS)
         w.require(len(w.canonical(tbs)) <= 8 << 10 and w.integer(tbs["version"]) == 1)
@@ -251,6 +251,14 @@ def _head(state, tbs):
                                                                state["policy_head"]["revision"]))
 
 
+def available(rows):
+    return {"availability": "available", "rows": rows}
+
+
+def unavailable():
+    return {"availability": "unavailable", "code": "authority_unavailable"}
+
+
 def _safe(row, owner_row):
     tbs = row["challenge_tbs"]
     target = owner_row["target"]
@@ -279,9 +287,36 @@ class RootEffectCoordinator:
         self._serial = threading.RLock()
         self._unavailable = False
         self._reconciler = None
+        self._event_sinks = set()
+
+    def subscribe(self, sink):
+        # Sinks only enqueue safe hints; they must not block or reenter authority.
+        with self._serial:
+            self._event_sinks.add(sink)
+
+        def close():
+            with self._serial:
+                self._event_sinks.discard(sink)
+
+        return close
+
+    def _emit(self, kind, data):
+        for sink in self._event_sinks:
+            sink(kind, copy.deepcopy(data))
+
+    def _row_event(self, row, saved, *, required=False):
+        if self._unavailable:
+            return
+        safe = _safe(row, saved)
+        keys = "challenge_id capability device_id project_id confirmation_facts state"
+        keys += " expires_at" if required else " receipt_id"
+        self._emit("root_authorization_required" if required else "root_authorization_changed",
+                   {key: safe[key] for key in keys.split()})
 
     def _schedule_repair(self):
-        self._unavailable = True
+        if not self._unavailable:
+            self._unavailable = True
+            self._emit("root_authorization_availability_changed", unavailable())
         if self._reconciler is None:
             self._reconciler = threading.Thread(target=self._repair_background, daemon=True,
                                                 name="root-effect-reconcile")
@@ -302,6 +337,7 @@ class RootEffectCoordinator:
                     self._reconciler = None
                     return
                 self._unavailable = False
+                self._emit("root_authorization_availability_changed", {"availability": "available", "code": None})
                 self._reconciler = None
                 return
 
@@ -320,7 +356,7 @@ class RootEffectCoordinator:
                 raise w.AuthorityRefusal("authority_unavailable") from None
 
     def _reconcile(self):
-        recover = []
+        recover, changed = [], []
         with self._transaction() as tx:
             state = tx.read()
             if state is None or state["version"] != 2:
@@ -380,8 +416,12 @@ class RootEffectCoordinator:
                     elif row["state"] in _TERMINAL and now - w.timestamp(tbs["created_at"]) >= timedelta(days=31):
                         state["root_authorizations"].remove(row)
                         tx.commit(state, stamp)
+                    if row in state["root_authorizations"] and row["state"] != status and (owner, cid) not in recover:
+                        changed.append((row, saved, row["state"] == "pending"))
         for owner, cid in recover:
             self._finish(owner, cid)
+        for row, saved, required in changed:
+            self._row_event(row, saved, required=required)
 
     def reserve(self, capability: str, owner_intent: dict) -> dict:
         """Trusted domain callers only. A missing registration is a pure refusal."""
@@ -415,7 +455,7 @@ class RootEffectCoordinator:
                    "created_at": stamp, "expires_at": w.ts(now + WINDOW), "root_key_id": root["key_id"],
                    "authority_security_digest": _authority_security(state), "policy_id": policy["tbs"]["policy_id"],
                    "policy_revision": policy["tbs"]["revision"]}
-            row = dict.fromkeys(_ROW.split())
+            row = dict.fromkeys(_ROW)
             row.update(version=1, challenge_id=cid, challenge_revision=1, challenge_tbs=tbs, state="preparing")
             reserved = {**binding, "version": 1, "challenge_id": cid, "target": target, "owner_revision": 1,
                         "state": "awaiting_authorization"}
@@ -428,6 +468,7 @@ class RootEffectCoordinator:
                 _binding(tbs, reservation.read())
                 _advance(row, "pending")
                 tx.commit(state, stamp)
+                self._row_event(row, reserved, required=True)
                 return _safe(row, reserved)
 
     @contextmanager
@@ -459,15 +500,26 @@ class RootEffectCoordinator:
         w.require(row["challenge_revision"] == w.integer(revision, 1), "stale_revision")
 
     def list(self):
+        return self._project()[0]
+
+    def view(self, session_id, parent_session_id):
+        local, parent = self._project(session_id, parent_session_id)
+        return {"root_authorization": local, **({"parent_root_authorization": parent} if parent else {})}
+
+    def _project(self, session_id=None, parent_session_id=None):
         try:
             with self._mutate() as (_, state, _now):
-                rows = []
+                rows, parent = [], []
                 for item in state["root_authorizations"]:
                     with self._owner(state, item["challenge_id"]) as (row, _owner, _locked, saved):
-                        rows.append(_safe(row, saved))
-                return {"availability": "available", "rows": rows}
+                        target = saved["target"]["session_id"]
+                        if parent_session_id is None or target == session_id:
+                            rows.append(_safe(row, saved))
+                        elif target is None or target == parent_session_id:
+                            parent.append(_safe(row, saved))
+                return available(rows), available(parent) if parent_session_id is not None else None
         except w.AuthorityRefusal:
-            return {"availability": "unavailable", "code": "authority_unavailable"}
+            return unavailable(), None
 
     def begin(self, cid, revision):
         from .store import active_root
@@ -501,9 +553,14 @@ class RootEffectCoordinator:
                 self._pending(before)
                 self._current(state, before, now)
                 w.require(root["descriptor"]["kind"] == "secure_enclave", "invalid_root_proof")
-                # No local producer is registered in this slice. Never accept caller proof here.
-                raise w.AuthorityRefusal("adapter_unhealthy")
             w.require(not browser_only or root["descriptor"]["kind"] == "webauthn", "invalid_root_proof")
+        if invoke_local:
+            w.require(sys.platform == "darwin", "platform_unsupported")
+            from ._mac_secure_enclave import MacSecureEnclaveRootAdapter
+
+            descriptor = root["descriptor"]
+            supplied_proof = MacSecureEnclaveRootAdapter().sign(
+                descriptor, proof.expectation("root_authorization", before["challenge_tbs"]))
         proof_digest = w.sha(w.canonical(supplied_proof))
         if before["state"] == "authorized":
             w.require(before["root_proof_digest"] == proof_digest, "challenge_consumed")
@@ -534,6 +591,7 @@ class RootEffectCoordinator:
                      authorized_at=stamp)
             tx.commit(state, stamp)
             locked.cas(version, state="authorized", receipt_id=receipt)
+            self._row_event(row, saved)
             return {**_safe(row, saved), "duplicate": False}
 
     def cancel(self, cid, revision):
@@ -547,6 +605,7 @@ class RootEffectCoordinator:
             locked.cas(saved["owner_revision"], state=status, canceled_at=stamp)
             _advance(row, status, canceled_at=stamp, handoff_secret_digest=None)
             tx.commit(state, stamp)
+            self._row_event(row, saved)
             return {**_safe(row, saved), "duplicate": False}
 
     def consume(self, capability, cid, expected_binding, receipt):
@@ -583,6 +642,7 @@ class RootEffectCoordinator:
                 if row["state"] == "consumed":
                     _advance(row, "complete", effect_result_digest=digest)
                     tx.commit(state, w.ts(self._clock()))
+                    self._row_event(row, saved)
                 else:
                     w.require(row["state"] == "complete" and row["effect_result_digest"] == digest, "effect_mismatch")
         return result

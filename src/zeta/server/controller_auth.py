@@ -8,9 +8,6 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Literal
 
-from cryptography.exceptions import InvalidSignature
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
-
 from ..authority import controller_policy
 from ..authority import wire as w
 from .protocol import ErrorDescriptor, FeatureDescriptor, closed_error
@@ -123,7 +120,7 @@ class ControllerAuthentication:
             read = self._owner(connection.server.home).enabled
 
             def verify():
-                Ed25519PublicKey.from_public_bytes(attempt.public_key).verify(signature, attempt.signed)
+                w.verify_ed25519(attempt.public_key, signature, attempt.signed)
                 return read(attempt.principal.name)
 
             row = await self._run_blocking(verify)
@@ -135,7 +132,7 @@ class ControllerAuthentication:
                     "generation": attempt.principal.generation}
         except controller_policy.PolicyUnavailable:
             error = ErrorDescriptor.TRUSTED_CONTROLLER_UNAVAILABLE
-        except (w.AuthorityRefusal, InvalidSignature, ValueError):
+        except (w.AuthorityRefusal, ValueError):
             pass
         raise closed_error(error)
 

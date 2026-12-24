@@ -105,6 +105,8 @@ class AuthorityProjection:
     active_certificates: int = 0
     parent_signing: str | None = None
     effect_mismatch: dict | None = None
+    root_authorization: dict | None = None
+    parent_root_authorization: dict | None = None
 
 
 @dataclass(frozen=True, slots=True)

@@ -107,13 +107,15 @@ def signing_bytes(kind: str, tbs: dict) -> bytes:
 
 
 def verify(kind: str, signed: dict, key: str) -> None:
+    verify_ed25519(binary(key, 32), binary(signed["signature"], 64), signing_bytes(kind, signed["tbs"]))
+
+
+def verify_ed25519(key: bytes, signature: bytes, message: bytes) -> None:
     from cryptography.exceptions import InvalidSignature
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
     try:
-        Ed25519PublicKey.from_public_bytes(binary(key, 32)).verify(
-            binary(signed["signature"], 64), signing_bytes(kind, signed["tbs"]),
-        )
+        Ed25519PublicKey.from_public_bytes(key).verify(signature, message)
     except InvalidSignature:
         raise AuthorityRefusal("invalid_signature") from None
 

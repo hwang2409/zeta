@@ -106,8 +106,8 @@ def test_offline_upgrade_recovers_exact_durable_midpoint(tmp_path, monkeypatch, 
     assert trust.record.read_bytes() == target
 
 
-def bootstrap_v2(trust, key):
-    descriptor = _root(key, "webauthn")
+def bootstrap_v2(trust, key, *, kind="webauthn"):
+    descriptor = _root(key, kind)
     recovery = root("recovery_root", trust.recovery)
     tbs = policy_tbs()
     possession = {"version": 2, "purpose": "initial_bootstrap", "operator_root_digest": descriptor["root_key_id"],
@@ -194,3 +194,25 @@ def test_epoch28_refuses_damaged_stage_without_mutation(tmp_path, monkeypatch, d
     with pytest.raises(fmt.StorageFormatError, match="^root_migration_inconsistent$"):
         fmt.advance(trust.home, expected_epoch=27, target_epoch=28)
     assert (trust.record.read_bytes(), stage.read_bytes()) == before
+
+
+@pytest.mark.platform
+def test_compatibility_roundtrip_uses_throwaway_root_migration(tmp_path, monkeypatch):
+    import sys
+
+    from tests.compatibility.storage_roundtrip import main
+
+    home = tmp_path / "home"
+    fmt.advance(home, expected_epoch=0, target_epoch=27)
+    migration = tmp_path / "temporary-proof.json"
+    monkeypatch.setattr(sys, "argv", ["storage_roundtrip", "--home", str(home), "--stage", "candidate",
+                                     "--advance-from", "27", "--exercise-root-migration", str(migration),
+                                     "--skip", "session transcript and metadata", "--skip", "project memory and inbox",
+                                     "--skip", "accounts metadata", "--skip", "mcp token store"])
+    assert main() == 0
+    assert fmt.verify(home).writer_epoch == 28
+    state = w.decode((home / "mesh" / "authority.json").read_bytes())
+    assert state["version"] == 2 and state["root_authorizations"] == []
+    assert not migration.exists()
+    with pytest.raises(fmt.StorageFormatError, match="newer than writer capability"):
+        fmt.open_writer(home, capability=27)

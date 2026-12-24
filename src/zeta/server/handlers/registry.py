@@ -633,6 +633,7 @@ async def slash_run(client, request_id, params, controller):
         register_model_input=control.model_input_registrar(client.features),
         approval_control=control,
         authority_signer=client.server.authority_signer,
+        authority_policy=client.server.authority_policy,
         slash_lock=control.slash_lock,
         busy=busy,
         registry=registry,
