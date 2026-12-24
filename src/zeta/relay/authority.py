@@ -237,6 +237,21 @@ def _is_control(row):
     return type(action) is str and action.startswith("child.")
 
 
+# Refusals that are a fact of the row itself. Redelivery cannot change them, so
+# the row is acknowledged with no authority state. Every other code (reserved,
+# transient, unavailable) raises, and the bridge retries without acknowledging.
+_PERMANENT_REFUSALS = frozenset({
+    "invalid_schema", "invalid_signature", "outside_validity", "secret_detected", "policy_denied",
+    "invalid_delivery", "invalid_identity", "untrusted_issuer", "certificate_revoked", "revoked",
+    "no_applicable_certificate", "object_expired", "object_too_large", "wrong_object_kind",
+    "expired_delivery", "invalid_payload", "reserved_operation", "root_one_shot",
+})
+
+
+def _permanent(code):
+    return code in _PERMANENT_REFUSALS or code.endswith(("_mismatch", "_ceiling"))
+
+
 def _ignore_control(home, mid):
     # An information-only copy must not acknowledge a reserved carrier id.
     # Otherwise a changed or stripped envelope could bypass exact custody proof.
@@ -247,7 +262,24 @@ def _ignore_control(home, mid):
 
 
 def _receive_control(inbox, home, record, row, carrier, *, device, project, session, expired, launcher=True):
-    request = decode_control(row["body"].encode("utf-8"))
+    """Return None when the row is not a control and stays plain information."""
+    try:
+        request = decode_control(row["body"].encode("utf-8"))
+    except w.AuthorityRefusal:
+        if carrier is None:
+            return None
+        return _ignore_control(home, record["id"])
+    try:
+        return _admit_control(inbox, home, record, row, carrier, request, device=device, project=project,
+                              session=session, expired=expired, launcher=launcher)
+    except w.AuthorityRefusal as exc:
+        if not _permanent(exc.code):
+            raise
+        # A bad signature never falls back to sender-list or information authority.
+        return _ignore_control(home, record["id"])
+
+
+def _admit_control(inbox, home, record, row, carrier, request, *, device, project, session, expired, launcher):
     w.require(row["kind"] == "change_request", "invalid_schema")
     # A control-shaped information row must not become model-visible inbox work.
     if carrier is None:
@@ -272,13 +304,14 @@ def _receive_control(inbox, home, record, row, carrier, *, device, project, sess
     w.require(metadata.parent_session_id is None and metadata.project_id == project, "target_mismatch")
     effect = _RelayControlEffect(_CONTROL_ADAPTER, record, request, target, payload, expired,
                                  launcher_inbox=inbox if is_launcher else None)
-    admission = AuthorityPolicy(home).admit(
+    AuthorityPolicy(home).admit(
         signed, payload, target,
         AdmissionFacts(source_project=address_project(row["from"]), budget=SessionTreeBudget(home, session, "0" * 32)),
         capability=request.capability, effect=effect,
     )
-    w.require(admission.result == "permit", admission.reason)
-    return False  # The control owner, not the project inbox, has custody.
+    # A durable denial is final: acknowledge it. On permit the control owner,
+    # not the project inbox, has custody.
+    return False
 
 
 def receive(inbox, row, carrier, *, address, device, project, session, expired, launcher=True):
@@ -287,8 +320,10 @@ def receive(inbox, row, carrier, *, address, device, project, session, expired, 
     record = inbox.relay_record(row, project, session)
     home = inbox.registry.root.parent
     if _is_control(row):
-        return _receive_control(inbox, home, record, row, carrier, device=device, project=project, session=session,
-                                expired=expired, launcher=launcher)
+        handled = _receive_control(inbox, home, record, row, carrier, device=device, project=project,
+                                   session=session, expired=expired, launcher=launcher)
+        if handled is not None:
+            return handled
     policy = AuthorityPolicy(home)
     mid = record["id"]
     if carrier is not None:

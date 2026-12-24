@@ -13,7 +13,7 @@ import pytest
 import pytest_asyncio
 
 from tests.support.fake_relay import ORIGIN, FakeRelay
-from tests.support.owned import await_or_fail
+from tests.support.owned import await_or_fail, hang_guard
 from tests.test_project_inbox import _projects
 from zeta.project_inbox import InboxError, ProjectInbox
 from zeta.relay.bridge import (
@@ -1081,3 +1081,91 @@ async def test_control_ack_has_exact_durable_custody(tmp_path, monkeypatch, oper
         await h.bridge.aclose()
         manager._storage_lease.close()
         registry._storage_lease.close()
+
+
+@pytest.mark.platform
+async def test_refused_control_rows_are_acked_and_do_not_block_signed_work(tmp_path, monkeypatch):
+    from dataclasses import asdict, replace
+
+    from tests.test_authority_policy import NOW, make_trust
+    from tests.test_authority_session import PAYLOAD, bootstrap_signed, prepare
+    from zeta.authority import AdmissionFacts, AuthorityPolicy, AuthorityTarget, wire
+    from zeta.authority.session import SessionPreparation
+    from zeta.core.session import SessionManager
+    from zeta.orchestrator_launcher.custody import FILE
+
+    home = tmp_path / ".zeta"
+    trust = await asyncio.to_thread(make_trust, home, epoch=30)
+    _, registry, _, project = await asyncio.to_thread(_projects, tmp_path)
+    registry._storage_lease.close()
+    await asyncio.to_thread(bootstrap_signed, trust, device="runner", project=project.project_id)
+    registry = await asyncio.to_thread(type(registry), home / "projects")
+    h = _Harness(home, registry, project.project_id)
+    manager = await asyncio.to_thread(SessionManager, home)
+    trust.policy = AuthorityPolicy(home, sessions=manager, clock=trust.clock)
+    # test-contract: seam hold authority time fixed for throwaway signed objects
+    monkeypatch.setattr(AuthorityPolicy, "_now", lambda _: NOW)
+    target = AuthorityTarget("runner", h.project)
+    creation = trust.envelope("session.create", PAYLOAD, operation="refusal-target", target=asdict(target),
+                              one_shot=False, certificate_id=trust.session_certificate)
+    facts = AdmissionFacts(session=SessionPreparation(lambda _: replace(prepare(home), project_id=h.project)))
+    try:
+        admitted = await asyncio.to_thread(trust.policy.admit, creation, PAYLOAD, target, facts)
+        session = admitted.effect["id"]
+        target = replace(target, session_id=session)
+        opened = await asyncio.to_thread(manager.open, session)
+        try:
+            await asyncio.to_thread(manager.set_relay_assignment_senders, opened.metadata, (h.address,))
+        finally:
+            await asyncio.to_thread(opened.store.close)
+        h.bridge = h.make_bridge(home, session=session)
+        h.wire.fake.authority = True
+        await _enroll(h, home)
+        await h.join()
+
+        def carrier(mid, title, body, *, corrupt=False):
+            payload = wire.canonical({"version": 1, "relay_message_id": mid, "from": h.address, "to": h.address,
+                                      "from_session_id": session, "to_session_id": session, "kind": "change_request",
+                                      "title": title, "body": body, "in_reply_to": None})
+            envelope = trust.envelope("work.request", payload, operation="relay:" + mid, target=asdict(target),
+                                      one_shot=False, certificate_id=trust.session_certificate)
+            if corrupt:
+                sig = envelope["signature"]
+                envelope["signature"] = ("B" if sig[0] == "A" else "A") + sig[1:]
+            return wire.canonical(envelope).decode()
+
+        malformed, forged, work = "1" * 32, "2" * 32, "3" * 32
+        cancel = wire.canonical({"version": 1, "action": "child.cancel", "parent_session_id": session,
+                                 "run_id": session + ":1", "reason": "user_cancelled"}).decode()
+        h.wire.fake.pause_streams()
+        await h.bridge.send(h.address, "info", "zeta orchestrator request v1", "not a control body",
+                            message_id=malformed)
+        await h.bridge.send(h.address, "change_request", "cancel request", cancel, message_id=forged,
+                            authority_envelope=carrier(forged, "cancel request", cancel, corrupt=True))
+        await h.bridge.send(h.address, "change_request", "relay work", "throwaway message", message_id=work,
+                            authority_envelope=carrier(work, "relay work", "throwaway message"))
+        # The malformed row comes from a sender outside the assignment list.
+        h.wire.fake._messages[malformed].data["from"] = f"runner/{h.project}/stranger"
+        h.wire.fake.resume_streams()
+
+        async def acked():
+            for _ in range(3):
+                await h.wire.next("ack")
+
+        waits = [asyncio.create_task(acked()), asyncio.create_task(h.clock.pending(1))]
+        try:
+            await asyncio.wait(waits, timeout=hang_guard(), return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for task in waits:
+                task.cancel()
+            await await_or_fail(asyncio.gather(*waits, return_exceptions=True), what="settle intake waits")
+        assert h.wire.calls["ack"] == 3, "a refused control row blocked relay intake"
+        rows = {row["id"]: row["authority"] for row in (await asyncio.to_thread(h.inbox.list, h.project))["new"]}
+        assert rows == {malformed: "information", work: "trusted_assignment"}
+        assert [row["operation_id"] for row in trust.stored()["replay"] if row["operation_id"].startswith("relay:")] == [
+            "relay:" + work]
+        assert not (home / "mesh" / FILE).exists()
+    finally:
+        await h.bridge.aclose()
+        await asyncio.to_thread(manager._storage_lease.close)
+        await asyncio.to_thread(registry._storage_lease.close)
