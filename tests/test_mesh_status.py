@@ -186,6 +186,29 @@ def test_status_requires_standing_grant_and_device_certificate(pair, policy_upda
 
 
 @pytest.mark.platform
+def test_same_revision_conflict_cannot_restore_current_wake(pair):
+    trust, producer, receiver, _ = pair
+    source = facts()
+    source["wake_facts"]["terminal"] = {"state": "failed", "result_id": "failed-work",
+                                        "request_source": None, "notify_on_complete": False}
+    signed = producer.publish(DECLARED, 0, facts=source)
+    assert deliver(receiver, signed) == "verified"
+    trust.clock.now += timedelta(seconds=1)
+    body = w.decode(signed)["tbs"]
+    body["observed"]["runtime"]["state"] = "failed"
+    assert deliver(receiver, sign("status", body, trust.subject), trust.clock.now) == "verification_conflict"
+    [descriptor] = receiver.metadata()["identities"]
+    unit = receiver.verified_unit({k: v for k, v in descriptor.items() if k != "identity_revision"},
+                                  descriptor["identity_revision"])
+    assert unit["head"] is None
+    assert unit["shell"]["presentation_state"] == "security_invalidated"
+    assert [episode["reason"] for episode in unit["current_episodes"]] == ["security_event"]
+    fresh = producer.refresh("heartbeat", facts=source)
+    with pytest.raises(AuthorityRefusal, match="^invalidated_status$"):
+        deliver(receiver, fresh, trust.clock.now)
+
+
+@pytest.mark.platform
 def test_receiver_capacity_retains_shells_after_expiry(pair):
     trust, producer, receiver, _ = pair
     receiver_file = trust.home / "mesh" / store.RECEIVERS

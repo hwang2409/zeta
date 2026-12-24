@@ -2254,12 +2254,17 @@ def test_p06_3_generated_project_programs_match_fresh_home_epoch(
         snapshot
     )
 
+    from zeta.mesh_status.receiver import decode_receivers
     from zeta.mesh_status.store import FENCE, RECEIVERS, status_transaction
 
+    local = decode_receivers((local_home / "mesh" / RECEIVERS).read_bytes())
+    local.pop("history_observed_since")  # Each home captures its own epoch observation boundary.
     for home in (fetch_home, install_home):
         with status_transaction(home, expected_epoch):
-            for name in (FENCE, RECEIVERS):
-                assert (home / "mesh" / name).read_bytes() == (local_home / "mesh" / name).read_bytes()
+            assert (home / "mesh" / FENCE).read_bytes() == b""
+            receiver = decode_receivers((home / "mesh" / RECEIVERS).read_bytes())
+            receiver.pop("history_observed_since")
+            assert receiver == local
 
 
 @pytest.mark.parametrize(

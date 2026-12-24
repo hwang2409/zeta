@@ -370,13 +370,17 @@ class MeshStatusReceiver:
             _notify(self.home, state if valid else None, head, changes)
             return [w.decode(row) for _, row in sorted(_PROJECTIONS[self.home].values(), key=lambda p: _identity(p[1]))]
 
-    def _read_unit(self, select, *, unavailable):
+    def _read_unit(self, select, *, unavailable, reconcile=True):
         with store.status_transaction(self.home, self.epoch):
             now = self.clock()
-            head, valid = self._head(now)
+            head, valid = self._head(now) if reconcile else (None, False)
             with store.receiver_locked() as mesh:
                 state, _ = _read(mesh)
-                if state is None or head.state_revision == 0 and state["heads"]:
+                if state is None:
+                    return {"code": unavailable}
+                if not reconcile:
+                    return select(state, now)
+                if not head.state_revision and state["shells"]:
                     return {"code": unavailable}
                 changed, changes = _reconcile(state, head, now, invalid_authority=not valid)
                 if changed:
@@ -426,7 +430,7 @@ class MeshStatusReceiver:
     def history_metadata(self, since_day):
         w.day(since_day)
         return self._read_unit(lambda state, now: history.list_days(
-            state["history_days"], state["history_observed_since"], since_day, now), unavailable="history_unavailable")
+            state["history_days"], state["history_observed_since"], since_day, now), unavailable="history_unavailable", reconcile=False)
 
     def history_day(self, day):
         w.day(day)
@@ -435,7 +439,7 @@ class MeshStatusReceiver:
             if any(row["utc_day"] == day for row in meta["days"]):
                 return history.get_day(state["history_days"], day)
             return {"code": "day_unavailable", "utc_day": day}
-        return self._read_unit(select, unavailable="history_unavailable")
+        return self._read_unit(select, unavailable="history_unavailable", reconcile=False)
 
     def get_verified(self, device_id):
         w.device(device_id)
@@ -488,6 +492,16 @@ class MeshStatusReceiver:
                               "status_generation_unproven")
                 before = next((row.copy() for row in state["heads"] if _identity(row) == key), None)
                 before_episodes = _episodes(state, candidate)
+                if (before and before["state"] == "active" and before["generation"] == generation
+                        and before["revision"] == candidate["revision"] and before["digest"] != digest):
+                    _day(state, now)
+                    _security(state, now, before, retained=True)
+                    actual = next(row for row in state["heads"] if _identity(row) == key)
+                    changes.setdefault("authority_changed", set()).add(_invalidate(actual, "authority_changed", head))
+                    next(row for row in state["shells"] if _identity(row) == key)["presentation_state"] = "security_invalidated"
+                    _write(mesh, state)
+                    _notify(self.home, state, head, changes)
+                    return "verification_conflict"
                 duplicate, invalidated, updated = self._accept(state, candidate, tbs, now, ingress, head)
                 if invalidated:
                     changes.setdefault("rotated", set()).add(invalidated)
@@ -520,6 +534,9 @@ class MeshStatusReceiver:
         with permanent_status_checks():
             if exact is not None:
                 w.require(exact["invalidated_reason"] != "rotated", "invalidated_status")
+                w.require(exact["invalidated_reason"] != "authority_changed"
+                          or state["authority_generation"]["state_revision"] > exact["generation"]["state_revision"],
+                          "invalidated_status")
                 if exact["digest"] == candidate["digest"]:
                     w.require(exact["state"] == "active", "invalidated_status")
                     stamp = w.ts(now)
@@ -548,6 +565,10 @@ class MeshStatusReceiver:
             else:
                 w.require(candidate["revision"] > 1 and rotation is None, "status_replay")
             if shell is not None:
+                generation = state["authority_generation"]
+                prior_security = (row for row in _episodes(state, candidate) if row["reason"] == "security_event")
+                w.require(all(row["authority_generation"]["state_revision"] < generation["state_revision"]
+                              for row in prior_security), "invalidated_status")
                 wake_facts.check_anchors(shell["wake_anchors"], anchors)
             w.require(shell is not None or len(shells) < MAX_HEADS, "receiver_identity_capacity")
             _day(state, now, candidate)
