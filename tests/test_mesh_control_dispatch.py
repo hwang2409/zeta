@@ -164,7 +164,10 @@ def test_remaining_control_actions_screen_every_free_form_field(action, path):
         decode_control(wire.canonical(row))
 
 
-@pytest.mark.parametrize("case", ("commit", "wrong_target", "duplicate", "expired", "missing"))
+@pytest.mark.parametrize("case", (
+    "commit", "wrong_target", "duplicate", "expired", "missing", "second_receipt",
+    "retained_body", "wrong_digest", "unknown_field", "noncanonical",
+))
 def test_initial_work_terminal_custody_requires_the_unique_exact_payload(tmp_path, case):
     from dataclasses import replace
     from datetime import timedelta
@@ -235,7 +238,7 @@ def test_initial_work_terminal_custody_requires_the_unique_exact_payload(tmp_pat
                    "session_id": session, "inbox": inbox}
         with trust.policy._transaction() as transaction:
             owner = custody.ControlOwner(transaction)
-            if case != "commit":
+            if case in {"wrong_target", "duplicate", "expired", "missing"}:
                 reason = {"wrong_target": "effect_digest_mismatch", "duplicate": "effect_ambiguous",
                           "expired": "expired", "missing": "effect_missing"}[case]
                 now = trust.clock.now + timedelta(days=7 if case == "expired" else 0)
@@ -256,6 +259,39 @@ def test_initial_work_terminal_custody_requires_the_unique_exact_payload(tmp_pat
         entry = wire.decode(raw)["rows"][decision.receipt_id]
         assert entry["custody"] == "handed_off"
         assert entry["published_committed"]["initial_work_id"] == message_id
+        if case == "second_receipt":
+            other_mid = "4" * 32
+            other_payload = _payload(row, other_mid)
+            other_signed = trust.envelope("work.request", other_payload, operation="relay:" + other_mid,
+                                          target=asdict(target), one_shot=False,
+                                          certificate_id=trust.session_certificate)
+            other_effect = _RelayControlEffect(_CONTROL_ADAPTER, {"id": other_mid}, command, target, other_payload, False)
+            accepted = trust.policy.admit(other_signed, other_payload, target, AdmissionFacts(
+                source_project=project.project_id, budget=node_budget,
+            ), effect=other_effect)
+            assert accepted.result == "permit" and accepted.receipt_id != decision.receipt_id
+            reserved = path.read_bytes()
+            with (trust.policy._transaction() as transaction,
+                  pytest.raises(AuthorityRefusal, match="^effect_ambiguous$")):
+                custody.ControlOwner(transaction).commit_initial_work(accepted.receipt_id, now=trust.clock.now, **options)
+            assert path.read_bytes() == reserved
+            return
+        if case != "commit":
+            parsed = wire.decode(raw)
+            stored = parsed["rows"][decision.receipt_id]
+            witness = stored["published_committed"]
+            if case == "retained_body":
+                stored["dispatch"] = wire.decode(before)["rows"][decision.receipt_id]["dispatch"]
+            elif case == "wrong_digest":
+                witness["terminal_custody_digest"] = "sha256:" + "0" * 64
+            elif case == "unknown_field":
+                witness["extra"] = "unexpected"
+            corrupt = wire.canonical(parsed) + (b"\n" if case == "noncanonical" else b"")
+            path.write_bytes(corrupt)
+            with AuthorityPolicy(home)._transaction() as transaction, pytest.raises(AuthorityRefusal):
+                custody.ControlOwner(transaction).commit_initial_work(decision.receipt_id, now=trust.clock.now, **options)
+            assert path.read_bytes() == corrupt
+            return
         with AuthorityPolicy(home)._transaction() as transaction:
             recovered = custody.ControlOwner(transaction).commit_initial_work(
                 decision.receipt_id, now=trust.clock.now + timedelta(days=7), **options,

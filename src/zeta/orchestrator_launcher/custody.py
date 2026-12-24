@@ -106,11 +106,16 @@ class ControlOwner:
                 wire.require(type(data["version"]) is int and data["version"] == 1 and type(data["rows"]) is dict)
                 rows = data["rows"]
                 carriers = set()
+                publications = set()
                 for rid, row in rows.items():
                     wire.require(type(row) is dict)
                     join = _validate_row(row)
                     wire.require(rid == join.receipt_id and join.carrier_id not in carriers, "effect_ambiguous")
                     carriers.add(join.carrier_id)
+                    if witness := row.get("published_committed"):
+                        key = witness["spawn_operation_digest"]
+                        wire.require(key not in publications, "effect_ambiguous")
+                        publications.add(key)
                 wire.require(sum(row["custody"] == "dispatch_pending" for row in rows.values()) <= MAX_PENDING)
                 yield directory, rows
             finally:
@@ -228,6 +233,10 @@ class ControlOwner:
                 atomic_publish_file(directory, FILE, self._encoded(rows))
                 raise wire.AuthorityRefusal("expired")
             expected = derive(entry, now=now, **identity)
+            wire.require(not any(
+                row.get("published_committed", {}).get("spawn_operation_digest") == operation_digest
+                for row in rows.values()
+            ), "effect_ambiguous")
             with inbox._held_directories(expected["to_project"]) as dirs:
                 found = []
                 name = expected["id"] + ".json"
