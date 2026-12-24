@@ -771,10 +771,13 @@ class ProjectInbox:
     def _receipts_for_session(self, session_id: str) -> tuple[tuple[str, str], ...]:
         return self.receipts
 
-    def read(self, project: str) -> dict[str, list[dict[str, Any]]]:
-        """Read and project inbox state without claim recovery."""
+    def read(self, project: str, *, project_authority: bool = False) -> dict[str, list[dict[str, Any]]]:
+        """Read inbox state without creating storage or recovering claims.
+
+        Authority projection uses the same proof snapshot as inbox actions.
+        """
         target = self._resolve_project(project)
-        receipts = self._receipts()
+        receipts = self._receipts() if project_authority else {}
         invalid: list[dict[str, str]] = []
         result = {"new": [], "claimed": [], "done": [], "invalid": invalid}
         with _storage_errors():
@@ -782,7 +785,8 @@ class ProjectInbox:
                 with self._action_rows(target.project_id, exclusive=False) as (dirs, proof):
                     for index, status in enumerate(("new", "claimed", "done")):
                         records = self._read_directory(dirs[index], dirs[3], status=status, invalid=invalid)
-                        result[status] = [self._project_record(dirs, proof, item, receipts) for item in records]
+                        result[status] = [self._project_record(dirs, proof, item, receipts) for item in records] \
+                            if project_authority else records
             except _InboxNotFound:
                 pass
         result["done"].sort(key=lambda item: item.get("done_at", ""), reverse=True)
