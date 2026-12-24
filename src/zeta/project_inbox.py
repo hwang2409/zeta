@@ -197,7 +197,7 @@ def _bounded_error(message: str) -> InboxError:
 def _storage_errors() -> Iterator[None]:
     try:
         yield
-    except InboxError:
+    except (InboxError, _InboxNotFound):
         raise
     except ProjectRegistryBusyError as exc:
         raise InboxBusyError("inbox is busy; retry") from exc
