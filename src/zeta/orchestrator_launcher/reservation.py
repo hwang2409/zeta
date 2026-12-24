@@ -4,10 +4,13 @@ from __future__ import annotations
 
 from dataclasses import asdict, replace
 
-from ..authority import wire
+from ..authority import store, wire
+from ..project_inbox_provenance import inbox_payload
 from ..core.session_operation import OperationIdentity
 from . import storage
 from .adapter import ProcessProof, StartTicket, TmuxProcessProof
+from .custody import ControlOwner
+from .initial_work import derive, initial_work_id
 from .policy import NodeConfig, Tmux
 from .request import Spawn, launcher_id
 from .state import (
@@ -75,9 +78,24 @@ def _process(row, lifecycle):
     return (TmuxProcessProof if tmux else ProcessProof)(**data)
 
 
-def _checked(row):
+def _publication(row, lifecycle, operation_digest):
+    initial = row["initial_work"]
+    if lifecycle.publication in {Publication.NONE, Publication.NOT_PUBLISHED}:
+        wire.require(initial is None, "state_unavailable")
+        return
+    committed = lifecycle.publication == Publication.COMMITTED
+    wire.exact(initial, "id to_project to_session payload_digest" + (" witness_digest" if committed else ""))
+    wire.require((initial["id"], initial["to_project"], initial["to_session"]) == (
+        initial_work_id(operation_digest, row["session_id"]), row["project_id"], row["session_id"],
+    ), "effect_conflict")
+    wire.digest(initial["payload_digest"])
+    if committed:
+        wire.digest(initial["witness_digest"])
+
+
+def _checked(row, operation_digest):
     wire.exact(row, "request_digest join project_id launcher_id profile_id adapter config_digest node_session_id "
-                    "session_operation_digest session_id relay_address lifecycle process")
+                    "session_operation_digest session_id relay_address lifecycle process initial_work")
     _hex(row["request_digest"])
     join = ReceiptJoin(**wire.exact(row["join"], "receipt_id operation_key_digest payload_digest effect_digest "
                                                 "carrier_id body_digest"))
@@ -96,6 +114,7 @@ def _checked(row):
                  "state_unavailable")
     lifecycle = _lifecycle(row)
     _process(row, lifecycle)
+    _publication(row, lifecycle, operation_digest)
     return lifecycle
 
 
@@ -116,7 +135,7 @@ class SpawnReservation:
             records = active["records"]
             if owner.operation_digest in records:
                 current = records[owner.operation_digest]
-                _checked(current)
+                _checked(current, owner.operation_digest)
                 if current["config_digest"] != identity["config_digest"]:
                     raise wire.AuthorityRefusal("configuration_changed")
                 if any(current[key] != value for key, value in identity.items()):
@@ -128,14 +147,14 @@ class SpawnReservation:
                     raise TransitionRefused(Refusal.SPAWN_RETIRED)
             wire.require(len(records) < storage.MAX_RECORDS, "authority_capacity")
             count = 0
-            for row in records.values():
-                count += _checked(row).state not in _TERMINAL
+            for key, row in records.items():
+                count += _checked(row, key).state not in _TERMINAL
                 wire.require(row["relay_address"] != identity["relay_address"]
                              and row["join"] != identity["join"], "operation_conflict")
             wire.require(count < _MAX_NONTERMINAL, "authority_capacity")
-            row = {**identity, "process": None,
+            row = {**identity, "process": None, "initial_work": None,
                    "lifecycle": asdict(Lifecycle.reserve(initial_work=request.initial_work is not None))}
-            _checked(row)
+            _checked(row, owner.operation_digest)
             records[owner.operation_digest] = row
             publish(storage.ACTIVE, active)
         return owner
@@ -144,29 +163,33 @@ class SpawnReservation:
         with storage.locked(self.home, self.device) as (_, active, _):
             row = active["records"].get(self.operation_digest)
             wire.require(row is not None, "effect_missing")
-            _checked(row)
+            _checked(row, self.operation_digest)
             return row
 
     def _transition(self, revision, transition, *, process=None, max_active=None):
         with storage.locked(self.home, self.device, create=True) as (publish, active, _):
             row = active["records"].get(self.operation_digest)
             wire.require(row is not None, "effect_missing")
-            prior = _checked(row)
+            prior = _checked(row, self.operation_digest)
             prior._cas(revision)
             life = transition(prior)
             if life.generation != prior.generation:
                 wire.require(type(max_active) is int and 1 <= max_active <= 32, "launcher_unavailable")
-                slots = sum(_checked(other).state in _PROCESS_SLOTS for other in active["records"].values())
+                slots = sum(_checked(other, key).state in _PROCESS_SLOTS
+                            for key, other in active["records"].items())
                 wire.require(slots < max_active, "launcher_unavailable")
                 row["process"] = None
             if process is not None:
                 wire.require(row["process"] is None and prior.state == State.STARTING, "effect_conflict")
                 row["process"] = asdict(process)
             row["lifecycle"] = asdict(life)
-            _checked(row)
-            active["latest_status"].pop(self.operation_digest, None)
-            publish(storage.ACTIVE, active)
+            self._save(publish, active, row)
             return life
+
+    def _save(self, publish, active, row):
+        _checked(row, self.operation_digest)
+        active["latest_status"].pop(self.operation_digest, None)
+        publish(storage.ACTIVE, active)
 
     def advance(self, revision, state, *, failure=None, max_active=None):
         """Commit a local observation against the revision that requested it."""
@@ -180,3 +203,62 @@ class SpawnReservation:
         life = _lifecycle(row)
         wire.require(proof.generation == ticket.generation == life.generation, "effect_conflict")
         self._transition(life.revision, lambda prior: replace(prior, revision=prior.revision + 1), process=proof)
+
+    def begin_publication(self, transaction, revision, *, now):
+        """Reserve delivery before returning screened bytes to the inbox owner."""
+        store.require_lock()
+        with storage.locked(self.home, self.device, create=True, expected_home_fd=transaction.fd) as (
+            publish, active, _,
+        ):
+            row = active["records"].get(self.operation_digest)
+            wire.require(row is not None, "effect_missing")
+            life = _checked(row, self.operation_digest)
+            life._cas(revision)
+            wire.require(life.state == State.PROCESS_READY, "operation_busy")
+            owner = ControlOwner(transaction)
+            with owner.locked() as (_, controls):
+                control = self._control(transaction, owner, controls, row)
+                record = derive(control, operation_digest=self.operation_digest, request_digest=row["request_digest"],
+                                session_id=row["session_id"], now=now)
+                proof = {k: record[k] for k in ("id", "to_project", "to_session")}
+                proof["payload_digest"] = wire.sha(inbox_payload(record))
+                if life.publication == Publication.PUBLISHING:
+                    wire.require(row["initial_work"] == proof, "effect_conflict")
+                else:
+                    life = life.publication_started(revision)
+                    row.update(lifecycle=asdict(life), initial_work=proof)
+                    self._save(publish, active, row)
+                return life.revision, record
+
+    def commit_publication(self, transaction, revision, *, inbox, now):
+        """Recover or commit the witness first, then release the delivery CAS."""
+        store.require_lock()
+        with storage.locked(self.home, self.device, create=True, expected_home_fd=transaction.fd) as (
+            publish, active, _,
+        ):
+            row = active["records"].get(self.operation_digest)
+            wire.require(row is not None, "effect_missing")
+            life = _checked(row, self.operation_digest)
+            updated = life.publication_committed(revision)
+            owner = ControlOwner(transaction)
+            with owner.locked() as (_, controls):
+                self._control(transaction, owner, controls, row)
+            witness_digest = owner.commit_initial_work(
+                row["join"]["receipt_id"], operation_digest=self.operation_digest,
+                request_digest=row["request_digest"], session_id=row["session_id"], inbox=inbox,
+                now=now, expected_publication=row["initial_work"],
+            )
+            row["initial_work"]["witness_digest"] = witness_digest
+            row["lifecycle"] = asdict(updated)
+            self._save(publish, active, row)
+            return updated
+
+    def _control(self, transaction, owner, controls, row):
+        owner.require_exact_rows(transaction.read(), controls)
+        control = controls.get(row["join"]["receipt_id"])
+        wire.require(control is not None and control["join"] == row["join"] and control["action"] == "spawn"
+                     and control["target"] == {"device_id": self.device, "project_id": row["project_id"],
+                                               "session_id": row["node_session_id"], "attention_id": None},
+                     "effect_conflict")
+        owner._require_sole_spawn(controls, row["join"]["receipt_id"], self.operation_digest)
+        return control

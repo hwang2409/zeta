@@ -259,7 +259,8 @@ class ControlOwner:
                 continue
             wire.require(operation_digest != other_digest, "effect_ambiguous")
 
-    def commit_initial_work(self, receipt_id, *, operation_digest, request_digest, session_id, inbox, now):
+    def commit_initial_work(self, receipt_id, *, operation_digest, request_digest, session_id, inbox, now,
+                            expected_publication=None):
         """Replace the sole body with a witness while the exact inbox row is pinned.
 
         The caller holds authority and the launcher delivery reservation. This
@@ -284,6 +285,7 @@ class ControlOwner:
                               committed["target_session_id"]) == (operation_digest, request_digest, session_id),
                              "effect_conflict")
                 project, message_id = committed["target_project_id"], committed["initial_work_id"]
+                payload_digest = committed["inbox_payload_digest"]
             else:
                 wire.require(entry["custody"] != "expired", "expired")
                 if (entry["custody"] == "dispatch_pending"
@@ -300,6 +302,12 @@ class ControlOwner:
                     raise wire.AuthorityRefusal("expired")
                 expected = derive(entry, now=now, **identity)
                 project, message_id = expected["to_project"], expected["id"]
+                payload_digest = wire.sha(inbox_payload(expected))
+            if expected_publication is not None:
+                wire.require(expected_publication == {
+                    "id": message_id, "to_project": project, "to_session": session_id,
+                    "payload_digest": payload_digest,
+                }, "effect_conflict")
             self._require_sole_spawn(rows, receipt_id, operation_digest)
             with inbox._held_directories(project) as dirs:
                 found = []

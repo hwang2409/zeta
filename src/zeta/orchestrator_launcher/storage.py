@@ -44,12 +44,14 @@ def _aggregate(value, device, **maps):
 
 
 @contextmanager
-def _existing_home(home, *, write):
+def _existing_home(home, *, write, expected_home_fd=None):
     path = Path(home).expanduser()
     directory = private_dir(path, create=False)
     if isinstance(directory, Absent):
         raise FileNotFoundError(path)
     with directory:
+        if expected_home_fd is not None:
+            wire.require(os.path.samestat(os.fstat(directory.fd), os.fstat(expected_home_fd)), "target_mismatch")
         epoch = _read_manifest(path, directory.fd)
         wire.require(epoch <= writer_epoch() and feature_enabled(epoch, StorageFeature.ORCHESTRATOR_LAUNCHER),
                      "feature_disabled")
@@ -63,10 +65,11 @@ def _existing_home(home, *, write):
 
 
 @contextmanager
-def locked(home, device, *, create=False):
+def locked(home, device, *, create=False, expected_home_fd=None):
     """Read existing launcher state or serialize an epoch-gated CAS write."""
     wire.device(device)
-    with _existing_home(home, write=create) as transaction, transaction._mesh(create) as directory:
+    with (_existing_home(home, write=create, expected_home_fd=expected_home_fd) as transaction,
+          transaction._mesh(create) as directory):
         flags = (os.O_RDWR | os.O_CREAT) if create else os.O_RDONLY
         fd = os.open(LOCK, flags | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600, dir_fd=directory)
         try:

@@ -264,7 +264,7 @@ def test_remaining_control_actions_screen_every_free_form_field(action, path):
     "commit", "wrong_target", "duplicate", "expired", "missing", "second_receipt", "two_pending",
     "retained_body", "wrong_digest", "unknown_field", "noncanonical", "wrong_home",
     "interrupted_before_commit", "interrupted_after_commit", "expired_competing", "expired_retry_mismatch",
-    "expired_wrong_identity", "expired_two_pending",
+    "expired_wrong_identity", "expired_two_pending", "launcher_cas",
 ))
 def test_initial_work_terminal_custody_requires_the_unique_exact_payload(tmp_path, monkeypatch, case):
     from dataclasses import replace
@@ -451,6 +451,47 @@ def test_initial_work_terminal_custody_requires_the_unique_exact_payload(tmp_pat
                 )
             if case == "interrupted_after_commit":
                 assert path.read_bytes() == snapshot
+        elif case == "launcher_cas":
+            from tests.test_orchestrator_launcher import CONFIG, PROJECT as CONFIG_PROJECT
+            from zeta.orchestrator_launcher import storage
+            from zeta.orchestrator_launcher.adapter import StartTicket, TmuxProcessProof
+            from zeta.orchestrator_launcher.policy import parse_node_config
+            from zeta.orchestrator_launcher.reservation import SpawnReservation
+            from zeta.orchestrator_launcher.state import State
+
+            config = parse_node_config(CONFIG.replace(b'device_id = "dev"', b'device_id = "receiver"')
+                                       .replace(b'launchers.dev', b'launchers.resident')
+                                       .replace(b'planner', b'general')
+                                       .replace(CONFIG_PROJECT.encode(), project.project_id.encode()),
+                                       device_id="receiver")
+            join = custody.ReceiptJoin(**wire.decode(before)["rows"][decision.receipt_id]["join"])
+            reservation = SpawnReservation.reserve(home, config, command.request, join,
+                                                   slug="receiver", node_session=target.session_id)
+            reservation.advance(1, State.SESSION_READY)
+            start = reservation.advance(2, State.STARTING, max_active=config.max_active_launches)
+            reservation.commit(StartTicket(identity.operation_digest, start.generation),
+                               TmuxProcessProof(123, "42:23", "a" * 32, start.generation, "@1"))
+            ready = reservation.advance(start.revision + 1, State.PROCESS_READY)
+            with trust.policy._transaction() as transaction:
+                revision, proposed = reservation.begin_publication(transaction, ready.revision, now=trust.clock.now)
+            assert proposed["id"] == message_id
+
+            def interrupt_launcher(*args, **kwargs):
+                raise OSError("interrupted launcher CAS")
+
+            # test-contract: seam interrupt after custody commit, before releasing delivery.
+            with (monkeypatch.context() as fault, trust.policy._transaction() as transaction,
+                  pytest.raises(OSError, match="interrupted launcher CAS")):
+                fault.setattr(storage, "atomic_publish_file", interrupt_launcher)
+                reservation.commit_publication(transaction, revision, inbox=inbox, now=trust.clock.now)
+            assert reservation.snapshot()["lifecycle"]["publication"] == "publishing"
+            assert b"canonical_request" not in path.read_bytes()
+            assert inbox.decorate(item)["authority"] == "information"
+            reopened = SpawnReservation(home, config.device_id, identity.operation_digest)
+            with AuthorityPolicy(home)._transaction() as transaction:
+                committed = reopened.commit_publication(transaction, revision, inbox=inbox, now=trust.clock.now)
+            assert committed.publication == "published_committed"
+            digest = reopened.snapshot()["initial_work"]["witness_digest"]
         else:
             with trust.policy._transaction() as transaction:
                 digest = custody.ControlOwner(transaction).commit_initial_work(
