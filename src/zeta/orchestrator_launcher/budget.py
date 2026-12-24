@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
+from dataclasses import asdict, replace
 
-from ..authority import wire
+from ..authority import AuthorityTarget, wire
 from ..authority.session import _budget, preparation_digest, read_only_publication
 from ..authority.store import require_lock
 from ..core.session import read_session_metadata
@@ -14,19 +14,25 @@ from ..core.session_tree_budget.ledger import BudgetLimits
 from .policy import Selection
 
 
-def resolve(manager, state, node_session, selection: Selection, prepared, *, now):
+def resolve(manager, state, node: AuthorityTarget, selection: Selection, prepared, *, now):
     """Called under authority lock, off-loop, before publishing the new root."""
     require_lock()
     active = state["active_policy"]
     wire.require(active is not None, "policy_required")
     policy = active["tbs"]
+    node_session = wire.pattern(node.session_id, r"[0-9a-f]{32}")
+    wire.require(node.project_id == selection.project_id and node.attention_id is None, "target_mismatch")
+    reservation_target = replace(node, session_id=None)
     wire.valid_at(wire.interval(policy["issued_at"], policy["expires_at"]), now)
     with read_only_publication(manager, node_session), pin_directory(manager, node_session) as fd:
         wire.require(fd is not None, "invalid_session_reservation")
         generation, artifact = read_operation(node_session, fd)
         wire.require(artifact is not None and artifact.state == "complete", "invalid_session_reservation")
         row = state.index.sessions.get(artifact.identity.operation_digest)
-        wire.require(row is not None and row["state"] == "accepted", "invalid_session_reservation")
+        wire.require(row is not None and row["state"] == "accepted"
+                     and row["capability"] == "session.create"
+                     and row["target_digest"] == wire.object_digest("target", asdict(reservation_target)),
+                     "invalid_session_reservation")
         metadata = read_session_metadata(manager.sessions_dir, node_session, directory_fd=fd)
         wire.require(metadata.parent_session_id is None and metadata.project_id == selection.project_id,
                      "target_mismatch")

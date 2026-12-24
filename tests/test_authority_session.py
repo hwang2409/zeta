@@ -531,15 +531,16 @@ def test_launcher_budget_is_bounded_by_exact_accepted_node(session_home):
     from zeta.orchestrator_launcher.policy import Headless, Profile, Selection
 
     trust, manager = session_home
-    node = mesh_admit(trust).effect["id"]
+    node = replace(TARGET, session_id=mesh_admit(trust).effect["id"])
     prepared = prepare(trust.home)
     profile = Profile(("example",), "codex", "test-model", ("test-model",), "deny",
                       ToolPolicy.create(None, ("bash",)), BudgetLimits(8, 80, 6), ())
     selection = Selection("example", Headless(Path("/unused")), profile, "test-model", "a" * 64)
     with trust.policy._transaction() as transaction:
         state = transaction.read()
-        with pytest.raises(AuthorityRefusal, match="invalid_session_reservation"):
-            resolve(manager, state, "9" * 32, selection, prepared, now=trust.clock.now)
+        for wrong in (replace(node, device_id="other"), replace(node, session_id="9" * 32)):
+            with pytest.raises(AuthorityRefusal, match="invalid_session_reservation"):
+                resolve(manager, state, wrong, selection, prepared, now=trust.clock.now)
         with pytest.raises(AuthorityRefusal, match="target_mismatch"):
             resolve(manager, state, node, replace(selection, project_id="wrong"), prepared, now=trust.clock.now)
         narrowed, config = resolve(manager, state, node, selection, prepared, now=trust.clock.now)
