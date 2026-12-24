@@ -117,8 +117,9 @@ def process_cwds(worktrees: Path) -> list[Path]:
     try:
         # +D scans only this tree. Cross mount points, but do not follow symlinks.
         # Run from the tree root so even an otherwise idle tree has a known cwd match.
+        # -w disables warning suppression so partial traversal is visible on stderr.
         probe = subprocess.run(
-            ["lsof", "+w", "-a", "-d", "cwd", "-F0fn", "-x", "f", "+D", str(worktrees)],
+            ["lsof", "-w", "-a", "-d", "cwd", "-F0fn", "-x", "f", "+D", str(worktrees)],
             cwd=worktrees, capture_output=True, timeout=GIT_TIMEOUT, check=False,
         )
     except (OSError, subprocess.TimeoutExpired) as error:
