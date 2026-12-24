@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from collections.abc import Callable
 from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
 from dataclasses import asdict, dataclass, field, replace
@@ -10,6 +11,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Protocol
 
+from .._unix_permissions import Absent, private_dir
 from ..storage_format import (
     RELAY_EFFECT_EPOCH,
     ROOT_AUTHORIZATION_EPOCH,
@@ -318,7 +320,12 @@ class AuthorityPolicy:
                 manager = SessionManager(self.home, project_registry_state=ProjectRegistryState(None),
                                          _storage_lease=lease)
                 stack.callback(manager._storage_lease.close)
-            transaction = stack.enter_context(s.locked(self.home, manager.observed_storage_epoch))
+            fd = manager._storage_lease.directory_fd
+            directory = private_dir(self.home, create=False)
+            w.require(not isinstance(directory, Absent), "state_unavailable")
+            current = stack.enter_context(directory)
+            w.require(os.path.samestat(os.fstat(fd), os.fstat(current.fd)), "state_unavailable")
+            transaction = stack.enter_context(s.locked(self.home, manager.observed_storage_epoch, pinned_fd=fd))
             transaction.manager = manager
             yield transaction
 
