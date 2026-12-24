@@ -71,8 +71,8 @@ async def test_cooperative_stop_fences_process_lease_and_generation(tmp_path, mo
 
 @pytest.mark.platform
 @pytest.mark.parametrize("transport", ("inherited", "rendezvous"))
-@pytest.mark.parametrize("outcome", ("ok", "wrong_generation", "commit_failed", "lease_retained"))
-def test_handoff_adopts_only_committed_generation(tmp_path, outcome, transport):
+@pytest.mark.parametrize("outcome", ("ok", "wrong_generation", "commit_failed", "lease_retained", "lost_process"))
+def test_handoff_adopts_only_committed_generation(tmp_path, monkeypatch, outcome, transport):
     import socket
     import subprocess
     import sys
@@ -147,6 +147,9 @@ except (OSError, ValueError):
                         commits.append(received)
                         if outcome == "commit_failed":
                             raise OSError("cannot commit start proof")
+                        if outcome == "lost_process":
+                            # test-contract: seam lose the OS process proof while the durable commit runs.
+                            monkeypatch.setattr("zeta.orchestrator_launcher.bootstrap.identity", lambda _: None)
 
                     def transfer():
                         offer(left, lease, session_id=session, owner=OwnerHint("headless", child.pid),

@@ -96,10 +96,13 @@ def offer(connection: socket.socket, lease: SessionExecutionLease, *, session_id
         hello = _hello(session_id, owner.surface, generation)
         if _peer_pid(connection) != (os.getpid() if inherited else owner.pid) or _read(connection, len(hello), deadline) != hello:
             raise OSError("launcher handoff peer mismatch")
-        process = identity(owner.pid)
-        if process is None or process.birth != birth or process.zombie or (inherited and process.parent != os.getpid()):
-            raise OSError("launcher handoff process mismatch")
+        def prove_process():
+            process = identity(owner.pid)
+            if process is None or process.birth != birth or process.zombie or (inherited and process.parent != os.getpid()):
+                raise OSError("launcher handoff process mismatch")
+
         def send(fd):
+            prove_process()
             _timeout(connection, deadline)
             sent = connection.sendmsg([b"L"], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", [fd]))])
             if sent != 1:
@@ -107,6 +110,7 @@ def offer(connection: socket.socket, lease: SessionExecutionLease, *, session_id
             _timeout(connection, deadline)
             connection.sendall(bytes.fromhex(lease.epoch))
 
+        prove_process()
         lease.handoff(owner, commit, send)
 
 
