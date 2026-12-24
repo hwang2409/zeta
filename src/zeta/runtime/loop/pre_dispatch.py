@@ -101,7 +101,8 @@ async def prepare_delivery(
     claim = await watchdog.wait(
         "delivery claim", "claiming delivery",
         partial(flow.claim_request, options.cause, foreground=foreground,
-                include_update_digest=options.include_update_digest),
+                include_update_digest=options.include_update_digest,
+                occurrence_turn_id=getattr(loop, "_mesh_occurrence_id", None)),
     )
     if (event := flow.announce_notification_context(claim)) is not None:
         yield event

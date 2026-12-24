@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -454,6 +454,7 @@ def _stage_delivery_request(
     ignore_prompts: bool = False,
     prefer_question_answer: bool = False,
     include_update_digest: bool = False,
+    occurrence_turn_id: str | None = None,
 ) -> StagedDelivery:
     with store.pending_prompt_queue._lock():
         pending_prompts = [] if ignore_prompts else store.pending_prompt_queue._pending_unlocked()
@@ -476,6 +477,15 @@ def _stage_delivery_request(
                 store, priority, notification_budget, token_counter, include_update_digest,
             )
         )
+        if occurrence_turn_id is not None and notification_message is not None and not notification_persisted:
+            from ...mesh_status.occurrence import notification_reservations
+
+            metadata = notification_message.metadata
+            identity = metadata["zeta.step_delivery"]
+            retry = notification_reservations(occurrence_turn_id, identity["notification_ids"], store._delivery_fold)
+            notification_message = replace(notification_message, metadata={
+                **metadata, "zeta.step_delivery": {**identity, "wake_retry": retry},
+            })
         committed = _persist_staged_messages(
             store,
             (
@@ -535,10 +545,12 @@ def _acknowledge_staged_delivery(
         delivered_prompt = (
             store._snapshot_entry(prompt_entry) if prompt_entry is not None else None
         )
-        rows.extend(
-            ("notification_ack", {"notification_id": entry_id})
-            for entry_id in live_ids
-        )
+        from ...mesh_status.occurrence import settlement
+
+        for entry_id in live_ids:
+            rows.append(("notification_ack", {"notification_id": entry_id}))
+            if (owner := store._delivery_fold.wake_notifications.get(entry_id)) is not None:
+                rows.append(("wake_occurrence", settlement(owner["origin_turn_id"], "notification", entry_id, "completed")))
         if rows:
             store._append_many_unlocked(rows)
         return DeliveryPublications(notifications, delivered_prompt)
@@ -707,6 +719,7 @@ class StepDeliveryStoreMixin:
         ignore_prompts: bool = False,
         prefer_question_answer: bool = False,
         include_update_digest: bool = False,
+        occurrence_turn_id: str | None = None,
     ) -> StagedDelivery:
         return _stage_delivery_request(
             self,
@@ -715,7 +728,7 @@ class StepDeliveryStoreMixin:
             notification_selector,
             ignore_prompts,
             prefer_question_answer,
-            include_update_digest,
+            include_update_digest, occurrence_turn_id,
         )
 
     def _acknowledge_staged_delivery(

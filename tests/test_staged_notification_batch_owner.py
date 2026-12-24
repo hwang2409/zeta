@@ -53,6 +53,7 @@ async def _stage(
     *,
     only: tuple[str, ...] = (),
     reject_batch: tuple[str, ...] = (),
+    occurrence_turn_id: str | None = None,
 ) -> StagedDelivery:
     def count(messages: Sequence[Message]) -> int:
         if reject_batch and any(_receipt_ids(msg) == reject_batch for msg in messages):
@@ -63,7 +64,7 @@ async def _stage(
         relevant = [entry for entry in pending if not only or entry.id in only]
         return _select_notification_delivery(writer, relevant, limit, counter, include_update_digest)
 
-    return await store.stage_delivery_request(budget, count, select)
+    return await store.stage_delivery_request(budget, count, select, occurrence_turn_id=occurrence_turn_id)
 
 
 async def _publish(store: ConversationStore, name: str) -> ConversationEntry:
@@ -300,5 +301,36 @@ async def test_staged_notification_batch_lifecycle(
             await store.acknowledge_staged_delivery(None, (b,))
             await restart()
         await recover(())
+    finally:
+        await asyncio.to_thread(store.close)
+
+
+@pytest.mark.platform
+@pytest.mark.asyncio
+async def test_wake_notification_keeps_exact_failed_origin_after_reopen(tmp_path):
+    from zeta.mesh_status.occurrence import TurnBinding
+
+    open_store = partial(ConversationStore, tmp_path, session_id="staged")
+    turn_id = "a" * 32
+    store = await asyncio.to_thread(open_store)
+    try:
+        notice = await _publish(store, "private-answer")
+        await store.begin_wake_occurrence(TurnBinding(turn_id, None))
+        assert (await _stage(store, occurrence_turn_id=turn_id)).notification_ids == (notice.id,)
+        await store.update_wake_notifications([notice.id], "runnable", expected={"reserved"})
+        await store.append_turn_end_async(turn_id, "error", mesh=True)
+    finally:
+        await asyncio.to_thread(store.close)
+
+    store = await asyncio.to_thread(open_store)
+    try:
+        assert store.wake_terminal()["turn_id"] == turn_id
+        assert store.delivery_fold.wake_notifications[notice.id] == {
+            "origin_turn_id": turn_id, "notification_id": notice.id, "retry_state": "waiting",
+        }
+        await store.update_wake_notifications([notice.id], "runnable", expected={"waiting"})
+        assert len((await store.acknowledge_staged_delivery(None, (notice.id,))).notifications) == 1
+        assert not store.delivery_fold.wake_notifications
+        assert not (await store.acknowledge_staged_delivery(None, (notice.id,))).notifications
     finally:
         await asyncio.to_thread(store.close)

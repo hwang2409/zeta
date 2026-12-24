@@ -378,6 +378,7 @@ class StepDeliveryFlow:
         foreground: DeliveryPolicyBinding | None = None,
         prefer_question_answer: bool = False,
         include_update_digest: bool = False,
+        occurrence_turn_id: str | None = None,
     ) -> DeliveryClaim:
         """Persist exact membership and publish authority in root causal order."""
         self._require_owner_loop()
@@ -398,6 +399,7 @@ class StepDeliveryFlow:
                 ignore_prompts=self.question_settlement,
                 prefer_question_answer=prefer_question_answer,
                 include_update_digest=include_update_digest and self._active_steering is None,
+                occurrence_turn_id=occurrence_turn_id,
             )
             self._claim = DeliveryClaim(staged, None)
             if staged.more_prompts:
@@ -418,6 +420,9 @@ class StepDeliveryFlow:
                 binding = foreground if all(owner in inherited for owner in owners.values()) else (
                     combine_policy_owners((*inherited, *owners.values()))
                 )
+                if occurrence_turn_id is not None and staged.notification_ids:
+                    await self.store.update_wake_notifications(staged.notification_ids, "runnable",
+                                                               expected={"reserved", "waiting"})
                 self._claim = DeliveryClaim(staged, binding)
                 return self._claim
         except BaseException:

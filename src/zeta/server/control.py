@@ -168,6 +168,7 @@ class ServeControl:
         persist_user_message: bool = True,
         allow_assistant_reset: bool = True,
         deliveries: frozenset[str] = frozenset(),
+        turn_id=None,
     ) -> None:
         host_commands = self._active_host_commands
         loop = self.runtime.loop
@@ -188,8 +189,8 @@ class ServeControl:
                 origin=origin,
                 persist_user_message=persist_user_message,
                 host_commands=host_commands,
-                turn_id=uuid.uuid4().hex,
-                allow_assistant_reset=allow_assistant_reset,
+                turn_id=turn_id or uuid.uuid4().hex,
+                allow_assistant_reset=allow_assistant_reset, occurrence_begun=turn_id is not None,
             )
         )
         self._turn_task.add_done_callback(self._turn_done)
@@ -856,6 +857,7 @@ class ServeControl:
         host_commands: SessionHostCommands | None = None,
         turn_id: str,
         allow_assistant_reset: bool = True,
+        occurrence_begun=False,
     ) -> None:
         loop = self.runtime.loop
         state = self.runtime.state
@@ -871,6 +873,11 @@ class ServeControl:
         agent_end: ServeEvent | None = None
         with loop.inbox_turn_delivery() as inbox_delivery:
             try:
+                mesh = getattr(loop, "mesh_status_owner", None) is not None
+                if mesh and not occurrence_begun:
+                    from ..mesh_status.occurrence import TurnBinding
+
+                    await loop.store.begin_wake_occurrence(TurnBinding(turn_id, None))
                 events = loop.run_turn(
                     text,
                     origin=origin,
@@ -880,6 +887,7 @@ class ServeControl:
                     host_instruction=host_commands.instruction if host_commands is not None else "",
                     allow_assistant_reset=allow_assistant_reset,
                     inbox_delivery=inbox_delivery,
+                    occurrence_turn_id=turn_id,
                 )
                 async with aclosing(self.foreground_event_publisher.serve_events(source, events)) as event_stream:
                     async for envelope in event_stream:
@@ -915,6 +923,7 @@ class ServeControl:
                 outcome = await self.deliveries.finalize_or_fail(
                     session_id, state, turn_id, outcome,
                     agent_end=None if agent_end is None else agent_end.event,
+                    mesh=mesh,
                 )
         if terminal_error is not None:
             await self._notify(
@@ -992,6 +1001,7 @@ class ServeControl:
             return
         outcome = TurnOutcome.FAILED
         started = False
+        mesh = getattr(loop, "mesh_status_owner", None) is not None
         agent_end: StreamEvent | None = None
         terminal_events: list[StreamEvent] = []
 
@@ -1033,7 +1043,12 @@ class ServeControl:
                 self._wake_admitted = True
                 inbox_delivery = turn_scope.enter_context(loop.inbox_turn_delivery())
                 success = True
+                if mesh:
+                    from ..mesh_status.occurrence import TurnBinding
+
+                    await loop.store.begin_wake_occurrence(TurnBinding(turn_id, None))
                 async with aclosing(loop.run_notification_turn(
+                    occurrence_turn_id=turn_id if mesh else None,
                     inbox_delivery=inbox_delivery,
                     host_environment=None
                     if host_commands is None
@@ -1077,7 +1092,7 @@ class ServeControl:
                     self._close_deferred_replay(session_id)
                     outcome = await self.deliveries.finalize_or_fail(
                         session_id, state, turn_id, outcome,
-                        agent_end=agent_end,
+                        agent_end=agent_end, mesh=mesh,
                     )
         for event in terminal_events:
             await self._event(event, session_id=session_id, turn_id=turn_id)

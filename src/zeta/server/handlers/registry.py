@@ -293,7 +293,7 @@ async def resume(client, request_id, params, controller):
 
 
 async def send(client, request_id, params, controller):
-    return await controller.control.deliveries.send(controller, params, client.features)
+    return await controller.control.deliveries.send(controller, params, client.features, ingress=client)
 
 
 async def steer(client, request_id, params, controller):

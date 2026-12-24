@@ -252,7 +252,7 @@ class Transaction:
                 w.require(len(presence) <= 1 and (not witnessed or presence != {False}))
                 witnessed = presence == {True}
             join_errors = set() if witnessed and not migrating else None
-            validate(state, witnessed=witnessed, relay_join_errors=join_errors)
+            validate(state, witnessed=witnessed, relay_join_errors=join_errors, status_facts=feature_enabled(self.epoch, StorageFeature.MESH_STATUS))
             if migrating and self.epoch < RELAY_EFFECT_EPOCH:
                 w.require(all(relay_id(row) is None for row in state["replay"]))
             if feature_enabled(self.epoch, StorageFeature.MESH_STATUS_RECEIVERS):
@@ -275,7 +275,7 @@ class Transaction:
             self._head = head
 
     def _publish(self, state, *, witnessed):
-        validate(state, witnessed=witnessed)
+        validate(state, witnessed=witnessed, status_facts=feature_enabled(self.epoch, StorageFeature.MESH_STATUS))
         raw = w.canonical(state)
         w.require(len(raw) <= _MAX_BYTES, "authority_capacity")
         with self._mesh(True) as dfd:
@@ -392,7 +392,7 @@ def validate_revocation_targets(state: dict, rows: dict) -> None:
               "invalid_revocation_target")
 
 
-def validate(state: dict, *, witnessed: bool, relay_join_errors=None) -> None:
+def validate(state: dict, *, witnessed: bool, relay_join_errors=None, status_facts=False) -> None:
     w.exact(dict(state), "version state_revision updated_at roots certificates policy_head active_policy replay receipts")
     w.require(w.integer(state["version"]) == 1)
     w.integer(state["state_revision"], 1)
@@ -458,10 +458,10 @@ def validate(state: dict, *, witnessed: bool, relay_join_errors=None) -> None:
             else:
                 w.require(status == "expired" and cert["status_at"] == tbs["not_after"])
     validate_revocation_targets(state, revoked)
-    _validate_replay(state, witnessed=witnessed, relay_join_errors=relay_join_errors)
+    _validate_replay(state, witnessed=witnessed, relay_join_errors=relay_join_errors, status_facts=status_facts)
 
 
-def _validate_replay(state: dict, *, witnessed: bool, relay_join_errors) -> None:
+def _validate_replay(state: dict, *, witnessed: bool, relay_join_errors, status_facts) -> None:
     receipts = defaultdict(list)
     relay_rows = defaultdict(list)
     for row in state["receipts"]:
@@ -476,7 +476,8 @@ def _validate_replay(state: dict, *, witnessed: bool, relay_join_errors) -> None
         receipts[rid].append(row)
     seen, sessions = set(), set()
     for row in state["replay"]:
-        w.exact(row, _ROW + (" effect_digest" if witnessed else ""))
+        w.exact(row, _ROW + (" effect_digest" if witnessed else "")
+                + (" tap_expires_at" if status_facts and "tap_expires_at" in row else ""))
         for key in ("issuer_key_id", "target_digest", "envelope_digest", "payload_digest"):
             w.digest(row[key])
         w.oid(row["operation_id"])
@@ -512,6 +513,8 @@ def _validate_replay(state: dict, *, witnessed: bool, relay_join_errors) -> None
             w.require(relay_join_errors is not None and mid is not None and status == "accepted")
             relay_join_errors.add(locked_key)
         result = matches[0]["result"] if joined else "permit"
+        if "tap_expires_at" in row:
+            w.require(status == "denied" and result == "tap_required" and w.timestamp(row["tap_expires_at"]) > claimed)
         if status == "pending":
             w.require(w.timestamp(row["attempt_deadline"]) == claimed + LEASE
                       and row["accepted_at"] is row["denied_at"] is row["effect"] is None

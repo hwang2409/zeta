@@ -24,7 +24,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import TYPE_CHECKING
 
-from ...protocol.types import Message, ToolResult, ToolUseContent
+from ...protocol.types import Message, MessageRole, ToolResult, ToolUseContent
 from ..checkpoints import ConversationEntry, ConversationIntegrityError
 from ..delivery_tool_policy import PolicyError, PolicyRevision
 from ._validation import AGENT_COMPLETION_NOTIFICATION_KIND
@@ -118,6 +118,10 @@ class DeliveryFold:
         "staged_notification_batches",
         "tool_result_receipts",
         "tool_result_seqs",
+        "wake_binding",
+        "wake_notifications",
+        "wake_result",
+        "wake_terminal",
     )
 
     def __init__(self) -> None:
@@ -145,6 +149,8 @@ class DeliveryFold:
         self.staged_notification_batches = StagedNotificationBatches()
         self.last_message: Message | None = None
         self.last_turn_end: ConversationEntry | None = None
+        self.wake_notifications = {}
+        self.wake_binding = self.wake_terminal = self.wake_result = None
         self.completed_inbox_message_ids: frozenset[str] = frozenset()
         self._inbox_delivery: ConversationEntry | None = None
         self.last_terminal_transition: ConversationEntry | None = None
@@ -202,6 +208,8 @@ class DeliveryFold:
         new.staged_notification_batches = self.staged_notification_batches
         new.last_message = self.last_message
         new.last_turn_end = self.last_turn_end
+        new.wake_notifications = dict(self.wake_notifications)
+        new.wake_binding, new.wake_terminal, new.wake_result = self.wake_binding, self.wake_terminal, self.wake_result
         new.completed_inbox_message_ids = self.completed_inbox_message_ids
         new._inbox_delivery = self._inbox_delivery
         new.last_terminal_transition = self.last_terminal_transition
@@ -225,6 +233,8 @@ class DeliveryFold:
         entry_type = entry.type
         if entry_type == "client_delivery" and "outcome" in entry.data:
             self._apply_client_delivery_policy(entry.data)
+        elif entry_type == "wake_occurrence":
+            self.apply_wake_occurrence(entry.data)
         elif entry_type == "turn_end":
             self._apply_turn_end(entry)
         elif entry_type == "warning" and entry.data.get("kind") == "turn_inbox_delivery":
@@ -245,6 +255,10 @@ class DeliveryFold:
                 raise ConversationIntegrityError(
                     f"duplicate notification acknowledgement: {notification_id}"
                 )
+            if (owner := self.wake_notifications.get(notification_id)) is not None:
+                if owner["retry_state"] != "runnable":
+                    raise ConversationIntegrityError("invalid wake notification acknowledgment")
+                self.wake_notifications[notification_id] = owner | {"retry_state": "completed"}
             del self.active_notifications[notification_id]
             self.staged_notification_batches = self.staged_notification_batches.acknowledged(
                 notification_id
@@ -316,8 +330,38 @@ class DeliveryFold:
         finally:
             self._validated_message = None
 
+    def apply_wake_occurrence(self, row):
+        if row["op"] == "begin":
+            if self.wake_binding is not None and self.wake_binding["turn_id"] == row["turn_id"] and self.wake_binding != row:
+                raise ConversationIntegrityError("occurrence_conflict")
+            self.wake_binding = row
+        elif row["op"] == "terminal":
+            if self.wake_terminal is not None and self.wake_terminal["turn_id"] == row["turn_id"]:
+                if self.wake_terminal["state"] != row["state"]:
+                    raise ConversationIntegrityError("occurrence_conflict")
+                return
+            binding = self.wake_binding
+            if binding is None or binding["turn_id"] != row["turn_id"]:
+                raise ConversationIntegrityError("missing wake occurrence binding")
+            self.wake_terminal = row | {key: binding[key] for key in ("request_source", "notify_on_complete")}
+        elif row["kind"] == "notification":
+            owner = self.wake_notifications.get(row["id"])
+            if (owner is None or owner["origin_turn_id"] != row["turn_id"]
+                    or owner["retry_state"] != row["outcome"]):
+                raise ConversationIntegrityError("occurrence_conflict")
+            del self.wake_notifications[row["id"]]
+
     def _apply_turn_end(self, entry: ConversationEntry) -> None:
         self.last_turn_end = entry
+        terminal = self.wake_terminal
+        if terminal is not None and terminal["turn_id"] == entry.data["turn_id"]:
+            from ...mesh_status.occurrence import STATES
+
+            if terminal["state"] != STATES[entry.data["reason"]]:
+                raise ConversationIntegrityError("occurrence_conflict")
+            self.wake_result = terminal
+        else:
+            self.wake_result = None
         delivery, self._inbox_delivery = self._inbox_delivery, None
         # A torn append can retain the delivery row, but not commit it.
         if (
@@ -332,6 +376,38 @@ class DeliveryFold:
 
     def _apply_message(self, entry: ConversationEntry) -> None:
         message = self._validated_message or Message.from_dict(entry.data["message"])
+        identity = message.metadata.get("zeta.step_delivery")
+        if type(identity) is dict and "wake_retry" in identity:
+            from ...mesh_status.occurrence import (
+                notification_transition,
+                retry_state_only,
+                validate_notifications,
+            )
+
+            records = identity["wake_retry"]
+            validate_notifications(records)
+            state_only = retry_state_only(message.metadata)
+            if state_only and (message.role != MessageRole.SYSTEM or message.content or message.tool_result is not None
+                               or set(message.metadata) != {"zeta.step_delivery"} or not records):
+                raise ConversationIntegrityError("invalid wake retry record")
+            ids = set(staged_notification_ids(message.metadata))
+            for record in records:
+                key = record["notification_id"]
+                if state_only:
+                    prior = self.wake_notifications.get(key)
+                    if prior is None:
+                        raise ConversationIntegrityError("invalid wake notification membership")
+                    notification_transition(prior, record)
+                elif (key not in ids or key not in self.active_notifications or record["retry_state"] != "reserved"
+                      or self.wake_binding is None or record["origin_turn_id"] != self.wake_binding["turn_id"]):
+                    raise ConversationIntegrityError("invalid wake notification membership")
+                elif self.wake_notifications.get(key, record) != record:
+                    raise ConversationIntegrityError("occurrence_conflict")
+                if key not in self.wake_notifications and len(self.wake_notifications) == 32:
+                    raise ConversationIntegrityError("occurrence_capacity")
+                self.wake_notifications[key] = record
+            if state_only:
+                return
         self.last_message = message
         prompt_id = message.metadata.get("zeta.pending_prompt_id")
         if type(prompt_id) is str:

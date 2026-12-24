@@ -1,5 +1,6 @@
 """Closed signed current facts; no classification or authority decisions."""
 
+from dataclasses import dataclass
 from uuid import uuid4
 
 from ..authority import wire as w
@@ -7,6 +8,27 @@ from ..authority import wire as w
 MAX_BYTES = 16_384
 _TERMINAL_STATES = ("completed", "failed", "cancelled")
 _SOURCES = ("imessage", "web", "front_door_agent", "mesh_agent", "mesh_device", "local")
+
+
+@dataclass(frozen=True, slots=True)
+class RequestWake:
+    """Closed initiating request values captured by its trusted owner."""
+
+    source: str | None
+    notify: bool = False
+
+    def __post_init__(self):
+        if self.source is not None:
+            w.enum(self.source, _SOURCES)
+        w.require(type(self.notify) is bool)
+
+    def record(self):
+        return {"request_source": self.source, "notify_on_complete": self.notify}
+
+    @classmethod
+    def parse(cls, value):
+        row = w.exact(value, "request_source notify_on_complete")
+        return cls(row["request_source"], row["notify_on_complete"])
 
 
 def _blocker(value):
@@ -40,14 +62,43 @@ def validate(value):
     w.require(len(w.canonical(facts)) <= MAX_BYTES, "object_too_large")
 
 
-def check_continuity(previous, current):
-    """Verify immutable fields of continuing occurrences, including across refresh."""
+def anchors(facts):
+    terminal = facts["terminal"]
+    return {
+        "terminal": None if terminal is None else {
+            "id_digest": w.sha(w.canonical(terminal["result_id"])), "value_digest": w.sha(w.canonical(terminal)),
+        },
+        "blockers": sorted(({"id_digest": w.sha(w.canonical(row["blocker_id"])), "blocked_at": row["blocked_at"]}
+                            for row in facts["blockers"]), key=lambda row: row["id_digest"]),
+    }
+
+
+def validate_anchors(value):
+    row = w.exact(value, "terminal blockers")
+    if row["terminal"] is not None:
+        terminal = w.exact(row["terminal"], "id_digest value_digest")
+        w.digest(terminal["id_digest"])
+        w.digest(terminal["value_digest"])
+
+    def blocker(value):
+        item = w.exact(value, "id_digest blocked_at")
+        w.digest(item["id_digest"])
+        w.timestamp(item["blocked_at"])
+
+    w.sequence(row["blockers"], blocker, 32, order=lambda item: item["id_digest"])
+
+
+def check_anchors(previous, current):
     before, after = previous["terminal"], current["terminal"]
-    if before is not None and after is not None and before["result_id"] == after["result_id"]:
+    if before is not None and after is not None and before["id_digest"] == after["id_digest"]:
         w.require(before == after, "status_occurrence_conflict")
-    prior = {row["blocker_id"]: row["blocked_at"] for row in previous["blockers"]}
+    prior = {row["id_digest"]: row["blocked_at"] for row in previous["blockers"]}
     for row in current["blockers"]:
-        w.require(prior.get(row["blocker_id"], row["blocked_at"]) == row["blocked_at"], "status_occurrence_conflict")
+        w.require(prior.get(row["id_digest"], row["blocked_at"]) == row["blocked_at"], "status_occurrence_conflict")
+
+
+def check_continuity(previous, current):
+    check_anchors(anchors(previous), anchors(current))
 
 
 def declared_occurrences(declarations, previous, new_id, stamp):

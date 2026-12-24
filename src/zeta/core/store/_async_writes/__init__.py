@@ -229,16 +229,142 @@ class _AppendWakeStartCommand(_StoreMutationCommand):
         return store._append_row("warning", self.data)
 
 
+def _occurrence_fence(store):
+    from ....mesh_status.store import status_transaction
+
+    lease = store._storage_lease
+    return status_transaction(lease.home, lease.observed_epoch, pinned_fd=lease.directory_fd)
+
+
+def _wake_notification_rows(store, ids, state, expected):
+    from ....mesh_status.occurrence import notification_transition
+    from ....protocol.types import Message, MessageRole
+
+    records = []
+    for key in sorted(set(ids)):
+        row = store._delivery_fold.wake_notifications.get(key)
+        if row is None or row["retry_state"] not in expected or row["retry_state"] == state:
+            continue
+        updated = row | {"retry_state": state}
+        notification_transition(row, updated)
+        records.append(updated)
+    if not records:
+        return []
+    message = Message(MessageRole.SYSTEM, metadata={"zeta.step_delivery": {"wake_retry": records}})
+    return [("message", {"message": message.to_dict()})]
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class _WakeNotificationStateCommand(_StoreMutationCommand):
+    ids: tuple[str, ...]
+    state: str
+    expected: frozenset[str]
+
+    def apply(self, store: Any) -> None:
+        from ....authority import wire as w
+
+        with _occurrence_fence(store), store._append_lock():
+            fold = store._delivery_fold
+            if self.state == "runnable":
+                for key in self.ids:
+                    owner = fold.wake_notifications.get(key)
+                    w.require(owner is not None, "wake_source_unavailable")
+                    if owner["retry_state"] == "waiting":
+                        terminal = fold.wake_result
+                        w.require(terminal is not None and terminal["state"] == "failed"
+                                  and terminal["turn_id"] == owner["origin_turn_id"], "wake_source_unavailable")
+                    w.require(owner["retry_state"] in self.expected | {"runnable"}, "wake_source_unavailable")
+            if rows := _wake_notification_rows(store, self.ids, self.state, self.expected):
+                store._append_many_unlocked(rows)
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class _RecoverWakeOccurrencesCommand(_StoreMutationCommand):
+    def apply(self, store: Any) -> None:
+        from ....mesh_status.occurrence import settlement
+
+        with _occurrence_fence(store), store._append_lock():
+            fold = store._delivery_fold
+            rows = []
+            terminal = fold.wake_terminal
+            if terminal is not fold.wake_result:
+                # Do not invent a missing inbox receipt or stop reason.
+                raise ValueError("wake_source_unavailable")
+            for key, owner in fold.wake_notifications.items():
+                state, turn_id = owner["retry_state"], owner["origin_turn_id"]
+                if state in {"completed", "failed", "cancelled"}:
+                    rows.append(("wake_occurrence", settlement(turn_id, "notification", key, state)))
+                elif state == "reserved":
+                    rows.extend(_wake_notification_rows(store, (key,), "cancelled", {"reserved"}))
+                    rows.append(("wake_occurrence", settlement(turn_id, "notification", key, "cancelled")))
+            if rows:
+                store._append_many_unlocked(rows)
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class _BeginWakeOccurrenceCommand(_StoreMutationCommand):
+    row: dict[str, Any]
+
+    def apply(self, store: Any) -> None:
+        with _occurrence_fence(store), store._append_lock():
+            before = store._delivery_fold.wake_binding
+            if before == self.row:
+                return
+            from ....mesh_status.occurrence import settlement
+
+            fold = store._delivery_fold
+            rows = []
+            if self.row["request_source"] in {"local", "imessage", "web"}:
+                cancelled = [key for key, owner in fold.wake_notifications.items()
+                             if owner["retry_state"] in {"waiting", "reserved"}]
+                rows.extend(_wake_notification_rows(store, cancelled, "cancelled", {"waiting", "reserved"}))
+                rows.extend(("wake_occurrence", settlement(fold.wake_notifications[key]["origin_turn_id"],
+                                                           "notification", key, "cancelled")) for key in cancelled)
+            store._append_many_unlocked([*rows, ("wake_occurrence", self.row)])
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class _AppendTurnEndCommand(_StoreMutationCommand):
     data: dict[str, Any]
     inbox_message_ids: tuple[str, ...]
+    mesh: bool = False
 
     def apply(self, store: Any) -> None:
+        if self.mesh:
+            from ....mesh_status.occurrence import STATES
+
+            with _occurrence_fence(store), store._append_lock():
+                terminal = {"op": "terminal", "turn_id": self.data["turn_id"], "state": STATES[self.data["reason"]]}
+                if (previous := store._delivery_fold.wake_result) is not None and previous["turn_id"] == terminal["turn_id"]:
+                    from ...checkpoints import ConversationIntegrityError
+
+                    if previous["state"] != terminal["state"]:
+                        raise ConversationIntegrityError("occurrence_conflict")
+                    return
+                from ....mesh_status.occurrence import settlement
+
+                owned = {key: owner for key, owner in store._delivery_fold.wake_notifications.items()
+                         if owner["origin_turn_id"] == terminal["turn_id"]}
+                rows = []
+                if terminal["state"] == "failed":
+                    rows.extend(_wake_notification_rows(store, owned, "waiting", {"reserved", "runnable"}))
+                else:
+                    cancelled = [key for key, owner in owned.items()
+                                 if owner["retry_state"] in {"waiting", "reserved", "runnable"}]
+                    rows.extend(_wake_notification_rows(store, cancelled, "cancelled", {"waiting", "reserved", "runnable"}))
+                    rows.extend(("wake_occurrence", settlement(terminal["turn_id"], "notification", key, "cancelled"))
+                                for key in cancelled)
+                store._append_many_unlocked([("wake_occurrence", terminal), *self.rows(), *rows])
+            return
         if not self.inbox_message_ids:
             store._append_row("turn_end", self.data)
             return
-        store.append_many([
+        store.append_many(self.rows())
+
+    def rows(self):
+        if not self.inbox_message_ids:
+            return [("turn_end", self.data)]
+        return [
             ("warning", {
                 "kind": "turn_inbox_delivery",
                 "message": "inbox delivery completed by this turn",
@@ -246,7 +372,7 @@ class _AppendTurnEndCommand(_StoreMutationCommand):
                 "message_ids": list(self.inbox_message_ids),
             }),
             ("turn_end", self.data),
-        ])
+        ]
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -282,7 +408,14 @@ class _CommitDeliveryInputCommand(_StoreMutationCommand):
     item: Any
 
     def apply(self, store: Any) -> Any:
-        return store._commit_delivery_input(self.item)
+        from contextlib import nullcontext
+
+        from ....mesh_status.store import enabled
+
+        lease = store._storage_lease
+        completion = getattr(self.item, "kind", None) == "child_completion"
+        with _occurrence_fence(store) if completion and enabled(lease.observed_epoch) else nullcontext():
+            return store._commit_delivery_input(self.item)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -293,16 +426,20 @@ class _StageDeliveryRequestCommand(_StoreMutationCommand):
     ignore_prompts: bool = False
     prefer_question_answer: bool = False
     include_update_digest: bool = False
+    occurrence_turn_id: str | None = None
 
     def apply(self, store: Any) -> Any:
-        return store._stage_delivery_request(
-            self.notification_budget,
-            self.token_counter,
-            self.notification_selector,
-            self.ignore_prompts,
-            self.prefer_question_answer,
-            self.include_update_digest,
-        )
+        from contextlib import nullcontext
+
+        with _occurrence_fence(store) if self.occurrence_turn_id is not None else nullcontext():
+            return store._stage_delivery_request(
+                self.notification_budget,
+                self.token_counter,
+                self.notification_selector,
+                self.ignore_prompts,
+                self.prefer_question_answer,
+                self.include_update_digest, self.occurrence_turn_id,
+            )
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -311,7 +448,12 @@ class _AcknowledgeStagedDeliveryCommand(_StoreMutationCommand):
     notification_ids: tuple[str, ...]
 
     def apply(self, store: Any) -> Any:
-        return store._acknowledge_staged_delivery(self.prompt_id, self.notification_ids)
+        from contextlib import nullcontext
+
+        from ....mesh_status.store import enabled
+
+        with _occurrence_fence(store) if enabled(store._storage_lease.observed_epoch) else nullcontext():
+            return store._acknowledge_staged_delivery(self.prompt_id, self.notification_ids)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -445,6 +587,7 @@ class _RegisterAgentChildCommand(_StoreMutationCommand):
     explicit_finish: bool
     turns_used: int
     resume: dict[str, Any] | None = None
+    wake_origin: dict[str, Any] | None = None
 
     def apply(self, store: Any) -> Any:
         return store.register_agent_child(
@@ -457,7 +600,7 @@ class _RegisterAgentChildCommand(_StoreMutationCommand):
             accepts_follow_ups=self.accepts_follow_ups,
             explicit_finish=self.explicit_finish,
             turns_used=self.turns_used,
-            resume=self.resume,
+            resume=self.resume, wake_origin=self.wake_origin,
         )
 
 
@@ -1320,6 +1463,7 @@ class AsyncDurableWritesMixin:
         ignore_prompts: bool = False,
         prefer_question_answer: bool = False,
         include_update_digest: bool = False,
+        occurrence_turn_id: str | None = None,
     ) -> Any:
         return await self._commit_storage_command(
             _StageDeliveryRequestCommand(
@@ -1329,8 +1473,14 @@ class AsyncDurableWritesMixin:
                 ignore_prompts=ignore_prompts,
                 prefer_question_answer=prefer_question_answer,
                 include_update_digest=include_update_digest,
+                occurrence_turn_id=occurrence_turn_id,
             )
         )
+
+    async def update_wake_notifications(self, ids, state, *, expected):
+        await self._commit_storage_command(_WakeNotificationStateCommand(
+            ids=tuple(ids), state=state, expected=frozenset(expected),
+        ))
 
     async def acknowledge_staged_delivery(
         self: ConversationStore,

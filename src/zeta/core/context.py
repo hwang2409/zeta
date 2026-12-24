@@ -19,6 +19,7 @@ from .context_parts.types import (
 )
 from .context_parts.tool_results import truncate_tool_results, with_interrupted_results
 from .context_usage import SessionUsage
+from ..mesh_status.occurrence import retry_state_only as has_wake_retry_state
 from ..context_accounting import (
     MessageTokenCounts,
     cooperative_call as _cooperative_call,
@@ -1417,6 +1418,8 @@ class ContextAssembler(ContextMarkerMixin):
                 continue
             raw_message = entry.data["message"]
             raw_metadata = raw_message.get("metadata", {})
+            if isinstance(raw_metadata, Mapping) and has_wake_retry_state(raw_metadata):
+                continue
             covered = any(
                 start <= entry.seq <= end for start, end in compacted_ranges
             )

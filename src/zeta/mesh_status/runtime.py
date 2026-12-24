@@ -137,16 +137,22 @@ class StatusOwner:
         health = "degraded" if getattr(loop, "project_context_health", None) or relay.get("state") in (
             "degraded", "reconnecting", "revoked") else "healthy"
         terminal = None
-        entry = store.last_turn_end()
-        if entry is not None:
-            result = {"completed": "completed", "error": "failed", "disconnect": "failed", "user_stop": "cancelled"}
-            terminal = {"result_id": entry.id, "state": result[entry.data["reason"]],
-                        "request_source": None, "notify_on_complete": False}
+        durable = store.wake_terminal()
+        latest = None if durable is None else durable["turn_id"]
+        if durable is not None:
+            terminal = {"result_id": latest, **{key: durable[key] for key in (
+                "state", "request_source", "notify_on_complete",
+            )}}
+        failed = terminal is not None and terminal["state"] == "failed"
+        notifications = store.delivery_fold.wake_notifications.values()
+        w.require(all(row["retry_state"] not in {"completed", "failed", "cancelled"} for row in notifications),
+                  "wake_source_unavailable")
+        recovery = any(row["origin_turn_id"] == latest for row in notifications)
+        w.require(not recovery or failed, "wake_source_unavailable")
         budget_owner = loop.context_assembler.request_admission.tree_budget
-        return state, health, relay.get("address"), terminal, budget_owner, self._last_result
+        return state, health, relay.get("address"), terminal, budget_owner, self._last_result, recovery
 
-    def _facts(self, event_loop, now):
-        """Called by the blocking publisher under the status fence."""
+    def _read_owner(self, event_loop):
         capture = Future()
 
         def collect():
@@ -156,13 +162,26 @@ class StatusOwner:
                 capture.set_exception(exc)
 
         event_loop.call_soon_threadsafe(collect)
+        return capture.result(timeout=5)
+
+    def _facts(self, event_loop, now):
+        """Called by the blocking publisher under the status fence."""
         try:
-            state, health, address, terminal, budget_owner, last_result = capture.result(timeout=5)
-            budget = budget_owner.status_snapshot(now) if budget_owner else None
-        except (TimeoutError, BudgetError, OSError, SessionError, ValueError, KeyError, TypeError):
+            source = self._read_owner(event_loop)
+            state, health, address, terminal, budget_owner, last_result, recovery = source
+            budgets = budget_owner.status_snapshot(now) if budget_owner else None
+            budget = (budgets.total or budgets.utc_day) if budgets else None
+            exhausted = bool(budgets and any(view.exhausted for view in (budgets.total, budgets.utc_day) if view))
+            store = self.loop.store
+            from .occurrence import child_pending
+
+            retry = child_pending(store, terminal["result_id"] if terminal is not None else None)
+            owner, attention, children = _disk_facts(
+                store.session_dir, store.directory_fd, self.epoch, store.session_id)
+            w.require(not retry or terminal is not None and terminal["state"] == "failed", "wake_source_unavailable")
+            w.require(source == self._read_owner(event_loop), "wake_source_unavailable")
+        except (TimeoutError, BudgetError, OSError, SessionError, ValueError, KeyError, TypeError, RuntimeError):
             raise w.AuthorityRefusal("wake_source_unavailable") from None
-        store = self.loop.store
-        owner, attention, children = _disk_facts(store.session_dir, store.directory_fd, self.epoch, store.session_id)
         launcher = owner[0] if owner else None
         return {"session_id": store.session_id, "project_id": self.metadata.project_id,
                 "relay_address": address, "observed": {
@@ -171,11 +190,11 @@ class StatusOwner:
                     "budgets": {"assignments": None, "tokens": budget.used.tokens if budget else None,
                                 "in_flight": budget.in_flight if budget else None},
                     "attention": attention, "children": children, "last_result": last_result,
-                }, "wake_facts": {"terminal": terminal, "tap_operation_ids": [], "retry_pending": False,
-                                  "recovery_pending": False, "blockers": [], "budget": {
+                }, "wake_facts": {"terminal": terminal, "retry_pending": retry,
+                                  "recovery_pending": recovery, "blockers": [], "budget": {
                                       "used": budget.used.tokens if budget else None,
                                       "limit": budget.limits.tokens if budget else None,
-                                      "exhausted": bool(budget and budget.exhausted),
+                                      "exhausted": exhausted,
                                   }}}
 
     async def _reconcile(self):

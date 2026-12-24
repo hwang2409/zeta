@@ -60,7 +60,7 @@ class MeshStatus:
     def recover_without_control(self, expected_state, *, facts, cancelled=lambda: False):
         return self._change("no_control", expected_state, None, facts, cancelled)
 
-    def _permit(self, project, now):
+    def _permit(self, project, now, session_id=None):
         w.require(self.signer is not None and self.certificate_id is not None and self.device_id is not None,
                   "setup_required")
         try:
@@ -69,7 +69,7 @@ class MeshStatus:
         except Exception:  # noqa: BLE001 - external signer errors never leave the adapter
             raise w.AuthorityRefusal("unhealthy") from None
         return key, self.authority.status_permit(key, self.device_id, project, now,
-                                                 certificate_id=self.certificate_id, epoch=self.epoch)
+                                                 certificate_id=self.certificate_id, epoch=self.epoch, session_id=session_id)
 
     def retry(self, *, facts):
         with store.status_transaction(self.home, self.epoch):
@@ -125,7 +125,7 @@ class MeshStatus:
                                 "retired_revision": old["revision"], "retired_digest": w.sha(w.canonical(signed))}
             if callable(facts):
                 facts = facts(now)
-            key, permit = self._permit(facts["project_id"], now)
+            key, permit = self._permit(facts["project_id"], now, facts["session_id"])
             if old is not None:
                 w.require(old["device_id"] == self.device_id, "local_state_corrupt")
                 if operation == "controlled":
@@ -140,7 +140,7 @@ class MeshStatus:
             observed["budgets"] = observed["budgets"] | {"assignments": permit.assignments}
             schema.declared(declarations)
             previous = old if rotation is None else None
-            wake = facts["wake_facts"] | {"blockers": wake_facts.declared_occurrences(
+            wake = facts["wake_facts"] | {"tap_operation_ids": list(permit.tap_operation_ids), "blockers": wake_facts.declared_occurrences(
                 declarations["blockers"], previous, identity, w.ts(now))}
             tbs = {"schema": "mesh_status.v1", "mesh_id": permit.mesh_id, "device_id": self.device_id,
                    "orchestrator_id": identity, "project_id": facts["project_id"], "relay_address": facts["relay_address"],

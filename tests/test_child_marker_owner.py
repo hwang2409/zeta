@@ -460,3 +460,36 @@ async def test_child_markers_in_memory_match_the_file(tmp_path: Path, monkeypatc
         _assert_memory_matches_file(store)
     finally:
         store.close()
+
+
+@pytest.mark.platform
+@pytest.mark.asyncio
+async def test_mesh_child_capacity_survives_new_turns(tmp_path):
+    from zeta.authority.wire import AuthorityRefusal
+    from zeta.mesh_status.occurrence import TurnBinding
+
+    parent_dir = tmp_path / "sessions" / "parent"
+    store = await asyncio.to_thread(ConversationStore, parent_dir.parent, session_id="parent")
+    first, latest = "a" * 32, "b" * 32
+
+    async def register(index, origin):
+        await _commit(store, _RegisterAgentChildCommand(
+            tool_call=ToolCall(f"call-{index}", "agent", {}),
+            child_session_path=str(parent_dir / "agents" / str(index)),
+            child_instance_id=f"parent:{index}", description="child", background=True,
+            agent_type=None, accepts_follow_ups=False, explicit_finish=False, turns_used=0,
+            wake_origin={"origin_turn_id": origin, "transfer": None},
+        ))
+
+    try:
+        await store.begin_wake_occurrence(TurnBinding(first, "local"))
+        for index in range(1, 33):
+            await register(index, first)
+        await store.append_turn_end_async(first, "error", mesh=True)
+        await store.begin_wake_occurrence(TurnBinding(latest, "local"))
+        with pytest.raises(AuthorityRefusal, match="occurrence_capacity"):
+            await register(33, latest)
+        assert {marker["wake_origin"]["origin_turn_id"] for marker in store.agent_children().values()} == {first}
+        assert len(store.agent_children()) == 32
+    finally:
+        await asyncio.to_thread(store.close)

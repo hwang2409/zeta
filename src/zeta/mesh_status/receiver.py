@@ -81,11 +81,12 @@ def _validate_identity(row):
 
 def _validate_shell(row):
     w.exact(row, "mesh_id device_id orchestrator_id project_id enrollment_certificate_id "
-                 "first_verified_at last_verified_at presentation_state")
+                 "first_verified_at last_verified_at presentation_state wake_anchors")
     _validate_identity(row)
     w.digest(row["enrollment_certificate_id"])
     w.require(w.timestamp(row["first_verified_at"]) <= w.timestamp(row["last_verified_at"]))
     w.enum(row["presentation_state"], ("active", "offline", "security_invalidated"))
+    wake_facts.validate_anchors(row["wake_anchors"])
 
 
 def _validate_head(row):
@@ -141,6 +142,7 @@ def decode_receivers(raw):
 
 
 def _write(mesh, state):
+    w.require(len(w.canonical(state)) <= store.MAX_RECEIVERS, "receiver_store_capacity")
     store.write(mesh, store.RECEIVERS, state, store.MAX_RECEIVERS)
 
 
@@ -321,10 +323,6 @@ class MeshStatusReceiver:
                     raise w.AuthorityRefusal("receiver_" + error)
                 changed, changes = _reconcile(state, head, now)
                 duplicate, invalidated = self._accept(state, candidate, tbs, now, ingress, head)
-                prior = _PROJECTIONS.get(self.home, {}).get(key)
-                if prior is not None and not duplicate:
-                    with permanent_status_checks():
-                        wake_facts.check_continuity(prior[1]["wake_facts"], tbs["wake_facts"])
                 if invalidated:
                     changes.setdefault("rotated", set()).add(invalidated)
                 if changed or not duplicate:
@@ -346,6 +344,7 @@ class MeshStatusReceiver:
         shell = next((r for r in shells if _identity(r) == key), None)
         old = next((r for r in heads if _identity(r)[:2] == key[:2] and r["state"] == "active"), None)
         rotation = tbs["rotation"]
+        anchors = wake_facts.anchors(tbs["wake_facts"])
         retired = None
         if exact is None and old is not None:
             w.require(rotation != {"kind": "no_control"}, "recovery_waiting_for_expiry")
@@ -372,6 +371,8 @@ class MeshStatusReceiver:
                           "status_initial_revision")
             else:
                 w.require(candidate["revision"] > 1 and rotation is None, "status_replay")
+            if shell is not None:
+                wake_facts.check_anchors(shell["wake_anchors"], anchors)
             w.require(shell is not None or len(shells) < MAX_HEADS, "receiver_identity_capacity")
         # Epoch 27 applies admit_history_identity to its tentative history_days
         # here, before any candidate change, inside this same receiver CAS.
@@ -382,7 +383,7 @@ class MeshStatusReceiver:
             shells.append(shell)
             shells.sort(key=_identity)
         shell.update(project_id=candidate["project_id"], enrollment_certificate_id=candidate["certificate_id"],
-                     last_verified_at=max(stamp, shell["last_verified_at"]), presentation_state="active")
+                     last_verified_at=max(stamp, shell["last_verified_at"]), presentation_state="active", wake_anchors=anchors)
         if exact is not None:
             heads.remove(exact)
         elif old is not None:

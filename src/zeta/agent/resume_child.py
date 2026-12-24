@@ -207,6 +207,7 @@ async def _resume_child(
         except (OSError, ValueError, RuntimeError):
             await owner.block_recovery("saved child runtime could not be reconstructed")
             return
+        child._mesh_child_origin = (marker.get("wake_origin") or {}).get("origin_turn_id")
         child.agent_background = True
         owner.restore_provider_window(state)
         was = {
@@ -383,6 +384,7 @@ async def _resume_external_child(
             tree.conversation_channel.register_delivery_flow(run_id, flow)
             await fail("external_session_nonrecoverable")
             return
+        child._mesh_child_origin = (marker.get("wake_origin") or {}).get("origin_turn_id")
         child.agent_background = True
         tree.attach_loop(child)
         tree.track_store(store)

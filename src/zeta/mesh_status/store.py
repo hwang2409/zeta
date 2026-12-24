@@ -17,7 +17,7 @@ from ..storage_format import StorageFeature, feature_enabled
 FENCE = "status.fence"
 RECEIVERS = "status_receivers.v1.json"
 LOCAL = "mesh_status.v1.json"
-MAX_RECEIVERS = 512 << 10
+MAX_RECEIVERS = 2 << 20
 EMPTY_HEAD = w.sha(w.canonical(None))
 _LOCAL = threading.local()
 _FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC

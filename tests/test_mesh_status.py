@@ -726,11 +726,137 @@ def test_receiver_maximum_shell_and_head_store_fits_bound():
     for i in range(256):
         identity = {"mesh_id": digest, "device_id": "z" * 64, "orchestrator_id": f"{i:032x}", "project_id": PROJECT}
         state["shells"].append(identity | {"enrollment_certificate_id": digest, "first_verified_at": stamp,
-                                            "last_verified_at": stamp, "presentation_state": "security_invalidated"})
+                                            "last_verified_at": stamp, "presentation_state": "security_invalidated",
+                                            "wake_anchors": {"terminal": {"id_digest": digest, "value_digest": digest},
+                                                             "blockers": [{"id_digest": f"sha256:{j:064x}", "blocked_at": stamp}
+                                                                          for j in range(32)]}})
         state["heads"].append(identity | {"certificate_id": digest, "subject_key_id": digest, "policy_id": "p" * 128,
                                           "policy_revision": w.MAX_INTEGER, "revision": w.MAX_INTEGER, "digest": digest,
                                           "expires_at": stamp, "state": "invalidated", "invalidated_reason": "authority_changed",
                                           "invalidated_authority_revision": w.MAX_INTEGER})
     encoded = w.canonical(state)
-    assert len(encoded) <= store.MAX_RECEIVERS == 524_288
+    assert len(encoded) <= store.MAX_RECEIVERS == 2_097_152
     assert decode_receivers(encoded) == state
+
+
+@pytest.mark.platform
+@pytest.mark.parametrize("conflict", ["terminal", "blocker"])
+def test_receiver_preserves_occurrence_continuity_without_projection(pair, conflict):
+    trust, producer, receiver, _ = pair
+    close = subscribe(trust.home, lambda *_: None)
+    source = facts()
+    source["wake_facts"]["terminal"] = {
+        "result_id": "durable-occurrence", "state": "completed", "request_source": "imessage",
+        "notify_on_complete": True,
+    }
+    declaration = {"id": "operator", "class": "operator_decision", "public_text": None, "attention_id": None}
+    try:
+        first = producer.publish(DECLARED | {"blockers": [declaration]}, 0, facts=source)
+        assert deliver(receiver, first) == "verified"
+    finally:
+        close()
+    restarted = MeshStatusReceiver(trust.home, 26, clock=trust.clock)
+    assert restarted.list_verified() == []
+    path = trust.home / "mesh" / store.RECEIVERS
+    retained = path.read_bytes()
+    assert b"durable-occurrence" not in retained and b"imessage" not in retained
+    trust.clock.now += timedelta(seconds=1)
+    successor = producer.refresh("heartbeat", facts=source)
+    body = successor["tbs"]
+    if conflict == "terminal":
+        body["wake_facts"]["terminal"]["notify_on_complete"] = False
+    else:
+        body["wake_facts"]["blockers"][0]["blocked_at"] = w.ts(trust.clock.now)
+    with pytest.raises(AuthorityRefusal, match="^status_occurrence_conflict$"):
+        deliver(restarted, sign("status", body, trust.subject), trust.clock.now)
+    assert path.read_bytes() == retained
+    assert restarted.list_verified() == []
+
+
+@pytest.mark.platform
+def test_publication_uses_pending_tap_receipts_only(pair):
+    from dataclasses import asdict
+
+    from zeta.authority.policy import AdmissionFacts, AuthorityTarget
+
+    trust, producer, _, _ = pair
+    certificate = trust.install(trust.certificate(target_ceiling={"device_ids": ["receiver"], "project_ids": [PROJECT]}))
+    tap = {"capabilities": ["repo.merge"], "projects": [PROJECT], "machines": ["receiver"], "conditions": sorted(w.MERGE_FACTS)}
+    policy = sign("policy", trust.successor(grants=[GRANT], require_tap=[tap]), trust.operator)
+    trust.policy.activate_policy(policy, trust.policy.inspect().state_revision)
+    payload = b'{"force":false}'
+    target = AuthorityTarget("receiver", PROJECT, facts()["session_id"])
+    envelope = trust.envelope("repo.merge", payload, one_shot=False, certificate_id=certificate,
+                              operation="pending-tap", policy_revision=2, target=asdict(target))
+    decision = trust.policy.admit(envelope, payload, target, AdmissionFacts(merge_facts=w.MERGE_FACTS))
+    assert decision.result == "tap_required"
+    initial = producer.publish(DECLARED, 0, facts=facts())
+    assert initial["tbs"]["wake_facts"]["tap_operation_ids"] == ["pending-tap"]
+    trust.clock.now += timedelta(minutes=1)
+    refreshed = producer.refresh("heartbeat", facts=facts())
+    assert refreshed["tbs"]["wake_facts"]["tap_operation_ids"] == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.platform
+async def test_serve_status_signs_durable_authenticated_request_binding(pair, monkeypatch):
+    import asyncio
+
+    from tests.support.fake_backend import FakeBackend, ScriptedTurn
+    from tests.test_server import _connect, _event, _request, _socket_path, close_serve
+    from zeta.authority.signer import AuthoritySigner
+    from zeta.mesh_status import runtime
+    from zeta.project_registry import ProjectRegistry
+    from zeta.protocol.types import TextContent
+    from zeta.server import ZetaServer
+
+    trust, _, _, _ = pair
+    root = trust.home.parent / "workspace"
+    root.mkdir()
+
+    def project_setup():
+        registry = ProjectRegistry(trust.home / "projects")
+        try:
+            project = registry.create_project("status", "status", root)
+        finally:
+            registry._storage_lease.close()
+        grant = GRANT | {"projects": [project.project_id]}
+        successor = sign("policy", trust.successor(grants=[grant]), trust.operator)
+        trust.policy.activate_policy(successor, trust.policy.inspect().state_revision)
+        return trust.install(status_certificate(trust, target_ceiling={"device_ids": ["receiver"],
+                                                                      "project_ids": [project.project_id]}))
+
+    certificate = await asyncio.to_thread(project_setup)
+
+    def configured(home, epoch, fd):
+        return MeshStatus(home, epoch, fd, device_id="receiver", certificate_id=certificate,
+                          signer=MemorySigner(trust.subject), clock=trust.clock), None
+
+    monkeypatch.setattr(runtime, "_configured", configured)
+    backend = FakeBackend([ScriptedTurn([TextContent("done")])])
+    server = ZetaServer(home=trust.home, cwd=root, socket_path=_socket_path(trust.home), provider="codex",
+                        backend_factory=lambda *_: (backend, "offline"))
+    reader, writer = await _connect(server)
+    try:
+        await _request(reader, writer, 1, "hello", {"protocol_version": "1.2", "features": ["mesh_status_v1"]})
+        created = (await _request(reader, writer, 2, "new_session", {"provider": "codex"}))[-1]
+        session = created["result"]["session"]["session_id"]
+        server.authority_signer = AuthoritySigner(trust.policy, session)
+        [client] = server.connections.clients()
+        with server.authority_signer.authenticated_delivery(client, "imessage", "bound-event", notify_on_complete=True):
+            response = (await _request(reader, writer, 3, "send", {"text": "complete this"}))[-1]
+            assert response["result"]["accepted"]
+        await _event(reader, "agent_end")
+        durable = server.controllers.attached().runtime.opened.store.last_turn_end()
+        assert durable is not None
+        result = (await _request(reader, writer, 4, "mesh_status_publish", {**DECLARED, "expected_revision": 0}))[-1]
+        assert "result" in result, result
+        status = result["result"]["status"]
+        terminal = status["wake_facts"]["terminal"]
+        assert terminal == {"result_id": durable.data["turn_id"], "state": "completed", "request_source": "imessage",
+                            "notify_on_complete": True}
+        assert terminal["result_id"] != durable.id
+        assert b"bound-event" not in w.canonical(status)
+        assert b"complete this" not in w.canonical(status)
+    finally:
+        await close_serve(server, writer)

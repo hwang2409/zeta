@@ -169,6 +169,8 @@ class SessionStartupMixin:
         if self._activated:
             return
         self.store.bind_owner_thread()
+        if self.mesh_status_owner is not None:
+            await self.store.recover_wake_occurrences()
         self._activated = True
         if budget is not None and isinstance(self.session_tree_budget_snapshot, BudgetWindowSnapshot):
             budget.on_window_events = self._drain_budget_window_events

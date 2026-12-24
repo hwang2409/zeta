@@ -271,10 +271,17 @@ class AgentNotificationMixin:
         host_instruction: str = "",
         allow_assistant_reset: bool = True,
         inbox_delivery: set[str] | None = None,
+        occurrence_turn_id: str | None = None,
     ) -> AsyncIterator[StreamEvent]:
         self._abort_admitted = False
+        wake_request = None
+        if inbox_delivery is None and getattr(self, "mesh_status_owner", None) is not None:
+            from ..mesh_status.wake_facts import RequestWake
+
+            wake_request = RequestWake("local" if origin is MessageOrigin.USER else None)
         return self._run_turn(
             user_text,
+            wake_request=wake_request, occurrence_turn_id=occurrence_turn_id,
             origin=origin,
             user_message=user_message,
             persist_user_message=persist_user_message,
@@ -294,19 +301,30 @@ class AgentNotificationMixin:
         persist_user_message: bool = True,
         abort_signal: ToolAbortSignal | None = None,
         notification_turn: bool = False,
+        wake_request=None,
         system_message: Message | None = None,
         host_environment: Mapping[str, str] | None = None,
         host_instruction: str = "",
         allow_assistant_reset: bool = True,
         task_deadline: float | None = None,
         inbox_delivery: set[str] | None = None,
+        occurrence_turn_id: str | None = None,
     ) -> AsyncIterator[StreamEvent]:
         self._notification_turn_scheduled = False
         self._turn_active = True
         mesh = getattr(self, "mesh_status_owner", None)
         if mesh is not None:
             mesh.changed()
-        turn_id = None
+        if mesh is not None and occurrence_turn_id is None:
+            from ..mesh_status.occurrence import TurnBinding
+
+            occurrence_turn_id = uuid.uuid4().hex
+            await self.store.begin_wake_occurrence(TurnBinding(
+                occurrence_turn_id, wake_request.source if wake_request is not None else None,
+                wake_request.notify if wake_request is not None else False,
+            ))
+        self._mesh_occurrence_id = occurrence_turn_id if mesh is not None else None
+        turn_id = occurrence_turn_id
         telemetry = self.telemetry
         turn_span: SpanHandle | None = None
         turn_operation = None
@@ -359,6 +377,7 @@ class AgentNotificationMixin:
                 task_deadline=task_deadline,
                 inbox_delivery=receipt,
                 delivery_scope=delivery_scope,
+                occurrence_turn_id=occurrence_turn_id,
             )
             try:
                 try:
@@ -366,7 +385,7 @@ class AgentNotificationMixin:
                         # turn spans follow the loop's own turn events, so the
                         # inference span the loop opens next is their child
                         if event.type is StreamEventType.TURN_START:
-                            if event.row_seq is not None:
+                            if occurrence_turn_id is None and event.row_seq is not None:
                                 turn_id = event.data["turn_id"]
                             close_turn("redispatched")  # a redispatch starts a turn without TURN_END
                             turn_span = telemetry.turn_span(
@@ -389,6 +408,7 @@ class AgentNotificationMixin:
                         elif event.type is StreamEventType.AGENT_END:
                             event = await self._complete_inbox_delivery(
                                 event, turn_id, outcome, receipt, defer_turn_end=inbox_delivery is not None,
+                                mesh=mesh is not None,
                             )
                         yield event
                 finally:
@@ -401,6 +421,7 @@ class AgentNotificationMixin:
                     self.store.retire_terminal_approval_executions()
                     self._viewed_delivery_binding = None
                     self._turn_active = False
+                    self._mesh_occurrence_id = None
                     if mesh is not None:
                         terminal = outcome if outcome in {"failed", "cancelled"} else "completed"
                         mesh.changed(terminal)
@@ -427,7 +448,7 @@ class AgentNotificationMixin:
 
     async def _complete_inbox_delivery(
         self, event: StreamEvent, turn_id: str | None, outcome: str,
-        receipt: set[str], *, defer_turn_end: bool,
+        receipt: set[str], *, defer_turn_end: bool, mesh: bool,
     ) -> StreamEvent:
         completed = outcome == "finished" and not self._abort_admitted and not (
             self.child_turn_control and self.child_turn_control.exhausted
@@ -437,7 +458,8 @@ class AgentNotificationMixin:
             return replace(event, inbox_message_ids=message_ids) if message_ids else event
         if message_ids or getattr(self, "mesh_status_owner", None) is not None:
             reason = "completed" if completed else "user_stop" if self._abort_admitted else "error"
-            await self.store.append_turn_end_async(turn_id or uuid.uuid4().hex, reason, inbox_message_ids=message_ids)
+            await self.store.append_turn_end_async(turn_id or uuid.uuid4().hex, reason, inbox_message_ids=message_ids,
+                                                 mesh=mesh)
         return event
 
     @contextmanager
@@ -535,6 +557,7 @@ class AgentNotificationMixin:
         host_instruction: str = "",
         task_deadline: float | None = None,
         inbox_delivery: set[str] | None = None,
+        occurrence_turn_id: str | None = None,
     ) -> AsyncIterator[StreamEvent]:
         if (
             not self._notification_turn_scheduled
@@ -549,6 +572,7 @@ class AgentNotificationMixin:
             abort_signal=abort_signal,
             notification_turn=True,
             inbox_delivery=inbox_delivery,
+            occurrence_turn_id=occurrence_turn_id,
             host_environment=host_environment,
             host_instruction=host_instruction,
             task_deadline=task_deadline,

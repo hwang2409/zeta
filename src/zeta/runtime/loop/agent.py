@@ -784,6 +784,7 @@ class AgentLoop(
         host_instruction: str = "",
         allow_assistant_reset: bool = True,
         task_deadline: float | None = None,
+        occurrence_turn_id: str | None = None,
     ) -> AsyncIterator[StreamEvent]:
         await self.prepare_session_tree_budget()
         self._reset_turn_annotations()
@@ -905,7 +906,8 @@ class AgentLoop(
                     data={
                         "turn": turn_number,
                         "cause": cause or None,
-                        **({"turn_id": wake_start.id} if wake_start is not None else {}),
+                        **({"turn_id": occurrence_turn_id or wake_start.id}
+                           if occurrence_turn_id is not None or wake_start is not None else {}),
                     },
                     row_seq=wake_start.seq if turn_number == 1 and wake_start is not None else None,
                 )

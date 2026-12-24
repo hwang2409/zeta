@@ -27,9 +27,12 @@ def adopt_agent_children(
     """Move unfinished descendants into the surviving parent session."""
 
     for marker_key, marker in child_store.agent_children().items():
-        tool_call, registration_values = _agent_child_registration_values(marker)
-        parent_store.register_agent_child(tool_call, **registration_values)
+        if "wake_origin" in marker:
+            child_store.transfer_agent_child(parent_store, marker_key)
+        else:
+            tool_call, registration_values = _agent_child_registration_values(marker)
+            parent_store.register_agent_child(tool_call, **registration_values)
+            child_store.finish_agent_child(marker_key)
         child_instance_id = marker.get("child_instance_id")
         if background_owner is not None and type(child_instance_id) is str:
             background_owner.adopt(child_instance_id, parent_store, parent_instance_id)
-        child_store.finish_agent_child(marker_key)

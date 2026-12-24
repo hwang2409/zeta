@@ -10,7 +10,13 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Protocol
 
-from ..storage_format import RELAY_EFFECT_EPOCH, offline_home, verify
+from ..storage_format import (
+    RELAY_EFFECT_EPOCH,
+    StorageFeature,
+    feature_enabled,
+    offline_home,
+    verify,
+)
 from . import store as s
 from . import wire as w
 
@@ -166,7 +172,7 @@ def _lookup(state: dict, issuer: str, operation: str) -> dict | None:
 
 
 def _claim(state: dict, envelope: dict, binding: dict, now: datetime,
-           decision: tuple[str, str], *, effect: dict | None = None) -> dict:
+           decision: tuple[str, str], *, effect: dict | None = None, track_tap=False) -> dict:
     w.require(len(state["replay"]) < s.CAPACITY["replay"], "authority_capacity")
     stamp = w.ts(now)
     result, reason = decision
@@ -179,6 +185,8 @@ def _claim(state: dict, envelope: dict, binding: dict, now: datetime,
         "assignment_day": w.day(now.date().isoformat()) if binding["capability"] in w.ASSIGNMENTS else None,
         "effect": effect,
     }
+    if track_tap and result == "tap_required" and w.timestamp(envelope["expires_at"]) > now:
+        row["tap_expires_at"] = envelope["expires_at"]
     key = s.operation_key(row)
     row["receipt_id"] = key
     state["receipts"].append({
@@ -224,6 +232,34 @@ class StatusPermit:
     policy_revision: int
     policy_hash: str
     assignments: int
+    tap_operation_ids: tuple[str, ...]
+
+
+def _current_taps(state, policy, device, project, session, now):
+    if session is None:
+        return ()
+    targets = {w.object_digest("target", {"device_id": device, "project_id": project,
+                                         "session_id": target_session, "attention_id": None})
+               for target_session in (None, session)}
+    revoked = s.revocation_map(state["policy_head"]["revocations"])
+    issuers = {row["tbs"]["subject_key_id"] for row in state["certificates"]
+               if row["status"] == "active" and not s.matched_revocations(row, revoked)
+               and (row["tbs"]["not_after"] is None or w.timestamp(row["tbs"]["not_after"]) > now)}
+    resolved = {}
+    for row in state["replay"]:
+        if row["state"] == "accepted" and row["target_digest"] in targets:
+            key = (row["target_digest"], row["capability"], row["payload_digest"])
+            resolved[key] = max(resolved.get(key, ""), row["accepted_at"])
+    result = set()
+    for row in state["replay"]:
+        expiry = row.get("tap_expires_at")
+        key = (row["target_digest"], row["capability"], row["payload_digest"])
+        if (expiry is not None and row["target_digest"] in targets and row["issuer_key_id"] in issuers
+                and row["policy_revision"] == policy["revision"] and row["policy_id"] == policy["policy_id"]
+                and w.timestamp(expiry) > now and resolved.get(key, "") < row["claimed_at"]):
+            result.add(row["operation_id"])
+            w.require(len(result) <= 32, "wake_source_capacity")
+    return tuple(sorted(result))
 
 
 class AuthorityPolicy:
@@ -289,7 +325,7 @@ class AuthorityPolicy:
         w.require(auth is not None and self._authorization is auth and auth._store.fd >= 0, "offline_required")
         return auth._store
 
-    def status_permit(self, key_id, device_id, project_id, now, *, certificate_id, epoch) -> StatusPermit:
+    def status_permit(self, key_id, device_id, project_id, now, *, certificate_id, epoch, session_id=None) -> StatusPermit:
         """Snapshot an exact standing device permit inside the caller's status fence."""
         from ..mesh_status.store import held
 
@@ -323,7 +359,8 @@ class AuthorityPolicy:
             assignments = sum(row["state"] != "denied" and row["assignment_day"] == now.date().isoformat()
                               for row in state["replay"])
             return StatusPermit(s.security_head(state), operator["key_id"], tbs["subject_public_key"], cb, pb,
-                                policy["policy_id"], policy["revision"], state["policy_head"]["policy_digest"], assignments)
+                                policy["policy_id"], policy["revision"], state["policy_head"]["policy_digest"], assignments,
+                                _current_taps(state, policy, device_id, project_id, session_id, now))
 
     def _now(self) -> datetime:
         value = self._clock()
@@ -783,7 +820,7 @@ class AuthorityPolicy:
                     decision = "deny", "policy_denied"
                 reservation = ({"kind": "admission", "id": s.operation_key(env)}
                                if decision[0] == "permit" and effect is None else None)
-                row = _claim(state, env, binding, now, decision, effect=reservation)
+                row = _claim(state, env, binding, now, decision, effect=reservation, track_tap=feature_enabled(store.epoch, StorageFeature.MESH_STATUS))
                 if effect is None or decision[0] != "permit":
                     store.commit(state, w.ts(now))
                     return _result(state, row)
