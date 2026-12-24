@@ -159,10 +159,13 @@ except (OSError, ValueError):
                     if transport == "inherited":
                         right.close()
                     else:
-                        left = stack.enter_context(accept())
+                        def alive():
+                            assert child.poll() is None, "rendezvous child exited before connecting"
+
+                        left = stack.enter_context(accept(alive))
                         assert not path.exists()
                         with pytest.raises(OSError, match="already used"):
-                            accept()
+                            accept(alive)
                     process = identity(child.pid)
                     assert process is not None
                     commits = []
