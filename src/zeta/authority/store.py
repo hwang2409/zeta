@@ -220,6 +220,23 @@ class AuthorityState(dict):
         self.index = ReplayIndex(self["replay"])
 
 
+def read_mesh_json(directory: int, name: str, limit: int) -> dict | None:
+    """Read a bounded canonical owner file through the caller's pinned directory."""
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=directory)
+    except FileNotFoundError:
+        return None
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        _qualify(info, directory=False)
+        w.require(info.st_size <= limit, "invalid_store")
+        data = stream.read(limit + 1)
+    w.require(len(data) <= limit, "invalid_store")
+    value = w.decode(data)
+    w.require(w.canonical(value) == data, "invalid_store")
+    return value
+
+
 class Transaction:
     def __init__(self, fd: int, epoch: int):
         self.fd = fd
@@ -246,18 +263,9 @@ class Transaction:
     def read_json(self, name: str, limit: int) -> dict | None:
         try:
             with self._mesh(False) as dfd:
-                fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=dfd)
-                with os.fdopen(fd, "rb") as stream:
-                    info = os.fstat(stream.fileno())
-                    _qualify(info, directory=False)
-                    w.require(info.st_size <= limit, "invalid_store")
-                    data = stream.read(limit + 1)
+                return read_mesh_json(dfd, name, limit)
         except FileNotFoundError:
             return None
-        w.require(len(data) <= limit, "invalid_store")
-        value = w.decode(data)
-        w.require(w.canonical(value) == data, "invalid_store")
-        return value
 
     def stage_present(self) -> bool:
         from .upgrade import STAGE

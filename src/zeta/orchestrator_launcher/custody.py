@@ -101,7 +101,7 @@ class ControlOwner:
                 fcntl.flock(fd, fcntl.LOCK_EX)
                 wire.require(os.path.samestat(os.fstat(fd), os.stat(LOCK, dir_fd=directory, follow_symlinks=False)),
                              "effect_unreadable")
-                data = self._transaction.read_json(FILE, MAX_BYTES)
+                data = store.read_mesh_json(directory, FILE, MAX_BYTES)
                 if data is None:
                     data = {"version": 1, "rows": {}}
                 wire.exact(data, "version rows")

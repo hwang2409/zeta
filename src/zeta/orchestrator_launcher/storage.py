@@ -7,7 +7,7 @@ import os
 from contextlib import contextmanager
 
 from ..authority import wire
-from ..authority.store import Transaction, _qualify
+from ..authority.store import Transaction, _qualify, read_mesh_json
 from ..core.session_files import atomic_publish_file
 from ..storage_format import StorageFeature, feature_enabled, open_writer
 
@@ -51,9 +51,9 @@ def locked(home, device, *, create=False):
                 fcntl.flock(fd, fcntl.LOCK_EX if create else fcntl.LOCK_SH)
                 wire.require(os.path.samestat(os.fstat(fd), os.stat(LOCK, dir_fd=directory, follow_symlinks=False)),
                              "state_unavailable")
-                active = _aggregate(transaction.read_json(ACTIVE, ACTIVE_BYTES), device,
+                active = _aggregate(read_mesh_json(directory, ACTIVE, ACTIVE_BYTES), device,
                                     records=MAX_RECORDS, controls=MAX_CONTROLS, latest_status=MAX_RECORDS)
-                tombstones = _aggregate(transaction.read_json(TOMBSTONES, TOMBSTONE_BYTES), device, entries=MAX_TOMBSTONES)
+                tombstones = _aggregate(read_mesh_json(directory, TOMBSTONES, TOMBSTONE_BYTES), device, entries=MAX_TOMBSTONES)
                 yield directory, active, tombstones
             finally:
                 os.close(fd)
