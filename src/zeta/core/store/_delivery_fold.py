@@ -439,20 +439,22 @@ class DeliveryFold:
                 notification_transition,
                 retry_state_only,
                 validate_notifications,
+                validate_retry_state_metadata,
             )
 
             records = identity["wake_retry"]
-            validate_notifications(records)
             state_only = retry_state_only(message.metadata)
             if state_only:
-                from ...storage_format import StorageFormatError, reject_unknown_keys
+                from ...storage_format import StorageFormatError
 
                 try:
-                    reject_unknown_keys(message.metadata, "wake_retry_message_metadata")
+                    validate_retry_state_metadata(message.metadata)
                 except StorageFormatError as exc:
                     raise ConversationIntegrityError("invalid wake retry record") from exc
-                if message.role != MessageRole.SYSTEM or message.content or message.tool_result is not None or not records:
+                if message.role != MessageRole.SYSTEM or message.content or message.tool_result is not None:
                     raise ConversationIntegrityError("invalid wake retry record")
+            else:
+                validate_notifications(records)
             ids = set(staged_notification_ids(message.metadata))
             for record in records:
                 key = record["notification_id"]

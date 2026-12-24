@@ -99,6 +99,16 @@ def retry_state_only(metadata):
     return type(identity) is dict and len(identity) == 1 and "wake_retry" in identity
 
 
+def validate_retry_state_metadata(metadata):
+    from ..storage_format import reject_unknown_keys
+
+    reject_unknown_keys(metadata, "wake_retry_message_metadata")
+    w.require(retry_state_only(metadata), "invalid_wake_retry_record")
+    records = metadata["zeta.step_delivery"]["wake_retry"]
+    validate_notifications(records)
+    w.require(bool(records), "invalid_wake_retry_record")
+
+
 def settlement(turn_id, kind, identity, outcome):
     row = {"op": "settle", "turn_id": turn_id, "kind": kind, "id": identity, "outcome": outcome}
     validate(row)

@@ -654,10 +654,19 @@ def test_strict_production_validators_are_bound_to_registry(
     from tests.test_mesh_status import sample
     from zeta.authority import wire
     from zeta.mesh_status import schema as status_schema
+    from zeta.mesh_status.occurrence import validate_retry_state_metadata
     from zeta.mesh_status.receiver import decode_receivers
     from zeta.mesh_status.store import empty_receivers
 
     cases = [
+        ShapeCase(
+            "wake_retry_message_metadata",
+            validate_retry_state_metadata,
+            {"zeta.step_delivery": {"wake_retry": [{
+                "origin_turn_id": "a" * 32, "notification_id": "b" * 32, "retry_state": "reserved",
+            }]}},
+            frozenset({"zeta.step_delivery"}),
+        ),
         ShapeCase("zeta.mesh_status.v1", status_schema.decode, sample(), frozenset({"tbs", "signature"})),
         ShapeCase("zeta.mesh_status_receivers.v1", lambda x: decode_receivers(wire.canonical(x)), empty_receivers(),
              frozenset({"version", "state", "rebuild_started_at", "authority_digest", "heads"})),
