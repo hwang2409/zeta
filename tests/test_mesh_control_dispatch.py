@@ -637,8 +637,7 @@ def _assert_resident_handoff(tmp_path, trust, manager, command, node, inbox, rel
     prepared = replace(prepared, project_id=node.project_id, settings=replace(
         prepared.settings, provider=selection.profile.provider, model=selection.model, cwd=str(tmp_path),
     ))
-    ready = asyncio.run(provision_resident(reservation, config, command.request, trust.policy, manager, prepared))
-    reservation.advance(ready.revision, State.STARTING, max_active=config.max_active_launches)
+    asyncio.run(provision_resident(reservation, config, command.request, trust.policy, manager, prepared))
     proof = start_resident(reservation, config)
     try:
         deadline = monotonic() + 10

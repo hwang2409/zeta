@@ -43,12 +43,19 @@ def start_resident(reservation: SpawnReservation, config: NodeConfig) -> Process
             # A concurrent start or lifecycle control can win before we got the lease.
             current = reservation.snapshot()
             life = current["lifecycle"]
-            wire.require(life["state"] == State.STARTING and current["process"] is None, "effect_conflict")
-            ticket = StartTicket(reservation.operation_digest, life["generation"])
+            wire.require(life["state"] in {State.SESSION_READY, State.STARTING}
+                         and current["process"] is None, "effect_conflict")
             metadata = read_session_metadata_locked(sessions, session)
             wire.require(metadata.parent_session_id is None and metadata.project_id == project
                          and metadata.relay_address == row["relay_address"]
                          and not metadata.relay_assignment_senders, "session_conflict")
+            if life["state"] == State.SESSION_READY:
+                starting = reservation.advance(life["revision"], State.STARTING,
+                                               max_active=config.max_active_launches)
+                generation = starting.generation
+            else:
+                generation = life["generation"]
+            ticket = StartTicket(reservation.operation_digest, generation)
             return _start(reservation, executable, Path(metadata.cwd), session, project, ticket, lease)
         finally:
             lease.close()
