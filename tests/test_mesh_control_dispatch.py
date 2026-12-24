@@ -264,7 +264,7 @@ def test_remaining_control_actions_screen_every_free_form_field(action, path):
     "commit", "wrong_target", "duplicate", "expired", "missing", "second_receipt", "two_pending",
     "retained_body", "wrong_digest", "unknown_field", "noncanonical", "wrong_home",
     "interrupted_before_commit", "interrupted_after_commit", "expired_competing", "expired_retry_mismatch",
-    "expired_wrong_identity", "expired_two_pending", "launcher_cas",
+    "expired_wrong_identity", "expired_two_pending", "launcher_cas", "resident_handoff",
 ))
 def test_initial_work_terminal_custody_requires_the_unique_exact_payload(tmp_path, monkeypatch, case):
     from dataclasses import replace
@@ -285,6 +285,15 @@ def test_initial_work_terminal_custody_requires_the_unique_exact_payload(tmp_pat
 
     home = tmp_path / ".zeta"
     trust = make_trust(home, epoch=30)
+    if case == "resident_handoff":
+        from datetime import UTC, datetime
+
+        from tests import test_authority_policy, test_mesh_authority_upgrade
+
+        # test-contract: generate policy and certificate fixture dates at subprocess wall time.
+        trust.clock.now = datetime.now(UTC)
+        monkeypatch.setattr(test_authority_policy, "NOW", trust.clock.now)
+        monkeypatch.setattr(test_mesh_authority_upgrade, "NOW", trust.clock.now)
     _, registry, project, _ = _projects(tmp_path)
     registry._storage_lease.close()
     bootstrap_signed(trust, device="receiver", project=project.project_id)
@@ -334,6 +343,10 @@ def test_initial_work_terminal_custody_requires_the_unique_exact_payload(tmp_pat
         before = path.read_bytes()
         options = {"operation_digest": identity.operation_digest, "request_digest": identity.request_digest,
                    "session_id": session, "inbox": inbox}
+
+        if case == "resident_handoff":
+            _assert_resident_handoff(tmp_path, trust, manager, command, target, inbox, row, before, decision)
+            return
 
         if case == "wrong_home":
             # Reject a different home before attempting any inbox lookup.
@@ -566,3 +579,99 @@ def test_initial_work_terminal_custody_requires_the_unique_exact_payload(tmp_pat
         if manager.project_registry is not None:
             manager.project_registry._storage_lease.close()
         registry._storage_lease.close()
+
+
+def _assert_resident_handoff(tmp_path, trust, manager, command, node, inbox, relay_row, custody_bytes, admission):
+    import asyncio
+    import json
+    import signal
+    import sys
+    from dataclasses import replace
+    from datetime import timedelta
+    from pathlib import Path
+    from time import monotonic, sleep
+
+    from tests.test_authority_session import prepare
+    from tests.test_orchestrator_launcher import CONFIG, PROJECT as CONFIG_PROJECT
+    from zeta.core.session_tree_budget import SessionTreeBudget
+    from zeta.orchestrator_launcher import budget
+    from zeta.orchestrator_launcher.adapter import live_birth
+    from zeta.orchestrator_launcher.headless import start_resident
+    from zeta.orchestrator_launcher.policy import Headless, parse_node_config
+    from zeta.orchestrator_launcher.reservation import SpawnReservation
+    from zeta.orchestrator_launcher.state import State
+    from zeta.relay.authority import _payload, receive
+    from zeta.resident.health import ResidentHealthNotFoundError, read_resident_health
+
+    config = parse_node_config(CONFIG.replace(b'device_id = "dev"', b'device_id = "receiver"')
+                               .replace(b'launchers.dev', b'launchers.resident').replace(b'planner', b'general')
+                               .replace(CONFIG_PROJECT.encode(), node.project_id.encode())
+                               .replace(b'"codex"', b'"claude"').replace(b'"codec"', b'"claude-sonnet-4-6"'),
+                               device_id="receiver")
+    config = replace(config, launchers={"resident": replace(config.launchers["resident"],
+                     adapter=Headless(Path(sys.executable).with_name("zeta")))})
+    join = custody.ReceiptJoin(**wire.decode(custody_bytes)["rows"][admission.receipt_id]["join"])
+    reservation = SpawnReservation.reserve(trust.home, config, command.request, join, slug="receiver",
+                                           node_session=node.session_id)
+    reserved = reservation.snapshot()
+    session = reserved["session_id"]
+    address = reserved["relay_address"]
+    selection = config.select(command.request)
+    prepared = prepare(trust.home)
+    prepared = replace(prepared, project_id=node.project_id, settings=replace(
+        prepared.settings, provider=selection.profile.provider, model=selection.model, cwd=str(tmp_path),
+    ))
+    with trust.policy._transaction() as transaction:
+        prepared, budget_config = budget.resolve(manager, transaction.read(), node, selection, prepared,
+                                                 now=trust.clock.now)
+        opened = manager.create(provider=prepared.settings.provider, model=prepared.settings.model, cwd=tmp_path,
+                                project_id=node.project_id, _session_id=session)
+        try:
+            manager.set_relay_address(opened.metadata, address)
+            assert opened.metadata.relay_assignment_senders == ()
+            budget.publish(manager, opened, budget_config)
+        finally:
+            opened.store.close()
+    ready = reservation.advance(1, State.SESSION_READY)
+    reservation.advance(ready.revision, State.STARTING, max_active=config.max_active_launches)
+    proof = start_resident(reservation, config)
+    try:
+        deadline = monotonic() + 10
+        while monotonic() < deadline:
+            if live_birth(proof.pid) != proof.birth_token:
+                pytest.fail("launcher-created resident exited before opening its lease")
+            try:
+                health = read_resident_health(trust.home, session)
+                if health.process["state"] in {"ready", "degraded"}:
+                    break
+            except ResidentHealthNotFoundError:
+                pass
+            sleep(0.05)
+        else:
+            pytest.fail("launcher-created resident did not open its lease")
+        assert health.process["pid"] == proof.pid
+        mid = "5" * 32
+        work = dict(relay_row, id=mid, to=address, to_session_id=session, title="relay work", body="check status",
+                    created_at=wire.ts(trust.clock.now), expires_at=wire.ts(trust.clock.now + timedelta(minutes=1)))
+        target = replace(node, session_id=session)
+        payload = _payload(work, mid)
+        envelope = trust.envelope("work.request", payload, operation="relay:" + mid, target=asdict(target),
+                                  one_shot=False, certificate_id=trust.session_certificate)
+        assert receive(inbox, work, json.dumps(envelope), address=address, device=node.device_id,
+                       project=node.project_id, session=session, expired=False)
+        found = inbox.message(node.project_id, mid)
+        assert found is not None
+        status, record = found
+        assert inbox.decorate(record)["authority"] == "trusted_assignment", status
+        ledger = SessionTreeBudget(trust.home, session, proof.execution_epoch)
+        deadline = monotonic() + 10
+        while monotonic() < deadline:
+            reconciliation = asyncio.run(ledger.resident_reconciliation())
+            if any(item.assignment_id == mid for item in reconciliation):
+                break
+            sleep(0.05)
+        else:
+            pytest.fail("launcher-created resident did not reserve verified work")
+    finally:
+        if live_birth(proof.pid) == proof.birth_token:
+            os.kill(proof.pid, signal.SIGTERM)

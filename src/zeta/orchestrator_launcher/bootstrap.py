@@ -139,6 +139,24 @@ class ReservedHandoff:
 
 
 @contextmanager
+def inherited_handoff(locator: str):
+    """Decode a local locator; the receiving side still proves the socket and lease."""
+    fields = locator.split(":")
+    wire.require(len(fields) == 4, "invalid_delivery")
+    fd, device, digest, generation = fields
+    wire.pattern(fd, r"[1-9][0-9]{0,8}")
+    wire.pattern(generation, r"[1-9][0-9]{0,18}")
+    wire.require(3 <= int(fd) and int(generation) < 2**63, "invalid_delivery")
+    wire.device(device)
+    wire.pattern(digest, r"[0-9a-f]{64}")
+    with socket.socket(fileno=int(fd)) as connection:
+        os.set_inheritable(connection.fileno(), False)
+        wire.require(connection.family == socket.AF_UNIX and connection.type == socket.SOCK_STREAM,
+                     "invalid_delivery")
+        yield ReservedHandoff(connection, device, digest, int(generation), os.getppid())
+
+
+@contextmanager
 def adopt(connection: socket.socket, *, sessions: Path, session_id: str, surface: OwnerSurface,
           generation: int, expected_parent: int, prove: Callable[[str], None]):
     """Adopt one OS-transferred file description, then run the normal session opener."""
