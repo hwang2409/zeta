@@ -13,7 +13,7 @@ from ..project_inbox_provenance import inbox_payload
 from . import storage
 from .adapter import ProcessProof, StartTicket, TmuxProcessProof, live_birth
 from .custody import ControlOwner, validate_dispatch
-from .initial_work import derive, initial_work_id
+from .initial_work import derive, find_unique, initial_work_id, validate_committed
 from .policy import NodeConfig, Tmux
 from .request import Control, Spawn, launcher_id
 from .state import (
@@ -333,6 +333,49 @@ class SpawnReservation:
             row["lifecycle"] = asdict(updated)
             self._save(publish, active, row)
             return updated
+
+    def prove_publication(self, transaction, *, inbox):
+        """Rejoin a committed publication without creating or repairing any row."""
+        store.require_lock()
+        wire.require(inbox.observed_epoch == transaction.epoch and os.path.samestat(
+            os.fstat(inbox.registry._storage_lease.directory_fd), os.fstat(transaction.fd),
+        ), "target_mismatch")
+        with storage.locked(self.home, self.device, expected_home_fd=transaction.fd) as (_, active, retired):
+            row = active["records"].get(self.operation_digest)
+            wire.require(row is not None, "effect_missing")
+            life = _checked(row, self.operation_digest)
+            wire.require(life.publication == Publication.COMMITTED, "effect_conflict")
+            publication = row["initial_work"]
+            mid, project, session = publication["id"], row["project_id"], row["session_id"]
+            for key, other in active["records"].items():
+                if key != self.operation_digest:
+                    _checked(other, key)
+                    wire.require((other["initial_work"] or {}).get("id") != mid
+                                 and other["join"] != row["join"], "effect_ambiguous")
+            for other in retired["entries"].values():
+                wire.require(type(other) is dict and other.get("launcher_operation_digest") != self.operation_digest,
+                             "effect_ambiguous")
+            owner = ControlOwner(transaction)
+            with owner.locked() as (_, controls):
+                control = self._control(transaction, owner, controls, row)
+                witness = control.get("published_committed")
+                wire.require(witness is not None and validate_committed(control) == publication["witness_digest"],
+                             "effect_conflict")
+                wire.require((witness["spawn_operation_digest"], witness["spawn_request_digest"],
+                              witness["initial_work_id"], witness["target_project_id"], witness["target_session_id"],
+                              witness["inbox_payload_digest"]) == (self.operation_digest, row["request_digest"],
+                                                                  mid, project, session, publication["payload_digest"]),
+                             "effect_conflict")
+                with inbox._lock(project, exclusive=False) as project_fd:
+                    with inbox._directory_handles(project_fd, create=False) as dirs:
+                        found = find_unique(inbox, dirs, mid)
+                        wire.require(found is not None, "effect_missing")
+                        _, record = found
+                        wire.require((record["id"], record["to_project"], record["to_session"],
+                                      wire.sha(inbox_payload(record))) == (mid, project, session,
+                                                                        publication["payload_digest"]),
+                                     "effect_digest_mismatch")
+                        return record
 
     def _control(self, transaction, owner, controls, row):
         owner.require_exact_rows(transaction.read(), controls)

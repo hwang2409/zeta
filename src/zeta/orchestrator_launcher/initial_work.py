@@ -82,6 +82,20 @@ def validate_committed(row):
     return wire.sha(b"zeta.orchestrator.initial-work-published.v1\0" + wire.canonical(witness))
 
 
+def find_unique(inbox, dirs, message_id):
+    """Read one current row across all lifecycle directories under the inbox owner."""
+    name = message_id + ".json"
+    found = None
+    for stage in dirs[:3]:
+        try:
+            record = inbox._read_record(stage, name, dirs[3])
+        except FileNotFoundError:
+            continue
+        wire.require(found is None, "effect_ambiguous")
+        found = stage, record
+    return found
+
+
 def derive(row, *, operation_digest: str, request_digest: str, session_id: str, now: datetime):
     """Read the sole pending body and derive the exact, unpublished inbox row."""
     wire.require(row["custody"] == "dispatch_pending" and row["action"] == "spawn", "effect_conflict")

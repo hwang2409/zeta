@@ -522,6 +522,15 @@ def test_initial_work_terminal_custody_requires_the_unique_exact_payload(tmp_pat
                 committed = reopened.commit_publication(transaction, revision, inbox=inbox, now=trust.clock.now)
             assert committed.publication == "published_committed"
             digest = reopened.snapshot()["initial_work"]["witness_digest"]
+            with trust.policy._transaction() as transaction:
+                joined = reopened.prove_publication(transaction, inbox=inbox)
+            assert joined == stored[1]
+            with inbox._held_directories(project.project_id) as dirs:
+                inbox._publish_record(dirs[2], message_id + ".json", joined)
+            with trust.policy._transaction() as transaction, pytest.raises(AuthorityRefusal, match="effect_ambiguous"):
+                reopened.prove_publication(transaction, inbox=inbox)
+            with inbox._held_directories(project.project_id) as dirs:
+                os.unlink(message_id + ".json", dir_fd=dirs[2])
         else:
             with trust.policy._transaction() as transaction:
                 digest = custody.ControlOwner(transaction).commit_initial_work(

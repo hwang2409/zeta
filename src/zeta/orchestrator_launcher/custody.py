@@ -16,6 +16,7 @@ from ..storage_format import ACCEPTED_KEY_SETS, StorageFeature, feature_enabled
 from .dispatch_request import body_digest, capability_for, decode_control
 from .initial_work import (
     derive,
+    find_unique,
     terminal_identity,
     terminalize,
     validate_committed,
@@ -310,21 +311,15 @@ class ControlOwner:
                 }, "effect_conflict")
             self._require_sole_spawn(rows, receipt_id, operation_digest)
             with inbox._held_directories(project) as dirs:
-                found = []
-                name = message_id + ".json"
-                for stage in dirs[:3]:
-                    try:
-                        found.append((stage, inbox._read_record(stage, name, dirs[3])))
-                    except FileNotFoundError:
-                        pass
-                if not found and committed is None and expected_publication is not None:
+                found = find_unique(inbox, dirs, message_id)
+                if found is None and committed is None and expected_publication is not None:
                     # Only a durable launcher publication CAS can authorize the
                     # first write. A terminal witness can never republish a row.
                     record = dict(expected, schema_version=1, created_at=entry["accepted_at"])
                     inbox._publish_outgoing(dirs, message_id, record["body"], record)
-                    found.append((dirs[0], inbox._read_record(dirs[0], name, dirs[3])))
-                wire.require(len(found) == 1, "effect_missing" if not found else "effect_ambiguous")
-                stage, record = found[0]
+                    found = find_unique(inbox, dirs, message_id)
+                wire.require(found is not None, "effect_missing")
+                stage, record = found
                 wire.require(stage == dirs[0], "effect_conflict")
                 if committed is not None:
                     wire.require((record["id"], record["to_project"], record["to_session"],
