@@ -139,6 +139,12 @@ class ControlOwner:
                         wire.require(key not in publications, "effect_ambiguous")
                         publications.add(key)
                 wire.require(sum(row["custody"] == "dispatch_pending" for row in rows.values()) <= MAX_PENDING)
+                try:
+                    current = os.stat(LOCK, dir_fd=directory, follow_symlinks=False)
+                except FileNotFoundError:
+                    raise wire.AuthorityRefusal("effect_unreadable") from None
+                wire.require(os.path.samestat(os.fstat(fd), current), "effect_unreadable")
+                store._qualify(current, directory=False)
                 yield directory, rows
             finally:
                 os.close(fd)

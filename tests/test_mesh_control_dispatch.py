@@ -157,6 +157,28 @@ def test_launcher_read_refuses_replacement_during_snapshot(tmp_path, monkeypatch
         pytest.fail("launcher accepted a replaced owner snapshot")
 
 
+def test_control_snapshot_refuses_replaced_lock(tmp_path, monkeypatch):
+    advance(tmp_path, expected_epoch=0, target_epoch=30)
+    read = store.read_mesh_json
+    with store.locked(tmp_path, 30) as transaction:
+        owner = custody.ControlOwner(transaction)
+        with owner.locked(create=True):
+            pass
+        lock = tmp_path / "mesh" / custody.LOCK
+
+        def replace_lock(*args):
+            result = read(*args)
+            replacement = lock.with_suffix(".replacement")
+            replacement.touch(mode=0o600)
+            replacement.replace(lock)
+            return result
+
+        # test-contract: seam replace the held lock name during an owner snapshot.
+        monkeypatch.setattr(store, "read_mesh_json", replace_lock)
+        with pytest.raises(AuthorityRefusal, match="^effect_unreadable$"), owner.locked():
+            pytest.fail("control custody accepted a replaced owner lock")
+
+
 def test_manual_relay_address_has_one_durable_session_owner(tmp_path):
     from contextlib import ExitStack
 
