@@ -1,0 +1,603 @@
+"""Root-only execution belongs to a registered, durable domain operation.
+
+The production registry is empty. Tool approval, storage advance, and ordinary
+signed envelopes cannot obtain an owner or execute through this module.
+"""
+
+from __future__ import annotations
+
+import copy
+import secrets
+import threading
+from collections.abc import Callable, Mapping
+from contextlib import AbstractContextManager, contextmanager
+from dataclasses import dataclass
+from datetime import timedelta
+from hmac import compare_digest
+from types import MappingProxyType
+from typing import Protocol
+
+from . import root_authorization as proof
+from . import wire as w
+
+WINDOW = timedelta(minutes=5)
+LIMIT = 256
+_BOUND = "operation_id target_digest payload_digest effect_kind effect_id confirmation_facts"
+_BINDING = _BOUND + " effect_digest capability"
+_TBS = ("version challenge_id challenge_nonce created_at expires_at root_key_id authority_security_digest "
+        "policy_id policy_revision " + _BINDING)
+_ROW = ("version challenge_id challenge_revision challenge_tbs handoff_secret_digest root_proof_digest "
+        "verification_kind authenticator_counter state receipt_id authorized_at consumed_at canceled_at "
+        "invalidated_at effect_result_digest")
+_TERMINAL = {"complete", "canceled", "canceled_after_authorization", "expired", "security_invalidated"}
+_CONSUMED = {"consumed", "complete"}
+_AUTHORIZED = _CONSUMED | {"authorized", "canceled_after_authorization"}
+_PERMISSIONS = {"accessibility", "automation", "camera", "full_disk_access", "location", "microphone",
+                "notifications", "screen_recording"}
+
+
+def digest_effect(binding: dict) -> str:
+    return w.sha(b"zeta.mesh.root-effect.v1\0" + w.canonical({name: binding[name] for name in _BOUND.split()}))
+
+
+def _commit(value):
+    return w.pattern(value, r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
+
+
+def _credential(value):
+    kind = w.enum(value.get("kind") if type(value) is dict else None,
+                  {"provider_oauth", "api_credential", "os_permission", "passkey_enrollment"})
+    if kind in {"provider_oauth", "api_credential"}:
+        key = "account_slot" if kind == "provider_oauth" else "credential_slot"
+        w.exact(value, "kind provider scopes " + key)
+        w.enum(value["provider"], {"anthropic", "codex"})
+        w.oid(value[key])
+        w.sequence(value["scopes"], lambda scope: w.pattern(scope, r"[a-z0-9][a-z0-9._:/-]{0,127}"), 32, minimum=1)
+    elif kind == "os_permission":
+        w.exact(value, "kind target_device_id bundle_id permissions")
+        w.device(value["target_device_id"])
+        bundle = w.pattern(value["bundle_id"], r"[A-Za-z0-9.-]{3,255}")
+        segments = bundle.split(".")
+        w.require(len(segments) >= 2)
+        for segment in segments:
+            w.pattern(segment, r"[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?")
+        w.sequence(value["permissions"], lambda item: w.enum(item, _PERMISSIONS), 8, minimum=1)
+    else:
+        w.exact(value, "kind target_device_id rp_id purpose")
+        w.device(value["target_device_id"])
+        proof.rp_id(value["rp_id"])
+        w.enum(value["purpose"], {"account_login", "device_join", "operator_root"})
+
+
+def confirmation_facts(cap: str, value: dict) -> None:
+    w.require(type(value) is dict and cap in w.ROOT_ONLY and value.get("kind") == cap)
+    if cap == "deploy.production":
+        w.exact(value, "kind environment revision rollback")
+        w.oid(value["environment"])
+        w.oid(value["revision"])
+        rollback = w.exact(value["rollback"], "mode revision")
+        if w.enum(rollback["mode"], {"revision", "unavailable"}) == "revision":
+            w.oid(rollback["revision"])
+        else:
+            w.require(rollback["revision"] is None)
+    elif cap == "storage.advance":
+        w.exact(value, "kind homes from_epoch to_epoch")
+        w.require(w.integer(value["to_epoch"], 1) > w.integer(value["from_epoch"]))
+
+        def home(row):
+            w.exact(row, "device_id home_id")
+            return w.device(row["device_id"]), w.oid(row["home_id"])
+
+        w.sequence(value["homes"], home, 32, minimum=1, order=home)
+    elif cap == "data.delete":
+        w.exact(value, "kind count resource")
+        resource = w.exact(value["resource"], "kind id")
+        w.oid(resource["kind"])
+        w.oid(resource["id"])
+        w.integer(value["count"], 1)
+    elif cap == "repo.force_push":
+        w.exact(value, "kind repo ref old new")
+        w.oid(value["repo"])
+        ref = w.pattern(value["ref"], r"refs/heads/[A-Za-z0-9_./-]{1,117}")
+        w.require(".." not in ref and all(segment and not segment.startswith(".") and not segment.endswith(".lock")
+                                         for segment in ref.split("/")) and not ref.endswith("."))
+        w.require(_commit(value["old"]) != _commit(value["new"]))
+    elif cap == "spend.raise":
+        w.exact(value, "kind vendor amount")
+        w.oid(value["vendor"])
+        amount = w.exact(value["amount"], "currency minor_units")
+        w.pattern(amount["currency"], r"[A-Z]{3}")
+        w.integer(amount["minor_units"], 1)
+    elif cap == "feature.first_port":
+        w.exact(value, "kind revision")
+        _commit(value["revision"])
+    else:
+        w.exact(value, "kind grant")
+        _credential(value["grant"])
+
+
+def validate_binding(row):
+    capability = w.enum(row["capability"], w.ROOT_ONLY)
+    for key in ("operation_id", "effect_kind", "effect_id"):
+        w.oid(row[key])
+    for key in ("target_digest", "payload_digest"):
+        w.digest(row[key])
+    confirmation_facts(capability, row["confirmation_facts"])
+    w.require(digest_effect(row) == row["effect_digest"], "effect_mismatch")
+
+
+def _challenge_id(value):
+    return w.pattern(value, r"[0-9a-f]{32}")
+
+
+def _receipt_id(tbs):
+    return w.sha(b"zeta.mesh.root-receipt.v1\0" + w.canonical(tbs))
+
+
+def validate_rows(rows, roots) -> None:
+    w.require(type(rows) is list and len(rows) <= LIMIT, "root_authorization_capacity")
+    order, ids, bindings = [], set(), set()
+    for row in rows:
+        w.exact(row, _ROW)
+        w.require(len(w.canonical(row)) <= 16 << 10 and w.integer(row["version"]) == 1)
+        tbs = w.exact(row["challenge_tbs"], _TBS)
+        w.require(len(w.canonical(tbs)) <= 8 << 10 and w.integer(tbs["version"]) == 1)
+        cid = _challenge_id(row["challenge_id"])
+        w.require(cid == tbs["challenge_id"] and cid not in ids)
+        ids.add(cid)
+        w.integer(row["challenge_revision"], 1)
+        w.binary(tbs["challenge_nonce"], 32)
+        validate_binding(tbs)
+        binding = (tbs["capability"], tbs["effect_kind"], tbs["effect_id"], tbs["operation_id"])
+        w.require(binding not in bindings)
+        bindings.add(binding)
+        start, end = w.interval(tbs["created_at"], tbs["expires_at"])
+        w.require(end == start + WINDOW and tbs["root_key_id"] in roots)
+        w.digest(tbs["authority_security_digest"])
+        w.oid(tbs["policy_id"])
+        w.integer(tbs["policy_revision"], 1)
+        order.append((tbs["created_at"], cid))
+        state = w.enum(row["state"], _TERMINAL | _AUTHORIZED | {"preparing", "pending", "effect_mismatch"})
+        authorized = row["authorized_at"] is not None
+        w.require(authorized == (state in _AUTHORIZED or (state in {"expired", "security_invalidated", "effect_mismatch"}
+                                                           and authorized)))
+        if authorized:
+            w.require(start <= w.timestamp(row["authorized_at"]) < end and row["receipt_id"] == _receipt_id(tbs))
+            w.digest(row["root_proof_digest"])
+            kind = w.enum(row["verification_kind"], {"webauthn", "secure_enclave", "memory_test"})
+            if kind == "webauthn":
+                w.require(w.integer(row["authenticator_counter"]) < 2**32)
+            else:
+                w.require(row["authenticator_counter"] is None)
+        else:
+            w.require(row["receipt_id"] is row["root_proof_digest"] is row["verification_kind"]
+                      is row["authenticator_counter"] is None)
+        if row["handoff_secret_digest"] is not None:
+            w.require(state in {"pending", "authorized"})
+            w.digest(row["handoff_secret_digest"])
+        for timestamp, required in (
+            ("consumed_at", state in _CONSUMED),
+            ("canceled_at", state in {"canceled", "canceled_after_authorization"}),
+            ("invalidated_at", state in {"expired", "security_invalidated", "effect_mismatch"}),
+        ):
+            moment = row[timestamp]
+            w.require((moment is not None) == required)
+            if required:
+                w.require(w.timestamp(moment) >= w.timestamp(row["authorized_at"] or tbs["created_at"]))
+        if state == "complete":
+            w.digest(row["effect_result_digest"])
+        else:
+            w.require(row["effect_result_digest"] is None)
+    w.require(order == sorted(order))
+
+
+class LockedReservation(Protocol):
+    """The owner's existing locked durable record, never an effect callback."""
+
+    def read(self) -> dict | None: ...
+    def create(self, reservation: dict) -> None: ...
+    def cas(self, expected_revision: int, **changes) -> None: ...
+
+
+class RootEffectOwner(Protocol):
+    def lock(self, challenge_id: str) -> AbstractContextManager[LockedReservation]: ...
+    def recover(self, challenge_id: str) -> dict: ...
+
+
+@dataclass(frozen=True, slots=True)
+class Registration:
+    kind: str
+    reopen: Callable[[], RootEffectOwner]
+
+
+class RootEffectRegistry:
+    """Closed by trusted code, never extended by requests or configuration."""
+
+    def __init__(self, entries: Mapping[str, Registration]):
+        w.require(all(capability in w.ROOT_ONLY and w.oid(row.kind) for capability, row in entries.items()))
+        self._entries = MappingProxyType(dict(entries))
+
+    def resolve(self, capability: str, effect_kind: str | None = None) -> RootEffectOwner:
+        registration = self._entries.get(capability)
+        w.require(registration is not None and (effect_kind is None or registration.kind == effect_kind),
+                  "root_effect_owner_unavailable")
+        return registration.reopen()
+
+
+PRODUCTION_OWNERS = RootEffectRegistry({})
+
+
+def _handoff(raw):
+    return w.sha(b"zeta.mesh.root-handoff.v1\0" + raw)
+
+
+def _advance(row, state, **changes):
+    row.update(state=state, challenge_revision=row["challenge_revision"] + 1, **changes)
+
+
+def _authority_security(state):
+    from .store import security_head
+
+    return security_head(state).digest
+
+
+def _head(state, tbs):
+    from .store import active_root
+
+    return (tbs["authority_security_digest"] == _authority_security(state)
+            and tbs["root_key_id"] == active_root(state, "operator_root")["key_id"]
+            and state["active_policy"] is not None
+            and (tbs["policy_id"], tbs["policy_revision"]) == (state["active_policy"]["tbs"]["policy_id"],
+                                                               state["policy_head"]["revision"]))
+
+
+def _safe(row, owner_row):
+    tbs = row["challenge_tbs"]
+    target = owner_row["target"]
+    return {**{key: row[key] for key in ("challenge_id", "challenge_revision", "state", "receipt_id")},
+            **{key: tbs[key] for key in ("capability", "confirmation_facts", "expires_at")},
+            "device_id": target["device_id"], "project_id": target["project_id"]}
+
+
+def _binding(tbs, owner_row):
+    w.require(type(owner_row) is dict and owner_row.get("version") == 1, "effect_mismatch")
+    w.require(set((_BINDING + " challenge_id target owner_revision state").split()) <= owner_row.keys(), "effect_mismatch")
+    validate_binding(owner_row)
+    w.require(all(owner_row[key] == tbs[key] for key in ("challenge_id " + _BINDING).split()), "effect_mismatch")
+    w.target(owner_row["target"], tbs["capability"])
+    w.require(w.object_digest("target", owner_row["target"]) == tbs["target_digest"], "effect_mismatch")
+    w.integer(owner_row["owner_revision"], 1)
+
+
+class RootEffectCoordinator:
+    """Blocking authority → owner transactions. Adapters may run only outside locks."""
+
+    def __init__(self, transaction, clock, registry=PRODUCTION_OWNERS):
+        self._transaction = transaction
+        self._clock = clock
+        self._registry = registry
+        self._serial = threading.RLock()
+        self._unavailable = False
+        self._reconciler = None
+
+    def _schedule_repair(self):
+        self._unavailable = True
+        if self._reconciler is None:
+            self._reconciler = threading.Thread(target=self._repair_background, daemon=True,
+                                                name="root-effect-reconcile")
+            self._reconciler.start()
+
+    def _repair_background(self):
+        delay = 0.1
+        while True:
+            threading.Event().wait(delay)
+            with self._serial:
+                try:
+                    self._reconcile()
+                except OSError:
+                    delay = min(delay * 2, 5)
+                    continue
+                except w.AuthorityRefusal:
+                    # A divergent owner is quarantined, not healed by guessing.
+                    self._reconciler = None
+                    return
+                self._unavailable = False
+                self._reconciler = None
+                return
+
+    @contextmanager
+    def _mutate(self):
+        with self._serial:
+            w.require(not self._unavailable, "authority_unavailable")
+            try:
+                self._reconcile()
+                with self._transaction() as tx:
+                    state = tx.read()
+                    w.require(state is not None and state["version"] == 2, "setup_required")
+                    yield tx, state, self._clock()
+            except OSError:
+                self._schedule_repair()
+                raise w.AuthorityRefusal("authority_unavailable") from None
+
+    def _reconcile(self):
+        recover = []
+        with self._transaction() as tx:
+            state = tx.read()
+            if state is None or state["version"] != 2:
+                return
+            stamp = w.ts(now := self._clock())
+            for row in sorted(state["root_authorizations"], key=lambda item: (
+                    item["challenge_tbs"]["effect_kind"], item["challenge_id"])):
+                tbs = row["challenge_tbs"]
+                cid = row["challenge_id"]
+                owner = self._registry.resolve(tbs["capability"], tbs["effect_kind"])
+                with owner.lock(cid) as reservation:
+                    saved = reservation.read()
+                    if saved is None and row["state"] == "preparing":
+                        state["root_authorizations"].remove(row)
+                        tx.commit(state, stamp)
+                        continue
+                    _binding(tbs, saved)
+                    status, owner_status = row["state"], saved["state"]
+                    owner_revision = saved["owner_revision"]
+                    if owner_status in {"authorized", "consuming", "complete", "canceled_after_authorization"}:
+                        w.require(saved.get("receipt_id") == row["receipt_id"] is not None, "effect_mismatch")
+                    if status == "preparing" and owner_status in {"preparing", "awaiting_authorization"}:
+                        if owner_status == "preparing":
+                            reservation.cas(owner_revision, state="awaiting_authorization")
+                        _advance(row, "pending")
+                        tx.commit(state, stamp)
+                    elif status == "authorized" and owner_status == "awaiting_authorization":
+                        w.require(_head(state, tbs), "effect_mismatch")
+                        reservation.cas(owner_revision, state="authorized", receipt_id=row["receipt_id"])
+                    elif status == "authorized" and owner_status == "consuming":
+                        _advance(row, "consumed", consumed_at=saved["consumed_at"], handoff_secret_digest=None)
+                        tx.commit(state, stamp)
+                        recover.append((owner, cid))
+                    elif (status, owner_status) in {("pending", "canceled"),
+                                                    ("authorized", "canceled_after_authorization")}:
+                        _advance(row, owner_status, canceled_at=saved["canceled_at"], handoff_secret_digest=None)
+                        tx.commit(state, stamp)
+                    elif status == "consumed" and owner_status == "consuming":
+                        recover.append((owner, cid))
+                    elif status == "consumed" and owner_status == "complete":
+                        _advance(row, "complete", effect_result_digest=w.digest(saved["result_digest"]))
+                        tx.commit(state, stamp)
+                    else:
+                        w.require((status, owner_status) in {
+                            ("pending", "awaiting_authorization"), ("authorized", "authorized"),
+                            ("complete", "complete"), ("canceled", "canceled"),
+                            ("canceled_after_authorization", "canceled_after_authorization"),
+                            ("expired", "awaiting_authorization"), ("expired", "authorized"),
+                            ("security_invalidated", "awaiting_authorization"), ("security_invalidated", "authorized"),
+                        }, "effect_mismatch")
+                    if row["state"] in {"pending", "authorized"}:
+                        stale = not _head(state, tbs)
+                        if stale or now >= w.timestamp(tbs["expires_at"]):
+                            _advance(row, "security_invalidated" if stale else "expired", invalidated_at=stamp,
+                                     handoff_secret_digest=None)
+                            tx.commit(state, stamp)
+                    elif row["state"] in _TERMINAL and now - w.timestamp(tbs["created_at"]) >= timedelta(days=31):
+                        state["root_authorizations"].remove(row)
+                        tx.commit(state, stamp)
+        for owner, cid in recover:
+            self._finish(owner, cid)
+
+    def reserve(self, capability: str, owner_intent: dict) -> dict:
+        """Trusted domain callers only. A missing registration is a pure refusal."""
+        owner = self._registry.resolve(capability)
+        intent = w.exact(w.decode(owner_intent), _BOUND.replace("target_digest", "target"))
+        target = intent.pop("target")
+        w.target(target, capability)
+        binding = {**intent, "target_digest": w.object_digest("target", target), "capability": capability}
+        binding["effect_digest"] = digest_effect(binding)
+        validate_binding(binding)
+        self._registry.resolve(capability, binding["effect_kind"])
+        from .store import active_root
+
+        with self._mutate() as (tx, state, now):
+            rows = state["root_authorizations"]
+            for row in rows:
+                tbs = row["challenge_tbs"]
+                if (tbs["capability"], tbs["operation_id"], tbs["effect_kind"]) == (
+                        capability, binding["operation_id"], binding["effect_kind"]):
+                    w.require(all(tbs[key] == value for key, value in binding.items()), "operation_conflict")
+                    with owner.lock(row["challenge_id"]) as reservation:
+                        return _safe(row, reservation.read())
+            w.require(len(rows) < LIMIT, "root_authorization_capacity")
+            policy = state["active_policy"]
+            w.require(policy is not None, "policy_required")
+            w.valid_at(w.interval(policy["tbs"]["issued_at"], policy["tbs"]["expires_at"]), now)
+            cid, stamp = secrets.token_hex(16), w.ts(now)
+            root = active_root(state, "operator_root")
+            w.valid_at(w.interval(root["not_before"], root["not_after"]), now)
+            tbs = {**binding, "version": 1, "challenge_id": cid, "challenge_nonce": proof.b64(secrets.token_bytes(32)),
+                   "created_at": stamp, "expires_at": w.ts(now + WINDOW), "root_key_id": root["key_id"],
+                   "authority_security_digest": _authority_security(state), "policy_id": policy["tbs"]["policy_id"],
+                   "policy_revision": policy["tbs"]["revision"]}
+            row = dict.fromkeys(_ROW.split())
+            row.update(version=1, challenge_id=cid, challenge_revision=1, challenge_tbs=tbs, state="preparing")
+            reserved = {**binding, "version": 1, "challenge_id": cid, "target": target, "owner_revision": 1,
+                        "state": "awaiting_authorization"}
+            with owner.lock(cid) as reservation:
+                w.require(reservation.read() is None, "operation_conflict")
+                rows.append(row)
+                rows.sort(key=lambda current: (current["challenge_tbs"]["created_at"], current["challenge_id"]))
+                tx.commit(state, stamp)
+                reservation.create(reserved)
+                _binding(tbs, reservation.read())
+                _advance(row, "pending")
+                tx.commit(state, stamp)
+                return _safe(row, reserved)
+
+    @contextmanager
+    def _owner(self, state, cid):
+        _challenge_id(cid)
+        row = next((row for row in state["root_authorizations"] if row["challenge_id"] == cid), None)
+        w.require(row is not None, "challenge_not_found")
+        tbs = row["challenge_tbs"]
+        owner = self._registry.resolve(tbs["capability"], tbs["effect_kind"])
+        with owner.lock(cid) as reservation:
+            saved = reservation.read()
+            _binding(tbs, saved)
+            yield row, owner, reservation, saved
+
+    @staticmethod
+    def _current(state, row, now):
+        tbs = row["challenge_tbs"]
+        w.require(_head(state, tbs), "security_head_changed")
+        w.require(w.timestamp(tbs["created_at"]) <= now < w.timestamp(tbs["expires_at"]), "challenge_expired")
+
+    @staticmethod
+    def _pending(row):
+        refusal = {"expired": "challenge_expired", "security_invalidated": "security_head_changed",
+                   "canceled": "authorization_canceled", "canceled_after_authorization": "authorization_canceled"}
+        w.require(row["state"] == "pending", refusal.get(row["state"], "challenge_consumed"))
+
+    @staticmethod
+    def _revision(row, revision):
+        w.require(row["challenge_revision"] == w.integer(revision, 1), "stale_revision")
+
+    def list(self):
+        try:
+            with self._mutate() as (_, state, _now):
+                rows = []
+                for item in state["root_authorizations"]:
+                    with self._owner(state, item["challenge_id"]) as (row, _owner, _locked, saved):
+                        rows.append(_safe(row, saved))
+                return {"availability": "available", "rows": rows}
+        except w.AuthorityRefusal:
+            return {"availability": "unavailable", "code": "authority_unavailable"}
+
+    def begin(self, cid, revision):
+        from .store import active_root
+
+        with self._mutate() as (tx, state, now), self._owner(state, cid) as (row, _owner, _locked, saved):
+            self._revision(row, revision)
+            self._pending(row)
+            self._current(state, row, now)
+            root = active_root(state, "operator_root")["descriptor"]
+            expected = proof.expectation("root_authorization", row["challenge_tbs"])
+            options = proof.assertion_options(root, expected) if root["kind"] == "webauthn" else {"invoke_local": True}
+            secret = secrets.token_bytes(32)
+            _advance(row, "pending", handoff_secret_digest=_handoff(secret))
+            tx.commit(state, w.ts(now))
+            return {**_safe(row, saved), "public_options": options, "handoff_secret": proof.b64(secret)}
+
+    def complete(self, cid, secret, supplied_proof):
+        from .store import active_root
+
+        w.require(type(supplied_proof) is dict and len(supplied_proof) <= 10, "invalid_root_proof")
+        w.require(all(type(value) in {int, str} and (type(value) is int or len(value) <= 5462)
+                      for value in supplied_proof.values()), "invalid_root_proof")
+        supplied_proof = w.decode(supplied_proof)
+        handoff = _handoff(w.binary(secret, 32))
+        with self._mutate() as (_tx, state, now), self._owner(state, cid) as (row, _owner, _locked, saved):
+            w.require(compare_digest(handoff, row["handoff_secret_digest"] or ""), "wrong_challenge")
+            before, version = copy.deepcopy(row), saved["owner_revision"]
+            root = copy.deepcopy(active_root(state, "operator_root"))
+        proof_digest = w.sha(w.canonical(supplied_proof))
+        if before["state"] == "authorized":
+            w.require(before["root_proof_digest"] == proof_digest, "challenge_consumed")
+            duplicate = True
+        else:
+            self._pending(before)
+            verified = proof.verify_root_proof(root["descriptor"], "root_authorization", before["challenge_tbs"],
+                                               supplied_proof, now)
+            duplicate = False
+        with self._mutate() as (tx, state, now), self._owner(state, cid) as (row, _owner, locked, saved):
+            if row["state"] == "authorized" and row["root_proof_digest"] == proof_digest:
+                self._current(state, row, now)
+                w.require(compare_digest(handoff, row["handoff_secret_digest"] or ""), "wrong_challenge")
+                return {**_safe(row, saved), "duplicate": True}
+            self._pending(row)
+            self._current(state, row, now)
+            w.require(not duplicate and row == before and saved["owner_revision"] == version
+                      and _head(state, row["challenge_tbs"]), "stale_revision")
+            tbs = row["challenge_tbs"]
+            operator = active_root(state, "operator_root")
+            # Reuse the verified evidence only against the same descriptor and
+            # deadline. Counter application is part of the authority commit.
+            evidence = proof.accept_verified(operator, verified)
+            stamp = w.ts(now)
+            receipt = _receipt_id(tbs)
+            _advance(row, "authorized", receipt_id=receipt, root_proof_digest=evidence["proof_digest"],
+                     verification_kind=evidence["verification_kind"], authenticator_counter=evidence["counter"],
+                     authorized_at=stamp)
+            tx.commit(state, stamp)
+            locked.cas(version, state="authorized", receipt_id=receipt)
+            return {**_safe(row, saved), "duplicate": False}
+
+    def cancel(self, cid, revision):
+        with self._mutate() as (tx, state, now), self._owner(state, cid) as (row, _owner, locked, saved):
+            w.require(row["state"] not in _CONSUMED, "too_late")
+            if row["state"] in _TERMINAL:
+                return {**_safe(row, saved), "duplicate": True}
+            self._revision(row, revision)
+            status = "canceled_after_authorization" if row["state"] == "authorized" else "canceled"
+            stamp = w.ts(now)
+            locked.cas(saved["owner_revision"], state=status, canceled_at=stamp)
+            _advance(row, status, canceled_at=stamp, handoff_secret_digest=None)
+            tx.commit(state, stamp)
+            return {**_safe(row, saved), "duplicate": False}
+
+    def consume(self, capability, cid, expected_binding, receipt):
+        self._registry.resolve(capability)
+        with self._mutate() as (tx, state, now), self._owner(state, cid) as (row, owner, locked, saved):
+            tbs = row["challenge_tbs"]
+            w.require(tbs["capability"] == capability and row["receipt_id"] == w.digest(receipt)
+                      and expected_binding == {key: tbs[key] for key in _BINDING.split()}, "effect_mismatch")
+            if row["state"] != "complete":
+                if row["state"] != "authorized":
+                    self._pending(row)
+                    raise w.AuthorityRefusal("root_authorization_required")
+                self._current(state, row, now)
+                stamp = w.ts(now)
+                attempt_key = w.sha(b"zeta.mesh.root-effect-attempt.v1\0" + w.canonical(
+                    [tbs["effect_kind"], tbs["effect_id"], tbs["operation_id"]]))
+                locked.cas(saved["owner_revision"], state="consuming", consumed_at=stamp, attempt_key=attempt_key)
+                _advance(row, "consumed", consumed_at=stamp, handoff_secret_digest=None)
+                tx.commit(state, stamp)
+        with self._serial:
+            try:
+                return self._finish(owner, cid)
+            except OSError:
+                self._schedule_repair()
+                raise w.AuthorityRefusal("authority_unavailable") from None
+
+    def _finish(self, owner, cid):
+        result = owner.recover(cid)
+        digest = w.sha(w.canonical(result))
+        with self._transaction() as tx:
+            state = tx.read()
+            with self._owner(state, cid) as (row, _owner, _locked, saved):
+                w.require(saved["state"] == "complete" and saved["result_digest"] == digest, "effect_mismatch")
+                if row["state"] == "consumed":
+                    _advance(row, "complete", effect_result_digest=digest)
+                    tx.commit(state, w.ts(self._clock()))
+                else:
+                    w.require(row["state"] == "complete" and row["effect_result_digest"] == digest, "effect_mismatch")
+        return result
+
+
+@dataclass(frozen=True, slots=True)
+class ControllerAccess:
+    negotiated: bool
+    connection_class: str
+    policy_permits: bool
+
+    def _require(self):
+        w.require(self.negotiated is True and self.connection_class == "trusted_controller"
+                  and self.policy_permits is True, "controller_required")
+
+    def begin(self, coordinator, cid, revision):
+        self._require()
+        return coordinator.begin(cid, revision)
+
+    def complete(self, coordinator, cid, secret, root_proof):
+        self._require()
+        return coordinator.complete(cid, secret, root_proof)
+
+    def cancel(self, coordinator, cid, revision):
+        self._require()
+        return coordinator.cancel(cid, revision)

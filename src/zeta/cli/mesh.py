@@ -23,6 +23,8 @@ def add_mesh_parser(commands):
     bootstrap.add_argument("--operator-key-id", required=True, help="out-of-band operator key id")
     bootstrap.add_argument("--recovery-key-id", required=True, help="out-of-band recovery key id")
     bootstrap.add_argument("--expected-absent", required=True, action="store_true")
+    recovery = actions.add_parser("recover", help="replace the operator root offline")
+    recovery.add_argument("file", type=Path)
     certificate = actions.add_parser("certificate")
     install = certificate.add_subparsers(dest="certificate_action", required=True).add_parser("install")
     install.add_argument("file", type=Path)
@@ -52,6 +54,9 @@ def run_mesh(args, home: Path) -> int:
             pins = TrustedRootPins(args.operator_key_id, args.recovery_key_id)
             with policy._offline_setup(pins) as auth:
                 result = asdict(policy.bootstrap_inactive(_public_file(args.bundle, 4 << 20), pins, auth))
+        elif args.mesh_action == "recover":
+            with policy._offline_setup() as auth:
+                result = asdict(policy.recover_offline(_public_file(args.file, 32 << 10), auth))
         else:
             with policy._offline_setup() as auth:
                 result = {"certificate_id": policy.install_certificate(_public_file(args.file, 64 << 10),

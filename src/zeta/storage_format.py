@@ -27,7 +27,8 @@ from .locking import format_lock, open_created, shape_lock
 from .mesh_status.bootstrap import _initialize_fresh_mesh_status, _publish_format_file
 from .session_incarnation import migrate_incarnations
 
-WRITER_EPOCH: Final = 27
+WRITER_EPOCH: Final = 28
+ROOT_AUTHORIZATION_EPOCH: Final = 28
 STATUS_FACTS_EPOCH: Final = 26
 RELAY_EFFECT_EPOCH: Final = 25
 P06_FEATURE_EPOCH: Final = 6
@@ -67,6 +68,7 @@ class StorageFeature(StrEnum):
     MCP_MEMORY_EXCLUSION = "mcp_memory_exclusion"
     IDEMPOTENT_CHILD_RUN_SPAWN = "idempotent_child_run_spawn"
     MESH_AUTHORITY = "mesh_authority"
+    ROOT_AUTHORIZATION = "root_authorization"
     RELAY_INBOX_EFFECT = "relay_inbox_effect"
     MESH_STATUS = "mesh_status"
     MESH_STATUS_RECEIVERS = "mesh_status_receivers"
@@ -103,6 +105,7 @@ FEATURE_EPOCHS: Final[dict[StorageFeature, int]] = {
     StorageFeature.MCP_MEMORY_EXCLUSION: 21,
     StorageFeature.IDEMPOTENT_CHILD_RUN_SPAWN: 21,
     StorageFeature.MESH_AUTHORITY: 22,
+    StorageFeature.ROOT_AUTHORIZATION: ROOT_AUTHORIZATION_EPOCH,
     StorageFeature.RELAY_INBOX_EFFECT: 25,
     StorageFeature.MESH_STATUS: 27,
     StorageFeature.MESH_STATUS_RECEIVERS: 27,
@@ -1063,6 +1066,14 @@ def _open_writer(home: Path, home_fd: int, identity: tuple[int, int], capability
         epoch = _read_manifest(home, home_fd)
         if epoch > capability:
             raise StorageFormatError(f"stored format {epoch} is newer than writer capability {capability}")
+        if epoch >= ROOT_AUTHORIZATION_EPOCH:
+            from .authority.store import Transaction
+            from .authority.wire import AuthorityRefusal
+
+            try:
+                Transaction(home_fd, epoch).read()
+            except AuthorityRefusal:
+                raise StorageFormatError("root_migration_incomplete") from None
         registered = _RegistryEntry(fd, os.dup(home_fd), identity, 1, epoch, {})
         _REGISTRY[identity] = registered
         return WriterLease(home, registered)
@@ -1116,7 +1127,8 @@ def _initialize_mesh_status(fd: int, observed: int, target: int) -> None:
             raise StorageFormatError("cannot initialize mesh status") from exc
 
 
-def advance(home: str | Path, *, expected_epoch: int, target_epoch: int | None = None) -> None:
+def advance(home: str | Path, *, expected_epoch: int, target_epoch: int | None = None,
+            root_migration: Path | None = None) -> None:
     """Advance an idle home to a strictly newer supported writer epoch."""
     target = WRITER_EPOCH if target_epoch is None else target_epoch
     if target > WRITER_EPOCH or target <= expected_epoch:
@@ -1124,6 +1136,25 @@ def advance(home: str | Path, *, expected_epoch: int, target_epoch: int | None =
     path = Path(home).expanduser()
     with format_lock(), _exclusive_home(path, create=True) as fd:
         observed = _read_manifest(path, fd, absent_epoch=0)
+        root_transition = (expected_epoch, target) == (ROOT_AUTHORIZATION_EPOCH - 1, ROOT_AUTHORIZATION_EPOCH)
+        if root_migration is not None and not root_transition:
+            raise StorageFormatError("root_migration_input_unused")
+        if target >= ROOT_AUTHORIZATION_EPOCH:
+            from .authority.store import Transaction
+            from .authority.upgrade import publish
+            from .authority.wire import AuthorityRefusal
+
+            try:
+                store = Transaction(fd, observed)
+                if root_transition and observed in (expected_epoch, target):
+                    publish(fd, observed, root_migration, _publish_manifest)
+                    return
+                if store.stage_present() or store.read() is not None:
+                    raise AuthorityRefusal("root_migration_inconsistent")
+            except AuthorityRefusal as exc:
+                raise StorageFormatError(exc.code) from None
+            except OSError:
+                raise StorageFormatError("root_migration_incomplete") from None
         migration = expected_epoch < FEATURE_EPOCHS[StorageFeature.SESSION_INCARNATION] <= target
         relay_migration = expected_epoch < RELAY_EFFECT_EPOCH <= target
         if relay_migration and (observed == expected_epoch or observed == target == RELAY_EFFECT_EPOCH):
