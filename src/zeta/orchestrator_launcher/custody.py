@@ -14,6 +14,7 @@ from ..memory.safety import contains_secret
 from ..storage_format import ACCEPTED_KEY_SETS, StorageFeature, feature_enabled
 from .dispatch_request import body_digest, capability_for, decode_control
 from .initial_work import derive, terminalize, validate_committed
+from .request import Spawn
 from .state import Failure, ReceiptJoin, Refusal, State
 
 FILE = "control-operations.json"
@@ -203,6 +204,23 @@ class ControlOwner:
             raw = self._encoded(rows)
             yield lambda: atomic_publish_file(directory, FILE, raw)
 
+    @staticmethod
+    def _require_sole_spawn(rows, receipt_id, operation_digest):
+        # A second accepted carrier may still hold its body. Do not select one
+        # receipt just because only one has reached publication.
+        for other_id, row in rows.items():
+            if other_id == receipt_id or row["action"] != "spawn":
+                continue
+            if witness := row.get("published_committed"):
+                other_digest = witness["spawn_operation_digest"]
+            elif row["custody"] == "dispatch_pending":
+                request = validate_dispatch(row["dispatch"]).request
+                wire.require(isinstance(request, Spawn), "effect_conflict")
+                other_digest = request.identity.operation_digest
+            else:
+                continue
+            wire.require(operation_digest != other_digest, "effect_ambiguous")
+
     def commit_initial_work(self, receipt_id, *, operation_digest, request_digest, session_id, inbox, now):
         """Replace the sole body with a witness while the exact inbox row is pinned.
 
@@ -223,6 +241,7 @@ class ControlOwner:
                 wire.require((committed["spawn_operation_digest"], committed["spawn_request_digest"],
                               committed["target_session_id"]) == (operation_digest, request_digest, session_id),
                              "effect_conflict")
+                self._require_sole_spawn(rows, receipt_id, operation_digest)
                 os.fsync(directory)
                 return validate_committed(entry)
             wire.require(entry["custody"] != "expired", "expired")
@@ -233,10 +252,7 @@ class ControlOwner:
                 atomic_publish_file(directory, FILE, self._encoded(rows))
                 raise wire.AuthorityRefusal("expired")
             expected = derive(entry, now=now, **identity)
-            wire.require(not any(
-                row.get("published_committed", {}).get("spawn_operation_digest") == operation_digest
-                for row in rows.values()
-            ), "effect_ambiguous")
+            self._require_sole_spawn(rows, receipt_id, operation_digest)
             with inbox._held_directories(expected["to_project"]) as dirs:
                 found = []
                 name = expected["id"] + ".json"

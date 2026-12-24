@@ -165,7 +165,7 @@ def test_remaining_control_actions_screen_every_free_form_field(action, path):
 
 
 @pytest.mark.parametrize("case", (
-    "commit", "wrong_target", "duplicate", "expired", "missing", "second_receipt",
+    "commit", "wrong_target", "duplicate", "expired", "missing", "second_receipt", "two_pending",
     "retained_body", "wrong_digest", "unknown_field", "noncanonical",
 ))
 def test_initial_work_terminal_custody_requires_the_unique_exact_payload(tmp_path, case):
@@ -236,6 +236,28 @@ def test_initial_work_terminal_custody_requires_the_unique_exact_payload(tmp_pat
         before = path.read_bytes()
         options = {"operation_digest": identity.operation_digest, "request_digest": identity.request_digest,
                    "session_id": session, "inbox": inbox}
+        def admit_second():
+            other_mid = "4" * 32
+            other_payload = _payload(row, other_mid)
+            other_signed = trust.envelope("work.request", other_payload, operation="relay:" + other_mid,
+                                          target=asdict(target), one_shot=False,
+                                          certificate_id=trust.session_certificate)
+            other_effect = _RelayControlEffect(_CONTROL_ADAPTER, {"id": other_mid}, command, target, other_payload, False)
+            accepted = trust.policy.admit(other_signed, other_payload, target, AdmissionFacts(
+                source_project=project.project_id, budget=node_budget,
+            ), effect=other_effect)
+            assert accepted.result == "permit" and accepted.receipt_id != decision.receipt_id
+            return accepted.receipt_id
+
+        if case == "two_pending":
+            second = admit_second()
+            reserved = path.read_bytes()
+            for receipt_id in (decision.receipt_id, second):
+                with (trust.policy._transaction() as transaction,
+                      pytest.raises(AuthorityRefusal, match="^effect_ambiguous$")):
+                    custody.ControlOwner(transaction).commit_initial_work(receipt_id, now=trust.clock.now, **options)
+            assert path.read_bytes() == reserved
+            return
         with trust.policy._transaction() as transaction:
             owner = custody.ControlOwner(transaction)
             if case in {"wrong_target", "duplicate", "expired", "missing"}:
@@ -260,20 +282,14 @@ def test_initial_work_terminal_custody_requires_the_unique_exact_payload(tmp_pat
         assert entry["custody"] == "handed_off"
         assert entry["published_committed"]["initial_work_id"] == message_id
         if case == "second_receipt":
-            other_mid = "4" * 32
-            other_payload = _payload(row, other_mid)
-            other_signed = trust.envelope("work.request", other_payload, operation="relay:" + other_mid,
-                                          target=asdict(target), one_shot=False,
-                                          certificate_id=trust.session_certificate)
-            other_effect = _RelayControlEffect(_CONTROL_ADAPTER, {"id": other_mid}, command, target, other_payload, False)
-            accepted = trust.policy.admit(other_signed, other_payload, target, AdmissionFacts(
-                source_project=project.project_id, budget=node_budget,
-            ), effect=other_effect)
-            assert accepted.result == "permit" and accepted.receipt_id != decision.receipt_id
+            second = admit_second()
             reserved = path.read_bytes()
             with (trust.policy._transaction() as transaction,
                   pytest.raises(AuthorityRefusal, match="^effect_ambiguous$")):
-                custody.ControlOwner(transaction).commit_initial_work(accepted.receipt_id, now=trust.clock.now, **options)
+                custody.ControlOwner(transaction).commit_initial_work(second, now=trust.clock.now, **options)
+            with (trust.policy._transaction() as transaction,
+                  pytest.raises(AuthorityRefusal, match="^effect_ambiguous$")):
+                custody.ControlOwner(transaction).commit_initial_work(decision.receipt_id, now=trust.clock.now, **options)
             assert path.read_bytes() == reserved
             return
         if case != "commit":
