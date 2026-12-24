@@ -47,13 +47,12 @@ def resolve(manager, state, node_session, selection: Selection, prepared, *, now
             narrowed = replace(narrowed, settings=replace(narrowed.settings, session_tree_budget_window=window))
             requested = narrowed.settings.session_tree_budget._counters()
             budgets = policy["budgets"]
+            common = {"requests": min(requested.requests, daily["requests"]),
+                      "provider_turns": min(requested.provider_turns, daily["provider_turns"])}
             result = {
-                "total_limits": {"requests": requested.requests,
-                                 "tokens": min(requested.tokens, budgets["max_tree_observed_tokens"]),
-                                 "provider_turns": requested.provider_turns},
-                "utc_day_limits": {"requests": min(requested.requests, daily["requests"]),
-                                   "tokens": min(requested.tokens, daily["tokens"], budgets["max_daily_observed_tokens"]),
-                                   "provider_turns": min(requested.provider_turns, daily["provider_turns"])},
+                "total_limits": {**common, "tokens": min(requested.tokens, budgets["max_tree_observed_tokens"])},
+                "utc_day_limits": {**common, "tokens": min(requested.tokens, daily["tokens"],
+                                                          budgets["max_daily_observed_tokens"])},
                 "utc_day_policy": window.to_wire(),
             }
             return narrowed, result

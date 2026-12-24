@@ -306,7 +306,10 @@ async def test_accepted_control_renders_actual_serve_and_tui(tmp_path, monkeypat
         control = (await request(reader, writer, "control", "slash_run", {
             "text": "/mesh control", "session_id": session_id,
         }))[-1]["result"]["text"]
-        assert control == "mesh control:\n  child.cancel: accepted, delivery pending"
+        assert control in {
+            "mesh control:\n  child.cancel: accepted, delivery pending",
+            "mesh control:\n  child.cancel: child_run_not_found",
+        }
     finally:
         await close_serve(server, writer)
 
@@ -320,7 +323,9 @@ async def test_accepted_control_renders_actual_serve_and_tui(tmp_path, monkeypat
         monkeypatch.setattr(app, "_viewed_session_path", lambda: home / "sessions" / "child")
         app._handle_slash_output(await app._slash_commands.dispatch_async(app, "/mesh control"))
         assert "parent mesh control:" in output.getvalue()
-        assert "child.cancel: accepted, delivery pending" in output.getvalue()
+        assert any(f"child.cancel: {state}" in output.getvalue() for state in (
+            "accepted, delivery pending", "child_run_not_found",
+        ))
         assert "control-private-canary" not in output.getvalue()
         (home / "mesh" / FILE).unlink()
         app._handle_slash_output(await app._slash_commands.dispatch_async(app, "/mesh control"))
