@@ -476,16 +476,32 @@ def test_zsh_completion_runs_live_for_global_options(tmp_path) -> None:
     mcp = _run_zsh_completion(script, b"zeta mcp ", tmp_path / "mcp")
     mcp_add = _run_zsh_completion(script, b"zeta mcp add --", tmp_path / "mcp-add")
     mcp_show = _run_zsh_completion(script, b"zeta mcp show --", tmp_path / "mcp-show")
+    resident = _run_zsh_completion(script, b"zeta resident ", tmp_path / "resident")
+    resident_run = _run_zsh_completion(script, b"zeta resident run --", tmp_path / "resident-run")
+    resident_health = _run_zsh_completion(
+        script, b"zeta resident health --", tmp_path / "resident-health"
+    )
 
     assert b"bad substitution" not in (
-        top_level + session + provider + mcp + mcp_add + mcp_show
+        top_level
+        + session
+        + provider
+        + mcp
+        + mcp_add
+        + mcp_show
+        + resident
+        + resident_run
+        + resident_health
     )
-    assert b"login" in top_level and b"completion" in top_level
+    assert b"login" in top_level and b"completion" in top_level and b"resident" in top_level
     assert b"list" in session and b"rename" in session
     assert b"login" in provider and b"session" in provider
     assert b"add" in mcp and b"login" in mcp and b"logout" in mcp
     assert b"--scope" in mcp_add and b"--url" in mcp_add and b"--oauth" in mcp_add
     assert b"--scope" in mcp_show and b"--json" in mcp_show
+    assert b"run" in resident and b"health" in resident
+    assert b"--session" in resident_run and b"--project" in resident_run
+    assert b"--session" in resident_health and b"--project" not in resident_health
 
 
 def test_bash_completion_runs_live_for_global_options(tmp_path) -> None:
@@ -507,6 +523,9 @@ probe zeta --provider claude ''
 probe zeta mcp ''
 probe zeta mcp add --
 probe zeta mcp show --
+probe zeta resident ''
+probe zeta resident run --
+probe zeta resident health --
 """
     result = subprocess.run(
         ["bash", "--noprofile", "--norc", "-c", probe, "bash", str(script)],
@@ -516,12 +535,15 @@ probe zeta mcp show --
     )
 
     lines = result.stdout.splitlines()
-    assert "login" in lines[0] and "completion" in lines[0]
+    assert "login" in lines[0] and "completion" in lines[0] and "resident" in lines[0]
     assert "list" in lines[1] and "rename" in lines[1]
     assert "login" in lines[2] and "session" in lines[2]
     assert "add" in lines[3] and "login" in lines[3] and "logout" in lines[3]
     assert "--scope" in lines[4] and "--url" in lines[4] and "--oauth" in lines[4]
     assert "--scope" in lines[5] and "--json" in lines[5]
+    assert "run" in lines[6] and "health" in lines[6]
+    assert "--session" in lines[7] and "--project" in lines[7]
+    assert "--session" in lines[8] and "--project" not in lines[8]
 
 
 def test_bash_completion_routes_split_equals_options_in_a_live_shell(tmp_path) -> None:
@@ -546,6 +568,41 @@ def test_completion_command_prints_without_reading_runtime_state(capsys) -> None
 
     assert output.startswith("# install: zeta completion bash")
     assert "complete -F _zeta_completions zeta" in output
+
+
+def test_resident_help_surface_is_exact(capsys: pytest.CaptureFixture[str]) -> None:
+    for argv, expected in (
+        (
+            ["resident", "--help"],
+            ("resident [-h] {run,health}", "run", "health"),
+        ),
+        (
+            ["resident", "run", "--help"],
+            (
+                "resident run [-h] --session SESSION_ID --project PROJECT_ID",
+                "--session SESSION_ID",
+                "--project PROJECT_ID",
+                "exact 32-hex existing top-level project session ID",
+                "exact registered project ID owning the session",
+            ),
+        ),
+        (
+            ["resident", "health", "--help"],
+            (
+                "resident health [-h] --session SESSION_ID",
+                "--session SESSION_ID",
+                "exact 32-hex resident session ID",
+            ),
+        ),
+    ):
+        with pytest.raises(SystemExit) as exc:
+            main(argv)
+        assert exc.value.code == 0
+        captured = capsys.readouterr()
+        assert captured.err == ""
+        normalized = " ".join(captured.out.split())
+        for snippet in expected:
+            assert snippet in normalized
 
 
 def test_global_max_turns_reaches_served_sessions(
