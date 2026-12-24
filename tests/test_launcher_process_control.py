@@ -71,7 +71,7 @@ async def test_cooperative_stop_fences_process_lease_and_generation(tmp_path, mo
 
 @pytest.mark.platform
 @pytest.mark.parametrize("transport", ("inherited", "rendezvous"))
-@pytest.mark.parametrize("outcome", ("ok", "wrong_generation", "commit_failed", "lease_retained", "lost_process"))
+@pytest.mark.parametrize("outcome", ("ok", "wrong_generation", "wrong_session", "commit_failed", "lease_retained", "lost_process"))
 def test_handoff_adopts_only_committed_generation(tmp_path, monkeypatch, outcome, transport):
     import socket
     import subprocess
@@ -131,9 +131,14 @@ try:
 except (OSError, ValueError):
     sys.exit(2)
 '''
-    directory = os.open(manager.sessions_dir / session, os.O_RDONLY | os.O_DIRECTORY)
+    owned_session = session
+    if outcome == "wrong_session":
+        unrelated = manager.create(provider="ollama", model="llama3.2", cwd=tmp_path, auto_project=False)
+        owned_session = unrelated.metadata.session_id
+        unrelated.store.close()
+    directory = os.open(manager.sessions_dir / owned_session, os.O_RDONLY | os.O_DIRECTORY)
     try:
-        lease = SessionExecutionLease.acquire(directory, session_id=session, owner=OwnerHint(surface))
+        lease = SessionExecutionLease.acquire(directory, session_id=owned_session, owner=OwnerHint(surface))
         try:
             with ExitStack() as stack:
                 if transport == "inherited":
@@ -173,13 +178,23 @@ except (OSError, ValueError):
                             monkeypatch.setattr("zeta.orchestrator_launcher.bootstrap.identity", lambda _: None)
 
                     def transfer():
-                        offer(left, lease, session_id=session, owner=OwnerHint(surface, child.pid),
+                        offer(left, lease, sessions=manager.sessions_dir, session_id=session, owner=OwnerHint(surface, child.pid),
                               generation=1, birth=process.birth, commit=commit, inherited=transport == "inherited")
 
                     if outcome == "ok":
                         transfer()
                         assert child.wait(timeout=hang_guard(10)) == 0
                         assert execution_owner_state(directory) is None
+                    elif outcome == "wrong_session":
+                        from zeta.core.session_execution import StaleSessionOwnerError
+
+                        try:
+                            transfer()
+                        except StaleSessionOwnerError:
+                            pass
+                        assert not commits
+                        lease.assert_owned()
+                        assert child.wait(timeout=hang_guard(10)) == 2
                     elif outcome == "lease_retained":
                         from zeta.core.session_execution import StaleSessionOwnerError
 

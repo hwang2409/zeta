@@ -269,15 +269,17 @@ class SessionExecutionLease:
             _REGISTRY[identity] = owned
             return cls(owned, epoch)
 
-    def handoff(self, owner: OwnerHint, commit, send) -> None:
+    def handoff(self, directory_fd: int, owner: OwnerHint, commit, send) -> None:
         """Reserve an unused lease, commit its proof, then transfer the description.
 
         Once reserved, the handoff consumes this lease even if commit or send
         fails. Closing our descriptor must not unlock a child's transferred copy.
         """
+        directory = os.fstat(directory_fd)
         with _REGISTRY_LOCK:
             owned = self._owned
-            if (self._closed or owned.epoch != self.epoch or _REGISTRY.get(owned.identity) is not owned
+            if (owned.identity != (directory.st_dev, directory.st_ino)
+                    or self._closed or owned.epoch != self.epoch or _REGISTRY.get(owned.identity) is not owned
                     or owned.refs != 1 or owned.active_runtimes or owned.relay_owner is not None
                     or owned.state != "owned" or owner.surface not in {"headless", "tui"}
                     or owner.pid <= 0 or owner.pid == os.getpid()):

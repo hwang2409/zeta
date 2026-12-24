@@ -87,7 +87,7 @@ def connect_rendezvous(path: Path) -> socket.socket:
         raise
 
 
-def offer(connection: socket.socket, lease: SessionExecutionLease, *, session_id: str,
+def offer(connection: socket.socket, lease: SessionExecutionLease, *, sessions: Path, session_id: str,
           owner: OwnerHint, generation: int, birth: tuple[int, ...], commit: Callable[[str], None],
           inherited: bool = False) -> None:
     """Release the lease only after proving the exact child and committing."""
@@ -111,7 +111,8 @@ def offer(connection: socket.socket, lease: SessionExecutionLease, *, session_id
             connection.sendall(bytes.fromhex(lease.epoch))
 
         prove_process()
-        lease.handoff(owner, commit, send)
+        with session_directory(sessions, session_id, lifetime=True) as (_, directory):
+            lease.handoff(directory, owner, commit, send)
 
 
 @contextmanager
