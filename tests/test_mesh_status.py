@@ -833,7 +833,6 @@ async def test_serve_status_signs_durable_authenticated_request_binding(pair, mo
                           signer=MemorySigner(trust.subject), clock=trust.clock), None
 
     # test-contract: seam injects an isolated signer at runtime setup, then uses the serve socket.
-
     monkeypatch.setattr(runtime, "_configured", configured)
     backend = FakeBackend([ScriptedTurn([TextContent("done")])])
     server = ZetaServer(home=trust.home, cwd=root, socket_path=_socket_path(trust.home), provider="codex",
