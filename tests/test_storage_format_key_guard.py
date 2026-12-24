@@ -42,6 +42,9 @@ _KEY_SET_CHECK_ALLOWLIST: tuple[tuple[str, str, str], ...] = (
     ("zeta.memory.entry_sync", "merge_entry_states", "in-memory value"),
     ("zeta.memory.migration", "migrate_format_one", "in-memory value"),
     ("zeta.memory_migration_plan", "build_migration_plan", "in-memory value"),
+    # Derived episode-ID indexes, not keys of a stored payload.
+    ("zeta.mesh_status.wake", "dispositions", "in-memory value"),
+    ("zeta.mesh_status.wake", "transition", "in-memory value"),
     ("zeta.project_memory_history", "_validate_updates", "in-memory value"),
     ("zeta.project_memory_history", "_import_memory_locked", "in-memory value"),
     ("zeta.project_registry", "update_memory", "in-memory value"),

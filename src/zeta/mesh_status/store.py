@@ -12,13 +12,13 @@ from .._unix_permissions import Absent, private_dir
 from ..authority import store as authority
 from ..authority import wire as w
 from ..core.session_files import atomic_publish_file
-from ..storage_format import StorageFeature, feature_enabled
+from ..storage_format import STATUS_FACTS_EPOCH, StorageFeature, feature_enabled
 from .bootstrap import FENCE, RECEIVERS, empty_receivers
 
 __all__ = ["FENCE", "RECEIVERS", "empty_receivers"]
 
 LOCAL = "mesh_status.v1.json"
-MAX_RECEIVERS = 2 << 20
+MAX_RECEIVERS = 64 << 20
 _LOCAL = threading.local()
 _FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
 
@@ -154,5 +154,17 @@ def initialize(home_fd: int, previous_epoch: int):
         except FileNotFoundError:
             write(mesh, RECEIVERS, row, MAX_RECEIVERS)
         else:
-            w.require(old == w.canonical(row), "invalid_receiver_store")
+            from .receiver import decode_receivers
+
+            if previous_epoch == STATUS_FACTS_EPOCH and w.decode(old).keys() == {
+                "version", "state", "rebuild_started_at", "authority_digest", "heads", "shells",
+            }:
+                # Epoch 26 never observed source episodes. Do not carry its
+                # heads into epoch 27 as though they had an audit trail.
+                new = empty_receivers(current.digest, row["history_observed_since"])
+                write(mesh, RECEIVERS, new, MAX_RECEIVERS)
+            else:
+                existing = decode_receivers(old)
+                w.require(existing["authority_digest"] == current.digest and not existing["heads"],
+                          "invalid_receiver_store")
         os.fsync(mesh)

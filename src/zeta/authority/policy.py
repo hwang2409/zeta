@@ -12,8 +12,7 @@ from typing import TYPE_CHECKING, Protocol
 
 from ..storage_format import (
     RELAY_EFFECT_EPOCH,
-    StorageFeature,
-    feature_enabled,
+    STATUS_FACTS_EPOCH,
     offline_home,
     verify,
 )
@@ -232,7 +231,7 @@ class StatusPermit:
     policy_revision: int
     policy_hash: str
     assignments: int
-    tap_operation_ids: tuple[str, ...]
+    taps: tuple[tuple[str, str], ...]
 
 
 def _current_taps(state, policy, device, project, session, now):
@@ -250,16 +249,16 @@ def _current_taps(state, policy, device, project, session, now):
         if row["state"] == "accepted" and row["target_digest"] in targets:
             key = (row["target_digest"], row["capability"], row["payload_digest"])
             resolved[key] = max(resolved.get(key, ""), row["accepted_at"])
-    result = set()
+    result = {}
     for row in state["replay"]:
         expiry = row.get("tap_expires_at")
         key = (row["target_digest"], row["capability"], row["payload_digest"])
         if (expiry is not None and row["target_digest"] in targets and row["issuer_key_id"] in issuers
                 and row["policy_revision"] == policy["revision"] and row["policy_id"] == policy["policy_id"]
                 and w.timestamp(expiry) > now and resolved.get(key, "") < row["claimed_at"]):
-            result.add(row["operation_id"])
+            result[row["operation_id"]] = min(expiry, result.get(row["operation_id"], expiry))
             w.require(len(result) <= 32, "wake_source_capacity")
-    return tuple(sorted(result))
+    return tuple(sorted(result.items()))
 
 
 class AuthorityPolicy:
@@ -820,7 +819,7 @@ class AuthorityPolicy:
                     decision = "deny", "policy_denied"
                 reservation = ({"kind": "admission", "id": s.operation_key(env)}
                                if decision[0] == "permit" and effect is None else None)
-                row = _claim(state, env, binding, now, decision, effect=reservation, track_tap=feature_enabled(store.epoch, StorageFeature.MESH_STATUS))
+                row = _claim(state, env, binding, now, decision, effect=reservation, track_tap=store.epoch >= STATUS_FACTS_EPOCH)
                 if effect is None or decision[0] != "permit":
                     store.commit(state, w.ts(now))
                     return _result(state, row)

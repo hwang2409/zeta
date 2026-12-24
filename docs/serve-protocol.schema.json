@@ -6302,6 +6302,86 @@
       "data_code": "mesh_authority_refused",
       "meaning": "mesh authority refused"
     },
+    "mesh_status_day_unavailable": {
+      "code": -32005,
+      "data": {
+        "properties": {
+          "code": {
+            "const": "day_unavailable"
+          }
+        },
+        "required": [
+          "code"
+        ],
+        "type": "object"
+      },
+      "data_code": "day_unavailable",
+      "meaning": "mesh status history day unavailable"
+    },
+    "mesh_status_history_unavailable": {
+      "code": -32005,
+      "data": {
+        "properties": {
+          "code": {
+            "const": "history_unavailable"
+          }
+        },
+        "required": [
+          "code"
+        ],
+        "type": "object"
+      },
+      "data_code": "history_unavailable",
+      "meaning": "mesh status history unavailable"
+    },
+    "mesh_status_identity_unavailable": {
+      "code": -32005,
+      "data": {
+        "properties": {
+          "code": {
+            "const": "identity_unavailable"
+          }
+        },
+        "required": [
+          "code"
+        ],
+        "type": "object"
+      },
+      "data_code": "identity_unavailable",
+      "meaning": "mesh status identity unavailable"
+    },
+    "mesh_status_stale_identity": {
+      "code": -32005,
+      "data": {
+        "properties": {
+          "code": {
+            "const": "stale_identity_revision"
+          }
+        },
+        "required": [
+          "code"
+        ],
+        "type": "object"
+      },
+      "data_code": "stale_identity_revision",
+      "meaning": "mesh status identity revision changed"
+    },
+    "mesh_status_unavailable": {
+      "code": -32005,
+      "data": {
+        "properties": {
+          "code": {
+            "const": "receiver_unavailable"
+          }
+        },
+        "required": [
+          "code"
+        ],
+        "type": "object"
+      },
+      "data_code": "receiver_unavailable",
+      "meaning": "mesh status read unavailable"
+    },
     "method_not_found": {
       "code": -32601,
       "data": {
@@ -15115,6 +15195,183 @@
       },
       "since": "1.1"
     },
+    "mesh_status_history_day_get": {
+      "access": "read",
+      "control_lane": false,
+      "feature": "mesh_status_v1",
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "utc_day": {
+            "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "utc_day"
+        ],
+        "type": "object"
+      },
+      "result": {
+        "additionalProperties": false,
+        "properties": {
+          "day_revision": {
+            "pattern": "^[0-9a-f]{64}$",
+            "type": "string"
+          },
+          "identities": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "cells": {
+                  "items": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "count": {
+                        "type": "integer"
+                      },
+                      "first_occurred_at": {
+                        "type": "string"
+                      },
+                      "last_occurred_at": {
+                        "type": "string"
+                      },
+                      "reason": {
+                        "enum": [
+                          "security_event",
+                          "one_way_tap",
+                          "terminal_failure",
+                          "budget_exhausted",
+                          "unresolved_blocker",
+                          "requested_work_complete"
+                        ]
+                      },
+                      "source_outcome": {
+                        "enum": [
+                          "episode_opened",
+                          "episode_closed",
+                          "security_invalidated"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "count",
+                      "first_occurred_at",
+                      "last_occurred_at",
+                      "reason",
+                      "source_outcome"
+                    ],
+                    "type": "object"
+                  },
+                  "maxItems": 18,
+                  "type": "array"
+                },
+                "device_id": {
+                  "type": "string"
+                },
+                "mesh_id": {
+                  "type": "string"
+                },
+                "orchestrator_id": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "cells",
+                "device_id",
+                "mesh_id",
+                "orchestrator_id"
+              ],
+              "type": "object"
+            },
+            "maxItems": 256,
+            "type": "array"
+          },
+          "utc_day": {
+            "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "day_revision",
+          "identities",
+          "utc_day"
+        ],
+        "type": "object"
+      },
+      "since": "1.1"
+    },
+    "mesh_status_history_list": {
+      "access": "read",
+      "control_lane": false,
+      "feature": "mesh_status_v1",
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "since_day": {
+            "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "since_day"
+        ],
+        "type": "object"
+      },
+      "result": {
+        "additionalProperties": false,
+        "properties": {
+          "completeness": {
+            "additionalProperties": false,
+            "properties": {
+              "since": {
+                "type": "string"
+              },
+              "state": {
+                "const": "complete_since"
+              },
+              "through": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "since",
+              "state",
+              "through"
+            ],
+            "type": "object"
+          },
+          "days": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "day_revision": {
+                  "pattern": "^[0-9a-f]{64}$",
+                  "type": "string"
+                },
+                "utc_day": {
+                  "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "day_revision",
+                "utc_day"
+              ],
+              "type": "object"
+            },
+            "maxItems": 31,
+            "type": "array"
+          }
+        },
+        "required": [
+          "completeness",
+          "days"
+        ],
+        "type": "object"
+      },
+      "since": "1.1"
+    },
     "mesh_status_publish": {
       "access": "controller_write",
       "control_lane": false,
@@ -15284,18 +15541,48 @@
       "params": {
         "additionalProperties": false,
         "properties": {
-          "device_id": {
+          "expected_identity_revision": {
+            "pattern": "^[0-9a-f]{64}$",
             "type": "string"
+          },
+          "identity": {
+            "additionalProperties": false,
+            "properties": {
+              "device_id": {
+                "type": "string"
+              },
+              "mesh_id": {
+                "type": "string"
+              },
+              "orchestrator_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "device_id",
+              "mesh_id",
+              "orchestrator_id"
+            ],
+            "type": "object"
           }
         },
         "required": [
-          "device_id"
+          "expected_identity_revision",
+          "identity"
         ],
         "type": "object"
       },
       "result": {
+        "additionalProperties": false,
         "properties": {
-          "status": {
+          "current_episodes": {
+            "items": {
+              "type": "object"
+            },
+            "maxItems": 64,
+            "type": "array"
+          },
+          "head": {
             "anyOf": [
               {
                 "type": "object"
@@ -15304,10 +15591,20 @@
                 "type": "null"
               }
             ]
+          },
+          "identity_revision": {
+            "pattern": "^[0-9a-f]{64}$",
+            "type": "string"
+          },
+          "shell": {
+            "type": "object"
           }
         },
         "required": [
-          "status"
+          "current_episodes",
+          "head",
+          "identity_revision",
+          "shell"
         ],
         "type": "object"
       },
@@ -15322,16 +15619,45 @@
         "type": "object"
       },
       "result": {
+        "additionalProperties": false,
         "properties": {
-          "statuses": {
+          "identities": {
             "items": {
+              "additionalProperties": false,
+              "properties": {
+                "device_id": {
+                  "type": "string"
+                },
+                "identity_revision": {
+                  "pattern": "^[0-9a-f]{64}$",
+                  "type": "string"
+                },
+                "mesh_id": {
+                  "type": "string"
+                },
+                "orchestrator_id": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "device_id",
+                "identity_revision",
+                "mesh_id",
+                "orchestrator_id"
+              ],
               "type": "object"
             },
+            "maxItems": 256,
             "type": "array"
+          },
+          "membership_revision": {
+            "pattern": "^[0-9a-f]{64}$",
+            "type": "string"
           }
         },
         "required": [
-          "statuses"
+          "identities",
+          "membership_revision"
         ],
         "type": "object"
       },

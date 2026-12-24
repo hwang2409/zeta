@@ -638,6 +638,14 @@ _MESH_TARGET = _params({
 })
 _MESH_SIGNED = _params({"tbs": OBJECT, "signature": {"type": "string", "pattern": "^[A-Za-z0-9_-]{86}$"}})
 _MESH_STATUS_LOCAL = _object({"state": STRING, "delivery": STRING, "status": _nullable(OBJECT)})
+_MESH_IDENTITY = {"mesh_id": STRING, "device_id": STRING, "orchestrator_id": STRING}
+_MESH_DAY = {"type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"}
+_MESH_CELL = _object({
+    "reason": _enum("security_event", "one_way_tap", "terminal_failure", "budget_exhausted",
+                    "unresolved_blocker", "requested_work_complete"),
+    "source_outcome": _enum("episode_opened", "episode_closed", "security_invalidated"),
+    "count": INTEGER, "first_occurred_at": STRING, "last_occurred_at": STRING,
+}, closed=True)
 _SESSION = {
     "mesh_status_publish": (_params({"expected_revision": _NONNEGATIVE, "lanes": _array(OBJECT),
                                       "blockers": _array(OBJECT), "recent_merges": _array(OBJECT)}), _MESH_STATUS_LOCAL),
@@ -645,8 +653,22 @@ _SESSION = {
     "mesh_status_rotate": (_params({"expected_revision": _NONNEGATIVE}), _MESH_STATUS_LOCAL),
     "mesh_status_recover": (_params({"expected_state": _enum("absent", "corrupt"),
                                       "confirm": {"const": True}}), _MESH_STATUS_LOCAL),
-    "mesh_status_verified_list": (_params(), _object({"statuses": _array(OBJECT)})),
-    "mesh_status_verified_get": (_params({"device_id": STRING}), _object({"status": _nullable(OBJECT)})),
+    "mesh_status_verified_list": (_params(), _object({"membership_revision": _REVISION,
+        "identities": {**_array(_object(_MESH_IDENTITY | {"identity_revision": _REVISION}, closed=True)), "maxItems": 256},
+    }, closed=True)),
+    "mesh_status_verified_get": (_params({"identity": _object(_MESH_IDENTITY, closed=True),
+                                          "expected_identity_revision": _REVISION}),
+        _object({"identity_revision": _REVISION, "head": _nullable(OBJECT), "shell": OBJECT,
+                 "current_episodes": {**_array(OBJECT), "maxItems": 64}}, closed=True)),
+    "mesh_status_history_list": (_params({"since_day": _MESH_DAY}), _object({
+        "completeness": _object({"state": {"const": "complete_since"}, "since": STRING, "through": STRING}, closed=True),
+        "days": {**_array(_object({"utc_day": _MESH_DAY, "day_revision": _REVISION}, closed=True)), "maxItems": 31},
+    }, closed=True)),
+    "mesh_status_history_day_get": (_params({"utc_day": _MESH_DAY}), _object({
+        "utc_day": _MESH_DAY, "day_revision": _REVISION,
+        "identities": {**_array(_object(_MESH_IDENTITY | {"cells": {**_array(_MESH_CELL), "maxItems": 18}},
+                                         closed=True)), "maxItems": 256},
+    }, closed=True)),
     "mesh_inspect": (_params(), _ref("MeshAuthority")),
     "mesh_attest": (_params({"capability": STRING, "target": _MESH_TARGET, "operation_id": STRING,
                              "payload_digest": STRING}), _MESH_SIGNED),

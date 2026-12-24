@@ -113,6 +113,8 @@ RESOLVE: dict[MethodDescriptor | tuple[str, str], Resolve] = {
     (mesh_status.FEATURE, "mesh_status_recover"): _O,
     (mesh_status.FEATURE, "mesh_status_verified_list"): _N,
     (mesh_status.FEATURE, "mesh_status_verified_get"): _N,
+    (mesh_status.FEATURE, "mesh_status_history_list"): _N,
+    (mesh_status.FEATURE, "mesh_status_history_day_get"): _N,
     (mesh.FEATURE, "mesh_inspect"): _N,
     (mesh.FEATURE, "mesh_attest"): _O,
     (mesh.FEATURE, "mesh_activate_policy"): _O,

@@ -5,15 +5,20 @@ import json
 import os
 import secrets
 import stat
+from datetime import datetime, timezone
 
 FENCE = "status.fence"
 RECEIVERS = "status_receivers.v1.json"
 EMPTY_HEAD = "sha256:" + hashlib.sha256(b"null").hexdigest()
 
 
+# The body is shipped to Python 3.8 over SSH.
 def empty_receivers(digest=EMPTY_HEAD, started=None):
     return {"version": 1, "state": "ready" if started is None else "rebuilding",
-            "rebuild_started_at": started, "authority_digest": digest, "heads": [], "shells": []}
+            "rebuild_started_at": started, "authority_digest": digest, "heads": [], "shells": [],
+            "authority_generation": None, "authority_changed_at": None,
+            "current_episodes": [], "tombstones": [], "history_days": [],
+            "history_observed_since": started or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")}  # noqa: UP017
 
 
 def _publish_format_file(home_fd: int, name: str, body: bytes) -> None:

@@ -114,6 +114,7 @@ _EXPECTED_OWNERSHIP = {
     Resolve.NONE: """
         mesh_authority_v1:mesh_inspect
         mesh_status_v1:mesh_status_verified_list mesh_status_v1:mesh_status_verified_get
+        mesh_status_v1:mesh_status_history_list mesh_status_v1:mesh_status_history_day_get
         list_sessions login_status login_providers ping list_projects
         project_show project_memory_log project_inbox state_sessions
         state_session state_agents state_background_tasks state_catalog
@@ -206,8 +207,13 @@ _MCP_OWNER = "zeta.mcp.management.MCPManagementService"
 # Valid inputs and the owner entry point each registered method must reach.
 _OWNER_FAILURE_CASES = {
     "mesh_status_get": (_STATUS_OWNER, {}),
-    "mesh_status_verified_list": ("zeta.mesh_status.receiver.MeshStatusReceiver.list_verified", {}),
-    "mesh_status_verified_get": ("zeta.mesh_status.receiver.MeshStatusReceiver.get_verified", {"device_id": "device"}),
+    "mesh_status_verified_list": ("zeta.mesh_status.receiver.MeshStatusReceiver.metadata", {}),
+    "mesh_status_verified_get": ("zeta.mesh_status.receiver.MeshStatusReceiver.verified_unit", {
+        "identity": {"mesh_id": "sha256:" + _REVISION, "device_id": "device", "orchestrator_id": "1" * 32},
+        "expected_identity_revision": _REVISION,
+    }),
+    "mesh_status_history_list": ("zeta.mesh_status.receiver.MeshStatusReceiver.history_metadata", {"since_day": "2026-01-01"}),
+    "mesh_status_history_day_get": ("zeta.mesh_status.receiver.MeshStatusReceiver.history_day", {"utc_day": "2026-01-01"}),
     "mesh_status_publish": (_STATUS_OWNER, {"expected_revision": 0, "lanes": [], "blockers": [], "recent_merges": []}),
     "mesh_status_recover": (_STATUS_OWNER, {"expected_state": "absent", "confirm": True}),
     "mesh_status_rotate": (_STATUS_OWNER, {"expected_revision": 1}),
@@ -1749,6 +1755,16 @@ STRUCTURED_ERROR_FIXTURES = (
         None,
         b'{"jsonrpc":"2.0","id":7,"error":{"code":-32005,"message":"child spawn operation capacity reached","data":{"code":"child_run_spawn_operation_capacity"}}}\n',
     ),
+    (ErrorDescriptor.MESH_STATUS_UNAVAILABLE, "mesh status read unavailable", None,
+     b'{"jsonrpc":"2.0","id":7,"error":{"code":-32005,"message":"mesh status read unavailable","data":{"code":"receiver_unavailable"}}}\n'),
+    (ErrorDescriptor.MESH_STATUS_IDENTITY_UNAVAILABLE, "mesh status read unavailable", None,
+     b'{"jsonrpc":"2.0","id":7,"error":{"code":-32005,"message":"mesh status read unavailable","data":{"code":"identity_unavailable"}}}\n'),
+    (ErrorDescriptor.MESH_STATUS_STALE_IDENTITY, "mesh status read unavailable", None,
+     b'{"jsonrpc":"2.0","id":7,"error":{"code":-32005,"message":"mesh status read unavailable","data":{"code":"stale_identity_revision"}}}\n'),
+    (ErrorDescriptor.MESH_STATUS_HISTORY_UNAVAILABLE, "mesh status read unavailable", None,
+     b'{"jsonrpc":"2.0","id":7,"error":{"code":-32005,"message":"mesh status read unavailable","data":{"code":"history_unavailable"}}}\n'),
+    (ErrorDescriptor.MESH_STATUS_DAY_UNAVAILABLE, "mesh status read unavailable", None,
+     b'{"jsonrpc":"2.0","id":7,"error":{"code":-32005,"message":"mesh status read unavailable","data":{"code":"day_unavailable"}}}\n'),
 )
 
 
@@ -1952,7 +1968,7 @@ def test_idempotent_child_run_spawn_feature_requires_control_and_is_epoch_21_gat
     assert storage_upgrade_signal(upgrade_21)["unavailable_features"] == ["mesh_authority_v1", "mesh_status_v1"]
     upgrade_23 = storage_upgrade(23)
     assert upgrade_23 is not None
-    assert upgrade_23.target_epoch == 26
+    assert upgrade_23.target_epoch == 27
     assert set(upgrade_23.features) == {
         StorageFeature.RELAY_INBOX_EFFECT, StorageFeature.MESH_STATUS, StorageFeature.MESH_STATUS_RECEIVERS,
     }
@@ -1961,4 +1977,4 @@ def test_idempotent_child_run_spawn_feature_requires_control_and_is_epoch_21_gat
     assert upgrade_25 is not None
     assert set(upgrade_25.features) == {StorageFeature.MESH_STATUS, StorageFeature.MESH_STATUS_RECEIVERS}
     assert storage_upgrade_signal(upgrade_25)["unavailable_features"] == ["mesh_status_v1"]
-    assert storage_upgrade(26) is None
+    assert storage_upgrade(27) is None

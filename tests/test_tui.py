@@ -2420,8 +2420,8 @@ def test_scrollback_stream_events_render() -> None:
     mesh_status = sample()["tbs"] | {"device_id": "laptop", "revision": 7}
     mesh_labels = {
         StreamEventType.MESH_STATUS_CHANGED: "mesh status: revision 7 · idle · pending",
-        StreamEventType.MESH_STATUS_VERIFIED: "mesh status verified: laptop · revision 7",
-        StreamEventType.MESH_STATUS_INVALIDATED: "mesh status removed: 1 · authority_changed",
+        StreamEventType.MESH_STATUS_VERIFIED: "mesh status: laptop · active · revision 7",
+        StreamEventType.MESH_STATUS_INVALIDATED: "mesh status: 1 · security invalidated",
     }
     fixtures = {
         StreamEventType.MESH_STATUS_CHANGED: StreamEvent(
@@ -2430,7 +2430,7 @@ def test_scrollback_stream_events_render() -> None:
         ),
         StreamEventType.MESH_STATUS_VERIFIED: StreamEvent(
             StreamEventType.MESH_STATUS_VERIFIED,
-            data=mesh_status,
+            data={"device_id": "laptop", "revision": 7, "presentation_state": "active", "dispositions": []},
         ),
         StreamEventType.MESH_STATUS_INVALIDATED: StreamEvent(
             StreamEventType.MESH_STATUS_INVALIDATED,

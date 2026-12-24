@@ -21,20 +21,27 @@ def _receiver(client):
     return MeshStatusReceiver(client.server.home, client.server.manager.observed_storage_epoch)
 
 
-async def verified_list(client, request_id, params, controller):
-    def work():
-        w.exact(params, "")
-        return {"statuses": _receiver(client).list_verified()}
+def _read(keys, method, *fields):
+    async def handle(client, request_id, params, controller):
+        from ...protocol import (
+            ErrorDescriptor,
+            FrameCodec,
+            ProtocolError,
+            mesh_status_read_error,
+        )
 
-    return await _work(client, work)
+        def work():
+            w.exact(params, keys)
+            return method(_receiver(client), *(params[field] for field in fields))
 
+        result = await _work(client, work)
+        if "code" in result:
+            raise mesh_status_read_error(result)
+        if not FrameCodec().response_fits(request_id, result):
+            raise ProtocolError(ErrorDescriptor.MESH_STATUS_UNAVAILABLE, "mesh status read unavailable")
+        return result
 
-async def verified_get(client, request_id, params, controller):
-    def work():
-        w.exact(params, "device_id")
-        return {"status": _receiver(client).get_verified(params["device_id"])}
-
-    return await _work(client, work)
+    return handle
 
 
 def _local(operation):
@@ -134,6 +141,12 @@ METHODS = (
     ResourceMethod("mesh_status_get", Access.READ, _local("get"), since="1.1"),
     ResourceMethod("mesh_status_rotate", Access.CONTROLLER_WRITE, _local("rotate"), since="1.1"),
     ResourceMethod("mesh_status_recover", Access.CONTROLLER_WRITE, _local("recover"), since="1.1"),
-    ResourceMethod("mesh_status_verified_list", Access.READ, verified_list, since="1.1"),
-    ResourceMethod("mesh_status_verified_get", Access.READ, verified_get, since="1.1"),
+    ResourceMethod("mesh_status_verified_list", Access.READ, _read("", lambda receiver, *args: receiver.metadata(*args)), since="1.1"),
+    ResourceMethod("mesh_status_verified_get", Access.READ,
+                   _read("identity expected_identity_revision", lambda receiver, *args: receiver.verified_unit(*args), "identity", "expected_identity_revision"),
+                   since="1.1"),
+    ResourceMethod("mesh_status_history_list", Access.READ,
+                   _read("since_day", lambda receiver, *args: receiver.history_metadata(*args), "since_day"), since="1.1"),
+    ResourceMethod("mesh_status_history_day_get", Access.READ,
+                   _read("utc_day", lambda receiver, *args: receiver.history_day(*args), "utc_day"), since="1.1"),
 )
