@@ -111,11 +111,12 @@ class _Harness:
         self.address = f"runner/{project}/receiver"
         self.bridge = self.make_bridge(home)
 
-    def make_bridge(self, home, session=_SESSION):
+    def make_bridge(self, home, session=_SESSION, *, recover_control=None):
         return RelayBridge(
             home, self.inbox, project_id=self.project, session_id=session,
             notify=lambda: self.owner_loop.call_soon_threadsafe(self.wakes.put_nowait, True),
             notice=self.notices.append, now=lambda: _NOW + timedelta(seconds=self.wire.time) + self.clock_offset, sleep=self.clock.sleep, transport=self.wire, start_task=self.start_task,
+            recover_control=recover_control,
         )
 
     def start_task(self, coroutine):
@@ -607,6 +608,26 @@ async def test_restore_retries_with_one_owner(harness):
     assert h.wire.calls["join"] == 2
     assert len(h.tasks) == 1
     assert len(h.wire.fake._active_streams(h.address)) == 1
+
+
+@pytest.mark.asyncio
+async def test_restore_recovers_control_while_relay_is_unavailable(harness):
+    h = harness
+    recovered = asyncio.Event()
+
+    async def recover_control():
+        recovered.set()
+
+    async def unavailable(_):
+        return httpx.Response(503, json={"error": "busy"})
+
+    await h.bridge.aclose()
+    h.bridge = h.make_bridge(h.home, recover_control=recover_control)
+    h.wire.faults["join"].append(unavailable)
+    await await_or_fail(h.bridge.restore(h.address), what="restore while relay is unavailable")
+    await await_or_fail(recovered.wait(), what="recover local custody without a relay join")
+    assert h.wire.calls["join"] == 1
+    assert h.wire.calls["stream"] == 0
 
 
 @pytest.mark.asyncio

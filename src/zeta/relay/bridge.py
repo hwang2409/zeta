@@ -145,6 +145,7 @@ class RelayBridge:
         self._on_state_change = on_state_change
         self._recover_control = recover_control
         self._control_wake = asyncio.Event()
+        self._control_task: asyncio.Task[None] | None = None
         self._lifecycle = asyncio.Lock()
         self._auth = asyncio.Lock()
         self._stop = asyncio.Event()
@@ -272,6 +273,9 @@ class RelayBridge:
         self._renew_error = None
         self._backoff = 1
         self._name = name
+        if self._recover_control is not None and self._control_task is None:
+            # Custody belongs to the session, not to any successful join.
+            self._control_task = self._start_task(self._recover_controls())
 
     def _install_join(self, join: Join) -> None:
         self._join = join
@@ -320,7 +324,14 @@ class RelayBridge:
     async def aclose(self) -> None:
         async with self._lifecycle:
             try:
-                await self._stop_owner()
+                try:
+                    await self._stop_owner()
+                finally:
+                    if self._control_task is not None:
+                        self._control_task.cancel()
+                        await _drain(self._control_task)
+                        if not self._control_task.cancelled():
+                            self._control_task.result()
             finally:
                 self._state, self._last_error = "closed", None
                 self._renew_error = None
@@ -440,8 +451,6 @@ class RelayBridge:
             asyncio.create_task(self._renew()),
             asyncio.create_task(self._stop.wait()),
         )
-        if self._recover_control is not None:
-            children += (asyncio.create_task(self._recover_controls()),)
         self._started.set()
         try:
             done, _ = await asyncio.wait(children, return_when=asyncio.FIRST_COMPLETED)
@@ -455,7 +464,7 @@ class RelayBridge:
 
     async def _recover_controls(self) -> None:
         assert self._recover_control is not None
-        while not self._stop.is_set():
+        while True:
             self._control_wake.clear()
             await self._recover_control()
             try:
