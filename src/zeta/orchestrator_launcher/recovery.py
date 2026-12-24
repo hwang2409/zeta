@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 from ..authority import AuthorityPolicy, AuthorityRefusal, wire
+from ..config.home_settings import HomeSettingsError
 from ..core.session_files import SessionError, atomic_publish_file
 from ..runtime.offload import await_joined_offload
 from .custody import FILE, ControlOwner, expire_pending
 from .dispatch_request import ChildRequest, decode_control
+from .launch import dispatch
+from .state import TransitionRefused
 
 
 def _pending(home, session):
@@ -104,9 +107,18 @@ async def recover(home, loop):
             if AuthorityPolicy(home)._now() >= wire.timestamp(entry["dispatch"]["expires_at"]):
                 continue
             request = decode_control(entry["dispatch"]["canonical_request"].encode()).request
-            if not isinstance(request, ChildRequest):
-                continue
-            code, terminal = await _child(loop, request)
+            if isinstance(request, ChildRequest):
+                code, terminal = await _child(loop, request)
+            else:
+                if loop._relay_session is None or not loop._durable_relay:
+                    continue
+                manager, _ = loop._relay_session
+                try:
+                    code, terminal = await dispatch(manager, entry, request)
+                except TransitionRefused as exc:
+                    code, terminal = exc.reason, False
+                except (AuthorityRefusal, HomeSettingsError, OSError, SessionError, ValueError):
+                    code, terminal = "state_unavailable", False
             if terminal or code != entry["state"]:
                 await await_joined_offload(_record, home, entry, code, terminal)
     except (AuthorityRefusal, OSError, SessionError, ValueError):

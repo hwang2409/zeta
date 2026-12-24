@@ -113,6 +113,7 @@ class _RelayControlEffect:
     target: AuthorityTarget
     payload: bytes = field(repr=False)
     expired: bool
+    launcher_inbox: ProjectInbox | None = field(default=None, repr=False)
     kind = "control"
 
     def effect_id(self, _receipt_id):
@@ -132,6 +133,10 @@ class _RelayControlEffect:
         self.require_binding(capability=row["capability"], target=self.target, payload=self.payload)
         w.require(w.sha(self.payload) == row["payload_digest"]
                   and w.object_digest("target", asdict(self.target)) == row["target_digest"], "effect_conflict")
+        if self.launcher_inbox is not None and row["state"] != "accepted":
+            from ..orchestrator_launcher.launch import require_supported
+
+            require_supported(self.launcher_inbox, self.target, self.request.request, expected_home_fd=store.fd)
         return custody.ControlOwner(store).prepare(
             state, row, asdict(self.target), self.request, accepted_at=accepted_at, now=now,
         )
@@ -241,7 +246,7 @@ def _ignore_control(home, mid):
     return False
 
 
-def _receive_control(home, record, row, carrier, *, device, project, session, expired):
+def _receive_control(inbox, home, record, row, carrier, *, device, project, session, expired, launcher=True):
     request = decode_control(row["body"].encode("utf-8"))
     w.require(row["kind"] == "change_request", "invalid_schema")
     # A control-shaped information row must not become model-visible inbox work.
@@ -258,14 +263,15 @@ def _receive_control(home, record, row, carrier, *, device, project, session, ex
     if env["authority"] == "operator_originated":
         # Relay provenance does not prove an active iMessage/web delivery.
         return _ignore_control(home, record["id"])
-    # Do not acquire custody without a downstream owner that can recover it.
-    w.require(isinstance(request.request, ChildRequest), "state_unavailable")
+    is_launcher = not isinstance(request.request, ChildRequest)
+    w.require(not is_launcher or launcher, "state_unavailable")
     try:
         metadata = read_session_metadata_locked(home / "sessions", session)
     except (FileNotFoundError, SessionError):
         raise w.AuthorityRefusal("target_mismatch") from None
     w.require(metadata.parent_session_id is None and metadata.project_id == project, "target_mismatch")
-    effect = _RelayControlEffect(_CONTROL_ADAPTER, record, request, target, payload, expired)
+    effect = _RelayControlEffect(_CONTROL_ADAPTER, record, request, target, payload, expired,
+                                 launcher_inbox=inbox if is_launcher else None)
     admission = AuthorityPolicy(home).admit(
         signed, payload, target,
         AdmissionFacts(source_project=address_project(row["from"]), budget=SessionTreeBudget(home, session, "0" * 32)),
@@ -275,14 +281,14 @@ def _receive_control(home, record, row, carrier, *, device, project, session, ex
     return False  # The control owner, not the project inbox, has custody.
 
 
-def receive(inbox, row, carrier, *, address, device, project, session, expired):
+def receive(inbox, row, carrier, *, address, device, project, session, expired, launcher=True):
     """Run inside the bridge's drained import worker, before acknowledging."""
     w.require(row["to"] == address, "target_mismatch")
     record = inbox.relay_record(row, project, session)
     home = inbox.registry.root.parent
     if _is_control(row):
-        return _receive_control(home, record, row, carrier, device=device, project=project, session=session,
-                                expired=expired)
+        return _receive_control(inbox, home, record, row, carrier, device=device, project=project, session=session,
+                                expired=expired, launcher=launcher)
     policy = AuthorityPolicy(home)
     mid = record["id"]
     if carrier is not None:

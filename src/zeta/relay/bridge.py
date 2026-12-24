@@ -680,6 +680,7 @@ class RelayBridge:
                     self._inbox, _inbox_message(message), message.authority_envelope, address=join.address,
                     device=self._device, project=self._project_id, session=self._session_id,
                     expired=message.expires_at <= self._now(),
+                    launcher=self._recover_control is not None and self._save_address is not None,
                 )
             except (AuthorityRefusal, OSError):
                 raise InboxError("cannot prove relay authority effect") from None

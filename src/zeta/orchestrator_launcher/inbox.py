@@ -8,8 +8,8 @@ from ..project_inbox_provenance import is_launcher_publication
 from ..storage_format import StorageFeature, feature_enabled
 from . import storage
 from .custody import ControlOwner
-from .reservation import SpawnReservation, _checked
-from .state import Publication
+from .reservation import SpawnReservation, _checked, _publication
+from .state import Lifecycle, Publication, ReceiptJoin, State
 
 
 class Publications:
@@ -55,13 +55,26 @@ def publications(inbox, project):
                     continue
                 mid = row['initial_work']['id']
                 snapshot.candidates.setdefault(mid, []).append((op, row, life.publication))
-            for row in retired['entries'].values():
-                wire.require(type(row) is dict, 'invalid_store')
-                op = row.get('launcher_operation_digest')
+            for op, row in retired['entries'].items():
+                wire.exact(row, 'launcher_operation_digest request_digest join project_id node_session_id '
+                                'session_id initial_work')
+                wire.require(row['launcher_operation_digest'] == op, 'effect_conflict')
+                wire.project(row['project_id'])
+                for name in ('node_session_id', 'session_id'):
+                    wire.pattern(row[name], r'[a-f0-9]{32}')
+                wire.pattern(row['request_digest'], r'[a-f0-9]{64}')
+                ReceiptJoin(**wire.exact(row['join'], 'receipt_id operation_key_digest payload_digest effect_digest '
+                                                      'carrier_id body_digest'))
+                if row['initial_work'] is not None:
+                    _publication(row, Lifecycle(State.RETIRING, 1, 0, Publication.COMMITTED, False), op)
+                    if row['project_id'] == project:
+                        snapshot.candidates.setdefault(row['initial_work']['id'], []).append(
+                            (op, row, Publication.COMMITTED),
+                        )
                 if op in active['records']:
-                    active_row = active['records'][op]
-                    if active_row['project_id'] == project and active_row['initial_work'] is not None:
-                        snapshot.candidates[active_row['initial_work']['id']].append(None)
+                    other = active['records'][op]
+                    if other['project_id'] == project and other['initial_work'] is not None:
+                        snapshot.candidates[other['initial_work']['id']].append(None)
             owner = ControlOwner(transaction)
             _, controls = stack.enter_context(owner.locked())
             state = transaction.read()

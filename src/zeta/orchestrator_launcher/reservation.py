@@ -174,7 +174,7 @@ class SpawnReservation:
             _checked(row, self.operation_digest)
             return row
 
-    def _transition(self, revision, transition, *, process=None, max_active=None, expected_home_fd=None):
+    def _transition(self, revision, transition, *, process=None, max_active=None, expected_home_fd=None, control=None):
         with storage.locked(self.home, self.device, create=True, expected_home_fd=expected_home_fd) as (
             publish, active, _,
         ):
@@ -193,6 +193,12 @@ class SpawnReservation:
                 wire.require(row["process"] is None and prior.state == State.STARTING, "effect_conflict")
                 row["process"] = asdict(process)
             row["lifecycle"] = asdict(life)
+            if control is not None:
+                request, receipt_id = control
+                key = request.identity.operation_digest
+                wire.require(key not in active["controls"], "operation_conflict")
+                wire.require(len(active["controls"]) < storage.MAX_CONTROLS, "authority_capacity")
+                active["controls"][key] = self._control_identity(request, receipt_id, life.generation)
             self._save(publish, active, row)
             return life
 
@@ -226,18 +232,33 @@ class SpawnReservation:
             return self.advance(life.revision, State.FAILED, failure=Failure.PROCESS_START_FAILED)
         return self.advance(life.revision, State.CRASHED, failure=Failure.PROCESS_EXITED)
 
-    def reserve_restart(self, transaction, receipt_id, config: NodeConfig, *, now):
+    def reserve_restart(self, authority, receipt_id, config: NodeConfig):
         """Prove the accepted restart request before reserving the next generation."""
-        store.require_lock()
-        row = self.snapshot(expected_home_fd=transaction.fd)
-        wire.require(config.device_id == self.device and row["config_digest"] == config.digest,
-                     "configuration_changed")
-        request = self._pending_control(transaction, row, receipt_id, "restart", now)
-        _lifecycle(row)._cas(request.expected_revision)
-        absent = self._process_and_lease_absent(row)
-        return self._transition(request.expected_revision, lambda life: life.begin_control(
-            request, old_process_and_lease_absent=absent,
-        ), max_active=config.max_active_launches, expected_home_fd=transaction.fd)
+        row = self.snapshot()
+        life = _lifecycle(row)
+        absent = life.state in {State.STOPPED, State.CRASHED} and self._process_and_lease_absent(row)
+        with authority._transaction() as transaction:
+            wire.require(self.snapshot(expected_home_fd=transaction.fd) == row, "effect_conflict")
+            wire.require(config.device_id == self.device and row["config_digest"] == config.digest,
+                         "configuration_changed")
+            request = self._pending_control(transaction, row, receipt_id, "restart", authority._now())
+            life._cas(request.expected_revision)
+            return self._transition(request.expected_revision, lambda prior: prior.begin_control(
+                request, old_process_and_lease_absent=absent,
+            ), max_active=config.max_active_launches, expected_home_fd=transaction.fd, control=(request, receipt_id))
+
+    def _control_identity(self, request, receipt_id, generation):
+        return {"spawn_operation_digest": self.operation_digest, "request_digest": request.identity.request_digest,
+                "action": request.action, "receipt_id": receipt_id, "generation": generation}
+
+    def control_progress(self, request, receipt_id):
+        with storage.locked(self.home, self.device) as (_, active, _):
+            life = _checked(active["records"][self.operation_digest], self.operation_digest)
+            progress = active["controls"].get(request.identity.operation_digest)
+            if progress is None:
+                return None
+            wire.require(progress == self._control_identity(request, receipt_id, life.generation), "operation_conflict")
+            return life
 
     def _pending_control(self, transaction, row, receipt_id, action, now):
         owner = ControlOwner(transaction)
@@ -268,7 +289,7 @@ class SpawnReservation:
             ) == (os.getpid(), live_birth(os.getpid()), epoch, generation), "effect_conflict")
             request = self._pending_control(transaction, row, receipt_id, "stop", now)
             self._transition(request.expected_revision, lambda prior: prior.begin_control(request, quiescent=True),
-                             expected_home_fd=transaction.fd)
+                             expected_home_fd=transaction.fd, control=(request, receipt_id))
 
     def stop_resident(self, receipt_id):
         """Send a bounded cooperative request, never a signal to a PID."""

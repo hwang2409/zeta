@@ -296,7 +296,11 @@ def test_initial_work_terminal_custody_requires_the_unique_exact_payload(tmp_pat
         monkeypatch.setattr(test_authority_policy, "NOW", trust.clock.now)
         monkeypatch.setattr(test_mesh_authority_upgrade, "NOW", trust.clock.now)
         policy_updates["budgets"] = test_authority_policy.policy_tbs()["budgets"] | {"max_daily_assignments": 4}
-    _, registry, project, _ = _projects(tmp_path)
+    if case in {"resident_handoff", "resident_stop"}:
+        registry = ProjectRegistry(home / "projects")
+        project = registry.create_project("launcher", "launcher fixture", str(tmp_path))
+    else:
+        _, registry, project, _ = _projects(tmp_path)
     registry._storage_lease.close()
     bootstrap_signed(trust, device="receiver", project=project.project_id, **policy_updates)
     registry = ProjectRegistry(home / "projects")
@@ -323,6 +327,10 @@ def test_initial_work_terminal_custody_requires_the_unique_exact_payload(tmp_pat
         payload = _payload(row, MID)
         signed = trust.envelope("work.request", payload, operation="relay:" + MID, target=asdict(target),
                                 one_shot=False, certificate_id=trust.session_certificate)
+        inbox = ProjectInbox(registry, sessions_root=home / "sessions")
+        if case in {"resident_handoff", "resident_stop"}:
+            _assert_resident_handoff(trust, manager, command, target, inbox, row, signed)
+            return
         # test-contract: seam use the real signed effect owner without enabling launcher relay ingress.
         effect = _RelayControlEffect(_CONTROL_ADAPTER, {"id": MID}, command, target, payload, False)
         decision = trust.policy.admit(signed, payload, target, AdmissionFacts(source_project=project.project_id,
@@ -345,10 +353,6 @@ def test_initial_work_terminal_custody_requires_the_unique_exact_payload(tmp_pat
         before = path.read_bytes()
         options = {"operation_digest": identity.operation_digest, "request_digest": identity.request_digest,
                    "session_id": session, "inbox": inbox}
-
-        if case in {"resident_handoff", "resident_stop"}:
-            _assert_resident_handoff(tmp_path, trust, manager, command, target, inbox, row, before, decision)
-            return
 
         if case == "wrong_home":
             # Reject a different home before attempting any inbox lookup.
@@ -621,7 +625,7 @@ def test_initial_work_terminal_custody_requires_the_unique_exact_payload(tmp_pat
         registry._storage_lease.close()
 
 
-def _assert_resident_handoff(tmp_path, trust, manager, command, node, inbox, relay_row, custody_bytes, admission):
+def _assert_resident_handoff(trust, manager, command, node, inbox, relay_row, signed):
     import asyncio
     import json
     import signal
@@ -631,15 +635,13 @@ def _assert_resident_handoff(tmp_path, trust, manager, command, node, inbox, rel
     from pathlib import Path
     from time import monotonic, sleep
 
-    from tests.test_authority_session import prepare
     from tests.test_orchestrator_launcher import CONFIG
     from tests.test_orchestrator_launcher import PROJECT as CONFIG_PROJECT
     from zeta.authority import AdmissionFacts
     from zeta.core.session_tree_budget import SessionTreeBudget
-    from zeta.orchestrator_launcher.adapter import live_birth
+    from zeta.orchestrator_launcher.adapter import ProcessProof, live_birth
     from zeta.orchestrator_launcher.headless import start_resident
-    from zeta.orchestrator_launcher.policy import Headless, parse_node_config
-    from zeta.orchestrator_launcher.provision import provision_resident
+    from zeta.orchestrator_launcher.launch import dispatch
     from zeta.orchestrator_launcher.reservation import SpawnReservation
     from zeta.orchestrator_launcher.state import State, TransitionRefused
     from zeta.relay.authority import (
@@ -649,26 +651,32 @@ def _assert_resident_handoff(tmp_path, trust, manager, command, node, inbox, rel
         receive,
     )
 
-    config = parse_node_config(CONFIG.replace(b'device_id = "dev"', b'device_id = "receiver"')
-                               .replace(b'launchers.dev', b'launchers.resident').replace(b'planner', b'general')
-                               .replace(CONFIG_PROJECT.encode(), node.project_id.encode())
-                               .replace(b'"codex"', b'"claude"').replace(b'"codec"', b'"claude-sonnet-4-6"'),
-                               device_id="receiver")
-    config = replace(config, launchers={"resident": replace(config.launchers["resident"],
-                     adapter=Headless(Path(sys.executable).with_name("zeta")))})
-    join = custody.ReceiptJoin(**wire.decode(custody_bytes)["rows"][admission.receipt_id]["join"])
-    reservation = SpawnReservation.reserve(trust.home, config, command.request, join, slug="receiver",
-                                           node_session=node.session_id)
-    reserved = reservation.snapshot()
-    session = reserved["session_id"]
-    address = reserved["relay_address"]
-    selection = config.select(command.request)
-    prepared = prepare(trust.home)
-    prepared = replace(prepared, project_id=node.project_id, settings=replace(
-        prepared.settings, provider=selection.profile.provider, model=selection.model, cwd=str(tmp_path),
-    ))
-    asyncio.run(provision_resident(reservation, config, command.request, trust.policy, manager, prepared))
-    proof = start_resident(reservation, config)
+    cfg = CONFIG.replace(b'device_id = "dev"', b'device_id = "receiver"')
+    cfg = (cfg.replace(b'launchers.dev', b'launchers.resident').replace(b'planner', b'general')
+          .replace(CONFIG_PROJECT.encode(), node.project_id.encode())
+          .replace(b'"codex"', b'"claude"').replace(b'"codec"', b'"claude-sonnet-4-6"')
+          .replace(b'/usr/bin/zeta', str(Path(sys.executable).with_name("zeta")).encode())
+          .replace(b'kind = "tmux"', b'kind = "headless"'))
+    config_file = trust.home / "mesh" / "node-launchers.toml"
+    config_file.write_bytes(b"\n".join(row for row in cfg.splitlines()
+                                       if not row.startswith((b"executable", b"tmux_"))))
+    config_file.chmod(0o600)
+    from zeta.orchestrator_launcher.launch import _config
+
+    config = _config(trust.home, "receiver")
+    address = relay_row["to"]
+    carrier = dict(relay_row, id=MID, created_at=wire.ts(trust.clock.now),
+                   expires_at=wire.ts(trust.clock.now + timedelta(minutes=1)))
+    assert not receive(inbox, carrier, wire.canonical(signed).decode(), address=address,
+                       device="receiver", project=node.project_id, session=node.session_id, expired=False)
+    custody_path = trust.home / "mesh" / custody.FILE
+    entry, = wire.decode(custody_path.read_bytes())["rows"].values()
+    assert entry["dispatch"]["canonical_request"] == command.canonical.decode()
+    assert asyncio.run(dispatch(manager, entry, command.request)) == (State.STARTING, False)
+    reservation = SpawnReservation(trust.home, config.device_id, command.request.identity.operation_digest)
+    launched = reservation.snapshot()
+    session, address = launched["session_id"], launched["relay_address"]
+    proof = ProcessProof(**launched["process"])
     expected = State.READY
     try:
         deadline = monotonic() + 10
@@ -769,8 +777,7 @@ def _assert_resident_handoff(tmp_path, trust, manager, command, node, inbox, rel
         source_project=node.project_id, budget=SessionTreeBudget(trust.home, node.session_id, "a" * 32),
     ), effect=effect)
     assert accepted.result == "permit", accepted.reason
-    with trust.policy._transaction() as transaction:
-        starting = reservation.reserve_restart(transaction, accepted.receipt_id, config, now=trust.clock.now)
+    starting = reservation.reserve_restart(trust.policy, accepted.receipt_id, config)
     assert starting.generation == proof.generation + 1
     replacement = start_resident(reservation, config)
     try:
@@ -782,8 +789,8 @@ def _assert_resident_handoff(tmp_path, trust, manager, command, node, inbox, rel
             sleep(0.05)
         else:
             pytest.fail("replacement resident did not adopt its generation")
-        with trust.policy._transaction() as transaction, pytest.raises(TransitionRefused):
-            reservation.reserve_restart(transaction, accepted.receipt_id, config, now=trust.clock.now)
+        with pytest.raises(TransitionRefused):
+            reservation.reserve_restart(trust.policy, accepted.receipt_id, config)
         assert reservation.snapshot()["process"] == asdict(replacement)
     finally:
         if live_birth(replacement.pid) == replacement.birth_token:
