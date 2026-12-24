@@ -13,6 +13,7 @@ from ..core.session_files import atomic_publish_file, open_session_file
 from ..memory.safety import contains_secret
 from ..storage_format import ACCEPTED_KEY_SETS, StorageFeature, feature_enabled
 from .dispatch_request import body_digest, capability_for, decode_control
+from .initial_work import derive, terminalize, validate_committed
 from .state import Failure, ReceiptJoin, Refusal, State
 
 FILE = "control-operations.json"
@@ -56,7 +57,9 @@ def validate_dispatch(payload):
 
 def _validate_row(row):
     pending = row.get("custody") == "dispatch_pending"
-    wire.exact(row, "join target action capability accepted_at custody state" + (" dispatch" if pending else ""))
+    committed = "published_committed" in row
+    variant = " dispatch" if pending else " terminal published_committed" if committed else ""
+    wire.exact(row, "join target action capability accepted_at custody state" + variant)
     wire.enum(row["custody"], {"dispatch_pending", "handed_off", "expired"})
     join = ReceiptJoin(**wire.exact(row["join"], "receipt_id operation_key_digest payload_digest effect_digest "
                                                "carrier_id body_digest"))
@@ -75,6 +78,9 @@ def _validate_row(row):
         wire.require(payload["created_at"] == row["accepted_at"] and request.action == action
                      and body_digest(request.canonical) == join.body_digest)
         request.require_binding(capability=cap, project=target["project_id"], session=target["session_id"])
+    if committed:
+        validate_committed(row)
+        wire.require(wire.timestamp(row["terminal"]["expires_at"]) == wire.timestamp(row["accepted_at"]) + KEEP)
     return join
 
 
@@ -191,6 +197,55 @@ class ControlOwner:
             _validate_row(rows[join.receipt_id])
             raw = self._encoded(rows)
             yield lambda: atomic_publish_file(directory, FILE, raw)
+
+    def commit_initial_work(self, receipt_id, *, operation_digest, request_digest, session_id, inbox, now):
+        """Replace the sole body with a witness while the exact inbox row is pinned.
+
+        The caller holds authority and the launcher delivery reservation. This
+        does not publish, release delivery, or grant trusted reads.
+        """
+        store.require_lock()
+        state = self._transaction.read()
+        with self.locked() as (directory, rows):
+            self.require_exact_rows(state, rows)
+            entry = rows.get(receipt_id)
+            wire.require(entry is not None, "effect_missing")
+            wire.require(entry["action"] == "spawn", "effect_conflict")
+            identity = {"operation_digest": operation_digest, "request_digest": request_digest,
+                        "session_id": session_id}
+            committed = entry.get("published_committed")
+            if committed is not None:
+                wire.require((committed["spawn_operation_digest"], committed["spawn_request_digest"],
+                              committed["target_session_id"]) == (operation_digest, request_digest, session_id),
+                             "effect_conflict")
+                os.fsync(directory)
+                return validate_committed(entry)
+            wire.require(entry["custody"] != "expired", "expired")
+            if (entry["custody"] == "dispatch_pending"
+                    and now >= wire.timestamp(entry["dispatch"]["expires_at"])):
+                del entry["dispatch"]
+                entry.update(custody="expired", state="state_unavailable")
+                atomic_publish_file(directory, FILE, self._encoded(rows))
+                raise wire.AuthorityRefusal("expired")
+            expected = derive(entry, now=now, **identity)
+            with inbox._held_directories(expected["to_project"]) as dirs:
+                found = []
+                name = expected["id"] + ".json"
+                for stage in dirs[:3]:
+                    try:
+                        found.append((stage, inbox._read_record(stage, name, dirs[3])))
+                    except FileNotFoundError:
+                        pass
+                wire.require(len(found) == 1, "effect_missing" if not found else "effect_ambiguous")
+                stage, record = found[0]
+                wire.require(stage == dirs[0], "effect_conflict")
+                rows[receipt_id] = terminalize(entry, record, now=now, **identity)
+                # A prior publication can have failed after its rename.
+                os.fsync(dirs[3])
+                os.fsync(stage)
+                _validate_row(rows[receipt_id])
+                atomic_publish_file(directory, FILE, self._encoded(rows))
+                return validate_committed(rows[receipt_id])
 
     def prove(self, authorities, *, sync=False):
         """Return only exact join failures; never create state on this path."""

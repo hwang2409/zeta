@@ -1,6 +1,7 @@
 """Epoch gating, exact custody and whole canonical-request secret screening."""
 from __future__ import annotations
 
+import os
 from dataclasses import asdict
 from datetime import UTC, datetime
 
@@ -161,3 +162,118 @@ def test_remaining_control_actions_screen_every_free_form_field(action, path):
     target[path[-1]] = "sk-test0123456789example"
     with pytest.raises(AuthorityRefusal, match="^secret_detected$"):
         decode_control(wire.canonical(row))
+
+
+@pytest.mark.parametrize("case", ("commit", "wrong_target", "duplicate", "expired", "missing"))
+def test_initial_work_terminal_custody_requires_the_unique_exact_payload(tmp_path, case):
+    from dataclasses import replace
+    from datetime import timedelta
+
+    from tests.test_authority_policy import make_trust
+    from tests.test_authority_session import PAYLOAD, bootstrap_signed, prepare
+    from tests.test_project_inbox import _projects
+    from zeta.authority import AdmissionFacts, AuthorityPolicy
+    from zeta.authority.session import SessionPreparation
+    from zeta.core.session import SessionManager
+    from zeta.core.session_operation import OperationIdentity
+    from zeta.core.session_tree_budget import SessionTreeBudget
+    from zeta.orchestrator_launcher.initial_work import initial_work_id
+    from zeta.project_inbox import ProjectInbox
+    from zeta.project_registry import ProjectRegistry
+    from zeta.relay.authority import _CONTROL_ADAPTER, _payload, _RelayControlEffect
+
+    home = tmp_path / ".zeta"
+    trust = make_trust(home, epoch=30)
+    _, registry, project, _ = _projects(tmp_path)
+    registry._storage_lease.close()
+    bootstrap_signed(trust, device="receiver", project=project.project_id)
+    registry = ProjectRegistry(home / "projects")
+    manager = SessionManager(home)
+    trust.policy = AuthorityPolicy(home, sessions=manager, clock=trust.clock)
+    try:
+        creation_target = AuthorityTarget("receiver", project.project_id)
+        creation = trust.envelope("session.create", PAYLOAD, operation="node", target=asdict(creation_target),
+                                  one_shot=False, certificate_id=trust.session_certificate)
+        facts = AdmissionFacts(session=SessionPreparation(lambda _: replace(prepare(home), project_id=project.project_id)))
+        admitted = trust.policy.admit(creation, PAYLOAD, creation_target, facts)
+        target = replace(creation_target, session_id=admitted.effect["id"])
+        node_budget = SessionTreeBudget(home, target.session_id, "a" * 32)
+        title, body = "test initial work", "check the worktree"
+        command = decode_control(wire.canonical({
+            "version": 1, "action": "spawn", "operation_id": "test-initial-work", "project_id": project.project_id,
+            "launcher_id": "resident", "profile_id": "general", "model": None, "workspace": {"kind": "project_root"},
+            "notify_on_complete": False, "initial_work": {"kind": "change_request", "title": title, "body": body},
+        }))
+        address = f"receiver/{project.project_id}/mesh-node"
+        row = {"from": address, "from_session_id": target.session_id, "to": address,
+               "to_session_id": target.session_id, "kind": "change_request", "title": "zeta orchestrator request v1",
+               "body": command.canonical.decode(), "in_reply_to": None}
+        payload = _payload(row, MID)
+        signed = trust.envelope("work.request", payload, operation="relay:" + MID, target=asdict(target),
+                                one_shot=False, certificate_id=trust.session_certificate)
+        # test-contract: seam use the real signed effect owner without enabling launcher relay ingress.
+        effect = _RelayControlEffect(_CONTROL_ADAPTER, {"id": MID}, command, target, payload, False)
+        decision = trust.policy.admit(signed, payload, target, AdmissionFacts(source_project=project.project_id,
+                                      budget=node_budget), effect=effect)
+        assert decision.result == "permit"
+        session = OperationIdentity.from_wire("test-initial-work", {}).session_id
+        identity = command.request.identity
+        message_id = initial_work_id(identity.operation_digest, session)
+        inbox = ProjectInbox(registry, sessions_root=home / "sessions")
+        item = {"schema_version": 1, "id": message_id, "from": {"project": "zeta-orchestrator", "session": session},
+                "to_project": project.project_id, "to_session": session if case != "wrong_target" else SESSION,
+                "kind": "change_request", "title": title, "body": body, "in_reply_to": None,
+                "created_at": wire.ts(trust.clock.now)}
+        if case != "missing":
+            with inbox._held_directories(project.project_id) as dirs:
+                inbox._publish_record(dirs[0], message_id + ".json", item)
+                if case == "duplicate":
+                    inbox._publish_record(dirs[2], message_id + ".json", item)
+        path = home / "mesh" / custody.FILE
+        before = path.read_bytes()
+        options = {"operation_digest": identity.operation_digest, "request_digest": identity.request_digest,
+                   "session_id": session, "inbox": inbox}
+        with trust.policy._transaction() as transaction:
+            owner = custody.ControlOwner(transaction)
+            if case != "commit":
+                reason = {"wrong_target": "effect_digest_mismatch", "duplicate": "effect_ambiguous",
+                          "expired": "expired", "missing": "effect_missing"}[case]
+                now = trust.clock.now + timedelta(days=7 if case == "expired" else 0)
+                with pytest.raises(AuthorityRefusal, match=f"^{reason}$"):
+                    owner.commit_initial_work(decision.receipt_id, now=now, **options)
+                if case == "expired":
+                    expired_entry = wire.decode(path.read_bytes())["rows"][decision.receipt_id]
+                    assert expired_entry["custody"] == "expired"
+                    assert "dispatch" not in expired_entry and "published_committed" not in expired_entry
+                    with pytest.raises(AuthorityRefusal, match="^expired$"):
+                        owner.commit_initial_work(decision.receipt_id, now=now, **options)
+                else:
+                    assert path.read_bytes() == before
+                return
+            digest = owner.commit_initial_work(decision.receipt_id, now=trust.clock.now, **options)
+        raw = path.read_bytes()
+        assert b"canonical_request" not in raw and body.encode() not in raw and title.encode() not in raw
+        entry = wire.decode(raw)["rows"][decision.receipt_id]
+        assert entry["custody"] == "handed_off"
+        assert entry["published_committed"]["initial_work_id"] == message_id
+        with AuthorityPolicy(home)._transaction() as transaction:
+            recovered = custody.ControlOwner(transaction).commit_initial_work(
+                decision.receipt_id, now=trust.clock.now + timedelta(days=7), **options,
+            )
+        assert recovered == digest and path.read_bytes() == raw
+        # Recovery of the custody digest is not authority to expose the work.
+        assert inbox.decorate(item)["authority"] == "information"
+        with inbox._held_directories(project.project_id) as dirs:
+            os.unlink(message_id + ".json", dir_fd=dirs[0])
+        with AuthorityPolicy(home)._transaction() as transaction:
+            assert custody.ControlOwner(transaction).commit_initial_work(
+                decision.receipt_id, now=trust.clock.now, **options,
+            ) == digest
+        with inbox._held_directories(project.project_id) as dirs, pytest.raises(FileNotFoundError):
+            inbox._read_record(dirs[0], message_id + ".json", dirs[3])
+        assert path.read_bytes() == raw
+    finally:
+        manager._storage_lease.close()
+        if manager.project_registry is not None:
+            manager.project_registry._storage_lease.close()
+        registry._storage_lease.close()
