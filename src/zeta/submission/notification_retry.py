@@ -81,6 +81,7 @@ class NotificationRetry:
         report_stopped: Callable[[str], None],
         report_held: Callable[[str], None],
         gated: Callable[[], bool],
+        durable: Callable[[], bool] = lambda: False,
     ) -> None:
         self._wake = wake
         self._has_notification = has_notification
@@ -89,6 +90,7 @@ class NotificationRetry:
         self._report_stopped = report_stopped
         self._report_held = report_held
         self._gated = gated
+        self._durable = durable
         self._call_later = lambda delay, timer_callback: (
             asyncio.get_running_loop().call_later(delay, timer_callback)
         )
@@ -149,6 +151,17 @@ class NotificationRetry:
             # the loop's notification gate owns the restart; a retry timer would only be rejected
             self.recovered()
             self._report_held(failure.message)
+            return
+        if self._durable() and retryable_notification_failure(failure):
+            # The staged fold and its wake timer own the next admission.
+            self._kind = None
+            self._ready = False
+            if not self._failure_reported:
+                self._failure_reported = True
+                self._report_failure(failure.message)
+            # Recheck the gate after provider handoff: a timer wake that arrived
+            # while this attempt still owned the provider may have coalesced.
+            self.request_wake()
             return
         if not self._handle_failure("history", failure):
             return

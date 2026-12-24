@@ -21,6 +21,13 @@ class TurnBinding:
         return {"op": "begin", "turn_id": self.turn_id} | RequestWake(self.source, self.notify).record()
 
 
+@dataclass(frozen=True, slots=True)
+class RetryBatch:
+    origin: str
+    ids: tuple[str, ...]
+    state: str
+
+
 def validate(row):
     w.require(type(row) is dict and type(row.get("turn_id")) is str and _TURN_ID(row["turn_id"]) is not None)
     op = w.enum(row.get("op"), ("begin", "terminal", "settle"))
@@ -105,10 +112,12 @@ def child_state(owner_dir, marker_key, marker):
     from ..core.agent_state import (
         LoadedAgentLifecycle,
         MissingAgentLifecycle,
+        _parse_agent_state,
         read_agent_lifecycle_state,
     )
+    from ..core.checkpoints import load_session_json
     from ..core.child_runs import child_run_path
-    from ..core.session_files import session_root
+    from ..core.session_files import read_session_file, session_root
 
     identity = marker.get("child_instance_id", marker_key)
     try:
@@ -116,6 +125,15 @@ def child_state(owner_dir, marker_key, marker):
         w.require(path == Path(marker["child_session_path"]), "wake_source_unavailable")
         with session_root(path) as fd:
             evidence = read_agent_lifecycle_state(fd, path / "agent_lifecycle.json")
+            if isinstance(evidence, MissingAgentLifecycle):
+                try:
+                    data = load_session_json(read_session_file(fd, "session_state.json", limit=2 * 1024 * 1024))
+                except FileNotFoundError:
+                    return "never_started"
+                state = _parse_agent_state(data, path / "session_state.json")
+                if cancelled := state["agent_canceled"]:
+                    w.require(cancelled["tool_call_id"] == marker["tool_call"]["id"], "wake_source_unavailable")
+                    return "cancelled"
     except FileNotFoundError:
         return "never_started"
     except (OSError, ValueError) as exc:
@@ -166,6 +184,12 @@ def child_owners(store):
                 owners.setdefault(identity, []).append((path, marker))
                 w.require(len(owners) <= 32 and len(owners[identity]) <= 2, "occurrence_capacity")
                 queue.append(child_path)
+                # An adopted run still lives below its original parent, even
+                # after that parent's own marker has been settled and removed.
+                parent = child_path.parent.parent
+                while parent != path:
+                    queue.append(parent)
+                    parent = parent.parent.parent
     return owners
 
 

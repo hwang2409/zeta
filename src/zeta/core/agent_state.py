@@ -812,39 +812,34 @@ class AgentStateMixin:
                 self._write_session_state(self.bash_cwd, self._todo_items)
             return child_id
 
-    def _finish_agent_child_unlocked(self, marker_key: str) -> bool:
+    def _remove_agent_child_unlocked(self, marker_key: str, expected=None) -> bool:
         self._load_session_state_file()
         marker = self._child_markers.get(marker_key)
         if marker is None:
             return False
-        if "wake_origin" in marker:
-            from ..authority import wire as w
-            from ..mesh_status import store as status_store
+        from ..authority import wire as w
 
-            w.require(status_store.held(self._storage_lease.home), "status_lock_order")
-            if marker["wake_origin"]["transfer"] is not None:
-                # A transferred marker is a durable receipt, not a runnable owner.
-                return False
-            from ..mesh_status.occurrence import child_state, settlement
-
-            outcome = child_state(self.session_dir, marker_key, marker)
-            w.require(outcome in {"completed", "failed", "cancelled"}, "wake_source_unavailable")
-            row = settlement(marker["wake_origin"]["origin_turn_id"], "child",
-                             marker.get("child_instance_id", marker_key), outcome)
-            self._append_many_unlocked([("wake_occurrence", row)])
+        w.require(marker.get("wake_origin") == expected, "wake_source_unavailable")
         self._child_markers.delete(marker_key)
         self._write_session_state(self.bash_cwd, self._todo_items)
         return True
 
-    def finish_agent_child(self, marker_key: str) -> None:
-        """Remove a child marker after its parent result is durable."""
+    def finish_agent_child(self, marker_key: str, *, root=None, stores=()) -> None:
+        """Settle a terminal child, then remove its target and any receipt."""
+        from ..agent.recovery_lease import settle_child_occurrence
         from ..mesh_status import store as status_store
 
         lease = self._storage_lease
-        with (status_store.authority_fence(lease.home, lease.observed_epoch, pinned_fd=lease.directory_fd),
-              self._append_lock()):
-            self._load()
-            self._finish_agent_child_unlocked(marker_key)
+        if status_store.enabled(lease.observed_epoch):
+            with status_store.authority_fence(lease.home, lease.observed_epoch, pinned_fd=lease.directory_fd):
+                self._load_session_state_file()
+                marker = self._child_markers.get(marker_key)
+                if marker is not None and "wake_origin" in marker and settle_child_occurrence(
+                    root or self, self, marker_key, stores,
+                ):
+                    return
+        with self._append_lock():
+            self._remove_agent_child_unlocked(marker_key)
 
     def mark_agent_parent(
         self,

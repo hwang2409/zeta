@@ -1005,6 +1005,7 @@ class ServeControl:
         agent_end: StreamEvent | None = None
         terminal_events: list[StreamEvent] = []
         notification_retry = False
+        retry_batch = None
 
         async def publish(
             event: StreamEvent,
@@ -1047,9 +1048,10 @@ class ServeControl:
                 if mesh:
                     from ..mesh_status.occurrence import TurnBinding
 
+                    retry_batch = loop.store.delivery_fold.wake_retry_batch()
                     await loop.store.begin_wake_occurrence(TurnBinding(turn_id, None))
                 async with aclosing(loop.run_notification_turn(
-                    occurrence_turn_id=turn_id if mesh else None,
+                    occurrence_turn_id=turn_id if mesh else None, retry_batch=retry_batch,
                     inbox_delivery=inbox_delivery,
                     host_environment=None
                     if host_commands is None
@@ -1103,8 +1105,10 @@ class ServeControl:
                     self._close_deferred_replay(session_id)
                     outcome = await self.deliveries.finalize_or_fail(
                         session_id, state, turn_id, outcome,
-                        agent_end=agent_end, mesh=mesh, notification_retry=notification_retry,
+                        agent_end=agent_end, mesh=mesh, notification_retry=notification_retry, retry_batch=retry_batch,
                     )
+        if mesh and notification_retry:
+            self._schedule_background_wake(session_id)
         for event in terminal_events:
             await self._event(event, session_id=session_id, turn_id=turn_id)
         if agent_end is not None:

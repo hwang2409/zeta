@@ -993,7 +993,10 @@ def finalize_agent_results(
                 child_store.finish_agent_parent()
             if child_store is not None:
                 prefix = owner.agent_instance_id or owner.store.session_id
-                owner.store.finish_agent_child(f"{prefix}:{child_store.session_id}")
+                owner.store.finish_agent_child(
+                    f"{prefix}:{child_store.session_id}", root=owner._background_owner.notification_store,
+                    stores=owner._background_owner.conversation_stores(),
+                )
                 owner._background_owner.mark_store_finished(child_store)
             owner._agent_child_turns.pop(call.id, None)
             owner._agent_child_types.pop(call.id, None)

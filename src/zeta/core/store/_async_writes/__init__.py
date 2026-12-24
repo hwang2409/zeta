@@ -259,6 +259,7 @@ class _WakeNotificationStateCommand(_StoreMutationCommand):
     ids: tuple[str, ...]
     state: str
     expected: frozenset[str]
+    origin: str | None = None
 
     def apply(self, store: Any) -> None:
         from ....authority import wire as w
@@ -268,12 +269,10 @@ class _WakeNotificationStateCommand(_StoreMutationCommand):
             if self.state == "runnable":
                 for key in self.ids:
                     owner = fold.wake_notifications.get(key)
-                    w.require(owner is not None, "wake_source_unavailable")
+                    w.require(owner is not None and (self.origin is None or owner["origin_turn_id"] == self.origin)
+                              and owner["retry_state"] in self.expected, "wake_source_unavailable")
                     if owner["retry_state"] == "waiting":
-                        terminal = fold.wake_result
-                        w.require(terminal is not None and terminal["state"] == "failed"
-                                  and terminal["turn_id"] == owner["origin_turn_id"], "wake_source_unavailable")
-                    w.require(owner["retry_state"] in self.expected | {"runnable"}, "wake_source_unavailable")
+                        w.require(owner["origin_turn_id"] in fold.wake_retry_allowed, "wake_source_unavailable")
             if rows := _wake_notification_rows(store, self.ids, self.state, self.expected):
                 store._append_many_unlocked(rows)
 
@@ -321,6 +320,7 @@ class _RecoverWakeOccurrencesCommand(_StoreMutationCommand):
 @dataclass(frozen=True, slots=True, kw_only=True)
 class _BeginWakeOccurrenceCommand(_StoreMutationCommand):
     row: dict[str, Any]
+    ordinary: bool = False
 
     def apply(self, store: Any) -> None:
         with _occurrence_fence(store), store._append_lock():
@@ -331,7 +331,7 @@ class _BeginWakeOccurrenceCommand(_StoreMutationCommand):
 
             fold = store._delivery_fold
             rows = []
-            if self.row["request_source"] in {"local", "imessage", "web"}:
+            if self.ordinary or self.row["request_source"] in {"local", "imessage", "web"}:
                 cancelled = [key for key, owner in fold.wake_notifications.items()
                              if owner["retry_state"] in {"waiting", "reserved"}]
                 rows.extend(_wake_notification_rows(store, cancelled, "cancelled", {"waiting", "reserved"}))
@@ -346,6 +346,7 @@ class _AppendTurnEndCommand(_StoreMutationCommand):
     inbox_message_ids: tuple[str, ...]
     mesh: bool = False
     notification_retry: bool = False
+    retry_batch: Any = None
 
     def apply(self, store: Any) -> None:
         if self.mesh:
@@ -361,22 +362,28 @@ class _AppendTurnEndCommand(_StoreMutationCommand):
                     return
                 from ....mesh_status.occurrence import settlement
 
-                owned = {key: owner for key, owner in store._delivery_fold.wake_notifications.items()
-                         if owner["origin_turn_id"] == terminal["turn_id"]}
+                fold = store._delivery_fold
+                batch = self.retry_batch
+                owned = {key: owner for key, owner in fold.wake_notifications.items()
+                         if owner["origin_turn_id"] == terminal["turn_id"] or (
+                             batch is not None and key in batch.ids and owner["origin_turn_id"] == batch.origin
+                             and owner["retry_state"] == "runnable"
+                         )}
                 rows = []
                 failed = terminal["state"] == "failed"
-                if failed:
-                    result = "waiting" if self.notification_retry else "failed"
-                    rows.extend(_wake_notification_rows(store, owned, result, {"runnable"}))
-                    if result == "failed":
-                        rows.extend(("wake_occurrence", settlement(terminal["turn_id"], "notification", key, "failed"))
-                                    for key, owner in owned.items() if owner["retry_state"] == "runnable")
-                cancelled = [key for key, owner in owned.items() if owner["retry_state"] in (
-                    {"reserved"} if failed else {"waiting", "reserved", "runnable"}
-                )]
-                rows.extend(_wake_notification_rows(store, cancelled, "cancelled", {"waiting", "reserved", "runnable"}))
-                rows.extend(("wake_occurrence", settlement(terminal["turn_id"], "notification", key, "cancelled"))
-                            for key in cancelled)
+                for key, owner in owned.items():
+                    origin, state = owner["origin_turn_id"], owner["retry_state"]
+                    if failed and state == "runnable":
+                        result = "waiting" if self.notification_retry and (
+                            origin == terminal["turn_id"] or origin in fold.wake_retry_allowed
+                        ) else "failed"
+                    elif state == "reserved" or not failed and state in {"runnable", "waiting"}:
+                        result = "cancelled"
+                    else:
+                        continue
+                    rows.extend(_wake_notification_rows(store, (key,), result, {state}))
+                    if result != "waiting":
+                        rows.append(("wake_occurrence", settlement(origin, "notification", key, result)))
                 store._append_many_unlocked([*rows, *self.rows(), ("wake_occurrence", terminal)])
             return
         if not self.inbox_message_ids:
@@ -451,6 +458,8 @@ class _StageDeliveryRequestCommand(_StoreMutationCommand):
     include_update_digest: bool = False
     occurrence_turn_id: str | None = None
 
+    retry_batch: Any = None
+
     def apply(self, store: Any) -> Any:
         from contextlib import nullcontext
 
@@ -461,7 +470,7 @@ class _StageDeliveryRequestCommand(_StoreMutationCommand):
                 self.notification_selector,
                 self.ignore_prompts,
                 self.prefer_question_answer,
-                self.include_update_digest, self.occurrence_turn_id,
+                self.include_update_digest, self.occurrence_turn_id, self.retry_batch,
             )
 
 
@@ -804,9 +813,10 @@ class _AppendChildRecoveredCommand(_StoreMutationCommand):
 @dataclass(frozen=True, slots=True, kw_only=True)
 class _FinishAgentChildCommand(_StoreMutationCommand):
     marker_key: str
+    root: Any = None
 
     def apply(self, store: Any) -> None:
-        store.finish_agent_child(self.marker_key)
+        store.finish_agent_child(self.marker_key, root=self.root)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -1487,6 +1497,7 @@ class AsyncDurableWritesMixin:
         prefer_question_answer: bool = False,
         include_update_digest: bool = False,
         occurrence_turn_id: str | None = None,
+        retry_batch: Any = None,
     ) -> Any:
         return await self._commit_storage_command(
             _StageDeliveryRequestCommand(
@@ -1496,13 +1507,13 @@ class AsyncDurableWritesMixin:
                 ignore_prompts=ignore_prompts,
                 prefer_question_answer=prefer_question_answer,
                 include_update_digest=include_update_digest,
-                occurrence_turn_id=occurrence_turn_id,
+                occurrence_turn_id=occurrence_turn_id, retry_batch=retry_batch,
             )
         )
 
-    async def update_wake_notifications(self, ids, state, *, expected):
+    async def update_wake_notifications(self, ids, state, *, expected, origin=None):
         await self._commit_storage_command(_WakeNotificationStateCommand(
-            ids=tuple(ids), state=state, expected=frozenset(expected),
+            ids=tuple(ids), state=state, expected=frozenset(expected), origin=origin,
         ))
 
     async def acknowledge_staged_delivery(

@@ -151,6 +151,7 @@ class NotificationInput:
     after_commit: Callable[[], bool] | None = None
     deadline: float | None = None
     tui_presented: bool = False
+    finish_child: tuple[str, ConversationStore, tuple[ConversationStore, ...]] | None = None
 
 
 type DeliveryInput = PromptInput | NotificationInput
@@ -289,7 +290,10 @@ def _commit_delivery_input(
             result_entries = (store._snapshot_entry(entry),)
             default_changed = True
             added = 1
-    changed = _run_after_commit(item, default=default_changed)
+    if item.finish_child is not None:
+        key, root, stores = item.finish_child
+        store.finish_agent_child(key, root=root, stores=stores)
+    changed = _run_after_commit(item, default=default_changed or item.finish_child is not None)
     return ProducerResult(result_entries, changed, added)
 
 
@@ -455,6 +459,7 @@ def _stage_delivery_request(
     prefer_question_answer: bool = False,
     include_update_digest: bool = False,
     occurrence_turn_id: str | None = None,
+    retry_batch=None,
 ) -> StagedDelivery:
     with store.pending_prompt_queue._lock():
         pending_prompts = [] if ignore_prompts else store.pending_prompt_queue._pending_unlocked()
@@ -465,20 +470,41 @@ def _stage_delivery_request(
                 if question is not None and question.data["state"] == "answered":
                     pending_prompts.insert(0, pending_prompts.pop(index))
                     break
-        priority = [
-            entry for entry in store._delivery_fold.active_notifications.values()
-            if entry.data.get("display_only") is not True
-        ]
-        prompt_entry, prompt_message, prompt_persisted = _select_prompt_delivery(
-            store, pending_prompts
+        fold = store._delivery_fold
+        priority = [entry for entry in fold.active_notifications.values()
+                    if entry.data.get("display_only") is not True]
+        if retry_batch is not None:
+            from ...authority import wire as w
+
+            # Only the admitted durable tuple can be reused. After its ack a
+            # later model step in this turn must not claim unrelated work.
+            present = [key for key in retry_batch.ids if key in fold.wake_notifications]
+            if present:
+                w.require(tuple(present) == retry_batch.ids, "wake_source_unavailable")
+            for key in present:
+                owner = fold.wake_notifications[key]
+                w.require(owner["origin_turn_id"] == retry_batch.origin
+                          and owner["retry_state"] in {retry_batch.state, "runnable"}, "wake_source_unavailable")
+            priority = [fold.active_notifications[key] for key in present]
+            include_update_digest = False
+            pending_prompts = []
+        elif occurrence_turn_id is not None:
+            priority = [entry for entry in priority if entry.id not in fold.wake_notifications
+                        or fold.wake_notifications[entry.id]["origin_turn_id"] == occurrence_turn_id]
+        prompt_entry, prompt_message, prompt_persisted = _select_prompt_delivery(store, pending_prompts)
+        notification_entries, notification_message, notification_persisted = notification_selector(
+            store, priority, notification_budget, token_counter, include_update_digest,
         )
-        notification_entries, notification_message, notification_persisted = (
-            notification_selector(
-                store, priority, notification_budget, token_counter, include_update_digest,
-            )
-        )
+        if retry_batch is not None:
+            w.require({entry.id for entry in notification_entries} == set(present), "wake_source_unavailable")
+        elif occurrence_turn_id is not None:
+            from ...authority import wire as w
+
+            w.require(all(entry.id not in fold.wake_notifications or
+                          fold.wake_notifications[entry.id]["origin_turn_id"] == occurrence_turn_id
+                          for entry in notification_entries), "wake_source_unavailable")
         reservation = None
-        if occurrence_turn_id is not None and notification_message is not None:
+        if retry_batch is None and occurrence_turn_id is not None and notification_message is not None:
             from ...mesh_status.occurrence import notification_reservations
 
             retry = notification_reservations(
@@ -696,6 +722,8 @@ def validate_delivery_input(item: DeliveryInput) -> DeliverySource:
         "macro_completion",
     }:
         raise ValueError("after_commit is not valid for this delivery kind")
+    if item.finish_child is not None and item.kind != "child_completion":
+        raise ValueError("finish_child requires child_completion")
     if item.tui_presented and item.kind != "task_exit":
         raise ValueError("tui_presented is only valid for task exits")
     return "notification"
@@ -727,6 +755,7 @@ class StepDeliveryStoreMixin:
         prefer_question_answer: bool = False,
         include_update_digest: bool = False,
         occurrence_turn_id: str | None = None,
+        retry_batch=None,
     ) -> StagedDelivery:
         return _stage_delivery_request(
             self,
@@ -735,7 +764,7 @@ class StepDeliveryStoreMixin:
             notification_selector,
             ignore_prompts,
             prefer_question_answer,
-            include_update_digest, occurrence_turn_id,
+            include_update_digest, occurrence_turn_id, retry_batch,
         )
 
     def _acknowledge_staged_delivery(

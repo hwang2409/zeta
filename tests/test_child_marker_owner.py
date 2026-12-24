@@ -498,12 +498,15 @@ async def test_mesh_child_capacity_survives_new_turns(tmp_path):
 
 @pytest.mark.platform
 @pytest.mark.asyncio
-async def test_mesh_child_transfer_repairs_copy_before_receipt(tmp_path):
+@pytest.mark.parametrize("cut", ["target-terminal", "root-settlement", "source-cleanup", "finished"])
+async def test_mesh_child_transfer_repairs_copy_before_receipt(tmp_path, monkeypatch, cut):
+    from contextlib import contextmanager
+
     from zeta.agent.recovery_lease import (
         open_child_store,
         repair_child_transfer_prefixes,
     )
-    from zeta.mesh_status.occurrence import TurnBinding
+    from zeta.mesh_status.occurrence import TurnBinding, settlement
 
     root = await asyncio.to_thread(ConversationStore, tmp_path / "sessions", session_id="root")
     origin = "a" * 32
@@ -542,5 +545,66 @@ async def test_mesh_child_transfer_repairs_copy_before_receipt(tmp_path):
             assert root.agent_children()["root:1:2"]["wake_origin"]["transfer"] is None
         finally:
             await asyncio.to_thread(source.close)
+        # Let the adopted run finish under an origin older than three newer turns.
+        await root.append_turn_end_async(origin, "error", mesh=True)
+        for new in ("b" * 32, "c" * 32, "d" * 32):
+            await root.begin_wake_occurrence(TurnBinding(new, "local"))
+            await root.append_turn_end_async(new, "completed", mesh=True)
+
+        def terminalize():
+            with ConversationStore(run_path.parent, session_id=run_path.name) as run:
+                run.start_agent_lifecycle(model="offline", handle="root:1:2", depth=2,
+                                          description="child", agent_type="general",
+                                          started_at="2026-01-01T00:00:00+00:00")
+                run.finish_agent_lifecycle("completed", final_result="done")
+
+        await asyncio.to_thread(terminalize)
+        lock = ConversationStore._append_lock
+        held = False
+
+        @contextmanager
+        def one_writer(store, *args, **kwargs):
+            nonlocal held
+            assert not held, "session append locks overlapped or re-entered"
+            with lock(store, *args, **kwargs) as acquired:
+                held = True
+                try:
+                    yield acquired
+                finally:
+                    held = False
+
+        # test-contract: seam instrument the actual writer to detect overlapping locks.
+        monkeypatch.setattr(ConversationStore, "_append_lock", one_writer)
+        remove = ConversationStore._remove_agent_child_unlocked
+
+        def cut_cleanup(store, key, expected=None):
+            if (cut == "root-settlement" and store.session_dir == source_path
+                    or cut == "source-cleanup" and store.session_dir == root.session_dir):
+                raise OSError("cut before cleanup")
+            return remove(store, key, expected)
+
+        if cut == "finished":
+            await asyncio.to_thread(root.finish_agent_child, "root:1:2")
+        elif cut != "target-terminal":
+            with monkeypatch.context() as crash:
+                # test-contract: seam fail just before the selected durable cleanup write.
+                crash.setattr(ConversationStore, "_remove_agent_child_unlocked", cut_cleanup)
+                with pytest.raises(OSError, match="cut before cleanup"):
+                    await asyncio.to_thread(root.finish_agent_child, "root:1:2")
+        await asyncio.to_thread(root.close)
+        root = await asyncio.to_thread(ConversationStore, tmp_path / "sessions", session_id="root")
+        await asyncio.to_thread(repair_child_transfer_prefixes, root)
+        await asyncio.to_thread(repair_child_transfer_prefixes, root)
+        assert "root:1:2" not in root.agent_children()
+        source = await asyncio.to_thread(open_child_store, root, source_path)
+        assert source is not None
+        try:
+            assert "root:1:2" not in source.agent_children()
+        finally:
+            await asyncio.to_thread(source.close)
+        rows = [root.entry(ref).data for ref in root.resident_refs() if ref.type == "wake_occurrence"]
+        assert [row for row in rows if row["op"] == "settle"] == [
+            settlement(origin, "child", "root:1:2", "completed"),
+        ]
     finally:
         await asyncio.to_thread(root.close)

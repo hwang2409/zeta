@@ -199,6 +199,8 @@ class SessionStartupMixin:
         await recovery_lease.activate_agent_children(self)
         self._background_owner.notification_recovery_ready(self.store)
         self.session_start()
+        if self.mesh_status_owner is not None and self.store.delivery_fold.wake_retry_batch() is not None:
+            self._background_owner.notify_wake()
         account_runtime = getattr(getattr(self, "account_context", None), "account_runtime", None)
         if account_runtime is not None:
             account_runtime.start_usage_refresh()

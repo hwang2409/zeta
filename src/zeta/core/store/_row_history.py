@@ -325,12 +325,12 @@ class TurnHistoryMixin:
         entry = self._delivery_fold.last_turn_end
         return self._snapshot_entry(entry) if entry is not None else None
 
-    async def begin_wake_occurrence(self: ConversationStore, binding) -> None:
+    async def begin_wake_occurrence(self: ConversationStore, binding, *, ordinary=False) -> None:
         from ...mesh_status.occurrence import validate
 
         row = binding.record()
         validate(row)
-        await self._commit_storage_command(_BeginWakeOccurrenceCommand(row=row))
+        await self._commit_storage_command(_BeginWakeOccurrenceCommand(row=row, ordinary=ordinary))
 
     async def recover_wake_occurrences(self: ConversationStore) -> None:
         from ._async_writes import _RecoverWakeOccurrencesCommand
@@ -345,12 +345,12 @@ class TurnHistoryMixin:
 
     async def append_turn_end_async(
         self: ConversationStore, turn_id: str, reason: TurnEndReason,
-        *, inbox_message_ids: tuple[str, ...] = (), mesh=False, notification_retry=False,
+        *, inbox_message_ids: tuple[str, ...] = (), mesh=False, notification_retry=False, retry_batch=None,
     ) -> None:
         data = {"turn_id": turn_id, "reason": reason}
         validate_turn_end_data(data)
         await self._commit_storage_command(_AppendTurnEndCommand(
-            data=data, inbox_message_ids=inbox_message_ids if reason == "completed" else (), mesh=mesh, notification_retry=notification_retry,
+            data=data, inbox_message_ids=inbox_message_ids if reason == "completed" else (), mesh=mesh, notification_retry=notification_retry, retry_batch=retry_batch,
         ))
 
 

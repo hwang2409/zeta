@@ -2259,3 +2259,64 @@ async def test_notification_agent_send_and_steering_share_one_ordered_snapshot(
     remaining = store.agent_notifications()
     assert len(remaining) == 1
     assert remaining[0].data["description"] == "second"
+
+
+@pytest.mark.platform
+@pytest.mark.asyncio
+async def test_tui_retries_durable_notification_without_rebinding(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    async def no_io():
+        pass
+
+    def app_with(store, backend):
+        loop = AgentLoop(backend, store, max_turns=3, skill_catalog=SkillCatalog.empty())
+        # test-contract: seam omit publication I/O while running the real TUI pipeline and writer.
+        loop.mesh_status_owner = SimpleNamespace(changed=lambda *_: None, close=no_io, start=no_io)
+        return TUIApp(loop, provider="codex", model="offline", console=Console(file=StringIO()))
+
+    original_call_later = asyncio.get_running_loop().call_later
+    timers = asyncio.Queue()
+
+    def call_later(delay, callback, *args, context=None):
+        # test-contract: seam fire only the durable wake timer without wall-clock waits.
+        if getattr(callback, "__qualname__", "") == "_NotificationBackoff._fire":
+            timer = _CapturedTimer(lambda: callback(*args))
+            timers.put_nowait((delay, timer))
+            return timer
+        return original_call_later(delay, callback, *args, context=context)
+
+    monkeypatch.setattr(asyncio.get_running_loop(), "call_later", call_later)
+    root = tmp_path / "sessions"
+    store = ConversationStore(root, session_id="root")
+    seed_completion(store, "child", child_session_path="/tmp/child", description="child", status="completed", text="done")
+    app = app_with(store, _NotificationBackend(failures={0}))
+    async with owned_app(app):
+        app._submissions.wake()
+        await await_or_fail(timers.get(), what="initial durable retry")
+        [owner] = store.delivery_fold.wake_notifications.values()
+        assert owner["origin_turn_id"] == store.last_turn_end().data["turn_id"]
+        assert owner["retry_state"] == "waiting"
+
+    store = ConversationStore(root, session_id="root")
+    backend = _NotificationBackend(failures={0}, errors={1: ErrorInfo("permission_error", "denied")})
+    app = app_with(store, backend)
+    async with owned_app(app):
+        app._submissions.wake()
+        delay, timer = await await_or_fail(timers.get(), what="reopened backoff")
+        assert delay == 1
+        timer.fire()
+        delay, timer = await await_or_fail(timers.get(), what="repeated failure backoff")
+        assert delay == 2
+        assert list(store.delivery_fold.wake_notifications.values()) == [owner]
+        timer.fire()
+        await await_or_fail(backend.call_started[1].wait(), what="second retry provider dispatch")
+        await wait_until(lambda: app.loop.notification_turn_state == "idle")
+        assert not store.delivery_fold.wake_notifications, app.console.file.getvalue()
+        assert not store.agent_notifications()
+        rows = [store.entry(ref).data for ref in store.resident_refs() if ref.type == "wake_occurrence"]
+        assert [row for row in rows if row["op"] == "settle"] == [{
+            "op": "settle", "turn_id": owner["origin_turn_id"], "kind": "notification",
+            "id": owner["notification_id"], "outcome": "failed",
+        }]
+        assert len(backend.calls) == 2

@@ -26,7 +26,11 @@ from ...agent.budget import (
     agent_tool_available,
 )
 from ...agent.durable import durable_message
-from ...agent.notifications import AgentNotificationMixin, _NotificationHold
+from ...agent.notifications import (
+    AgentNotificationMixin,
+    _NotificationBackoff,
+    _NotificationHold,
+)
 from ...agent.pending_delivery import (
     SHUTDOWN_DELIVERY_TIMEOUT_SECONDS,
     NotificationInput,
@@ -274,6 +278,7 @@ class AgentLoop(
         self._abort_admitted = False
         self._delivery_wake_pending = False
         self._notification_hold = _NotificationHold()
+        self._notification_backoff = _NotificationBackoff()
         self.explicit_finish = False
         self.stall_notice_minutes = DEFAULT_STALL_NOTICE_MINUTES
         self._explicit_finish_report: dict[str, object] | None = None
@@ -591,6 +596,7 @@ class AgentLoop(
                 if self.agent_depth == 0:
                     self._background_owner.set_wake_callback(None)
                 self._notification_hold.close()
+                self._notification_backoff.close()
                 await self._close_relay()
                 await self._drain_transcript_refreshes()
                 if cancel_background and self.agent_depth == 0:

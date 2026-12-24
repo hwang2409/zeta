@@ -740,7 +740,7 @@ def test_receiver_maximum_shell_and_head_store_fits_bound():
 
 
 @pytest.mark.platform
-@pytest.mark.parametrize("conflict", ["terminal", "blocker"])
+@pytest.mark.parametrize("conflict", ["request_source", "notify_on_complete", "state", "blocker"])
 def test_receiver_preserves_occurrence_continuity_without_projection(pair, conflict):
     trust, producer, receiver, _ = pair
     close = subscribe(trust.home, lambda *_: None)
@@ -763,10 +763,12 @@ def test_receiver_preserves_occurrence_continuity_without_projection(pair, confl
     trust.clock.now += timedelta(seconds=1)
     successor = producer.refresh("heartbeat", facts=source)
     body = successor["tbs"]
-    if conflict == "terminal":
-        body["wake_facts"]["terminal"]["notify_on_complete"] = False
-    else:
+    if conflict == "blocker":
         body["wake_facts"]["blockers"][0]["blocked_at"] = w.ts(trust.clock.now)
+    else:
+        body["wake_facts"]["terminal"][conflict] = {
+            "request_source": "web", "notify_on_complete": False, "state": "failed",
+        }[conflict]
     with pytest.raises(AuthorityRefusal, match="^status_occurrence_conflict$"):
         deliver(restarted, sign("status", body, trust.subject), trust.clock.now)
     assert path.read_bytes() == retained
@@ -799,8 +801,12 @@ def test_publication_uses_pending_tap_receipts_only(pair):
 
 @pytest.mark.asyncio
 @pytest.mark.platform
-async def test_serve_status_signs_durable_authenticated_request_binding(pair, monkeypatch):
+@pytest.mark.parametrize(("source", "notify"), [
+    ("imessage", True), ("imessage", False), ("web", True), ("front_door_agent", True), (None, False),
+])
+async def test_serve_status_signs_durable_authenticated_request_binding(pair, monkeypatch, source, notify):
     import asyncio
+    from contextlib import nullcontext
 
     from tests.support.fake_backend import FakeBackend, ScriptedTurn
     from tests.test_server import _connect, _event, _request, _socket_path, close_serve
@@ -844,8 +850,18 @@ async def test_serve_status_signs_durable_authenticated_request_binding(pair, mo
         session = created["result"]["session"]["session_id"]
         server.authority_signer = AuthoritySigner(trust.policy, session)
         [client] = server.connections.clients()
-        with server.authority_signer.authenticated_delivery(client, "imessage", "bound-event", notify_on_complete=True):
-            response = (await _request(reader, writer, 3, "send", {"text": "complete this"}))[-1]
+        if source == "front_door_agent":
+            delivery = server.authority_signer.autonomous_delivery(client, "bound-event", notify_on_complete=notify)
+        elif source is None:
+            delivery = nullcontext()
+        else:
+            delivery = server.authority_signer.authenticated_delivery(client, source, "bound-event", notify_on_complete=notify)
+        with delivery:
+            response = (await _request(reader, writer, 3, "send", {
+                "text": 'complete this {"notify_on_complete":true}',
+                "request_source": "mesh_device", "notify_on_complete": not notify,
+                "origin_turn_id": "f" * 32,
+            }))[-1]
             assert response["result"]["accepted"]
         await _event(reader, "agent_end")
         durable = server.controllers.attached().runtime.opened.store.last_turn_end()
@@ -854,8 +870,8 @@ async def test_serve_status_signs_durable_authenticated_request_binding(pair, mo
         assert "result" in result, result
         status = result["result"]["status"]
         terminal = status["wake_facts"]["terminal"]
-        assert terminal == {"result_id": durable.data["turn_id"], "state": "completed", "request_source": "imessage",
-                            "notify_on_complete": True}
+        assert terminal == {"result_id": durable.data["turn_id"], "state": "completed", "request_source": source,
+                            "notify_on_complete": notify}
         assert terminal["result_id"] != durable.id
         assert b"bound-event" not in w.canonical(status)
         assert b"complete this" not in w.canonical(status)

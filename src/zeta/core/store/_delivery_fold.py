@@ -121,6 +121,7 @@ class DeliveryFold:
         "wake_binding",
         "wake_notifications",
         "wake_result",
+        "wake_retry_allowed",
         "wake_terminal",
     )
 
@@ -150,6 +151,7 @@ class DeliveryFold:
         self.last_message: Message | None = None
         self.last_turn_end: ConversationEntry | None = None
         self.wake_notifications = {}
+        self.wake_retry_allowed = set()
         self.wake_binding = self.wake_terminal = self.wake_result = None
         self.completed_inbox_message_ids: frozenset[str] = frozenset()
         self._inbox_delivery: ConversationEntry | None = None
@@ -209,6 +211,7 @@ class DeliveryFold:
         new.last_message = self.last_message
         new.last_turn_end = self.last_turn_end
         new.wake_notifications = dict(self.wake_notifications)
+        new.wake_retry_allowed = set(self.wake_retry_allowed)
         new.wake_binding, new.wake_terminal, new.wake_result = self.wake_binding, self.wake_terminal, self.wake_result
         new.completed_inbox_message_ids = self.completed_inbox_message_ids
         new._inbox_delivery = self._inbox_delivery
@@ -351,7 +354,7 @@ class DeliveryFold:
 
                 if end.id != entry.parent_id or STATES[end.data["reason"]] != row["state"]:
                     raise ConversationIntegrityError("occurrence_conflict")
-                self.wake_result = self.wake_terminal
+                self._join_wake_terminal()
         elif row["kind"] == "notification":
             owner = self.wake_notifications.get(row["id"])
             if (owner is None or owner["origin_turn_id"] != row["turn_id"]
@@ -363,6 +366,29 @@ class DeliveryFold:
                 self.active_ordinary_updates.pop(key, None)
                 self.staged_notification_batches = self.staged_notification_batches.acknowledged(key)
             del self.wake_notifications[key]
+            if not any(o["origin_turn_id"] == row["turn_id"] for o in self.wake_notifications.values()):
+                self.wake_retry_allowed.discard(row["turn_id"])
+
+    def wake_retry_batch(self):
+        from ...mesh_status.occurrence import RetryBatch
+
+        for state in ("runnable", "waiting"):
+            for batch in self.staged_notification_batches.newest_first:
+                origin = None
+                ids = []
+                for key in batch.notification_ids:
+                    owner = self.wake_notifications.get(key)
+                    if owner is None or owner["retry_state"] != state:
+                        continue
+                    candidate = owner["origin_turn_id"]
+                    if state == "waiting" and candidate not in self.wake_retry_allowed:
+                        continue
+                    origin = origin or candidate
+                    if origin == candidate:
+                        ids.append(key)
+                if ids:
+                    return RetryBatch(origin, tuple(ids), state)
+        return None
 
     def has_split_wake_terminal(self) -> bool:
         end = self.last_turn_end
@@ -380,7 +406,7 @@ class DeliveryFold:
 
             if terminal["state"] != STATES[entry.data["reason"]]:
                 raise ConversationIntegrityError("occurrence_conflict")
-            self.wake_result = terminal
+            self._join_wake_terminal()
         else:
             self.wake_result = None
         delivery, self._inbox_delivery = self._inbox_delivery, None
@@ -394,6 +420,16 @@ class DeliveryFold:
             self.completed_inbox_message_ids |= frozenset(
                 message_id for message_id in ids if isinstance(message_id, str)
             )
+
+    def _join_wake_terminal(self) -> None:
+        terminal = self.wake_terminal
+        assert terminal is not None
+        self.wake_result = terminal
+        origin = terminal["turn_id"]
+        if terminal["state"] == "failed" and any(
+            owner["origin_turn_id"] == origin for owner in self.wake_notifications.values()
+        ):
+            self.wake_retry_allowed.add(origin)
 
     def _apply_message(self, entry: ConversationEntry) -> None:
         message = self._validated_message or Message.from_dict(entry.data["message"])

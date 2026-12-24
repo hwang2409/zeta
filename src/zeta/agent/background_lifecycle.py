@@ -285,7 +285,7 @@ def _decide_recovered_child(
         # the root session store, so the delegated end is repaired there.
         repair_delegated_child(loop.store, child_store, child_instance_id, home_epoch)
     _settle_recovered_child(loop, parent, marker, child_store, child_instance_id)
-    parent.finish_agent_child(marker_key)
+    parent.finish_agent_child(marker_key, root=loop._background_owner.notification_store, stores=stores.values())
 
 
 def _settle_recovered_child(

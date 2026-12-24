@@ -185,7 +185,7 @@ class DeliveryRequests:
             signer = control.server.authority_signer
             binding = (signer.capture_turn(ingress, turn_id) if signer is not None and signer.session_id == runtime.session_id
                        else TurnBinding(turn_id, None))
-            await loop.store.begin_wake_occurrence(binding)
+            await loop.store.begin_wake_occurrence(binding, ordinary=True)
         if delivery_id is None and request is None:
             await control.user_message(
                 value.display_text, "send", features, origin=value.origin,
@@ -427,7 +427,7 @@ class DeliveryRequests:
         outcome: TurnOutcome,
         *,
         inbox_message_ids: tuple[str, ...] = (),
-        mesh=False, notification_retry=False,
+        mesh=False, notification_retry=False, retry_batch=None,
     ) -> None:
         """Finish durable lifecycle work despite cancellation of the turn task."""
 
@@ -437,7 +437,7 @@ class DeliveryRequests:
                 state,
                 turn_id,
                 outcome,
-                inbox_message_ids=inbox_message_ids, mesh=mesh, notification_retry=notification_retry,
+                inbox_message_ids=inbox_message_ids, mesh=mesh, notification_retry=notification_retry, retry_batch=retry_batch,
             )
         )
         while not task.done():
@@ -455,7 +455,7 @@ class DeliveryRequests:
         outcome: TurnOutcome,
         *,
         inbox_message_ids: tuple[str, ...],
-        mesh=False, notification_retry=False,
+        mesh=False, notification_retry=False, retry_batch=None,
     ) -> None:
         # a completed turn keeps its unconsumed steering: continue_after_turn
         # starts the next turn with it once turn_end is published.
@@ -476,7 +476,7 @@ class DeliveryRequests:
         }[outcome]
         store = state.opened.store
         await store.append_turn_end_async(turn_id, turn_reason, inbox_message_ids=inbox_message_ids,
-                                          mesh=mesh, notification_retry=notification_retry)
+                                          mesh=mesh, notification_retry=notification_retry, retry_batch=retry_batch)
 
     async def finalize_or_fail(
         self,
@@ -486,7 +486,7 @@ class DeliveryRequests:
         outcome: TurnOutcome,
         *,
         agent_end: StreamEvent | None = None,
-        mesh=False, notification_retry=False,
+        mesh=False, notification_retry=False, retry_batch=None,
     ) -> TurnOutcome:
         """Finalize the turn; if that raises, end it as failed so the client
         still gets an error, turn_end, and agent_end, and no steer stays queued."""
@@ -495,7 +495,7 @@ class DeliveryRequests:
                 await self.finalize_turn(
                     session_id, state, turn_id, outcome,
                     inbox_message_ids=() if agent_end is None else agent_end.inbox_message_ids,
-                    mesh=mesh, notification_retry=notification_retry,
+                    mesh=mesh, notification_retry=notification_retry, retry_batch=retry_batch,
                 )
                 return outcome
             except Exception as exc:  # a raise here would wedge the session

@@ -736,7 +736,9 @@ async def _run_child(
             elif not store_bound:  # a bound store recorded its failure already
                 await prepare_setup_cancel()
                 await run_owner.complete_foreground("failed", failure, 0)
-            await loop.store._commit_storage_command(_FinishAgentChildCommand(marker_key=child_instance_id))
+            await loop.store._commit_storage_command(_FinishAgentChildCommand(
+                marker_key=child_instance_id, root=loop._background_owner.notification_store,
+            ))
         finally:
             await release_setup_store()
 

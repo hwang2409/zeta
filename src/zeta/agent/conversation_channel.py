@@ -780,16 +780,10 @@ class ConversationChannel:
             ),
         ))
 
-        def build(store: ConversationStore) -> NotificationInput:
-            def finish_parent_marker() -> bool:
-                store._finish_agent_child_unlocked(marker_key)
-                return True
-
+        def build(_store: ConversationStore) -> NotificationInput:
             return NotificationInput(
-                "child_completion",
-                data,
-                dedupe_key=child_instance_id,
-                after_commit=finish_parent_marker,
+                "child_completion", data, dedupe_key=child_instance_id,
+                finish_child=(marker_key, self._root_store, self._owner.conversation_stores()),
             )
 
         # Mirror a display-only copy onto the root transcript when the effective
@@ -972,19 +966,10 @@ class ConversationChannel:
 
         data = dict(entry.data)
 
-        def build(store: ConversationStore) -> NotificationInput:
-            def finish_marker() -> bool:
-                for key, marker in store.agent_children().items():
-                    if marker.get("child_instance_id") == child_instance_id:
-                        store._finish_agent_child_unlocked(key)
-                        break
-                return True
-
+        def build(_store: ConversationStore) -> NotificationInput:
             return NotificationInput(
-                "child_completion",
-                data,
-                dedupe_key=child_instance_id,
-                after_commit=finish_marker,
+                "child_completion", data, dedupe_key=child_instance_id,
+                finish_child=(child_instance_id, self._root_store, self._owner.conversation_stores()),
             )
 
         await self.produce_to_live_parent(child_instance_id, build)

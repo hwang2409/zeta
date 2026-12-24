@@ -59,31 +59,102 @@ def open_child_store(store: ConversationStore, path: Path) -> ConversationStore 
     )
 
 
-def repair_child_transfer_prefixes(root: ConversationStore) -> None:
-    """Complete the copy-before-receipt prefix before normal child recovery."""
+def _open_owner(root, path, stores, leases):
     from ..authority import wire as w
-    from ..mesh_status import store as status_store
-    from ..mesh_status.occurrence import child_owners, split_child_copies
 
-    if not any("wake_origin" in marker for marker in root.agent_children().values()):
-        return
+    for store in stores:
+        if store.session_dir == path and not store._closed:
+            return store
+    store = open_child_store(root, path)
+    w.require(store is not None, "wake_source_unavailable")
+    leases.enter_context(store)
+    w.require(leases.enter_context(store.orphan_recovery_lease()), "wake_source_unavailable")
+    return store
+
+
+def settle_child_occurrence(root, target, identity, stores=(), *, owners=None):
+    """Complete one terminal occurrence under the already-held status fence."""
+    from ..authority import wire as w
+    from ..mesh_status.occurrence import (
+        child_owners,
+        child_state,
+        settlement,
+        split_child_copies,
+    )
+
+    owners = child_owners(root) if owners is None else owners
+    copies = owners.get(identity)
+    if copies is None:
+        return False
+    w.require(not tuple(split_child_copies({identity: copies})), "wake_source_unavailable")
+    (target_path, marker), *receipts = sorted(copies, key=lambda item: len(item[0].parts))
+    if target_path != target.session_dir:
+        w.require(any(path == target.session_dir for path, _ in receipts), "wake_source_unavailable")
+        return True  # a receipt never settles or deletes itself
+    outcome = child_state(target_path, identity, marker)
+    w.require(outcome in {"completed", "failed", "cancelled"}, "wake_source_unavailable")
+    row = settlement(marker["wake_origin"]["origin_turn_id"], "child", identity, outcome)
+    if root.session_dir == target_path:
+        root = target
+    from ..mesh_status.occurrence import owner_session_id
+
+    w.require(":" not in owner_session_id(root.session_dir), "wake_source_unavailable")
+    with ExitStack() as leases:
+        receipt = None
+        if receipts:
+            (source_path, source_marker), = receipts
+            source = _open_owner(root, source_path, stores, leases)
+            receipt = source, source_marker["wake_origin"]
+        with root._append_lock():
+            prior = [root.entry(ref).data for ref in root._resident_rows.rows if ref.type == "wake_occurrence"]
+            w.require(any(item["op"] == "begin" and item["turn_id"] == row["turn_id"] for item in prior),
+                      "wake_source_unavailable")
+            matches = [item for item in prior if item["op"] == "settle" and item["kind"] == "child"
+                       and item["id"] == identity]
+            w.require(all(item == row for item in matches), "occurrence_conflict")
+            if not matches:
+                root._append_many_unlocked([("wake_occurrence", row)])
+            if root is target and not receipt:
+                target._remove_agent_child_unlocked(identity, marker["wake_origin"])
+                return True
+        # Never leave a receipt without its target, even if the process dies
+        # after either cleanup write. No session writers overlap.
+        if receipt:
+            source, origin = receipt
+            with source._append_lock():
+                source._remove_agent_child_unlocked(identity, origin)
+        with target._append_lock():
+            target._remove_agent_child_unlocked(identity, marker["wake_origin"])
+        return True
+
+
+def repair_child_transfer_prefixes(root: ConversationStore) -> None:
+    """Reconcile transfer and terminal prefixes before any child can run."""
+    from ..mesh_status import store as status_store
+    from ..mesh_status.occurrence import child_owners, child_state, split_child_copies
+
     lease = root._storage_lease
+    if not status_store.enabled(lease.observed_epoch) or not any(
+        "wake_origin" in marker for marker in root.agent_children().values()
+    ):
+        return
     with status_store.authority_fence(lease.home, lease.observed_epoch, pinned_fd=lease.directory_fd):
-        pending = tuple(split_child_copies(child_owners(root)))
-        if not pending:
-            return
+        owners = child_owners(root)
         with ExitStack() as leases:
-            stores = {root.session_dir: root}
-            for path in sorted({path for _, source, target in pending for path in (source, target)}):
-                if path in stores:
-                    continue
-                store = open_child_store(root, path)
-                w.require(store is not None, "wake_source_unavailable")
-                leases.enter_context(store)
-                w.require(leases.enter_context(store.orphan_recovery_lease()), "wake_source_unavailable")
-                stores[path] = store
-            for identity, source, target in pending:
-                stores[source].transfer_agent_child(stores[target], identity)
+            stores = [root]
+            for identity, source_path, target_path in tuple(split_child_copies(owners)):
+                source = _open_owner(root, source_path, stores, leases)
+                stores.append(source)
+                target = _open_owner(root, target_path, stores, leases)
+                stores.append(target)
+                source.transfer_agent_child(target, identity)
+            owners = child_owners(root)
+            for identity, copies in owners.items():
+                path, marker = min(copies, key=lambda item: len(item[0].parts))
+                if child_state(path, identity, marker) in {"completed", "failed", "cancelled"}:
+                    target = _open_owner(root, path, stores, leases)
+                    stores.append(target)
+                    settle_child_occurrence(root, target, identity, stores, owners=owners)
 
 
 def acquire_recovery_subtree(

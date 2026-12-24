@@ -102,7 +102,8 @@ async def prepare_delivery(
         "delivery claim", "claiming delivery",
         partial(flow.claim_request, options.cause, foreground=foreground,
                 include_update_digest=options.include_update_digest,
-                occurrence_turn_id=getattr(loop, "_mesh_occurrence_id", None)),
+                occurrence_turn_id=getattr(loop, "_mesh_occurrence_id", None),
+                retry_batch=getattr(loop, "_mesh_retry_batch", None)),
     )
     if (event := flow.announce_notification_context(claim)) is not None:
         yield event
