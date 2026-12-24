@@ -4,6 +4,7 @@ from . import (
     account_list,
     agent_catalog,
     child_control,
+    controller_auth,
     home_instruction,
     home_settings,
     interaction,
@@ -42,4 +43,5 @@ FAMILIES = (
     telemetry_evidence,
     mesh,
     mesh_status,
+    controller_auth,
 )

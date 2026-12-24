@@ -1064,6 +1064,9 @@ def assistant_text(message: Message) -> str:
 
 
 class StreamEventType(StrEnum):
+    ROOT_AUTHORIZATION_REQUIRED = "root_authorization_required"
+    ROOT_AUTHORIZATION_CHANGED = "root_authorization_changed"
+    ROOT_AUTHORIZATION_AVAILABILITY_CHANGED = "root_authorization_availability_changed"
     MESH_STATUS_CHANGED = "mesh_status_changed"
     MESH_STATUS_VERIFIED = "mesh_status_verified"
     MESH_STATUS_INVALIDATED = "mesh_status_invalidated"

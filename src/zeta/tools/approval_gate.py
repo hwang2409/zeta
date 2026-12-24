@@ -166,11 +166,11 @@ class ApprovalGate:
             try:
                 action = await asyncio.to_thread(self.authority, capability)
                 admission = None if action is None else await asyncio.to_thread(self._admit_action, action)
-            except (AuthorityRefusal, OSError, StorageFormatError):
-                reason = "tap_required" if action is not None and action.capability in ROOT_ONLY else "mesh authority refused"
+            except AuthorityRefusal as exc:
+                reason = exc.code if exc.code == "root_effect_owner_unavailable" else "mesh authority refused"
                 return done(_denied(tool_call.id, reason))
-            if action is not None and action.capability in ROOT_ONLY and admission is None:
-                return done(_denied(tool_call.id, "tap_required"))
+            except (OSError, StorageFormatError):
+                return done(_denied(tool_call.id, "mesh authority refused"))
             if admission is not None:
                 if admission.duplicate or admission.result != "permit":
                     return done(_denied(tool_call.id, "operation_replayed" if admission.duplicate else admission.result))
@@ -244,10 +244,13 @@ class ApprovalGate:
 
     @staticmethod
     def _admit_action(action: ApprovalAuthority, *, execution_recheck: bool = False):
+        if action.capability in ROOT_ONLY:
+            # Tool approval is not a durable domain operation owner.
+            raise AuthorityRefusal("root_effect_owner_unavailable")
         request = action.request
         if request is None:
             return None
-        if request.capability != action.capability or action.capability not in ROOT_ONLY | {"repo.merge"}:
+        if request.capability != action.capability or action.capability != "repo.merge":
             raise AuthorityRefusal("capability_mismatch")
         return request.policy.admit(request.envelope, request.payload, request.target, request.facts,
                                     capability=action.capability, execution_recheck=execution_recheck)

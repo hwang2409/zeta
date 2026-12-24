@@ -652,13 +652,34 @@ def test_strict_production_validators_are_bound_to_registry(
     }
     window_event["event_id"] = _window_event_id("root", "2026-12-17", "renewal", window_event)
     from tests.test_mesh_status import sample
-    from zeta.authority import wire
+    from zeta.authority import root_effects, wire
     from zeta.mesh_status import schema as status_schema
     from zeta.mesh_status.occurrence import validate_retry_state_metadata
     from zeta.mesh_status.receiver import decode_receivers
     from zeta.mesh_status.store import empty_receivers
 
+    root_id = wire.sha(b"test root")
+    challenge_id = "a" * 32
+    challenge = {
+        "version": 1, "challenge_id": challenge_id, "challenge_nonce": "A" * 43,
+        "created_at": "2026-01-01T00:00:00.000000Z", "expires_at": "2026-01-01T00:05:00.000000Z",
+        "root_key_id": root_id, "authority_security_digest": wire.sha(b"head"),
+        "policy_id": "test-policy", "policy_revision": 1, "operation_id": "test-operation",
+        "target_digest": wire.sha(b"target"), "payload_digest": wire.sha(b"payload"),
+        "effect_kind": "delete_operation", "effect_id": "test-effect", "capability": "data.delete",
+        "confirmation_facts": {"kind": "data.delete", "count": 1, "resource": {"kind": "test", "id": "fixture"}},
+    }
+    challenge["effect_digest"] = root_effects.digest_effect(challenge)
+    root_shape = "mesh.root_authorization.v1"
+    root_row = {**dict.fromkeys(("handoff_secret_digest", "root_proof_digest", "verification_kind",
+                                 "authenticator_counter", "receipt_id", "authorized_at", "consumed_at",
+                                 "canceled_at", "invalidated_at", "effect_result_digest")),
+                "version": 1, "challenge_id": challenge_id, "challenge_revision": 1,
+                "challenge_tbs": challenge, "state": "pending"}
+
     cases = [
+        ShapeCase(root_shape, lambda payload: root_effects.validate_rows([payload], {root_id}),
+                  root_row, frozenset(root_row)),
         ShapeCase(
             "wake_retry_message_metadata",
             validate_retry_state_metadata,
@@ -1904,4 +1925,4 @@ def test_epoch_21_combined_registry_shapes_require_single_epoch_bump() -> None:
     mesh_parent = {**same_epoch_predecessor, "writer_epoch": 23}
     combined = storage_format.registry_dump()
     compare_registry_dumps(mesh_parent, combined)
-    assert combined["writer_epoch"] == 27
+    assert combined["writer_epoch"] == 28

@@ -83,7 +83,8 @@ DEFS: dict[str, dict[str, object]] = {
         "operator_key_id": _nullable(STRING), "recovery_key_id": _nullable(STRING),
         "active_certificates": INTEGER,
         "effect_mismatch": _nullable(_ref("MeshEffectMismatch")),
-    }),
+    }, {"root_authorization": _ref("RootAuthorizationProjection"),
+        "parent_root_authorization": _ref("RootAuthorizationProjection")}),
     "MeshEffectMismatch": _object({"count": INTEGER, "digest": {"type": "string", "pattern": "^[0-9a-f]{64}$"}}),
     "DeliveryToolPolicySummary": {
         **_object({
@@ -368,6 +369,9 @@ _EVENT_FIELDS: dict[str, tuple[dict[str, object], dict[str, object]]] = {
         "heads": {"type": "array", "maxItems": 256, "items": _object({"device_id": STRING, "orchestrator_id": STRING})},
         "reason": _enum("authority_changed", "expired", "rotated", "superseded"), "authority_state_revision": INTEGER,
     })}, {}),
+    "root_authorization_required": ({"data": _ref("RootAuthorizationRequired")}, {}),
+    "root_authorization_changed": ({"data": _ref("RootAuthorizationChanged")}, {}),
+    "root_authorization_availability_changed": ({"data": _ref("RootAuthorizationAvailabilityChanged")}, {}),
     "mesh_authority_effect_mismatch": ({"data": _ref("MeshEffectMismatch")}, {}),
     "delivery_tool_policy_changed": ({"data": _ref("DeliveryToolPolicySummary")}, {}),
     "session_tree_budget_window_changed": ({"data": _ref("SessionTreeBudgetWindowEvent")}, {}),

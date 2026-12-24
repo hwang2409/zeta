@@ -931,6 +931,12 @@ def _mesh_lines(projection: AuthorityProjection) -> list[str]:
         lines.append(f"mesh operator root: {projection.operator_key_id}")
     if projection.recovery_key_id is not None:
         lines.append(f"mesh recovery root: {projection.recovery_key_id}")
+    from ..authority.root_projection import render_view_lines
+
+    if projection.root_authorization is not None:
+        lines.extend(render_view_lines("root authorization", projection.root_authorization))
+    if projection.parent_root_authorization is not None:
+        lines.extend(render_view_lines("parent root authorization", projection.parent_root_authorization))
     return lines
 
 

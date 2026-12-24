@@ -12,6 +12,7 @@ from rich.text import Text
 
 from ...core.session import env_home
 from ...diagnostics.tui_stalls import start_tui_stall_watchdog
+from ...protocol.types import StreamEvent, StreamEventType
 from ...subscription_proxy.status import read_process_status
 from .. import theme
 from ..cards.picker_card import PickerCardControl
@@ -177,6 +178,7 @@ class PromptRuntimeMixin:
             zeta_home=self._zeta_home or env_home(),
             session_id=self.loop.store.session_id,
         )
+        stop_root_events = None
         try:
             if self._stop_child_activity_watch is None:
                 self._stop_child_activity_watch = self._presenter.watch_child_activity(
@@ -184,6 +186,16 @@ class PromptRuntimeMixin:
                 )
             if not resume_ui:
                 self._begin_startup_replay()
+            # Mark startup replay active before awaiting subscription so it
+            # cannot appear complete before the transcript has loaded.
+            if policy := getattr(self, "_authority_policy", None):
+                loop = asyncio.get_running_loop()
+
+                def receive(kind, data):
+                    if not loop.is_closed():
+                        loop.call_soon_threadsafe(self._handle_background_event, StreamEvent(StreamEventType(kind), data=data))
+
+                stop_root_events = await asyncio.to_thread(policy._root_effects.subscribe, receive)
             if (
                 getattr(self, "observer_host", None) is not None
                 and getattr(self, "_observer_start", None) is None
@@ -278,6 +290,8 @@ class PromptRuntimeMixin:
             # Covers failures before the inner cleanup (a prompt crash during
             # activation); a no-op once the inner cleanup restored the queue.
             self._restore_startup_submissions()
+            if stop_root_events is not None:
+                await asyncio.to_thread(stop_root_events)
             proxy_status.cancel()
             await asyncio.gather(proxy_status, return_exceptions=True)
             if watchdog is not None:

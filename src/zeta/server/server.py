@@ -8,7 +8,6 @@ import secrets
 import socket
 import time
 from collections.abc import Awaitable, Callable, Iterator, Mapping
-from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
 from types import MappingProxyType, TracebackType
@@ -16,6 +15,7 @@ from typing import Any
 
 from .._unix_permissions import prepare_socket_directory
 from ..accounts.home import keep_request_admission
+from ..authority import AuthorityPolicy
 from ..authority.signer import AuthoritySigner
 from ..config import home_settings
 from ..config.settings import load_settings
@@ -49,26 +49,24 @@ from .control import ServeControl
 from .diagnostics import capture_peer_identity, log_stuck_holder
 from .handlers.projects import ProjectRequests
 from .handlers.registry import dispatch as _dispatch_request
-from .handlers.registry import state_read_available
 from .handlers.request_errors import request_error_frame
 from .handlers.resources._home_approval import HomeApproval
 from .handlers.resources._mcp_auth import MCPAuth, MCPAuthConnection
+from .handshake.negotiation import HelloNegotiation, negotiate_hello
 from .parking import ParkedPairs
 from .protocol import (
+    DIRECT_ONLY_METHODS,
     MAX_FRAME_BYTES,
+    ROOT_AUTHORIZATION_METHODS,
     ErrorDescriptor,
     EventDescriptor,
-    FeatureDescriptor,
     FrameCodec,
     FrameWriteOwner,
     MethodDescriptor,
     ProtocolError,
     _Frame,
     hello_result,
-    negotiate_protocol_version,
-    negotiated_features,
     resource_error,
-    storage_gated_off,
     storage_upgrade_signal,
 )
 from .runtime import BackendFactory, ServerRuntime
@@ -159,6 +157,7 @@ class ZetaServer:
         if authority_signer is not None and authority_signer.policy.home != self.home.absolute():
             raise ValueError("authority signer must use the serve home")
         self.authority_signer = authority_signer
+        self.authority_policy = AuthorityPolicy(self.home)
         self.socket_path = (
             Path(socket_path).expanduser().resolve()
             if socket_path is not None
@@ -662,16 +661,6 @@ class ZetaServer:
         await client.run(hello)
 
 
-@dataclass(frozen=True)
-class _HelloNegotiation:
-    protocol_version: str
-    client_version: str | None
-    features: tuple[str, ...]
-    role: object
-    extended: bool
-    requested_features: bool
-
-
 class _Client:
     def __init__(
         self,
@@ -996,6 +985,8 @@ class _Client:
         if not await self._write(frame):
             return
         method, request_id = request["method"], request["id"]
+        if method in DIRECT_ONLY_METHODS:
+            return
         message = "serve request failed: %s id=%r"
         if (failure := settlement.failure) is not None:
             assert failure.request_disposition is not None
@@ -1019,6 +1010,9 @@ class _Client:
         Tasks the handler starts (a send's turn) copy this context. A malformed
         carrier is ignored whole and leaves only a value-free event on the span.
         """
+        if request["method"] in DIRECT_ONLY_METHODS:
+            yield
+            return
         telemetry = self.server.telemetry
         # hello itself is never parented: features are still empty while it runs
         received = request["trace_context"] if "otel" in self.features else {}
@@ -1251,7 +1245,7 @@ class _Client:
                 raise first
 
     async def _route_hello(self, params: dict[str, Any]) -> tuple[bool, object]:
-        hello = self._negotiate_hello(params)
+        hello = await negotiate_hello(self, params)
         deadline = control_module.CONTROLLER_HANDOFF_DEADLINE_SECONDS
         if hello.role == "controller":
             start = time.monotonic()
@@ -1298,7 +1292,7 @@ class _Client:
             raise
         return True, result
 
-    def _admit_controller_hello(self, hello: _HelloNegotiation) -> HelloAdmission | None:
+    def _admit_controller_hello(self, hello: HelloNegotiation) -> HelloAdmission | None:
         if hello.role != "controller":
             return None
         try:
@@ -1313,7 +1307,7 @@ class _Client:
         self._hello_admission = admission
         return admission
 
-    def _claim_hello_role(self, hello: _HelloNegotiation) -> str:
+    def _claim_hello_role(self, hello: HelloNegotiation) -> str:
         return self.connections.negotiate_role(
             self,
             hello.role,
@@ -1402,58 +1396,14 @@ class _Client:
 
     _dispatch = _dispatch_request
 
-    def _negotiate_hello(self, params: dict[str, Any]) -> _HelloNegotiation:
-        if self.handshaken:
-            raise ProtocolError(
-                ErrorDescriptor.INVALID_REQUEST, "hello may only be sent once"
-            )
-        version = params.get("protocol_version")
-        raw_client_version = params.get("client_version")
-        client_version = raw_client_version if isinstance(raw_client_version, str) else None
-        protocol_version = negotiate_protocol_version(version, client_version)
-        requested = params.get("features")
-        if requested is not None and (
-            not isinstance(requested, list)
-            or not all(isinstance(item, str) for item in requested)
-        ):
-            raise ProtocolError(
-                ErrorDescriptor.INVALID_PARAMS, "features must be an array of strings"
-            )
-        extended = protocol_version != "1.0"
-        offered = set(requested or ()) if extended else set()
-        # features this server cannot serve; the registry then drops their dependents
-        if "state_read_v1" in offered and not state_read_available():
-            offered.discard("state_read_v1")
-        if self.server.projects is None:
-            offered = {item for item in offered if not item.startswith("projects")}
-        if self.server._borrowed:
-            offered.discard("session_park")
-        offered.difference_update(storage_gated_off(self.server.manager.observed_storage_epoch))
-        if protocol_version == "1.1":
-            offered.discard(FeatureDescriptor.NOTIFICATION_CONTEXT_V1)
-        if protocol_version != "1.2":
-            offered.discard(FeatureDescriptor.SESSION_TREE_BUDGET_WINDOWS_V1)
-        accepted = negotiated_features(offered)
-        role = params.get("role", "controller")
-        if role == "controller" and self.max_role == "observer":
-            raise ProtocolError(
-                ErrorDescriptor.INVALID_PARAMS, "credential permits observer role only"
-            )
-        return _HelloNegotiation(
-            protocol_version,
-            client_version,
-            tuple(accepted),
-            role,
-            extended,
-            requested is not None,
-        )
-
     def _hello_result(
-        self, hello: _HelloNegotiation, role: str
+        self, hello: HelloNegotiation, role: str
     ) -> dict[str, object]:
         requests = MethodDescriptor.advertised(
             hello.protocol_version, self.features, role
         )
+        if not feature_enabled(self.server.manager.observed_storage_epoch, StorageFeature.ROOT_AUTHORIZATION):
+            requests = [method for method in requests if method not in ROOT_AUTHORIZATION_METHODS]
         capabilities: dict[str, object] = {
             "requests": requests,
             "notifications": ["event"],

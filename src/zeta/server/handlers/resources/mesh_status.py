@@ -126,11 +126,13 @@ async def watch_mesh_events(server):
     """Start and stop both mesh event sources as one serve lifetime."""
     from contextlib import AsyncExitStack
 
-    from .mesh import watch_mismatches
+    from .mesh import watch_mismatches, watch_root_authorizations
 
     async with AsyncExitStack() as owners:
         if (stop := await watch_mismatches(server)) is not None:
             owners.callback(stop)
+        if (stop_root := await watch_root_authorizations(server)) is not None:
+            owners.push_async_callback(stop_root)
         if (stop_status := await watch(server)) is not None:
             owners.push_async_callback(stop_status)
         return owners.pop_all().aclose

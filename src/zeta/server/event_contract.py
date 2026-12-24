@@ -473,6 +473,9 @@ def tool_end(event: StreamEvent, *, fidelity: bool = False) -> dict[str, object]
 
 
 STREAM_EVENT_WIRE_EVENTS = {
+    StreamEventType.ROOT_AUTHORIZATION_REQUIRED: EventDescriptor.ROOT_AUTHORIZATION_REQUIRED,
+    StreamEventType.ROOT_AUTHORIZATION_CHANGED: EventDescriptor.ROOT_AUTHORIZATION_CHANGED,
+    StreamEventType.ROOT_AUTHORIZATION_AVAILABILITY_CHANGED: EventDescriptor.ROOT_AUTHORIZATION_AVAILABILITY_CHANGED,
     StreamEventType.MESH_STATUS_CHANGED: EventDescriptor.MESH_STATUS_CHANGED,
     StreamEventType.MESH_STATUS_VERIFIED: EventDescriptor.MESH_STATUS_VERIFIED,
     StreamEventType.MESH_STATUS_INVALIDATED: EventDescriptor.MESH_STATUS_INVALIDATED,

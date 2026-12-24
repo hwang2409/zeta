@@ -96,14 +96,23 @@ _zeta() {
                     _arguments '--top=[top stacks]:count:' '--json[print JSON]'
                     ;;
                 storage-format)
-                    _arguments '1:action:(advance)' '--expected-epoch=[current writer epoch]:epoch:' '--target-epoch=[new writer epoch]:epoch:'
+                    _arguments '1:action:(advance)' '--expected-epoch=[current writer epoch]:epoch:' '--target-epoch=[new writer epoch]:epoch:' '--root-migration=[root migration bundle]:file:_files'
                     ;;
                 mesh)
                     case ${original_words[command_index+1]} in
                         bootstrap) _arguments '--bundle=[public bootstrap bundle]:file:_files' '--operator-key-id=[pinned operator key id]:id:' '--recovery-key-id=[pinned recovery key id]:id:' '--expected-absent[require no configured authority]' ;;
+                        controller)
+                            case ${original_words[command_index+2]} in
+                                enroll) _arguments '--name=[controller name]:name:' '--public-key=[controller public key]:file:_files' ;;
+                                rotate) _arguments '--name=[controller name]:name:' '--public-key=[controller public key]:file:_files' '--expected-generation=[current generation]:generation:' ;;
+                                revoke) _arguments '--name=[controller name]:name:' '--expected-generation=[current generation]:generation:' ;;
+                                list) ;;
+                                *) _arguments '1:action:(list enroll rotate revoke)' ;;
+                            esac ;;
+                        recover) _arguments '1:recovery bundle:_files' ;;
                         certificate) _arguments '1:action:(install)' '2:public certificate:_files' '--expected-state-revision=[current state revision]:revision:' ;;
                         status-receivers) _arguments '1:action:(rebuild)' '--expected=[receiver state]:state:(missing corrupt)' ;;
-                        *) _arguments '1:action:(inspect bootstrap certificate status-receivers)' ;;
+                        *) _arguments '1:action:(inspect bootstrap certificate controller recover status-receivers)' ;;
                     esac
                     ;;
                 remote)
@@ -252,11 +261,20 @@ def bash_script() -> str:
             COMPREPLY=( $(compgen -W "--top --json" -- "$cur") )
             ;;
         storage-format)
-            COMPREPLY=( $(compgen -W "advance --expected-epoch --target-epoch" -- "$cur") )
+            COMPREPLY=( $(compgen -W "advance --expected-epoch --target-epoch --root-migration" -- "$cur") )
             ;;
         mesh)
             case "$verb" in
                 bootstrap) COMPREPLY=( $(compgen -W "--bundle --operator-key-id --recovery-key-id --expected-absent" -- "$cur") ) ;;
+                controller)
+                    case "${COMP_WORDS[command_index+2]}" in
+                        enroll) COMPREPLY=( $(compgen -W "--name --public-key" -- "$cur") ) ;;
+                        rotate) COMPREPLY=( $(compgen -W "--name --public-key --expected-generation" -- "$cur") ) ;;
+                        revoke) COMPREPLY=( $(compgen -W "--name --expected-generation" -- "$cur") ) ;;
+                        list) ;;
+                        *) COMPREPLY=( $(compgen -W "list enroll rotate revoke" -- "$cur") ) ;;
+                    esac ;;
+                recover) COMPREPLY=( $(compgen -f -- "$cur") ) ;;
                 certificate) COMPREPLY=( $(compgen -W "install --expected-state-revision" -- "$cur") ) ;;
                 status-receivers)
                     if [[ "${COMP_WORDS[command_index+2]}" == rebuild ]]; then
@@ -268,7 +286,7 @@ def bash_script() -> str:
                     else
                         COMPREPLY=( $(compgen -W "rebuild" -- "$cur") )
                     fi ;;
-                *) COMPREPLY=( $(compgen -W "inspect bootstrap certificate status-receivers" -- "$cur") ) ;;
+                *) COMPREPLY=( $(compgen -W "inspect bootstrap certificate controller recover status-receivers" -- "$cur") ) ;;
             esac
             ;;
         remote)

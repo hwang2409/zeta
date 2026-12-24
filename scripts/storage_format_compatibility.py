@@ -239,7 +239,7 @@ def _run_roundtrips(source: Path, predecessor_epoch: int) -> None:
         root = Path(temporary)
         home, high = root / "predecessor", root / "higher"
         environment = {**os.environ, "UV_CACHE_DIR": cache}
-        candidate_source = ROUNDTRIP.parents[1]
+        candidate_source = ROUNDTRIP.parents[2]
 
         def initialize(target: Path, writer_source: Path, epoch: int) -> None:
             result = _run_phase(
@@ -296,15 +296,16 @@ def _run_roundtrips(source: Path, predecessor_epoch: int) -> None:
         _assert_roundtrip_delta(before, _digest_tree(home), skipped)
 
         advance_from = predecessor_epoch if WRITER_EPOCH > predecessor_epoch else None
+        candidate_command = _roundtrip_command(home, "candidate", advance_from=advance_from, skipped=skipped)
+        if (advance_from, WRITER_EPOCH) == (27, 28):
+            candidate_command += ("--exercise-root-migration", str(Path(temporary) / "test-root-migration.json"))
         candidate = _run_phase(
-            _roundtrip_command(
-                home, "candidate", advance_from=advance_from, skipped=skipped
-            ),
+            candidate_command,
             phase="candidate",
-            cwd=ROUNDTRIP.parents[1],
+            cwd=candidate_source,
             text=True,
             capture_output=True,
-            env={**environment, "PYTHONPATH": str(ROUNDTRIP.parents[1] / "src")},
+            env={**environment, "PYTHONPATH": os.pathsep.join((str(candidate_source / "src"), str(candidate_source)))},
             check=False,
         )
         _roundtrip_result(candidate, "candidate")

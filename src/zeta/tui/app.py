@@ -19,6 +19,7 @@ from rich.console import Console, RenderableType
 from rich.padding import Padding
 from rich.text import Text
 
+from ..authority import AuthorityPolicy
 from ..authority.signer import AuthoritySigner
 from ..config.settings import (
     DEFAULT_VOICE_ENGINE,
@@ -307,6 +308,10 @@ class TUIApp(
         self._account_switch_finished = asyncio.Event()
         self._account_switch_finished.set()
         self._zeta_home = Path(zeta_home).resolve() if zeta_home is not None else None
+
+        self._authority_policy = authority_signer.policy if authority_signer is not None else AuthorityPolicy(
+            self._zeta_home or env_home(),
+        )
         self._init_voice(self._zeta_home or env_home(), voice_engine, voice_model)
         if project_dir is None:
             discovery = discover_project(self.loop.store.cwd)

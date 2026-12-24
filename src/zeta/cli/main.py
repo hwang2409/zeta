@@ -13,6 +13,7 @@ from collections.abc import Callable
 from contextlib import AsyncExitStack
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from ..config.tool_policy import parse_tool_patterns
@@ -495,6 +496,7 @@ def build_parser() -> argparse.ArgumentParser:
     storage_format_advance.add_argument(
         "--target-epoch", type=int, default=writer_epoch()
     )
+    storage_format_advance.add_argument("--root-migration", type=Path)
     completion_parser = commands.add_parser(
         "completion",
         help="print a static shell completion script",
@@ -1370,6 +1372,7 @@ def _main(argv: list[str] | None = None) -> int:
                 env_home(),
                 expected_epoch=args.expected_epoch,
                 target_epoch=args.target_epoch,
+                root_migration=args.root_migration,
             )
         except StorageFormatError as exc:
             print(f"zeta storage-format: {exc}", file=sys.stderr)

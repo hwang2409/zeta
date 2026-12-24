@@ -126,11 +126,13 @@ class ServerSlashSession:
         *,
         mesh_enabled: bool = False,
         authority_signer: AuthoritySigner | None = None,
+        authority_policy: AuthorityPolicy | None = None,
         include_relay_assignment_senders: bool = False,
     ) -> None:
         self._runtime = runtime
         self._mesh_enabled = mesh_enabled
         self._authority_signer = authority_signer
+        self._authority_policy = authority_policy
         self._approval_control = approval_control
         self._include_relay_assignment_senders = include_relay_assignment_senders
         self.slash_lock = SlashLock() if slash_lock is None else slash_lock
@@ -357,7 +359,7 @@ class ServerSlashSession:
             return None
         runtime = self._runtime
         signer = self._authority_signer
-        policy = signer.policy if signer is not None else AuthorityPolicy(runtime.home)
+        policy = signer.policy if signer is not None else (self._authority_policy or AuthorityPolicy(runtime.home))
         session_id, parent_id = runtime.session_id, runtime.metadata.parent_session_id
         return lambda: inspect_authority(policy, signer, session_id, parent_id)
 
@@ -693,6 +695,7 @@ async def run_command(
     busy: bool = False,
     registry: SlashCommandRegistry | None = None,
     authority_signer: AuthoritySigner | None = None,
+    authority_policy: AuthorityPolicy | None = None,
 ) -> dict[str, object]:
     """Dispatch one slash invocation through the shared registry."""
 
@@ -737,6 +740,7 @@ async def run_command(
         runtime, approval_control, slash_lock=slash_lock,
         mesh_enabled=FeatureDescriptor.MESH_AUTHORITY_V1 in registry.serve_features,
         authority_signer=authority_signer,
+        authority_policy=authority_policy,
         include_relay_assignment_senders=FeatureDescriptor.RELAY_ASSIGNMENT_SENDERS_V1 in registry.serve_features,
     )
     result = await registry.dispatch_async(session, text)
