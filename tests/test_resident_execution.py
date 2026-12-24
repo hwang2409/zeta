@@ -86,7 +86,11 @@ def _simulate_accepted_relay_receipts(record, receipts, *, registry):
                 "sha256:" + "a" * 64, "sha256:" + "b" * 64, "front_door", "agent_delegated", 1,
                 "sha256:" + "c" * 64, relay_effect_digest(record),
             )}
-    return decorate(record, receipts, registry=registry)
+    result = decorate(record, receipts, registry=registry)
+    # Simulated legacy trust still depends on the sender policy at the final barrier.
+    if receipts and receipts.get(record["id"], None) is not None:
+        result.pop("mesh_authority", None)
+    return result
 
 
 @pytest.fixture(autouse=True)

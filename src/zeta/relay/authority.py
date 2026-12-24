@@ -264,8 +264,7 @@ def _receive_control(home, record, row, carrier, *, device, project, session, ex
         metadata = read_session_metadata_locked(home / "sessions", session)
     except (FileNotFoundError, SessionError):
         raise w.AuthorityRefusal("target_mismatch") from None
-    w.require(metadata.parent_session_id is None and metadata.project_id == project
-              and row["from"] in metadata.relay_assignment_senders, "sender_not_allowed")
+    w.require(metadata.parent_session_id is None and metadata.project_id == project, "target_mismatch")
     effect = _RelayControlEffect(_CONTROL_ADAPTER, record, request, target, payload, expired)
     admission = AuthorityPolicy(home).admit(
         signed, payload, target,
@@ -292,8 +291,7 @@ def receive(inbox, row, carrier, *, address, device, project, session, expired):
             signed = w.signed("envelope", carrier.encode("utf-8"))
             w.require(s.relay_id(signed["tbs"]) == mid, "target_mismatch")
             metadata = read_session_metadata_locked(home / "sessions", session)
-            w.require(metadata.parent_session_id is None and metadata.project_id == project
-                      and row["from"] in metadata.relay_assignment_senders, "sender_not_allowed")
+            w.require(metadata.parent_session_id is None and metadata.project_id == project, "target_mismatch")
             payload = _payload(row, mid)
             admission = policy.admit(
                 signed, payload, AuthorityTarget(device, project, session),

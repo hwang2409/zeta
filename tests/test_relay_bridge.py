@@ -715,7 +715,9 @@ async def test_unverifiable_carrier_is_durable_information(harness):
 
 @pytest.mark.platform
 @pytest.mark.asyncio
-@pytest.mark.parametrize("cut", ["pending", "accepted", "before_ack", "target", "payload", "effect", "unreadable", "ambiguous", "receipt", "operator_originated"])
+@pytest.mark.parametrize("cut", ["pending", "accepted", "before_ack", "target", "payload", "effect", "unreadable", "ambiguous", "receipt", "operator_originated",
+    "empty_senders", "bad_signature", "expired_signature", "unsigned_unlisted",
+])
 async def test_signed_relay_recovers_exact_effect(tmp_path, monkeypatch, caplog, cut):
     from dataclasses import asdict, replace
 
@@ -750,11 +752,12 @@ async def test_signed_relay_recovers_exact_effect(tmp_path, monkeypatch, caplog,
     try:
         admitted = await asyncio.to_thread(trust.policy.admit, creation, PAYLOAD, target, facts)
         session = admitted.effect["id"]
-        opened = await asyncio.to_thread(manager.open, session)
-        try:
-            await asyncio.to_thread(manager.set_relay_assignment_senders, opened.metadata, (h.address,))
-        finally:
-            await asyncio.to_thread(opened.store.close)
+        if cut not in {"empty_senders", "unsigned_unlisted"}:
+            opened = await asyncio.to_thread(manager.open, session)
+            try:
+                await asyncio.to_thread(manager.set_relay_assignment_senders, opened.metadata, (h.address,))
+            finally:
+                await asyncio.to_thread(opened.store.close)
         h.bridge = h.make_bridge(home, session=session)
         h.wire.fake.authority = True
         await _enroll(h, home)
@@ -768,6 +771,15 @@ async def test_signed_relay_recovers_exact_effect(tmp_path, monkeypatch, caplog,
         envelope = trust.envelope("work.request", payload, operation="relay:" + mid, target=asdict(target),
                                   one_shot=False, certificate_id=trust.session_certificate,
                                   **(source if cut == "operator_originated" else {}))
+        if cut == "expired_signature":
+            envelope = trust.envelope(
+                "work.request", payload, operation="relay:" + mid, target=asdict(target),
+                one_shot=False, certificate_id=trust.session_certificate,
+                issued_at=wire.ts(NOW - timedelta(minutes=4)), expires_at=wire.ts(NOW - timedelta(minutes=3)),
+            )
+        elif cut == "bad_signature":
+            sig = envelope["signature"]
+            envelope["signature"] = ("B" if sig[0] == "A" else "A") + sig[1:]
         carrier = json.dumps(envelope, indent=1)
         with pytest.raises(AuthorityRefusal, match="reserved_operation"):
             await asyncio.to_thread(trust.policy.admit, envelope, payload, target, AdmissionFacts())
@@ -803,15 +815,23 @@ async def test_signed_relay_recovers_exact_effect(tmp_path, monkeypatch, caplog,
                 patch.setattr(h.inbox, "_publish_record", fail)
             elif cut in {"before_ack", "effect", "unreadable", "ambiguous", "receipt"}:
                 h.wire.faults["ack"].append(fail_ack)
+            carried = cut != "unsigned_unlisted"
             sent = await h.bridge.send(actual_address, "change_request", title, "throwaway message",
-                                       message_id=mid, authority_envelope=carrier)
-            assert sent["authority_carried"] is True
-            assert (await h.wire.next("send"))["authority_envelope"] == carrier
-            if cut in {"target", "payload", "operator_originated"}:
+                                       message_id=mid, authority_envelope=carrier if carried else None)
+            assert bool(sent.get("authority_carried")) is carried
+            assert (await h.wire.next("send")).get("authority_envelope") == (carrier if carried else None)
+            if cut in {"target", "payload", "operator_originated", "bad_signature", "expired_signature", "unsigned_unlisted"}:
                 await h.wire.next("ack")
                 [information] = (await asyncio.to_thread(h.inbox.list, h.project))["new"]
                 assert information["authority"] == "information"
                 assert len(trust.stored()["receipts"]) == 1
+                return
+            if cut == "empty_senders":
+                await h.wire.next("ack")
+                [work] = (await asyncio.to_thread(h.inbox.list, h.project))["new"]
+                assert work["authority"] == "trusted_assignment"
+                candidates = await asyncio.to_thread(_scan_new_trusted_assignments_sync, h.inbox, h.project, session)
+                assert [candidate.message_id for candidate in candidates] == [mid]
                 return
             await h.clock.pending(1)
             assert h.wire.calls["ack"] == (1 if cut in {"before_ack", "effect", "unreadable", "ambiguous", "receipt"} else 0)

@@ -15,6 +15,7 @@ from typing import Any, Literal
 
 from ..accounts.home import AccountHomes
 from ..attention_forks import read_attention_fork
+from ..authority import AuthorityPolicy
 from ..config.settings import ResolvedConfig, SettingsError, load_settings
 from ..config.settings import resolve as resolve_settings
 from ..config.tool_policy import ToolPolicy
@@ -58,6 +59,7 @@ from ..runtime.loop import AgentLoop
 from ..runtime.offload import join_offload
 from ..runtime.prompt_resume import resume_prompt
 from ..storage_format import (
+    RELAY_EFFECT_EPOCH,
     StorageFeature,
     StorageFormatError,
     feature_enabled,
@@ -386,7 +388,8 @@ def _validate_resident_target(
                 f"invalid relay assignment sender policy: {exc}",
                 exit_code=EXIT_POLICY_INVALID,
             ) from exc
-        if not senders and handoff is None:
+        if not senders and (manager.observed_storage_epoch < RELAY_EFFECT_EPOCH
+                            or AuthorityPolicy(home).inspect().receiving != "ready"):
             raise ResidentStartupError(
                 f"session {session_id} has no authorized relay assignment senders configured",
                 exit_code=EXIT_POLICY_INVALID,
@@ -771,10 +774,7 @@ class ResidentSession:
             with resident._health_publisher.defer():
                 await resident._loop.activate()
                 resident._loop.set_background_wake_callback(None)
-                # A launcher lease does not authorize ordinary relay assignments.
-                # Leave the legacy executor closed until the launcher joins exist.
-                if _launcher_handoff is None:
-                    await resident._execution.reconcile_startup()
+                await resident._execution.reconcile_startup()
                 resident._starting = False
                 resident._process_state = resident._compute_live_process_state()
                 await resident._publish_health_now()
@@ -820,8 +820,7 @@ class ResidentSession:
                 reason="runtime_error",
                 health=resident.health(),
             ) from exc
-        if _launcher_handoff is None:
-            resident._execution.start()
+        resident._execution.start()
         resident._start_heartbeat()
         return resident
 

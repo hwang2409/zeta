@@ -240,7 +240,7 @@ def _verify_relay_trust_locked(
     ids: Sequence[str],
     relay_senders_enabled: bool,
 ) -> tuple[str, ...]:
-    """Revalidate exact zeta-559 relay sender trust under a held session metadata lock."""
+    """Recheck the target and legacy sender policy at the resident start barrier."""
     if not relay_senders_enabled:
         return tuple(ids)
     if metadata.project_id != project_id or metadata.parent_session_id is not None:
@@ -257,7 +257,7 @@ def _verify_relay_trust_locked(
             and record.get("to_project") == project_id
             and record.get("to_session") == session_id
             and type(sender_address) is str
-            and sender_address in allowed_senders
+            and (record.get("mesh_authority") == "agent_delegated" or sender_address in allowed_senders)
         )
         if not trusted:
             revoked.append(aid)
