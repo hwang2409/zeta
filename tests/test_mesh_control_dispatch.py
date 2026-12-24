@@ -648,7 +648,6 @@ def _assert_resident_handoff(tmp_path, trust, manager, command, node, inbox, rel
         _RelayControlEffect,
         receive,
     )
-    from zeta.resident.health import ResidentHealthNotFoundError, read_resident_health
 
     config = parse_node_config(CONFIG.replace(b'device_id = "dev"', b'device_id = "receiver"')
                                .replace(b'launchers.dev', b'launchers.resident').replace(b'planner', b'general')
@@ -676,17 +675,13 @@ def _assert_resident_handoff(tmp_path, trust, manager, command, node, inbox, rel
         while monotonic() < deadline:
             if live_birth(proof.pid) != proof.birth_token:
                 pytest.fail("launcher-created resident exited before opening its lease")
-            try:
-                health = read_resident_health(trust.home, session)
-                if (health.process["state"] in {"ready", "degraded"}
-                        and reservation.snapshot()["lifecycle"]["state"] == expected):
-                    break
-            except ResidentHealthNotFoundError:
-                pass
+            ready = reservation.snapshot()
+            if ready["lifecycle"]["state"] == expected:
+                break
             sleep(0.05)
         else:
             pytest.fail("launcher-created resident did not open its lease")
-        assert health.process["pid"] == proof.pid
+        assert ready["process"] == asdict(proof)
         if command.request.initial_work is None:
             stop = decode_control(wire.canonical({
                 "version": 1, "action": "stop", "operation_id": "stop-test", "project_id": node.project_id,
