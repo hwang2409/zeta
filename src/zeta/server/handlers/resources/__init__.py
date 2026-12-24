@@ -13,6 +13,7 @@ from . import (
     mcp_auth_complete,
     mcp_management,
     mesh,
+    mesh_status,
     notification_context,
     process_status,
     project_init,
@@ -40,4 +41,5 @@ FAMILIES = (
     notification_context,
     telemetry_evidence,
     mesh,
+    mesh_status,
 )

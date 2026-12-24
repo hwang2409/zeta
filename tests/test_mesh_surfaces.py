@@ -65,9 +65,9 @@ def test_active_delivery_cannot_be_forged_reused_or_inherited(tmp_path):
         return signer.attest(delivery, capability, TARGET, "exact-work", INPUT["payload_digest"])
 
     for source in ("imessage", "web"):
-        with signer.authenticated_delivery(owner, source, "event") as delivery:
+        with signer.authenticated_delivery(owner, source, "event", notify_on_complete=False) as delivery:
             with pytest.raises(AuthorityRefusal, match="^invalid_delivery$"):
-                attest(ActiveDelivery(source, "event"))
+                attest(ActiveDelivery(source, "event", False))
             with pytest.raises(AuthorityRefusal):
                 attest(delivery, "deploy.production")
             signed = attest(delivery)
@@ -79,7 +79,7 @@ def test_active_delivery_cannot_be_forged_reused_or_inherited(tmp_path):
         with pytest.raises(AuthorityRefusal, match="^invalid_delivery$"):
             attest(delivery)
     assert trust.policy.admit(signed, b"work", TARGET, AdmissionFacts(authenticated_delivery=("web", "event"))).reason == "budget_counter_unavailable"
-    with signer.autonomous_delivery(owner, "follow-on") as follow_on:
+    with signer.autonomous_delivery(owner, "follow-on", notify_on_complete=False) as follow_on:
         envelope = attest(follow_on)
         assert envelope["tbs"]["authority"] == "agent_delegated"
         assert envelope["tbs"]["source"] == {"class": "front_door_agent", "event_id": "follow-on"}
@@ -138,9 +138,9 @@ async def test_negotiated_serve_signing_and_signed_cas(tmp_path):
         server.authority_signer = signer
         [client] = server.connections.clients()
         assert (await call("mesh_attest", INPUT))["error"]["data"]["reason"] == "invalid_delivery"
-        with signer.authenticated_delivery(object(), "imessage", "elsewhere"):
+        with signer.authenticated_delivery(object(), "imessage", "elsewhere", notify_on_complete=False):
             assert (await call("mesh_attest", INPUT))["error"]["data"]["reason"] == "invalid_delivery"
-        with signer.authenticated_delivery(client, "imessage", "exact-event"):
+        with signer.authenticated_delivery(client, "imessage", "exact-event", notify_on_complete=False):
             for claim in ({"authority": "operator"}, {"source": {"class": "web", "event_id": "different"}},
                           {"authenticated": True}):
                 assert (await call("mesh_attest", INPUT | claim))["error"]["data"]["reason"] == "invalid_schema"

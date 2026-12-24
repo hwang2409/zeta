@@ -99,6 +99,7 @@ StoreMutationLabel = Literal[
     "refresh", "branch_operation", "append_message", "append_message_with_approvals",
     "append_child_run_started", "append_approval_history", "append_client_delivery",
     "deliver_client_steering", "drop_client_steering", "append_wake_start",
+    "begin_wake_occurrence", "recover_wake_occurrences", "wake_notification_state",
     "append_turn_end", "record_notification_delivery", "present_notifications",
     "warm_step_delivery", "commit_delivery_input", "stage_delivery_request",
     "acknowledge_staged_delivery", "admit_step_delivery_terminal",

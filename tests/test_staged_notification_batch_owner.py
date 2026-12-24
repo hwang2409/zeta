@@ -53,6 +53,8 @@ async def _stage(
     *,
     only: tuple[str, ...] = (),
     reject_batch: tuple[str, ...] = (),
+    occurrence_turn_id: str | None = None,
+    retry_batch=None,
 ) -> StagedDelivery:
     def count(messages: Sequence[Message]) -> int:
         if reject_batch and any(_receipt_ids(msg) == reject_batch for msg in messages):
@@ -63,7 +65,9 @@ async def _stage(
         relevant = [entry for entry in pending if not only or entry.id in only]
         return _select_notification_delivery(writer, relevant, limit, counter, include_update_digest)
 
-    return await store.stage_delivery_request(budget, count, select)
+    return await store.stage_delivery_request(
+        budget, count, select, occurrence_turn_id=occurrence_turn_id, retry_batch=retry_batch,
+    )
 
 
 async def _publish(store: ConversationStore, name: str) -> ConversationEntry:
@@ -300,5 +304,183 @@ async def test_staged_notification_batch_lifecycle(
             await store.acknowledge_staged_delivery(None, (b,))
             await restart()
         await recover(())
+    finally:
+        await asyncio.to_thread(store.close)
+
+
+@pytest.mark.platform
+@pytest.mark.asyncio
+@pytest.mark.parametrize("retry", [False, True])
+async def test_wake_notification_keeps_exact_failed_origin_after_reopen(tmp_path, retry):
+    from zeta.mesh_status.occurrence import TurnBinding
+
+    open_store = partial(ConversationStore, tmp_path, session_id="staged")
+    turn_id = "a" * 32
+    store = await asyncio.to_thread(open_store)
+    try:
+        notice = await _publish(store, "private-answer")
+        await store.begin_wake_occurrence(TurnBinding(turn_id, None))
+        assert (await _stage(store, occurrence_turn_id=turn_id)).notification_ids == (notice.id,)
+        await store.update_wake_notifications([notice.id], "runnable", expected={"reserved"})
+        await store.append_turn_end_async(turn_id, "error", notification_retry=retry)
+    finally:
+        await asyncio.to_thread(store.close)
+
+    store = await asyncio.to_thread(open_store)
+    try:
+        assert store.wake_terminal()["turn_id"] == turn_id
+        if not retry:
+            assert not store.delivery_fold.wake_notifications
+            assert not (await _stage(store)).notification_ids
+            return
+        assert store.delivery_fold.wake_notifications[notice.id] == {
+            "origin_turn_id": turn_id, "notification_id": notice.id, "retry_state": "waiting",
+        }
+        await store.update_wake_notifications([notice.id], "runnable", expected={"waiting"})
+        assert len((await store.acknowledge_staged_delivery(None, (notice.id,))).notifications) == 1
+        assert not store.delivery_fold.wake_notifications
+        assert not (await store.acknowledge_staged_delivery(None, (notice.id,))).notifications
+    finally:
+        await asyncio.to_thread(store.close)
+
+
+@pytest.mark.platform
+@pytest.mark.asyncio
+async def test_unadmitted_notification_does_not_become_a_retry(tmp_path):
+    from zeta.mesh_status.occurrence import TurnBinding
+
+    store = await asyncio.to_thread(ConversationStore, tmp_path, session_id="staged")
+    try:
+        turn_id = "b" * 32
+        notice = await _publish(store, "unadmitted")
+        await store.begin_wake_occurrence(TurnBinding(turn_id, None))
+        assert (await _stage(store, occurrence_turn_id=turn_id)).notification_ids == (notice.id,)
+        await store.append_turn_end_async(turn_id, "error", notification_retry=True)
+        assert not store.delivery_fold.wake_notifications, "a reserved claim did not pass authority and cannot retry"
+        fresh = "c" * 32
+        await store.begin_wake_occurrence(TurnBinding(fresh, None))
+        assert (await _stage(store, occurrence_turn_id=fresh)).notification_ids == (notice.id,)
+        assert store.delivery_fold.wake_notifications.get(notice.id, {}).get("origin_turn_id") == fresh
+    finally:
+        await asyncio.to_thread(store.close)
+
+
+@pytest.mark.platform
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reason", ["completed", "user_stop", "error", "disconnect"])
+async def test_restart_completes_exact_turn_end_prefix(tmp_path, reason):
+    from zeta.mesh_status.occurrence import STATES, TurnBinding
+
+    open_store = partial(ConversationStore, tmp_path, session_id="staged")
+    turn_id = "a" * 32
+    store = await asyncio.to_thread(open_store)
+    try:
+        await store.begin_wake_occurrence(TurnBinding(turn_id, "web", True))
+        # Keep the exact on-disk prefix of the composite terminal append.
+        await asyncio.to_thread(store._append_row, "turn_end", {"turn_id": turn_id, "reason": reason})
+    finally:
+        await asyncio.to_thread(store.close)
+
+    store = await asyncio.to_thread(open_store)
+    try:
+        await store.recover_wake_occurrences()
+        await store.recover_wake_occurrences()
+        assert store.wake_terminal() == {
+            "op": "terminal", "turn_id": turn_id, "state": STATES[reason],
+            "request_source": "web", "notify_on_complete": True,
+        }
+        assert store.last_turn_end().data == {"turn_id": turn_id, "reason": reason}
+    finally:
+        await asyncio.to_thread(store.close)
+
+
+@pytest.mark.platform
+@pytest.mark.asyncio
+@pytest.mark.parametrize("newer", [False, True])
+async def test_retry_dispatch_reopens_original_claim_not_newer_notification(tmp_path, newer):
+    from zeta.authority.wire import AuthorityRefusal
+    from zeta.mesh_status.occurrence import TurnBinding
+
+    open_store = partial(ConversationStore, tmp_path, session_id="staged")
+    origin, second, third = "a" * 32, "b" * 32, "c" * 32
+    store = await asyncio.to_thread(open_store)
+    try:
+        notice = await _publish(store, "original")
+        await store.begin_wake_occurrence(TurnBinding(origin, None))
+        assert (await _stage(store, occurrence_turn_id=origin)).notification_ids == (notice.id,)
+        await store.update_wake_notifications([notice.id], "runnable", expected={"reserved"}, origin=origin)
+        await store.append_turn_end_async(origin, "error", notification_retry=True)
+        unrelated = await _publish(store, "unrelated")
+    finally:
+        await asyncio.to_thread(store.close)
+
+    store = await asyncio.to_thread(open_store)
+    try:
+        await store.recover_wake_occurrences()
+        waiting = store.delivery_fold.wake_retry_batch()
+        assert (waiting.origin, waiting.ids, waiting.state) == (origin, (notice.id,), "waiting")
+        with pytest.raises(AuthorityRefusal, match="wake_source_unavailable"):
+            await store.update_wake_notifications([notice.id], "runnable", expected={"waiting"}, origin=second)
+        await store.begin_wake_occurrence(TurnBinding(second, None))
+        claim = await _stage(store, occurrence_turn_id=second, retry_batch=waiting)
+        assert claim.notification_ids == (notice.id,)
+        await store.update_wake_notifications(claim.notification_ids, "runnable", expected={"waiting"}, origin=origin)
+        with pytest.raises(AuthorityRefusal, match="wake_source_unavailable"):
+            await store.update_wake_notifications(claim.notification_ids, "runnable", expected={"waiting"}, origin=origin)
+        if newer:
+            await store.begin_wake_occurrence(TurnBinding(third, "local"))
+            assert store.delivery_fold.wake_notifications[notice.id]["origin_turn_id"] == origin
+            await store.append_turn_end_async(third, "error", retry_batch=waiting)
+            assert not store.delivery_fold.wake_notifications
+        else:
+            await store.append_turn_end_async(second, "error", notification_retry=True, retry_batch=waiting)
+            assert store.delivery_fold.wake_retry_batch() == waiting
+    finally:
+        await asyncio.to_thread(store.close)
+
+    store = await asyncio.to_thread(open_store)
+    try:
+        await store.recover_wake_occurrences()
+        if not newer:
+            waiting = store.delivery_fold.wake_retry_batch()
+            assert (waiting.origin, waiting.ids, waiting.state) == (origin, (notice.id,), "waiting")
+            await store.begin_wake_occurrence(TurnBinding(third, None))
+            claim = await _stage(store, occurrence_turn_id=third, retry_batch=waiting)
+            assert claim.notification_ids == (notice.id,)
+            await store.update_wake_notifications([notice.id], "runnable", expected={"waiting"}, origin=origin)
+            await store.append_turn_end_async(third, "error", retry_batch=waiting)
+        assert store.delivery_fold.wake_retry_batch() is None
+        assert (await _stage(store)).notification_ids == (unrelated.id,)
+    finally:
+        await asyncio.to_thread(store.close)
+
+
+@pytest.mark.platform
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("state", "reason"), [("completed", "completed"), ("cancelled", "user_stop"), ("failed", None)])
+async def test_restart_reconciles_only_unambiguous_terminal_first_prefix(tmp_path, state, reason):
+    from zeta.authority.wire import AuthorityRefusal
+    from zeta.mesh_status.occurrence import TurnBinding
+
+    turn_id = "a" * 32
+    open_store = partial(ConversationStore, tmp_path, session_id="staged")
+    store = await asyncio.to_thread(open_store)
+    try:
+        await store.begin_wake_occurrence(TurnBinding(turn_id, "web", True))
+        terminal = {"op": "terminal", "turn_id": turn_id, "state": state}
+        await asyncio.to_thread(store.append_many, [("wake_occurrence", terminal)])
+    finally:
+        await asyncio.to_thread(store.close)
+    store = await asyncio.to_thread(open_store)
+    try:
+        if reason is None:
+            with pytest.raises(AuthorityRefusal, match="^wake_source_unavailable$"):
+                await store.recover_wake_occurrences()
+            assert store.last_turn_end() is None
+        else:
+            await store.recover_wake_occurrences()
+            await store.recover_wake_occurrences()
+            assert store.last_turn_end().data == {"turn_id": turn_id, "reason": reason}
+            assert store.wake_terminal() == terminal | {"request_source": "web", "notify_on_complete": True}
     finally:
         await asyncio.to_thread(store.close)

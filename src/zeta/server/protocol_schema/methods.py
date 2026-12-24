@@ -32,7 +32,7 @@ from ..handlers import project_state
 from ..handlers.history import HISTORY_FIRST_PAGE_ENTRIES
 from ..protocol import MAX_FRAME_BYTES
 from ..read_catalog import _DIRECTORIES as CATALOG_KINDS
-from ..read_sessions import _AGENT_STATES, _COLLECTIONS, _SESSION_STATES, _TASK_STATES
+from ..read_sessions import _AGENT_STATES, _COLLECTIONS, _TASK_STATES, SESSION_STATES
 from .shapes import (
     BOOLEAN,
     INTEGER,
@@ -279,7 +279,7 @@ def _home_page(*collections: str) -> tuple[dict[str, object], dict[str, object]]
 
 
 _STATE = {
-    "state_sessions": _state_list(_SESSION_STATES, "project_id"),
+    "state_sessions": _state_list(SESSION_STATES, "project_id"),
     "state_agents": _state_list(_AGENT_STATES, "session_id"),
     "state_background_tasks": _state_list(_TASK_STATES, "session_id"),
     "state_session": (
@@ -637,7 +637,16 @@ _MESH_TARGET = _params({
     "attention_id": _nullable(STRING),
 })
 _MESH_SIGNED = _params({"tbs": OBJECT, "signature": {"type": "string", "pattern": "^[A-Za-z0-9_-]{86}$"}})
+_MESH_STATUS_LOCAL = _object({"state": STRING, "delivery": STRING, "status": _nullable(OBJECT)})
 _SESSION = {
+    "mesh_status_publish": (_params({"expected_revision": _NONNEGATIVE, "lanes": _array(OBJECT),
+                                      "blockers": _array(OBJECT), "recent_merges": _array(OBJECT)}), _MESH_STATUS_LOCAL),
+    "mesh_status_get": (_params(), _MESH_STATUS_LOCAL),
+    "mesh_status_rotate": (_params({"expected_revision": _NONNEGATIVE}), _MESH_STATUS_LOCAL),
+    "mesh_status_recover": (_params({"expected_state": _enum("absent", "corrupt"),
+                                      "confirm": {"const": True}}), _MESH_STATUS_LOCAL),
+    "mesh_status_verified_list": (_params(), _object({"statuses": _array(OBJECT)})),
+    "mesh_status_verified_get": (_params({"device_id": STRING}), _object({"status": _nullable(OBJECT)})),
     "mesh_inspect": (_params(), _ref("MeshAuthority")),
     "mesh_attest": (_params({"capability": STRING, "target": _MESH_TARGET, "operation_id": STRING,
                              "payload_digest": STRING}), _MESH_SIGNED),
@@ -679,7 +688,7 @@ _SESSION = {
                 "pending_approvals": _array(_ref("StatusPendingApproval")), "usage": OBJECT,
                 "compaction_markers": INTEGER,
             },
-            {"mesh_authority": _ref("MeshAuthority"), "max_agent_depth": INTEGER,
+            {"mesh_authority": _ref("MeshAuthority"), "mesh_status": OBJECT, "max_agent_depth": INTEGER,
              "pending_approvals_truncated": BOOLEAN, "parked_sessions": _array(OBJECT),
              "telemetry": _object(_TELEMETRY_LIVE), "session_tree_budget": _ref("SessionTreeBudget"),
              "session_tree_budget_window": _ref("SessionTreeBudgetWindow"),

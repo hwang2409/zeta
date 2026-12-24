@@ -31,6 +31,7 @@ from zeta.server.protocol import (
 from zeta.server.resource_protocol import collect_families
 from zeta.server.session_visibility import ReadScope
 from zeta.skills import SkillCatalog
+from zeta.storage_format import writer_epoch
 
 ROOT = Path(__file__).parents[1]
 PROTOCOL_DOC = ROOT / "docs" / "serve-protocol.md"
@@ -70,6 +71,7 @@ def _documented_slash_error_codes(document: str) -> set[str]:
 _EXPECTED_OWNERSHIP = {
     Resolve.OWNED: """
         mesh_authority_v1:mesh_attest mesh_authority_v1:mesh_activate_policy mesh_authority_v1:mesh_recover
+        mesh_status_v1:mesh_status_publish mesh_status_v1:mesh_status_recover mesh_status_v1:mesh_status_rotate
         notification_context_v1:notification_context_register
         new_session resume send steer delete_session send_images slash_list account_list
         account_logout account_refresh account_switch login_start login_cancel run_work_list
@@ -91,6 +93,7 @@ _EXPECTED_OWNERSHIP = {
         project_init_v1:project_init login_callback_submit_v1:login_complete
     """,
     Resolve.OBSERVER_VIEW: """
+        mesh_status_v1:mesh_status_get
         status content_read model_catalog session_settings delivery_status session_grants
         library_read_v1:skill_catalog library_read_v1:skill_read
         library_read_v1:agent_profile_catalog library_read_v1:agent_profile_read
@@ -110,6 +113,7 @@ _EXPECTED_OWNERSHIP = {
     """,
     Resolve.NONE: """
         mesh_authority_v1:mesh_inspect
+        mesh_status_v1:mesh_status_verified_list mesh_status_v1:mesh_status_verified_get
         list_sessions login_status login_providers ping list_projects
         project_show project_memory_log project_inbox state_sessions
         state_session state_agents state_background_tasks state_catalog
@@ -197,9 +201,16 @@ def test_request_ownership_is_exhaustive() -> None:
 
 
 _REVISION = "0" * 64
+_STATUS_OWNER = "zeta.mesh_status.runtime.StatusOwner.request"
 _MCP_OWNER = "zeta.mcp.management.MCPManagementService"
 # Valid inputs and the owner entry point each registered method must reach.
 _OWNER_FAILURE_CASES = {
+    "mesh_status_get": (_STATUS_OWNER, {}),
+    "mesh_status_verified_list": ("zeta.mesh_status.receiver.MeshStatusReceiver.list_verified", {}),
+    "mesh_status_verified_get": ("zeta.mesh_status.receiver.MeshStatusReceiver.get_verified", {"device_id": "device"}),
+    "mesh_status_publish": (_STATUS_OWNER, {"expected_revision": 0, "lanes": [], "blockers": [], "recent_merges": []}),
+    "mesh_status_recover": (_STATUS_OWNER, {"expected_state": "absent", "confirm": True}),
+    "mesh_status_rotate": (_STATUS_OWNER, {"expected_revision": 1}),
     "mesh_inspect": ("zeta.authority.AuthorityPolicy.inspect", {}),
     "mesh_attest": ("zeta.authority.signer.AuthoritySigner.attest", {
         "capability": "work.request", "target": {"device_id": "receiver", "project_id": "example",
@@ -315,14 +326,14 @@ async def test_collected_resource_handler_closes_unexpected_errors(method: str, 
         return await run_blocking(lambda: home_settings.get(tmp_path))
 
     registry = ProjectRegistry.for_state_read(tmp_path / "projects", 0)
-    manager = SimpleNamespace(project_registry=registry)
+    manager = SimpleNamespace(project_registry=registry, observed_storage_epoch=writer_epoch())
     client = SimpleNamespace(
         features=frozenset(),
         connections=SimpleNamespace(run_blocking=run_blocking, run_read=run_read),
         logins=isolated_logins(tmp_path),
         mcp_auth_owner=None,
         server=SimpleNamespace(
-            home=tmp_path, _mcp_auth=MCPAuth(), authority_signer=None,
+            home=tmp_path, manager=manager, _mcp_auth=MCPAuth(), authority_signer=None,
             refresh_home_settings=refresh_home_settings, commit_home_settings=run_blocking,
             projects=ProjectRequests(home=tmp_path, manager=manager, registry=registry),
         ),
@@ -346,6 +357,12 @@ async def test_collected_resource_handler_closes_unexpected_errors(method: str, 
         from zeta.authority.signer import AuthoritySigner
 
         client.server.authority_signer = AuthoritySigner(AuthorityPolicy(tmp_path), "detached-session")
+    if target == _STATUS_OWNER:
+        from zeta.mesh_status.runtime import StatusOwner
+
+        # The handler delegates to the current session owner. It must not
+        # inspect the runtime internals before that owner receives the request.
+        controller.runtime.loop.mesh_status_owner = object.__new__(StatusOwner)
     failure = RuntimeError("unexpected test exception at /private/test-config with test-secret-canary")
     with patch(target, side_effect=failure) as owner:
         with pytest.raises(ProtocolError) as caught:
@@ -1926,15 +1943,22 @@ def test_idempotent_child_run_spawn_feature_requires_control_and_is_epoch_21_gat
     assert "idempotent_child_run_spawn_v1" in storage_upgrade_signal(upgrade_19)["unavailable_features"]
     upgrade_20 = storage_upgrade(20)
     assert upgrade_20 is not None
-    assert {"relay_assignment_senders_v1", "idempotent_child_run_spawn_v1", "mesh_authority_v1"} == set(
+    assert {"relay_assignment_senders_v1", "idempotent_child_run_spawn_v1", "mesh_authority_v1",
+            "mesh_status_v1"} == set(
         storage_upgrade_signal(upgrade_20)["unavailable_features"]
     )
     upgrade_21 = storage_upgrade(21)
     assert upgrade_21 is not None
-    assert storage_upgrade_signal(upgrade_21)["unavailable_features"] == ["mesh_authority_v1"]
+    assert storage_upgrade_signal(upgrade_21)["unavailable_features"] == ["mesh_authority_v1", "mesh_status_v1"]
     upgrade_23 = storage_upgrade(23)
     assert upgrade_23 is not None
-    assert upgrade_23.target_epoch == 25
-    assert upgrade_23.features == (StorageFeature.RELAY_INBOX_EFFECT,)
-    assert storage_upgrade_signal(upgrade_23)["unavailable_features"] == []
-    assert storage_upgrade(25) is None
+    assert upgrade_23.target_epoch == 26
+    assert set(upgrade_23.features) == {
+        StorageFeature.RELAY_INBOX_EFFECT, StorageFeature.MESH_STATUS, StorageFeature.MESH_STATUS_RECEIVERS,
+    }
+    assert storage_upgrade_signal(upgrade_23)["unavailable_features"] == ["mesh_status_v1"]
+    upgrade_25 = storage_upgrade(25)
+    assert upgrade_25 is not None
+    assert set(upgrade_25.features) == {StorageFeature.MESH_STATUS, StorageFeature.MESH_STATUS_RECEIVERS}
+    assert storage_upgrade_signal(upgrade_25)["unavailable_features"] == ["mesh_status_v1"]
+    assert storage_upgrade(26) is None

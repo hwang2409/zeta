@@ -90,7 +90,8 @@ def _copy_file(parent: int, name: str, target: Path, *, optional: bool = False) 
 
 
 def _copy_session(
-    parent: int, name: str, target: Path, locks: contextlib.ExitStack, skip: frozenset[str] = frozenset()
+    parent: int, name: str, target: Path, locks: contextlib.ExitStack,
+    skip: frozenset[str] = frozenset(), *, check_space_at: Path | None = None,
 ) -> None:
     folder = locks.enter_context(_directory(name, parent))
     missing_locks = set()
@@ -107,7 +108,7 @@ def _copy_session(
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError as exc:
         raise ValueError(f"session {target.name} is active or in use; close it before replay") from exc
-    _check_space(target.parent)
+    _check_space(target.parent if check_space_at is None else check_space_at)
     target.mkdir(mode=0o700)
     names = set(os.listdir(folder))
     for child in sorted(names - {_RUNTIME_LEASE} - skip):
@@ -181,6 +182,7 @@ def copy_replay_home(
     With `children=False` each session's child-agent tree (`agents/`) is left out.
     """
     from zeta.session_incarnation import LOCAL_NAMES, create_incarnation
+    from zeta.storage_format import advance, verify
 
     if not session_ids or any(
         sid in {"", ".", ".."} or Path(sid).parts != (sid,) or "\x00" in sid
@@ -192,13 +194,13 @@ def copy_replay_home(
     (home / "sessions").mkdir(mode=0o700)
     (home / "projects").mkdir(mode=0o700)
     with _directory(source_home) as root, _directory("sessions", root) as sessions:
-        _copy_file(root, "storage-format.json", home / "storage-format.json", optional=True)
+        epoch = verify(source_home).writer_epoch
         projects = set()
         for sid in dict.fromkeys(session_ids):
             target = home / "sessions" / sid
             with contextlib.ExitStack() as locks:
                 skip = LOCAL_NAMES if children else LOCAL_NAMES | {"agents"}
-                _copy_session(sessions, sid, target, locks, skip)
+                _copy_session(sessions, sid, target, locks, skip, check_space_at=home)
                 create_incarnation(target)
             project = json.loads((target / "meta.json").read_text()).get("project_id")
             if project is not None:
@@ -207,6 +209,8 @@ def copy_replay_home(
                 projects.add(project)
         for project in sorted(projects):
             _copy_project(root, project, home / "projects" / project)
+    # Publish only after the copies. Keep the source epoch, not its authority or receiver state.
+    advance(home, expected_epoch=0, target_epoch=epoch)
     for path in home.rglob("*"):
         info = path.lstat()
         if not stat.S_ISDIR(info.st_mode) and (

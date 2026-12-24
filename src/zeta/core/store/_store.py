@@ -669,6 +669,10 @@ class ConversationStore(
             raise StorageFormatError("window budget events require an advanced storage epoch")
 
     def _validate_row_write(self, entry_type: str, data: Mapping[str, Any]) -> None:
+        if entry_type == "wake_occurrence" and not feature_enabled(
+            self._storage_lease.observed_epoch, StorageFeature.MESH_STATUS_RECEIVERS,
+        ):
+            raise StorageFormatError("wake occurrence requires an advanced storage epoch")
         if entry_type == WINDOW_EVENT_ROW:
             self._require_budget_window_epoch()
         if entry_type == "notification_context_registered" and not feature_enabled(
@@ -803,6 +807,7 @@ class ConversationStore(
         *,
         deadline: float | None = None,
         copy_data: bool = True,
+        entry_id: str | None = None,
     ) -> ConversationEntry:
         self._assert_owner_thread()
         validated_notice = isinstance(data, _ValidatedAgentNotification)
@@ -814,7 +819,8 @@ class ConversationStore(
         prior_ids = self._entry_ids
         if parent_id is not None and parent_id not in prior_ids:
             raise ConversationIntegrityError(f"missing prior parent {parent_id}")
-        entry_id = uuid.uuid4().hex
+        if entry_id is None:
+            entry_id = uuid.uuid4().hex
         if entry_id in prior_ids:
             raise ConversationIntegrityError(f"duplicate conversation id: {entry_id}")
         entry = ConversationEntry(

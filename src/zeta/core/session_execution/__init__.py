@@ -11,7 +11,7 @@ from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Literal
+from typing import Literal, get_args
 
 from ...locking import execution_lock
 from ...storage_format import RegistryLock, WriterLease, drain_releases
@@ -22,6 +22,10 @@ from .retention_access import acquire_after_retention_yield
 
 RUNTIME_LEASE_NAME = "runtime.lease"
 OwnerSurface = Literal["tui", "headless", "serve", "child", "recovery"]
+
+
+def parse_owner_surface(value: object) -> OwnerSurface | None:
+    return value if type(value) is str and value in get_args(OwnerSurface) else None
 
 
 class StaleSessionOwnerError(ConversationIntegrityError):
@@ -88,11 +92,9 @@ def _read_owner_hint(fd: int) -> tuple[OwnerSurface | None, int | None, str | No
         return None, None, None
     if type(value) is not dict:
         return None, None, None
-    surface = value.get("surface")
+    surface = parse_owner_surface(value.get("surface"))
     pid = value.get("pid")
     epoch = value.get("execution_epoch")
-    if surface not in {"tui", "headless", "serve", "child", "recovery"}:
-        surface = None
     if type(pid) is not int or pid <= 0:
         pid = None
     if type(epoch) is not str or len(epoch) != 32:

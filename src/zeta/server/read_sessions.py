@@ -32,7 +32,7 @@ from .protocol import ErrorDescriptor, ProtocolError
 from .read_catalog import validated_state_read
 from .session_visibility import ListedSessions, require_visible
 
-_SESSION_STATES = {"idle", "running", "approval", "failed", "unknown"}
+SESSION_STATES = {"idle", "running", "approval", "failed", "unknown"}
 _AGENT_STATES = {"running", "idle", "waiting", "finished", "failed", "cancelled", "unknown"}
 _TASK_STATES = {"running", "finished", "failed", "cancelled", "unknown"}
 _COLLECTIONS = {
@@ -131,7 +131,7 @@ def _parse(method, params, collection, detail):
     status = params.get("status")
     limit = params.get("limit", 200 if detail else 50)
     allowed = {selection, "limit", "cursor", "collection" if detail else "status"}
-    states = _SESSION_STATES if sessions else (_AGENT_STATES if collection == "agents" else _TASK_STATES)
+    states = SESSION_STATES if sessions else (_AGENT_STATES if collection == "agents" else _TASK_STATES)
     if (
         params.keys() - allowed or type(limit) is not int or not 1 <= limit <= 200
         or (select is not None and (type(select) is not str or not select))

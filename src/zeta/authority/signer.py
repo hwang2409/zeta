@@ -28,6 +28,12 @@ class SignerAdapter(Protocol):
 class ActiveDelivery:
     source_class: str
     event_id: str
+    notify_on_complete: bool
+
+    def capture_turn(self, turn_id: str):
+        from ..mesh_status.occurrence import TurnBinding
+
+        return TurnBinding(turn_id, self.source_class, self.notify_on_complete)
 
 
 class AuthoritySigner:
@@ -46,20 +52,23 @@ class AuthoritySigner:
         self._active: dict[object, ActiveDelivery] = {}
 
     @contextmanager
-    def authenticated_delivery(self, owner: object, source_class: str, event_id: str) -> Iterator[ActiveDelivery]:
+    def authenticated_delivery(self, owner: object, source_class: str, event_id: str,
+                               *, notify_on_complete: bool) -> Iterator[ActiveDelivery]:
         """Enter only after authenticating the operator in the source transport."""
-        with self._delivery(owner, w.enum(source_class, {"imessage", "web"}), event_id) as delivery:
+        with self._delivery(owner, w.enum(source_class, {"imessage", "web"}), event_id, notify_on_complete) as delivery:
             yield delivery
 
     @contextmanager
-    def autonomous_delivery(self, owner: object, event_id: str) -> Iterator[ActiveDelivery]:
+    def autonomous_delivery(self, owner: object, event_id: str, *, notify_on_complete: bool) -> Iterator[ActiveDelivery]:
         """An independent lifetime; operator authority is never inherited."""
-        with self._delivery(owner, "front_door_agent", event_id) as delivery:
+        with self._delivery(owner, "front_door_agent", event_id, notify_on_complete) as delivery:
             yield delivery
 
     @contextmanager
-    def _delivery(self, owner: object, source_class: str, event_id: str) -> Iterator[ActiveDelivery]:
-        delivery = ActiveDelivery(source_class, w.oid(event_id))
+    def _delivery(self, owner: object, source_class: str, event_id: str,
+                  notify_on_complete: bool) -> Iterator[ActiveDelivery]:
+        w.require(type(notify_on_complete) is bool)
+        delivery = ActiveDelivery(source_class, w.oid(event_id), notify_on_complete)
         with self._lock:
             w.require(owner not in self._active, "delivery_already_active")
             self._active[owner] = delivery

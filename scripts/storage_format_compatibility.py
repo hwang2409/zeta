@@ -236,13 +236,33 @@ def _run_roundtrips(source: Path, predecessor_epoch: int) -> None:
         tempfile.TemporaryDirectory(prefix="storage-format-roundtrip-", dir=private_temp_parent()) as temporary,
         tempfile.TemporaryDirectory(prefix="storage-format-uv-cache-") as cache,
     ):
-        home = Path(temporary)
+        root = Path(temporary)
+        home, high = root / "predecessor", root / "higher"
         environment = {**os.environ, "UV_CACHE_DIR": cache}
-        (home / "storage-format.json").write_text(json.dumps({"writer_epoch": predecessor_epoch}) + "\n")
-        (home / ".storage-format.lock").touch()
-        high = home / "higher"
-        shutil.copytree(home, high)
-        (high / "storage-format.json").write_text(json.dumps({"writer_epoch": predecessor_epoch + 1}) + "\n")
+        candidate_source = ROUNDTRIP.parents[1]
+
+        def initialize(target: Path, writer_source: Path, epoch: int) -> None:
+            result = _run_phase(
+                (*_roundtrip_command(target, "predecessor"), "--initialize-epoch", str(epoch)),
+                phase="round-trip home initialization",
+                cwd=writer_source,
+                env={**environment, "PYTHONPATH": str(writer_source / "src")},
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            if result.returncode:
+                raise RuntimeError(f"round-trip home initialization failed: {result.stderr or result.stdout}")
+
+        initialize(home, source, predecessor_epoch)
+        higher_epoch = predecessor_epoch + 1
+        if higher_epoch <= WRITER_EPOCH:
+            initialize(high, candidate_source, higher_epoch)
+        else:
+            # No available writer can create this future format. Only test refusal.
+            high.mkdir(mode=0o700)
+            (high / "storage-format.json").write_text(json.dumps({"writer_epoch": higher_epoch}) + "\n")
+            (high / ".storage-format.lock").touch(mode=0o600)
         before_high = _digest_tree(high)
         rejected = _run_phase(
             _roundtrip_command(high, "predecessor"),

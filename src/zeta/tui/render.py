@@ -518,7 +518,9 @@ def _compact_notification_text(value: str, limit: int) -> str:
 
 # Every stream event is owned by scrollback, another TUI component, or is hidden
 # by design. Keep this exhaustive when adding a StreamEventType member.
-BACKGROUND_EVENTS_RENDERED_IMMEDIATELY = frozenset({
+MESH_STATUS_EVENTS = frozenset({StreamEventType.MESH_STATUS_CHANGED, StreamEventType.MESH_STATUS_VERIFIED,
+                               StreamEventType.MESH_STATUS_INVALIDATED})
+BACKGROUND_EVENTS_RENDERED_IMMEDIATELY = MESH_STATUS_EVENTS | frozenset({
     StreamEventType.NOTIFICATION_CONTEXT_ASSOCIATED,
     StreamEventType.SESSION_TREE_BUDGET_CHANGED,
     StreamEventType.SESSION_TREE_BUDGET_WINDOW_CHANGED,
@@ -526,7 +528,7 @@ BACKGROUND_EVENTS_RENDERED_IMMEDIATELY = frozenset({
     StreamEventType.CONFIG_CHANGED,
     StreamEventType.CHILD_MESSAGE_DELIVERED,
 })
-STREAM_EVENTS_RENDERED = frozenset({
+STREAM_EVENTS_RENDERED = MESH_STATUS_EVENTS | frozenset({
     StreamEventType.NOTIFICATION_CONTEXT_ASSOCIATED,
     StreamEventType.DELIVERY_TOOL_POLICY_CHANGED,
     StreamEventType.SESSION_TREE_BUDGET_CHANGED,
@@ -616,6 +618,9 @@ EVENT_ROWS: dict[StreamEventType, EventRow | Callable[[StreamEvent, bool], Event
     StreamEventType.ACCOUNT_STATE_UNKNOWN: EventRow.NOTICE,
     StreamEventType.SESSION_SETTINGS_CHANGED: EventRow.NOTICE,
     StreamEventType.CHILD_MESSAGE_DELIVERED: EventRow.NOTICE,
+    StreamEventType.MESH_STATUS_CHANGED: EventRow.NOTICE,
+    StreamEventType.MESH_STATUS_VERIFIED: EventRow.NOTICE,
+    StreamEventType.MESH_STATUS_INVALIDATED: EventRow.NOTICE,
 }
 
 
@@ -874,6 +879,10 @@ def render_event(
     Text deltas return None. The app owns their newline buffer and status bar.
     """
 
+    if event.type in MESH_STATUS_EVENTS:
+        from ..mesh_status.projection import event_label
+
+        return Text(event_label(event.type, event.data), style=theme.WARNING)
     if event.type is StreamEventType.NOTIFICATION_CONTEXT_ASSOCIATED:
         return render_notification_context(event.data, action="associated")
     if event.type is StreamEventType.DELIVERY_TOOL_POLICY_CHANGED:

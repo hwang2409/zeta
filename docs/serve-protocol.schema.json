@@ -9061,6 +9061,146 @@
         "type": "object"
       }
     },
+    "mesh_status_changed": {
+      "access": "read",
+      "destination": "global",
+      "features": [
+        "mesh_status_v1"
+      ],
+      "field_features": {},
+      "legacy_observers": false,
+      "params": {
+        "allOf": [
+          {
+            "$ref": "#/$defs/EventParams"
+          }
+        ],
+        "properties": {
+          "data": {
+            "properties": {
+              "delivery": {
+                "type": "string"
+              },
+              "session_id": {
+                "type": "string"
+              },
+              "status": {
+                "type": "object"
+              }
+            },
+            "required": [
+              "delivery",
+              "session_id",
+              "status"
+            ],
+            "type": "object"
+          },
+          "event": {
+            "const": "mesh_status_changed"
+          }
+        },
+        "required": [
+          "data",
+          "event"
+        ],
+        "type": "object"
+      }
+    },
+    "mesh_status_invalidated": {
+      "access": "read",
+      "destination": "global",
+      "features": [
+        "mesh_status_v1"
+      ],
+      "field_features": {},
+      "legacy_observers": false,
+      "params": {
+        "allOf": [
+          {
+            "$ref": "#/$defs/EventParams"
+          }
+        ],
+        "properties": {
+          "data": {
+            "properties": {
+              "authority_state_revision": {
+                "type": "integer"
+              },
+              "heads": {
+                "items": {
+                  "properties": {
+                    "device_id": {
+                      "type": "string"
+                    },
+                    "orchestrator_id": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "device_id",
+                    "orchestrator_id"
+                  ],
+                  "type": "object"
+                },
+                "maxItems": 256,
+                "type": "array"
+              },
+              "reason": {
+                "enum": [
+                  "authority_changed",
+                  "expired",
+                  "rotated",
+                  "superseded"
+                ]
+              }
+            },
+            "required": [
+              "authority_state_revision",
+              "heads",
+              "reason"
+            ],
+            "type": "object"
+          },
+          "event": {
+            "const": "mesh_status_invalidated"
+          }
+        },
+        "required": [
+          "data",
+          "event"
+        ],
+        "type": "object"
+      }
+    },
+    "mesh_status_verified": {
+      "access": "read",
+      "destination": "global",
+      "features": [
+        "mesh_status_v1"
+      ],
+      "field_features": {},
+      "legacy_observers": false,
+      "params": {
+        "allOf": [
+          {
+            "$ref": "#/$defs/EventParams"
+          }
+        ],
+        "properties": {
+          "data": {
+            "type": "object"
+          },
+          "event": {
+            "const": "mesh_status_verified"
+          }
+        },
+        "required": [
+          "data",
+          "event"
+        ],
+        "type": "object"
+      }
+    },
     "message_start": {
       "access": "read",
       "destination": "session",
@@ -11110,6 +11250,10 @@
       "requires": []
     },
     "mesh_authority_v1": {
+      "implies": [],
+      "requires": []
+    },
+    "mesh_status_v1": {
       "implies": [],
       "requires": []
     },
@@ -14935,6 +15079,264 @@
       },
       "since": "1.1"
     },
+    "mesh_status_get": {
+      "access": "read",
+      "control_lane": false,
+      "feature": "mesh_status_v1",
+      "params": {
+        "additionalProperties": false,
+        "type": "object"
+      },
+      "result": {
+        "properties": {
+          "delivery": {
+            "type": "string"
+          },
+          "state": {
+            "type": "string"
+          },
+          "status": {
+            "anyOf": [
+              {
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "delivery",
+          "state",
+          "status"
+        ],
+        "type": "object"
+      },
+      "since": "1.1"
+    },
+    "mesh_status_publish": {
+      "access": "controller_write",
+      "control_lane": false,
+      "feature": "mesh_status_v1",
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "blockers": {
+            "items": {
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "lanes": {
+            "items": {
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "recent_merges": {
+            "items": {
+              "type": "object"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "blockers",
+          "expected_revision",
+          "lanes",
+          "recent_merges"
+        ],
+        "type": "object"
+      },
+      "result": {
+        "properties": {
+          "delivery": {
+            "type": "string"
+          },
+          "state": {
+            "type": "string"
+          },
+          "status": {
+            "anyOf": [
+              {
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "delivery",
+          "state",
+          "status"
+        ],
+        "type": "object"
+      },
+      "since": "1.1"
+    },
+    "mesh_status_recover": {
+      "access": "controller_write",
+      "control_lane": false,
+      "feature": "mesh_status_v1",
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "confirm": {
+            "const": true
+          },
+          "expected_state": {
+            "enum": [
+              "absent",
+              "corrupt"
+            ]
+          }
+        },
+        "required": [
+          "confirm",
+          "expected_state"
+        ],
+        "type": "object"
+      },
+      "result": {
+        "properties": {
+          "delivery": {
+            "type": "string"
+          },
+          "state": {
+            "type": "string"
+          },
+          "status": {
+            "anyOf": [
+              {
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "delivery",
+          "state",
+          "status"
+        ],
+        "type": "object"
+      },
+      "since": "1.1"
+    },
+    "mesh_status_rotate": {
+      "access": "controller_write",
+      "control_lane": false,
+      "feature": "mesh_status_v1",
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "expected_revision"
+        ],
+        "type": "object"
+      },
+      "result": {
+        "properties": {
+          "delivery": {
+            "type": "string"
+          },
+          "state": {
+            "type": "string"
+          },
+          "status": {
+            "anyOf": [
+              {
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "delivery",
+          "state",
+          "status"
+        ],
+        "type": "object"
+      },
+      "since": "1.1"
+    },
+    "mesh_status_verified_get": {
+      "access": "read",
+      "control_lane": false,
+      "feature": "mesh_status_v1",
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "device_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "device_id"
+        ],
+        "type": "object"
+      },
+      "result": {
+        "properties": {
+          "status": {
+            "anyOf": [
+              {
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "status"
+        ],
+        "type": "object"
+      },
+      "since": "1.1"
+    },
+    "mesh_status_verified_list": {
+      "access": "read",
+      "control_lane": false,
+      "feature": "mesh_status_v1",
+      "params": {
+        "additionalProperties": false,
+        "type": "object"
+      },
+      "result": {
+        "properties": {
+          "statuses": {
+            "items": {
+              "type": "object"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "statuses"
+        ],
+        "type": "object"
+      },
+      "since": "1.1"
+    },
     "model_catalog": {
       "access": "read",
       "control_lane": false,
@@ -18448,6 +18850,9 @@
           },
           "mesh_authority": {
             "$ref": "#/$defs/MeshAuthority"
+          },
+          "mesh_status": {
+            "type": "object"
           },
           "parked_sessions": {
             "items": {

@@ -9,7 +9,6 @@ import fcntl
 import hashlib
 import json
 import os
-import secrets
 import stat
 import sys
 import threading
@@ -25,9 +24,10 @@ from typing import Any, Final, Self
 
 from ._unix_permissions import Absent, private_dir
 from .locking import format_lock, open_created, shape_lock
+from .mesh_status.bootstrap import _initialize_fresh_mesh_status, _publish_format_file
 from .session_incarnation import migrate_incarnations
 
-WRITER_EPOCH: Final = 25
+WRITER_EPOCH: Final = 26
 RELAY_EFFECT_EPOCH: Final = 25
 P06_FEATURE_EPOCH: Final = 6
 CHILD_QUESTION_STATES: Final = frozenset({"pending", "answered", "withdrawn"})
@@ -67,6 +67,8 @@ class StorageFeature(StrEnum):
     IDEMPOTENT_CHILD_RUN_SPAWN = "idempotent_child_run_spawn"
     MESH_AUTHORITY = "mesh_authority"
     RELAY_INBOX_EFFECT = "relay_inbox_effect"
+    MESH_STATUS = "mesh_status"
+    MESH_STATUS_RECEIVERS = "mesh_status_receivers"
     VERIFIED_ATTENTION_REPLY = "verified_attention_reply"
     GOOGLE_ACCOUNT = "google_account"  # stored google entries stay readable; no writer
 
@@ -101,6 +103,8 @@ FEATURE_EPOCHS: Final[dict[StorageFeature, int]] = {
     StorageFeature.IDEMPOTENT_CHILD_RUN_SPAWN: 21,
     StorageFeature.MESH_AUTHORITY: 22,
     StorageFeature.RELAY_INBOX_EFFECT: 25,
+    StorageFeature.MESH_STATUS: 26,
+    StorageFeature.MESH_STATUS_RECEIVERS: 26,
     StorageFeature.VERIFIED_ATTENTION_REPLY: 23,
     StorageFeature.DELIVERY_TOOL_POLICY_CHILD: 16,  # child resume lower bound and non-replayable approvals
     StorageFeature.CHILD_QUESTION_HOLD: 13,
@@ -206,6 +210,10 @@ GATED_HOME_PATHS: Final[tuple[tuple[str, str], ...]] = (
 # Persisted mappings that reject unknown keys.  Names are wire-shape names, not
 # Python type names, so a conditional variant can be compared independently.
 ACCEPTED_KEY_SETS: Final[dict[str, frozenset[str]]] = {
+    "wake_retry_message_metadata": frozenset({"zeta.step_delivery"}),
+    "zeta.mesh_status.v1": frozenset({"tbs", "signature"}),
+    "zeta.mesh_status_receivers.v1": frozenset({"version", "state", "rebuild_started_at",
+                                               "authority_digest", "heads", "shells"}),
     "acp_config": frozenset({"agents"}),
     "acp_agent_config": frozenset({"command", "args", "enabled"}),
     # Retired: stored google entries stay readable; no writer.
@@ -987,6 +995,8 @@ def _lease_home(fd: int, home: Path, home_fd: int) -> str:
         # the pid lets a waiting first start name this process; the lock is not stored state
         os.pwrite(fd, f"{os.getpid()}\n".encode(), 0)
         try:
+            if WRITER_EPOCH >= _MESH_STATUS_EPOCH:
+                _initialize_fresh_mesh_status(home_fd)
             _publish_manifest(home_fd, WRITER_EPOCH)
         finally:
             os.ftruncate(fd, 0)
@@ -1059,20 +1069,7 @@ def _open_writer(home: Path, home_fd: int, identity: tuple[int, int], capability
 
 
 def _publish_manifest(home_fd: int, epoch: int) -> None:
-    temporary = f".{_MANIFEST}.{secrets.token_hex(16)}.tmp"
-    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=home_fd)
-    try:
-        with os.fdopen(fd, "wb") as stream:
-            stream.write(f'{{"writer_epoch":{epoch}}}\n'.encode())
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temporary, _MANIFEST, src_dir_fd=home_fd, dst_dir_fd=home_fd)
-        os.fsync(home_fd)
-    finally:
-        try:
-            os.unlink(temporary, dir_fd=home_fd)
-        except FileNotFoundError:
-            pass
+    _publish_format_file(home_fd, _MANIFEST, f'{{"writer_epoch":{epoch}}}\n'.encode())
 
 
 @contextmanager
@@ -1103,6 +1100,19 @@ def offline_home(home: Path):
         yield epoch, fd
 
 
+_MESH_STATUS_EPOCH = FEATURE_EPOCHS[StorageFeature.MESH_STATUS_RECEIVERS]
+
+
+def _initialize_mesh_status(fd: int, observed: int, target: int) -> None:
+    if observed < FEATURE_EPOCHS[StorageFeature.MESH_STATUS_RECEIVERS] <= target:
+        from .mesh_status.store import initialize
+
+        try:
+            initialize(fd, observed)
+        except (OSError, ValueError) as exc:
+            raise StorageFormatError("cannot initialize mesh status") from exc
+
+
 def advance(home: str | Path, *, expected_epoch: int, target_epoch: int | None = None) -> None:
     """Advance an idle home to a strictly newer supported writer epoch."""
     target = WRITER_EPOCH if target_epoch is None else target_epoch
@@ -1113,7 +1123,7 @@ def advance(home: str | Path, *, expected_epoch: int, target_epoch: int | None =
         observed = _read_manifest(path, fd, absent_epoch=0)
         migration = expected_epoch < FEATURE_EPOCHS[StorageFeature.SESSION_INCARNATION] <= target
         relay_migration = expected_epoch < RELAY_EFFECT_EPOCH <= target
-        if relay_migration and observed in {expected_epoch, target}:
+        if relay_migration and (observed == expected_epoch or observed == target == RELAY_EFFECT_EPOCH):
             from .authority.store import migrate_relay_effects
             from .authority.wire import AuthorityRefusal
 
@@ -1132,6 +1142,7 @@ def advance(home: str | Path, *, expected_epoch: int, target_epoch: int | None =
                 migrate_incarnations(fd)
             except (OSError, ValueError) as exc:
                 raise StorageFormatError("cannot migrate session incarnations") from exc
+        _initialize_mesh_status(fd, max(observed, RELAY_EFFECT_EPOCH) if relay_migration else observed, target)
         _publish_manifest(fd, target)
 
 

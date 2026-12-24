@@ -26,7 +26,11 @@ from ...protocol.types import (
     is_visible_harness_notice,
 )
 from ...storage_format import reject_unknown_keys
-from ._async_writes import _AppendTurnEndCommand, _AppendWakeStartCommand
+from ._async_writes import (
+    _AppendTurnEndCommand,
+    _AppendWakeStartCommand,
+    _BeginWakeOccurrenceCommand,
+)
 from ._client_delivery import CLIENT_DELIVERY_METADATA
 
 if TYPE_CHECKING:
@@ -310,25 +314,46 @@ def wake_turn_start_data(entry: ConversationEntry) -> dict[str, Any] | None:
 
 class TurnHistoryMixin:
     async def append_wake_start_async(
-        self: ConversationStore, cause: list[dict[str, Any]],
+        self: ConversationStore, cause: list[dict[str, Any]], *, turn_id: str | None,
     ) -> ConversationEntry:
-        # A warning row is transcript-only; it does not add a model message.
+        # The transcript-only row owns the identity used by live and replay.
+        if turn_id is not None and _TURN_ID(turn_id) is None:
+            raise ValueError("invalid wake start turn id")
         return await self._commit_storage_command(_AppendWakeStartCommand(
             data={"kind": WAKE_START, "message": "turn started by a wake", "cause": cause},
+            turn_id=turn_id,
         ))
 
     def last_turn_end(self: ConversationStore) -> ConversationEntry | None:
         entry = self._delivery_fold.last_turn_end
         return self._snapshot_entry(entry) if entry is not None else None
 
+    async def begin_wake_occurrence(self: ConversationStore, binding, *, ordinary=False) -> None:
+        from ...mesh_status.occurrence import validate
+
+        row = binding.record()
+        validate(row)
+        await self._commit_storage_command(_BeginWakeOccurrenceCommand(row=row, ordinary=ordinary))
+
+    async def recover_wake_occurrences(self: ConversationStore) -> None:
+        from ._async_writes import _RecoverWakeOccurrencesCommand
+
+        await self._commit_storage_command(_RecoverWakeOccurrencesCommand())
+
+    def wake_terminal(self: ConversationStore):
+        fold = self._delivery_fold
+        if fold.has_split_wake_terminal():
+            raise ValueError("wake_source_unavailable")
+        return fold.wake_result
+
     async def append_turn_end_async(
         self: ConversationStore, turn_id: str, reason: TurnEndReason,
-        *, inbox_message_ids: tuple[str, ...] = (),
+        *, inbox_message_ids: tuple[str, ...] = (), notification_retry=False, retry_batch=None,
     ) -> None:
         data = {"turn_id": turn_id, "reason": reason}
         validate_turn_end_data(data)
         await self._commit_storage_command(_AppendTurnEndCommand(
-            data=data, inbox_message_ids=inbox_message_ids if reason == "completed" else (),
+            data=data, inbox_message_ids=inbox_message_ids if reason == "completed" else (), notification_retry=notification_retry, retry_batch=retry_batch,
         ))
 
 

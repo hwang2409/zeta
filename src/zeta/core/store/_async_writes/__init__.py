@@ -10,7 +10,7 @@ from collections.abc import Awaitable, Callable, Mapping
 from contextlib import suppress
 from dataclasses import dataclass, replace
 from dataclasses import field as dataclass_field
-from typing import TYPE_CHECKING, Any, ClassVar
+from typing import TYPE_CHECKING, Any
 
 from ....agent.receipt import encode_json
 from ....protocol.terminal_error import TerminalError
@@ -36,6 +36,26 @@ from .._pending_prompts import (
 )
 from .._step_delivery import TerminalTargetSealedError
 from .._validation import _ValidatedAgentNotification
+from ._command import _PATCH_FIELDS, _snapshot_patch_fields
+from ._command import _StoreMutationCommand as _StoreMutationCommand
+from ._wake import (
+    _AppendTurnEndCommand as _AppendTurnEndCommand,
+)
+from ._wake import (
+    _AppendWakeStartCommand as _AppendWakeStartCommand,
+)
+from ._wake import (
+    _BeginWakeOccurrenceCommand as _BeginWakeOccurrenceCommand,
+)
+from ._wake import (
+    _occurrence_fence,
+)
+from ._wake import (
+    _RecoverWakeOccurrencesCommand as _RecoverWakeOccurrencesCommand,
+)
+from ._wake import (
+    _WakeNotificationStateCommand as _WakeNotificationStateCommand,
+)
 from ._write_gate import _MutationCancellation
 
 if TYPE_CHECKING:
@@ -43,51 +63,6 @@ if TYPE_CHECKING:
     from .._log import _DetachedLogState
     from .._mutation_effect import StoreMutationEffect
     from .._store import ConversationStore
-
-
-_PATCH_FIELDS = (
-    "cwd",
-    "bash_cwd",
-    "_todo_items",
-    "_todo_dismissed",
-    "_delivery_fold",
-    "_task_notification_ids",
-    "_sent_message_receipts",
-    "_client_deliveries",
-    "_client_delivery_outcomes",
-    "_agent_counter",
-    "_agent_parent",
-    "_agent_canceled",
-    "_agent_lifecycle",
-)
-
-
-def _snapshot_patch_fields(
-    store: ConversationStore, fields: tuple[str, ...]
-) -> dict[str, object]:
-    return {field: copy.copy(getattr(store, field)) for field in fields}
-
-
-@dataclass(frozen=True, slots=True, kw_only=True)
-class _StoreMutationCommand:
-    """Shared reconciliation facts; each subclass fixes one storage operation."""
-
-    baseline_count: int | None = None
-    baseline_digest: bytes | None = None
-    baseline_patch: Mapping[str, object] | None = None
-    cancellation_policy: ClassVar[MutationCancellationPolicy] = (
-        MutationCancellationPolicy.FINALIZE_ONCE_SUBMITTED
-    )
-    patch_fields: ClassVar[tuple[str, ...]] = _PATCH_FIELDS
-    accept_external_generation: bool = False
-    # The caller delivers a deferred cancel itself, after its committed follow-up.
-    return_committed_on_cancel: bool = False
-
-    def apply(self, store: Any) -> Any:
-        raise NotImplementedError
-
-    def after_persisted(self, result: object) -> None:
-        pass
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -222,34 +197,6 @@ class _DropClientSteeringCommand(_StoreMutationCommand):
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
-class _AppendWakeStartCommand(_StoreMutationCommand):
-    data: dict[str, Any]
-
-    def apply(self, store: Any) -> Any:
-        return store._append_row("warning", self.data)
-
-
-@dataclass(frozen=True, slots=True, kw_only=True)
-class _AppendTurnEndCommand(_StoreMutationCommand):
-    data: dict[str, Any]
-    inbox_message_ids: tuple[str, ...]
-
-    def apply(self, store: Any) -> None:
-        if not self.inbox_message_ids:
-            store._append_row("turn_end", self.data)
-            return
-        store.append_many([
-            ("warning", {
-                "kind": "turn_inbox_delivery",
-                "message": "inbox delivery completed by this turn",
-                "turn_id": self.data["turn_id"],
-                "message_ids": list(self.inbox_message_ids),
-            }),
-            ("turn_end", self.data),
-        ])
-
-
-@dataclass(frozen=True, slots=True, kw_only=True)
 class _RecordNotificationDeliveryCommand(_StoreMutationCommand):
     notification_id: str
     presented: bool
@@ -282,7 +229,14 @@ class _CommitDeliveryInputCommand(_StoreMutationCommand):
     item: Any
 
     def apply(self, store: Any) -> Any:
-        return store._commit_delivery_input(self.item)
+        from contextlib import nullcontext
+
+        from ....mesh_status.store import enabled
+
+        lease = store._storage_lease
+        completion = getattr(self.item, "kind", None) == "child_completion"
+        with _occurrence_fence(store) if completion and enabled(lease.observed_epoch) else nullcontext():
+            return store._commit_delivery_input(self.item)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -293,16 +247,22 @@ class _StageDeliveryRequestCommand(_StoreMutationCommand):
     ignore_prompts: bool = False
     prefer_question_answer: bool = False
     include_update_digest: bool = False
+    occurrence_turn_id: str | None = None
+
+    retry_batch: Any = None
 
     def apply(self, store: Any) -> Any:
-        return store._stage_delivery_request(
-            self.notification_budget,
-            self.token_counter,
-            self.notification_selector,
-            self.ignore_prompts,
-            self.prefer_question_answer,
-            self.include_update_digest,
-        )
+        from contextlib import nullcontext
+
+        with _occurrence_fence(store) if self.occurrence_turn_id is not None else nullcontext():
+            return store._stage_delivery_request(
+                self.notification_budget,
+                self.token_counter,
+                self.notification_selector,
+                self.ignore_prompts,
+                self.prefer_question_answer,
+                self.include_update_digest, self.occurrence_turn_id, self.retry_batch,
+            )
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -311,7 +271,12 @@ class _AcknowledgeStagedDeliveryCommand(_StoreMutationCommand):
     notification_ids: tuple[str, ...]
 
     def apply(self, store: Any) -> Any:
-        return store._acknowledge_staged_delivery(self.prompt_id, self.notification_ids)
+        from contextlib import nullcontext
+
+        from ....mesh_status.store import enabled
+
+        with _occurrence_fence(store) if enabled(store._storage_lease.observed_epoch) else nullcontext():
+            return store._acknowledge_staged_delivery(self.prompt_id, self.notification_ids)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -445,6 +410,7 @@ class _RegisterAgentChildCommand(_StoreMutationCommand):
     explicit_finish: bool
     turns_used: int
     resume: dict[str, Any] | None = None
+    wake_origin: dict[str, Any] | None = None
 
     def apply(self, store: Any) -> Any:
         return store.register_agent_child(
@@ -457,7 +423,7 @@ class _RegisterAgentChildCommand(_StoreMutationCommand):
             accepts_follow_ups=self.accepts_follow_ups,
             explicit_finish=self.explicit_finish,
             turns_used=self.turns_used,
-            resume=self.resume,
+            resume=self.resume, wake_origin=self.wake_origin,
         )
 
 
@@ -638,9 +604,13 @@ class _AppendChildRecoveredCommand(_StoreMutationCommand):
 @dataclass(frozen=True, slots=True, kw_only=True)
 class _FinishAgentChildCommand(_StoreMutationCommand):
     marker_key: str
+    root: Any = None
 
     def apply(self, store: Any) -> None:
-        store.finish_agent_child(self.marker_key)
+        if self.root is None:
+            store.finish_agent_child(self.marker_key)
+        else:
+            store.finish_agent_child(self.marker_key, root=self.root)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -1320,6 +1290,8 @@ class AsyncDurableWritesMixin:
         ignore_prompts: bool = False,
         prefer_question_answer: bool = False,
         include_update_digest: bool = False,
+        occurrence_turn_id: str | None = None,
+        retry_batch: Any = None,
     ) -> Any:
         return await self._commit_storage_command(
             _StageDeliveryRequestCommand(
@@ -1329,8 +1301,14 @@ class AsyncDurableWritesMixin:
                 ignore_prompts=ignore_prompts,
                 prefer_question_answer=prefer_question_answer,
                 include_update_digest=include_update_digest,
+                occurrence_turn_id=occurrence_turn_id, retry_batch=retry_batch,
             )
         )
+
+    async def update_wake_notifications(self, ids, state, *, expected, origin=None):
+        await self._commit_storage_command(_WakeNotificationStateCommand(
+            ids=tuple(ids), state=state, expected=frozenset(expected), origin=origin,
+        ))
 
     async def acknowledge_staged_delivery(
         self: ConversationStore,

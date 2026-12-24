@@ -188,7 +188,7 @@ def claim(policy, transaction, state, env, payload, preparation, binding, decisi
                   "operation_reserved")
         # The ordinary winner may have completed while claim creation waited.
         w.require(fd is None, "operation_reserved")
-        row = _claim(state, env, binding, now, decision)
+        row = _claim(state, env, binding, now, decision, track_tap=feature_enabled(transaction.epoch, StorageFeature.MESH_STATUS))
         transaction.commit(state, w.ts(now))
         if row["state"] == "pending":
             _provision(policy, transaction, state, row, attempt, prepared, config)

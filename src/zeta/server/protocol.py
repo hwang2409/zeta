@@ -390,6 +390,7 @@ class FeatureDescriptor(StrEnum):
     STATE_READ_V1 = "state_read_v1"
     MEMORY_PROFILE_KINDS = "memory_profile_kinds", ("state_read_v1",)
     PROJECT_MEMORY_ENTRY_OPS_V1 = "project_memory_entry_ops_v1", ("project_writes_v1",)
+    MESH_STATUS_V1 = "mesh_status_v1"
     MESH_AUTHORITY_V1 = "mesh_authority_v1"
     INBOX_REPLY_TO_V1 = "inbox_reply_to_v1", ("project_writes_v1",)
     # resource family features, in handlers.resources.FAMILIES order
@@ -430,6 +431,7 @@ if any(not item.requires | item.implies <= set(FEATURES) for item in FeatureDesc
 
 # hello offers each of these only on a home whose epoch has the stored feature it needs
 STORAGE_GATED_FEATURES: Mapping[FeatureDescriptor, StorageFeature] = MappingProxyType({
+    FeatureDescriptor.MESH_STATUS_V1: StorageFeature.MESH_STATUS,
     FeatureDescriptor.MESH_AUTHORITY_V1: StorageFeature.MESH_AUTHORITY,
     FeatureDescriptor.DELIVERY_TOOL_POLICY_V1: StorageFeature.DELIVERY_TOOL_POLICY_ACCEPTANCE,
     FeatureDescriptor.NOTIFICATION_CONTEXT_V1: StorageFeature.NOTIFICATION_CONTEXT,
@@ -556,6 +558,15 @@ class EventDescriptor(StrEnum):
         ("session_retention",), Access.CONTROLLER_READ, legacy_observers=True,
     )
     TODO_UPDATED = "todo_updated", _EventRoute(("run_work",), Access.CONTROLLER_READ)
+    MESH_STATUS_CHANGED = (
+        "mesh_status_changed", _EventRoute(("mesh_status_v1",), destination="global"),
+    )
+    MESH_STATUS_VERIFIED = (
+        "mesh_status_verified", _EventRoute(("mesh_status_v1",), destination="global"),
+    )
+    MESH_STATUS_INVALIDATED = (
+        "mesh_status_invalidated", _EventRoute(("mesh_status_v1",), destination="global"),
+    )
     MESH_AUTHORITY_EFFECT_MISMATCH = (
         "mesh_authority_effect_mismatch", _EventRoute(("mesh_authority_v1",), destination="global"),
     )
@@ -772,7 +783,7 @@ def served_methods() -> tuple[MethodDescriptor | ResourceDescriptor, ...]:
 
 
 RESOURCE_METHODS = collect_families()
-_MESH_METHODS = frozenset(item.wire for item in RESOURCE_METHODS if item.feature == FeatureDescriptor.MESH_AUTHORITY_V1)
+_MESH_METHODS = frozenset(item.wire for item in RESOURCE_METHODS if item.feature in {FeatureDescriptor.MESH_AUTHORITY_V1, FeatureDescriptor.MESH_STATUS_V1})
 _SERVED_METHODS = (*MethodDescriptor, *(item for item in RESOURCE_METHODS if not item.extends_legacy))
 _METHODS_BY_WIRE = {item.wire: item for item in served_methods()}
 _METHOD_EXTENSIONS: dict[str, ResourceDescriptor] = {}

@@ -95,6 +95,7 @@ class SubmissionPipeline(ApprovalPipelineMixin):
                 f"notification waits for the account: {message}"
             ),
             gated=lambda: self._host.loop.notification_gated,
+            durable=lambda: getattr(self._host.loop, "mesh_status_owner", None) is not None,
         )
         self._durable_tasks: dict[str, asyncio.Task[Any]] = {}
         # Running slash dispatches by submission id; each holds or awaits the

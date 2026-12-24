@@ -6,6 +6,7 @@ from pathlib import Path
 # Direct durability callbacks are permitted only behind a gated writer, for
 # immutable payloads, or for an intrinsic append format.
 _DURABILITY_CALLBACKS = {
+    ("mesh_status/store.py", "write", "atomic_publish_file"),  # under status.fence or the exclusive epoch advance
     ("authority/store.py", "_publish", "atomic_publish_file"),  # commit and migration hold the private-home authority lock
     ("core/session.py", "create", "atomic_publish_file"),  # private operation staging
     ("core/session_operation/transaction.py", "finalize", "atomic_publish_file"),  # under stripe and generation pin, gated for v1/v2
@@ -58,7 +59,7 @@ _DURABILITY_CALLBACKS = {
 # authoritative paths owned by another accepted slice.
 _RAW_PUBLICATION = {
     ("session_incarnation/__init__.py", "_create", "os.replace"),
-    ("storage_format.py", "_publish_manifest", "os.replace"),
+    ("mesh_status/bootstrap.py", "_publish_format_file", "os.replace"),  # exclusive format bootstrap
     ("project_registry.py", "_rename_without_replacement", "os.rename"),
     ("session_retention/transaction.py", "_move_to_trash", "os.rename"),
     ("project_inbox.py", "claim", "os.rename"),
@@ -189,7 +190,7 @@ _RAW_DELETION = {
     ("server/transport.py", "_unlink_if_owned", "unlink"),
     ("server/transport.py", "remove_connection_file", "unlink"),
     ("server/transport.py", "write_connection_file", "unlink"),
-    ("storage_format.py", "_publish_manifest", "unlink"),
+    ("mesh_status/bootstrap.py", "_publish_format_file", "unlink"),  # remove temporary publication only
     ("storage_format.py", "delete", "unlink"),
     ("session_retention/transaction.py", "_unlink_tree_entry", "unlink"),
     ("tools/_atomic_replace.py", "atomic_create", "unlink"),

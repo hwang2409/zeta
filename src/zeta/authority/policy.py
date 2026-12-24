@@ -10,7 +10,13 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Protocol
 
-from ..storage_format import RELAY_EFFECT_EPOCH, offline_home, verify
+from ..storage_format import (
+    RELAY_EFFECT_EPOCH,
+    StorageFeature,
+    feature_enabled,
+    offline_home,
+    verify,
+)
 from . import store as s
 from . import wire as w
 
@@ -166,7 +172,7 @@ def _lookup(state: dict, issuer: str, operation: str) -> dict | None:
 
 
 def _claim(state: dict, envelope: dict, binding: dict, now: datetime,
-           decision: tuple[str, str], *, effect: dict | None = None) -> dict:
+           decision: tuple[str, str], *, effect: dict | None = None, track_tap=False) -> dict:
     w.require(len(state["replay"]) < s.CAPACITY["replay"], "authority_capacity")
     stamp = w.ts(now)
     result, reason = decision
@@ -179,6 +185,8 @@ def _claim(state: dict, envelope: dict, binding: dict, now: datetime,
         "assignment_day": w.day(now.date().isoformat()) if binding["capability"] in w.ASSIGNMENTS else None,
         "effect": effect,
     }
+    if track_tap and result == "tap_required" and w.timestamp(envelope["expires_at"]) > now:
+        row["tap_expires_at"] = envelope["expires_at"]
     key = s.operation_key(row)
     row["receipt_id"] = key
     state["receipts"].append({
@@ -196,6 +204,62 @@ def _terminalize(state: dict, row: dict, now: datetime, effect: dict | None) -> 
                accepted_at=stamp if effect else None, denied_at=None if effect else stamp)
     if effect is None:
         _receipt(state, row).update(result="deny", reason="effect_not_started")
+
+
+class StatusRejected(w.AuthorityRefusal):
+    """A completely proved refusal of one status delivery, not a local failure."""
+
+
+@contextmanager
+def permanent_status_checks():
+    """Use only around pure checks, never around local reads or writes."""
+    try:
+        yield
+    except StatusRejected:
+        raise
+    except w.AuthorityRefusal as exc:
+        raise StatusRejected(exc.code) from None
+
+
+@dataclass(frozen=True, slots=True)
+class StatusPermit:
+    head: s.SecurityHead
+    mesh_id: str
+    subject_public_key: str
+    certificate_bounds: tuple
+    policy_bounds: tuple
+    policy_id: str
+    policy_revision: int
+    policy_hash: str
+    assignments: int
+    tap_operation_ids: tuple[str, ...]
+
+
+def _current_taps(state, policy, device, project, session, now):
+    if session is None:
+        return ()
+    targets = {w.object_digest("target", {"device_id": device, "project_id": project,
+                                         "session_id": target_session, "attention_id": None})
+               for target_session in (None, session)}
+    revoked = s.revocation_map(state["policy_head"]["revocations"])
+    issuers = {row["tbs"]["subject_key_id"] for row in state["certificates"]
+               if row["status"] == "active" and not s.matched_revocations(row, revoked)
+               and (row["tbs"]["not_after"] is None or w.timestamp(row["tbs"]["not_after"]) > now)}
+    resolved = {}
+    for row in state["replay"]:
+        if row["state"] == "accepted" and row["target_digest"] in targets:
+            key = (row["target_digest"], row["capability"], row["payload_digest"])
+            resolved[key] = max(resolved.get(key, ""), row["accepted_at"])
+    result = set()
+    for row in state["replay"]:
+        expiry = row.get("tap_expires_at")
+        key = (row["target_digest"], row["capability"], row["payload_digest"])
+        if (expiry is not None and row["target_digest"] in targets and row["issuer_key_id"] in issuers
+                and row["policy_revision"] == policy["revision"] and row["policy_id"] == policy["policy_id"]
+                and w.timestamp(expiry) > now and resolved.get(key, "") < row["claimed_at"]):
+            result.add(row["operation_id"])
+            w.require(len(result) <= 32, "wake_source_capacity")
+    return tuple(sorted(result))
 
 
 class AuthorityPolicy:
@@ -260,6 +324,43 @@ class AuthorityPolicy:
     def _offline_store(self, auth: OfflineSetupAuthorization) -> s.Transaction:
         w.require(auth is not None and self._authorization is auth and auth._store.fd >= 0, "offline_required")
         return auth._store
+
+    def status_permit(self, key_id, device_id, project_id, now, *, certificate_id, epoch, session_id=None) -> StatusPermit:
+        """Snapshot an exact standing device permit inside the caller's status fence."""
+        from ..mesh_status.store import held
+
+        w.require(held(self.home), "status_lock_order")
+        with s.locked(self.home, epoch) as store:
+            state = self._existing(store)
+            policy = self._active(state)
+            operator = s.active_root(state, "operator_root")
+            recovery = s.active_root(state, "recovery_root")
+            cert = next((r for r in state["certificates"] if r["certificate_id"] == certificate_id), None)
+            w.require(cert is not None, "setup_required")
+            with permanent_status_checks():
+                self._remote_root(operator, now)
+                self._remote_root(recovery, now)
+                w.require(cert["tbs"]["subject_key_id"] == key_id, "certificate_binding")
+                tbs = cert["tbs"]
+                w.require(cert["status"] == "active" and not s.matched_revocations(
+                    cert, s.revocation_map(state["policy_head"]["revocations"])), "certificate_revoked")
+                w.require(tbs["kind"] == "device" and tbs["issuer_root_key_id"] == operator["key_id"]
+                          and "status.publish" in tbs["capability_ceiling"]
+                          and device_id in tbs["target_ceiling"]["device_ids"]
+                          and project_id in tbs["target_ceiling"]["project_ids"], "certificate_ceiling")
+                cb = s.root_bounds(tbs)
+                pb = w.interval(policy["issued_at"], policy["expires_at"])
+                w.valid_at(cb, now)
+                w.valid_at(pb, now)
+                target = {"device_id": device_id, "project_id": project_id}
+                env = {"principal": "device", "capability": "status.publish", "target": target}
+                result, reason = _decision(env, policy, AdmissionFacts())
+                w.require((result, reason) == ("permit", "policy_grant"), reason)
+            assignments = sum(row["state"] != "denied" and row["assignment_day"] == now.date().isoformat()
+                              for row in state["replay"])
+            return StatusPermit(s.security_head(state), operator["key_id"], tbs["subject_public_key"], cb, pb,
+                                policy["policy_id"], policy["revision"], state["policy_head"]["policy_digest"], assignments,
+                                _current_taps(state, policy, device_id, project_id, session_id, now))
 
     def _now(self) -> datetime:
         value = self._clock()
@@ -719,7 +820,7 @@ class AuthorityPolicy:
                     decision = "deny", "policy_denied"
                 reservation = ({"kind": "admission", "id": s.operation_key(env)}
                                if decision[0] == "permit" and effect is None else None)
-                row = _claim(state, env, binding, now, decision, effect=reservation)
+                row = _claim(state, env, binding, now, decision, effect=reservation, track_tap=feature_enabled(store.epoch, StorageFeature.MESH_STATUS))
                 if effect is None or decision[0] != "permit":
                     store.commit(state, w.ts(now))
                     return _result(state, row)

@@ -15,6 +15,7 @@ from pathlib import Path
 
 import pytest
 
+from tests.support.owned import await_or_fail
 from tests.test_session_state_marker_writes import _resume
 from zeta.core.checkpoints import ConversationIntegrityError
 from zeta.core.checkpoints.mutation import ConversationGenerationConflict
@@ -460,3 +461,175 @@ async def test_child_markers_in_memory_match_the_file(tmp_path: Path, monkeypatc
         _assert_memory_matches_file(store)
     finally:
         store.close()
+
+
+@pytest.mark.platform
+@pytest.mark.asyncio
+async def test_mesh_child_capacity_survives_new_turns(tmp_path):
+    from zeta.authority.wire import AuthorityRefusal
+    from zeta.mesh_status.occurrence import TurnBinding
+
+    parent_dir = tmp_path / "sessions" / "parent"
+    store = await asyncio.to_thread(ConversationStore, parent_dir.parent, session_id="parent")
+    first, latest = "a" * 32, "b" * 32
+
+    async def register(index, origin):
+        await _commit(store, _RegisterAgentChildCommand(
+            tool_call=ToolCall(f"call-{index}", "agent", {}),
+            child_session_path=str(parent_dir / "agents" / str(index)),
+            child_instance_id=f"parent:{index}", description="child", background=True,
+            agent_type=None, accepts_follow_ups=False, explicit_finish=False, turns_used=0,
+            wake_origin={"origin_turn_id": origin, "transfer": None},
+        ))
+
+    try:
+        await store.begin_wake_occurrence(TurnBinding(first, "local"))
+        for index in range(1, 33):
+            await register(index, first)
+        await store.append_turn_end_async(first, "error")
+        await store.begin_wake_occurrence(TurnBinding(latest, "local"))
+        with pytest.raises(AuthorityRefusal, match="occurrence_capacity"):
+            await register(33, latest)
+        assert {marker["wake_origin"]["origin_turn_id"] for marker in store.agent_children().values()} == {first}
+        assert len(store.agent_children()) == 32
+    finally:
+        await asyncio.to_thread(store.close)
+
+
+@pytest.mark.platform
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cut", ["target-terminal", "root-settlement", "source-cleanup", "finished", "missing-target"])
+async def test_mesh_child_transfer_repairs_copy_before_receipt(tmp_path, monkeypatch, cut):
+    from contextlib import contextmanager
+
+    from zeta.agent.background_lifecycle import recover_agent_children
+    from zeta.agent.recovery_lease import (
+        _DetachedRecoveryLoop,
+        open_child_store,
+        repair_child_transfer_prefixes,
+    )
+    from zeta.authority.wire import AuthorityRefusal
+    from zeta.mesh_status.occurrence import TurnBinding, settlement
+
+    root = await asyncio.to_thread(ConversationStore, tmp_path / "sessions", session_id="root")
+    origin = "a" * 32
+    source_path = root.session_dir / "agents" / "1"
+    run_path = source_path / "agents" / "2"
+
+    def command(path, identity):
+        return _RegisterAgentChildCommand(
+            tool_call=ToolCall(identity, "agent", {}), child_session_path=str(path),
+            child_instance_id=identity, description="child", background=True,
+            agent_type=None, accepts_follow_ups=False, explicit_finish=False, turns_used=0,
+            wake_origin={"origin_turn_id": origin, "transfer": None},
+        )
+
+    try:
+        await root.begin_wake_occurrence(TurnBinding(origin, "local"))
+        await _commit(root, command(source_path, "root:1"))
+        source = await asyncio.to_thread(open_child_store, root, source_path)
+        assert source is not None
+        try:
+            with source.orphan_recovery_lease() as leased:
+                assert leased
+                await _commit(source, command(run_path, "root:1:2"))
+        finally:
+            await asyncio.to_thread(source.close)
+        # The target copy is durable but the source receipt has not been written.
+        await _commit(root, command(run_path, "root:1:2"))
+        await await_or_fail(asyncio.to_thread(repair_child_transfer_prefixes, root), what="repair split child transfer")
+        await await_or_fail(asyncio.to_thread(repair_child_transfer_prefixes, root), what="repair split child transfer")
+        source = await asyncio.to_thread(open_child_store, root, source_path)
+        assert source is not None
+        try:
+            assert source.agent_children()["root:1:2"]["wake_origin"] == {
+                "origin_turn_id": origin, "transfer": {"state": "transferred", "to_session_id": "root"},
+            }
+            assert root.agent_children()["root:1:2"]["wake_origin"]["transfer"] is None
+        finally:
+            await asyncio.to_thread(source.close)
+        if cut == "missing-target":
+            def lose_target():
+                # test-contract: seam imitate an impossible receipt with its exact copy missing.
+                with root._append_lock():
+                    root._remove_agent_child_unlocked("root:1:2", {"origin_turn_id": origin, "transfer": None})
+
+            await asyncio.to_thread(lose_target)
+            await asyncio.to_thread(root.close)
+            root = await asyncio.to_thread(ConversationStore, tmp_path / "sessions", session_id="root")
+            with pytest.raises(AuthorityRefusal, match="^wake_source_unavailable$"):
+                await asyncio.to_thread(recover_agent_children, _DetachedRecoveryLoop(root, root), 26)
+            source = await asyncio.to_thread(open_child_store, root, source_path)
+            assert source is not None
+            try:
+                assert source.agent_children()["root:1:2"]["wake_origin"]["transfer"] == {
+                    "state": "transferred", "to_session_id": "root",
+                }
+            finally:
+                await asyncio.to_thread(source.close)
+            return
+        # Let the adopted run finish under an origin older than three newer turns.
+        await root.append_turn_end_async(origin, "error")
+        for new in ("b" * 32, "c" * 32, "d" * 32):
+            await root.begin_wake_occurrence(TurnBinding(new, "local"))
+            await root.append_turn_end_async(new, "completed")
+
+        def terminalize():
+            with ConversationStore(run_path.parent, session_id=run_path.name) as run:
+                run.start_agent_lifecycle(model="offline", handle="root:1:2", depth=2,
+                                          description="child", agent_type="general",
+                                          started_at="2026-01-01T00:00:00+00:00")
+                run.finish_agent_lifecycle("completed", final_result="done")
+
+        await asyncio.to_thread(terminalize)
+        lock = ConversationStore._append_lock
+        held = False
+
+        @contextmanager
+        def one_writer(store, *args, **kwargs):
+            nonlocal held
+            assert not held, "session append locks overlapped or re-entered"
+            with lock(store, *args, **kwargs) as acquired:
+                held = True
+                try:
+                    yield acquired
+                finally:
+                    held = False
+
+        # test-contract: seam instrument the actual writer to detect overlapping locks.
+        monkeypatch.setattr(ConversationStore, "_append_lock", one_writer)
+        remove = ConversationStore._remove_agent_child_unlocked
+
+        def cut_cleanup(store, key, expected=None):
+            if (cut == "root-settlement" and store.session_dir == source_path
+                    or cut == "source-cleanup" and store.session_dir == root.session_dir):
+                raise OSError("cut before cleanup")
+            return remove(store, key, expected)
+
+        if cut == "finished":
+            await asyncio.to_thread(root.finish_agent_child, "root:1:2")
+        elif cut != "target-terminal":
+            with monkeypatch.context() as crash:
+                # test-contract: seam fail just before the selected durable cleanup write.
+                crash.setattr(ConversationStore, "_remove_agent_child_unlocked", cut_cleanup)
+                with pytest.raises(OSError, match="cut before cleanup"):
+                    await asyncio.to_thread(root.finish_agent_child, "root:1:2")
+        await asyncio.to_thread(root.close)
+        root = await asyncio.to_thread(ConversationStore, tmp_path / "sessions", session_id="root")
+        await asyncio.to_thread(recover_agent_children, _DetachedRecoveryLoop(root, root), 26)
+        await asyncio.to_thread(recover_agent_children, _DetachedRecoveryLoop(root, root), 26)
+        assert "root:1:2" not in root.agent_children()
+        if cut != "finished":
+            assert root.agent_completion_notifications_by_child()["root:1:2"].data["status"] == "completed"
+        source = await asyncio.to_thread(open_child_store, root, source_path)
+        assert source is not None
+        try:
+            assert "root:1:2" not in source.agent_children()
+        finally:
+            await asyncio.to_thread(source.close)
+        rows = [root.entry(ref).data for ref in root.resident_refs() if ref.type == "wake_occurrence"]
+        assert [row for row in rows if row["op"] == "settle" and row["id"] == "root:1:2"] == [
+            settlement(origin, "child", "root:1:2", "completed"),
+        ]
+    finally:
+        await asyncio.to_thread(root.close)

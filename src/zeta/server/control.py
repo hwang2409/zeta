@@ -7,7 +7,7 @@ import functools
 import logging
 import uuid
 from collections.abc import Awaitable, Callable, Iterator, Mapping
-from contextlib import ExitStack, aclosing, contextmanager
+from contextlib import aclosing, contextmanager
 from typing import TYPE_CHECKING, Any
 
 from ..core.approval import (
@@ -19,7 +19,6 @@ from ..core.commands.slash_registry import SlashLock
 from ..core.permission_grants import session_grant_change
 from ..core.store import ConversationStore
 from ..protocol.types import (
-    ErrorInfo,
     Message,
     MessageOrigin,
     StreamEvent,
@@ -48,6 +47,7 @@ from .approval_lifecycle import (
 from .delivery import DeliveryRequests, PendingModelInputs, TurnOutcome
 from .handlers.resources.session_grants import event_data
 from .host_commands import SessionHostCommands
+from .notification_turn import run_notification_turn
 from .protocol import (
     ApprovalDecision,
     ErrorDescriptor,
@@ -168,6 +168,7 @@ class ServeControl:
         persist_user_message: bool = True,
         allow_assistant_reset: bool = True,
         deliveries: frozenset[str] = frozenset(),
+        occurrence=None,
     ) -> None:
         host_commands = self._active_host_commands
         loop = self.runtime.loop
@@ -188,8 +189,8 @@ class ServeControl:
                 origin=origin,
                 persist_user_message=persist_user_message,
                 host_commands=host_commands,
-                turn_id=uuid.uuid4().hex,
-                allow_assistant_reset=allow_assistant_reset,
+                turn_id=occurrence.turn_id if occurrence is not None else uuid.uuid4().hex,
+                allow_assistant_reset=allow_assistant_reset, occurrence=occurrence,
             )
         )
         self._turn_task.add_done_callback(self._turn_done)
@@ -856,6 +857,7 @@ class ServeControl:
         host_commands: SessionHostCommands | None = None,
         turn_id: str,
         allow_assistant_reset: bool = True,
+        occurrence=None,
     ) -> None:
         loop = self.runtime.loop
         state = self.runtime.state
@@ -871,6 +873,11 @@ class ServeControl:
         agent_end: ServeEvent | None = None
         with loop.inbox_turn_delivery() as inbox_delivery:
             try:
+                mesh = getattr(loop, "mesh_status_owner", None) is not None
+                if mesh:
+                    from ..mesh_status.occurrence import TurnBinding
+
+                    await loop.store.begin_wake_occurrence(occurrence or TurnBinding(turn_id, None), ordinary=True)
                 events = loop.run_turn(
                     text,
                     origin=origin,
@@ -880,6 +887,7 @@ class ServeControl:
                     host_instruction=host_commands.instruction if host_commands is not None else "",
                     allow_assistant_reset=allow_assistant_reset,
                     inbox_delivery=inbox_delivery,
+                    occurrence_turn_id=turn_id,
                 )
                 async with aclosing(self.foreground_event_publisher.serve_events(source, events)) as event_stream:
                     async for envelope in event_stream:
@@ -951,7 +959,8 @@ class ServeControl:
         self._begin_generation()
         self._turn_cancel_outcome = None
         self._turn_task = self._notification_task = asyncio.create_task(
-            self._run_notification_turn(
+            run_notification_turn(
+                self,
                 session_id, host_commands, turn_id=uuid.uuid4().hex
             )
         )
@@ -978,113 +987,6 @@ class ServeControl:
         event, session_id, turn_id = self._wake_start
         if self.server.controllers.event_owner(self.event_source(session_id)) is peer:
             self._publish_turn_start(event, session_id, turn_id, attach_replay=True)
-
-    async def _run_notification_turn(
-        self,
-        session_id: str,
-        host_commands: SessionHostCommands | None = None,
-        *,
-        turn_id: str,
-    ) -> None:
-        loop = self.runtime.loop
-        state = self.runtime.state
-        if loop is None or state is None or state.session_id != session_id:
-            return
-        outcome = TurnOutcome.FAILED
-        started = False
-        agent_end: StreamEvent | None = None
-        terminal_events: list[StreamEvent] = []
-
-        async def publish(
-            event: StreamEvent,
-            *,
-            session_id: str | None = None,
-            background: bool = False,
-        ) -> None:
-            nonlocal started, turn_id
-            if event.type is StreamEventType.TURN_START and event.row_seq is not None:
-                turn_id = event.data["turn_id"]
-            if event.type in {StreamEventType.TURN_END, StreamEventType.ERROR}:
-                terminal_events.append(event)
-            else:
-                while (attach_done := self._wake_attach_done) is not None:
-                    await attach_done.wait()
-                if event.type is StreamEventType.TURN_START and event.row_seq is not None:
-                    self._wake_start = (event, state.session_id, turn_id)
-                await self._event(
-                    event,
-                    session_id=session_id,
-                    background=background,
-                    turn_id=turn_id,
-                )
-                if event.type is StreamEventType.TURN_START:
-                    # After _event publishes, update busy state before the caller settles.
-                    self._notification_turn_started = True
-                    started = True
-                    state.turn_started()
-
-        with ExitStack() as turn_scope:
-            try:
-                # a second change can take the hold before this wake resumes
-                while self._state_changes:
-                    await self._no_state_change.wait()
-                if self.runtime.loop is not loop:
-                    return  # a session change ran while this wake waited
-                self._wake_admitted = True
-                inbox_delivery = turn_scope.enter_context(loop.inbox_turn_delivery())
-                success = True
-                async with aclosing(loop.run_notification_turn(
-                    inbox_delivery=inbox_delivery,
-                    host_environment=None
-                    if host_commands is None
-                    else host_commands.environment,
-                    host_instruction=""
-                    if host_commands is None
-                    else host_commands.instruction,
-                )) as events:
-                    async for event in events:
-                        if event.type is StreamEventType.ERROR:
-                            success = False
-                        if event.type is StreamEventType.AGENT_END:
-                            agent_end = event
-                        else:
-                            await publish(event, session_id=session_id)
-                outcome = TurnOutcome.COMPLETED if success else TurnOutcome.FAILED
-            except asyncio.CancelledError:
-                outcome = self._turn_cancel_outcome or TurnOutcome.SESSION_CANCELED
-                raise
-            except Exception as exc:  # noqa: BLE001 - serialize all turn failures
-                outcome = TurnOutcome.FAILED
-                terminal_events.append(
-                    StreamEvent(
-                        StreamEventType.ERROR,
-                        error=ErrorInfo("server_error", str(exc)),
-                    )
-                )
-            finally:
-                if not started and loop.notification_turn_state == "scheduled":
-                    loop.cancel_scheduled_notification_turn()
-                if (
-                    outcome is TurnOutcome.FOREGROUND_CANCELED
-                    and loop.notification_system_message() is not None
-                ):
-                    self._schedule_background_wake(session_id)
-                self._notification_turn_started = False
-                self._wake_start = None
-                self._wake_start_peer = None
-                self._wake_admitted = False
-                if started:
-                    self._close_deferred_replay(session_id)
-                    outcome = await self.deliveries.finalize_or_fail(
-                        session_id, state, turn_id, outcome,
-                        agent_end=agent_end,
-                    )
-        for event in terminal_events:
-            await self._event(event, session_id=session_id, turn_id=turn_id)
-        if agent_end is not None:
-            await self._event(agent_end, session_id=session_id, turn_id=turn_id)
-        if outcome is TurnOutcome.COMPLETED:
-            await self.deliveries.continue_after_turn(session_id, state)
 
     async def _attach_pending_notifications(self) -> None:
         runtime = self.runtime

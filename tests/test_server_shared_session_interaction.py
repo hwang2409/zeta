@@ -29,6 +29,7 @@ from zeta.protocol.types import (
 from zeta.server.protocol import ErrorDescriptor, EventDescriptor, ProtocolError
 from zeta.server.session_replay import ReplayScopeId
 from zeta.server.session_replay.rows import OldRow
+from zeta.storage_format import FEATURE_EPOCHS, StorageFeature, advance
 
 pytest_plugins = ("tests.support.socket_fixtures",)
 
@@ -675,7 +676,10 @@ async def test_join_failure_only_completes_its_own_generation(tmp_path, monkeypa
 
 
 @pytest.mark.asyncio
-async def test_participant_join_preserves_durable_turn_cause(tmp_path, monkeypatch):
+@pytest.mark.parametrize("mesh", [False, True], ids=["legacy", "mesh"])
+async def test_participant_join_preserves_durable_turn_start(tmp_path, monkeypatch, mesh):
+    mesh_epoch = FEATURE_EPOCHS[StorageFeature.MESH_STATUS]
+    advance(tmp_path, expected_epoch=0, target_epoch=mesh_epoch if mesh else mesh_epoch - 1)
     backend = FakeBackend([ScriptedTurn([TextContent("acknowledged")])])
     async with shared(tmp_path, backend=backend) as (server, _, owner_peer, client, _, sid, connect):
         joined = (await client.request(2, JOIN, {"session_id": sid}))["result"]
@@ -695,6 +699,7 @@ async def test_participant_join_preserves_durable_turn_cause(tmp_path, monkeypat
             await catching_up.send(2, JOIN, {"session_id": sid})
             await await_or_fail(history_entered.wait(), what="install pending replay before wake")
             runtime = server.controllers.session_of(owner_peer).runtime
+            assert (runtime.loop.mesh_status_owner is not None) == mesh
             seed_completion(runtime.opened.store,
                 "child", child_session_path="/tmp/child", description="child", status="completed", text="child done",
             )
@@ -706,7 +711,7 @@ async def test_participant_join_preserves_durable_turn_cause(tmp_path, monkeypat
         assert start["data"]["cause"], "the durable wake has a real cause, not a foreground null"
         replayed = (await catching_up.response(2))["result"]
         [row] = [row for row in replayed["messages"] if row.get("event") == "turn_start"]
-        assert row["data"] == start["data"]
+        assert row["data"] == start["data"], "replayed wake start must retain the live turn id and cause"
         await catching_up.request(3, "ping", {})
         assert not any(
             frame.get("params", {}).get("event") == "turn_start" for frame in catching_up.wire_received

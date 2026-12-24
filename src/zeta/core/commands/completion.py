@@ -102,7 +102,8 @@ _zeta() {
                     case ${original_words[command_index+1]} in
                         bootstrap) _arguments '--bundle=[public bootstrap bundle]:file:_files' '--operator-key-id=[pinned operator key id]:id:' '--recovery-key-id=[pinned recovery key id]:id:' '--expected-absent[require no configured authority]' ;;
                         certificate) _arguments '1:action:(install)' '2:public certificate:_files' '--expected-state-revision=[current state revision]:revision:' ;;
-                        *) _arguments '1:action:(inspect bootstrap certificate)' ;;
+                        status-receivers) _arguments '1:action:(rebuild)' '--expected=[receiver state]:state:(missing corrupt)' ;;
+                        *) _arguments '1:action:(inspect bootstrap certificate status-receivers)' ;;
                     esac
                     ;;
                 remote)
@@ -257,7 +258,17 @@ def bash_script() -> str:
             case "$verb" in
                 bootstrap) COMPREPLY=( $(compgen -W "--bundle --operator-key-id --recovery-key-id --expected-absent" -- "$cur") ) ;;
                 certificate) COMPREPLY=( $(compgen -W "install --expected-state-revision" -- "$cur") ) ;;
-                *) COMPREPLY=( $(compgen -W "inspect bootstrap certificate" -- "$cur") ) ;;
+                status-receivers)
+                    if [[ "${COMP_WORDS[command_index+2]}" == rebuild ]]; then
+                        if [[ "$prev" == --expected ]]; then
+                            COMPREPLY=( $(compgen -W "missing corrupt" -- "$cur") )
+                        else
+                            COMPREPLY=( $(compgen -W "--expected" -- "$cur") )
+                        fi
+                    else
+                        COMPREPLY=( $(compgen -W "rebuild" -- "$cur") )
+                    fi ;;
+                *) COMPREPLY=( $(compgen -W "inspect bootstrap certificate status-receivers" -- "$cur") ) ;;
             esac
             ;;
         remote)

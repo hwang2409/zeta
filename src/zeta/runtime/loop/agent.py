@@ -26,7 +26,11 @@ from ...agent.budget import (
     agent_tool_available,
 )
 from ...agent.durable import durable_message
-from ...agent.notifications import AgentNotificationMixin, _NotificationHold
+from ...agent.notifications import (
+    AgentNotificationMixin,
+    _NotificationBackoff,
+    _NotificationHold,
+)
 from ...agent.pending_delivery import (
     SHUTDOWN_DELIVERY_TIMEOUT_SECONDS,
     NotificationInput,
@@ -274,6 +278,7 @@ class AgentLoop(
         self._abort_admitted = False
         self._delivery_wake_pending = False
         self._notification_hold = _NotificationHold()
+        self._notification_backoff = _NotificationBackoff()
         self.explicit_finish = False
         self.stall_notice_minutes = DEFAULT_STALL_NOTICE_MINUTES
         self._explicit_finish_report: dict[str, object] | None = None
@@ -591,6 +596,7 @@ class AgentLoop(
                 if self.agent_depth == 0:
                     self._background_owner.set_wake_callback(None)
                 self._notification_hold.close()
+                self._notification_backoff.close()
                 await self._close_relay()
                 await self._drain_transcript_refreshes()
                 if cancel_background and self.agent_depth == 0:
@@ -784,6 +790,7 @@ class AgentLoop(
         host_instruction: str = "",
         allow_assistant_reset: bool = True,
         task_deadline: float | None = None,
+        occurrence_turn_id: str | None = None,
     ) -> AsyncIterator[StreamEvent]:
         await self.prepare_session_tree_budget()
         self._reset_turn_annotations()
@@ -899,13 +906,16 @@ class AgentLoop(
             self._set_pre_dispatch_step("preparing context")
             if new_request:
                 if turn_number == 1 and cause:
-                    wake_start = await self.store.append_wake_start_async(cause)
+                    wake_start = await self.store.append_wake_start_async(
+                        cause, turn_id=occurrence_turn_id,
+                    )
+                turn_id = wake_start.id if wake_start is not None else occurrence_turn_id
                 yield StreamEvent(
                     StreamEventType.TURN_START,
                     data={
                         "turn": turn_number,
                         "cause": cause or None,
-                        **({"turn_id": wake_start.id} if wake_start is not None else {}),
+                        **({"turn_id": turn_id} if turn_id is not None else {}),
                     },
                     row_seq=wake_start.seq if turn_number == 1 and wake_start is not None else None,
                 )

@@ -2411,12 +2411,32 @@ def test_rate_limit_hold_renders_as_waiting_text() -> None:
 
 
 def test_scrollback_stream_events_render() -> None:
+    from tests.test_mesh_status import sample
     from zeta.core.session_tree_budget import _window_event_id
 
     window = "2026-12-14"
     warning = {"metric": "tokens", "threshold_percent": 70, "source_session_id": "root", "source_kind": "foreground"}
     call = ToolCall("contract-1", "future_tool", {"query": "sample"})
+    mesh_status = sample()["tbs"] | {"device_id": "laptop", "revision": 7}
+    mesh_labels = {
+        StreamEventType.MESH_STATUS_CHANGED: "mesh status: revision 7 · idle · pending",
+        StreamEventType.MESH_STATUS_VERIFIED: "mesh status verified: laptop · revision 7",
+        StreamEventType.MESH_STATUS_INVALIDATED: "mesh status removed: 1 · authority_changed",
+    }
     fixtures = {
+        StreamEventType.MESH_STATUS_CHANGED: StreamEvent(
+            StreamEventType.MESH_STATUS_CHANGED,
+            data={"session_id": "a" * 32, "delivery": "pending", "status": mesh_status},
+        ),
+        StreamEventType.MESH_STATUS_VERIFIED: StreamEvent(
+            StreamEventType.MESH_STATUS_VERIFIED,
+            data=mesh_status,
+        ),
+        StreamEventType.MESH_STATUS_INVALIDATED: StreamEvent(
+            StreamEventType.MESH_STATUS_INVALIDATED,
+            data={"heads": [{"device_id": "laptop", "orchestrator_id": "a" * 32}],
+                  "reason": "authority_changed", "authority_state_revision": 8},
+        ),
         StreamEventType.MESSAGE_END: StreamEvent(
             StreamEventType.MESSAGE_END, data={"truncated": True}
         ),
@@ -2513,6 +2533,9 @@ def test_scrollback_stream_events_render() -> None:
         assert rendered is not None, kind
         text = terminal_plain(rendered)
         assert "unavailable" not in text.lower(), kind
+        if kind in mesh_labels:
+            assert text == mesh_labels[kind]
+            assert event_row(fixtures[kind]) is EventRow.NOTICE
         if kind is StreamEventType.SESSION_TREE_BUDGET_WINDOW_CHANGED:
             assert f"root budget {window} warning: tokens reached 70% (8/10)" in text
 

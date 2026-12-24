@@ -59,6 +59,106 @@ def open_child_store(store: ConversationStore, path: Path) -> ConversationStore 
     )
 
 
+def _open_owner(root, path, stores, leases):
+    from ..authority import wire as w
+
+    for store in stores:
+        if store.session_dir == path and not store._closed:
+            return _on_worker(store, leases)
+    store = open_child_store(root, path)
+    w.require(store is not None, "wake_source_unavailable")
+    leases.enter_context(store)
+    w.require(leases.enter_context(store.orphan_recovery_lease()), "wake_source_unavailable")
+    return store
+
+
+def _on_worker(store: ConversationStore, leases: ExitStack) -> ConversationStore:
+    """Keep a live execution lease, but never mutate a foreign resident store."""
+    owner = store._owner_thread_id
+    if owner is None or owner == threading.get_ident():
+        return store
+    return leases.enter_context(store._new_persistent_durable_writer())
+
+
+def settle_child_occurrence(root, target, identity, stores=(), *, owners=None):
+    """Complete one terminal occurrence under the already-held status fence."""
+    from ..authority import wire as w
+    from ..mesh_status.occurrence import (
+        child_owners,
+        child_state,
+        settlement,
+        split_child_copies,
+    )
+
+    owners = child_owners(root) if owners is None else owners
+    copies = owners.get(identity)
+    if copies is None:
+        return False
+    w.require(not tuple(split_child_copies({identity: copies})), "wake_source_unavailable")
+    (target_path, marker), *receipts = sorted(copies, key=lambda item: len(item[0].parts))
+    if target_path != target.session_dir:
+        w.require(any(path == target.session_dir for path, _ in receipts), "wake_source_unavailable")
+        return True  # a receipt never settles or deletes itself
+    outcome = child_state(target_path, identity, marker)
+    w.require(outcome in {"completed", "failed", "cancelled"}, "wake_source_unavailable")
+    row = settlement(marker["wake_origin"]["origin_turn_id"], "child", identity, outcome)
+    if root.session_dir == target_path:
+        root = target
+    from ..mesh_status.occurrence import owner_session_id
+
+    w.require(":" not in owner_session_id(root.session_dir), "wake_source_unavailable")
+    with ExitStack() as leases:
+        root = _on_worker(root, leases)
+        receipt = None
+        if receipts:
+            (source_path, source_marker), = receipts
+            source = _open_owner(root, source_path, stores, leases)
+            receipt = source, source_marker["wake_origin"]
+        with root._append_lock():
+            prior = [root.entry(ref).data for ref in root._resident_rows.rows if ref.type == "wake_occurrence"]
+            w.require(any(item["op"] == "begin" and item["turn_id"] == row["turn_id"] for item in prior),
+                      "wake_source_unavailable")
+            matches = [item for item in prior if item["op"] == "settle" and item["kind"] == "child"
+                       and item["id"] == identity]
+            w.require(all(item == row for item in matches), "occurrence_conflict")
+            if not matches:
+                root._append_many_unlocked([("wake_occurrence", row)])
+            if root is target and not receipt:
+                target._remove_agent_child_unlocked(identity, marker["wake_origin"])
+                return True
+        # Never leave a receipt without its target, even if the process dies
+        # after either cleanup write. No session writers overlap.
+        if receipt:
+            source, origin = receipt
+            with source._append_lock():
+                source._remove_agent_child_unlocked(identity, origin)
+        with target._append_lock():
+            target._remove_agent_child_unlocked(identity, marker["wake_origin"])
+        return True
+
+
+def repair_child_transfer_prefixes(root: ConversationStore) -> None:
+    """Repair copied ownership before the existing child recovery resolves terminal receipts."""
+    from ..mesh_status import store as status_store
+    from ..mesh_status.occurrence import child_owners, split_child_copies
+
+    lease = root._storage_lease
+    if not status_store.enabled(lease.observed_epoch) or not any(
+        "wake_origin" in marker for marker in root.agent_children().values()
+    ):
+        return
+    with status_store.authority_fence(lease.home, lease.observed_epoch, pinned_fd=lease.directory_fd):
+        owners = child_owners(root)
+        with ExitStack() as leases:
+            stores = [root]
+            for identity, source_path, target_path in tuple(split_child_copies(owners)):
+                source = _open_owner(root, source_path, stores, leases)
+                stores.append(source)
+                target = _open_owner(root, target_path, stores, leases)
+                stores.append(target)
+                source.transfer_agent_child(target, identity)
+
+
 def acquire_recovery_subtree(
     parent_store: ConversationStore,
     child_path: Path,
@@ -101,6 +201,8 @@ def acquire_recovery_subtree(
         )
         return False
     recovery_stores[child_path] = child_store
+    from ..mesh_status.occurrence import child_transfer
+
     return all(
         acquire_recovery_subtree(
             child_store,
@@ -108,7 +210,7 @@ def acquire_recovery_subtree(
             leases,
             recovery_stores, retained=retained,
         )
-        for marker in child_store.agent_children().values()
+        for marker in child_store.agent_children().values() if child_transfer(marker) is None
     )
 
 

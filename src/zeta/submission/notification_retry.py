@@ -34,6 +34,40 @@ class NotificationFailure:
 NotificationOutcome = NotificationFailure | None
 
 
+def retryable_notification_failure(failure: NotificationFailure) -> bool:
+    error = failure.error
+    status_code = getattr(error, "status_code", None)
+    if (
+        status_code is not None
+        and 400 <= status_code < 500
+        and status_code not in {408, 409, 425, 429}
+    ):
+        return False
+    if isinstance(error, PermissionError) or (
+        isinstance(error, OSError) and error.errno in {errno.EACCES, errno.EPERM}
+    ):
+        return False
+    notification_error = isinstance(error, ErrorInfo) and (
+        error.code
+        in {
+            "os_error",
+            "overloaded_error",
+            "rate_limit_error",
+            "server_is_overloaded",
+            "slow_down",
+            "stream_error",
+        }
+        or error.status_code in {408, 409, 425}
+        or error.status_code is not None
+        and 500 <= error.status_code < 600
+    )
+    return (
+        isinstance(error, OSError)
+        or notification_error
+        or retryable_provider_error(error, failure.event_data)
+    )
+
+
 class NotificationRetry:
     """Own notification attempts, failure classification, and one backoff timer."""
 
@@ -47,6 +81,7 @@ class NotificationRetry:
         report_stopped: Callable[[str], None],
         report_held: Callable[[str], None],
         gated: Callable[[], bool],
+        durable: Callable[[], bool] = lambda: False,
     ) -> None:
         self._wake = wake
         self._has_notification = has_notification
@@ -55,6 +90,7 @@ class NotificationRetry:
         self._report_stopped = report_stopped
         self._report_held = report_held
         self._gated = gated
+        self._durable = durable
         self._call_later = lambda delay, timer_callback: (
             asyncio.get_running_loop().call_later(delay, timer_callback)
         )
@@ -116,6 +152,17 @@ class NotificationRetry:
             self.recovered()
             self._report_held(failure.message)
             return
+        if self._durable() and retryable_notification_failure(failure):
+            # The staged fold and its wake timer own the next admission.
+            self._kind = None
+            self._ready = False
+            if not self._failure_reported:
+                self._failure_reported = True
+                self._report_failure(failure.message)
+            # Recheck the gate after provider handoff: a timer wake that arrived
+            # while this attempt still owned the provider may have coalesced.
+            self.request_wake()
+            return
         if not self._handle_failure("history", failure):
             return
         try:
@@ -137,7 +184,7 @@ class NotificationRetry:
         self.recovered()
 
     def _handle_failure(self, kind: RetryKind, failure: NotificationFailure) -> bool:
-        if not self._is_transient(failure):
+        if not retryable_notification_failure(failure):
             self.recovered()
             self._report_stopped(failure.message)
             return False
@@ -149,40 +196,6 @@ class NotificationRetry:
         # the code covers a subscription limit the session could not record, so no gate holds it
         error = failure.error
         return (isinstance(error, ErrorInfo) and error.code == "subscription_limit") or self._gated()
-
-    @staticmethod
-    def _is_transient(failure: NotificationFailure) -> bool:
-        error = failure.error
-        status_code = getattr(error, "status_code", None)
-        if (
-            status_code is not None
-            and 400 <= status_code < 500
-            and status_code not in {408, 409, 425, 429}
-        ):
-            return False
-        if isinstance(error, PermissionError) or (
-            isinstance(error, OSError) and error.errno in {errno.EACCES, errno.EPERM}
-        ):
-            return False
-        notification_error = isinstance(error, ErrorInfo) and (
-            error.code
-            in {
-                "os_error",
-                "overloaded_error",
-                "rate_limit_error",
-                "server_is_overloaded",
-                "slow_down",
-                "stream_error",
-            }
-            or error.status_code in {408, 409, 425}
-            or error.status_code is not None
-            and 500 <= error.status_code < 600
-        )
-        return (
-            isinstance(error, OSError)
-            or notification_error
-            or retryable_provider_error(error, failure.event_data)
-        )
 
     def _failed(self, kind: RetryKind) -> bool:
         """Schedule one retry and report whether this starts a failure episode."""

@@ -30,6 +30,7 @@ _NOTICE_TEXT = {
 
 
 class RelayMixin:
+    mesh_status_owner = None
     _relay_bridge: RelayBridge | None = None
     _relay_notice_task: asyncio.Task[None] | None = None
 
@@ -43,6 +44,13 @@ class RelayMixin:
         self._relay_session = (manager, metadata)
         self._durable_relay = durable
         self._relay_metadata_lock = asyncio.Lock()
+
+    def configure_mesh_status(self, manager, metadata):
+        from ...mesh_status.runtime import StatusOwner
+
+        if feature_enabled(manager.observed_storage_epoch, StorageFeature.MESH_STATUS):
+            self.mesh_status_owner = StatusOwner(
+                self, manager.home, manager.observed_storage_epoch, metadata, tui=manager._owner_surface == "tui")
 
     @property
     def relay_assignment_senders(self) -> tuple[str, ...]:
@@ -112,6 +120,8 @@ class RelayMixin:
                 raise RelayPersistenceError("cannot save relay presence") from None
 
     async def _activate_relay(self) -> None:
+        if self.mesh_status_owner is not None:
+            await self.mesh_status_owner.start()
         if not self._durable_relay or self._relay_session is None:
             return
         _, metadata = self._relay_session
@@ -176,9 +186,13 @@ class RelayMixin:
             ))
 
         self._relay_notice_task = self._create_task(publish())
+        if self.mesh_status_owner is not None:
+            self.mesh_status_owner.changed()
 
     async def _close_relay(self) -> None:
         try:
+            if self.mesh_status_owner is not None:
+                await self.mesh_status_owner.close()
             if self._relay_bridge is not None:
                 await self._relay_bridge.aclose()
             if self._relay_notice_task is not None:

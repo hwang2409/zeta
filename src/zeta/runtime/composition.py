@@ -369,6 +369,12 @@ def compose_runtime(
             register_relay(registry, lambda: loop.relay_bridge)
         if metadata.project_id and not metadata.parent_session_id:
             loop.configure_relay(manager, metadata, durable=durable_relay)
+        if not metadata.parent_session_id:
+            loop.configure_mesh_status(manager, metadata)
+            if loop.mesh_status_owner is not None:
+                from ..mesh_status.tools import register as register_mesh_status
+
+                register_mesh_status(registry, loop.mesh_status_owner)
         loop.explicit_finish = config.agents_explicit_finish
         loop.stall_notice_minutes = config.agents_stall_notice_minutes
 

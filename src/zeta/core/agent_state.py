@@ -8,6 +8,7 @@ import os
 import time
 import warnings
 from collections.abc import Callable, Mapping
+from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -354,6 +355,7 @@ def _agent_child_registration_values(
         "explicit_finish": marker.get("explicit_finish", False) is True,
         "turns_used": turns_used if type(turns_used) is int else 0,
         "resume": marker.get("resume"),
+        "wake_origin": marker.get("wake_origin"),
     }
 
 
@@ -441,6 +443,10 @@ def _validate_child_marker(call_id: object, marker: object, state_path: Path) ->
         )
     try:
         ToolCall.from_dict(marker["tool_call"])
+        if "wake_origin" in marker:
+            from ..mesh_status.occurrence import child_origin
+
+            child_origin(marker["wake_origin"], marker.get("child_instance_id", call_id))
         if "resume" in marker:
             validate_child_resume(marker["resume"])
     except ValueError as exc:
@@ -582,6 +588,7 @@ class AgentStateMixin:
         explicit_finish: bool = False,
         turns_used: int = 0,
         resume: dict[str, Any] | None = None,
+        wake_origin: dict[str, Any] | None = None,
     ) -> None:
         """Persist a running child marker before the child starts."""
 
@@ -601,6 +608,35 @@ class AgentStateMixin:
             if DELIVERY_POLICY_BOUNDS in resume and not self.deferred_delivery_policy_enabled:
                 raise ValueError("deferred delivery policy requires a newer storage epoch")
             validate_child_resume(resume)
+        fence = nullcontext()
+        if wake_origin is not None:
+            from ..mesh_status import store as status_store
+            from ..mesh_status.occurrence import child_origin, child_owners
+
+            child_origin(wake_origin, child_instance_id or tool_call.id)
+            lease = self._storage_lease
+            fence = status_store.authority_fence(lease.home, lease.observed_epoch, pinned_fd=lease.directory_fd)
+        with fence:
+            if wake_origin is not None:
+                from ..authority import wire as w
+                from .child_runs import child_run_path
+
+                key = child_instance_id or tool_call.id
+                w.require(child_run_path(self.session_dir, key) == Path(child_session_path), "wake_source_unavailable")
+                owned = child_owners(self)
+                w.require(key in owned or len(owned) < 32, "occurrence_capacity")
+                for _, prior in owned.get(key, ()):
+                    w.require(prior["wake_origin"]["origin_turn_id"] == wake_origin["origin_turn_id"],
+                              "occurrence_conflict")
+            self._register_agent_child_locked(
+                tool_call, child_session_path, description, agent_type, background,
+                child_instance_id, accepts_follow_ups, explicit_finish, turns_used, resume, wake_origin,
+            )
+
+    def _register_agent_child_locked(
+        self, tool_call, child_session_path, description, agent_type, background,
+        child_instance_id, accepts_follow_ups, explicit_finish, turns_used, resume, wake_origin,
+    ):
         with self._append_lock():
             self._load()
             self._load_session_state_file()
@@ -621,6 +657,13 @@ class AgentStateMixin:
             if child_instance_id is not None:
                 marker["child_instance_id"] = child_instance_id
             marker.update(_agent_type_metadata(agent_type))
+            if wake_origin is not None:
+                from ..authority import wire as w
+
+                key = child_instance_id or tool_call.id
+                prior = self._child_markers.get(key)
+                w.require(prior is None or prior.get("wake_origin") == wake_origin, "occurrence_conflict")
+                marker["wake_origin"] = copy.deepcopy(wake_origin)
             self._child_markers.put(child_instance_id or tool_call.id, marker)
             self._write_session_state(self.bash_cwd, self._todo_items)
 
@@ -728,19 +771,75 @@ class AgentStateMixin:
                 self._child_markers.put(marker_key, {**marker, "turns_used": turns})
                 self._write_session_state(self.bash_cwd, self._todo_items)
 
-    def _finish_agent_child_unlocked(self, marker_key: str) -> bool:
+    def transfer_agent_child(self, target, marker_key: str) -> str | None:
+        from ..authority import wire as w
+        from ..mesh_status import store as status_store
+        from ..mesh_status.occurrence import child_origin, owner_session_id
+
+        lease = self._storage_lease
+        source_dir, target_dir = os.fstat(self.directory_fd), os.fstat(target.directory_fd)
+        w.require(lease.home == target._storage_lease.home and
+                  (source_dir.st_dev, source_dir.st_ino) != (target_dir.st_dev, target_dir.st_ino),
+                  "wake_source_unavailable")
+        with status_store.authority_fence(lease.home, lease.observed_epoch, pinned_fd=lease.directory_fd):
+            with self._append_lock():
+                self._load_session_state_file()
+                marker = self._child_markers.get(marker_key)
+                w.require(marker is not None and "wake_origin" in marker, "wake_source_unavailable")
+                child_id = marker.get("child_instance_id", marker_key)
+                origin = marker["wake_origin"]
+                receipt = {"state": "transferred", "to_session_id": owner_session_id(target.session_dir)}
+                w.require(origin["transfer"] in (None, receipt), "wake_source_unavailable")
+                moved = origin | {"transfer": receipt}
+                child_origin(moved, child_id)
+            tool_call, values = _agent_child_registration_values(marker)
+            values["wake_origin"] = origin | {"transfer": None}
+            if origin["transfer"] is None:
+                target.register_agent_child(tool_call, **values)
+            else:
+                with target._append_lock():
+                    target._load_session_state_file()
+                    copy_marker = target._child_markers.get(child_id)
+                    w.require(copy_marker is not None and copy_marker.get("wake_origin") == values["wake_origin"]
+                              and copy_marker["child_session_path"] == marker["child_session_path"],
+                              "wake_source_unavailable")
+                return child_id
+            with self._append_lock():
+                self._load_session_state_file()
+                latest = self._child_markers.get(marker_key)
+                w.require(latest is not None and latest.get("wake_origin") == origin, "wake_source_unavailable")
+                self._child_markers.put(marker_key, latest | {"wake_origin": moved})
+                self._write_session_state(self.bash_cwd, self._todo_items)
+            return child_id
+
+    def _remove_agent_child_unlocked(self, marker_key: str, expected=None) -> bool:
         self._load_session_state_file()
-        if not self._child_markers.delete(marker_key):
+        marker = self._child_markers.get(marker_key)
+        if marker is None:
             return False
+        from ..authority import wire as w
+
+        w.require(marker.get("wake_origin") == expected, "wake_source_unavailable")
+        self._child_markers.delete(marker_key)
         self._write_session_state(self.bash_cwd, self._todo_items)
         return True
 
-    def finish_agent_child(self, marker_key: str) -> None:
-        """Remove a child marker after its parent result is durable."""
+    def finish_agent_child(self, marker_key: str, *, root=None, stores=()) -> None:
+        """Settle a terminal child, then remove its target and any receipt."""
+        from ..agent.recovery_lease import settle_child_occurrence
+        from ..mesh_status import store as status_store
 
+        lease = self._storage_lease
+        if status_store.enabled(lease.observed_epoch):
+            with status_store.authority_fence(lease.home, lease.observed_epoch, pinned_fd=lease.directory_fd):
+                self._load_session_state_file()
+                marker = self._child_markers.get(marker_key)
+                if marker is not None and "wake_origin" in marker and settle_child_occurrence(
+                    root or self, self, marker_key, stores,
+                ):
+                    return
         with self._append_lock():
-            self._load()
-            self._finish_agent_child_unlocked(marker_key)
+            self._remove_agent_child_unlocked(marker_key)
 
     def mark_agent_parent(
         self,
@@ -1282,17 +1381,18 @@ class AgentStateMixin:
             )
         transferred: list[str] = []
         for marker_key, marker in self.agent_children().items():
-            tool_call, registration_values = _agent_child_registration_values(
-                marker
-            )
-            await parent_store._commit_storage_command(
-                _RegisterAgentChildCommand(
-                    tool_call=tool_call, **registration_values
+            if "wake_origin" in marker:
+                import asyncio
+
+                from ..agent._child_spawn.idempotent import run_shielded
+
+                await run_shielded(asyncio.to_thread(self.transfer_agent_child, parent_store, marker_key))
+            else:
+                tool_call, registration_values = _agent_child_registration_values(marker)
+                await parent_store._commit_storage_command(
+                    _RegisterAgentChildCommand(tool_call=tool_call, **registration_values)
                 )
-            )
-            await self._commit_storage_command(
-                _FinishAgentChildCommand(marker_key=marker_key)
-            )
+                await self._commit_storage_command(_FinishAgentChildCommand(marker_key=marker_key))
             child_instance_id = marker.get("child_instance_id")
             if type(child_instance_id) is str:
                 transferred.append(child_instance_id)

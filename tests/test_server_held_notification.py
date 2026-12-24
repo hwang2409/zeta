@@ -546,3 +546,40 @@ async def test_account_switch_to_persisted_held_account_keeps_gate(
         assert delivered(store) == 1
     finally:
         await stop(held, server, client)
+
+
+@pytest.mark.platform
+@pytest.mark.asyncio
+async def test_failed_serve_notification_restarts_with_original_occurrence(tmp_path, monkeypatch):
+    from zeta.mesh_status.runtime import StatusOwner
+
+    held, server, client = await start(tmp_path, monkeypatch, extra=("mesh_status_v1",))
+    try:
+        with monkeypatch.context() as setup:
+            # test-contract: seam simulate provisioned signing for the first attempt only.
+            setup.setattr(StatusOwner, "signing_configured", property(lambda _: True))
+            session_id, store = await new_session_with_notification(server, client, 2)
+            await gated_wake(client, session_id)
+        [owner] = store.delivery_fold.wake_notifications.values()
+        assert owner["origin_turn_id"] == store.last_turn_end().data["turn_id"]
+        assert owner["retry_state"] == "waiting"
+        await await_or_fail(client.close(), timeout=10, what="close client")
+        await await_or_fail(server.close(), timeout=10, what="close serve")
+
+        held.reset()
+        server = replay_server(tmp_path, "unix", held.factory)
+        await await_or_fail(server.start(), timeout=10, what="restart serve")
+        client = await connect_replay(server, "unix")
+        assert "result" in await negotiate(client, replay=False, extra=("mesh_status_v1",))
+        assert "result" in await client.request(2, "resume", {"session_id": session_id})
+        await await_or_fail(client.event("agent_end", {"session_id": session_id}), what="retry after reopen")
+        store = server.controllers.attached().runtime.opened.store
+        assert pending(store) == 0
+        settlements = [store.entry(ref).data for ref in store.resident_refs() if ref.type == "wake_occurrence"]
+        assert [row for row in settlements if row["op"] == "settle"] == [{
+            "op": "settle", "turn_id": owner["origin_turn_id"], "kind": "notification",
+            "id": owner["notification_id"], "outcome": "completed",
+        }]
+        assert len(held.requests) == 2
+    finally:
+        await stop(held, server, client)

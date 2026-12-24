@@ -110,12 +110,50 @@ class _NotificationHold:
             loop._background_owner.notify_wake()
 
 
+class _NotificationBackoff:
+    """A wake timer only. The staged fold decides which attempt may run."""
+
+    def __init__(self) -> None:
+        self._timer: asyncio.TimerHandle | None = None
+        self._ready = False
+        self._delay = 1.0
+
+    def admits(self, loop: Any) -> bool:
+        batch = loop.store.delivery_fold.wake_retry_batch()
+        if batch is None:
+            self.close()
+            return True
+        if batch.state == "runnable" or self._ready:
+            return True
+        if self._timer is None:
+            self._timer = asyncio.get_running_loop().call_later(self._delay, self._fire, loop)
+            self._delay = min(self._delay * 2, 30.0)
+        return False
+
+    def dispatched(self) -> None:
+        self._ready = False
+
+    def _fire(self, loop: Any) -> None:
+        self._timer = None
+        self._ready = True
+        if not loop._closed:
+            loop._background_owner.notify_wake()
+
+    def close(self) -> None:
+        if self._timer is not None:
+            self._timer.cancel()
+            self._timer = None
+        self._ready = False
+        self._delay = 1.0
+
+
 class AgentNotificationMixin:
     """Route idle notification turns through ``StepDeliveryFlow``."""
 
     _notification_turn_scheduled: bool = False
     step_delivery: StepDeliveryFlow | None = None
     _notification_hold: _NotificationHold
+    _notification_backoff: _NotificationBackoff
     _inbox_delivery_in_flight: set[str] | None
 
     def _initialize_step_delivery(self, store: ConversationStore) -> None:
@@ -271,10 +309,17 @@ class AgentNotificationMixin:
         host_instruction: str = "",
         allow_assistant_reset: bool = True,
         inbox_delivery: set[str] | None = None,
+        occurrence_turn_id: str | None = None,
     ) -> AsyncIterator[StreamEvent]:
         self._abort_admitted = False
+        wake_request = None
+        if inbox_delivery is None and getattr(self, "mesh_status_owner", None) is not None:
+            from ..mesh_status.wake_facts import RequestWake
+
+            wake_request = RequestWake("local" if origin is MessageOrigin.USER else None)
         return self._run_turn(
             user_text,
+            wake_request=wake_request, occurrence_turn_id=occurrence_turn_id,
             origin=origin,
             user_message=user_message,
             persist_user_message=persist_user_message,
@@ -294,16 +339,38 @@ class AgentNotificationMixin:
         persist_user_message: bool = True,
         abort_signal: ToolAbortSignal | None = None,
         notification_turn: bool = False,
+        wake_request=None,
         system_message: Message | None = None,
         host_environment: Mapping[str, str] | None = None,
         host_instruction: str = "",
         allow_assistant_reset: bool = True,
         task_deadline: float | None = None,
         inbox_delivery: set[str] | None = None,
+        occurrence_turn_id: str | None = None,
+        retry_batch=None,
+        own_notifications: bool = True,
     ) -> AsyncIterator[StreamEvent]:
         self._notification_turn_scheduled = False
         self._turn_active = True
-        turn_id = None
+        mesh = getattr(self, "mesh_status_owner", None)
+        if mesh is not None and occurrence_turn_id is None:
+            from ..mesh_status.occurrence import TurnBinding
+
+            occurrence_turn_id = uuid.uuid4().hex
+            try:
+                await self.store.begin_wake_occurrence(TurnBinding(
+                    occurrence_turn_id, wake_request.source if wake_request is not None else None,
+                    wake_request.notify if wake_request is not None else False,
+                ))
+            except BaseException:
+                self._turn_active = False
+                mesh.changed()
+                raise
+        if mesh is not None:
+            mesh.changed()
+        self._mesh_occurrence_id = occurrence_turn_id if mesh is not None and own_notifications else None
+        self._mesh_retry_batch = retry_batch
+        turn_id = occurrence_turn_id
         telemetry = self.telemetry
         turn_span: SpanHandle | None = None
         turn_operation = None
@@ -311,6 +378,7 @@ class AgentNotificationMixin:
         run_id = self.agent_instance_id
         outcome = "finished"
         failure: object | None = None
+        notification_retry = False
 
         def settle(span: SpanHandle, span_outcome: str) -> None:
             span.set_outcome(span_outcome)
@@ -356,6 +424,7 @@ class AgentNotificationMixin:
                 task_deadline=task_deadline,
                 inbox_delivery=receipt,
                 delivery_scope=delivery_scope,
+                occurrence_turn_id=occurrence_turn_id,
             )
             try:
                 try:
@@ -363,7 +432,7 @@ class AgentNotificationMixin:
                         # turn spans follow the loop's own turn events, so the
                         # inference span the loop opens next is their child
                         if event.type is StreamEventType.TURN_START:
-                            if event.row_seq is not None:
+                            if occurrence_turn_id is None and event.row_seq is not None:
                                 turn_id = event.data["turn_id"]
                             close_turn("redispatched")  # a redispatch starts a turn without TURN_END
                             turn_span = telemetry.turn_span(
@@ -382,10 +451,21 @@ class AgentNotificationMixin:
                             turn_span = None
                         elif event.type is StreamEventType.ERROR:
                             failure = event.error
+                            if mesh is not None and notification_turn and own_notifications and failure is not None:
+                                from ..submission.notification_retry import (
+                                    NotificationFailure,
+                                    retryable_notification_failure,
+                                )
+
+                                notification_retry = (
+                                    getattr(failure, "code", None) == "subscription_limit"
+                                    or retryable_notification_failure(NotificationFailure(failure, event.data))
+                                )
                             outcome = "turn_limit" if getattr(failure, "code", None) == "max_turns" else "failed"
                         elif event.type is StreamEventType.AGENT_END:
                             event = await self._complete_inbox_delivery(
                                 event, turn_id, outcome, receipt, defer_turn_end=inbox_delivery is not None,
+                                notification_retry=notification_retry, retry_batch=retry_batch,
                             )
                         yield event
                 finally:
@@ -398,12 +478,19 @@ class AgentNotificationMixin:
                     self.store.retire_terminal_approval_executions()
                     self._viewed_delivery_binding = None
                     self._turn_active = False
+                    self._mesh_occurrence_id = None
+                    self._mesh_retry_batch = None
+                    if mesh is not None:
+                        terminal = outcome if outcome in {"failed", "cancelled"} else "completed"
+                        mesh.changed(terminal)
                     self._delivering_prompt_id = None
                     flow = self.step_delivery
                     if flow is not None:
                         flow.release_active()
                     # a turn that ended on a held account arms the release with no frontend query
                     self._notification_hold.refresh(self)
+                    if mesh is not None and notification_turn and inbox_delivery is None:
+                        self._notification_retry_admits()
                     if self.agent_instance_id is None and self._delivery_wake_pending:
                         self._delivery_wake_pending = False
                         self._background_owner.notify_wake()
@@ -421,19 +508,18 @@ class AgentNotificationMixin:
 
     async def _complete_inbox_delivery(
         self, event: StreamEvent, turn_id: str | None, outcome: str,
-        receipt: set[str], *, defer_turn_end: bool,
+        receipt: set[str], *, defer_turn_end: bool, notification_retry: bool, retry_batch=None,
     ) -> StreamEvent:
-        if (
-            not receipt or outcome != "finished" or self._abort_admitted
-            or (self.child_turn_control and self.child_turn_control.exhausted)
-        ):
-            return event
-        message_ids = tuple(sorted(receipt))
-        if defer_turn_end:
-            return replace(event, inbox_message_ids=message_ids)
-        await self.store.append_turn_end_async(
-            turn_id or uuid.uuid4().hex, "completed", inbox_message_ids=message_ids,
+        completed = outcome == "finished" and not self._abort_admitted and not (
+            self.child_turn_control and self.child_turn_control.exhausted
         )
+        message_ids = tuple(sorted(receipt)) if completed else ()
+        if defer_turn_end:
+            return replace(event, inbox_message_ids=message_ids) if message_ids else event
+        if message_ids or getattr(self, "mesh_status_owner", None) is not None:
+            reason = "completed" if completed else "user_stop" if self._abort_admitted else "error"
+            await self.store.append_turn_end_async(turn_id or uuid.uuid4().hex, reason, inbox_message_ids=message_ids,
+                                                 notification_retry=notification_retry, retry_batch=retry_batch)
         return event
 
     @contextmanager
@@ -458,6 +544,9 @@ class AgentNotificationMixin:
             lambda: callback() if not self._turn_active and not self._closed else None
         )
 
+    def _notification_retry_admits(self) -> bool:
+        return self.mesh_status_owner is None or self._notification_backoff.admits(self)
+
     def notification_system_message(self) -> Message | None:
         """The pending wake, or None; a refusal by the account gate arms its release timer."""
         if self.step_delivery is None:
@@ -465,7 +554,7 @@ class AgentNotificationMixin:
         flow = self.step_delivery
         if flow is not None:
             flow.initialize_resident_edges()
-        if flow is None or not flow.has_pending_edge or not self._notification_hold.admits(self):
+        if flow is None or not flow.has_pending_edge or not self._notification_hold.admits(self) or not self._notification_retry_admits():
             return None
         return Message(MessageRole.SYSTEM, [TextContent("background updates pending")])
 
@@ -475,9 +564,10 @@ class AgentNotificationMixin:
         flow = self.step_delivery
         if flow is not None:
             flow.initialize_resident_edges()
-        if flow is None or not flow.has_pending_edge or not self._notification_hold.admits(self):
+        if flow is None or not flow.has_pending_edge or not self._notification_hold.admits(self) or not self._notification_retry_admits():
             return False
         self._notification_turn_scheduled = True
+        self._notification_backoff.dispatched()
         self._delivery_fact(Decision.SCHEDULE)
         return True
 
@@ -531,12 +621,17 @@ class AgentNotificationMixin:
         host_instruction: str = "",
         task_deadline: float | None = None,
         inbox_delivery: set[str] | None = None,
+        occurrence_turn_id: str | None = None,
+        retry_batch=None,
+        own_notifications: bool = True,
     ) -> AsyncIterator[StreamEvent]:
         if (
             not self._notification_turn_scheduled
             and not self.schedule_notification_turn()
         ):
             raise RuntimeError("no pending agent notifications")
+        if own_notifications and retry_batch is None and getattr(self, "mesh_status_owner", None) is not None:
+            retry_batch = self.store.delivery_fold.wake_retry_batch()
         self._abort_admitted = False
         return self._run_turn(
             "",
@@ -545,6 +640,8 @@ class AgentNotificationMixin:
             abort_signal=abort_signal,
             notification_turn=True,
             inbox_delivery=inbox_delivery,
+            occurrence_turn_id=occurrence_turn_id, retry_batch=retry_batch,
+            own_notifications=own_notifications,
             host_environment=host_environment,
             host_instruction=host_instruction,
             task_deadline=task_deadline,

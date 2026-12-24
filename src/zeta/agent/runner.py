@@ -736,7 +736,9 @@ async def _run_child(
             elif not store_bound:  # a bound store recorded its failure already
                 await prepare_setup_cancel()
                 await run_owner.complete_foreground("failed", failure, 0)
-            await loop.store._commit_storage_command(_FinishAgentChildCommand(marker_key=child_instance_id))
+            await loop.store._commit_storage_command(_FinishAgentChildCommand(
+                marker_key=child_instance_id, root=loop._background_owner.notification_store,
+            ))
         finally:
             await release_setup_store()
 
@@ -752,12 +754,15 @@ async def _run_child(
 
     delivery_policy = loop.tool_registry.delivery_policy
 
+    origin_turn_id = getattr(loop, "_mesh_occurrence_id", None) or getattr(loop, "_mesh_child_origin", None)
+    wake_origin = None if origin_turn_id is None else {"origin_turn_id": origin_turn_id, "transfer": None}
+
     async def register_run() -> ChildRunTransitionOwner:
         await loop.store._commit_storage_command(_RegisterAgentChildCommand(
             tool_call=tool_call, child_session_path=child_path, description=description,
             agent_type=stored_agent_type, background=background,
             child_instance_id=child_instance_id, accepts_follow_ups=accepts_follow_ups,
-            explicit_finish=explicit_finish, turns_used=0, resume=resume,
+            explicit_finish=explicit_finish, turns_used=0, resume=resume, wake_origin=wake_origin,
         ))
         return loop._background_owner.begin_run(
             child_instance_id, child_store, tool_call.id, setup_task, prepare_setup_cancel,
@@ -847,6 +852,7 @@ async def _run_child(
             child_turn_control=child_turn_control,
             run_owner=run_owner,
         )
+        child_loop._mesh_child_origin = origin_turn_id
         loop._background_owner.attach_loop(child_loop)
         child_loop.agent_background = background
     except asyncio.CancelledError:

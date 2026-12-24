@@ -98,9 +98,15 @@ class DeliveryRequests:
     # the commit, its echo, and its turn start finish even after the request is
     # cancelled, and the record cannot close before they do.
     async def send(
-        self, use: SessionUse, params: dict[str, Any], features: frozenset[str]
+        self, use: SessionUse, params: dict[str, Any], features: frozenset[str], *, ingress=None,
     ) -> dict[str, object]:
-        return await use.run(self._guarded(self._send, params, features))
+        if ingress is None:
+            return await use.run(self._guarded(self._send, params, features))
+
+        async def send_request(params, features):
+            return await self._send(params, features, ingress=ingress)
+
+        return await use.run(self._guarded(send_request, params, features))
 
     async def send_images(
         self, use: SessionUse, params: dict[str, Any], features: frozenset[str]
@@ -139,7 +145,7 @@ class DeliveryRequests:
                 yield
 
     async def _send(
-        self, params: dict[str, Any], features: frozenset[str]
+        self, params: dict[str, Any], features: frozenset[str], *, ingress=None,
     ) -> dict[str, object]:
         request = _policy_request(params, features)
         control = self._control
@@ -173,6 +179,11 @@ class DeliveryRequests:
                 user_message_for_turn(value.text, origin=value.origin, message=message),
                 context,
             )
+        turn_options = {}
+        if ingress is not None:
+            from uuid import uuid4
+
+            turn_options["occurrence"] = ingress.capture_turn(uuid4().hex)
         if delivery_id is None and request is None:
             await control.user_message(
                 value.display_text, "send", features, origin=value.origin,
@@ -183,6 +194,7 @@ class DeliveryRequests:
                 origin=value.origin,
                 user_message=message,
                 allow_assistant_reset="assistant_reset" in features,
+                **turn_options,
             )
             return {"accepted": True, "session_id": runtime.session_id}
 
@@ -221,7 +233,7 @@ class DeliveryRequests:
                 control.start_turn(
                     value.text, origin=value.origin, user_message=message,
                     persist_user_message=False, allow_assistant_reset="assistant_reset" in features,
-                    deliveries=frozenset() if echo_id is None else frozenset({echo_id}),
+                    deliveries=frozenset() if echo_id is None else frozenset({echo_id}), **turn_options,
                 )
 
         await _deliver_after_commit(
@@ -413,6 +425,7 @@ class DeliveryRequests:
         outcome: TurnOutcome,
         *,
         inbox_message_ids: tuple[str, ...] = (),
+        notification_retry=False, retry_batch=None,
     ) -> None:
         """Finish durable lifecycle work despite cancellation of the turn task."""
 
@@ -422,7 +435,7 @@ class DeliveryRequests:
                 state,
                 turn_id,
                 outcome,
-                inbox_message_ids=inbox_message_ids,
+                inbox_message_ids=inbox_message_ids, notification_retry=notification_retry, retry_batch=retry_batch,
             )
         )
         while not task.done():
@@ -440,6 +453,7 @@ class DeliveryRequests:
         outcome: TurnOutcome,
         *,
         inbox_message_ids: tuple[str, ...],
+        notification_retry=False, retry_batch=None,
     ) -> None:
         # a completed turn keeps its unconsumed steering: continue_after_turn
         # starts the next turn with it once turn_end is published.
@@ -459,7 +473,10 @@ class DeliveryRequests:
             TurnOutcome.DISCONNECTED: "disconnect",
         }[outcome]
         store = state.opened.store
-        await store.append_turn_end_async(turn_id, turn_reason, inbox_message_ids=inbox_message_ids)
+        retry_options = {"notification_retry": notification_retry, "retry_batch": retry_batch} if (
+            notification_retry or retry_batch is not None
+        ) else {}
+        await store.append_turn_end_async(turn_id, turn_reason, inbox_message_ids=inbox_message_ids, **retry_options)
 
     async def finalize_or_fail(
         self,
@@ -469,14 +486,19 @@ class DeliveryRequests:
         outcome: TurnOutcome,
         *,
         agent_end: StreamEvent | None = None,
+        notification_retry=False, retry_batch=None,
     ) -> TurnOutcome:
         """Finalize the turn; if that raises, end it as failed so the client
         still gets an error, turn_end, and agent_end, and no steer stays queued."""
+        retry_options = {"notification_retry": notification_retry, "retry_batch": retry_batch} if (
+            notification_retry or retry_batch is not None
+        ) else {}
         try:
             try:
                 await self.finalize_turn(
                     session_id, state, turn_id, outcome,
                     inbox_message_ids=() if agent_end is None else agent_end.inbox_message_ids,
+                    **retry_options,
                 )
                 return outcome
             except Exception as exc:  # a raise here would wedge the session

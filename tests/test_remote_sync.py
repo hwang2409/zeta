@@ -39,6 +39,7 @@ from zeta.core.session_files import (
 from zeta.core.store import ConversationStore
 from zeta.memory.entry_store import _KIND_KEY
 from zeta.memory.profiles import memory_profile
+from zeta.mesh_status.bootstrap import empty_receivers
 from zeta.project_registry import MAX_MEMORY_FILE_SIZE, ProjectRegistry
 from zeta.protocol.types import (
     Message,
@@ -997,9 +998,9 @@ def _ssh_session(home: Path, *, parent: str | None = None) -> str:
 
 def _set_remote_epoch(remote: Path, epoch: int) -> None:
     remote.mkdir(mode=0o700, exist_ok=True)
-    (remote / "storage-format.json").write_text(
-        f'{{"writer_epoch":{epoch}}}\n', encoding="utf-8"
-    )
+    from zeta.storage_format import advance
+
+    advance(remote, expected_epoch=0, target_epoch=epoch)
 
 
 @pytest.mark.parametrize("reserved", ("destination", "parent"))
@@ -2253,6 +2254,13 @@ def test_p06_3_generated_project_programs_match_fresh_home_epoch(
         snapshot
     )
 
+    from zeta.mesh_status.store import FENCE, RECEIVERS, status_transaction
+
+    for home in (fetch_home, install_home):
+        with status_transaction(home, expected_epoch):
+            for name in (FENCE, RECEIVERS):
+                assert (home / "mesh" / name).read_bytes() == (local_home / "mesh" / name).read_bytes()
+
 
 @pytest.mark.parametrize(
     "pattern", [pattern for pattern, _owner in GATED_HOME_PATHS]
@@ -2386,7 +2394,10 @@ _BOOTSTRAP_OWNER = (
     storage_format._home_has_gated_state,
     storage_format._say_waiting,
     storage_format._wait_for_bootstrap,
+    storage_format._publish_format_file,
     storage_format._publish_manifest,
+    empty_receivers,
+    storage_format._initialize_fresh_mesh_status,
     storage_format._lease_home,
 )
 _SHIPPED_PROGRAMS = {

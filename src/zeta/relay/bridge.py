@@ -541,15 +541,15 @@ class RelayBridge:
                 self._opened_join = join
                 self._mark_live()
 
+        from ..mesh_status.transport import StatusImportDisposition
+
         try:
             async with aclosing(self._client.stream(join, on_open=on_open)) as frames:
                 async for cursor, message in frames:
                     if not self._stream_current(join):
                         break
-                    if message.to != join.address or message.to_session_id != self._session_id:
-                        raise RelayProtocolError("relay message target does not match the current join")
-                    if message.expires_at > self._now() or self._signed_receive_enabled():
-                        await self._import(join, cursor, message)
+                    if await self._import(join, cursor, message) is StatusImportDisposition.TRANSIENT_RETRY:
+                        return RelayTransportError("cannot prove mesh status import")
                     if not self._stream_current(join):
                         break
                     await self._client.ack(join, cursor)
@@ -576,10 +576,10 @@ class RelayBridge:
             return None
         return await self._reauthenticate(failed)
 
-    async def _import(self, join: Join, cursor: int, message: Message) -> None:
+    async def _import(self, join: Join, cursor: int, message: Message):
         worker = asyncio.create_task(asyncio.to_thread(self._publish, join, message))
         try:
-            await asyncio.shield(worker)
+            return await asyncio.shield(worker)
         except InboxError:
             if self._degraded_cursor is None:
                 self._degraded_cursor = cursor
@@ -594,9 +594,33 @@ class RelayBridge:
 
         return feature_enabled(self._inbox.observed_epoch, StorageFeature.RELAY_INBOX_EFFECT)
 
-    def _publish(self, join: Join, message: Message) -> None:
+    async def send_mesh_status(self, recipient, signed):
+        from ..authority import wire as w
+        from ..mesh_status.receiver import message_id
+        from ..mesh_status.transport import TITLE
+
+        raw = w.canonical(signed)
+        address = signed["tbs"]["relay_address"]
+
+        async def deliver(join):
+            if join.address != address:
+                raise RelayError(422, "invalid_request")
+            return await self._client.send(join, message_id(raw), recipient, "info", TITLE, raw.decode("ascii"))
+
+        await self._request(deliver)
+
+    def _publish(self, join: Join, message: Message):
         from ..authority import AuthorityRefusal
+        from ..mesh_status.transport import StatusImportDisposition, consume_status
         from .authority import receive
+
+        disposition = consume_status(self._inbox, join, self._session_id, self._project_id, message)
+        if disposition is not StatusImportDisposition.NOT_STATUS:
+            return disposition
+        if message.to != join.address or message.to_session_id != self._session_id:
+            raise RelayProtocolError("relay message target does not match the current join")
+        if message.expires_at <= self._now() and not self._signed_receive_enabled():
+            return None
 
         if not self._signed_receive_enabled():
             if message.authority_envelope is not None:

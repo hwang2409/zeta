@@ -582,6 +582,7 @@ class SlashStatus:
     parent_status: bool = False
     session_tree_budget: BudgetSnapshot | None = None
     mesh_authority: AuthorityProjection | None = None
+    signed_mesh_status: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -594,6 +595,7 @@ class SlashStatusSnapshot:
     status_projection: tuple[int, int, tuple[CompactionSummary, ...]] | None = None
     telemetry_home: Path | None = None
     mesh_status: Callable[[], AuthorityProjection] | None = None
+    signed_mesh_status: Callable[[], str] | None = None
 
 
 def build_slash_status(snapshot: SlashStatusSnapshot) -> SlashStatus:
@@ -602,6 +604,8 @@ def build_slash_status(snapshot: SlashStatusSnapshot) -> SlashStatus:
     base = snapshot.base
     if snapshot.mesh_status is not None:
         base = replace(base, mesh_authority=_read_mesh_status(snapshot.mesh_status))
+    if snapshot.signed_mesh_status is not None:
+        base = replace(base, signed_mesh_status=snapshot.signed_mesh_status())
     if snapshot.status_projection is not None:
         marker_count, checkpoint_count, history = snapshot.status_projection
         return replace(
@@ -790,6 +794,7 @@ def _format_status(status: SlashStatus) -> str:
         f"session_id: {status.session_id}",
         f"provider: {status.provider}",
         f"model: {status.model}",
+        *(() if status.signed_mesh_status is None else (status.signed_mesh_status,)),
         f"otel: {status.otel_status}",
         *(() if status.otel_receiver is None else (f"otel receiver: {status.otel_receiver}",)),
         "completion_client_setups: "

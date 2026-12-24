@@ -157,6 +157,12 @@ def _approval_history(_context: EntryValidationContext, entry: Any) -> None:
     validate_approval_history_data(entry.data)
 
 
+def _wake_occurrence(_context: EntryValidationContext, entry: Any) -> None:
+    from ...mesh_status.occurrence import validate
+
+    validate(entry.data)
+
+
 def _turn_end(_context: EntryValidationContext, entry: Any) -> None:
     from ..store._row_history import validate_turn_end_data
 
@@ -265,6 +271,7 @@ CONVERSATION_ENTRY_SPECS: dict[str, ConversationEntrySpec] = {
     "approval_resolution": ConversationEntrySpec(_approval_resolution),
     "approval_history": ConversationEntrySpec(_approval_history),
     "turn_end": ConversationEntrySpec(_turn_end),
+    "wake_occurrence": ConversationEntrySpec(_wake_occurrence),
     "notification": ConversationEntrySpec(_notification),
     "notification_context_registered": ConversationEntrySpec(_notification_context_registered),
     "notification_ack": ConversationEntrySpec(_notification_ack),

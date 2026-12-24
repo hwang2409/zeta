@@ -275,8 +275,12 @@ def main() -> int:
     parser.add_argument("--home", type=Path, required=True)
     parser.add_argument("--stage", choices=("predecessor", "candidate", "reader"), required=True)
     parser.add_argument("--advance-from", type=int)
+    parser.add_argument("--initialize-epoch", type=int)
     parser.add_argument("--skip", action="append", default=[])
     args = parser.parse_args()
+    if args.initialize_epoch is not None:
+        advance(args.home, expected_epoch=0, target_epoch=args.initialize_epoch)
+        return 0
     if args.advance_from is not None:
         advance(args.home, expected_epoch=args.advance_from)
     skip = set(args.skip)

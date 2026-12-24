@@ -11680,6 +11680,7 @@ async def test_failed_wake_turn_keeps_durable_notification_input(
             await asyncio.sleep(0)
         assert backend.calls == 1
         assert [entry.data["text"] for entry in store.agent_notifications()] == ["done"]
+        assert not store.delivery_fold.wake_notifications
         assert (
             sum(
                 message.metadata.get("zeta_event") == "agent_notifications"
@@ -11962,6 +11963,7 @@ async def test_disconnected_wake_turn_reuses_durable_notification_input(
                 break
             await asyncio.sleep(0)
         assert len(store.agent_notifications()) == 1
+        assert not store.delivery_fold.wake_notifications
 
         reader, writer = await open_serve_tcp(server)
         await _request(reader, writer, 5, "hello", {"protocol_version": "1.0"})
