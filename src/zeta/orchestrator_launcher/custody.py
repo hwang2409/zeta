@@ -120,6 +120,19 @@ class ControlOwner:
             and wire.object_digest("target", row["target"]) == authority["target_digest"]
         )
 
+    @classmethod
+    def require_exact_rows(cls, state, rows):
+        """Prove both directions of the accepted control index before using it."""
+        accepted = {} if state is None else {
+            row["receipt_id"]: row for row in state["replay"]
+            if row["state"] == "accepted" and row["effect"]["kind"] == "control"
+        }
+        wire.require(rows.keys() == accepted.keys(), "effect_conflict")
+        if state is not None:
+            errors = state.relay_join_errors
+            wire.require(all(store.operation_key(row) not in errors for row in accepted.values()), "effect_conflict")
+        wire.require(all(cls._matches(entry, accepted[rid]) for rid, entry in rows.items()), "effect_conflict")
+
     @staticmethod
     def _encoded(rows):
         raw = wire.canonical({"version": 1, "rows": rows})

@@ -25,14 +25,7 @@ def render_control(home, session_id, *, parent_view=False):
                     # Admission holds this same lock across both publications. Read
                     # authority after taking it, without entering its writer fence.
                     state = transaction.read()
-                    accepted = {} if state is None else {
-                        row["receipt_id"]: row for row in state["replay"]
-                        if row["state"] == "accepted" and row["effect"]["kind"] == "control"
-                    }
-                    if (state is not None and state.relay_join_errors) or rows.keys() != accepted.keys():
-                        return f"{label}: state_unavailable"
-                    if any(not owner._matches(entry, accepted[rid]) for rid, entry in rows.items()):
-                        return f"{label}: state_unavailable"
+                    owner.require_exact_rows(state, rows)
                     relevant = [r for r in rows.values() if r["target"]["session_id"] == session_id]
                     if not relevant:
                         return f"{label}: none"

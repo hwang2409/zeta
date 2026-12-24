@@ -994,6 +994,28 @@ async def test_control_ack_has_exact_durable_custody(tmp_path, monkeypatch, oper
                 await recover(home, loop)
                 assert path.read_bytes() == snapshot
 
+                # Losing a different accepted row quarantines the owner before
+                # recovery can dispatch otherwise valid work.
+                second_id = "6" * 32
+                second = dict(changed, id=second_id)
+                second_payload = wire.canonical(dict(wire.decode(payload), relay_message_id=second_id))
+                second_envelope = trust.envelope(
+                    "work.request", second_payload, operation="relay:" + second_id,
+                    target=asdict(replace(target, session_id=session)), one_shot=False,
+                    certificate_id=trust.session_certificate,
+                )
+                await asyncio.to_thread(receive, h.bridge._inbox, second, wire.canonical(second_envelope).decode(),
+                                        address=h.address, device="runner", project=h.project, session=session,
+                                        expired=False)
+                complete = path.read_bytes()
+                damaged = wire.decode(complete)
+                del damaged["rows"][row["receipt_id"]]
+                damaged_bytes = wire.canonical(damaged)
+                path.write_bytes(damaged_bytes)
+                await recover(home, loop)
+                assert path.read_bytes() == damaged_bytes
+                path.write_bytes(complete)
+
                 altered = trust.stored()
                 [receipt] = [item for item in altered["receipts"] if item["receipt_id"] == row["receipt_id"]]
                 receipt["authority"] = "operator_originated"

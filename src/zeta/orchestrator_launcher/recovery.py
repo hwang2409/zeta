@@ -3,18 +3,10 @@
 from __future__ import annotations
 
 from ..authority import AuthorityPolicy, AuthorityRefusal, wire
-from ..authority import store as auth_store
 from ..core.session_files import SessionError, atomic_publish_file
 from ..runtime.offload import await_joined_offload
 from .custody import FILE, ControlOwner
 from .dispatch_request import ChildRequest, decode_control
-
-
-def _authority_row(state, entry):
-    row = state.index.relay.get(entry["join"]["carrier_id"])
-    wire.require(row is not None and row["state"] == "accepted" and row["effect"]["kind"] == "control"
-                 and auth_store.operation_key(row) not in state.relay_join_errors
-                 and ControlOwner._matches(entry, row), "effect_conflict")
 
 
 def _pending(home, session):
@@ -26,13 +18,13 @@ def _pending(home, session):
         owner = ControlOwner(transaction)
         try:
             with owner.locked() as (directory, rows):
+                owner.require_exact_rows(state, rows)
                 selected = []
                 changed = False
                 now = authority._now()
                 for entry in rows.values():
                     if entry["custody"] != "dispatch_pending":
                         continue
-                    _authority_row(state, entry)
                     if now >= wire.timestamp(entry["dispatch"]["expires_at"]):
                         del entry["dispatch"]
                         entry.update(custody="expired", state="state_unavailable")
@@ -52,9 +44,9 @@ def _record(home, expected, code, terminal):
         wire.require(state is not None, "effect_missing")
         owner = ControlOwner(transaction)
         with owner.locked() as (directory, rows):
+            owner.require_exact_rows(state, rows)
             entry = rows.get(expected["join"]["receipt_id"])
             wire.require(entry == expected, "effect_conflict")
-            _authority_row(state, entry)
             entry["state"] = code
             if terminal:
                 entry["custody"] = "handed_off"
