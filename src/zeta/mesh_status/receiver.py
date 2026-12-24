@@ -273,7 +273,9 @@ def _reconcile(state, head, now, *, invalid_authority=False):
                    for expiry in row["tap_deadlines"].values())
     if not (generation_changed or removed or due or taps_due or invalid_authority or rollback):
         return False, changes
-    _day(state, now)
+    # With no source shells, this only reconciles authority metadata.
+    if shells:
+        _day(state, now)
     retained = []
     for row in state["heads"]:
         key = _identity(row)
