@@ -192,7 +192,7 @@ def test_remaining_control_actions_screen_every_free_form_field(action, path):
     "commit", "wrong_target", "duplicate", "expired", "missing", "second_receipt", "two_pending",
     "retained_body", "wrong_digest", "unknown_field", "noncanonical", "wrong_home",
     "interrupted_before_commit", "interrupted_after_commit", "expired_competing", "expired_retry_mismatch",
-    "expired_wrong_identity",
+    "expired_wrong_identity", "expired_two_pending",
 ))
 def test_initial_work_terminal_custody_requires_the_unique_exact_payload(tmp_path, monkeypatch, case):
     from dataclasses import replace
@@ -293,13 +293,14 @@ def test_initial_work_terminal_custody_requires_the_unique_exact_payload(tmp_pat
             assert accepted.result == "permit" and accepted.receipt_id != decision.receipt_id
             return accepted.receipt_id
 
-        if case == "two_pending":
+        if case in {"two_pending", "expired_two_pending"}:
             second = admit_second()
+            now = trust.clock.now + (timedelta(days=7) if case == "expired_two_pending" else timedelta())
             reserved = path.read_bytes()
             for receipt_id in (decision.receipt_id, second):
                 with (trust.policy._transaction() as transaction,
                       pytest.raises(AuthorityRefusal, match="^effect_ambiguous$")):
-                    custody.ControlOwner(transaction).commit_initial_work(receipt_id, now=trust.clock.now, **options)
+                    custody.ControlOwner(transaction).commit_initial_work(receipt_id, now=now, **options)
             assert path.read_bytes() == reserved
             return
         if case.startswith("expired"):

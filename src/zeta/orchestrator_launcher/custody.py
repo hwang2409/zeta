@@ -288,6 +288,7 @@ class ControlOwner:
                     wire.require((terminal["spawn_operation_digest"], terminal["spawn_request_digest"],
                                   terminal["session_id"]) == (operation_digest, request_digest, session_id),
                                  "effect_conflict")
+                    self._require_sole_spawn(rows, receipt_id, operation_digest)
                     rows[receipt_id] = expired
                     atomic_publish_file(directory, FILE, self._encoded(rows))
                     raise wire.AuthorityRefusal("expired")
