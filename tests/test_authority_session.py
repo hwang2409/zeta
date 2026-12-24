@@ -520,3 +520,40 @@ async def test_cross_day_settlement_retention_survives_atomic_publish_cut(sessio
     assert day not in saved["windows"]
     assert saved["last_token_settlement"]["observed_tokens"] == 0
     assert saved["last_token_settlement"]["lifetime_tokens_after"] == 3
+
+
+@pytest.mark.platform
+def test_launcher_budget_is_bounded_by_exact_accepted_node(session_home):
+    from pathlib import Path
+
+    from zeta.config.tool_policy import ToolPolicy
+    from zeta.orchestrator_launcher.budget import publish, resolve
+    from zeta.orchestrator_launcher.policy import Headless, Profile, Selection
+
+    trust, manager = session_home
+    node = mesh_admit(trust).effect["id"]
+    prepared = prepare(trust.home)
+    profile = Profile(("example",), "codex", "test-model", ("test-model",), "deny",
+                      ToolPolicy.create(None, ("bash",)), BudgetLimits(8, 80, 6), ())
+    selection = Selection("example", Headless(Path("/unused")), profile, "test-model", "a" * 64)
+    with trust.policy._transaction() as transaction:
+        state = transaction.read()
+        with pytest.raises(AuthorityRefusal, match="invalid_session_reservation"):
+            resolve(manager, state, "9" * 32, selection, prepared, now=trust.clock.now)
+        with pytest.raises(AuthorityRefusal, match="target_mismatch"):
+            resolve(manager, state, node, replace(selection, project_id="wrong"), prepared, now=trust.clock.now)
+        narrowed, config = resolve(manager, state, node, selection, prepared, now=trust.clock.now)
+        assert narrowed.settings.approval_mode == "deny"
+        assert narrowed.tool_deny == ("bash",)
+        assert narrowed.settings.session_tree_budget == BudgetLimits(8, 30, 6)
+        assert config == {"total_limits": {"requests": 8, "tokens": 30, "provider_turns": 6},
+                          "utc_day_limits": {"requests": 8, "tokens": 20, "provider_turns": 6},
+                          "utc_day_policy": {"kind": "utc_day", "warning_percents": [80]}}
+        opened = manager.create(provider="codex", model="test-model", cwd=trust.home,
+                                auto_project=False, _before_reference_publication=lambda candidate: publish(manager, candidate, config))
+        try:
+            ledger = SessionTreeBudget(trust.home, opened.metadata.session_id, opened.store.execution_lease.epoch)
+            with ledger._reconciled_evidence(manager.observed_storage_epoch, opened.store.directory_fd) as (stored, used):
+                assert stored == config and not used
+        finally:
+            opened.store.close()
