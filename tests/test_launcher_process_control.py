@@ -19,11 +19,23 @@ from zeta.orchestrator_launcher.process_control import request_stop, stop_endpoi
 
 @pytest.mark.platform
 @pytest.mark.asyncio
-async def test_cooperative_stop_fences_process_lease_and_generation(tmp_path):
+@pytest.mark.parametrize("lose_ack", (False, True))
+async def test_cooperative_stop_fences_process_lease_and_generation(tmp_path, monkeypatch, lose_ack):
     async def stop(path, proof):
         return await await_or_fail(asyncio.to_thread(request_stop, path, proof), what="cooperative stop reply")
 
     calls = []
+    if lose_ack:
+        event_loop = asyncio.get_running_loop()
+        send = event_loop.sock_sendall
+
+        async def send_or_disconnect(peer, response):
+            if response == b"s":
+                raise BrokenPipeError
+            await send(peer, response)
+
+        # test-contract: seam lose only the acknowledgement after shutdown commits.
+        monkeypatch.setattr(event_loop, "sock_sendall", send_or_disconnect)
 
     def accept():
         calls.append(None)
@@ -43,8 +55,9 @@ async def test_cooperative_stop_fences_process_lease_and_generation(tmp_path):
                         assert await stop(path, wrong) == "unavailable"
                     assert not calls
                     assert await stop(path, proof) == "not_quiescent"
-                    assert await stop(path, proof) == "signalled"
-                    assert len(calls) == 2
+                    assert await stop(path, proof) == ("unavailable" if lose_ack else "signalled")
+                    assert await stop(path, proof) == "unavailable"
+                    assert len(calls) == 2, "a committed stop must never re-enter shutdown after acknowledgement loss"
                 assert not path.exists()
                 assert await stop(path, proof) == "unavailable"
         finally:

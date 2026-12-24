@@ -15,6 +15,7 @@ from pathlib import Path
 
 from .._unix_permissions import Absent, private_dir
 from ..authority import wire
+from ..core.session_execution import StaleSessionOwnerError
 from ..core.session_files import SessionError
 from .adapter import ProcessProof
 
@@ -72,7 +73,8 @@ async def stop_endpoint(path: Path, *, lease, generation: int, accept):
     async def serve(listener):
         while True:
             peer, _ = await event_loop.sock_accept(listener)
-            with peer, suppress(OSError, TimeoutError, SessionError):
+            stopped = False
+            with peer, suppress(OSError, TimeoutError, SessionError, StaleSessionOwnerError):
                 if _peer_pid(peer) <= 0:
                     continue
                 peer.setblocking(False)
@@ -88,8 +90,11 @@ async def stop_endpoint(path: Path, *, lease, generation: int, accept):
                     lease.assert_owned()
                     stopped = accept()
                     await event_loop.sock_sendall(peer, b"s" if stopped else b"b")
-                    if stopped:
-                        return
+            # The shutdown decision is final even if its requester disconnects
+            # before receiving the acknowledgement.
+            if stopped:
+                listener.close()
+                return
 
     with private_listener(path) as listener:
         listener.setblocking(False)
