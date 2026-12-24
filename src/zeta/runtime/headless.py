@@ -94,8 +94,14 @@ def run_headless(args: argparse.Namespace, prompt: str) -> int:
 
     from ..tui.app import create_app
 
+    def _prepare_headless(home) -> None:
+        if not getattr(args, "no_session", False):
+            from ..cli.process_name import ensure_darwin_process_name_after_admission
+
+            ensure_darwin_process_name_after_admission(home)
+
     try:
-        app = create_app(args)
+        app = create_app(args, before_writers=_prepare_headless)
     except SetupRequired as exc:
         return report_setup(exc, json_output=args.format == "json")
     except (SessionError, TranscriptLoadError) as exc:

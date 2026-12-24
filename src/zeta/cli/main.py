@@ -1310,8 +1310,10 @@ def _main(argv: list[str] | None = None) -> int:
         return _run_inbox(args)
     if args.command == "serve":
         from ..server import ServerAlreadyListeningError, ZetaServer, run_server
+        from .process_name import ensure_darwin_process_name_after_admission
 
         try:
+            ensure_darwin_process_name_after_admission(env_home())
             server = ZetaServer(
                 cwd=args.cwd,
                 socket_path=args.socket_path,

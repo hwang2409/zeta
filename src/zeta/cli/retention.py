@@ -22,13 +22,20 @@ def create_tui_app(
     def require_prompt(_home) -> None:
         raise SessionError("without a terminal, use --print <prompt>")
 
+    def prepare_interactive(home) -> None:
+        if not args.no_session:
+            from .process_name import ensure_darwin_process_name_after_admission
+
+            ensure_darwin_process_name_after_admission(home)
+        start_capture(home)
+
     interactive = sys_isatty()
 
     try:
         if interactive and (args.continue_session or args.resume is not None):
             tui_print("Loading session…")
         return create_app(args, guide=guide if interactive else None,
-                          before_writers=start_capture if interactive else require_prompt)
+                          before_writers=prepare_interactive if interactive else require_prompt)
     except (SetupCancelled, SetupRequired):
         raise
     except CaptureInstallError as exc:
