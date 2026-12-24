@@ -178,29 +178,34 @@ async def _create_resident_fixture_async(
 
 
 @pytest.mark.asyncio
-async def test_cancel_during_target_open_releases_execution_owner(tmp_path, monkeypatch):
+@pytest.mark.parametrize("stage", ("validation", "composition"))
+async def test_cancel_during_target_open_releases_execution_owner(tmp_path, monkeypatch, stage):
     from zeta.resident import runtime
 
     home, _, session_id, project_id, _ = await _create_resident_fixture_async(tmp_path)
-    validate = runtime._validate_resident_target
+    function = "_validate_resident_target" if stage == "validation" else "_compose_resident_runtime"
+    original = getattr(runtime, function)
     loop = asyncio.get_running_loop()
     entered, finished = asyncio.Event(), asyncio.Event()
     allow_return = threading.Event()
     targets = []
+    compositions = []
 
-    def pause(*args):
-        target = validate(*args)
-        targets.append(target)
+    def pause(*args, **kwargs):
+        result = original(*args, **kwargs)
+        targets.append(result if stage == "validation" else args[0])
+        if stage == "composition":
+            compositions.append(result)
         try:
             loop.call_soon_threadsafe(entered.set)
             if not allow_return.wait(hang_guard()):
-                raise AssertionError("test did not release validation")
-            return target
+                raise AssertionError("test did not release the startup worker")
+            return result
         finally:
             loop.call_soon_threadsafe(finished.set)
 
-    # test-contract: seam park the real validation worker while it owns the lease.
-    monkeypatch.setattr(runtime, "_validate_resident_target", pause)
+    # test-contract: seam park a real startup worker while it holds session resources.
+    monkeypatch.setattr(runtime, function, pause)
     opening = asyncio.create_task(ResidentSession.open(home, session_id, project_id))
     try:
         await await_or_fail(entered.wait(), what="hold the execution lease")
@@ -212,6 +217,8 @@ async def test_cancel_during_target_open_releases_execution_owner(tmp_path, monk
         allow_return.set()
         with pytest.raises(asyncio.CancelledError):
             await await_or_fail(opening, what="release target and propagate cancellation")
+        for composed in compositions:
+            assert composed.composition.loop._closed, "cancelled composition stranded a live runtime"
         fd = os.open(home / "sessions" / session_id, os.O_RDONLY | os.O_DIRECTORY)
         try:
             assert execution_owner_state(fd) is None
@@ -219,8 +226,14 @@ async def test_cancel_during_target_open_releases_execution_owner(tmp_path, monk
             os.close(fd)
     finally:
         allow_return.set()
-        await await_or_fail(finished.wait(), what="join target validation")
+        await await_or_fail(finished.wait(), what="join startup worker")
         await await_or_fail(asyncio.gather(opening, return_exceptions=True), what="join resident open")
+        for composed in compositions:
+            if not composed.composition.loop._closed:
+                from zeta.runtime.cleanup import close_session
+
+                await close_session(composed.composition.loop)
+                await composed.account_homes.close()
         for target in targets:
             await asyncio.to_thread(target.opened.store.close)
             await asyncio.to_thread(runtime._release_manager_leases, target.manager)

@@ -51,6 +51,7 @@ from ..project_schema import PROJECT_ID_PATTERN
 from ..providers.factory import build_backend as build_network_backend
 from ..relay.address import canonical_relay_assignment_senders, valid_address
 from ..relay.message import address_project
+from ..runtime.cleanup import DeferredCancellation
 from ..runtime.composition import BackendBuilder, RuntimeComposition, compose_runtime
 from ..runtime.loop import AgentLoop
 from ..runtime.offload import join_offload
@@ -723,7 +724,7 @@ class ResidentSession:
 
         # Stage C: lazy, credential-independent runtime composition off-loop.
         try:
-            composed = await asyncio.to_thread(
+            composed, cancelled = await join_offload(
                 _compose_resident_runtime,
                 target,
                 backend_builder=backend_builder or build_network_backend,
@@ -749,6 +750,8 @@ class ResidentSession:
         resident._loop._relay_state_callback = resident._on_relay_state_change
         resident._loop._resident_inbox_wake = resident._execution.wake
         try:
+            if cancelled is not None:
+                raise cancelled
             await resident._publish_health_now()
             with resident._health_publisher.defer():
                 await resident._loop.activate()
@@ -781,6 +784,9 @@ class ResidentSession:
                 reason="project_inbox_error",
                 health=resident.health(),
             ) from exc
+        except asyncio.CancelledError:
+            await DeferredCancellation().finish(resident.close("interrupted", exit_code=EXIT_SIGINT))
+            raise
         except BaseException as exc:
             if isinstance(exc, (KeyboardInterrupt, SystemExit)):
                 await resident.close("interrupted", exit_code=EXIT_SIGINT)
