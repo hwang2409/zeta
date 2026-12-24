@@ -71,6 +71,7 @@ def _documented_slash_error_codes(document: str) -> set[str]:
 _EXPECTED_OWNERSHIP = {
     Resolve.OWNED: """
         mesh_authority_v1:mesh_attest mesh_authority_v1:mesh_activate_policy mesh_authority_v1:mesh_recover
+        mesh_status_v1:mesh_status_publish mesh_status_v1:mesh_status_recover mesh_status_v1:mesh_status_rotate
         notification_context_v1:notification_context_register
         new_session resume send steer delete_session send_images slash_list account_list
         account_logout account_refresh account_switch login_start login_cancel run_work_list
@@ -92,6 +93,7 @@ _EXPECTED_OWNERSHIP = {
         project_init_v1:project_init login_callback_submit_v1:login_complete
     """,
     Resolve.OBSERVER_VIEW: """
+        mesh_status_v1:mesh_status_get
         status content_read model_catalog session_settings delivery_status session_grants
         library_read_v1:skill_catalog library_read_v1:skill_read
         library_read_v1:agent_profile_catalog library_read_v1:agent_profile_read
@@ -111,6 +113,7 @@ _EXPECTED_OWNERSHIP = {
     """,
     Resolve.NONE: """
         mesh_authority_v1:mesh_inspect
+        mesh_status_v1:mesh_status_verified_list mesh_status_v1:mesh_status_verified_get
         list_sessions login_status login_providers ping list_projects
         project_show project_memory_log project_inbox state_sessions
         state_session state_agents state_background_tasks state_catalog
@@ -1940,15 +1943,22 @@ def test_idempotent_child_run_spawn_feature_requires_control_and_is_epoch_21_gat
     assert "idempotent_child_run_spawn_v1" in storage_upgrade_signal(upgrade_19)["unavailable_features"]
     upgrade_20 = storage_upgrade(20)
     assert upgrade_20 is not None
-    assert {"relay_assignment_senders_v1", "idempotent_child_run_spawn_v1", "mesh_authority_v1"} == set(
+    assert {"relay_assignment_senders_v1", "idempotent_child_run_spawn_v1", "mesh_authority_v1",
+            "mesh_status_v1"} == set(
         storage_upgrade_signal(upgrade_20)["unavailable_features"]
     )
     upgrade_21 = storage_upgrade(21)
     assert upgrade_21 is not None
-    assert storage_upgrade_signal(upgrade_21)["unavailable_features"] == ["mesh_authority_v1"]
+    assert storage_upgrade_signal(upgrade_21)["unavailable_features"] == ["mesh_authority_v1", "mesh_status_v1"]
     upgrade_23 = storage_upgrade(23)
     assert upgrade_23 is not None
-    assert upgrade_23.target_epoch == 25
-    assert upgrade_23.features == (StorageFeature.RELAY_INBOX_EFFECT,)
-    assert storage_upgrade_signal(upgrade_23)["unavailable_features"] == []
-    assert storage_upgrade(25) is None
+    assert upgrade_23.target_epoch == 26
+    assert set(upgrade_23.features) == {
+        StorageFeature.RELAY_INBOX_EFFECT, StorageFeature.MESH_STATUS, StorageFeature.MESH_STATUS_RECEIVERS,
+    }
+    assert storage_upgrade_signal(upgrade_23)["unavailable_features"] == ["mesh_status_v1"]
+    upgrade_25 = storage_upgrade(25)
+    assert upgrade_25 is not None
+    assert set(upgrade_25.features) == {StorageFeature.MESH_STATUS, StorageFeature.MESH_STATUS_RECEIVERS}
+    assert storage_upgrade_signal(upgrade_25)["unavailable_features"] == ["mesh_status_v1"]
+    assert storage_upgrade(26) is None

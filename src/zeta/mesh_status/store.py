@@ -17,6 +17,7 @@ from .bootstrap import FENCE, RECEIVERS, empty_receivers
 
 __all__ = ["FENCE", "RECEIVERS", "empty_receivers"]
 
+LOCAL = "mesh_status.v1.json"
 MAX_RECEIVERS = 2 << 20
 _LOCAL = threading.local()
 _FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC

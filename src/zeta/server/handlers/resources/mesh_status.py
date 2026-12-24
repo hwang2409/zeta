@@ -4,7 +4,13 @@ import asyncio
 
 from ....authority import wire as w
 from ....mesh_status import projection, store
-from ....mesh_status.receiver import MeshStatusReceiver, subscribe
+from ....mesh_status.receiver import (
+    EVENT_CHANGED,
+    EVENT_INVALIDATED,
+    EVENT_VERIFIED,
+    MeshStatusReceiver,
+    subscribe,
+)
 from ...resource_protocol import Access, ResourceMethod
 from .mesh import _work
 
@@ -70,12 +76,19 @@ async def watch(server):
     receiver = MeshStatusReceiver(server.home, server.manager.observed_storage_epoch)
     loop = asyncio.get_running_loop()
 
-    def publish(event, data):
+    def publish(event: EventDescriptor, data):
         for client in server.connections.clients():
-            server.connections.publish_connection(client, EventDescriptor(event), None, data=data)
+            server.connections.publish_connection(client, event, None, data=data)
+
+    receiver_events = {
+        EVENT_CHANGED: EventDescriptor.MESH_STATUS_CHANGED,
+
+        EVENT_VERIFIED: EventDescriptor.MESH_STATUS_VERIFIED,
+        EVENT_INVALIDATED: EventDescriptor.MESH_STATUS_INVALIDATED,
+    }
 
     def receive(event, data):
-        loop.call_soon_threadsafe(publish, event, data)
+        loop.call_soon_threadsafe(publish, receiver_events[event], data)
 
     unsubscribe = subscribe(server.home, receive)
 
