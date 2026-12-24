@@ -348,6 +348,7 @@ class AgentNotificationMixin:
         inbox_delivery: set[str] | None = None,
         occurrence_turn_id: str | None = None,
         retry_batch=None,
+        own_notifications: bool = True,
     ) -> AsyncIterator[StreamEvent]:
         self._notification_turn_scheduled = False
         self._turn_active = True
@@ -367,7 +368,7 @@ class AgentNotificationMixin:
                 raise
         if mesh is not None:
             mesh.changed()
-        self._mesh_occurrence_id = occurrence_turn_id if mesh is not None else None
+        self._mesh_occurrence_id = occurrence_turn_id if mesh is not None and own_notifications else None
         self._mesh_retry_batch = retry_batch
         turn_id = occurrence_turn_id
         telemetry = self.telemetry
@@ -450,7 +451,7 @@ class AgentNotificationMixin:
                             turn_span = None
                         elif event.type is StreamEventType.ERROR:
                             failure = event.error
-                            if mesh is not None and notification_turn and failure is not None:
+                            if mesh is not None and notification_turn and own_notifications and failure is not None:
                                 from ..submission.notification_retry import (
                                     NotificationFailure,
                                     retryable_notification_failure,
@@ -622,13 +623,14 @@ class AgentNotificationMixin:
         inbox_delivery: set[str] | None = None,
         occurrence_turn_id: str | None = None,
         retry_batch=None,
+        own_notifications: bool = True,
     ) -> AsyncIterator[StreamEvent]:
         if (
             not self._notification_turn_scheduled
             and not self.schedule_notification_turn()
         ):
             raise RuntimeError("no pending agent notifications")
-        if retry_batch is None and getattr(self, "mesh_status_owner", None) is not None:
+        if own_notifications and retry_batch is None and getattr(self, "mesh_status_owner", None) is not None:
             retry_batch = self.store.delivery_fold.wake_retry_batch()
         self._abort_admitted = False
         return self._run_turn(
@@ -639,6 +641,7 @@ class AgentNotificationMixin:
             notification_turn=True,
             inbox_delivery=inbox_delivery,
             occurrence_turn_id=occurrence_turn_id, retry_batch=retry_batch,
+            own_notifications=own_notifications,
             host_environment=host_environment,
             host_instruction=host_instruction,
             task_deadline=task_deadline,

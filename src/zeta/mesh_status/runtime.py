@@ -122,6 +122,10 @@ class StatusOwner:
                 _configured, self.home, self.epoch, self.loop.store.directory_fd)
             self.task = asyncio.create_task(self._run())
 
+    @property
+    def signing_configured(self):
+        return self.producer is not None and self.producer.signer is not None
+
     def changed(self, terminal=None):
         if terminal is not None:
             self._last_result = {"state": terminal, "public_text": {"code": "turn_" + terminal, "args": {}}}

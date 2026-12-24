@@ -551,10 +551,15 @@ async def test_account_switch_to_persisted_held_account_keeps_gate(
 @pytest.mark.platform
 @pytest.mark.asyncio
 async def test_failed_serve_notification_restarts_with_original_occurrence(tmp_path, monkeypatch):
+    from zeta.mesh_status.runtime import StatusOwner
+
     held, server, client = await start(tmp_path, monkeypatch, extra=("mesh_status_v1",))
     try:
-        session_id, store = await new_session_with_notification(server, client, 2)
-        await gated_wake(client, session_id)
+        with monkeypatch.context() as setup:
+            # test-contract: seam simulate provisioned signing for the first attempt only.
+            setup.setattr(StatusOwner, "signing_configured", property(lambda _: True))
+            session_id, store = await new_session_with_notification(server, client, 2)
+            await gated_wake(client, session_id)
         [owner] = store.delivery_fold.wake_notifications.values()
         assert owner["origin_turn_id"] == store.last_turn_end().data["turn_id"]
         assert owner["retry_state"] == "waiting"

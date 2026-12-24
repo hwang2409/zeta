@@ -444,9 +444,15 @@ class DeliveryFold:
             records = identity["wake_retry"]
             validate_notifications(records)
             state_only = retry_state_only(message.metadata)
-            if state_only and (message.role != MessageRole.SYSTEM or message.content or message.tool_result is not None
-                               or set(message.metadata) != {"zeta.step_delivery"} or not records):
-                raise ConversationIntegrityError("invalid wake retry record")
+            if state_only:
+                from ...storage_format import StorageFormatError, reject_unknown_keys
+
+                try:
+                    reject_unknown_keys(message.metadata, "wake_retry_message_metadata")
+                except StorageFormatError as exc:
+                    raise ConversationIntegrityError("invalid wake retry record") from exc
+                if message.role != MessageRole.SYSTEM or message.content or message.tool_result is not None or not records:
+                    raise ConversationIntegrityError("invalid wake retry record")
             ids = set(staged_notification_ids(message.metadata))
             for record in records:
                 key = record["notification_id"]

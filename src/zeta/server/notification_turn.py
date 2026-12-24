@@ -27,11 +27,12 @@ async def run_notification_turn(
         return
     outcome = TurnOutcome.FAILED
     started = False
-    mesh = getattr(loop, "mesh_status_owner", None) is not None
+    mesh = getattr(loop, "mesh_status_owner", None)
     agent_end: StreamEvent | None = None
     terminal_events: list[StreamEvent] = []
     notification_retry = False
     retry_batch = None
+    owns_notifications = False
 
     async def publish(
         event: StreamEvent,
@@ -75,9 +76,13 @@ async def run_notification_turn(
                 from ..mesh_status.occurrence import TurnBinding
 
                 retry_batch = loop.store.delivery_fold.wake_retry_batch()
+                # Format support alone does not change ordinary serve delivery.
+                # A persisted claim retains its owner even if signing is unavailable.
+                owns_notifications = retry_batch is not None or mesh.signing_configured
                 await loop.store.begin_wake_occurrence(TurnBinding(turn_id, None))
             async with aclosing(loop.run_notification_turn(
                 occurrence_turn_id=turn_id if mesh else None, retry_batch=retry_batch,
+                own_notifications=owns_notifications,
                 inbox_delivery=inbox_delivery,
                 host_environment=None
                 if host_commands is None
@@ -89,7 +94,7 @@ async def run_notification_turn(
                 async for event in events:
                     if event.type is StreamEventType.ERROR:
                         success = False
-                        if mesh and event.error is not None:
+                        if owns_notifications and event.error is not None:
                             from ..submission.notification_retry import (
                                 NotificationFailure,
                                 retryable_notification_failure,
@@ -133,7 +138,7 @@ async def run_notification_turn(
                     session_id, state, turn_id, outcome,
                     agent_end=agent_end, notification_retry=notification_retry, retry_batch=retry_batch,
                 )
-    if mesh and notification_retry:
+    if notification_retry:
         self._schedule_background_wake(session_id)
     for event in terminal_events:
         await self._event(event, session_id=session_id, turn_id=turn_id)

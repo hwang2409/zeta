@@ -96,7 +96,7 @@ def notification_transition(previous, record):
 
 def retry_state_only(metadata):
     identity = metadata.get("zeta.step_delivery")
-    return type(identity) is dict and set(identity) == {"wake_retry"}
+    return type(identity) is dict and len(identity) == 1 and "wake_retry" in identity
 
 
 def settlement(turn_id, kind, identity, outcome):

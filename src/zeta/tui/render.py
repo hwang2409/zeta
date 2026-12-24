@@ -618,6 +618,9 @@ EVENT_ROWS: dict[StreamEventType, EventRow | Callable[[StreamEvent, bool], Event
     StreamEventType.ACCOUNT_STATE_UNKNOWN: EventRow.NOTICE,
     StreamEventType.SESSION_SETTINGS_CHANGED: EventRow.NOTICE,
     StreamEventType.CHILD_MESSAGE_DELIVERED: EventRow.NOTICE,
+    StreamEventType.MESH_STATUS_CHANGED: EventRow.NOTICE,
+    StreamEventType.MESH_STATUS_VERIFIED: EventRow.NOTICE,
+    StreamEventType.MESH_STATUS_INVALIDATED: EventRow.NOTICE,
 }
 
 
