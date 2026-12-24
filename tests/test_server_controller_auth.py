@@ -27,7 +27,7 @@ from zeta.server.handlers.resources import mesh as authority_resource
 from zeta.storage_format import StorageFormatError, advance
 
 pytestmark = pytest.mark.platform
-pytest_plugins = ("tests.support.socket_fixtures",)
+pytest_plugins = ("tests.support.socket_fixtures", "tests.test_mesh_root_effects")
 FEATURES = ["serve_controller_auth_v1", "mesh_authority_v1", "serve_observers"]
 BEGIN = "serve_controller_auth_begin"
 COMPLETE = "serve_controller_auth_complete"
@@ -45,8 +45,8 @@ def _signature(key, challenge, features):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("transport", ["unix", "tcp", "websocket"])
-async def test_controller_requires_bound_proof_and_live_policy(root_fixture, tmp_path, monkeypatch, transport):
-    trust, root_key, root, domain = root_fixture
+async def test_controller_requires_bound_proof_and_live_policy(mesh, tmp_path, monkeypatch, transport):
+    trust, root_key, root, domain = mesh
     home = trust.home
     key = Ed25519PrivateKey.generate()
     public = tmp_path / "door.pub"
