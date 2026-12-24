@@ -21,24 +21,22 @@ def render_control(home, session_id, *, parent_view=False):
             transaction = store.Transaction(directory.fd, epoch)
             state = transaction.read()
             owner = ControlOwner(transaction)
+            accepted = {} if state is None else {
+                row["receipt_id"]: row for row in state["replay"]
+                if row["state"] == "accepted" and row["effect"]["kind"] == "control"
+            }
             try:
                 with owner.locked() as (_, rows):
+                    if (state is not None and state.relay_join_errors) or rows.keys() != accepted.keys():
+                        return f"{label}: state_unavailable"
+                    if any(not owner._matches(entry, accepted[rid]) for rid, entry in rows.items()):
+                        return f"{label}: state_unavailable"
                     relevant = [r for r in rows.values() if r["target"]["session_id"] == session_id]
                     if not relevant:
                         return f"{label}: none"
-                    if state is None or state.relay_join_errors:
-                        return f"{label}: state_unavailable"
-                    for entry in relevant:
-                        row = state.index.relay.get(entry["join"]["carrier_id"])
-                        if (row is None or row["state"] != "accepted" or row["effect"]["kind"] != "control"
-                                or not owner._matches(entry, row)):
-                            return f"{label}: state_unavailable"
                     latest = sorted(relevant, key=lambda r: (r["accepted_at"], r["join"]["carrier_id"]), reverse=True)[:8]
             except FileNotFoundError:
-                inconsistent = transaction.read_json(FILE, MAX_BYTES) is not None or (
-                    state is not None and any(r.get("effect", {}).get("kind") == "control"
-                                              for r in state["replay"] if r["state"] == "accepted")
-                )
+                inconsistent = bool(accepted) or transaction.read_json(FILE, MAX_BYTES) is not None
                 return f"{label}: state_unavailable" if inconsistent else f"{label}: none"
             now = AuthorityPolicy(home)._now()
             lines = [label + ":"]
