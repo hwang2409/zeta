@@ -245,12 +245,11 @@ def _verify_relay_trust_locked(
     ids: Sequence[str],
     relay_senders_enabled: bool,
 ) -> tuple[str, ...]:
-    """Recheck the target and legacy sender policy at the resident start barrier."""
+    """Recheck the target and delegated provenance at the resident start barrier."""
     if not relay_senders_enabled:
         return tuple(ids)
     if metadata.project_id != project_id or metadata.parent_session_id is not None:
         return tuple(ids)
-    allowed_senders = metadata.relay_assignment_senders
     revoked: list[str] = []
     for aid in ids:
         record = states_by_id[aid].record
@@ -262,7 +261,7 @@ def _verify_relay_trust_locked(
             and record.get("to_project") == project_id
             and record.get("to_session") == session_id
             and type(sender_address) is str
-            and (record.get("mesh_authority") == "agent_delegated" or sender_address in allowed_senders)
+            and record.get("mesh_authority") == "agent_delegated"
         )
         if not trusted:
             revoked.append(aid)
@@ -379,6 +378,19 @@ def _inspect_inbox_record_sync(
     *,
     recover_stale: bool = False,
 ) -> _InboxRecordState | None:
+    return _inspect_inbox_records_sync(inbox, project_id, (assignment_id,), recover_stale=recover_stale)[
+        assignment_id
+    ]
+
+
+def _inspect_inbox_records_sync(
+    inbox: ProjectInbox,
+    project_id: str,
+    assignment_ids: Sequence[str],
+    *,
+    recover_stale: bool = False,
+) -> dict[str, _InboxRecordState | None]:
+    """Inspect many records under one inbox lock and one launcher authority snapshot."""
     if recover_stale:
         target = inbox._resolve_project(project_id)
         inbox._ensure_directories(target.project_id)
@@ -387,16 +399,18 @@ def _inspect_inbox_record_sync(
             inbox._recover_stale(
                 *dirs[:3], bodies_fd=dirs[3], inbox_fd=dirs[5], invalid=invalid, proof=proof, dirs=dirs
             )
-    found = inbox.message(project_id, assignment_id, project_authority=True)
-    if found is None:
-        return None
-    status, decorated = found
-    trusted = _resident_provenance(decorated) and is_trusted(decorated)
-    return _InboxRecordState(
-        status=status,  # type: ignore[arg-type]
-        record=decorated,
-        trusted=trusted,
-    )
+    states: dict[str, _InboxRecordState | None] = {}
+    for assignment_id, found in inbox.messages(project_id, assignment_ids, project_authority=True).items():
+        if found is None:
+            states[assignment_id] = None
+            continue
+        status, decorated = found
+        states[assignment_id] = _InboxRecordState(
+            status=status,  # type: ignore[arg-type]
+            record=decorated,
+            trusted=_resident_provenance(decorated) and is_trusted(decorated),
+        )
+    return states
 
 
 class ResidentExecutionOwner:
@@ -500,13 +514,14 @@ class ResidentExecutionOwner:
     ) -> list[tuple[ResidentReconciliation, _InboxRecordState | None]]:
         inbox = self._inbox()
         inspected: list[tuple[int, str, ResidentReconciliation, _InboxRecordState | None]] = []
+        states = await asyncio.to_thread(
+            _inspect_inbox_records_sync,
+            inbox,
+            self._session.project_id,
+            [rec.assignment_id for rec in records],
+        )
         for rec in records:
-            state = await asyncio.to_thread(
-                _inspect_inbox_record_sync,
-                inbox,
-                self._session.project_id,
-                rec.assignment_id,
-            )
+            state = states[rec.assignment_id]
             order_ns = self._reconciliation_order_ns(rec, state)
             inspected.append((order_ns, rec.assignment_id, rec, state))
         inspected.sort(key=lambda item: (item[0], item[1]))
@@ -1009,10 +1024,9 @@ class ResidentExecutionOwner:
         blocked: set[str] = set()
         revoked: set[str] = set()
 
+        inspected = await asyncio.to_thread(_inspect_inbox_records_sync, inbox, self._session.project_id, pending_ids)
         for mid in pending_ids:
-            state = await asyncio.to_thread(
-                _inspect_inbox_record_sync, inbox, self._session.project_id, mid
-            )
+            state = inspected[mid]
             if mid not in reserved_ids:
                 done_by_us = (
                     mid in completed_ids
@@ -1250,10 +1264,10 @@ class ResidentExecutionOwner:
                 return
             work: dict[str, ReplyIntent | RelayEnvelope] = {}
             finished: list[str] = []
-            for aid in turn_ids[offset : offset + _TERMINAL_BATCH_SIZE]:
-                state = await asyncio.to_thread(
-                    _inspect_inbox_record_sync, inbox, self._session.project_id, aid
-                )
+            batch = turn_ids[offset : offset + _TERMINAL_BATCH_SIZE]
+            states = await asyncio.to_thread(_inspect_inbox_records_sync, inbox, self._session.project_id, batch)
+            for aid in batch:
+                state = states[aid]
                 if state is not None and state.launcher_work:
                     if await self._complete_launcher_work(aid, fallback_reason):
                         finished.append(aid)

@@ -359,6 +359,84 @@ def test_cli_does_not_read_stdin_or_write_stdout(
     assert not home.exists()
 
 
+@pytest.mark.platform
+@pytest.mark.asyncio
+async def test_manual_resident_with_empty_senders_and_authority_admits_signed_work_only(tmp_path, monkeypatch):
+    from dataclasses import asdict
+
+    from tests.test_authority_policy import NOW, make_trust
+    from tests.test_authority_session import PARAMS, PAYLOAD, bootstrap_signed
+    from zeta.authority import AdmissionFacts, AuthorityPolicy, AuthorityTarget, wire
+    from zeta.authority.session import SessionPreparation
+    from zeta.core.session_operation import InitialSessionSettings
+    from zeta.core.session_operation.transaction import PreparedInitialSession
+    from zeta.core.session_tree_budget.ledger import BudgetLimits
+    from zeta.relay.authority import receive
+    from zeta.resident import runtime
+    from zeta.resident._execution import _scan_new_trusted_assignments_sync
+
+    # A signed front door creates the session; the operator then starts it by hand
+    # with no standing senders. The no-authority refusal is case 67 below.
+    home, repo = tmp_path / "home", tmp_path / "repo"
+    repo.mkdir()
+    trust = await asyncio.to_thread(make_trust, home, epoch=WRITER_EPOCH)
+    registry = await asyncio.to_thread(ProjectRegistry, home / "projects")
+    pid = (await asyncio.to_thread(registry.create_project, "demo", "local", repo)).project_id
+    registry._storage_lease.close()
+    await asyncio.to_thread(bootstrap_signed, trust, device="node-a", project=pid)
+    # test-contract: seam hold authority time fixed for throwaway signed objects
+    monkeypatch.setattr(AuthorityPolicy, "_now", lambda _: NOW)
+    manager = await asyncio.to_thread(SessionManager, home, owner_surface="headless")
+    try:
+        trust.policy = AuthorityPolicy(home, sessions=manager, clock=trust.clock)
+        settings = InitialSessionSettings("claude", "claude-sonnet-4-6", str(repo), "ask",
+                                          BudgetLimits.from_mapping(PARAMS["session_tree_budget"]),
+                                          BudgetWindowPolicy((80,)))
+        creation = trust.envelope("session.create", PAYLOAD, operation="resident-target", one_shot=False,
+                                  target=asdict(AuthorityTarget("node-a", pid)),
+                                  certificate_id=trust.session_certificate)
+        facts = AdmissionFacts(session=SessionPreparation(lambda _: PreparedInitialSession(settings, project_id=pid)))
+        admitted = await asyncio.to_thread(trust.policy.admit, creation, PAYLOAD, AuthorityTarget("node-a", pid), facts)
+        sid = admitted.effect["id"]
+        address = f"node-a/{pid}/resident"
+        opened = await asyncio.to_thread(manager.open, sid)
+        try:
+            await asyncio.to_thread(manager.set_relay_address, opened.metadata, address)
+        finally:
+            await asyncio.to_thread(opened.store.close)
+    finally:
+        await asyncio.to_thread(runtime._release_manager_leases, manager)
+    target = await asyncio.to_thread(runtime._validate_resident_target, home, sid, pid)
+    try:
+        inbox = ProjectInbox(target.manager.project_registry, sessions_root=home / "sessions")
+        sender = f"ctrl/{pid}/front"
+        signed_id, unsigned_id = "1" * 32, "2" * 32
+
+        def row(mid):
+            return {"from": sender, "from_session_id": "c" * 32, "to": address, "to_session_id": sid,
+                    "kind": "change_request", "title": "relay work", "body": "throwaway message",
+                    "in_reply_to": None, "id": mid, "created_at": wire.ts(NOW),
+                    "expires_at": wire.ts(NOW + timedelta(days=1))}
+
+        signed_row = row(signed_id)
+        payload = wire.canonical({"version": 1, "relay_message_id": signed_id,
+                                  **{k: signed_row[k] for k in ("from", "from_session_id", "to", "to_session_id",
+                                                                "kind", "title", "body", "in_reply_to")}})
+        envelope = trust.envelope("work.request", payload, operation="relay:" + signed_id,
+                                  target=asdict(AuthorityTarget("node-a", pid, sid)), one_shot=False,
+                                  certificate_id=trust.session_certificate)
+        for item, carrier in ((signed_row, wire.canonical(envelope).decode()), (row(unsigned_id), None)):
+            await asyncio.to_thread(receive, inbox, item, carrier, address=address, device="node-a",
+                                    project=pid, session=sid, expired=False)
+        candidates = await asyncio.to_thread(_scan_new_trusted_assignments_sync, inbox, pid, sid)
+        assert [candidate.message_id for candidate in candidates] == [signed_id]
+        listed = {item["id"]: item["authority"] for item in (await asyncio.to_thread(inbox.list, pid))["new"]}
+        assert listed == {signed_id: "trusted_assignment", unsigned_id: "information"}
+    finally:
+        await asyncio.to_thread(target.opened.store.close)
+        await asyncio.to_thread(runtime._release_manager_leases, target.manager)
+
+
 @pytest.mark.asyncio
 async def test_validation_exit_codes_session_project_relay_policy_epoch(tmp_path: Path) -> None:
     # 65: malformed session id (prefix, child, traversal) & missing home

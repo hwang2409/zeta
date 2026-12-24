@@ -884,22 +884,30 @@ class ProjectInbox:
         self, project: str, message_id: str, *, resolve_body: bool = True, project_authority: bool = False
     ) -> tuple[str, dict[str, Any]] | None:
         """Find one message of a project id in new, claimed, or done; None once it is gone."""
-        name = f"{_id(message_id)}.json"
+        return self.messages(project, (message_id,), resolve_body, project_authority)[message_id]
+
+    def messages(self, project: str, message_ids: Iterable[str], resolve_body: bool = True,
+                 project_authority: bool = False) -> dict[str, tuple[str, dict[str, Any]] | None]:
+        """Find messages of one project under one lock and one authority snapshot."""
+        names = {message_id: f"{_id(message_id)}.json" for message_id in message_ids}
+        found: dict[str, tuple[str, dict[str, Any]] | None] = dict.fromkeys(names)
         receipts = self._receipts() if project_authority else {}
         with _storage_errors():
             try:
                 with self._action_rows(project, exclusive=False) as (dirs, proof):
-                    for stage, status in zip(dirs[:3], ("new", "claimed", "done"), strict=True):
-                        try:
-                            record = self._read_record(stage, name, dirs[3], resolve_body=resolve_body)
-                        except FileNotFoundError:
-                            continue
-                        if project_authority:
-                            record = self._project_record(dirs, proof, record, receipts)
-                        return status, record
+                    for message_id, name in names.items():
+                        for stage, status in zip(dirs[:3], ("new", "claimed", "done"), strict=True):
+                            try:
+                                record = self._read_record(stage, name, dirs[3], resolve_body=resolve_body)
+                            except FileNotFoundError:
+                                continue
+                            if project_authority:
+                                record = self._project_record(dirs, proof, record, receipts)
+                            found[message_id] = status, record
+                            break
             except _InboxNotFound:
                 pass
-        return None
+        return found
 
     def _read_tracked_message(
         self,

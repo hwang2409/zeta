@@ -649,6 +649,27 @@ async def test_accepted_controls_recover_without_a_saved_address(harness):
 
 
 @pytest.mark.asyncio
+async def test_control_recovery_survives_an_unexpected_failure(harness):
+    h = harness
+    failed, retried = asyncio.Event(), asyncio.Event()
+
+    async def recover_control():
+        if not failed.is_set():
+            failed.set()
+            raise RuntimeError("injected recovery failure")
+        retried.set()
+
+    await h.bridge.aclose()
+    h.bridge = h.make_bridge(h.home, recover_control=recover_control)
+    h.bridge.start_control_recovery()
+    [task] = h.tasks
+    await await_or_fail(failed.wait(), what="first control recovery pass")
+    h.bridge._control_wake.set()
+    await await_or_fail(retried.wait(), what="retry control recovery after a failed pass")
+    assert not task.done()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("action", ["join", "leave"])
 async def test_cancelled_relay_action_drains_intent_save(harness, action):
     h = harness

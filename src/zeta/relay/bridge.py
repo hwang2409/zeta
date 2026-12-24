@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections.abc import Awaitable, Callable, Coroutine
 from contextlib import aclosing, suppress
 from dataclasses import dataclass, replace
@@ -24,6 +25,8 @@ from .client import (
     RelayTransportError,
 )
 from .credential import CredentialError, load_credential
+
+_LOG = logging.getLogger(__name__)
 
 _RELAY_ERRORS = (RelayError, RelayProtocolError, RelayTransportError)
 _RECONNECT_ERRORS = (*_RELAY_ERRORS, InboxError)
@@ -469,7 +472,10 @@ class RelayBridge:
         assert self._recover_control is not None
         while True:
             self._control_wake.clear()
-            await self._recover_control()
+            try:
+                await self._recover_control()
+            except Exception:  # noqa: BLE001 - one failed pass must not end recovery for the session
+                _LOG.exception("mesh control recovery failed; retrying on the next wake")
             try:
                 async with asyncio.timeout(5):
                     await self._control_wake.wait()
