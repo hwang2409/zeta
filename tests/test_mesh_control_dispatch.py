@@ -642,7 +642,8 @@ def _assert_resident_handoff(tmp_path, trust, manager, command, node, inbox, rel
                 pytest.fail("launcher-created resident exited before opening its lease")
             try:
                 health = read_resident_health(trust.home, session)
-                if health.process["state"] in {"ready", "degraded"}:
+                if (health.process["state"] in {"ready", "degraded"}
+                        and reservation.snapshot()["lifecycle"]["state"] == State.PROCESS_READY):
                     break
             except ResidentHealthNotFoundError:
                 pass

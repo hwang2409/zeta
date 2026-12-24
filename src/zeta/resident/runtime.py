@@ -778,6 +778,11 @@ class ResidentSession:
                 resident._starting = False
                 resident._process_state = resident._compute_live_process_state()
                 await resident._publish_health_now()
+                if _launcher_handoff is not None:
+                    await DeferredCancellation().finish(asyncio.to_thread(
+                        _launcher_handoff.mark_resident_ready, resolved_home, session_id, project_id,
+                        target.opened.store.execution_lease,
+                    ))
         except BudgetError as exc:
             await resident.close(
                 "budget_unreadable",

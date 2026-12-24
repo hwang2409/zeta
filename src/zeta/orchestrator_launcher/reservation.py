@@ -205,11 +205,11 @@ class SpawnReservation:
         wire.require(proof.generation == ticket.generation == life.generation, "effect_conflict")
         self._transition(life.revision, lambda prior: replace(prior, revision=prior.revision + 1), process=proof)
 
-    def prove_adoption(self, *, session_id, project_id, surface, generation, epoch):
+    def prove_adoption(self, *, session_id, project_id, surface, generation, epoch, ready=False):
         """Join the transferred lease to this process and its accepted spawn."""
-        with storage._existing_home(self.home, write=False) as transaction, storage.locked(
-            self.home, self.device, expected_home_fd=transaction.fd,
-        ) as (_, active, retired):
+        with storage._existing_home(self.home, write=ready) as transaction, storage.locked(
+            self.home, self.device, expected_home_fd=transaction.fd, create=ready,
+        ) as (publish, active, retired):
             row = active["records"].get(self.operation_digest)
             wire.require(row is not None and not any(
                 item.get("launcher_operation_digest") == self.operation_digest
@@ -229,6 +229,12 @@ class SpawnReservation:
             with owner.locked() as (_, controls):
                 control = self._control(transaction, owner, controls, row)
                 wire.require(control["custody"] != "expired", "expired")
+                if ready:
+                    life = life.advance(life.revision, State.PROCESS_READY)
+                    if life.publication in (Publication.NONE, Publication.COMMITTED):
+                        life = life.advance(life.revision, State.READY)
+                    row["lifecycle"] = asdict(life)
+                    self._save(publish, active, row)
 
     def begin_publication(self, transaction, revision, *, now):
         """Reserve delivery before returning screened bytes to the inbox owner."""

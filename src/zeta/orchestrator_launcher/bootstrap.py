@@ -127,6 +127,13 @@ class ReservedHandoff:
     generation: int
     parent_pid: int
 
+    def mark_resident_ready(self, home, session_id, project_id, lease: SessionExecutionLease):
+        lease.assert_owned()
+        SpawnReservation(home, self.device, self.operation_digest).prove_adoption(
+            session_id=session_id, project_id=project_id, surface="headless",
+            generation=self.generation, epoch=lease.epoch, ready=True,
+        )
+
     def receive(self, home, session_id, project_id, surface: OwnerSurface):
         reservation = SpawnReservation(home, self.device, self.operation_digest)
 
