@@ -12,11 +12,11 @@ from ..authority import wire
 from ..authority.store import Transaction, _qualify, read_mesh_json
 from ..core.session_files import atomic_publish_file
 from ..storage_format import (
-    WRITER_EPOCH,
     StorageFeature,
     _read_manifest,
     feature_enabled,
     open_writer,
+    writer_epoch,
 )
 
 ACTIVE = "orchestrator_launches.v1.json"
@@ -51,7 +51,7 @@ def _existing_home(home, *, write):
         raise FileNotFoundError(path)
     with directory:
         epoch = _read_manifest(path, directory.fd)
-        wire.require(epoch <= WRITER_EPOCH and feature_enabled(epoch, StorageFeature.ORCHESTRATOR_LAUNCHER),
+        wire.require(epoch <= writer_epoch() and feature_enabled(epoch, StorageFeature.ORCHESTRATOR_LAUNCHER),
                      "feature_disabled")
         if not write:
             yield Transaction(directory.fd, epoch)
