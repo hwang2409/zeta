@@ -274,9 +274,7 @@ def test_closed_signed_shapes_refuse_before_authority_mutates(tmp_path):
 
 @pytest.mark.platform
 def test_policy_decision_precedence_and_force_push_binding(tmp_path):
-    from tests.test_authority_session import mesh_admit
-    from zeta.core.session import SessionManager
-    from zeta.core.session_tree_budget import SessionTreeBudget
+    from tests.test_authority_session import provision_budget
 
     trust = make_trust(tmp_path)
     scope = {'projects': ['example'], 'machines': ['receiver']}
@@ -290,16 +288,7 @@ def test_policy_decision_precedence_and_force_push_binding(tmp_path):
     cid = trust.install(trust.certificate(capability_ceiling=[
         'feature.first_port', 'repo.force_push', 'repo.merge', 'session.create', 'work.request',
     ]))
-    manager = SessionManager(tmp_path)
-    try:
-        trust.policy = AuthorityPolicy(tmp_path, sessions=manager, clock=trust.clock)
-        receipt = mesh_admit(trust, operation='budget-root')
-        assert receipt.result == 'permit'
-    finally:
-        manager._storage_lease.close()
-        trust.policy = AuthorityPolicy(tmp_path, clock=trust.clock)
-    budget_id = receipt.effect['id']
-    budget = SessionTreeBudget(tmp_path, budget_id, 'a' * 32)
+    budget = provision_budget(tmp_path / "budget-home")
     facts = AdmissionFacts(merge_facts=wire.MERGE_FACTS, source_project='other', budget=budget)
     merge = b'{"force":false}'
     binding = ('refs/heads/branch', 'a' * 40, 'b' * 40)

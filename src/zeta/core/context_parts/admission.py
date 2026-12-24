@@ -26,7 +26,8 @@ from ...telemetry.facts import (
 )
 from ...telemetry.final_body import current_logical_call, logical_call_scope
 from ...telemetry.owner import SessionOwner
-from ..session_tree_budget import BudgetPurpose, BudgetSource, SessionTreeBudget
+from ..session_tree_budget import SessionTreeBudget
+from ..session_tree_budget.ledger import BudgetPurpose, BudgetSource
 
 if TYPE_CHECKING:
     from ...telemetry import SpanHandle

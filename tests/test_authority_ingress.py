@@ -9,7 +9,7 @@ import pytest
 from tests.support.retention_owner import _age_tree, _run_sweep
 from tests.test_attention_reply_close import _env
 from tests.test_authority_policy import make_trust, sign
-from tests.test_authority_session import mesh_admit
+from tests.test_authority_session import provision_budget
 from zeta.attention_records import AttentionStore
 from zeta.attention_replies import AttentionReplies, ReplyConflict
 from zeta.authority import (
@@ -21,7 +21,6 @@ from zeta.authority import (
     wire,
 )
 from zeta.core.abort import AbortGenerationRegistry
-from zeta.core.session_tree_budget import SessionTreeBudget
 from zeta.project_inbox import InboxConflictError
 from zeta.project_inbox_replies import poll_snapshot
 from zeta.project_registry import ProjectRegistry
@@ -51,8 +50,7 @@ def mesh(tmp_path, request):
                                            target_ceiling={"device_ids": ["receiver"], "project_ids": [project]}))
     with _env(tmp_path, project=project) as env:
         trust.policy = AuthorityPolicy(env.home, sessions=env.manager, clock=trust.clock)
-        budget = mesh_admit(trust, operation="test-budget").effect["id"]
-        yield env, trust, cert, SessionTreeBudget(env.home, budget, "a" * 32)
+        yield env, trust, cert, provision_budget(tmp_path / "budget-home")
 
 
 def request(trust, cap, target, payload, *, operation, facts=None, cert=None, operator=False):

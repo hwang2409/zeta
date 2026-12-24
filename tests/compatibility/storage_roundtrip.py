@@ -310,9 +310,14 @@ def main() -> int:
         if migration is None:
             advance(args.home, expected_epoch=args.advance_from)
         else:
+            from zeta.storage_format import ROOT_AUTHORIZATION_EPOCH
+
             _prepare_root_migration(args.home, migration)
-            advance(args.home, expected_epoch=args.advance_from, root_migration=migration)
+            advance(args.home, expected_epoch=args.advance_from, target_epoch=ROOT_AUTHORIZATION_EPOCH,
+                    root_migration=migration)
             migration.unlink()
+            if WRITER_EPOCH > ROOT_AUTHORIZATION_EPOCH:
+                advance(args.home, expected_epoch=ROOT_AUTHORIZATION_EPOCH)
     skip = set(args.skip)
 
     def run(family: str, operation: Callable[[Path, str], object]) -> object:

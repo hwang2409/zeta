@@ -7,7 +7,8 @@ import os
 import re
 import stat
 
-from ..core.session_tree_budget import _MAX_BYTES, _SIDECAR
+from ..core.session_tree_budget import _SIDECAR
+from ..core.session_tree_budget.ledger import _MAX_BYTES
 from ..storage_format import FEATURE_EPOCHS, StorageFeature
 
 _MESH_EPOCH = FEATURE_EPOCHS[StorageFeature.MESH_AUTHORITY]

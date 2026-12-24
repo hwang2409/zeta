@@ -14,7 +14,7 @@ from ..core.abort import AbortSignal
 from ..core.approval import ApprovalDecision, ApprovalRequest
 from ..core.commands.custom_commands import CustomCommand, InlineShellResult
 from ..core.commands.slash_errors import UnknownSlashCommand
-from ..core.slash import SlashPromptError
+from ..mcp.prompt_commands import SlashPromptError
 from ..model_input import ModelInputEnvelope
 from ..protocol.types import (
     MESSAGE_ORIGIN_METADATA,

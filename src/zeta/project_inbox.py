@@ -1220,13 +1220,14 @@ class ProjectInbox:
         record: dict[str, Any],
         *,
         delete: Iterable[str] = (),
+        sync_directory: bool = True,
     ) -> None:
         self.registry._writer_lease().publish_json(
             directory_fd,
             name,
             mapping_mutations(record, delete=delete),
             lambda fd, filename, data: atomic_publish_file(
-                fd, filename, data, sync_directory=True
+                fd, filename, data, sync_directory=sync_directory
             ),
         )
 
@@ -1401,7 +1402,9 @@ class ProjectInbox:
             os.rename(name, name, src_dir_fd=claimed_fd, dst_dir_fd=new_fd)
             os.fsync(new_fd)
 
-    def _prune_done(self, done_fd: int, bodies_fd: int) -> None:
+    def _prune_done(
+        self, done_fd: int, bodies_fd: int, *, keep: set[str] | None = None,
+    ) -> None:
         invalid: list[dict[str, str]] = []
         valid_names = []
         reserved = self._receipts(strict=True)
@@ -1418,7 +1421,8 @@ class ProjectInbox:
         names = sorted(
             valid_names,
             key=lambda name: (
-                os.stat(name, dir_fd=done_fd, follow_symlinks=False).st_mtime_ns
+                keep is not None and name in keep,
+                os.stat(name, dir_fd=done_fd, follow_symlinks=False).st_mtime_ns,
             ),
             reverse=True,
         )

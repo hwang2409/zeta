@@ -15,7 +15,7 @@ from ..authority.policy import Admission, AuthorityTarget
 from ..config.tool_policy import ToolPolicy
 from ..core.session_files import SessionError, child_directory
 from ..core.session_operation.transaction import PreparedInitialSession
-from ..core.session_tree_budget import BudgetError, BudgetLimits
+from ..core.session_tree_budget.ledger import BudgetError, BudgetLimits
 from ..models.catalog import PROVIDERS
 from ..project_schema import validate_project_id
 from .request import (

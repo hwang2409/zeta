@@ -25,11 +25,11 @@ from ..core.session_publication import (
     owned_publication_attempt,
     stripe_index,
 )
-from ..core.session_tree_budget import (
+from ..core.session_tree_budget import SessionTreeBudget
+from ..core.session_tree_budget.ledger import (
     BudgetError,
     BudgetLimits,
     BudgetWindowPolicy,
-    SessionTreeBudget,
 )
 from ..storage_format import StorageFeature, feature_enabled
 from . import store as s
@@ -59,7 +59,7 @@ def preparation_digest(pending: bytes, root: str, config: dict) -> str:
 def _config(artifact: OperationArtifact, policy: dict) -> dict:
     limits, window = artifact.settings.session_tree_budget, artifact.settings.session_tree_budget_window
     w.require(limits is not None and window is not None and artifact.identity.version == 2, "invalid_session_budget")
-    return SessionTreeBudget._dual_config(limits, window, total_tokens=policy["budgets"]["max_tree_observed_tokens"],
+    return SessionTreeBudget._reconciled_config(limits, window, total_tokens=policy["budgets"]["max_tree_observed_tokens"],
                                           daily_tokens=policy["budgets"]["max_daily_observed_tokens"])
 
 
@@ -114,7 +114,7 @@ def _ledger_proof(manager, session_id, fd, artifact, row, config=None, *, create
     if config is not None and preparation_digest(raw, session_id, config) != row["preparation_digest"]:
         _invalid()
     try:
-        with _budget(manager, session_id)._dual_reservation(manager.observed_storage_epoch, fd, config,
+        with _budget(manager, session_id)._reconciled_reservation(manager.observed_storage_epoch, fd, config,
                                                            create=create, pending=pending) as existing:
             if existing is not None and preparation_digest(raw, session_id, existing) != row["preparation_digest"]:
                 _invalid()
@@ -176,6 +176,7 @@ def _provision(policy, transaction, state, row, attempt, prepared, config):
 
 
 def claim(policy, transaction, state, env, payload, preparation, binding, decision, now, active):
+    w.require(feature_enabled(transaction.epoch, StorageFeature.SESSION_TREE_BUDGET_RESIDENT_V1), "feature_disabled")
     prepared = _prepare(env, payload, preparation)
     artifact, pending = prepared[1:]
     config = _config(artifact, active)
@@ -273,7 +274,7 @@ def _effect_evidence(manager, row, active, publication):
                         expected = _config(artifact, active)
                         if preparation_digest(raw, session_id, expected) != row["preparation_digest"]:
                             raise mismatch("artifact_mismatch")
-                    config, effective = stack.enter_context(_budget(manager, session_id)._dual_evidence(
+                    config, effective = stack.enter_context(_budget(manager, session_id)._reconciled_evidence(
                         manager.observed_storage_epoch, fd))
                     if config is not None:
                         budget_digest = hashlib.sha256(w.canonical(config)).hexdigest()
