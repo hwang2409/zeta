@@ -265,11 +265,11 @@ class SessionExecutionLease:
             _REGISTRY[identity] = owned
             return cls(owned, epoch)
 
-    def handoff(self, owner: OwnerHint, send) -> None:
-        """Move an unused lease to an exact child after the caller commits its proof.
+    def handoff(self, owner: OwnerHint, commit, send) -> None:
+        """Reserve an unused lease, commit its proof, then transfer the description.
 
-        The blocking sender transfers the open file description, not the lock
-        pathname. A successful transfer closes our copy without unlocking it.
+        Once reserved, the handoff consumes this lease even if commit or send
+        fails. Closing our descriptor must not unlock a child's transferred copy.
         """
         with _REGISTRY_LOCK:
             owned = self._owned
@@ -283,6 +283,7 @@ class SessionExecutionLease:
             owned.refs = 0
             owned.state = "releasing"
         try:
+            commit(self.epoch)
             _publish_owner(fd, owner, self.epoch)
             os.fsync(fd)
             send(fd)

@@ -71,7 +71,7 @@ async def test_cooperative_stop_fences_process_lease_and_generation(tmp_path, mo
 
 @pytest.mark.platform
 @pytest.mark.parametrize("transport", ("inherited", "rendezvous"))
-@pytest.mark.parametrize("outcome", ("ok", "wrong_generation", "commit_failed"))
+@pytest.mark.parametrize("outcome", ("ok", "wrong_generation", "commit_failed", "lease_retained"))
 def test_handoff_adopts_only_committed_generation(tmp_path, outcome, transport):
     import socket
     import subprocess
@@ -143,7 +143,7 @@ except (OSError, ValueError):
 
                     def commit(received):
                         assert received == lease.epoch
-                        assert execution_owner_state(directory) == "owned"
+                        assert execution_owner_state(directory) is not None
                         commits.append(received)
                         if outcome == "commit_failed":
                             raise OSError("cannot commit start proof")
@@ -156,12 +156,24 @@ except (OSError, ValueError):
                         transfer()
                         assert child.wait(timeout=hang_guard(10)) == 0
                         assert execution_owner_state(directory) is None
+                    elif outcome == "lease_retained":
+                        from zeta.core.session_execution import StaleSessionOwnerError
+
+                        borrow = SessionExecutionLease.acquire(directory, session_id=session, owner=OwnerHint("headless"))
+                        try:
+                            with pytest.raises(StaleSessionOwnerError):
+                                transfer()
+                            assert not commits
+                            borrow.assert_owned()
+                        finally:
+                            borrow.close()
+                        assert child.wait(timeout=hang_guard(10)) == 2
                     else:
                         with pytest.raises(OSError):
                             transfer()
                         assert child.wait(timeout=hang_guard(10)) == 2
-                        assert execution_owner_state(directory) == "owned"
-                    assert len(commits) == (0 if outcome == "wrong_generation" else 1)
+                        assert execution_owner_state(directory) == ("owned" if outcome == "wrong_generation" else None)
+                        assert len(commits) == (0 if outcome == "wrong_generation" else 1)
                 finally:
                     if child.poll() is None:
                         child.kill()
