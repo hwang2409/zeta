@@ -266,6 +266,7 @@ def test_remaining_control_actions_screen_every_free_form_field(action, path):
     "retained_body", "wrong_digest", "unknown_field", "noncanonical", "wrong_home",
     "interrupted_before_commit", "interrupted_after_commit", "expired_competing", "expired_retry_mismatch",
     "expired_wrong_identity", "expired_two_pending", "launcher_cas", "resident_handoff", "resident_stop", "resident_tmux", "resident_worktree",
+    "resident_dead_child", "resident_slow_start",
 ))
 def test_initial_work_terminal_custody_requires_the_unique_exact_payload(tmp_path, monkeypatch, case):
     from dataclasses import replace
@@ -341,7 +342,8 @@ def test_initial_work_terminal_custody_requires_the_unique_exact_payload(tmp_pat
 
             with ExitStack() as stack:
                 tmux = stack.enter_context(_private_tmux()) if case == "resident_tmux" else None
-                _assert_resident_handoff(trust, manager, command, target, inbox, row, signed, tmux=tmux)
+                _assert_resident_handoff(trust, manager, command, target, inbox, row, signed, tmux=tmux,
+                                         launch=case)
             return
         # test-contract: seam use the real signed effect owner without enabling launcher relay ingress.
         effect = _RelayControlEffect(_CONTROL_ADAPTER, {"id": MID}, command, target, payload, False)
@@ -659,7 +661,7 @@ def _private_tmux():
             run((*cli, "kill-server"), timeout=hang_guard(15), check=False)
 
 
-def _assert_resident_handoff(trust, manager, command, node, inbox, relay_row, signed, *, tmux):
+def _assert_resident_handoff(trust, manager, command, node, inbox, relay_row, signed, *, tmux, launch):
     import asyncio
     import json
     import signal
@@ -677,7 +679,7 @@ def _assert_resident_handoff(trust, manager, command, node, inbox, relay_row, si
     from tests.test_orchestrator_launcher import PROJECT as CONFIG_PROJECT
     from zeta.authority import AdmissionFacts
     from zeta.core.session_tree_budget import SessionTreeBudget
-    from zeta.orchestrator_launcher import headless
+    from zeta.orchestrator_launcher import bootstrap, headless
     from zeta.orchestrator_launcher.adapter import (
         ProcessProof,
         TmuxProcessProof,
@@ -694,11 +696,20 @@ def _assert_resident_handoff(trust, manager, command, node, inbox, relay_row, si
         receive,
     )
 
+    executable = Path(sys.executable).with_name("zeta")
+    if launch in {"resident_dead_child", "resident_slow_start"}:
+        wrapper = trust.home.parent / "zeta-launch-wrapper"
+        # test-contract: latency the child stays silent past the whole handshake clock before it starts.
+        script = ('echo "resident start failed" >&2\nexit 7\n' if launch == "resident_dead_child"
+                  else f'sleep {bootstrap._TIMEOUT + 1}\nexec "{executable}" "$@"\n')
+        wrapper.write_text("#!/bin/sh\n" + script)
+        wrapper.chmod(0o700)
+        executable = wrapper
     cfg = CONFIG.replace(b'device_id = "dev"', b'device_id = "receiver"')
     cfg = (cfg.replace(b'launchers.dev', b'launchers.resident').replace(b'planner', b'general')
           .replace(CONFIG_PROJECT.encode(), node.project_id.encode())
           .replace(b'"codex"', b'"claude"').replace(b'"codec"', b'"claude-sonnet-4-6"')
-          .replace(b'/usr/bin/zeta', str(Path(sys.executable).with_name("zeta")).encode())
+          .replace(b'/usr/bin/zeta', str(executable).encode())
           .replace(b'kind = "tmux"', b'kind = "headless"'))
     config_file = trust.home / "mesh" / "node-launchers.toml"
     if tmux is None:
@@ -720,6 +731,17 @@ def _assert_resident_handoff(trust, manager, command, node, inbox, relay_row, si
     custody_path = trust.home / "mesh" / custody.FILE
     entry, = wire.decode(custody_path.read_bytes())["rows"].values()
     assert entry["dispatch"]["canonical_request"] == command.canonical.decode()
+    if launch == "resident_dead_child":
+        failure = None
+        try:
+            asyncio.run(dispatch(manager, entry, command.request))
+        except Exception as exc:  # noqa: BLE001 - the assertion below names the expected failure
+            failure = exc
+        assert getattr(failure, "exit_code", None) == 7, f"launcher did not report the child exit: {failure!r}"
+        assert "resident start failed" in failure.stderr_tail
+        reservation = SpawnReservation(trust.home, config.device_id, command.request.identity.operation_digest)
+        assert reservation.snapshot()["process"] is None
+        return
     child_stderr, children = TemporaryFile(), []  # noqa: SIM115 - closed in the launch finally below
 
     def keep_child(*args, **kwargs):

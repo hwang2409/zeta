@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import array
 import os
+import selectors
 import socket
 from collections.abc import Callable
 from contextlib import ExitStack, contextmanager
@@ -20,6 +21,7 @@ from .process_control import _peer_pid, _socket_info, private_listener
 from .reservation import SpawnReservation
 
 _TIMEOUT = 3
+_LIVENESS_POLL = 0.05
 _HELLO = b"zeta-launch-v1\0"
 _SURFACES = {"tui": b"t", "headless": b"h"}
 
@@ -48,20 +50,28 @@ def _timeout(connection: socket.socket, deadline: float) -> None:
     connection.settimeout(remaining)
 
 
+def _await_child(sock: socket.socket, alive: Callable[[], None]) -> None:
+    """Child start-up is not on the handshake clock; only the exact child's liveness bounds it."""
+    with selectors.DefaultSelector() as selector:
+        selector.register(sock, selectors.EVENT_READ)
+        while not selector.select(_LIVENESS_POLL):
+            alive()
+
+
 @contextmanager
 def rendezvous(path: Path):
     """A private tmux pane can connect once; unlink before accepting its proof."""
     with ExitStack() as owner:
         listener = owner.enter_context(private_listener(path))
-        deadline = monotonic() + _TIMEOUT
         used = False
 
-        def accept():
+        def accept(alive: Callable[[], None]):
             nonlocal used
             if used:
                 raise OSError("launcher rendezvous already used")
             used = True
-            _timeout(listener, deadline)
+            _await_child(listener, alive)
+            _timeout(listener, monotonic() + _TIMEOUT)
             connection, _ = listener.accept()
             try:
                 owner.close()
@@ -94,14 +104,19 @@ def offer(connection: socket.socket, lease: SessionExecutionLease, *, sessions: 
           inherited: bool = False) -> None:
     """Release the lease only after proving the exact child and committing."""
     with connection:
-        deadline = monotonic() + _TIMEOUT
-        hello = _hello(session_id, owner.surface, generation)
-        if _peer_pid(connection) != (os.getpid() if inherited else owner.pid) or _read(connection, len(hello), deadline) != hello:
-            raise OSError("launcher handoff peer mismatch")
         def prove_process():
             process = identity(owner.pid)
             if process is None or process.birth != birth or process.zombie or (inherited and process.parent != os.getpid()):
                 raise OSError("launcher handoff process mismatch")
+
+        # Darwin reports the peer end's last user, so prove the peer before the child can send.
+        if _peer_pid(connection) != (os.getpid() if inherited else owner.pid):
+            raise OSError("launcher handoff peer mismatch")
+        _await_child(connection, prove_process)
+        deadline = monotonic() + _TIMEOUT
+        hello = _hello(session_id, owner.surface, generation)
+        if _read(connection, len(hello), deadline) != hello:
+            raise OSError("launcher handoff peer mismatch")
 
         def send(fd):
             prove_process()

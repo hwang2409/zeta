@@ -6,7 +6,7 @@ import os
 import socket
 import subprocess
 from pathlib import Path
-from tempfile import TemporaryDirectory
+from tempfile import TemporaryDirectory, TemporaryFile
 from threading import Thread
 
 from ..authority import wire
@@ -19,6 +19,18 @@ from .bootstrap import offer, rendezvous
 from .policy import Headless, NodeConfig, Tmux
 from .reservation import SpawnReservation
 from .state import State
+
+_STDERR_TAIL = 2000
+_HANDOFF_REAP_SECONDS = 3
+
+
+class ResidentStartFailed(wire.AuthorityRefusal):
+    """The launched child exited before its handoff. Detail stays out of the code."""
+
+    def __init__(self, exit_code: int, stderr_tail: str):
+        super().__init__("process_start_failed")
+        self.exit_code = exit_code
+        self.stderr_tail = stderr_tail
 
 
 def start_resident(reservation: SpawnReservation, config: NodeConfig) -> ProcessProof:
@@ -68,13 +80,14 @@ def start_resident(reservation: SpawnReservation, config: NodeConfig) -> Process
 
 def _start(reservation, executable, cwd, session, project, ticket, lease):
     parent, inherited = socket.socketpair()
-    with parent, inherited:
+    # Anonymous: start-up diagnostics only, never a stored artifact.
+    with parent, inherited, TemporaryFile() as stderr_file:
         locator = f"{inherited.fileno()}:{reservation.device}:{ticket.operation_digest}:{ticket.generation}"
         process = subprocess.Popen(
             (str(executable), "resident", "run", "--session", session, "--project", project,
              "--launcher-handoff", locator),
             cwd=cwd, env={"ZETA_HOME": str(reservation.home), "PATH": os.defpath},
-            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=stderr_file,
             start_new_session=True, close_fds=True, pass_fds=(inherited.fileno(),),
         )
         inherited.close()
@@ -83,9 +96,19 @@ def _start(reservation, executable, cwd, session, project, ticket, lease):
             if observed is None or observed.zombie or observed.parent != os.getpid():
                 raise OSError("launcher could not prove the child process")
             proof = ProcessProof(process.pid, ":".join(map(str, observed.birth)), lease.epoch, ticket.generation)
-            offer(parent, lease, sessions=reservation.home / "sessions", session_id=session,
-                  owner=OwnerHint("headless", process.pid), generation=ticket.generation,
-                  birth=observed.birth, commit=lambda _: reservation.commit(ticket, proof), inherited=True)
+            try:
+                offer(parent, lease, sessions=reservation.home / "sessions", session_id=session,
+                      owner=OwnerHint("headless", process.pid), generation=ticket.generation,
+                      birth=observed.birth, commit=lambda _: reservation.commit(ticket, proof), inherited=True)
+            except OSError as exc:
+                # A dead child closes its socket end, so its exit is already final or imminent.
+                try:
+                    exit_code = process.wait(_HANDOFF_REAP_SECONDS)
+                except subprocess.TimeoutExpired:
+                    raise exc from None
+                stderr_file.seek(0, os.SEEK_END)
+                stderr_file.seek(max(0, stderr_file.tell() - _STDERR_TAIL))
+                raise ResidentStartFailed(exit_code, stderr_file.read().decode(errors="replace")) from exc
             return proof
         finally:
             # Keep no second state owner; only reap the OS child if this parent survives.
@@ -109,7 +132,11 @@ def _start_pane(reservation, adapter, cwd, session, project, ticket, lease):
             wire.pattern(window, r"@[0-9]{1,20}")
             wire.pattern(pid_text, r"[1-9][0-9]{0,8}")
             pid = int(pid_text)
-            with accept() as connection:
+            def alive():
+                observed = identity(pid)
+                wire.require(observed is not None and not observed.zombie, "process_start_failed")
+
+            with accept(alive) as connection:
                 observed = identity(pid)
                 wire.require(observed is not None and not observed.zombie, "process_start_failed")
                 proof = TmuxProcessProof(pid, ":".join(map(str, observed.birth)), lease.epoch,
