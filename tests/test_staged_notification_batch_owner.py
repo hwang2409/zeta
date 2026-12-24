@@ -349,5 +349,9 @@ async def test_unadmitted_notification_does_not_become_a_retry(tmp_path):
         assert (await _stage(store, occurrence_turn_id=turn_id)).notification_ids == (notice.id,)
         await store.append_turn_end_async(turn_id, "error", mesh=True)
         assert not store.delivery_fold.wake_notifications, "a reserved claim did not pass authority and cannot retry"
+        fresh = "c" * 32
+        await store.begin_wake_occurrence(TurnBinding(fresh, None))
+        assert (await _stage(store, occurrence_turn_id=fresh)).notification_ids == (notice.id,)
+        assert store.delivery_fold.wake_notifications.get(notice.id, {}).get("origin_turn_id") == fresh
     finally:
         await asyncio.to_thread(store.close)

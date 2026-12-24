@@ -477,19 +477,26 @@ def _stage_delivery_request(
                 store, priority, notification_budget, token_counter, include_update_digest,
             )
         )
-        if occurrence_turn_id is not None and notification_message is not None and not notification_persisted:
+        reservation = None
+        if occurrence_turn_id is not None and notification_message is not None:
             from ...mesh_status.occurrence import notification_reservations
 
-            metadata = notification_message.metadata
-            identity = metadata["zeta.step_delivery"]
-            retry = notification_reservations(occurrence_turn_id, identity["notification_ids"], store._delivery_fold)
-            notification_message = replace(notification_message, metadata={
-                **metadata, "zeta.step_delivery": {**identity, "wake_retry": retry},
-            })
+            retry = notification_reservations(
+                occurrence_turn_id, [entry.id for entry in notification_entries], store._delivery_fold,
+            )
+            if retry and notification_persisted:
+                reservation = Message(MessageRole.SYSTEM, metadata={"zeta.step_delivery": {"wake_retry": retry}})
+            elif retry:
+                metadata = notification_message.metadata
+                identity = metadata["zeta.step_delivery"]
+                notification_message = replace(notification_message, metadata={
+                    **metadata, "zeta.step_delivery": {**identity, "wake_retry": retry},
+                })
         committed = _persist_staged_messages(
             store,
             (
                 (notification_message, notification_persisted),
+                (reservation, False),
                 (prompt_message, prompt_persisted),
             ),
         )

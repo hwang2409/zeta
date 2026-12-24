@@ -396,8 +396,13 @@ class DeliveryFold:
                 if state_only:
                     prior = self.wake_notifications.get(key)
                     if prior is None:
-                        raise ConversationIntegrityError("invalid wake notification membership")
-                    notification_transition(prior, record)
+                        if (record["retry_state"] != "reserved" or self.wake_binding is None
+                                or self.wake_binding["turn_id"] != record["origin_turn_id"]
+                                or not any(key in batch.notification_ids
+                                           for batch in self.staged_notification_batches.newest_first)):
+                            raise ConversationIntegrityError("invalid wake notification membership")
+                    else:
+                        notification_transition(prior, record)
                 elif (key not in ids or key not in self.active_notifications or record["retry_state"] != "reserved"
                       or self.wake_binding is None or record["origin_turn_id"] != self.wake_binding["turn_id"]):
                     raise ConversationIntegrityError("invalid wake notification membership")
