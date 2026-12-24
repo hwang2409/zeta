@@ -907,6 +907,27 @@ async def test_control_ack_has_exact_durable_custody(tmp_path, monkeypatch, oper
             assert row["state"] == "accepted" and row["effect"]["kind"] == "control"
             assert entry["join"]["receipt_id"] == row["receipt_id"]
             assert projection == "mesh control:\n  child.cancel: accepted, delivery pending"
+            # A launcher without a downstream owner must not acquire custody.
+            launcher_id = "5" * 32
+            stop = wire.canonical({"version": 1, "action": "stop", "operation_id": "stop-test",
+                                   "spawn_operation_id": "spawn-test", "project_id": h.project,
+                                   "expected_revision": 1, "reason": "policy_requested"}).decode()
+            stop_payload = wire.decode(payload)
+            stop_payload.update(relay_message_id=launcher_id, title="zeta orchestrator request v1", body=stop)
+            stop_envelope = trust.envelope(
+                "work.request", wire.canonical(stop_payload), operation="relay:" + launcher_id,
+                target=asdict(replace(target, session_id=session)), one_shot=False,
+                certificate_id=trust.session_certificate,
+            )
+            stop_row = {k: v for k, v in stop_payload.items() if k not in {"version", "relay_message_id"}}
+            stop_row.update(id=launcher_id, created_at=wire.ts(NOW), expires_at=wire.ts(NOW.replace(day=NOW.day + 1)))
+            before = trust.stored()
+            with pytest.raises(wire.AuthorityRefusal, match="state_unavailable"):
+                await asyncio.to_thread(receive, h.bridge._inbox, stop_row, wire.canonical(stop_envelope).decode(),
+                                        address=h.address, device="runner", project=h.project, session=session,
+                                        expired=False)
+            assert trust.stored() == before
+            assert json.loads((home / "mesh" / FILE).read_bytes()) == owner
             changed = {key: value for key, value in wire.decode(payload).items()
                        if key not in {"version", "relay_message_id"}}
             changed.update(id=mid, created_at=wire.ts(NOW), expires_at=wire.ts(NOW.replace(day=NOW.day + 1)))

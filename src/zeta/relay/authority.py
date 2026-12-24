@@ -24,6 +24,7 @@ from ..core.session_tree_budget import SessionTreeBudget
 from ..orchestrator_launcher import custody
 from ..orchestrator_launcher.dispatch_request import (
     LAUNCHER_TITLE,
+    ChildRequest,
     DispatchRequest,
     body_digest,
     decode_control,
@@ -255,6 +256,8 @@ def _receive_control(home, record, row, carrier, *, device, project, session, ex
     if env["authority"] == "operator_originated":
         # Relay provenance does not prove an active iMessage/web delivery.
         return _ignore_control(home, record["id"])
+    # Do not acquire custody without a downstream owner that can recover it.
+    w.require(isinstance(request.request, ChildRequest), "state_unavailable")
     try:
         metadata = read_session_metadata_locked(home / "sessions", session)
     except (FileNotFoundError, SessionError):
