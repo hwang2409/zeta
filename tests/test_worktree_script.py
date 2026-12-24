@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import select
+import shlex
 import shutil
 import signal
 import subprocess
@@ -289,7 +290,20 @@ def test_stale_removes_only_clean_pushed_unused_worktrees_of_dead_owners(repo: P
     git(repo, "update-ref", "refs/remotes/origin/main", "main")
     (repo / ".worktrees/dirty/new.txt").write_text("work")
     git(repo / ".worktrees/unpushed", "commit", "-q", "--allow-empty", "-m", "local only")
-    busy = subprocess.Popen(["sleep", str(GUARD)], cwd=repo / ".worktrees/busy")
+    # Require source-side scoping without handing the script any protected path.
+    lsof = shutil.which("lsof")
+    assert lsof is not None
+    worktrees = (repo / ".worktrees").resolve()
+    shim = repo.parent / "bin/lsof"
+    shim.write_text(
+        '#!/bin/sh\nprev=\nfor arg do\n'
+        f'    if [ "$prev" = +D ] && [ "$arg" = {shlex.quote(str(worktrees))} ]; then\n'
+        f'        exec {shlex.quote(lsof)} "$@"\n'
+        '    fi\n    prev=$arg\ndone\necho "expected lsof scoped to .worktrees" >&2\nexit 1\n'
+    )
+    shim.chmod(0o755)
+    nested = worktrees / "busy/src/zeta"
+    busy = subprocess.Popen(["sleep", str(GUARD)], cwd=nested)
     try:
         dry = run(repo, "stale")
         assert f"dry run: would remove {(repo / '.worktrees/dead').resolve()} " in dry.stdout, dry.stderr
