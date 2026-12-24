@@ -15,6 +15,7 @@ from pathlib import Path
 
 import pytest
 
+from tests.support.owned import await_or_fail
 from tests.test_session_state_marker_writes import _resume
 from zeta.core.checkpoints import ConversationIntegrityError
 from zeta.core.checkpoints.mutation import ConversationGenerationConflict
@@ -530,8 +531,8 @@ async def test_mesh_child_transfer_repairs_copy_before_receipt(tmp_path):
             await asyncio.to_thread(source.close)
         # The target copy is durable but the source receipt has not been written.
         await _commit(root, command(run_path, "root:1:2"))
-        await asyncio.wait_for(asyncio.to_thread(repair_child_transfer_prefixes, root), 10)
-        await asyncio.wait_for(asyncio.to_thread(repair_child_transfer_prefixes, root), 10)
+        await await_or_fail(asyncio.to_thread(repair_child_transfer_prefixes, root), what="repair split child transfer")
+        await await_or_fail(asyncio.to_thread(repair_child_transfer_prefixes, root), what="repair split child transfer")
         source = await asyncio.to_thread(open_child_store, root, source_path)
         assert source is not None
         try:
