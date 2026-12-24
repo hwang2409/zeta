@@ -282,7 +282,13 @@ class ControlOwner:
                 wire.require(entry["custody"] != "expired", "expired")
                 if (entry["custody"] == "dispatch_pending"
                         and now >= wire.timestamp(entry["dispatch"]["expires_at"])):
-                    expire_pending(entry)
+                    expired = dict(entry)
+                    expire_pending(expired)
+                    terminal = expired["terminal"]
+                    wire.require((terminal["spawn_operation_digest"], terminal["spawn_request_digest"],
+                                  terminal["session_id"]) == (operation_digest, request_digest, session_id),
+                                 "effect_conflict")
+                    rows[receipt_id] = expired
                     atomic_publish_file(directory, FILE, self._encoded(rows))
                     raise wire.AuthorityRefusal("expired")
                 expected = derive(entry, now=now, **identity)

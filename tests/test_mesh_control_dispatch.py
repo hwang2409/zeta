@@ -192,6 +192,7 @@ def test_remaining_control_actions_screen_every_free_form_field(action, path):
     "commit", "wrong_target", "duplicate", "expired", "missing", "second_receipt", "two_pending",
     "retained_body", "wrong_digest", "unknown_field", "noncanonical", "wrong_home",
     "interrupted_before_commit", "interrupted_after_commit", "expired_competing", "expired_retry_mismatch",
+    "expired_wrong_identity",
 ))
 def test_initial_work_terminal_custody_requires_the_unique_exact_payload(tmp_path, monkeypatch, case):
     from dataclasses import replace
@@ -303,6 +304,14 @@ def test_initial_work_terminal_custody_requires_the_unique_exact_payload(tmp_pat
             return
         if case.startswith("expired"):
             deadline = trust.clock.now + timedelta(days=7)
+            if case == "expired_wrong_identity":
+                with (trust.policy._transaction() as transaction,
+                      pytest.raises(AuthorityRefusal, match="^effect_conflict$")):
+                    custody.ControlOwner(transaction).commit_initial_work(
+                        decision.receipt_id, now=deadline, **dict(options, session_id=target.session_id),
+                    )
+                assert path.read_bytes() == before
+                return
             with (trust.policy._transaction() as transaction, pytest.raises(AuthorityRefusal, match="^expired$")):
                 custody.ControlOwner(transaction).commit_initial_work(decision.receipt_id, now=deadline, **options)
             expired = wire.decode(path.read_bytes())
