@@ -79,16 +79,36 @@ def locked(home, device, *, create=False):
             tombstones = _aggregate(read_mesh_json(directory, TOMBSTONES, TOMBSTONE_BYTES), device, entries=MAX_TOMBSTONES)
             # The paired snapshot is usable only while this inode is still
             # the launcher owner's lock. Recheck after reading both files.
-            _qualify(os.fstat(fd), directory=False)
-            wire.require(os.path.samestat(os.fstat(fd), os.stat(LOCK, dir_fd=directory, follow_symlinks=False)),
-                         "invalid_store")
-            yield directory, active, tombstones
+            def prove_lock():
+                try:
+                    current = os.stat(LOCK, dir_fd=directory, follow_symlinks=False)
+                    held = os.fstat(fd)
+                    _qualify(held, directory=False)
+                except OSError:
+                    raise wire.AuthorityRefusal("invalid_store") from None
+                wire.require(os.path.samestat(held, current), "invalid_store")
+
+            prove_lock()
+            open_snapshot = True
+
+            def publish(name, data):
+                wire.require(create and open_snapshot, "state_unavailable")
+                if name == ACTIVE:
+                    limit = ACTIVE_BYTES
+                    _aggregate(data, device, records=MAX_RECORDS, controls=MAX_CONTROLS, latest_status=MAX_RECORDS)
+                else:
+                    wire.require(name == TOMBSTONES, "invalid_store")
+                    limit = TOMBSTONE_BYTES
+                    _aggregate(data, device, entries=MAX_TOMBSTONES)
+                wire.require(data is not None, "invalid_store")
+                raw = wire.canonical(data)
+                wire.require(len(raw) <= limit, "authority_capacity")
+                prove_lock()
+                atomic_publish_file(directory, name, raw)
+
+            try:
+                yield (publish if create else None), active, tombstones
+            finally:
+                open_snapshot = False
         finally:
             os.close(fd)
-
-
-def publish(directory, name, data):
-    limit = {ACTIVE: ACTIVE_BYTES, TOMBSTONES: TOMBSTONE_BYTES}[name]
-    raw = wire.canonical(data)
-    wire.require(len(raw) <= limit, "authority_capacity")
-    atomic_publish_file(directory, name, raw)

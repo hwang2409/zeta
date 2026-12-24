@@ -86,10 +86,10 @@ def test_launcher_storage_epoch_and_unsafe_lock(tmp_path):
         pytest.fail("epoch 29 opened launcher storage")
     assert not (tmp_path / "mesh" / storage.LOCK).exists()
     advance(tmp_path, expected_epoch=29, target_epoch=30)
-    with storage.locked(tmp_path, "runner", create=True) as (directory, active, retired):
+    with storage.locked(tmp_path, "runner", create=True) as (publish, active, retired):
         assert not active["records"] and not retired["entries"]
-        storage.publish(directory, storage.ACTIVE, active)
-        storage.publish(directory, storage.TOMBSTONES, retired)
+        publish(storage.ACTIVE, active)
+        publish(storage.TOMBSTONES, retired)
     assert os.stat(tmp_path / "mesh" / storage.ACTIVE).st_mode & 0o777 == 0o600
     with storage.locked(tmp_path, "runner") as (_, active, retired):
         assert active == {"version": 1, "device_id": "runner", "records": {}, "controls": {}, "latest_status": {}}
@@ -137,8 +137,8 @@ def test_launcher_read_refuses_replacement_during_snapshot(tmp_path, monkeypatch
     from zeta.orchestrator_launcher import storage
 
     advance(tmp_path, expected_epoch=0, target_epoch=30)
-    with storage.locked(tmp_path, "runner", create=True) as (directory, active, _):
-        storage.publish(directory, storage.ACTIVE, active)
+    with storage.locked(tmp_path, "runner", create=True) as (publish, active, _):
+        publish(storage.ACTIVE, active)
     decode = wire.decode
 
     def replace_after_read(raw):
@@ -155,6 +155,26 @@ def test_launcher_read_refuses_replacement_during_snapshot(tmp_path, monkeypatch
     monkeypatch.setattr(wire, "decode", replace_after_read)
     with pytest.raises(AuthorityRefusal, match="^invalid_store$"), storage.locked(tmp_path, "runner"):
         pytest.fail("launcher accepted a replaced owner snapshot")
+
+
+@pytest.mark.parametrize("replaced", (False, True))
+def test_launcher_publish_requires_its_exact_live_owner_lock(tmp_path, replaced):
+    from zeta.orchestrator_launcher import storage
+
+    advance(tmp_path, expected_epoch=0, target_epoch=30)
+    target = tmp_path / "mesh" / storage.ACTIVE
+    with storage.locked(tmp_path, "runner", create=True) as (publish, active, _):
+        if replaced:
+            lock = target.with_name(storage.LOCK)
+            replacement = lock.with_suffix(".replacement")
+            replacement.touch(mode=0o600)
+            replacement.replace(lock)
+            with pytest.raises(AuthorityRefusal, match="^invalid_store$"):
+                publish(storage.ACTIVE, active)
+            assert not target.exists()
+    with pytest.raises(AuthorityRefusal, match="^state_unavailable$"):
+        publish(storage.ACTIVE, active)
+    assert not target.exists()
 
 
 def test_control_snapshot_refuses_replaced_lock(tmp_path, monkeypatch):
