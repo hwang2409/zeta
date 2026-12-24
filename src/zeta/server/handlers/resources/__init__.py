@@ -1,5 +1,6 @@
 """Serve resource families, each with a local feature flag and method list."""
 
+from .. import resident_health
 from . import (
     account_list,
     agent_catalog,
@@ -44,4 +45,5 @@ FAMILIES = (
     mesh,
     mesh_status,
     controller_auth,
+    resident_health,
 )

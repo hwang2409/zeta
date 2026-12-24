@@ -9,7 +9,7 @@ from datetime import timedelta
 import pytest
 
 from tests.support.owned import await_or_fail, hang_guard
-from tests.test_authority_policy import TARGET, make_trust, sign
+from tests.test_authority_policy import TARGET, make_trust
 from zeta.authority import (
     AdmissionFacts,
     AuthorityPolicy,
@@ -24,13 +24,16 @@ from zeta.core.session_operation import InitialSessionSettings, OperationIdentit
 from zeta.core.session_operation import transaction as operation_module
 from zeta.core.session_operation.transaction import PreparedInitialSession
 from zeta.core.session_tree_budget import (
+    BudgetRefusal,
+    BudgetUsageError,
+    SessionTreeBudget,
+)
+from zeta.core.session_tree_budget import ledger as budget_ledger
+from zeta.core.session_tree_budget.ledger import (
     BudgetCounters,
     BudgetLimits,
-    BudgetRefusal,
     BudgetSource,
-    BudgetUsageError,
     BudgetWindowPolicy,
-    SessionTreeBudget,
 )
 
 PARAMS = {"session_tree_budget": {"request_limit": 20, "provider_turn_limit": 20, "token_limit": 100},
@@ -46,13 +49,44 @@ class SimulatedCrash(RuntimeError):
 
 @pytest.fixture
 def session_home(tmp_path):
-    trust = make_trust(tmp_path, epoch=22)
-    trust.bootstrap()
-    trust.install()
+    trust = make_trust(tmp_path, epoch=29)
+    bootstrap_signed(trust)
     manager = SessionManager(tmp_path)
     trust.policy = AuthorityPolicy(tmp_path, sessions=manager, clock=trust.clock)
     try:
         yield trust, manager
+    finally:
+        manager._storage_lease.close()
+
+
+def bootstrap_signed(trust, *, device="receiver", project="example"):
+    from cryptography.hazmat.primitives.asymmetric import ec
+
+    from tests.test_mesh_authority_upgrade import bootstrap_v2, prove
+
+    key = ec.generate_private_key(ec.SECP256R1())
+    scope = {"projects": [project], "machines": [device], "conditions": []}
+    descriptor = bootstrap_v2(trust, key, kind="secure_enclave", grants=[
+        {**scope, "capability": name} for name in ("session.create", "work.request")
+    ])
+    tbs = trust.certificate(issuer_root_key_id=descriptor["root_key_id"],
+                            target_ceiling={"device_ids": [device], "project_ids": [project]})["tbs"]
+    revision = trust.policy.inspect().state_revision
+    with trust.policy._offline_setup() as auth:
+        trust.session_certificate = trust.policy.install_certificate(
+            {"tbs": tbs, "root_proof": prove(key, descriptor, "certificate", tbs)}, revision, auth,
+        )
+    trust.root_sign = lambda tbs: {"tbs": tbs, "root_proof": prove(key, descriptor, "policy", tbs)}
+
+
+def provision_budget(home):
+    trust = make_trust(home, epoch=29)
+    bootstrap_signed(trust)
+    manager = SessionManager(home)
+    trust.policy = AuthorityPolicy(home, sessions=manager, clock=trust.clock)
+    try:
+        admitted = mesh_admit(trust)
+        return SessionTreeBudget(home, admitted.effect["id"], "a" * 32)
     finally:
         manager._storage_lease.close()
 
@@ -67,7 +101,8 @@ def prepare(home, *, legacy=False):
 
 def mesh_admit(trust, *, operation=ID, facts=None, **envelope):
     facts = facts or AdmissionFacts(session=SessionPreparation(lambda _: prepare(trust.home)))
-    return trust.policy.admit(trust.envelope("session.create", PAYLOAD, operation=operation, **envelope),
+    return trust.policy.admit(trust.envelope("session.create", PAYLOAD, operation=operation, one_shot=False,
+                                              certificate_id=trust.session_certificate, **envelope),
                               PAYLOAD, TARGET, facts)
 
 
@@ -89,7 +124,7 @@ async def test_v3_midnight_atomically_charges_both_scopes_once(session_home):
 
     from datetime import datetime
 
-    provisioned = json.loads(session_path(trust, "session_tree_budget.json").read_bytes())["updated_at"]
+    provisioned = json.loads(session_path(trust, "session_tree_budget.json").read_bytes())["total"]["updated_at"]
 
     class Clock:
         now = datetime.fromisoformat(provisioned).replace(hour=23, minute=59, second=59, microsecond=999999)
@@ -242,7 +277,7 @@ def test_terminal_denial_retry_does_not_depend_on_current_policy_or_local_prepar
     denied = AdmissionFacts(denied=True, session=SessionPreparation(lambda _: prepare(trust.home)))
     first = mesh_admit(trust, facts=denied)
     next_policy = trust.successor(budgets={**trust.successor()["budgets"], "max_daily_observed_tokens": 1})
-    trust.policy.activate_policy(sign("policy", next_policy, trust.operator), trust.policy.inspect().state_revision)
+    trust.policy.activate_policy(trust.root_sign(next_policy), trust.policy.inspect().state_revision)
     raw = trust.record.read_bytes()
     second = mesh_admit(trust, facts=replace(denied, denied=False, session=None))
     assert first == second
@@ -256,7 +291,8 @@ def test_expired_mismatch_globally_refuses_and_emits_only_on_set_change(session_
     import hashlib
 
     trust, _ = session_home
-    unrelated = trust.envelope("work.request", b"work", operation="unrelated")
+    unrelated = trust.envelope("work.request", b"work", operation="unrelated", one_shot=False,
+                               certificate_id=trust.session_certificate)
     previous = trust.policy.admit(unrelated, b"work", TARGET, AdmissionFacts())
     commit = store.Transaction.commit
 
@@ -288,7 +324,7 @@ def test_expired_mismatch_globally_refuses_and_emits_only_on_set_change(session_
     assert verifier.inspect().receiving == "invalid"
     for operation in (
         lambda: trust.policy.admit(unrelated, b"work", TARGET, AdmissionFacts()),
-        lambda: trust.policy.activate_policy(sign("policy", trust.successor(), trust.operator), 1),
+        lambda: trust.policy.activate_policy(trust.root_sign(trust.successor()), 1),
         lambda: mesh_admit(trust), trust.policy.reconcile,
     ):
         with pytest.raises(AuthorityRefusal, match="^invalid_session_reservation$"):
@@ -308,10 +344,8 @@ def test_expired_mismatch_globally_refuses_and_emits_only_on_set_change(session_
 
 @pytest.mark.platform
 @pytest.mark.parametrize('damage', ['missing_artifact', 'bad_ledger'])
-@pytest.mark.parametrize('first', ['inspect', 'admit', 'activate', 'recover'])
+@pytest.mark.parametrize('first', ['inspect', 'admit', 'activate', 'reconcile'])
 def test_fresh_policy_refuses_missing_or_corrupt_accepted_effect(session_home, damage, first):
-    from tests.test_authority_policy import recovery_bundle
-
     trust, manager = session_home
     assert mesh_admit(trust).effect == {'kind': 'admission', 'id': SESSION_ID}
     assert AuthorityPolicy(trust.home, clock=trust.clock).inspect().receiving == 'ready'
@@ -328,16 +362,17 @@ def test_fresh_policy_refuses_missing_or_corrupt_accepted_effect(session_home, d
             assert fresh.inspect().receiving == 'invalid'
             return
         request = {
-            'admit': lambda: fresh.admit(trust.envelope('feature.first_port', b'', operation='unrelated'),
+            'admit': lambda: fresh.admit(trust.envelope('work.request', b'', operation='unrelated', one_shot=False,
+                                                       certificate_id=trust.session_certificate),
                                          b'', TARGET, AdmissionFacts()),
-            'activate': lambda: fresh.activate_policy(sign('policy', trust.successor(), trust.operator), revision),
-            'recover': lambda: fresh.recover(recovery_bundle(trust), revision),
+            'activate': lambda: fresh.activate_policy(trust.root_sign(trust.successor()), revision),
+            'reconcile': fresh.reconcile,
         }
         with pytest.raises(AuthorityRefusal, match='^invalid_session_reservation$'):
             request[name]()
 
     check(first)
-    for name in ('inspect', 'admit', 'activate', 'recover'):
+    for name in ('inspect', 'admit', 'activate', 'reconcile'):
         check(name)
     assert trust.record.read_bytes() == raw
 
@@ -363,3 +398,125 @@ async def test_v3_invalid_usage_and_dead_attempt_recovery_do_not_charge_tokens(s
     recovered = await reopened.combined_snapshot()
     assert recovered.in_flight == 0
     assert recovered.total.used == recovered.utc_day.used == BudgetCounters(4, 0, 4)
+
+
+@pytest.mark.platform
+@pytest.mark.parametrize("initial", ["pristine", "spent", "assigned", "v2", "old-dual", "hybrid", "malformed"])
+def test_signed_retry_converts_only_exact_pristine_resident(session_home, monkeypatch, initial):
+    from datetime import UTC, datetime
+
+    trust, _ = session_home
+    publish = budget_module.atomic_publish_file
+    sidecar = session_path(trust, "session_tree_budget.json")
+
+    def before_v3(fd, name, raw):
+        if name == sidecar.name:
+            raise SimulatedCrash
+        return publish(fd, name, raw)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(budget_module, "atomic_publish_file", before_v3)
+        with pytest.raises(SimulatedCrash):
+            mesh_admit(trust)
+    assert not sidecar.exists()
+    before = trust.record.read_bytes()
+    now = datetime.now(UTC)
+    daily = budget_ledger._WindowLedger.initial_resident(SESSION_ID, now)._payload()
+    current = daily["current_window_id"]
+    if initial == "spent":
+        daily["windows"][current]["used"]["provider_turns"] = 1
+    elif initial == "assigned":
+        daily["windows"][current]["assignment_ids"] = ["a" * 32]
+    elif initial == "v2":
+        daily = budget_ledger._WindowLedger.initial(
+            SESSION_ID, daily["config"]["limits"], BudgetWindowPolicy((80,)), now,
+        )._payload()
+    elif initial == "old-dual":
+        daily["total"] = {"used": dict.fromkeys(daily["config"]["limits"], 0)}
+    elif initial == "hybrid":
+        daily["last_token_settlement"] = None
+    elif initial == "malformed":
+        daily["config"]["unknown"] = True
+    raw = budget_ledger._ledger_bytes(daily, canonical=True)
+    sidecar.touch(mode=0o600)
+    sidecar.write_bytes(raw)
+    if initial != "pristine":
+        with pytest.raises(AuthorityRefusal, match="invalid_session_reservation"):
+            mesh_admit(trust)
+        assert (sidecar.read_bytes(), trust.record.read_bytes()) == (raw, before)
+        return
+    first = mesh_admit(trust)
+    reconciled = sidecar.read_bytes()
+    saved = json.loads(reconciled)
+    assert saved["last_token_settlement"] is None
+    assert saved["config"]["signed"]["total_limits"]["tokens"] == 30
+    assert saved["config"]["signed"]["utc_day_limits"]["tokens"] == 20
+    assert saved["windows"] == daily["windows"]
+    assert mesh_admit(trust).receipt_id == first.receipt_id
+    assert sidecar.read_bytes() == reconciled
+
+
+@pytest.mark.platform
+@pytest.mark.asyncio
+async def test_cross_day_settlement_retention_survives_atomic_publish_cut(session_home, monkeypatch):
+    from datetime import datetime
+
+    trust, manager = session_home
+    await asyncio.to_thread(mesh_admit, trust)
+    sidecar = session_path(trust, "session_tree_budget.json")
+    day = json.loads(sidecar.read_bytes())["current_window_id"]
+
+    class Clock:
+        now = datetime.fromisoformat(day + "T23:59:59Z")
+
+        def utc_now(self):
+            return self.now
+
+    clock = Clock()
+    opened = await asyncio.to_thread(manager.open, SESSION_ID)
+    owner = SessionTreeBudget(trust.home, SESSION_ID, opened.store.execution_lease.epoch, clock=clock)
+    try:
+        resident = await owner.open_resident(opened.store.execution_lease)
+        assert resident.assignments.limit == budget_module.RESIDENT_ASSIGNMENT_LIMIT
+        assert resident.limits.tokens == budget_ledger.RESIDENT_LIMITS.token_limit
+        await owner.create(budget_ledger.RESIDENT_LIMITS, window_policy=budget_ledger.RESIDENT_WINDOW_POLICY,
+                           assignment_limit=budget_module.RESIDENT_ASSIGNMENT_LIMIT)
+    finally:
+        await asyncio.to_thread(opened.store.close)
+    source = BudgetSource(SESSION_ID, "foreground")
+    attempt = await (await owner.admit_turn(source)).admit_attempt()
+    before = sidecar.read_bytes()
+    (marker,) = json.loads(before)["in_flight_attempts"]
+    clock.now += timedelta(days=1)
+    usage = {"input_tokens": 2, "output_tokens": 1}
+    publish = budget_module.atomic_publish_file
+
+    def cut(fd, name, raw):
+        if name == sidecar.name:
+            raise SimulatedCrash
+        return publish(fd, name, raw)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(budget_module, "atomic_publish_file", cut)
+        with pytest.raises(SimulatedCrash):
+            await attempt.settle(usage)
+    assert sidecar.read_bytes() == before
+    await attempt.settle(usage)
+    after = sidecar.read_bytes()
+    saved = json.loads(after)
+    assert saved["last_token_settlement"] == {
+        "attempt_id": marker["id"], "window_id": day, "observed_tokens": 3,
+        "daily_tokens_after": 3, "lifetime_tokens_after": 3, "settled_at": budget_ledger._stamp(clock.now),
+    }
+    assert not saved["in_flight_attempts"]
+    assert all(event["window_id"] != day for event in saved["outbox"])
+    assert saved["windows"][day]["used"]["tokens"] == saved["total"]["used"]["tokens"] == 3
+    assert saved["windows"][saved["current_window_id"]]["used"]["tokens"] == 0
+    await attempt.settle(usage)
+    assert sidecar.read_bytes() == after
+    second = await (await owner.admit_turn(source)).admit_attempt()
+    await second.settle({"input_tokens": 0, "output_tokens": 0})
+    saved = json.loads(sidecar.read_bytes())
+    assert day not in saved["windows"]
+    assert saved["last_token_settlement"]["observed_tokens"] == 0
+    assert saved["last_token_settlement"]["lifetime_tokens_after"] == 3

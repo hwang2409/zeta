@@ -131,6 +131,7 @@ _EXPECTED_OWNERSHIP = {
         telemetry_session_detail
         agent_run_catalog_v1:agent_run_catalog home_settings_v1:home_settings_get
         mcp_management_v1:mcp_auth_status process_status_v1:process_status
+        resident_health_v1:resident_health
         telemetry_content_v1:telemetry_operation_evidence telemetry_content_v1:telemetry_content
     """,
 }
@@ -309,6 +310,10 @@ _OWNER_FAILURE_CASES = {
     ),
     "account_list": ("zeta.accounts.AccountStore.catalog_snapshot", {}),
     "process_status": ("zeta.server.handlers.resources.process_status.read_process_status", {}),
+    "resident_health": (
+        "zeta.server.handlers.resident_health.read_resident_health",
+        {"session_id": "0" * 32},
+    ),
     "telemetry_operation_evidence": (
         "zeta.server.session_visibility.require_session_visible",
         {"session_id": "0" * 32, "operation_id": "1" * 32},
@@ -650,6 +655,8 @@ def test_builtin_busy_policy_is_explicit_and_read_only() -> None:
         "model",
         "project",
         "relay-authority",
+        "resident-budget",
+        "resident-health",
         "retention",
         "status",
         "vim",
@@ -662,6 +669,10 @@ def test_builtin_busy_policy_is_explicit_and_read_only() -> None:
     assert registry.command_for("memory").serve.can_run_while_busy("")
     assert not registry.command_for("memory").serve.can_run_while_busy("undo")
     assert not registry.command_for("relay-authority").serve.can_run_while_busy("off")
+    assert registry.command_for("resident-budget").serve.can_run_while_busy("")
+    assert not registry.command_for("resident-budget").serve.can_run_while_busy("enable")
+    assert registry.command_for("resident-health").serve.can_run_while_busy("")
+    assert registry.command_for("resident-health").serve.can_run_while_busy("0" * 32)
     assert not registry.command_for("plan").serve.can_run_while_busy("")
     assert not registry.command_for("plan").serve.can_run_while_busy("on")
     assert not registry.command_for("plan").serve.can_run_while_busy("write a plan")
@@ -1999,26 +2010,31 @@ def test_idempotent_child_run_spawn_feature_requires_control_and_is_epoch_21_gat
     upgrade_20 = storage_upgrade(20)
     assert upgrade_20 is not None
     assert {"relay_assignment_senders_v1", "idempotent_child_run_spawn_v1", "mesh_authority_v1",
-            "mesh_status_v1", "serve_controller_auth_v1"} == set(
+            "mesh_status_v1", "resident_health_v1", "serve_controller_auth_v1"} == set(
         storage_upgrade_signal(upgrade_20)["unavailable_features"]
     )
     upgrade_21 = storage_upgrade(21)
     assert upgrade_21 is not None
-    assert storage_upgrade_signal(upgrade_21)["unavailable_features"] == ["mesh_authority_v1", "mesh_status_v1", "serve_controller_auth_v1"]
+    assert storage_upgrade_signal(upgrade_21)["unavailable_features"] == ["mesh_authority_v1", "mesh_status_v1", "resident_health_v1", "serve_controller_auth_v1"]
     upgrade_23 = storage_upgrade(23)
     assert upgrade_23 is not None
-    assert upgrade_23.target_epoch == 28
+    assert upgrade_23.target_epoch == 29
     assert set(upgrade_23.features) == {
         StorageFeature.ROOT_AUTHORIZATION, StorageFeature.RELAY_INBOX_EFFECT, StorageFeature.MESH_STATUS, StorageFeature.MESH_STATUS_RECEIVERS,
+        StorageFeature.SESSION_TREE_BUDGET_RESIDENT_V1,
     }
-    assert storage_upgrade_signal(upgrade_23)["unavailable_features"] == ["mesh_status_v1", "serve_controller_auth_v1"]
+    assert storage_upgrade_signal(upgrade_23)["unavailable_features"] == ["mesh_status_v1", "resident_health_v1", "serve_controller_auth_v1"]
     upgrade_25 = storage_upgrade(25)
     assert upgrade_25 is not None
     assert set(upgrade_25.features) == {
         StorageFeature.ROOT_AUTHORIZATION, StorageFeature.MESH_STATUS, StorageFeature.MESH_STATUS_RECEIVERS,
+        StorageFeature.SESSION_TREE_BUDGET_RESIDENT_V1,
     }
-    assert storage_upgrade_signal(upgrade_25)["unavailable_features"] == ["mesh_status_v1", "serve_controller_auth_v1"]
+    assert storage_upgrade_signal(upgrade_25)["unavailable_features"] == ["mesh_status_v1", "resident_health_v1", "serve_controller_auth_v1"]
     upgrade_27 = storage_upgrade(27)
     assert upgrade_27 is not None
-    assert storage_upgrade_signal(upgrade_27)["unavailable_features"] == ["serve_controller_auth_v1"]
-    assert storage_upgrade(28) is None
+    assert storage_upgrade_signal(upgrade_27)["unavailable_features"] == ["resident_health_v1", "serve_controller_auth_v1"]
+    upgrade_28 = storage_upgrade(28)
+    assert upgrade_28 is not None
+    assert storage_upgrade_signal(upgrade_28)["unavailable_features"] == ["resident_health_v1"]
+    assert storage_upgrade(29) is None

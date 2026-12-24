@@ -14,7 +14,7 @@ from ..authority import wire as w
 from ..core.child_runs import read_child_run_metadata
 from ..core.session_execution import session_owner
 from ..core.session_files import SessionError
-from ..core.session_tree_budget import BudgetError
+from ..core.session_tree_budget.ledger import BudgetError
 from ..core.thread_call import run_must_complete_thread_call
 from ..relay.address import valid_address
 from ..relay.bridge import RelayNotEnrolled

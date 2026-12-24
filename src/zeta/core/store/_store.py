@@ -54,7 +54,7 @@ from ..session_files import (
     session_directory,
     session_root,
 )
-from ..session_tree_budget import WINDOW_EVENT_ROW
+from ..session_tree_budget.ledger import WINDOW_EVENT_ROW
 from ..todo import TodoItem, parse_todo_items
 from ..transcript_recovery import (
     RepairResult,

@@ -25,7 +25,7 @@ from ..context_accounting import (
     cooperative_call as _cooperative_call,
     message_token_count as _message_token_count,
 )
-from .session_tree_budget import BudgetPurpose
+from .session_tree_budget.ledger import BudgetPurpose
 from .context_parts.admission import (
     AdmittedSessionRequest,
     RequestBudgetExceeded,

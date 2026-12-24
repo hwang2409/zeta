@@ -35,8 +35,7 @@ from zeta.core.child_spawn_operation import (
 )
 from zeta.core.hooks import _parse_hooks
 from zeta.core.session_operation import _canonical, _decode_operation
-from zeta.core.session_tree_budget import (
-    _DualLedger,
+from zeta.core.session_tree_budget.ledger import (
     _window_event_id,
     _WindowLedger,
     parse_window_event,
@@ -630,16 +629,12 @@ def test_strict_production_validators_are_bound_to_registry(
                     "initial_settings": window_settings, "initial_settings_state": "pending"}
     counters = {"requests": 20, "tokens": 100, "provider_turns": 20}
     dual_limits = {"requests": 1, "tokens": 1, "provider_turns": 1}
-    dual_used = dict.fromkeys(dual_limits, 0)
-    dual_stamp = "2026-12-17T00:00:00.000000Z"
-    dual_ledger = {
-        "version": 3, "root_session_id": "root", "current_window_id": "2026-12-17",
-        "config": {"total_limits": dual_limits, "utc_day_limits": dual_limits,
-                   "utc_day_policy": {"kind": "utc_day", "warning_percents": [80]}},
-        "windows": {"2026-12-17": {"used": dual_used, "updated_at": dual_stamp}},
-        "total": {"used": dual_used, "crossed": {"warning": [], "exhausted": []}},
-        "in_flight_attempts": [], "outbox": [], "updated_at": dual_stamp,
-    }
+    from datetime import datetime
+
+    dual = _WindowLedger.initial_resident("root", datetime.fromisoformat("2026-12-17T00:00:00Z"))
+    dual.enable_signed({"total_limits": dual_limits, "utc_day_limits": dual_limits,
+                        "utc_day_policy": {"kind": "utc_day", "warning_percents": [80]}})
+    dual_ledger = dual._payload()
     window_event = {
         "transition": "renewal", "window_id": "2026-12-17", "previous_window_id": "2026-12-16",
         "skipped_windows": 0, "session_tree_budget_window": {
@@ -1678,7 +1673,7 @@ def test_strict_production_validators_are_bound_to_registry(
                        "in_flight_attempts", "outbox"}),
         ),
         ShapeCase(
-            "zeta.session_tree_budget_v3", lambda row: _DualLedger.parse(row, "root"),
+            "zeta.session_tree_budget_v3", lambda row: _WindowLedger.parse(row, "root"),
             dual_ledger, frozenset(dual_ledger),
         ),
         ShapeCase("zeta.session_tree_budget_window_event_v1", parse_window_event,
@@ -1925,4 +1920,4 @@ def test_epoch_21_combined_registry_shapes_require_single_epoch_bump() -> None:
     mesh_parent = {**same_epoch_predecessor, "writer_epoch": 23}
     combined = storage_format.registry_dump()
     compare_registry_dumps(mesh_parent, combined)
-    assert combined["writer_epoch"] == 28
+    assert combined["writer_epoch"] == 29

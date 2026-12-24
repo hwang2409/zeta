@@ -1038,6 +1038,10 @@ METHODS: dict[str, dict[str, dict[str, object]]] = {
             "owner_start_nonce": True,
         }))}),
     },
+    "resident_health": {
+        "params": _params({"session_id": {"type": "string", "pattern": "^[0-9a-f]{32}$"}}),
+        "result": _ref("ResidentHealth"),
+    },
     **{name: {"params": params, "result": result} for name, (params, result) in {
         **_STATE, **_TELEMETRY, **_SESSION,
     }.items()},

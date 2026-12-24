@@ -11,7 +11,7 @@ from zeta.authority.wire import canonical
 from zeta.config.tool_policy import ToolPolicy
 from zeta.core.session_operation import InitialSessionSettings, OperationIdentity
 from zeta.core.session_operation.transaction import PreparedInitialSession
-from zeta.core.session_tree_budget import BudgetLimits
+from zeta.core.session_tree_budget.ledger import BudgetLimits
 from zeta.orchestrator_launcher.policy import (
     PolicyRefusal,
     load_node_config,

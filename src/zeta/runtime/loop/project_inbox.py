@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -42,6 +43,8 @@ class ProjectInboxNotificationMixin:
     _project_inbox_poll_done: asyncio.Event | None = None
     _project_inbox_owner_loop: asyncio.AbstractEventLoop | None = None
     _project_inbox_health_state: str = "healthy"
+    _resident_inbox_detached: bool = False
+    _resident_inbox_wake: Callable[[], None] | None = None
     tool_registry: Any
     store: Any
     agent_depth: int
@@ -57,6 +60,8 @@ class ProjectInboxNotificationMixin:
         self._project_inbox_owner_loop = asyncio.get_running_loop()
         self._project_inbox_publication_event = asyncio.Event()
         self._project_inbox_poll_done = asyncio.Event()
+        if getattr(self, "_resident_inbox_detached", False) is True:
+            return
         self._project_inbox_poll_task = asyncio.create_task(
             self._project_inbox_supervisor()
         )
@@ -113,12 +118,19 @@ class ProjectInboxNotificationMixin:
     def notify_project_inbox_publication(self) -> None:
         loop = self._project_inbox_owner_loop
         event = self._project_inbox_publication_event
-        if loop is None or event is None:
+        wake = self._resident_inbox_wake
+        if loop is None:
             return
-        try:
-            loop.call_soon_threadsafe(event.set)
-        except RuntimeError:
-            pass
+        if event is not None:
+            try:
+                loop.call_soon_threadsafe(event.set)
+            except RuntimeError:
+                return
+        if wake is not None:
+            try:
+                loop.call_soon_threadsafe(wake)
+            except RuntimeError:
+                pass
 
     async def _project_inbox_supervisor(self) -> None:
         event = self._project_inbox_publication_event
@@ -334,6 +346,9 @@ class ProjectInboxNotificationMixin:
             or self.agent_depth > 0
         ):
             return
+        if getattr(self, "_resident_inbox_detached", False) is True:
+            self.notify_project_inbox_publication()
+            return
         event = getattr(self, "_project_inbox_publication_event", None)
         if event is not None:
             event.set()
@@ -358,6 +373,8 @@ class ProjectInboxNotificationMixin:
         into the turn: on timeout the turn goes on and the message arrives at
         the next step boundary.
         """
+        if getattr(self, "_resident_inbox_detached", False) is True:
+            return
         done = getattr(self, "_project_inbox_poll_done", None)
         if done is None:
             await self._check_project_inbox()

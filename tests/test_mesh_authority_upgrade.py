@@ -106,10 +106,10 @@ def test_offline_upgrade_recovers_exact_durable_midpoint(tmp_path, monkeypatch, 
     assert trust.record.read_bytes() == target
 
 
-def bootstrap_v2(trust, key, *, kind="webauthn"):
+def bootstrap_v2(trust, key, *, kind="webauthn", **policy_updates):
     descriptor = _root(key, kind)
     recovery = root("recovery_root", trust.recovery)
-    tbs = policy_tbs()
+    tbs = policy_tbs(**policy_updates)
     possession = {"version": 2, "purpose": "initial_bootstrap", "operator_root_digest": descriptor["root_key_id"],
                   "recovery_root_key_id": recovery["key_id"], "initial_policy_digest": w.object_digest("policy", tbs),
                   "created_at": w.ts(NOW), "nonce": r.b64(b"a" * 32)}
@@ -210,7 +210,9 @@ def test_compatibility_roundtrip_uses_throwaway_root_migration(tmp_path, monkeyp
                                      "--skip", "session transcript and metadata", "--skip", "project memory and inbox",
                                      "--skip", "accounts metadata", "--skip", "mcp token store"])
     assert main() == 0
-    assert fmt.verify(home).writer_epoch == 28
+    assert fmt.verify(home).writer_epoch == fmt.writer_epoch()
+    with fmt.open_writer(home) as lease:
+        assert lease.observed_epoch == fmt.writer_epoch()
     state = w.decode((home / "mesh" / "authority.json").read_bytes())
     assert state["version"] == 2 and state["root_authorizations"] == []
     assert not migration.exists()

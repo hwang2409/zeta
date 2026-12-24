@@ -1,4 +1,4 @@
-"""Offline epoch-27 to epoch-28 publication and exact crash recovery."""
+"""Upgrade checks and exact crash recovery for the root authorization migration."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from ..core.session_files import atomic_publish_file
+from ..storage_format import ROOT_AUTHORIZATION_EPOCH
 from . import root_authorization as r
 from . import store as s
 from . import wire as w
@@ -86,6 +87,16 @@ def _target(source: dict, migration: bytes, now: datetime) -> dict:
     return {**source, "version": 2, "state_revision": source["state_revision"] + 1, "updated_at": stamp,
             "roots": [recovery, replacement], "certificates": certs, "active_policy": None,
             "replay": replay, "receipts": list(receipts.values()), "root_authorizations": []}
+
+
+def require_clean_upgrade_state(fd: int, observed: int) -> None:
+    """Other epoch advances must not bypass an unfinished root migration."""
+    store = s.Transaction(fd, observed)
+    if store.stage_present():
+        raise w.AuthorityRefusal("root_migration_inconsistent")
+    state = store.read()
+    if observed < ROOT_AUTHORIZATION_EPOCH and state is not None:
+        raise w.AuthorityRefusal("root_migration_inconsistent")
 
 
 def publish(fd: int, observed: int, migration: Path | None, commit_manifest) -> None:

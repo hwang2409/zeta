@@ -641,6 +641,7 @@ ordinary request on the same connection runs (see "ordering and lifecycle rules"
 | `mesh_status_history_day_get` | `1.1` | `mesh_status_v1` | `read` | no |
 | `serve_controller_auth_begin` | `1.1` | `serve_controller_auth_v1` | `controller_read` | no |
 | `serve_controller_auth_complete` | `1.1` | `serve_controller_auth_v1` | `controller_read` | no |
+| `resident_health` | `1.2` | `resident_health_v1` | `controller_read` | no |
 <!-- /generated:methods -->
 
 ## common JSON-RPC shapes
@@ -4642,6 +4643,20 @@ flowchart LR
   status separates `root_authorization` from `parent_root_authorization`. an
   unavailable projection contains only `availability` and `code`; discard old rows.
 
+### distribute an autonomy policy (`mesh_authority_v1` feature)
+
+```text
+$ZETA_HOME/mesh/autonomy.toml → local activation → result.policy → mesh_activate_policy on another home
+```
+
+Run `zeta mesh autonomy activate --expected-state-revision N` locally with the enrolled
+Secure Enclave operator root. The fixed source must be an owner-only, single-link,
+regular file with mode `0600` in the private `mesh` directory. There is no
+home-root fallback. The CLI emits `policy` (`{tbs, root_proof}`) and
+`projection`. Send only `policy` as the `policy` parameter of the existing
+`mesh_activate_policy` method, with `expected_state_revision` from the receiving
+home's `mesh_inspect`. Runtime admission reads the committed authority state, not TOML.
+
 ### mesh status (`mesh_status_v1` feature)
 
 The verified list, get, and event return the receiver-verified status body.
@@ -5691,6 +5706,8 @@ The shared slash registry has this order and surface availability:
 | `project` | yes | show or initialize the current project |
 | `inbox` | yes | list this project's inbox or send a message: `/inbox send [--in-reply-to <attention-id>] <project> <kind> <title> -- <body>` |
 | `relay-authority` | yes | show, set, or clear trusted relay assignment senders: `/relay-authority [set <address>...|clear]` |
+| `resident-budget` | yes | show or enable the resident assignment budget: `/resident-budget [enable]` |
+| `resident-health` | yes | inspect resident session health: `/resident-health <full-session-id>` |
 | `memory` | yes | show, retry, or undo automatic memory updates |
 | `repair-transcript` | yes | repair one corrupt transcript: `/repair-transcript <session> confirm` |
 | `theme` | no | list themes or switch the active theme |
@@ -5855,6 +5872,7 @@ negotiate a feature sees the behavior from before the feature existed.
 | `multi_controller` | none | none | enables up to sixteen controllers, sessionless ones included, with exclusive ownership of attached and parked sessions, connection-local parking, and exact-id reclaim of independent per-session reconnect grace; see [`multi_controller`](#multi_controller) for limits and refusals |
 | `session_in_scope` | none | none | `list_sessions` rows and `state_sessions` items add `in_scope` (`true`, `false`, or `null` when unknown): whether the [session visibility](#session-visibility) rule lets this connection read the session; rows are never hidden |
 | `relay_assignment_senders_v1` | none | none | `session_settings` and `session_settings_changed` add `relay_assignment_senders` and `set_settings` accepts standalone `relay_assignment_senders` full replacement (needs an advanced storage epoch) |
+| `resident_health_v1` | none | none | protocol 1.2 (needs an advanced storage epoch): adds controller-only `resident_health` (`zeta.resident_health_v1`) and `/resident-health <full-session-id>`; with `session_tree_budget_windows_v1`, accepts `assignment_limit: 200` on idle-root `new_session`/`resume`, enables `/resident-budget [enable]`, and projects `session_tree_budget_window.assignments` |
 | `refuse_secrets_v1` | none | none | `skill_write`, `agent_profile_write`, and `home_instruction_write` accept optional `refuse_secrets: true` to refuse secret-looking documents with `-32602` `secret_detected` before any file mutation |
 <!-- /generated:features -->
 
@@ -6025,6 +6043,136 @@ retries (including reordered object keys) recover the same root. Changed valid
 limits or thresholds, or omission of a stored policy, conflict; an invalid
 kind or warning order is invalid before identity classification. Cumulative
 v1 ledger and operation bytes are unchanged and are not migrated.
+
+### Resident assignment budgets and health (`resident_health_v1`)
+
+Protocol 1.2 at development writer epoch 29 (storage feature
+`session_tree_budget_resident_v1`) negotiates `resident_health_v1`. This feature
+gates both resident assignment-budget provisioning/status and the controller-only
+`resident_health` RPC and `/resident-health` slash command. For foreground CLI
+operation (`zeta resident run` / `zeta resident health`), first-run setup,
+restart/crash semantics, and feature-branch development epoch safety, see
+[resident-sessions.md](resident-sessions.md).
+
+To provision a resident assignment budget on an idle top-level root session via
+`new_session` or `resume`, negotiate `session_tree_budget_v1`,
+`session_tree_budget_windows_v1`, and `resident_health_v1`, and pass the exact
+immutable resident configuration:
+
+```json
+{
+  "session_tree_budget": {
+    "request_limit": 9223372036854775807,
+    "token_limit": 5000000,
+    "provider_turn_limit": 9223372036854775807
+  },
+  "session_tree_budget_window": {
+    "kind": "utc_day",
+    "warning_percents": [80],
+    "assignment_limit": 200
+  }
+}
+```
+
+Passing `assignment_limit` without `resident_health_v1` negotiated, with any
+value other than `200`, or with non-resident `session_tree_budget` or
+`warning_percents` returns `-32602` (`invalid params`);
+it is never silently ignored. Provisioning atomically creates version 3 of
+`session_tree_budget.json` or upgrades a matching version-2 ledger while the
+top-level root is idle; a busy or non-root session returns
+`session_tree_budget_enable_busy` (`-32004`), and conflicting limits or policy
+return `session_tree_budget_window_conflict` (`-32005`). `slash_run` also
+exposes `/resident-budget` (read-only), `/resident-budget enable` (idle
+controller write), and `/resident-health <full-session-id>` (read-only, runs
+while busy) when `resident_health_v1` is negotiated.
+
+When both `session_tree_budget_windows_v1` and `resident_health_v1` are
+negotiated on a version-3 root, `new_session`, `resume`, and `status` include
+`session_tree_budget_window.assignments` with exact closed keys:
+
+```json
+{
+  "window_id": "2026-12-17",
+  "starts_at": "2026-12-17T00:00:00Z",
+  "ends_at": "2026-12-18T00:00:00Z",
+  "limit": 200,
+  "used": 0,
+  "remaining": 200,
+  "reconciling": 0
+}
+```
+
+Clients without `resident_health_v1` still receive the unchanged v2
+`session_tree_budget_window` object without `assignments`. Committed
+`session_tree_budget_window_changed` events and outbox rows remain unchanged and
+never include `assignments`. `assignment_limit` is distinct from provider
+`requests`, which continues to count provider attempts only.
+
+When a version-3 ledger's worst-case active-row or in-flight-settlement
+reservation blocks a provider turn or attempt mutation while actual encoded
+bytes remain within 1 MiB, the call fails before dispatch with terminal `error`
+code `session_tree_budget_capacity_reserved` (message `"session tree budget
+capacity reserved"`), leaving the committed ledger unchanged and without
+reporting exhaustion or synthesizing a crossing event.
+
+#### `resident_health` RPC
+
+With `resident_health_v1` negotiated on protocol 1.2 (home writer epoch 29),
+controllers may call `resident_health` without attaching to the resident session:
+
+- **Access:** `controller_read`. Read-only observers and other unauthorized roles
+  never see `resident_health` in `capabilities.requests` and receive `-32008`
+  (`observer_read_only`) if they call it. There is no redacted projection or
+  conditional field deletion.
+- **Unnegotiated:** returns `-32601` (`METHOD_NOT_FOUND`).
+- **Params:** `{"session_id": "<32 lowercase hex>"}` (exact closed key set;
+  prefix or malformed IDs return `-32602`).
+- **Errors:** absent snapshot returns `-32005` (`data.code: "state_unavailable"`);
+  unsafe, malformed, or schema-invalid snapshot returns `-32000`
+  (`data.code: "corrupt_state"`, `data.resource: "resident_health"`).
+- **Result:** exact closed `zeta.resident_health_v1` object with all 11 members
+  always present:
+
+```json
+{
+  "schema": "zeta.resident_health_v1",
+  "session_id": "0123456789abcdef0123456789abcdef",
+  "project_id": "p_0123456789abcdef0123456789abcdef",
+  "process": {"state": "ready", "pid": 12345, "started_at": "2026-12-23T00:00:00.000000Z", "updated_at": "2026-12-23T00:00:15.000000Z", "exit_code": null},
+  "relay": {"state": "live", "address": "node-a/p_0123456789abcdef0123456789abcdef/resident", "reason": null},
+  "inbox": {"state": "healthy", "reason": null, "turn": "idle"},
+  "provider": {"state": "unknown", "reason": null},
+  "memory": {"automatic": false},
+  "assignments": {"window_id": "2026-12-23", "starts_at": "2026-12-23T00:00:00Z", "ends_at": "2026-12-24T00:00:00Z", "limit": 200, "used": 0, "remaining": 200, "reconciling": 0},
+  "tokens": {"window_id": "2026-12-23", "starts_at": "2026-12-23T00:00:00Z", "ends_at": "2026-12-24T00:00:00Z", "limit": 5000000, "used": 0, "remaining": 5000000, "in_flight": 0, "state": "active"},
+  "last_turn": {"started_at": null, "ended_at": null, "outcome": null, "error_code": null}
+}
+```
+
+- **Closed reasons:** `relay.reason`, `inbox.reason`, and `provider.reason` are
+  `null` or one of `assignment_budget_missing`, `assignment_budget_unreadable`,
+  `relay_offline`, `relay_credentials_unavailable`, `relay_credentials_invalid`,
+  `project_inbox_error`, `provider_credentials_unavailable`,
+  `provider_auth_failed`, `provider_offline`, `budget_exhausted`, or
+  `runtime_error`. No prompt, sender list, credential, account identifier, or
+  free-form exception crosses health.
+- **Liveness, identity, freshness, and `stale` semantics:** live health snapshots
+  (`starting`, `ready`, `degraded`, `stopping`) are verified against the session's
+  kernel `flock` execution lease (`sessions/<session_id>/runtime.lease`), exact
+  owner surface `headless`, exact matching `process.pid`, and freshness of
+  `process.updated_at` (60-second staleness window; the resident refreshes its
+  derived health file every 15 seconds off-loop). If the lease is absent, held by
+  another surface or PID, or the snapshot is past the freshness window, the reader
+  returns `process.state: "stale"` with `process.exit_code: null`. PID reuse
+  alone never satisfies liveness.
+- **Terminal states and restart behavior:** clean `SIGTERM` (`exit_code: 0`) and
+  `SIGINT` (`exit_code: 130`) publish `process.state: "stopped"` after owned
+  cleanup and lease release; fatal budget/storage failures (`exit_code: 67` or
+  `70`) publish `process.state: "failed"`. Terminal states remain `stopped` or
+  `failed` after the lease is released. After `SIGTERM` during a `started` turn,
+  terminal `outcome_unknown` reconciliation is deferred until the next resident
+  start, which reconciles once before admitting new assignments and publishes a
+  fresh snapshot with the new process PID.
 
 ## read-only observers
 

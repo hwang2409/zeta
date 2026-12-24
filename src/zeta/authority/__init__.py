@@ -1,5 +1,6 @@
-"""Verifier-only mesh authority policy. No signer or transport is owned here."""
+"""Mesh authority policy and explicit local policy activation."""
 
+from .autonomy_source import AutonomySource, PolicyActivationResult
 from .policy import (
            Admission,
            AdmissionFacts,
@@ -7,6 +8,7 @@ from .policy import (
            AuthorityProjection,
            AuthorityRequest,
            AuthorityTarget,
+           PolicyActivationPreparation,
            TrustedRootPins,
 )
 from .wire import REMOTE_CLOCK_SKEW_SECONDS, AuthorityRefusal
@@ -20,5 +22,8 @@ __all__ = [
            "AuthorityRefusal",
            "AuthorityRequest",
            "AuthorityTarget",
+           "AutonomySource",
+           "PolicyActivationPreparation",
+           "PolicyActivationResult",
            "TrustedRootPins",
 ]

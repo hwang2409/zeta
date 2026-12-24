@@ -15,10 +15,10 @@ from tests.support.owned import hang_guard
 from zeta.core import session_operation as operation
 from zeta.core.session import SessionManager
 from zeta.core.session_operation import transaction
-from zeta.core.session_tree_budget import (
+from zeta.core.session_tree_budget import SessionTreeBudget
+from zeta.core.session_tree_budget.ledger import (
     BudgetLimits,
     BudgetWindowPolicy,
-    SessionTreeBudget,
 )
 from zeta.storage_format import WRITER_EPOCH, advance
 
