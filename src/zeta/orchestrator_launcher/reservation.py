@@ -339,6 +339,49 @@ class SpawnReservation:
                     row["lifecycle"] = asdict(life)
                     self._save(publish, active, row)
 
+    def finish_resident_start(self, authority, *, inbox, generation, lease):
+        """Resume only the publication of this live, adopted headless generation."""
+        with authority._transaction() as transaction:
+            row = self.snapshot(expected_home_fd=transaction.fd)
+            life = _lifecycle(row)
+            if life.state == State.READY and life.publication == Publication.NONE:
+                return
+            proof = _process(row, life)
+            wire.require(row["adapter"] == "headless" and life.state == State.PROCESS_READY
+                         and proof is not None and (proof.pid, proof.birth_token, proof.generation,
+                                                     proof.execution_epoch) == (
+                             os.getpid(), live_birth(os.getpid()), generation, lease.epoch,
+                         ), "effect_conflict")
+            with session_directory(self.home / "sessions", row["session_id"], lifetime=True) as (_, fd):
+                lease.assert_adopted(fd, "headless")
+                lease.assert_owned(proof.execution_epoch)
+            inbox._ensure_directories(row["project_id"])
+            if life.publication == Publication.NOT_PUBLISHED:
+                revision, _ = self.begin_publication(transaction, life.revision, now=authority._now())
+            else:
+                revision = life.revision
+            if life.publication != Publication.COMMITTED:
+                life = self.commit_publication(transaction, revision, inbox=inbox, now=authority._now())
+            self._ready_from_publication(transaction, life, inbox)
+
+    def _ready_from_publication(self, transaction, expected, inbox):
+        with storage.locked(self.home, self.device, create=True, expected_home_fd=transaction.fd) as (
+            publish, active, retired,
+        ):
+            row = active["records"].get(self.operation_digest)
+            wire.require(row is not None, "effect_missing")
+            life = _checked(row, self.operation_digest)
+            wire.require(life == expected and life.publication == Publication.COMMITTED, "effect_conflict")
+            self._unique_publication(active, retired, row)
+            owner = ControlOwner(transaction)
+            with owner.locked() as (_, controls):
+                state = transaction.read()
+                owner.require_exact_rows(state, controls)
+                with inbox._held_directories(row["project_id"]) as dirs:
+                    self.join_publication(state, owner, controls, row, inbox, dirs)
+                    row["lifecycle"] = asdict(life.advance(life.revision, State.READY))
+                    self._save(publish, active, row)
+
     def begin_publication(self, transaction, revision, *, now):
         """Reserve delivery before returning screened bytes to the inbox owner."""
         store.require_lock()
@@ -405,16 +448,8 @@ class SpawnReservation:
             wire.require(row is not None, "effect_missing")
             life = _checked(row, self.operation_digest)
             wire.require(life.publication == Publication.COMMITTED, "effect_conflict")
-            publication = row["initial_work"]
-            mid, project = publication["id"], row["project_id"]
-            for key, other in active["records"].items():
-                if key != self.operation_digest:
-                    _checked(other, key)
-                    wire.require((other["initial_work"] or {}).get("id") != mid
-                                 and other["join"] != row["join"], "effect_ambiguous")
-            for other in retired["entries"].values():
-                wire.require(type(other) is dict and other.get("launcher_operation_digest") != self.operation_digest,
-                             "effect_ambiguous")
+            project = row["project_id"]
+            self._unique_publication(active, retired, row)
             owner = ControlOwner(transaction)
             with owner.locked() as (_, controls):
                 state = transaction.read()
@@ -425,6 +460,17 @@ class SpawnReservation:
                 ):
                     stage, record, _ = self.join_publication(state, owner, controls, row, inbox, dirs)
                     yield dirs, stage, record
+
+    def _unique_publication(self, active, retired, row):
+        mid = row["initial_work"]["id"]
+        for key, other in active["records"].items():
+            if key != self.operation_digest:
+                _checked(other, key)
+                wire.require((other["initial_work"] or {}).get("id") != mid
+                             and other["join"] != row["join"], "effect_ambiguous")
+        for other in retired["entries"].values():
+            wire.require(type(other) is dict and other.get("launcher_operation_digest") != self.operation_digest,
+                         "effect_ambiguous")
 
     def join_publication(self, state, owner, controls, row, inbox, dirs):
         """Prove the publication in one authority/launcher/custody/inbox snapshot."""

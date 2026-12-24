@@ -788,6 +788,12 @@ class ResidentSession:
                         _launcher_handoff.mark_resident_ready, resolved_home, session_id, project_id,
                         target.opened.store.execution_lease,
                     ))
+                    reservation = SpawnReservation(resolved_home, _launcher_handoff.device, _launcher_handoff.operation_digest)
+                    await DeferredCancellation().finish(asyncio.to_thread(
+                        reservation.finish_resident_start, AuthorityPolicy(resolved_home, sessions=resident._manager),
+                        inbox=resident._execution._inbox(), generation=_launcher_handoff.generation,
+                        lease=target.opened.store.execution_lease,
+                    ))
         except BudgetError as exc:
             await resident.close(
                 "budget_unreadable",

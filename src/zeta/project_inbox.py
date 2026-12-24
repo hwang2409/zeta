@@ -436,6 +436,7 @@ class ProjectInbox:
         from .orchestrator_launcher.inbox import publications
 
         with (
+            _storage_errors(),
             publications(self, project) as proof,
             self._lock(project, exclusive=exclusive) as fd,
             self._directory_handles(fd, create=exclusive) as dirs,

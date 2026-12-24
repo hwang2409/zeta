@@ -670,7 +670,7 @@ def _assert_resident_handoff(tmp_path, trust, manager, command, node, inbox, rel
     ))
     asyncio.run(provision_resident(reservation, config, command.request, trust.policy, manager, prepared))
     proof = start_resident(reservation, config)
-    expected = State.READY if command.request.initial_work is None else State.PROCESS_READY
+    expected = State.READY
     try:
         deadline = monotonic() + 10
         while monotonic() < deadline:
@@ -687,7 +687,7 @@ def _assert_resident_handoff(tmp_path, trust, manager, command, node, inbox, rel
         else:
             pytest.fail("launcher-created resident did not open its lease")
         assert health.process["pid"] == proof.pid
-        if expected == State.READY:
+        if command.request.initial_work is None:
             stop = decode_control(wire.canonical({
                 "version": 1, "action": "stop", "operation_id": "stop-test", "project_id": node.project_id,
                 "spawn_operation_id": command.request.operation_id,
@@ -721,12 +721,12 @@ def _assert_resident_handoff(tmp_path, trust, manager, command, node, inbox, rel
             else:
                 pytest.fail("cooperative stop did not release the exact process and lease")
             return
+        committed = reservation.snapshot()
+        assert committed["lifecycle"]["publication"] == "published_committed"
+        assert b"canonical_request" not in (trust.home / "mesh" / custody.FILE).read_bytes()
         with trust.policy._transaction() as transaction:
-            revision, _ = reservation.begin_publication(
-                transaction, reservation.snapshot()["lifecycle"]["revision"], now=trust.clock.now,
-            )
-            committed = reservation.commit_publication(transaction, revision, inbox=inbox, now=trust.clock.now)
-        assert committed.state == State.PROCESS_READY
+            initial = reservation.prove_publication(transaction, inbox=inbox)
+        assert initial["title"] == command.request.initial_work.title
         mid = "5" * 32
         work = dict(relay_row, id=mid, to=address, to_session_id=session, title="relay work", body="check status",
                     created_at=wire.ts(trust.clock.now), expires_at=wire.ts(trust.clock.now + timedelta(minutes=1)))
@@ -783,7 +783,7 @@ def _assert_resident_handoff(tmp_path, trust, manager, command, node, inbox, rel
         assert replacement.execution_epoch != proof.execution_epoch
         deadline = monotonic() + 10
         while monotonic() < deadline:
-            if reservation.snapshot()["lifecycle"]["state"] == State.PROCESS_READY:
+            if reservation.snapshot()["lifecycle"]["state"] == State.READY:
                 break
             sleep(0.05)
         else:
