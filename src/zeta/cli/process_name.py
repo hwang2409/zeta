@@ -21,6 +21,7 @@ _TEMP_PREFIX = ".zeta-tmp-"
 _DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 _UV_CPYTHON_RE = re.compile(r"cpython-\d+\.\d+\.\d+-macos-(aarch64|x86_64)-none")
 _ALIAS_DIR_RE = re.compile(r"cpython-\d+\.\d+\.\d+-macos-(aarch64|x86_64)-none-[0-9a-f]{16}")
+_EXEC_RESTORED = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -304,7 +305,7 @@ def _publish_stable_alias(qualified: _QualifiedSource) -> tuple[Path, int] | Non
             return _no_rename("home.disabled")
         with ExitStack() as stack:
             stage = "home.verify"
-            directory = private_dir(zeta_home, create=True)
+            directory = private_dir(zeta_home, create=False)
             if isinstance(directory, Absent):
                 return _no_rename("home.absent")
             home_fd = stack.enter_context(directory).fd
@@ -356,15 +357,86 @@ def _exec_alias(alias: Path, lock_fd: int) -> None:
         os.close(lock_fd)
 
 
+def _home_storage_admitted(zeta_home: Path) -> bool:
+    from .._unix_permissions import UnsafeDirectory
+    from ..storage_format import StorageFormatError, verify
+
+    try:
+        verify(zeta_home)
+    except UnsafeDirectory as exc:
+        _no_rename(f"home.verify.{exc.kind}")
+        return False
+    except StorageFormatError:
+        _no_rename("home.storage_unadmitted")
+        return False
+    except OSError as exc:
+        _no_rename("home.storage_verify", exc)
+        return False
+    return True
+
+
 def _name_darwin_process() -> None:
     # Darwin tmux reads the kernel comm field, set from the executable's real
     # basename at exec. Rewriting argv or using a symlink won't change it.
     # Keep the alias at a stable path under ZETA_HOME keyed to the exact
     # uv-managed CPython build so macOS TCC sees one stable binary identity.
+    # Never write into an unadmitted home: only publish here when the home
+    # already passes read-only storage-format verification; fresh/empty homes
+    # defer alias publication until after open_writer admits them.
+    global _EXEC_RESTORED
     if _restore_after_exec():
+        _EXEC_RESTORED = True
+        return
+    _EXEC_RESTORED = False
+    qualified = _qualify_darwin_source()
+    if qualified is None:
+        return
+    zeta_home = _zeta_home()
+    if zeta_home is None:
+        _no_rename("home.disabled")
+        return
+    if not _home_storage_admitted(zeta_home):
+        return
+    published = _publish_stable_alias(qualified)
+    if published is None:
+        return
+    alias, lock_fd = published
+    _exec_alias(alias, lock_fd)
+
+
+def ensure_darwin_process_name_after_admission(home: Path) -> None:
+    """Admit ``home`` via storage_format and exec the stable macOS alias if not yet renamed.
+
+    Called by console surfaces after pre-writer checks and before creating sessions
+    or binding transports, so empty/missing homes still get a stable TCC identity and
+    ``zeta`` process name while refused homes are never mutated.
+    """
+    global _EXEC_RESTORED
+    if (
+        _EXEC_RESTORED
+        or sys.platform != "darwin"
+        or Path(sys.argv[0]).name != "zeta"
+        or sys.argv != sys.orig_argv[1:]
+    ):
+        return
+    if _restore_after_exec():
+        _EXEC_RESTORED = True
         return
     qualified = _qualify_darwin_source()
     if qualified is None:
+        return
+    zeta_home = _zeta_home()
+    if zeta_home is None:
+        _no_rename("home.disabled")
+        return
+    from .._unix_permissions import UnsafeDirectory
+    from ..storage_format import open_writer
+
+    try:
+        with open_writer(home):
+            pass
+    except UnsafeDirectory as exc:
+        _no_rename(f"home.verify.{exc.kind}")
         return
     published = _publish_stable_alias(qualified)
     if published is None:

@@ -27,11 +27,17 @@ from tests.support.processes import (
     wait_path,
 )
 from tests.support.sockets import short_socket_path
+from tests.support.storage_homes import (
+    STORAGE_HOME_SHAPES,
+    initialize_storage_home,
+    prepared_storage_home,
+)
 from zeta import _unix_permissions
 from zeta.cli import process_name
 from zeta.cli.main import build_parser, main
 from zeta.core.commands.completion import completion_script
 from zeta.project_registry import ProjectRegistry
+from zeta.storage_format import StorageFormatError
 
 
 @contextmanager
@@ -217,7 +223,7 @@ def _configure_fake_darwin_launch(
 def test_darwin_process_name_update_cleanup_and_second_pass(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    home = tmp_path / "zeta-home"
+    home = initialize_storage_home(tmp_path / "zeta-home")
     exec_calls: list[tuple[Path, list[str], dict[str, str]]] = []
 
     def fake_execve(path: os.PathLike[str] | str, argv: list[str], env: dict[str, str]) -> None:
@@ -337,7 +343,7 @@ def test_darwin_process_name_concurrent_copy_fallback_is_atomic(
 def test_darwin_process_name_reopens_lock_after_create_race(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    home = tmp_path / "zeta-home"
+    home = initialize_storage_home(tmp_path / "zeta-home")
     payload = b"#!/bin/sh\necho lock-race\n"
     base, venv, py = _make_fake_uv_python(
         tmp_path / "uv", "cpython-3.14.10-macos-aarch64-none", payload
@@ -378,7 +384,7 @@ def test_darwin_process_name_reopens_lock_after_create_race(
 def test_darwin_process_name_cross_key_interleaving_preserves_exec_alias(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    home = tmp_path / "zeta-home"
+    home = initialize_storage_home(tmp_path / "zeta-home")
 
     payload_a = b"#!/bin/sh\necho build-a\n"
     payload_b = b"#!/bin/sh\necho build-b\n"
@@ -636,10 +642,123 @@ def test_darwin_process_name_refuses_unsafe_zeta_home_without_mutation(
 
 
 @pytest.mark.platform
+@pytest.mark.parametrize("shape", ("missing", *STORAGE_HOME_SHAPES))
+def test_darwin_process_name_does_not_mutate_unadmitted_homes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, shape: str
+) -> None:
+    home = tmp_path / f"home-{shape}"
+    base, venv, py = _make_fake_uv_python(
+        tmp_path / "uv", "cpython-3.14.10-macos-aarch64-none", b"#!/bin/sh\necho gated\n"
+    )
+    _configure_fake_darwin_launch(monkeypatch, home, base, venv, py)
+
+    exec_calls: list[Path] = []
+
+    def fake_execve(path: os.PathLike[str] | str, *_args: object) -> None:
+        exec_calls.append(Path(path))
+
+    monkeypatch.setattr(os, "execve", fake_execve)
+
+    if shape == "missing":
+        process_name._name_console_process()
+        assert not exec_calls
+        assert not home.exists()
+        process_name.ensure_darwin_process_name_after_admission(home)
+        assert len(exec_calls) == 1
+        assert exec_calls[0].is_relative_to(home.resolve())
+        assert (home / "storage-format.json").is_file()
+        return
+
+    with prepared_storage_home(home, shape):  # type: ignore[arg-type]
+        before = sorted(p.relative_to(home).as_posix() for p in home.rglob("*"))
+        process_name._name_console_process()
+        assert not exec_calls
+        assert not (home / "run").exists()
+        assert sorted(p.relative_to(home).as_posix() for p in home.rglob("*")) == before
+        if shape == "empty":
+            process_name.ensure_darwin_process_name_after_admission(home)
+            assert len(exec_calls) == 1
+            assert exec_calls[0].is_relative_to(home.resolve())
+            assert (home / "storage-format.json").is_file()
+        elif shape != "locked":
+            with pytest.raises(StorageFormatError):
+                process_name.ensure_darwin_process_name_after_admission(home)
+            assert not exec_calls
+            assert not (home / "run").exists()
+
+
+@pytest.mark.platform
+@pytest.mark.parametrize("surface", ("headless", "tui"))
+@pytest.mark.parametrize("shape", ("missing", "empty", "too-new"))
+def test_darwin_process_name_no_session_admits_fresh_and_refuses_incompatible(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, surface: str, shape: str
+) -> None:
+    from zeta.cli.retention import create_tui_app
+
+    home = tmp_path / f"home-{surface}-{shape}"
+    base, venv, py = _make_fake_uv_python(
+        tmp_path / "uv", "cpython-3.14.10-macos-aarch64-none", b"#!/bin/sh\necho no-session\n"
+    )
+    _configure_fake_darwin_launch(monkeypatch, home, base, venv, py)
+    monkeypatch.chdir(tmp_path)
+
+    class _ExecCalled(BaseException):
+        pass
+
+    exec_calls: list[Path] = []
+
+    def fake_execve(path: os.PathLike[str] | str, *_args: object) -> None:
+        exec_calls.append(Path(path))
+        raise _ExecCalled()
+
+    monkeypatch.setattr(os, "execve", fake_execve)
+
+    def run_surface() -> int | None:
+        if surface == "headless":
+            return main(["--provider", "codex", "--no-session", "-p", "hi"])
+        monkeypatch.setattr("zeta.tui.stderr_capture.sys_isatty", lambda: True)
+        args = build_parser().parse_args(["--provider", "codex", "--no-session"])
+        create_tui_app(args, lambda _msg: None, lambda _exc: False)
+        return None
+
+    if shape == "missing":
+        process_name._name_console_process()
+        assert not exec_calls
+        assert not home.exists()
+        with pytest.raises(_ExecCalled):
+            run_surface()
+        assert len(exec_calls) == 1
+        assert exec_calls[0].is_relative_to(home.resolve())
+        assert (home / "storage-format.json").is_file()
+        return
+
+    with prepared_storage_home(home, shape):  # type: ignore[arg-type]
+        before = sorted(p.relative_to(home).as_posix() for p in home.rglob("*"))
+        process_name._name_console_process()
+        assert not exec_calls
+        assert sorted(p.relative_to(home).as_posix() for p in home.rglob("*")) == before
+        if shape == "empty":
+            with pytest.raises(_ExecCalled):
+                run_surface()
+            assert len(exec_calls) == 1
+            assert exec_calls[0].is_relative_to(home.resolve())
+            assert (home / "storage-format.json").is_file()
+        else:
+            if surface == "headless":
+                assert run_surface() == 2
+            else:
+                with pytest.raises(StorageFormatError):
+                    run_surface()
+            assert not exec_calls
+            assert not (home / "run").exists()
+            assert sorted(p.relative_to(home).as_posix() for p in home.rglob("*")) == before
+
+
+@pytest.mark.platform
 def test_darwin_process_name_does_not_hide_exec_failure(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    home = tmp_path / "zeta-home"
+    home = initialize_storage_home(tmp_path / "zeta-home")
     base, venv, py = _make_fake_uv_python(
         tmp_path / "uv", "cpython-3.14.10-macos-aarch64-none", b"#!/bin/sh\necho fail\n"
     )
