@@ -2,19 +2,19 @@
 
 from __future__ import annotations
 
-from ....resident.health import (
+from ...resident.health import (
     ResidentHealthError,
     ResidentHealthInvalidError,
     read_resident_health,
     valid_resident_session_id,
 )
-from ...resource_protocol import Access, ResourceMethod, require_params, run_owner
+from ..resource_protocol import Access, ResourceMethod, require_params, run_owner
 
 FEATURE = "resident_health_v1"
 
 
 async def resident_health(client, request_id, params, controller):
-    from ...protocol import ErrorDescriptor, ProtocolError, invalid_resource_params
+    from ..protocol import ErrorDescriptor, ProtocolError, invalid_resource_params
 
     del request_id, controller
     require_params(params, "session_id")

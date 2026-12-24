@@ -12,20 +12,22 @@ from ...agent import recovery_lease
 from ...core.checkpoints.mutation import ConversationDedupeConflict
 from ...core.session_tree_budget import (
     RESIDENT_ASSIGNMENT_LIMIT,
+    BudgetEnableBusy,
+    ExternalHarnessBudgetRefusal,
+    SessionTreeBudget,
+    format_resident_assignment_status,
+)
+from ...core.session_tree_budget.ledger import (
     RESIDENT_LIMITS,
     RESIDENT_WINDOW_POLICY,
     BudgetConflict,
-    BudgetEnableBusy,
     BudgetError,
     BudgetLimits,
     BudgetSnapshot,
     BudgetUpdate,
     BudgetWindowPolicy,
     BudgetWindowSnapshot,
-    ExternalHarnessBudgetRefusal,
-    SessionTreeBudget,
     compare_budget_config,
-    format_resident_assignment_status,
 )
 from ...protocol.types import StreamEvent, StreamEventType
 from ...storage_format import (

@@ -29,7 +29,7 @@ from ...checkpoints.mutation import (
     _ResidentPatch,
     execute_mutation,
 )
-from ...session_tree_budget import WINDOW_EVENT_KEY, WINDOW_EVENT_ROW
+from ...session_tree_budget.ledger import WINDOW_EVENT_KEY, WINDOW_EVENT_ROW
 from .._pending_prompts import (
     PendingPromptsClosedError,
     PendingPromptWriterReloadedError,

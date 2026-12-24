@@ -1144,20 +1144,14 @@ def advance(home: str | Path, *, expected_epoch: int, target_epoch: int | None =
         if root_migration is not None and not root_transition:
             raise StorageFormatError("root_migration_input_unused")
         if target >= ROOT_AUTHORIZATION_EPOCH:
-            from .authority.store import Transaction
-            from .authority.upgrade import publish
+            from .authority.upgrade import publish, require_clean_upgrade_state
             from .authority.wire import AuthorityRefusal
 
             try:
-                store = Transaction(fd, observed)
                 if root_transition and observed in (expected_epoch, target):
                     publish(fd, observed, root_migration, _publish_manifest)
                     return
-                if store.stage_present():
-                    raise AuthorityRefusal("root_migration_inconsistent")
-                state = store.read()
-                if observed < ROOT_AUTHORIZATION_EPOCH and state is not None:
-                    raise AuthorityRefusal("root_migration_inconsistent")
+                require_clean_upgrade_state(fd, observed)
             except AuthorityRefusal as exc:
                 raise StorageFormatError(exc.code) from None
             except OSError:

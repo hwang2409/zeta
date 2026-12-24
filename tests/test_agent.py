@@ -8917,11 +8917,8 @@ async def test_resumed_native_lead_readies_bundle_after_nested_recovery(
     from tests.test_notification_lanes import deliver
     from zeta.agent import resume_child
     from zeta.context_eviction.notification_lanes import is_notification_receipt
-    from zeta.core.session_tree_budget import (
-        BudgetLimits,
-        BudgetSource,
-        SessionTreeBudget,
-    )
+    from zeta.core.session_tree_budget import SessionTreeBudget
+    from zeta.core.session_tree_budget.ledger import BudgetLimits, BudgetSource
 
     usage = {"input_tokens": 1, "output_tokens": 1}
 

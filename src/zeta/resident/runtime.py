@@ -34,13 +34,15 @@ from ..core.session import (
 from ..core.session_execution import SessionOwnedError
 from ..core.session_tree_budget import (
     RESIDENT_ASSIGNMENT_LIMIT,
-    RESIDENT_TOKEN_LIMIT,
-    BudgetError,
-    BudgetUpdate,
-    BudgetWindowSnapshot,
     ResidentBudgetMissingError,
     SessionTreeBudget,
     UtcWindowClock,
+)
+from ..core.session_tree_budget._resident import RESIDENT_TOKEN_LIMIT
+from ..core.session_tree_budget.ledger import (
+    BudgetError,
+    BudgetUpdate,
+    BudgetWindowSnapshot,
 )
 from ..core.store import TranscriptLoadError
 from ..project_errors import ProjectNotFoundError, ProjectRegistryError

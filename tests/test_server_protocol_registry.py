@@ -311,7 +311,7 @@ _OWNER_FAILURE_CASES = {
     "account_list": ("zeta.accounts.AccountStore.catalog_snapshot", {}),
     "process_status": ("zeta.server.handlers.resources.process_status.read_process_status", {}),
     "resident_health": (
-        "zeta.server.handlers.resources.resident_health.read_resident_health",
+        "zeta.server.handlers.resident_health.read_resident_health",
         {"session_id": "0" * 32},
     ),
     "telemetry_operation_evidence": (

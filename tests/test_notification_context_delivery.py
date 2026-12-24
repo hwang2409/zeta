@@ -24,7 +24,8 @@ from tests.test_notification_context_registry import (
 from zeta.agent._delivery_notifications import _select_notification_delivery
 from zeta.agent.pending_delivery import StepDeliveryFlow
 from zeta.core.context import ContextAssembler
-from zeta.core.session_tree_budget import BudgetLimits, BudgetSource, SessionTreeBudget
+from zeta.core.session_tree_budget import SessionTreeBudget
+from zeta.core.session_tree_budget.ledger import BudgetLimits, BudgetSource
 from zeta.core.store import ConversationStore
 from zeta.core.store._step_delivery import NotificationInput
 from zeta.core.store.notification_context import (

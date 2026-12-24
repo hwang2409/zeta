@@ -26,14 +26,14 @@ from zeta.core import session_tree_budget
 from zeta.core.session import SessionManager
 from zeta.core.session_tree_budget import (
     RESIDENT_ASSIGNMENT_LIMIT,
-    RESIDENT_TOKEN_LIMIT,
     BudgetCapacityRefusal,
-    BudgetSource,
     RelayEnvelope,
     SessionTreeBudget,
     render_resident_reply_body,
     resident_reply_id,
 )
+from zeta.core.session_tree_budget._resident import RESIDENT_TOKEN_LIMIT
+from zeta.core.session_tree_budget.ledger import BudgetSource
 from zeta.project_inbox import ProjectInbox
 from zeta.project_registry import ProjectRegistry
 from zeta.protocol.types import (

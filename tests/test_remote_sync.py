@@ -3820,7 +3820,7 @@ def test_ssh_operation_round_trip_validates_versioned_settings(tmp_path, monkeyp
         OperationArtifact,
         OperationIdentity,
     )
-    from zeta.core.session_tree_budget import BudgetLimits, BudgetWindowPolicy
+    from zeta.core.session_tree_budget.ledger import BudgetLimits, BudgetWindowPolicy
 
     _install_ssh_shim(tmp_path, monkeypatch)
     source, target = tmp_path / "source", tmp_path / "target"

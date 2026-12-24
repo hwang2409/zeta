@@ -732,7 +732,7 @@ async def test_relay_authority_command_reaches_viewed_tui_status_card(tmp_path, 
 
 @pytest.mark.asyncio
 async def test_resident_budget_command_reaches_viewed_tui_status_card_and_bar(tmp_path, monkeypatch):
-    from zeta.core.session_tree_budget import BudgetWindowSnapshot
+    from zeta.core.session_tree_budget.ledger import BudgetWindowSnapshot
     from zeta.storage_format import advance
     from zeta.tui.layout import viewed_session_status
     from zeta.tui.render import format_status

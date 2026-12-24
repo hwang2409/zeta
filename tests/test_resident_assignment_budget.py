@@ -26,31 +26,34 @@ from zeta.core import session_files, session_tree_budget
 from zeta.core.context_parts.admission import SessionRequestAdmission
 from zeta.core.session import SessionManager
 from zeta.core.session_tree_budget import (
+    RESIDENT_ASSIGNMENT_LIMIT,
+    BudgetCapacityRefusal,
+    BudgetEnableBusy,
+    RelayEnvelope,
+    SessionTreeBudget,
+    render_resident_reply_body,
+    resident_reply_id,
+)
+from zeta.core.session_tree_budget import ledger as budget_ledger
+from zeta.core.session_tree_budget._resident import (
+    _MAX_RESIDENT_RECONCILIATION,
+    _MAX_RESIDENT_RECORD_BYTES,
+    canonical_record_bytes,
+)
+from zeta.core.session_tree_budget.ledger import (
     _MAX_ATTEMPT_TOKENS,
     _MAX_BYTES,
     _MAX_LIMIT,
-    RESIDENT_ASSIGNMENT_LIMIT,
     RESIDENT_LIMITS,
     RESIDENT_WINDOW_POLICY,
-    BudgetCapacityRefusal,
     BudgetConflict,
     BudgetCounters,
-    BudgetEnableBusy,
     BudgetError,
     BudgetLimits,
     BudgetSource,
     BudgetWindowPolicy,
     BudgetWindowSnapshot,
-    RelayEnvelope,
-    SessionTreeBudget,
     _WindowLedger,
-    render_resident_reply_body,
-    resident_reply_id,
-)
-from zeta.core.session_tree_budget._resident import (
-    _MAX_RESIDENT_RECONCILIATION,
-    _MAX_RESIDENT_RECORD_BYTES,
-    canonical_record_bytes,
 )
 from zeta.memory.provider import complete_reconciliation
 from zeta.protocol.types import MessageOrigin, StreamEventType
@@ -949,7 +952,7 @@ async def test_active_reconciliation_zero_markers_rollover_stage_terminal_reply_
 
 async def test_unacknowledged_renewal_does_not_reserve_the_second_rollover(tmp_path, monkeypatch):
     # test-contract: seam lower only the ceiling to reach capacity with public admissions.
-    monkeypatch.setattr(session_tree_budget, "_MAX_BYTES", 3780)
+    monkeypatch.setattr(budget_ledger, "_MAX_BYTES", 3780)
     home, sidecar = _setup_home(tmp_path)
     clock = Clock()
     owner = SessionTreeBudget(home, _ROOT_ID, _OWNER_INC, clock=clock)
@@ -1012,7 +1015,7 @@ async def test_unacknowledged_renewal_does_not_reserve_the_second_rollover(tmp_p
 ])
 async def test_v3_publication_capacity_lifetime(tmp_path, monkeypatch, stop, published):
     # test-contract: seam one reserved row fits with the stored renewal, but two do not.
-    monkeypatch.setattr(session_tree_budget, "_MAX_BYTES", 3100)
+    monkeypatch.setattr(budget_ledger, "_MAX_BYTES", 3100)
     home, sidecar = _setup_home(tmp_path)
     clock = Clock()
     owner = SessionTreeBudget(home, _ROOT_ID, _OWNER_INC, clock=clock)

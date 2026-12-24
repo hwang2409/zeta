@@ -25,10 +25,12 @@ from zeta.cli.main import main
 from zeta.core.session import SessionManager
 from zeta.core.session_tree_budget import (
     RESIDENT_ASSIGNMENT_LIMIT,
-    RESIDENT_LIMITS,
-    RESIDENT_TOKEN_LIMIT,
-    RESIDENT_WINDOW_POLICY,
     SessionTreeBudget,
+)
+from zeta.core.session_tree_budget._resident import RESIDENT_TOKEN_LIMIT
+from zeta.core.session_tree_budget.ledger import (
+    RESIDENT_LIMITS,
+    RESIDENT_WINDOW_POLICY,
 )
 from zeta.project_registry import ProjectRegistry
 from zeta.relay.client import exchange_enrollment

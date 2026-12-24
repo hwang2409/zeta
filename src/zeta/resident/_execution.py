@@ -17,12 +17,12 @@ from ..agent.pending_delivery import (
 from ..core.checkpoints import ConversationEntry
 from ..core.session import SessionError, SessionMetadata
 from ..core.session_tree_budget import (
-    BudgetError,
     RelayEnvelope,
     ReplyIntent,
     ResidentReconciliation,
     ResidentReplyReason,
 )
+from ..core.session_tree_budget.ledger import BudgetError
 from ..core.thread_call import run_must_complete_thread_call
 from ..project_errors import ProjectRegistryError
 from ..project_inbox import (
@@ -32,6 +32,10 @@ from ..project_inbox import (
     ProjectInbox,
 )
 from ..project_inbox_provenance import decorate, is_trusted
+from ..project_inbox_replies.resident import (
+    claim_resident_replies,
+    complete_resident_replies,
+)
 from ..project_inbox_sent.notifications import NEUTRAL_INBOX_TEXT
 from ..protocol.types import ErrorInfo, StreamEventType
 from ..relay.client import RelayError, RelayProtocolError, RelayTransportError
@@ -570,7 +574,7 @@ class ResidentExecutionOwner:
         outcomes = {aid: intent.body_code for aid, intent in unique.items()}
         try:
             done = await run_must_complete_thread_call(
-                lambda: inbox.claim_resident_replies(session.project_id, session.session_id, outcomes)
+                lambda: claim_resident_replies(inbox, session.project_id, session.session_id, outcomes)
             )
         except InboxBusyError:
             self._mark_inbox_degraded()
@@ -606,8 +610,8 @@ class ResidentExecutionOwner:
         if ready:
             try:
                 await run_must_complete_thread_call(
-                    lambda: inbox.complete_resident_replies(
-                        session.project_id, session.session_id, ready
+                    lambda: complete_resident_replies(
+                        inbox, session.project_id, session.session_id, ready
                     )
                 )
             except InboxBusyError:

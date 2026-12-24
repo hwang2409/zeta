@@ -181,11 +181,8 @@ async def test_main_epoch_16_advances_all_final_shapes_to_17(tmp_path):
     from zeta.core.session import SessionManager
     from zeta.core.session_operation import OPERATION_FILE, InitialSessionSettings
     from zeta.core.session_operation.transaction import PreparedInitialSession
-    from zeta.core.session_tree_budget import (
-        BudgetLimits,
-        BudgetWindowPolicy,
-        SessionTreeBudget,
-    )
+    from zeta.core.session_tree_budget import SessionTreeBudget
+    from zeta.core.session_tree_budget.ledger import BudgetLimits, BudgetWindowPolicy
     from zeta.core.store import ConversationStore
 
     predecessor, port = 16, 17

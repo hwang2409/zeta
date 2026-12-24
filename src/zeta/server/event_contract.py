@@ -11,7 +11,7 @@ from ..core.delivery_tool_policy import (
     PolicyError,
     PolicyRevision,
 )
-from ..core.session_tree_budget import (
+from ..core.session_tree_budget.ledger import (
     BudgetError,
     BudgetSnapshot,
     BudgetWindowSnapshot,

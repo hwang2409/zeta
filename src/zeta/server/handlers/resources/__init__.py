@@ -1,5 +1,6 @@
 """Serve resource families, each with a local feature flag and method list."""
 
+from .. import resident_health
 from . import (
     account_list,
     agent_catalog,
@@ -19,7 +20,6 @@ from . import (
     process_status,
     project_init,
     project_writes,
-    resident_health,
     session_read,
     telemetry_evidence,
 )

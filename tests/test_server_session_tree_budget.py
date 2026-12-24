@@ -15,7 +15,7 @@ from tests.test_server import _connect, _event, _read, _request
 from tests.test_session_tree_budget_enforcement import _Attempt, _Backend, _end
 from zeta.agent import runner
 from zeta.core import session_tree_budget as budget_module
-from zeta.core.session_tree_budget import (
+from zeta.core.session_tree_budget.ledger import (
     BudgetSnapshot,
     BudgetSource,
     BudgetWindowSnapshot,

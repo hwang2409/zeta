@@ -2413,7 +2413,7 @@ def test_rate_limit_hold_renders_as_waiting_text() -> None:
 def test_scrollback_stream_events_render() -> None:
     from tests.test_mesh_root_effects import CAP, FACTS
     from tests.test_mesh_status import sample
-    from zeta.core.session_tree_budget import _window_event_id
+    from zeta.core.session_tree_budget.ledger import _window_event_id
 
     window = "2026-12-14"
     warning = {"metric": "tokens", "threshold_percent": 70, "source_session_id": "root", "source_kind": "foreground"}

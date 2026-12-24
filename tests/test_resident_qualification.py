@@ -56,14 +56,16 @@ from zeta.core.session import SessionManager
 from zeta.core.session_execution import execution_owner_state
 from zeta.core.session_tree_budget import (
     RESIDENT_ASSIGNMENT_LIMIT,
-    RESIDENT_LIMITS,
-    RESIDENT_TOKEN_LIMIT,
-    RESIDENT_WINDOW_POLICY,
-    BudgetSource,
     RelayEnvelope,
     SessionTreeBudget,
     render_resident_reply_body,
     resident_reply_id,
+)
+from zeta.core.session_tree_budget._resident import RESIDENT_TOKEN_LIMIT
+from zeta.core.session_tree_budget.ledger import (
+    RESIDENT_LIMITS,
+    RESIDENT_WINDOW_POLICY,
+    BudgetSource,
 )
 from zeta.project_inbox import ProjectInbox
 from zeta.project_registry import ProjectRegistry

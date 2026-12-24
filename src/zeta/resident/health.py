@@ -25,9 +25,11 @@ from ..core.session_execution import (
 )
 from ..core.session_files import SessionError, open_session_file
 from ..core.session_tree_budget import (
+    format_resident_assignment_status,
+)
+from ..core.session_tree_budget._resident import (
     RESIDENT_TOKEN_LIMIT,
     ResidentAssignmentSnapshot,
-    format_resident_assignment_status,
 )
 from ..project_schema import PROJECT_ID_PATTERN
 from ..relay.address import valid_address

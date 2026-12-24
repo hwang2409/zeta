@@ -35,7 +35,7 @@ from zeta.core.child_spawn_operation import (
 )
 from zeta.core.hooks import _parse_hooks
 from zeta.core.session_operation import _canonical, _decode_operation
-from zeta.core.session_tree_budget import (
+from zeta.core.session_tree_budget.ledger import (
     _window_event_id,
     _WindowLedger,
     parse_window_event,

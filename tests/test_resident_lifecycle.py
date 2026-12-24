@@ -30,11 +30,13 @@ from zeta.core.session import SessionManager
 from zeta.core.session_execution import execution_owner_state
 from zeta.core.session_tree_budget import (
     RESIDENT_ASSIGNMENT_LIMIT,
+    SessionTreeBudget,
+)
+from zeta.core.session_tree_budget.ledger import (
     RESIDENT_LIMITS,
     RESIDENT_WINDOW_POLICY,
     BudgetError,
     BudgetWindowPolicy,
-    SessionTreeBudget,
 )
 from zeta.oauth import OAuthTokens
 from zeta.project_inbox import ProjectInbox
