@@ -8,6 +8,7 @@ import os
 import shlex
 import subprocess
 import sys
+from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -426,13 +427,18 @@ def test_headless_waits_for_cross_model_agent(
     async def close() -> None:
         await loop.close()
 
-    monkeypatch.setattr(
-        app_module,
-        "create_app",
-        lambda _args: SimpleNamespace(
+    def fake_create_app(
+        _args: object,
+        *,
+        before_writers: Callable[[Path], None] | None = None,
+    ) -> SimpleNamespace:
+        if before_writers is not None:
+            before_writers(env_home())
+        return SimpleNamespace(
             loop=loop, approval_policy=None, ephemeral_root=None, close=close
-        ),
-    )
+        )
+
+    monkeypatch.setattr(app_module, "create_app", fake_create_app)
     args = build_parser().parse_args(["--provider", "codex", "--format", "json", "-p", "go"])
 
     assert run_headless(args, args.prompt) == 0
@@ -650,8 +656,8 @@ def test_headless_respects_settings_yolo_without_cli_flag(
     original_create_app = tui_app.create_app
     captured_policies: list[ApprovalPolicy] = []
 
-    def _wrapped_create_app(parsed: argparse.Namespace) -> tui_app.TUIApp:
-        app = original_create_app(parsed)
+    def _wrapped_create_app(parsed: argparse.Namespace, **kwargs: Any) -> tui_app.TUIApp:
+        app = original_create_app(parsed, **kwargs)
         assert app.approval_policy is not None
         captured_policies.append(app.approval_policy)
         return app
@@ -692,8 +698,8 @@ def test_headless_no_yolo_flag_beats_settings_yolo(
     original_create_app = tui_app.create_app
     captured_policies: list[ApprovalPolicy] = []
 
-    def _wrapped_create_app(parsed: argparse.Namespace) -> tui_app.TUIApp:
-        app = original_create_app(parsed)
+    def _wrapped_create_app(parsed: argparse.Namespace, **kwargs: Any) -> tui_app.TUIApp:
+        app = original_create_app(parsed, **kwargs)
         assert app.approval_policy is not None
         captured_policies.append(app.approval_policy)
         return app
@@ -737,8 +743,8 @@ def test_headless_denies_exactly_the_calls_the_tui_would_prompt_for(
     original_create_app = tui_app.create_app
     stores: list[ConversationStore] = []
 
-    def _wrapped_create_app(parsed: argparse.Namespace) -> tui_app.TUIApp:
-        app = original_create_app(parsed)
+    def _wrapped_create_app(parsed: argparse.Namespace, **kwargs: Any) -> tui_app.TUIApp:
+        app = original_create_app(parsed, **kwargs)
         app.loop.backend = FakeBackend([
             ScriptedTurn(tool_calls=[
                 ToolCall("push", "bash", {"command": "git push"}),

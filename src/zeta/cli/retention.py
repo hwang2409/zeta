@@ -23,10 +23,9 @@ def create_tui_app(
         raise SessionError("without a terminal, use --print <prompt>")
 
     def prepare_interactive(home) -> None:
-        if not args.no_session:
-            from .process_name import ensure_darwin_process_name_after_admission
+        from .process_name import ensure_darwin_process_name_after_admission
 
-            ensure_darwin_process_name_after_admission(home)
+        ensure_darwin_process_name_after_admission(home)
         start_capture(home)
 
     interactive = sys_isatty()
