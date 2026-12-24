@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from ..project_inbox import RELAY_ORIGIN, InboxError, _id
+from ..project_inbox_provenance import is_launcher_publication
 from ..relay.message import is_timestamp
 from ..state_snapshot import timestamp_ns
 
@@ -61,6 +62,7 @@ def poll_snapshot(
         records = inbox._read_directory(
             dirs[0], dirs[3], status="new", invalid=invalid, resolve_body=False
         )
+        records = [record for record in records if not is_launcher_publication(record)]
         candidates = [
             _reply_candidate("new", record)
             for record in records

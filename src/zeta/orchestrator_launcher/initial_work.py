@@ -6,7 +6,7 @@ from datetime import datetime
 
 from ..authority import wire
 from ..core.session_operation import OperationIdentity
-from ..project_inbox_provenance import inbox_payload
+from ..project_inbox_provenance import LAUNCHER_SENDER, inbox_payload
 from ..project_schema import validate_project_id
 from .dispatch_request import body_digest, decode_control
 from .request import Spawn
@@ -18,7 +18,6 @@ WITNESS_FIELDS = (
     "inbox_payload_digest"
 )
 TERMINAL_FIELDS = "spawn_operation_digest spawn_request_digest expires_at session_id"
-_SENDER = "zeta-orchestrator"
 
 
 def _hex(value, size=64):
@@ -98,7 +97,7 @@ def derive(row, *, operation_digest: str, request_digest: str, session_id: str, 
     ), "effect_conflict")
     return {
         "id": initial_work_id(operation_digest, session_id),
-        "from": {"project": _SENDER, "session": session_id},
+        "from": {"project": LAUNCHER_SENDER, "session": session_id},
         "to_project": request.project_id,
         "to_session": session_id,
         "kind": request.initial_work.kind,

@@ -317,6 +317,12 @@ class ControlOwner:
                         found.append((stage, inbox._read_record(stage, name, dirs[3])))
                     except FileNotFoundError:
                         pass
+                if not found and committed is None and expected_publication is not None:
+                    # Only a durable launcher publication CAS can authorize the
+                    # first write. A terminal witness can never republish a row.
+                    record = dict(expected, schema_version=1, created_at=entry["accepted_at"])
+                    inbox._publish_outgoing(dirs, message_id, record["body"], record)
+                    found.append((dirs[0], inbox._read_record(dirs[0], name, dirs[3])))
                 wire.require(len(found) == 1, "effect_missing" if not found else "effect_ambiguous")
                 stage, record = found[0]
                 wire.require(stage == dirs[0], "effect_conflict")

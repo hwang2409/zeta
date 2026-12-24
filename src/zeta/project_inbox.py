@@ -44,6 +44,7 @@ from .project_inbox_provenance import (
     decorate,
     delegation_enabled,
     inbox_payload,
+    is_launcher_publication,
     is_trusted,
 )
 from .project_inbox_sent import SentLedgerOutcome, SentMessageTracker
@@ -937,6 +938,8 @@ class ProjectInbox:
             except InboxError as exc:
                 self._report_invalid([], new_fd, "new", name, exc)
                 return None
+            if is_launcher_publication(record):
+                return None
             # claiming only acknowledges a message; the result keeps its
             # authority, so claimed information is still never an assignment.
             target_session = record.get("to_session")
@@ -1088,6 +1091,8 @@ class ProjectInbox:
                 except FileNotFoundError as exc:
                     raise InboxError("claimed message was not found") from exc
                 already_done = True
+            if is_launcher_publication(record):
+                raise InboxError("launcher publication is not available for completion")
             if record.get("claimer_session") != session_id:
                 raise InboxError("message is claimed by another session")
             if record["origin"] == RELAY_ORIGIN and reply is not None:
@@ -1384,6 +1389,8 @@ class ProjectInbox:
             except InboxError as exc:
                 self._report_invalid(invalid, claimed_fd, "claimed", name, exc)
                 continue
+            if is_launcher_publication(record):
+                continue
             claimer = record.get("claimer_session")
             if isinstance(claimer, str) and self._session_alive(claimer):
                 continue
@@ -1412,11 +1419,11 @@ class ProjectInbox:
             if not name.endswith(".json"):
                 continue
             try:
-                self._read_record(done_fd, name, bodies_fd, resolve_body=False)
+                record = self._read_record(done_fd, name, bodies_fd, resolve_body=False)
             except InboxError as exc:
                 self._report_invalid(invalid, done_fd, "done", name, exc)
                 continue
-            if name.removesuffix(".json") not in reserved:
+            if not is_launcher_publication(record) and name.removesuffix(".json") not in reserved:
                 valid_names.append(name)
         names = sorted(
             valid_names,

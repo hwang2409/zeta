@@ -336,7 +336,7 @@ def test_initial_work_terminal_custody_requires_the_unique_exact_payload(tmp_pat
                 "to_project": project.project_id, "to_session": session if case != "wrong_target" else SESSION,
                 "kind": "change_request", "title": title, "body": body, "in_reply_to": None,
                 "created_at": wire.ts(trust.clock.now)}
-        if case != "missing":
+        if case not in {"missing", "launcher_cas"}:
             with inbox._held_directories(project.project_id) as dirs:
                 inbox._publish_record(dirs[0], message_id + ".json", item)
                 if case == "duplicate":
@@ -513,6 +513,10 @@ def test_initial_work_terminal_custody_requires_the_unique_exact_payload(tmp_pat
             assert reservation.snapshot()["lifecycle"]["publication"] == "publishing"
             assert b"canonical_request" not in path.read_bytes()
             assert inbox.decorate(item)["authority"] == "information"
+            assert inbox.claim(project.project_id, message_id, session) is None
+            assert message_id not in inbox.new_ids(project.project_id, session_id=session)
+            stored = inbox.message(project.project_id, message_id)
+            assert stored is not None and inbox.decorate(stored[1])["authority"] == "information"
             reopened = SpawnReservation(home, config.device_id, identity.operation_digest)
             with AuthorityPolicy(home)._transaction() as transaction:
                 committed = reopened.commit_publication(transaction, revision, inbox=inbox, now=trust.clock.now)

@@ -16,6 +16,14 @@ def delegation_enabled(registry: ProjectRegistry) -> bool:
     )
 
 
+LAUNCHER_SENDER = "zeta-orchestrator"
+
+
+def is_launcher_publication(record: dict[str, Any]) -> bool:
+    sender = record.get("from")
+    return isinstance(sender, dict) and sender.get("project") == LAUNCHER_SENDER
+
+
 def is_trusted(record: dict[str, Any]) -> bool:
     """The one trust rule for every inbox surface: only provenance grants work.
 
