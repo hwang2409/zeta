@@ -80,7 +80,7 @@ def start_resident(reservation: SpawnReservation, config: NodeConfig) -> Process
 
 def _start(reservation, executable, cwd, session, project, ticket, lease):
     parent, inherited = socket.socketpair()
-    # Anonymous: start-up diagnostics only, never a stored artifact.
+    # Anonymous: start-up diagnostics only, never a stored artifact. The child drops it at handoff.
     with parent, inherited, TemporaryFile() as stderr_file:
         locator = f"{inherited.fileno()}:{reservation.device}:{ticket.operation_digest}:{ticket.generation}"
         process = subprocess.Popen(

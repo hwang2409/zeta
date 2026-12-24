@@ -6,6 +6,7 @@ import array
 import os
 import selectors
 import socket
+import sys
 from collections.abc import Callable
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
@@ -141,6 +142,8 @@ class ReservedHandoff:
     operation_digest: str
     generation: int
     parent_pid: int
+    # The headless launcher reads this child's stderr only until the handoff completes.
+    launcher_stderr: bool = False
 
     def mark_resident_ready(self, home, session_id, project_id, lease: SessionExecutionLease):
         SpawnReservation(home, self.device, self.operation_digest).prove_adoption(
@@ -148,6 +151,7 @@ class ReservedHandoff:
             generation=self.generation, epoch=lease.epoch, ready_lease=lease,
         )
 
+    @contextmanager
     def receive(self, home, session_id, project_id, surface: OwnerSurface):
         reservation = SpawnReservation(home, self.device, self.operation_digest)
 
@@ -155,8 +159,21 @@ class ReservedHandoff:
             reservation.prove_adoption(session_id=session_id, project_id=project_id, surface=surface,
                                        generation=self.generation, epoch=epoch)
 
-        return adopt(self.connection, sessions=home / "sessions", session_id=session_id, surface=surface,
-                     generation=self.generation, expected_parent=self.parent_pid, prove=prove)
+        with adopt(self.connection, sessions=home / "sessions", session_id=session_id, surface=surface,
+                   generation=self.generation, expected_parent=self.parent_pid, prove=prove) as lease:
+            if self.launcher_stderr:
+                _release_launcher_stderr()
+            yield lease
+
+
+def _release_launcher_stderr() -> None:
+    """The launcher closed its unlinked diagnostic file; later stderr must not grow it unseen."""
+    sys.stderr.flush()
+    null = os.open(os.devnull, os.O_WRONLY)
+    try:
+        os.dup2(null, 2)
+    finally:
+        os.close(null)
 
 
 @contextmanager
@@ -174,7 +191,7 @@ def inherited_handoff(locator: str):
         os.set_inheritable(connection.fileno(), False)
         wire.require(connection.family == socket.AF_UNIX and connection.type == socket.SOCK_STREAM,
                      "invalid_delivery")
-        yield ReservedHandoff(connection, device, digest, int(generation), os.getppid())
+        yield ReservedHandoff(connection, device, digest, int(generation), os.getppid(), launcher_stderr=True)
 
 
 @contextmanager

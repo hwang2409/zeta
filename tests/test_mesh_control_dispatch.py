@@ -661,6 +661,23 @@ def _private_tmux():
             run((*cli, "kill-server"), timeout=hang_guard(15), check=False)
 
 
+def _stderr_identity(pid):
+    """Device and inode of another process's fd 2."""
+    import subprocess
+    import sys
+
+    from tests.support.owned import hang_guard
+
+    if sys.platform.startswith("linux"):
+        target = os.stat(f"/proc/{pid}/fd/2")
+        return target.st_dev, target.st_ino
+    fields = subprocess.run(("lsof", "-a", "-p", str(pid), "-d", "2", "-F", "Di"), capture_output=True,
+                            text=True, timeout=hang_guard(10), check=True).stdout.split()
+    device = next(field[1:] for field in fields if field.startswith("D"))
+    inode = next(field[1:] for field in fields if field.startswith("i"))
+    return int(device, 16), int(inode)
+
+
 def _assert_resident_handoff(trust, manager, command, node, inbox, relay_row, signed, *, tmux, launch):
     import asyncio
     import json
@@ -778,6 +795,10 @@ def _assert_resident_handoff(trust, manager, command, node, inbox, relay_row, si
         else:
             pytest.fail("launcher-created resident did not open its lease")
         assert ready["process"] == asdict(proof)
+        if tmux is None:
+            launcher_file = os.fstat(child_stderr.fileno())
+            assert _stderr_identity(proof.pid) != (launcher_file.st_dev, launcher_file.st_ino), \
+                "resident still writes stderr into the launcher's unlinked start-up file after the handoff"
         if command.request.initial_work is None:
             stop = decode_control(wire.canonical({
                 "version": 1, "action": "stop", "operation_id": "stop-test", "project_id": node.project_id,
