@@ -516,6 +516,20 @@ def _read_pipe_line(fd: int, *, what: str, timeout: float | None = None) -> byte
         return stream.readline()
 
 
+def _wait_for_ready(proc: subprocess.Popen[str], fd: int, *, what: str) -> None:
+    try:
+        line = _read_pipe_line(fd, what=what)
+        assert line == b"ready\n", f"expected {what}, got {line!r}"
+    except AssertionError as exc:
+        if proc.poll() is None:
+            proc.kill()
+        try:
+            _, stderr = proc.communicate(timeout=hang_guard(10))
+        except subprocess.TimeoutExpired as timeout:
+            stderr = (timeout.stderr or b"").decode(errors="replace")
+        raise AssertionError(f"{exc}\nresident child stderr:\n{stderr or '(empty)'}") from exc
+
+
 def _spawn_resident_subprocess(
     *,
     home: Path,
@@ -527,9 +541,10 @@ def _spawn_resident_subprocess(
     with_event_pipe: bool = False,
 ) -> tuple[subprocess.Popen[str], int, int | None]:
     cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
-    existing_pythonpath = os.environ.get("PYTHONPATH")
-    proc_pythonpath = (
-        f"{hook_dir}{os.pathsep}{existing_pythonpath}" if existing_pythonpath else str(hook_dir)
+    # The console script's import path does not include the checkout root.
+    checkout_root = Path(__file__).resolve().parents[1]
+    proc_pythonpath = os.pathsep.join(
+        filter(None, (str(hook_dir), str(checkout_root), os.environ.get("PYTHONPATH")))
     )
     ready_r, ready_w = os.pipe()
     event_r: int | None = None
@@ -761,8 +776,7 @@ async def test_qualification_real_command_lifecycle_exact_sender_zero_startup_tu
             with_event_pipe=True,
         )
         assert event_r1 is not None
-        ready1 = await asyncio.to_thread(_read_pipe_line, ready_r1, what="proc1 ready")
-        assert ready1 == b"ready\n"
+        await asyncio.to_thread(_wait_for_ready, proc1, ready_r1, what="proc1 ready")
         assert proc1.poll() is None
 
         # Verify saved relay address restored with ZERO startup model calls!
@@ -838,8 +852,7 @@ async def test_qualification_real_command_lifecycle_exact_sender_zero_startup_tu
             cfg_path=tmp_path / "cfg2.json",
             with_event_pipe=False,
         )
-        ready2 = await asyncio.to_thread(_read_pipe_line, ready_r2, what="proc2 ready")
-        assert ready2 == b"ready\n"
+        await asyncio.to_thread(_wait_for_ready, proc2, ready_r2, what="proc2 ready")
         code2, out2, _ = await asyncio.to_thread(_run_health_cli, home, session_id)
         assert code2 == EXIT_OK
         h2 = json.loads(out2.strip())
@@ -929,7 +942,7 @@ async def test_qualification_real_subprocess_sigkill_crash_restart_matrix(tmp_pa
         )
         procs.append(p_a1)
         assert ev_a1 is not None
-        assert await asyncio.to_thread(_read_pipe_line, r_a1, what="case_a1 ready") == b"ready\n"
+        await asyncio.to_thread(_wait_for_ready, p_a1, r_a1, what="case_a1 ready")
         assert (
             await asyncio.to_thread(_read_pipe_line, ev_a1, what="case_a1 reached pre-barrier")
             == b"before_barrier\n"
@@ -960,7 +973,7 @@ async def test_qualification_real_subprocess_sigkill_crash_restart_matrix(tmp_pa
         )
         procs.append(p_a2)
         assert ev_a2 is not None
-        assert await asyncio.to_thread(_read_pipe_line, r_a2, what="case_a2 ready") == b"ready\n"
+        await asyncio.to_thread(_wait_for_ready, p_a2, r_a2, what="case_a2 ready")
         assert await asyncio.to_thread(_read_pipe_line, ev_a2, what="case_a2 done") == b"turn_done\n"
         p_a2.send_signal(signal.SIGTERM)
         await asyncio.to_thread(p_a2.communicate, hang_guard(10))
@@ -1000,7 +1013,7 @@ async def test_qualification_real_subprocess_sigkill_crash_restart_matrix(tmp_pa
         )
         procs.append(p_b1)
         assert ev_b1 is not None
-        assert await asyncio.to_thread(_read_pipe_line, r_b1, what="case_b1 ready") == b"ready\n"
+        await asyncio.to_thread(_wait_for_ready, p_b1, r_b1, what="case_b1 ready")
         assert (
             await asyncio.to_thread(_read_pipe_line, ev_b1, what="case_b1 entered stream")
             == b"started_stream\n"
@@ -1029,7 +1042,7 @@ async def test_qualification_real_subprocess_sigkill_crash_restart_matrix(tmp_pa
             with_event_pipe=False,
         )
         procs.append(p_b2)
-        assert await asyncio.to_thread(_read_pipe_line, r_b2, what="case_b2 ready") == b"ready\n"
+        await asyncio.to_thread(_wait_for_ready, p_b2, r_b2, what="case_b2 ready")
         await await_or_fail(reply_b_event.wait(), what="case_b2 outcome_unknown sent")
         p_b2.send_signal(signal.SIGTERM)
         await asyncio.to_thread(p_b2.communicate, hang_guard(10))
@@ -1105,7 +1118,7 @@ async def test_qualification_real_subprocess_sigkill_crash_restart_matrix(tmp_pa
             with_event_pipe=False,
         )
         procs.append(p_c)
-        assert await asyncio.to_thread(_read_pipe_line, r_c, what="case_c ready") == b"ready\n"
+        await asyncio.to_thread(_wait_for_ready, p_c, r_c, what="case_c ready")
         p_c.send_signal(signal.SIGTERM)
         await asyncio.to_thread(p_c.communicate, hang_guard(10))
         assert p_c.returncode == EXIT_OK
@@ -1156,7 +1169,7 @@ async def test_qualification_real_subprocess_sigkill_crash_restart_matrix(tmp_pa
             with_event_pipe=False,
         )
         procs.append(p_d)
-        assert await asyncio.to_thread(_read_pipe_line, r_d, what="case_d ready") == b"ready\n"
+        await asyncio.to_thread(_wait_for_ready, p_d, r_d, what="case_d ready")
         p_d.send_signal(signal.SIGTERM)
         await asyncio.to_thread(p_d.communicate, hang_guard(10))
         assert p_d.returncode == EXIT_OK
@@ -1203,7 +1216,7 @@ async def test_qualification_real_subprocess_sigkill_crash_restart_matrix(tmp_pa
             with_event_pipe=False,
         )
         procs.append(p_e)
-        assert await asyncio.to_thread(_read_pipe_line, r_e, what="case_e ready") == b"ready\n"
+        await asyncio.to_thread(_wait_for_ready, p_e, r_e, what="case_e ready")
         p_e.send_signal(signal.SIGTERM)
         await asyncio.to_thread(p_e.communicate, hang_guard(10))
         assert p_e.returncode == EXIT_OK
@@ -1275,7 +1288,7 @@ async def test_qualification_real_subprocess_sigterm_at_started_with_child_shell
             with_event_pipe=True,
         )
         assert event_r1 is not None
-        assert await asyncio.to_thread(_read_pipe_line, ready_r1, what="term proc1 ready") == b"ready\n"
+        await asyncio.to_thread(_wait_for_ready, proc1, ready_r1, what="term proc1 ready")
         spawn_line = await asyncio.to_thread(_read_pipe_line, event_r1, what="background shell spawned")
         spawn_info = json.loads(spawn_line.decode("utf-8"))
         text = spawn_info["text"]
@@ -1336,7 +1349,7 @@ async def test_qualification_real_subprocess_sigterm_at_started_with_child_shell
             with_event_pipe=True,
         )
         assert event_r2 is not None
-        assert await asyncio.to_thread(_read_pipe_line, ready_r2, what="term proc2 ready") == b"ready\n"
+        await asyncio.to_thread(_wait_for_ready, proc2, ready_r2, what="term proc2 ready")
         # At open/ready, startup reconciliation has ALREADY emitted aid1's outcome_unknown!
         await await_or_fail(reply1_event.wait(), what="aid1 outcome_unknown emitted before aid2")
         replies_at_ready = _sent_replies(hub.fake, _SENDER_ADDRESS)

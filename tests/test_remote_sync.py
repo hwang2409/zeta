@@ -4107,6 +4107,7 @@ def test_transfer_serializes_ordinary_install_with_authority(tmp_path, monkeypat
         PARAMS,
         SESSION_ID,
         SimulatedCrash,
+        bootstrap_signed,
         mesh_admit,
         prepare,
     )
@@ -4117,10 +4118,12 @@ def test_transfer_serializes_ordinary_install_with_authority(tmp_path, monkeypat
     source, destination = tmp_path / "source", tmp_path / "destination"
     with open_writer(source):
         pass
-    trust = make_trust(destination)
     reserved_faults = {"reserved", "bare-reserved", "bare-pending", "prefix-denied"}
     if fault in reserved_faults:
-        trust.bootstrap()
+        trust = make_trust(destination, epoch=writer_epoch())
+        bootstrap_signed(trust)
+    else:
+        trust = make_trust(destination)
     manager = SessionManager(source)
     opened = asyncio.run(manager.create_or_recover_operation(ID, PARAMS, prepare=lambda: replace(prepare(source), project_id=None)))
     opened.close()
@@ -4180,8 +4183,12 @@ def test_transfer_serializes_ordinary_install_with_authority(tmp_path, monkeypat
             mesh.mkdir(mode=0o700)
             (mesh / "authority.json").write_bytes(b"{}")
             before = None
-        expected_error = ("SSH import unavailable on a configured mesh home" if route == "push-ssh"
-                          else "operation_reserved" if fault != "unsafe" else "unsafe or unavailable")
+        if route == "push-ssh":
+            # The standalone SSH writer refuses signed-root homes before taking a snapshot.
+            expected_error = ("epoch-28 authority requires a zeta writer" if fault in reserved_faults
+                              else "SSH import unavailable on a configured mesh home")
+        else:
+            expected_error = "operation_reserved" if fault in reserved_faults else "unsafe or unavailable"
         with pytest.raises(RemoteSyncError, match=expected_error):
             transfer()
         assert (installed.read_bytes() if installed.exists() else None) == before
