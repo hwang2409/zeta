@@ -128,3 +128,33 @@ def test_manual_relay_address_has_one_durable_session_owner(tmp_path):
         manager.set_relay_address(left, None)
         manager.set_relay_address(right, address)
         assert read_session_metadata(manager.sessions_dir, right.session_id).relay_address == address
+
+
+@pytest.mark.parametrize(
+    "action,path",
+    [("spawn", (k,)) for k in ("operation_id", "launcher_id", "profile_id", "model")]
+    + [("spawn", ("workspace", k)) for k in ("path", "name", "base", "branch")]
+    + [("spawn", ("initial_work", k)) for k in ("title", "body")]
+    + [(action, (k,)) for action in ("stop", "restart") for k in ("operation_id", "spawn_operation_id")]
+    + [("child.cancel", ("run_id",))],
+)
+def test_remaining_control_actions_screen_every_free_form_field(action, path):
+    if action == "spawn":
+        row = {"version": 1, "action": action, "project_id": PROJECT, "operation_id": "launch",
+               "launcher_id": "local", "profile_id": "restricted", "model": "example",
+               "workspace": {"kind": "worktree", "name": "review", "base": "main", "branch": "review"},
+               "initial_work": {"kind": "change_request", "title": "review", "body": "Review this change."},
+               "notify_on_complete": False}
+        if path == ("workspace", "path"):
+            row["workspace"] = {"kind": "registered_subdir", "path": "code"}
+    elif action == "child.cancel":
+        row = {"version": 1, "action": action, "parent_session_id": SESSION,
+               "reason": "user_cancelled", "run_id": "run"}
+    else:
+        row = {"version": 1, "action": action, "project_id": PROJECT, "operation_id": "control",
+               "spawn_operation_id": "launch", "expected_revision": 1, "reason": "policy_requested"}
+    target = row if len(path) == 1 else row[path[0]]
+    assert decode_control(wire.canonical(row)).action == action
+    target[path[-1]] = "sk-test0123456789example"
+    with pytest.raises(AuthorityRefusal, match="^secret_detected$"):
+        decode_control(wire.canonical(row))
