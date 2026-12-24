@@ -437,7 +437,7 @@ class ProjectInbox:
 
         with (
             _storage_errors(),
-            publications(self, project) as proof,
+            publications(self, project, nonblocking=not exclusive) as proof,
             self._lock(project, exclusive=exclusive) as fd,
             self._directory_handles(fd, create=exclusive) as dirs,
         ):
@@ -833,7 +833,7 @@ class ProjectInbox:
             _id(message_id)
         receipts = self._receipts()
         try:
-            with publications(self, project_id) as proof, self.registry.state_project_fd(project_id) as fd, (
+            with publications(self, project_id, nonblocking=True) as proof, self.registry.state_project_fd(project_id) as fd, (
                 self._directory_handles(fd, create=False)
             ) as dirs, self._state_inbox_lock(dirs[5]) as locked:
                 rows = []

@@ -155,6 +155,10 @@ class SpawnReservation:
         identity = _identity(request, join, config, slug, node_session)
         with storage.locked(home, owner.device, create=True) as (publish, active, retired):
             records = active["records"]
+            for entry in retired["entries"].values():
+                wire.require(type(entry) is dict, "state_unavailable")
+                if entry.get("launcher_operation_digest") == owner.operation_digest:
+                    raise TransitionRefused(Refusal.SPAWN_RETIRED)
             if owner.operation_digest in records:
                 current = records[owner.operation_digest]
                 _checked(current, owner.operation_digest)
@@ -163,10 +167,6 @@ class SpawnReservation:
                 if any(current[key] != value for key, value in identity.items()):
                     raise TransitionRefused(Refusal.OPERATION_CONFLICT)
                 return owner
-            for entry in retired["entries"].values():
-                wire.require(type(entry) is dict, "state_unavailable")
-                if entry.get("launcher_operation_digest") == owner.operation_digest:
-                    raise TransitionRefused(Refusal.SPAWN_RETIRED)
             wire.require(len(records) < storage.MAX_RECORDS, "authority_capacity")
             count = 0
             for key, row in records.items():
@@ -258,6 +258,52 @@ class SpawnReservation:
         if life.state == State.STARTING:
             return self.advance(life.revision, State.FAILED, failure=Failure.PROCESS_START_FAILED)
         return self.advance(life.revision, State.CRASHED, failure=Failure.PROCESS_EXITED)
+
+    def retire(self, revision, *, inbox):
+        """Compact a stopped launch without deleting its session, worktree or publication."""
+        from ..authority import AuthorityPolicy
+
+        with AuthorityPolicy(self.home)._transaction() as transaction, storage.locked(
+            self.home, self.device, create=True, expected_home_fd=transaction.fd,
+        ) as (publish, active, retired):
+            row = active["records"].get(self.operation_digest)
+            existing = retired["entries"].get(self.operation_digest)
+            if row is None and existing is not None:
+                return
+            wire.require(row is not None, "effect_missing")
+            life = _checked(row, self.operation_digest)
+            life._cas(revision)
+            absent = self._process_and_lease_absent(row)
+            owner = ControlOwner(transaction)
+            with owner.locked() as (_, controls):
+                control = self._control(transaction, owner, controls, row)
+                wire.require(control["custody"] != "dispatch_pending", "operation_busy")
+                work_absent = False
+                if life.publication == Publication.NOT_PUBLISHED:
+                    mid = initial_work_id(self.operation_digest, row["session_id"])
+                    try:
+                        with (
+                            inbox._lock(row["project_id"], exclusive=True) as fd,
+                            inbox._directory_handles(fd, create=False) as dirs,
+                        ):
+                            work_absent = find_unique(inbox, dirs, mid) is None
+                    except FileNotFoundError:
+                        work_absent = True
+                _, kind = life.retire(revision, process_and_lease_absent=absent, initial_work_absent=work_absent)
+                tombstone = {key: row[key] for key in (
+                    "request_digest", "join", "project_id", "node_session_id", "session_id", "initial_work",
+                )}
+                tombstone["launcher_operation_digest"] = self.operation_digest
+                if kind == "published_committed":
+                    wire.require(validate_committed(control) == row["initial_work"]["witness_digest"], "effect_conflict")
+                wire.require(existing in (None, tombstone), "effect_conflict")
+                if existing is None:
+                    wire.require(len(retired["entries"]) < storage.MAX_TOMBSTONES, "authority_capacity")
+                    retired["entries"][self.operation_digest] = tombstone
+                    publish(storage.TOMBSTONES, retired)
+                del active["records"][self.operation_digest]
+                active["latest_status"].pop(self.operation_digest, None)
+                publish(storage.ACTIVE, active)
 
     def reserve_restart(self, authority, receipt_id, config: NodeConfig):
         """Prove the accepted restart request before reserving the next generation."""

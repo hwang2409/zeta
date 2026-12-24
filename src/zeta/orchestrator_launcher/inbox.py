@@ -34,7 +34,7 @@ class Publications:
 
 
 @contextmanager
-def publications(inbox, project):
+def publications(inbox, project, *, nonblocking=False):
     snapshot = Publications()
     if not feature_enabled(inbox.observed_epoch, StorageFeature.ORCHESTRATOR_LAUNCHER):
         yield snapshot
@@ -46,7 +46,8 @@ def publications(inbox, project):
             pinned = None if lease is None else lease.directory_fd
             current = stack.enter_context(storage._existing_home(home, write=False, expected_home_fd=pinned))
             wire.require(current.epoch == inbox.observed_epoch, 'state_unavailable')
-            transaction = stack.enter_context(store.locked(home, current.epoch, pinned_fd=current.fd))
+            transaction = stack.enter_context(store.locked(home, current.epoch, pinned_fd=current.fd,
+                                                        nonblocking=nonblocking))
             _, active, retired = stack.enter_context(storage.locked(home, None, expected_home_fd=transaction.fd))
             device = active['device_id']
             for op, row in active['records'].items():

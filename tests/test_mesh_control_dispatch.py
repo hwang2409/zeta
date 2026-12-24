@@ -838,3 +838,18 @@ def _assert_resident_handoff(trust, manager, command, node, inbox, relay_row, si
     finally:
         if live_birth(replacement.pid) == replacement.birth_token:
             os.kill(replacement.pid, signal.SIGTERM)
+
+    deadline = monotonic() + 10
+    while monotonic() < deadline:
+        crashed = reservation.observe_exit()
+        if crashed.state == State.CRASHED:
+            break
+        sleep(0.05)
+    else:
+        pytest.fail("replacement still owns execution")
+    reservation.retire(crashed.revision, inbox=inbox)
+    reservation.retire(crashed.revision, inbox=inbox)
+    with pytest.raises(TransitionRefused, match="spawn_retired"):
+        reservation.reserve(trust.home, config, command.request, custody.ReceiptJoin(**entry["join"]),
+                            slug="receiver", node_session=node.session_id)
+    assert inbox.state_rows(node.project_id, message_id=initial["id"])["authority"] == "trusted_assignment"

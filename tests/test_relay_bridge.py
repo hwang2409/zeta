@@ -984,7 +984,7 @@ async def test_control_ack_has_exact_durable_custody(tmp_path, monkeypatch, oper
             stop_row = {k: v for k, v in stop_payload.items() if k not in {"version", "relay_message_id"}}
             stop_row.update(id=launcher_id, created_at=wire.ts(NOW), expires_at=wire.ts(NOW.replace(day=NOW.day + 1)))
             before = trust.stored()
-            with pytest.raises(wire.AuthorityRefusal, match="state_unavailable"):
+            with pytest.raises(wire.AuthorityRefusal, match="launcher_unavailable"):
                 await asyncio.to_thread(receive, h.bridge._inbox, stop_row, wire.canonical(stop_envelope).decode(),
                                         address=h.address, device="runner", project=h.project, session=session,
                                         expired=False)
