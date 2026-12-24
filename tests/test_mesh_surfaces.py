@@ -242,13 +242,16 @@ async def test_cli_tui_and_child_status_render_public_projection(tmp_path, monke
 
 
 @pytest.mark.asyncio
-async def test_accepted_control_renders_actual_serve_and_tui(tmp_path, monkeypatch):
+@pytest.mark.parametrize("action", ["child.cancel", "child.spawn"])
+async def test_accepted_control_renders_actual_serve_and_tui(tmp_path, monkeypatch, action):
     from dataclasses import replace
 
     from tests.test_authority_policy import NOW
     from tests.test_authority_session import PAYLOAD, bootstrap_signed, prepare
+    from tests.test_server_idempotent_child_spawn import _init_repo
     from zeta.authority import AuthorityPolicy, AuthorityTarget
     from zeta.authority.session import SessionPreparation
+    from zeta.orchestrator_launcher import recovery
     from zeta.orchestrator_launcher.custody import FILE
     from zeta.project_inbox import ProjectInbox
     from zeta.project_registry import ProjectRegistry
@@ -258,14 +261,29 @@ async def test_accepted_control_renders_actual_serve_and_tui(tmp_path, monkeypat
     trust = await asyncio.to_thread(make_trust, home, epoch=30)
     registry = await asyncio.to_thread(ProjectRegistry, home / "projects")
     workspace = tmp_path / "workspace"
-    workspace.mkdir()
+    if action == "child.spawn":
+        await asyncio.to_thread(_init_repo, workspace)
+    else:
+        workspace.mkdir()
     try:
         project = await asyncio.to_thread(registry.create_project, "alpha", "alpha work", workspace.resolve())
     finally:
         await asyncio.to_thread(registry._storage_lease.close)
-    await asyncio.to_thread(bootstrap_signed, trust, device="runner", project=project.project_id)
+    await asyncio.to_thread(bootstrap_signed, trust, device="runner", project=project.project_id,
+                            child_spawn=action == "child.spawn")
     # test-contract: seam use the signed throwaway policy clock in both renderers.
     monkeypatch.setattr(AuthorityPolicy, "_now", lambda _: NOW)
+    handed_off = asyncio.Event()
+    event_loop = asyncio.get_running_loop()
+    record = recovery._record
+
+    def observe_commit(*args):
+        record(*args)
+        if args[-1]:
+            event_loop.call_soon_threadsafe(handed_off.set)
+
+    # test-contract: seam signal the test after the real terminal custody commit.
+    monkeypatch.setattr(recovery, "_record", observe_commit)
     server = ZetaServer(home=home, cwd=workspace, socket_path=short_socket_path(tmp_path),
                         provider="codex", backend_factory=lambda *_: (FakeBackend([]), "offline"))
     trust.policy = AuthorityPolicy(home, sessions=server.manager, clock=trust.clock)
@@ -284,12 +302,17 @@ async def test_accepted_control_renders_actual_serve_and_tui(tmp_path, monkeypat
         finally:
             await asyncio.to_thread(opened.store.close)
         mid = "4" * 32
-        body = wire.canonical({"version": 1, "action": "child.cancel", "parent_session_id": session_id,
-                               "run_id": session_id + ":1", "reason": "user_cancelled"}).decode()
+        if action == "child.spawn":
+            data = {"agent_type": "general", "model": None, "operation_id": "surface-child",
+                    "task": "offline child test", "worktree": {"name": "surface-child", "base": "main", "branch": "surface-child"}}
+        else:
+            data = {"run_id": session_id + ":1", "reason": "user_cancelled"}
+        body = wire.canonical({"version": 1, "action": action, "parent_session_id": session_id, **data}).decode()
         fields = {"from": address, "to": address, "from_session_id": session_id, "to_session_id": session_id,
                   "kind": "change_request", "title": "control-private-canary", "body": body, "in_reply_to": None}
         payload = wire.canonical({**fields, "version": 1, "relay_message_id": mid})
-        carrier = trust.envelope("work.request", payload, operation="relay:" + mid,
+        carrier = trust.envelope("child.spawn" if action == "child.spawn" else "work.request",
+                                 payload, operation="relay:" + mid,
                                  target=asdict(replace(target, session_id=session_id)),
                                  one_shot=False, certificate_id=trust.session_certificate)
         inbox = ProjectInbox(server.manager.project_registry, sessions_root=home / "sessions")
@@ -303,13 +326,13 @@ async def test_accepted_control_renders_actual_serve_and_tui(tmp_path, monkeypat
         resume = (await request(reader, writer, "resume", "resume", {"session_id": session_id}))[-1]
         assert "result" in resume, resume
         assert resume["result"]["session"]["session_id"] == session_id
+        # Session startup drives recovery even without relay presence.
+        await asyncio.wait_for(handed_off.wait(), hang_guard(10))
+        terminal = "completed" if action == "child.spawn" else "child_run_not_found"
         control = (await request(reader, writer, "control", "slash_run", {
             "text": "/mesh control", "session_id": session_id,
         }))[-1]["result"]["text"]
-        assert control in {
-            "mesh control:\n  child.cancel: accepted, delivery pending",
-            "mesh control:\n  child.cancel: child_run_not_found",
-        }
+        assert control == f"mesh control:\n  {action}: {terminal}"
     finally:
         await close_serve(server, writer)
 
@@ -323,9 +346,7 @@ async def test_accepted_control_renders_actual_serve_and_tui(tmp_path, monkeypat
         monkeypatch.setattr(app, "_viewed_session_path", lambda: home / "sessions" / "child")
         app._handle_slash_output(await app._slash_commands.dispatch_async(app, "/mesh control"))
         assert "parent mesh control:" in output.getvalue()
-        assert any(f"child.cancel: {state}" in output.getvalue() for state in (
-            "accepted, delivery pending", "child_run_not_found",
-        ))
+        assert f"{action}: {terminal}" in output.getvalue()
         assert "control-private-canary" not in output.getvalue()
         (home / "mesh" / FILE).unlink()
         app._handle_slash_output(await app._slash_commands.dispatch_async(app, "/mesh control"))
