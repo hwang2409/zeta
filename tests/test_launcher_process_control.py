@@ -1,0 +1,155 @@
+from __future__ import annotations
+
+import asyncio
+import os
+import stat
+from contextlib import ExitStack
+from dataclasses import replace
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+import pytest
+
+from tests.support.owned import await_or_fail, hang_guard
+from zeta._unix_permissions import private_temp_parent
+from zeta.core.session_execution import OwnerHint, SessionExecutionLease
+from zeta.orchestrator_launcher.adapter import ProcessProof
+from zeta.orchestrator_launcher.process_control import request_stop, stop_endpoint
+
+
+@pytest.mark.platform
+@pytest.mark.asyncio
+async def test_cooperative_stop_fences_process_lease_and_generation(tmp_path):
+    async def stop(path, proof):
+        return await await_or_fail(asyncio.to_thread(request_stop, path, proof), what="cooperative stop reply")
+
+    calls = []
+
+    def accept():
+        calls.append(None)
+        return len(calls) == 2
+
+    directory = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        lease = SessionExecutionLease.acquire(directory, session_id="test", owner=OwnerHint("headless"))
+        try:
+            with TemporaryDirectory(dir=private_temp_parent()) as short:
+                path = Path(short) / "stop.sock"
+                proof = ProcessProof(os.getpid(), "not-used", lease.epoch, 3)
+                async with stop_endpoint(path, lease=lease, generation=3, accept=accept):
+                    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+                    for wrong in (replace(proof, generation=2), replace(proof, pid=1),
+                                  replace(proof, execution_epoch="f" * 32)):
+                        assert await stop(path, wrong) == "unavailable"
+                    assert not calls
+                    assert await stop(path, proof) == "not_quiescent"
+                    assert await stop(path, proof) == "signalled"
+                    assert len(calls) == 2
+                assert not path.exists()
+                assert await stop(path, proof) == "unavailable"
+        finally:
+            await asyncio.to_thread(lease.close)
+    finally:
+        os.close(directory)
+
+
+@pytest.mark.platform
+@pytest.mark.parametrize("transport", ("inherited", "rendezvous"))
+@pytest.mark.parametrize("outcome", ("ok", "wrong_generation", "commit_failed"))
+def test_handoff_adopts_only_committed_generation(tmp_path, outcome, transport):
+    import socket
+    import subprocess
+    import sys
+
+    from zeta.core.session_execution import execution_owner_state
+    from zeta.orchestrator_launcher.bootstrap import offer, rendezvous
+    from zeta.tools._shared._external_identity import identity
+
+    session = "1" * 32
+    (tmp_path / session).mkdir()
+    code = '''
+import os
+import socket
+import sys
+from pathlib import Path
+from zeta.core.session_execution import OwnerHint, SessionExecutionLease
+from zeta.core.session_files import session_directory
+from zeta.orchestrator_launcher.bootstrap import adopt, connect_rendezvous
+root, session, locator, parent, epoch, generation = sys.argv[1:]
+
+def prove(received):
+    assert received == epoch
+
+try:
+    connection = socket.socket(fileno=int(locator)) if locator.isdecimal() else connect_rendezvous(Path(locator))
+    with adopt(connection, sessions=Path(root), session_id=session,
+               surface="headless", generation=int(generation), expected_parent=int(parent), prove=prove):
+        with session_directory(Path(root), session) as (_, directory):
+            lease = SessionExecutionLease.acquire(directory, session_id=session, owner=OwnerHint("headless"))
+            try:
+                assert lease.epoch == epoch
+                lease.assert_owned()
+            finally:
+                lease.close()
+except (OSError, ValueError):
+    sys.exit(2)
+'''
+    directory = os.open(tmp_path / session, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        lease = SessionExecutionLease.acquire(directory, session_id=session, owner=OwnerHint("headless"))
+        try:
+            with ExitStack() as stack:
+                if transport == "inherited":
+                    left, right = socket.socketpair()
+                    stack.enter_context(left)
+                    stack.enter_context(right)
+                    locator, pass_fds = str(right.fileno()), (right.fileno(),)
+                else:
+                    private = stack.enter_context(TemporaryDirectory(dir=private_temp_parent()))
+                    path = Path(private) / "start.sock"
+                    accept = stack.enter_context(rendezvous(path))
+                    locator, pass_fds = str(path), ()
+                child = stack.enter_context(subprocess.Popen(
+                    [sys.executable, "-c", code, str(tmp_path), session, locator, str(os.getpid()),
+                     lease.epoch, "2" if outcome == "wrong_generation" else "1"], pass_fds=pass_fds,
+                ))
+                try:
+                    if transport == "inherited":
+                        right.close()
+                    else:
+                        left = stack.enter_context(accept())
+                        assert not path.exists()
+                        with pytest.raises(OSError, match="already used"):
+                            accept()
+                    process = identity(child.pid)
+                    assert process is not None
+                    commits = []
+
+                    def commit(received):
+                        assert received == lease.epoch
+                        assert execution_owner_state(directory) == "owned"
+                        commits.append(received)
+                        if outcome == "commit_failed":
+                            raise OSError("cannot commit start proof")
+
+                    def transfer():
+                        offer(left, lease, session_id=session, owner=OwnerHint("headless", child.pid),
+                              generation=1, birth=process.birth, commit=commit, inherited=transport == "inherited")
+
+                    if outcome == "ok":
+                        transfer()
+                        assert child.wait(timeout=hang_guard(10)) == 0
+                        assert execution_owner_state(directory) is None
+                    else:
+                        with pytest.raises(OSError):
+                            transfer()
+                        assert child.wait(timeout=hang_guard(10)) == 2
+                        assert execution_owner_state(directory) == "owned"
+                    assert len(commits) == (0 if outcome == "wrong_generation" else 1)
+                finally:
+                    if child.poll() is None:
+                        child.kill()
+        finally:
+            lease.close()
+    finally:
+        os.close(directory)

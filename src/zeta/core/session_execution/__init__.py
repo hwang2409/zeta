@@ -265,6 +265,69 @@ class SessionExecutionLease:
             _REGISTRY[identity] = owned
             return cls(owned, epoch)
 
+    def handoff(self, owner: OwnerHint, send) -> None:
+        """Move an unused lease to an exact child after the caller commits its proof.
+
+        The blocking sender transfers the open file description, not the lock
+        pathname. A successful transfer closes our copy without unlocking it.
+        """
+        with _REGISTRY_LOCK:
+            owned = self._owned
+            if (self._closed or owned.epoch != self.epoch or _REGISTRY.get(owned.identity) is not owned
+                    or owned.refs != 1 or owned.active_runtimes or owned.relay_owner is not None
+                    or owned.state != "owned" or owner.surface not in {"headless", "tui"}
+                    or owner.pid <= 0 or owner.pid == os.getpid()):
+                raise StaleSessionOwnerError("session execution capability cannot be transferred")
+            fd = owned.fd
+            self._closed = True
+            owned.refs = 0
+            owned.state = "releasing"
+        try:
+            _publish_owner(fd, owner, self.epoch)
+            os.fsync(fd)
+            send(fd)
+        finally:
+            # A failed send can be ambiguous. Never unlock or reuse a
+            # description a child might already hold.
+            with _REGISTRY_LOCK:
+                owned.fd = -1
+                del _REGISTRY[owned.identity]
+                os.close(fd)
+
+    @classmethod
+    def adopt_handoff(cls, directory_fd: int, fd: int, epoch: str, owner: OwnerHint) -> SessionExecutionLease:
+        """Accept a received FD on success; the caller closes it on failure."""
+        if owner.pid != os.getpid() or owner.surface not in {"headless", "tui"}:
+            raise StaleSessionOwnerError("invalid session handoff owner")
+        os.set_inheritable(fd, False)
+        info = os.fstat(directory_fd)
+        identity = info.st_dev, info.st_ino
+        with _REGISTRY_LOCK:
+            if identity in _REGISTRY:
+                raise StaleSessionOwnerError("session execution capability already exists")
+            probe = open_session_file(directory_fd, RUNTIME_LEASE_NAME, os.O_RDWR)
+            try:
+                if not os.path.samestat(os.fstat(fd), os.fstat(probe)):
+                    raise StaleSessionOwnerError("session execution capability has wrong inode")
+                try:
+                    fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    pass
+                else:
+                    raise StaleSessionOwnerError("session execution capability was not held")
+                # This succeeds only on the exact description holding the lock.
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                if _read_owner_hint(fd) != (owner.surface, owner.pid, epoch):
+                    raise StaleSessionOwnerError("session execution capability has wrong owner")
+                if not os.path.samestat(os.fstat(probe), os.stat(RUNTIME_LEASE_NAME, dir_fd=directory_fd,
+                                                               follow_symlinks=False)):
+                    raise StaleSessionOwnerError("session execution capability was replaced")
+                owned = _OwnedLease(fd, identity, epoch, owner.pid, 1, "owned")
+                _REGISTRY[identity] = owned
+                return cls(owned, epoch)
+            finally:
+                os.close(probe)
+
     @classmethod
     def retain_resident(cls, directory_fd: int) -> SessionExecutionLease | None:
         """Retain this process's resident owner, if one exists."""

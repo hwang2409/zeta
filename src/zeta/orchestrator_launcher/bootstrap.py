@@ -1,0 +1,153 @@
+"""One-shot launcher lease transfer over an already private local connection."""
+
+from __future__ import annotations
+
+import array
+import os
+import socket
+from collections.abc import Callable
+from contextlib import ExitStack, contextmanager
+from pathlib import Path
+from time import monotonic
+
+from .._unix_permissions import Absent, private_dir
+from ..authority import wire
+from ..core.session_execution import OwnerHint, OwnerSurface, SessionExecutionLease
+from ..core.session_files import session_directory
+from ..tools._shared._external_identity import identity
+from .process_control import _peer_pid, _socket_info, private_listener
+
+_TIMEOUT = 3
+_HELLO = b"zeta-launch-v1\0"
+_SURFACES = {"tui": b"t", "headless": b"h"}
+
+
+def _hello(session_id: str, surface: OwnerSurface, generation: int) -> bytes:
+    wire.pattern(session_id, r"[0-9a-f]{32}")
+    wire.require(surface in _SURFACES and type(generation) is int and 1 <= generation < 2**63)
+    return _HELLO + bytes.fromhex(session_id) + _SURFACES[surface] + generation.to_bytes(8, "big")
+
+
+def _read(connection: socket.socket, size: int, deadline: float) -> bytes:
+    data = bytearray()
+    while len(data) < size:
+        _timeout(connection, deadline)
+        chunk = connection.recv(size - len(data))
+        if not chunk:
+            raise OSError("incomplete launcher handoff")
+        data.extend(chunk)
+    return bytes(data)
+
+
+def _timeout(connection: socket.socket, deadline: float) -> None:
+    remaining = deadline - monotonic()
+    if remaining <= 0:
+        raise TimeoutError("launcher handoff expired")
+    connection.settimeout(remaining)
+
+
+@contextmanager
+def rendezvous(path: Path):
+    """A private tmux pane can connect once; unlink before accepting its proof."""
+    with ExitStack() as owner:
+        listener = owner.enter_context(private_listener(path))
+        deadline = monotonic() + _TIMEOUT
+        used = False
+
+        def accept():
+            nonlocal used
+            if used:
+                raise OSError("launcher rendezvous already used")
+            used = True
+            _timeout(listener, deadline)
+            connection, _ = listener.accept()
+            try:
+                owner.close()
+            except BaseException:
+                connection.close()
+                raise
+            return connection
+
+        yield accept
+
+
+def connect_rendezvous(path: Path) -> socket.socket:
+    directory = private_dir(path.parent, create=False)
+    if isinstance(directory, Absent):
+        raise OSError("missing launcher rendezvous directory")
+    peer = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        with directory:
+            _socket_info(directory.fd, path.name)
+            peer.settimeout(_TIMEOUT)
+            peer.connect(str(path))
+        return peer
+    except BaseException:
+        peer.close()
+        raise
+
+
+def offer(connection: socket.socket, lease: SessionExecutionLease, *, session_id: str,
+          owner: OwnerHint, generation: int, birth: tuple[int, ...], commit: Callable[[str], None],
+          inherited: bool = False) -> None:
+    """Release the lease only after proving the exact child and committing."""
+    with connection:
+        deadline = monotonic() + _TIMEOUT
+        hello = _hello(session_id, owner.surface, generation)
+        if _peer_pid(connection) != (os.getpid() if inherited else owner.pid) or _read(connection, len(hello), deadline) != hello:
+            raise OSError("launcher handoff peer mismatch")
+        process = identity(owner.pid)
+        if process is None or process.birth != birth or process.zombie or (inherited and process.parent != os.getpid()):
+            raise OSError("launcher handoff process mismatch")
+        commit(lease.epoch)
+        _timeout(connection, deadline)
+
+        def send(fd):
+            sent = connection.sendmsg([b"L"], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", [fd]))])
+            if sent != 1:
+                raise OSError("incomplete launcher handoff")
+            _timeout(connection, deadline)
+            connection.sendall(bytes.fromhex(lease.epoch))
+
+        lease.handoff(owner, send)
+
+
+@contextmanager
+def adopt(connection: socket.socket, *, sessions: Path, session_id: str, surface: OwnerSurface,
+          generation: int, expected_parent: int, prove: Callable[[str], None]):
+    """Adopt one OS-transferred file description, then run the normal session opener."""
+    fds = array.array("i")
+    try:
+        with connection:
+            deadline = monotonic() + _TIMEOUT
+            _timeout(connection, deadline)
+            if _peer_pid(connection) != expected_parent:
+                raise OSError("launcher handoff parent mismatch")
+            connection.sendall(_hello(session_id, surface, generation))
+            _timeout(connection, deadline)
+            message, ancillary, flags, _ = connection.recvmsg(
+                1, socket.CMSG_SPACE(2 * fds.itemsize), getattr(socket, "MSG_CMSG_CLOEXEC", 0),
+            )
+            for level, kind, data in ancillary:
+                if (level, kind) == (socket.SOL_SOCKET, socket.SCM_RIGHTS):
+                    fds.frombytes(data[:len(data) - len(data) % fds.itemsize])
+            for fd in fds:
+                os.set_inheritable(fd, False)
+            if (message != b"L" or flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC)
+                    or len(ancillary) != 1 or len(fds) != 1):
+                raise OSError("invalid launcher handoff")
+            epoch = _read(connection, 16, deadline).hex()
+            _timeout(connection, deadline)
+            if connection.recv(1):
+                raise OSError("extra launcher handoff data")
+        prove(epoch)
+        with session_directory(sessions, session_id, lifetime=True) as (_, directory):
+            lease = SessionExecutionLease.adopt_handoff(directory, fds[0], epoch, OwnerHint(surface))
+            fds.pop()
+            try:
+                yield lease
+            finally:
+                lease.close()
+    finally:
+        for fd in fds:
+            os.close(fd)
