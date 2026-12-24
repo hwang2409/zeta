@@ -831,6 +831,7 @@ async def test_signed_relay_recovers_exact_effect(tmp_path, monkeypatch, caplog,
 @pytest.mark.parametrize("operator_originated", [False, True])
 async def test_control_ack_has_exact_durable_custody(tmp_path, monkeypatch, operator_originated):
     from dataclasses import asdict, replace
+    from types import SimpleNamespace
 
     from tests.test_authority_policy import NOW, make_trust
     from tests.test_authority_session import PAYLOAD, bootstrap_signed, prepare
@@ -839,6 +840,7 @@ async def test_control_ack_has_exact_durable_custody(tmp_path, monkeypatch, oper
     from zeta.core.session import SessionManager
     from zeta.orchestrator_launcher.custody import FILE
     from zeta.orchestrator_launcher.projection import render_control
+    from zeta.orchestrator_launcher.recovery import recover
 
     home = tmp_path / ".zeta"
     trust = await asyncio.to_thread(make_trust, home, epoch=30)
@@ -903,7 +905,29 @@ async def test_control_ack_has_exact_durable_custody(tmp_path, monkeypatch, oper
             [row] = [row for row in trust.stored()["replay"] if row["operation_id"] == "relay:" + mid]
             assert row["state"] == "accepted" and row["effect"]["kind"] == "control"
             assert entry["join"]["receipt_id"] == row["receipt_id"]
-            assert "child.cancel:" in projection and body not in projection
+            assert projection == "mesh control:\n  child.cancel: accepted, delivery pending"
+
+            # The transport is gone. Recovery still goes through the real
+            # cancellation owner and proves the exact parent's missing run.
+            await h.bridge.aclose()
+            reopened = await asyncio.to_thread(manager.open, session)
+            try:
+                loop = SimpleNamespace(store=reopened.store, agent_depth=0,
+                                       tool_registry=SimpleNamespace(project_id="wrong-project"))
+                await recover(home, loop)
+                path = home / "mesh" / FILE
+                assert json.loads(path.read_bytes()) == owner
+                loop.tool_registry.project_id = h.project
+                await recover(home, loop)
+                after = json.loads(path.read_bytes())
+                [result] = after["rows"].values()
+                assert (result["custody"], result["state"]) == ("handed_off", "child_run_not_found")
+                assert "dispatch" not in result
+                snapshot = path.read_bytes()
+                await recover(home, loop)
+                assert path.read_bytes() == snapshot
+            finally:
+                await asyncio.to_thread(reopened.store.close)
     finally:
         await h.bridge.aclose()
         manager._storage_lease.close()

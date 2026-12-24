@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
-
 from ..authority import AuthorityPolicy, AuthorityRefusal, wire
 from ..authority import store as auth_store
 from ..core.session_files import SessionError, atomic_publish_file
@@ -20,7 +18,8 @@ def _authority_row(state, entry):
 
 
 def _pending(home, session):
-    with AuthorityPolicy(home)._transaction() as transaction:
+    authority = AuthorityPolicy(home)
+    with authority._transaction() as transaction:
         state = transaction.read()
         if state is None:
             return ()
@@ -29,7 +28,7 @@ def _pending(home, session):
             with owner.locked() as (directory, rows):
                 selected = []
                 changed = False
-                now = datetime.now(UTC)
+                now = authority._now()
                 for entry in rows.values():
                     if entry["custody"] != "dispatch_pending":
                         continue
@@ -111,7 +110,7 @@ async def recover(home, loop):
             loop.store.execution_lease.assert_owned()
             if loop.agent_depth != 0 or loop.tool_registry.project_id != entry["target"]["project_id"]:
                 continue
-            if datetime.now(UTC) >= wire.timestamp(entry["dispatch"]["expires_at"]):
+            if AuthorityPolicy(home)._now() >= wire.timestamp(entry["dispatch"]["expires_at"]):
                 continue
             request = decode_control(entry["dispatch"]["canonical_request"].encode()).request
             if not isinstance(request, ChildRequest):

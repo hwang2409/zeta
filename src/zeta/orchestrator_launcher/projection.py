@@ -2,12 +2,10 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
-
 from .._unix_permissions import Absent, private_dir
-from ..authority import store, wire
+from ..authority import AuthorityPolicy, store, wire
 from ..storage_format import StorageFormatError, verify
-from .custody import FILE, ControlOwner, enabled
+from .custody import FILE, MAX_BYTES, ControlOwner, enabled
 
 
 def render_control(home, session_id, *, parent_view=False):
@@ -37,12 +35,12 @@ def render_control(home, session_id, *, parent_view=False):
                             return f"{label}: state_unavailable"
                     latest = sorted(relevant, key=lambda r: (r["accepted_at"], r["join"]["carrier_id"]), reverse=True)[:8]
             except FileNotFoundError:
-                inconsistent = transaction.read_json(FILE, 9 << 20) is not None or (
+                inconsistent = transaction.read_json(FILE, MAX_BYTES) is not None or (
                     state is not None and any(r.get("effect", {}).get("kind") == "control"
                                               for r in state["replay"] if r["state"] == "accepted")
                 )
                 return f"{label}: state_unavailable" if inconsistent else f"{label}: none"
-            now = datetime.now(UTC)
+            now = AuthorityPolicy(home)._now()
             lines = [label + ":"]
             for entry in latest:
                 status = entry["state"]
