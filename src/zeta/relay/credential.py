@@ -1,25 +1,19 @@
 """Read and atomically publish the private relay machine credential."""
 from __future__ import annotations
 
-import errno
 import fcntl
 import json
-import os
 import re
-import stat
-from collections.abc import Iterator
-from contextlib import contextmanager, suppress
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import BinaryIO
 from urllib.parse import urlsplit
 
+from .._private_file import open_directory, open_file, publish
 from .address import SLUG
 
 ID = re.compile(r"[0-9a-f]{32}")
 BEARER = re.compile(r"[!-~]+")
 _FILENAME = "relay.json"
-_NOFOLLOW = os.O_CLOEXEC | os.O_NOFOLLOW
 
 
 class CredentialError(Exception):
@@ -56,46 +50,15 @@ def credential_path(home: Path) -> Path:
     return home / "secrets" / _FILENAME
 
 
-@contextmanager
-def _open_directory(home: Path, *, create: bool) -> Iterator[int]:
+def _open_directory(home: Path, *, create: bool):
     directory = credential_path(home).parent
     if create:
         directory.mkdir(parents=True, exist_ok=True, mode=0o700)
-    try:
-        fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | _NOFOLLOW)
-    except OSError as exc:
-        if exc.errno in (errno.ENOTDIR, errno.ELOOP):
-            raise CredentialError("relay secrets must be a directory, not a symlink") from None
-        raise
-    try:
-        _require_owner_mode(os.fstat(fd), "relay secrets directory", 0o700)
-        yield fd
-    finally:
-        os.close(fd)
+    return open_directory(directory, label="relay secrets", error=CredentialError)
 
 
-def _require_owner_mode(info: os.stat_result, name: str, mode: int) -> None:
-    if info.st_uid != os.getuid():
-        raise CredentialError(f"{name} must be owned by the current user")
-    if stat.S_IMODE(info.st_mode) != mode:
-        raise CredentialError(f"{name} must have mode {mode:04o}")
-
-
-@contextmanager
-def _open_safe(directory: int) -> Iterator[BinaryIO]:
-    """Open the credential file only when it is safe to read or replace; never parse it."""
-    try:
-        fd = os.open(_FILENAME, os.O_RDONLY | os.O_NONBLOCK | _NOFOLLOW, dir_fd=directory)
-    except OSError as exc:
-        if exc.errno == errno.ELOOP:
-            raise CredentialError("relay credential must not be a symlink") from None
-        raise
-    with os.fdopen(fd, "rb") as file:
-        info = os.fstat(file.fileno())
-        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-            raise CredentialError("relay credential must be a single-link regular file")
-        _require_owner_mode(info, "relay credential", 0o600)
-        yield file
+def _open_safe(directory: int):
+    return open_file(directory, _FILENAME, label="relay credential", error=CredentialError)
 
 
 def _read(directory: int) -> Credential:
@@ -140,22 +103,6 @@ def load_credential(home: Path) -> Credential | None:
     raise CredentialError("cannot read the relay credential")
 
 
-def _publish(directory: int, credential: Credential) -> None:
-    temporary = f".{_FILENAME}.{os.urandom(16).hex()}.tmp"
-    fd = os.open(temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY | _NOFOLLOW, 0o600, dir_fd=directory)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as file:
-            os.fchmod(file.fileno(), 0o600)
-            json.dump(asdict(credential), file)
-            file.flush()
-            os.fsync(file.fileno())
-        os.replace(temporary, _FILENAME, src_dir_fd=directory, dst_dir_fd=directory)
-        os.fsync(directory)
-    finally:
-        with suppress(FileNotFoundError):
-            os.unlink(temporary, dir_fd=directory)
-
-
 def save_credential(home: Path, credential: Credential, *, replace: bool = False) -> Path:
     try:
         with _open_directory(home, create=True) as directory:
@@ -164,7 +111,7 @@ def save_credential(home: Path, credential: Credential, *, replace: bool = False
             # Refuse an unsafe file even with replace; a corrupt one may be replaced.
             if _exists(directory) and not replace:
                 raise CredentialError("relay credential already exists; use --replace to replace it")
-            _publish(directory, credential)
+            publish(directory, _FILENAME, json.dumps(asdict(credential)).encode("utf-8"))
             return credential_path(home)
     except OSError:
         pass

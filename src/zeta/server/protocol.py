@@ -39,6 +39,9 @@ class ErrorDescriptor(Enum):
     MESH_STATUS_STALE_IDENTITY = (-32005, "stale_identity_revision", "mesh status identity revision changed")
     MESH_STATUS_HISTORY_UNAVAILABLE = (-32005, "history_unavailable", "mesh status history unavailable")
     MESH_STATUS_DAY_UNAVAILABLE = (-32005, "day_unavailable", "mesh status history day unavailable")
+    TRUSTED_CONTROLLER_REQUIRED = (-32005, "trusted_controller_required", "trusted controller required")
+    TRUSTED_CONTROLLER_AUTH_FAILED = (-32005, "trusted_controller_auth_failed", "trusted controller authentication failed")
+    TRUSTED_CONTROLLER_UNAVAILABLE = (-32005, "trusted_controller_unavailable", "trusted controller authentication unavailable")
     MESH_AUTHORITY_REFUSED = (-32005, "mesh_authority_refused", "mesh authority refused")
     DELIVERY_TOOL_POLICY_INVALID = (
         -32602, None, "invalid delivery_tool_policy",
@@ -404,6 +407,7 @@ class FeatureDescriptor(StrEnum):
     PROJECT_MEMORY_ENTRY_OPS_V1 = "project_memory_entry_ops_v1", ("project_writes_v1",)
     MESH_STATUS_V1 = "mesh_status_v1"
     MESH_AUTHORITY_V1 = "mesh_authority_v1"
+    SERVE_CONTROLLER_AUTH_V1 = "serve_controller_auth_v1"
     INBOX_REPLY_TO_V1 = "inbox_reply_to_v1", ("project_writes_v1",)
     # resource family features, in handlers.resources.FAMILIES order
     HOME_SETTINGS_V1 = "home_settings_v1"
@@ -445,6 +449,7 @@ if any(not item.requires | item.implies <= set(FEATURES) for item in FeatureDesc
 STORAGE_GATED_FEATURES: Mapping[FeatureDescriptor, StorageFeature] = MappingProxyType({
     FeatureDescriptor.MESH_STATUS_V1: StorageFeature.MESH_STATUS,
     FeatureDescriptor.MESH_AUTHORITY_V1: StorageFeature.MESH_AUTHORITY,
+    FeatureDescriptor.SERVE_CONTROLLER_AUTH_V1: StorageFeature.ROOT_AUTHORIZATION,
     FeatureDescriptor.DELIVERY_TOOL_POLICY_V1: StorageFeature.DELIVERY_TOOL_POLICY_ACCEPTANCE,
     FeatureDescriptor.NOTIFICATION_CONTEXT_V1: StorageFeature.NOTIFICATION_CONTEXT,
     FeatureDescriptor.NOTIFICATION_CONTEXT_TERMINAL_ASSOCIATION_V1: (
@@ -795,7 +800,15 @@ def served_methods() -> tuple[MethodDescriptor | ResourceDescriptor, ...]:
 
 
 RESOURCE_METHODS = collect_families()
-_MESH_METHODS = frozenset(item.wire for item in RESOURCE_METHODS if item.feature in {FeatureDescriptor.MESH_AUTHORITY_V1, FeatureDescriptor.MESH_STATUS_V1})
+_CLOSED_FRAME_METHODS = frozenset(
+    item.wire for item in RESOURCE_METHODS if item.direct_only
+    or item.feature in {FeatureDescriptor.MESH_AUTHORITY_V1, FeatureDescriptor.MESH_STATUS_V1}
+)
+DIRECT_ONLY_METHODS = frozenset(item.wire for item in RESOURCE_METHODS if item.direct_only)
+ROOT_AUTHORIZATION_METHODS = frozenset(
+    item.wire for item in RESOURCE_METHODS
+    if item.access is Access.TRUSTED_CONTROLLER_WRITE or item.wire == "mesh_root_authorization_list"
+)
 _SERVED_METHODS = (*MethodDescriptor, *(item for item in RESOURCE_METHODS if not item.extends_legacy))
 _METHODS_BY_WIRE = {item.wire: item for item in served_methods()}
 _METHOD_EXTENSIONS: dict[str, ResourceDescriptor] = {}
@@ -1128,8 +1141,8 @@ class FrameCodec:
                 "request method must be a nonempty string",
                 request_id=request_id,
             )
-        if method in _MESH_METHODS and (duplicate_keys or b"\x00" in line):
-            raise ProtocolError(ErrorDescriptor.INVALID_PARAMS, "mesh requests require unique JSON keys in UTF-8", request_id=request_id)
+        if method in _CLOSED_FRAME_METHODS and (duplicate_keys or b"\x00" in line):
+            raise ProtocolError(ErrorDescriptor.INVALID_PARAMS, "request requires unique JSON keys in UTF-8", request_id=request_id)
         params = value.get("params", {})
         if not isinstance(params, dict):
             raise ProtocolError(

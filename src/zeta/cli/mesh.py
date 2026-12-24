@@ -8,6 +8,7 @@ from dataclasses import asdict
 from pathlib import Path
 
 from ..authority import AuthorityPolicy, AuthorityRefusal, TrustedRootPins
+from ..authority.controller_policy import PolicyUnavailable, offline_command
 from ..storage_format import StorageFormatError
 
 
@@ -15,6 +16,16 @@ def add_mesh_parser(commands):
     mesh = commands.add_parser("mesh", help="inspect or import offline mesh public authority")
     actions = mesh.add_subparsers(dest="mesh_action", required=True)
     actions.add_parser("inspect")
+    controller = actions.add_parser("controller", help="manage offline trusted controller public keys")
+    controller_actions = controller.add_subparsers(dest="controller_action", required=True)
+    controller_actions.add_parser("list")
+    for action in ("enroll", "rotate", "revoke"):
+        command = controller_actions.add_parser(action)
+        command.add_argument("--name", required=True)
+        if action != "revoke":
+            command.add_argument("--public-key", required=True, type=Path)
+        if action != "enroll":
+            command.add_argument("--expected-generation", required=True, type=int)
     receivers = actions.add_parser("status-receivers")
     rebuild = receivers.add_subparsers(dest="receiver_action", required=True).add_parser("rebuild")
     rebuild.add_argument("--expected", choices=("missing", "corrupt"), required=True)
@@ -42,7 +53,11 @@ def _public_file(path: Path, limit: int) -> bytes:
 def run_mesh(args, home: Path) -> int:
     policy = AuthorityPolicy(home)
     try:
-        if args.mesh_action == "inspect":
+        if args.mesh_action == "controller":
+            result = offline_command(home, args.controller_action, credential_name=getattr(args, "name", None),
+                                     public_key_file=getattr(args, "public_key", None),
+                                     expected_generation=getattr(args, "expected_generation", None))
+        elif args.mesh_action == "inspect":
             result = asdict(policy.inspect())
         elif args.mesh_action == "status-receivers":
             from ..mesh_status.receiver import MeshStatusReceiver
@@ -63,6 +78,9 @@ def run_mesh(args, home: Path) -> int:
                                                                         args.expected_state_revision, auth)}
     except AuthorityRefusal as exc:
         print(f"zeta mesh: {exc.code}", file=sys.stderr)
+        return 2
+    except PolicyUnavailable:
+        print("zeta mesh: trusted_controller_unavailable", file=sys.stderr)
         return 2
     except (OSError, ValueError, StorageFormatError):
         print("zeta mesh: offline_home_or_input_unavailable", file=sys.stderr)

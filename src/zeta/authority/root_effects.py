@@ -484,18 +484,26 @@ class RootEffectCoordinator:
             tx.commit(state, w.ts(now))
             return {**_safe(row, saved), "public_options": options, "handoff_secret": proof.b64(secret)}
 
-    def complete(self, cid, secret, supplied_proof):
+    def complete(self, cid, secret, supplied_proof, *, browser_only=False, invoke_local=False):
         from .store import active_root
 
-        w.require(type(supplied_proof) is dict and len(supplied_proof) <= 10, "invalid_root_proof")
-        w.require(all(type(value) in {int, str} and (type(value) is int or len(value) <= 5462)
-                      for value in supplied_proof.values()), "invalid_root_proof")
-        supplied_proof = w.decode(supplied_proof)
+        if not invoke_local:
+            w.require(type(supplied_proof) is dict and len(supplied_proof) <= 10, "invalid_root_proof")
+            w.require(all(type(value) in {int, str} and (type(value) is int or len(value) <= 5462)
+                          for value in supplied_proof.values()), "invalid_root_proof")
+            supplied_proof = w.decode(supplied_proof)
         handoff = _handoff(w.binary(secret, 32))
         with self._mutate() as (_tx, state, now), self._owner(state, cid) as (row, _owner, _locked, saved):
             w.require(compare_digest(handoff, row["handoff_secret_digest"] or ""), "wrong_challenge")
             before, version = copy.deepcopy(row), saved["owner_revision"]
             root = copy.deepcopy(active_root(state, "operator_root"))
+            if invoke_local:
+                self._pending(before)
+                self._current(state, before, now)
+                w.require(root["descriptor"]["kind"] == "secure_enclave", "invalid_root_proof")
+                # No local producer is registered in this slice. Never accept caller proof here.
+                raise w.AuthorityRefusal("adapter_unhealthy")
+            w.require(not browser_only or root["descriptor"]["kind"] == "webauthn", "invalid_root_proof")
         proof_digest = w.sha(w.canonical(supplied_proof))
         if before["state"] == "authorized":
             w.require(before["root_proof_digest"] == proof_digest, "challenge_consumed")
@@ -578,26 +586,3 @@ class RootEffectCoordinator:
                 else:
                     w.require(row["state"] == "complete" and row["effect_result_digest"] == digest, "effect_mismatch")
         return result
-
-
-@dataclass(frozen=True, slots=True)
-class ControllerAccess:
-    negotiated: bool
-    connection_class: str
-    policy_permits: bool
-
-    def _require(self):
-        w.require(self.negotiated is True and self.connection_class == "trusted_controller"
-                  and self.policy_permits is True, "controller_required")
-
-    def begin(self, coordinator, cid, revision):
-        self._require()
-        return coordinator.begin(cid, revision)
-
-    def complete(self, coordinator, cid, secret, root_proof):
-        self._require()
-        return coordinator.complete(cid, secret, root_proof)
-
-    def cancel(self, coordinator, cid, revision):
-        self._require()
-        return coordinator.cancel(cid, revision)

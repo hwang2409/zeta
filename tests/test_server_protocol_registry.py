@@ -11,8 +11,10 @@ import pytest
 
 from tests.support.login import isolated_logins
 from tests.support.serve_contract import ServeContract, validate_frame
+from zeta.authority import AuthorityPolicy
 from zeta.core.slash import create_slash_registry
 from zeta.project_registry import ProjectRegistry
+from zeta.server.connections import ConnectionRegistry
 from zeta.server.handlers.projects import ProjectRequests
 from zeta.server.handlers.registry import RESOLVE, Resolve
 from zeta.server.handlers.resources import FAMILIES
@@ -112,7 +114,10 @@ _EXPECTED_OWNERSHIP = {
         mcp_refresh_tools
     """,
     Resolve.NONE: """
-        mesh_authority_v1:mesh_inspect
+        mesh_authority_v1:mesh_inspect mesh_authority_v1:mesh_root_authorization_list
+        mesh_authority_v1:mesh_root_authorization_begin mesh_authority_v1:mesh_root_authorization_complete
+        mesh_authority_v1:mesh_root_authorization_cancel
+        serve_controller_auth_v1:serve_controller_auth_begin serve_controller_auth_v1:serve_controller_auth_complete
         mesh_status_v1:mesh_status_verified_list mesh_status_v1:mesh_status_verified_get
         mesh_status_v1:mesh_status_history_list mesh_status_v1:mesh_status_history_day_get
         list_sessions login_status login_providers ping list_projects
@@ -217,6 +222,18 @@ _OWNER_FAILURE_CASES = {
     "mesh_status_publish": (_STATUS_OWNER, {"expected_revision": 0, "lanes": [], "blockers": [], "recent_merges": []}),
     "mesh_status_recover": (_STATUS_OWNER, {"expected_state": "absent", "confirm": True}),
     "mesh_status_rotate": (_STATUS_OWNER, {"expected_revision": 1}),
+    "mesh_root_authorization_list": ("zeta.authority.root_effects.RootEffectCoordinator.list", {}),
+    "mesh_root_authorization_begin": ("zeta.authority.root_effects.RootEffectCoordinator.begin", {
+        "challenge_id": "b" * 32, "expected_revision": 1,
+    }),
+    "mesh_root_authorization_complete": ("zeta.authority.root_effects.RootEffectCoordinator.complete", {
+        "challenge_id": "b" * 32, "handoff_secret": "a" * 43, "root_proof": {},
+    }),
+    "mesh_root_authorization_cancel": ("zeta.authority.root_effects.RootEffectCoordinator.cancel", {
+        "challenge_id": "b" * 32, "expected_revision": 1,
+    }),
+    "serve_controller_auth_begin": ("zeta.server.connections.ConnectionRegistry.begin_controller_auth", {"name": "door"}),
+    "serve_controller_auth_complete": ("zeta.server.connections.ConnectionRegistry.complete_controller_auth", {}),
     "mesh_inspect": ("zeta.authority.AuthorityPolicy.inspect", {}),
     "mesh_attest": ("zeta.authority.signer.AuthoritySigner.attest", {
         "capability": "work.request", "target": {"device_id": "receiver", "project_id": "example",
@@ -335,11 +352,16 @@ async def test_collected_resource_handler_closes_unexpected_errors(method: str, 
     manager = SimpleNamespace(project_registry=registry, observed_storage_epoch=writer_epoch())
     client = SimpleNamespace(
         features=frozenset(),
-        connections=SimpleNamespace(run_blocking=run_blocking, run_read=run_read),
+        connections=SimpleNamespace(
+            run_blocking=run_blocking, run_read=run_read,
+            begin_controller_auth=lambda *args: ConnectionRegistry.begin_controller_auth(None, *args),
+            complete_controller_auth=lambda *args: ConnectionRegistry.complete_controller_auth(None, *args),
+        ),
         logins=isolated_logins(tmp_path),
         mcp_auth_owner=None,
         server=SimpleNamespace(
             home=tmp_path, manager=manager, _mcp_auth=MCPAuth(), authority_signer=None,
+            authority_policy=AuthorityPolicy(tmp_path),
             refresh_home_settings=refresh_home_settings, commit_home_settings=run_blocking,
             projects=ProjectRequests(home=tmp_path, manager=manager, registry=registry),
         ),
@@ -359,7 +381,6 @@ async def test_collected_resource_handler_closes_unexpected_errors(method: str, 
         ),
     )
     if method == "mesh_attest":
-        from zeta.authority import AuthorityPolicy
         from zeta.authority.signer import AuthoritySigner
 
         client.server.authority_signer = AuthoritySigner(AuthorityPolicy(tmp_path), "detached-session")
@@ -1296,6 +1317,24 @@ def test_static_gate_rejects_committed_bypass_mutations(source: str) -> None:
 
 STRUCTURED_ERROR_FIXTURES = (
     (
+        ErrorDescriptor.TRUSTED_CONTROLLER_REQUIRED,
+        'trusted controller required',
+        None,
+        b'{"jsonrpc":"2.0","id":7,"error":{"code":-32005,"message":"trusted controller required","data":{"code":"trusted_controller_required"}}}\n',
+    ),
+    (
+        ErrorDescriptor.TRUSTED_CONTROLLER_AUTH_FAILED,
+        'trusted controller authentication failed',
+        None,
+        b'{"jsonrpc":"2.0","id":7,"error":{"code":-32005,"message":"trusted controller authentication failed","data":{"code":"trusted_controller_auth_failed"}}}\n',
+    ),
+    (
+        ErrorDescriptor.TRUSTED_CONTROLLER_UNAVAILABLE,
+        'trusted controller authentication unavailable',
+        None,
+        b'{"jsonrpc":"2.0","id":7,"error":{"code":-32005,"message":"trusted controller authentication unavailable","data":{"code":"trusted_controller_unavailable"}}}\n',
+    ),
+    (
         ErrorDescriptor.MESH_AUTHORITY_REFUSED,
         "mesh authority refused",
         {"reason": "invalid_delivery"},
@@ -1960,21 +1999,26 @@ def test_idempotent_child_run_spawn_feature_requires_control_and_is_epoch_21_gat
     upgrade_20 = storage_upgrade(20)
     assert upgrade_20 is not None
     assert {"relay_assignment_senders_v1", "idempotent_child_run_spawn_v1", "mesh_authority_v1",
-            "mesh_status_v1"} == set(
+            "mesh_status_v1", "serve_controller_auth_v1"} == set(
         storage_upgrade_signal(upgrade_20)["unavailable_features"]
     )
     upgrade_21 = storage_upgrade(21)
     assert upgrade_21 is not None
-    assert storage_upgrade_signal(upgrade_21)["unavailable_features"] == ["mesh_authority_v1", "mesh_status_v1"]
+    assert storage_upgrade_signal(upgrade_21)["unavailable_features"] == ["mesh_authority_v1", "mesh_status_v1", "serve_controller_auth_v1"]
     upgrade_23 = storage_upgrade(23)
     assert upgrade_23 is not None
-    assert upgrade_23.target_epoch == 27
+    assert upgrade_23.target_epoch == 28
     assert set(upgrade_23.features) == {
-        StorageFeature.RELAY_INBOX_EFFECT, StorageFeature.MESH_STATUS, StorageFeature.MESH_STATUS_RECEIVERS,
+        StorageFeature.ROOT_AUTHORIZATION, StorageFeature.RELAY_INBOX_EFFECT, StorageFeature.MESH_STATUS, StorageFeature.MESH_STATUS_RECEIVERS,
     }
-    assert storage_upgrade_signal(upgrade_23)["unavailable_features"] == ["mesh_status_v1"]
+    assert storage_upgrade_signal(upgrade_23)["unavailable_features"] == ["mesh_status_v1", "serve_controller_auth_v1"]
     upgrade_25 = storage_upgrade(25)
     assert upgrade_25 is not None
-    assert set(upgrade_25.features) == {StorageFeature.MESH_STATUS, StorageFeature.MESH_STATUS_RECEIVERS}
-    assert storage_upgrade_signal(upgrade_25)["unavailable_features"] == ["mesh_status_v1"]
-    assert storage_upgrade(27) is None
+    assert set(upgrade_25.features) == {
+        StorageFeature.ROOT_AUTHORIZATION, StorageFeature.MESH_STATUS, StorageFeature.MESH_STATUS_RECEIVERS,
+    }
+    assert storage_upgrade_signal(upgrade_25)["unavailable_features"] == ["mesh_status_v1", "serve_controller_auth_v1"]
+    upgrade_27 = storage_upgrade(27)
+    assert upgrade_27 is not None
+    assert storage_upgrade_signal(upgrade_27)["unavailable_features"] == ["serve_controller_auth_v1"]
+    assert storage_upgrade(28) is None

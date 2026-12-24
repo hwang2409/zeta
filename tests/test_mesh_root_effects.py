@@ -21,7 +21,6 @@ FACTS = {"kind": CAP, "environment": "production", "revision": "revision-1",
 INTENT = {"operation_id": "exact-operation", "effect_id": "deploy-1", "effect_kind": KIND,
           "target": {"device_id": "receiver", "project_id": "example", "session_id": None, "attention_id": None},
           "payload_digest": w.sha(b"demo"), "confirmation_facts": FACTS}
-TRUSTED = effects.ControllerAccess(True, "trusted_controller", True)
 
 
 class TestDeployOperation:
@@ -101,7 +100,7 @@ def authorize(runtime, trust, key, root):
     projection = runtime.reserve(CAP, INTENT)
     assert projection["confirmation_facts"] == FACTS
     cid = projection["challenge_id"]
-    handoff = TRUSTED.begin(runtime, cid, projection["challenge_revision"])
+    handoff = runtime.begin(cid, projection["challenge_revision"])
     assert handoff["handoff_secret"].encode() not in trust.record.read_bytes()
     tbs = trust.stored()["root_authorizations"][0]["challenge_tbs"]
     assertion = prove(key, root, "root_authorization", tbs, counter=3)
@@ -124,21 +123,6 @@ def test_production_has_no_material_root_effect_owner(mesh, capability):
 
 
 @pytest.mark.platform
-@pytest.mark.parametrize("negotiated, classification, permitted", [
-    (False, "trusted_controller", True), (True, "ordinary", True), (True, "trusted_controller", False),
-])
-def test_secret_bearing_controller_requires_all_three_checks(mesh, negotiated, classification, permitted):
-    trust, _, _, domain = mesh
-    policy = runtime(trust, TestDeployOperation(domain))
-    pending = policy.reserve(CAP, INTENT)
-    before = trust.record.read_bytes()
-    with pytest.raises(w.AuthorityRefusal, match="^controller_required$"):
-        effects.ControllerAccess(negotiated, classification, permitted).begin(
-            policy, pending["challenge_id"], pending["challenge_revision"])
-    assert trust.record.read_bytes() == before
-
-
-@pytest.mark.platform
 def test_reservation_one_receipt_cancel_and_no_raw_proof(mesh):
     trust, key, root, domain = mesh
     coordinator = runtime(trust, TestDeployOperation(domain))
@@ -148,12 +132,12 @@ def test_reservation_one_receipt_cancel_and_no_raw_proof(mesh):
     with pytest.raises(w.AuthorityRefusal, match="^operation_conflict$"):
         coordinator.reserve(CAP, {**INTENT, "payload_digest": w.sha(b"different")})
     assert coordinator.list()["rows"][0]["confirmation_facts"] == FACTS
-    auth = TRUSTED.complete(coordinator, cid, handoff["handoff_secret"], assertion)
-    duplicate = TRUSTED.complete(coordinator, cid, handoff["handoff_secret"], assertion)
+    auth = coordinator.complete(cid, handoff["handoff_secret"], assertion)
+    duplicate = coordinator.complete(cid, handoff["handoff_secret"], assertion)
     assert duplicate == {**auth, "duplicate": True}
     assert auth["confirmation_facts"] == FACTS and auth["state"] == "authorized"
     assert assertion["signature"].encode() not in trust.record.read_bytes()
-    cancel = TRUSTED.cancel(coordinator, cid, auth["challenge_revision"])
+    cancel = coordinator.cancel(cid, auth["challenge_revision"])
     assert cancel["state"] == "canceled_after_authorization"
     with pytest.raises(w.AuthorityRefusal, match="^authorization_canceled$"):
         coordinator.consume(CAP, cid, exact_binding(tbs), auth["receipt_id"])
@@ -184,9 +168,9 @@ def test_restarted_owner_repairs_half_state_without_replaying_effect(mesh, monke
 
         owner.injector = fail
         with pytest.raises(w.AuthorityRefusal, match="^authority_unavailable$"):
-            TRUSTED.complete(coordinator, cid, handoff["handoff_secret"], assertion)
+            coordinator.complete(cid, handoff["handoff_secret"], assertion)
     else:
-        auth = TRUSTED.complete(coordinator, cid, handoff["handoff_secret"], assertion)
+        auth = coordinator.complete(cid, handoff["handoff_secret"], assertion)
 
         def fail(tx, state, stamp):
             if state["root_authorizations"][0]["state"] == "consumed":
@@ -202,10 +186,10 @@ def test_restarted_owner_repairs_half_state_without_replaying_effect(mesh, monke
     assert "result" not in w.decode((domain / (cid + ".json")).read_bytes())
     reopened = runtime(trust, TestDeployOperation(domain))
     if cut == "A2":
-        auth = TRUSTED.complete(reopened, cid, handoff["handoff_secret"], assertion)
+        auth = reopened.complete(cid, handoff["handoff_secret"], assertion)
         assert auth["duplicate"] is True
     result = reopened.consume(CAP, cid, exact_binding(tbs), auth["receipt_id"])
     assert result["deployed"] == 1 and trust.stored()["root_authorizations"][0]["state"] == "complete"
     assert reopened.consume(CAP, cid, exact_binding(tbs), auth["receipt_id"]) == result
     with pytest.raises(w.AuthorityRefusal, match="^too_late$"):
-        TRUSTED.cancel(reopened, cid, auth["challenge_revision"])
+        reopened.cancel(cid, auth["challenge_revision"])

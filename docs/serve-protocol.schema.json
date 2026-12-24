@@ -7679,6 +7679,54 @@
       "data_code": "transcript_repair_requires_upgrade",
       "meaning": "transcript repair requires the stored-format upgrade"
     },
+    "trusted_controller_auth_failed": {
+      "code": -32005,
+      "data": {
+        "properties": {
+          "code": {
+            "const": "trusted_controller_auth_failed"
+          }
+        },
+        "required": [
+          "code"
+        ],
+        "type": "object"
+      },
+      "data_code": "trusted_controller_auth_failed",
+      "meaning": "trusted controller authentication failed"
+    },
+    "trusted_controller_required": {
+      "code": -32005,
+      "data": {
+        "properties": {
+          "code": {
+            "const": "trusted_controller_required"
+          }
+        },
+        "required": [
+          "code"
+        ],
+        "type": "object"
+      },
+      "data_code": "trusted_controller_required",
+      "meaning": "trusted controller required"
+    },
+    "trusted_controller_unavailable": {
+      "code": -32005,
+      "data": {
+        "properties": {
+          "code": {
+            "const": "trusted_controller_unavailable"
+          }
+        },
+        "required": [
+          "code"
+        ],
+        "type": "object"
+      },
+      "data_code": "trusted_controller_unavailable",
+      "meaning": "trusted controller authentication unavailable"
+    },
     "unattached_idle_timeout": {
       "code": -32001,
       "data": {
@@ -11423,6 +11471,10 @@
       "implies": [],
       "requires": []
     },
+    "serve_controller_auth_v1": {
+      "implies": [],
+      "requires": []
+    },
     "serve_observers": {
       "implies": [],
       "requires": []
@@ -14960,7 +15012,8 @@
             "properties": {
               "signature": {
                 "pattern": "^[A-Za-z0-9_-]{86}$",
-                "type": "string"
+                "type": "string",
+                "x-sensitive": true
               },
               "tbs": {
                 "type": "object"
@@ -15059,7 +15112,8 @@
         "properties": {
           "signature": {
             "pattern": "^[A-Za-z0-9_-]{86}$",
-            "type": "string"
+            "type": "string",
+            "x-sensitive": true
           },
           "tbs": {
             "type": "object"
@@ -15101,7 +15155,8 @@
             "properties": {
               "signature": {
                 "pattern": "^[A-Za-z0-9_-]{86}$",
-                "type": "string"
+                "type": "string",
+                "x-sensitive": true
               },
               "tbs": {
                 "type": "object"
@@ -15156,6 +15211,424 @@
           "result"
         ],
         "type": "object"
+      },
+      "since": "1.1"
+    },
+    "mesh_root_authorization_begin": {
+      "access": "trusted_controller_write",
+      "control_lane": false,
+      "direct_only": true,
+      "feature": "mesh_authority_v1",
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "challenge_id": {
+            "pattern": "^[0-9a-f]{32}$",
+            "type": "string"
+          },
+          "expected_revision": {
+            "maximum": 9223372036854775807,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "challenge_id",
+          "expected_revision"
+        ],
+        "type": "object"
+      },
+      "result": {
+        "additionalProperties": false,
+        "properties": {
+          "capability": {
+            "type": "string"
+          },
+          "challenge_id": {
+            "pattern": "^[0-9a-f]{32}$",
+            "type": "string"
+          },
+          "challenge_revision": {
+            "maximum": 9223372036854775807,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "confirmation_facts": {
+            "type": "object"
+          },
+          "device_id": {
+            "type": "string"
+          },
+          "expires_at": {
+            "type": "string"
+          },
+          "handoff_secret": {
+            "pattern": "^[A-Za-z0-9_-]{43}$",
+            "type": "string",
+            "x-sensitive": true
+          },
+          "project_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "public_options": {
+            "type": "object",
+            "x-sensitive": true
+          },
+          "receipt_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "state": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "capability",
+          "challenge_id",
+          "challenge_revision",
+          "confirmation_facts",
+          "device_id",
+          "expires_at",
+          "handoff_secret",
+          "project_id",
+          "public_options",
+          "receipt_id",
+          "state"
+        ],
+        "type": "object"
+      },
+      "since": "1.1"
+    },
+    "mesh_root_authorization_cancel": {
+      "access": "trusted_controller_write",
+      "control_lane": false,
+      "feature": "mesh_authority_v1",
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "challenge_id": {
+            "pattern": "^[0-9a-f]{32}$",
+            "type": "string"
+          },
+          "expected_revision": {
+            "maximum": 9223372036854775807,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "challenge_id",
+          "expected_revision"
+        ],
+        "type": "object"
+      },
+      "result": {
+        "additionalProperties": false,
+        "properties": {
+          "capability": {
+            "type": "string"
+          },
+          "challenge_id": {
+            "pattern": "^[0-9a-f]{32}$",
+            "type": "string"
+          },
+          "challenge_revision": {
+            "maximum": 9223372036854775807,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "confirmation_facts": {
+            "type": "object"
+          },
+          "device_id": {
+            "type": "string"
+          },
+          "duplicate": {
+            "type": "boolean"
+          },
+          "expires_at": {
+            "type": "string"
+          },
+          "project_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "receipt_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "state": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "capability",
+          "challenge_id",
+          "challenge_revision",
+          "confirmation_facts",
+          "device_id",
+          "duplicate",
+          "expires_at",
+          "project_id",
+          "receipt_id",
+          "state"
+        ],
+        "type": "object"
+      },
+      "since": "1.1"
+    },
+    "mesh_root_authorization_complete": {
+      "access": "trusted_controller_write",
+      "control_lane": false,
+      "direct_only": true,
+      "feature": "mesh_authority_v1",
+      "params": {
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "challenge_id": {
+                "pattern": "^[0-9a-f]{32}$",
+                "type": "string"
+              },
+              "handoff_secret": {
+                "pattern": "^[A-Za-z0-9_-]{43}$",
+                "type": "string",
+                "x-sensitive": true
+              },
+              "root_proof": {
+                "type": "object",
+                "x-sensitive": true
+              }
+            },
+            "required": [
+              "challenge_id",
+              "handoff_secret",
+              "root_proof"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "challenge_id": {
+                "pattern": "^[0-9a-f]{32}$",
+                "type": "string"
+              },
+              "handoff_secret": {
+                "pattern": "^[A-Za-z0-9_-]{43}$",
+                "type": "string",
+                "x-sensitive": true
+              },
+              "invoke_local": {
+                "const": true
+              }
+            },
+            "required": [
+              "challenge_id",
+              "handoff_secret",
+              "invoke_local"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "result": {
+        "additionalProperties": false,
+        "properties": {
+          "capability": {
+            "type": "string"
+          },
+          "challenge_id": {
+            "pattern": "^[0-9a-f]{32}$",
+            "type": "string"
+          },
+          "challenge_revision": {
+            "maximum": 9223372036854775807,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "confirmation_facts": {
+            "type": "object"
+          },
+          "device_id": {
+            "type": "string"
+          },
+          "duplicate": {
+            "type": "boolean"
+          },
+          "expires_at": {
+            "type": "string"
+          },
+          "project_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "receipt_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "state": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "capability",
+          "challenge_id",
+          "challenge_revision",
+          "confirmation_facts",
+          "device_id",
+          "duplicate",
+          "expires_at",
+          "project_id",
+          "receipt_id",
+          "state"
+        ],
+        "type": "object"
+      },
+      "since": "1.1"
+    },
+    "mesh_root_authorization_list": {
+      "access": "read",
+      "control_lane": false,
+      "feature": "mesh_authority_v1",
+      "params": {
+        "additionalProperties": false,
+        "type": "object"
+      },
+      "result": {
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "availability": {
+                "const": "available"
+              },
+              "rows": {
+                "items": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "capability": {
+                      "type": "string"
+                    },
+                    "challenge_id": {
+                      "pattern": "^[0-9a-f]{32}$",
+                      "type": "string"
+                    },
+                    "challenge_revision": {
+                      "maximum": 9223372036854775807,
+                      "minimum": 1,
+                      "type": "integer"
+                    },
+                    "confirmation_facts": {
+                      "type": "object"
+                    },
+                    "device_id": {
+                      "type": "string"
+                    },
+                    "expires_at": {
+                      "type": "string"
+                    },
+                    "project_id": {
+                      "anyOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "receipt_id": {
+                      "anyOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "state": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "capability",
+                    "challenge_id",
+                    "challenge_revision",
+                    "confirmation_facts",
+                    "device_id",
+                    "expires_at",
+                    "project_id",
+                    "receipt_id",
+                    "state"
+                  ],
+                  "type": "object"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "availability",
+              "rows"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "availability": {
+                "const": "unavailable"
+              },
+              "code": {
+                "const": "authority_unavailable"
+              }
+            },
+            "required": [
+              "availability",
+              "code"
+            ],
+            "type": "object"
+          }
+        ]
       },
       "since": "1.1"
     },
@@ -17208,6 +17681,120 @@
         },
         "required": [
           "accepted"
+        ],
+        "type": "object"
+      },
+      "since": "1.1"
+    },
+    "serve_controller_auth_begin": {
+      "access": "controller_read",
+      "control_lane": false,
+      "direct_only": true,
+      "feature": "serve_controller_auth_v1",
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "pattern": "^[a-z][a-z0-9-]{0,31}$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "type": "object"
+      },
+      "result": {
+        "additionalProperties": false,
+        "properties": {
+          "auth_id": {
+            "pattern": "^[A-Za-z0-9_-]{43}$",
+            "type": "string",
+            "x-sensitive": true
+          },
+          "challenge": {
+            "pattern": "^[A-Za-z0-9_-]{43}$",
+            "type": "string",
+            "x-sensitive": true
+          },
+          "connection_id": {
+            "pattern": "^[A-Za-z0-9_-]{43}$",
+            "type": "string",
+            "x-sensitive": true
+          },
+          "expires_at": {
+            "type": "string"
+          },
+          "generation": {
+            "maximum": 9223372036854775807,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "instance_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "auth_id",
+          "challenge",
+          "connection_id",
+          "expires_at",
+          "generation",
+          "instance_id"
+        ],
+        "type": "object"
+      },
+      "since": "1.1"
+    },
+    "serve_controller_auth_complete": {
+      "access": "controller_read",
+      "control_lane": false,
+      "direct_only": true,
+      "feature": "serve_controller_auth_v1",
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "auth_id": {
+            "pattern": "^[A-Za-z0-9_-]{43}$",
+            "type": "string",
+            "x-sensitive": true
+          },
+          "signature": {
+            "pattern": "^[A-Za-z0-9_-]{86}$",
+            "type": "string",
+            "x-sensitive": true
+          }
+        },
+        "required": [
+          "auth_id",
+          "signature"
+        ],
+        "type": "object"
+      },
+      "result": {
+        "additionalProperties": false,
+        "properties": {
+          "authenticated": {
+            "const": true
+          },
+          "class": {
+            "const": "trusted_controller"
+          },
+          "generation": {
+            "maximum": 9223372036854775807,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "name": {
+            "pattern": "^[a-z][a-z0-9-]{0,31}$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "authenticated",
+          "class",
+          "generation",
+          "name"
         ],
         "type": "object"
       },

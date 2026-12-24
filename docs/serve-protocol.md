@@ -627,6 +627,10 @@ ordinary request on the same connection runs (see "ordering and lifecycle rules"
 | `mesh_attest` | `1.1` | `mesh_authority_v1` | `controller_write` | no |
 | `mesh_activate_policy` | `1.1` | `mesh_authority_v1` | `controller_write` | no |
 | `mesh_recover` | `1.1` | `mesh_authority_v1` | `controller_write` | no |
+| `mesh_root_authorization_list` | `1.1` | `mesh_authority_v1` | `read` | no |
+| `mesh_root_authorization_begin` | `1.1` | `mesh_authority_v1` | `trusted_controller_write` | no |
+| `mesh_root_authorization_complete` | `1.1` | `mesh_authority_v1` | `trusted_controller_write` | no |
+| `mesh_root_authorization_cancel` | `1.1` | `mesh_authority_v1` | `trusted_controller_write` | no |
 | `mesh_status_publish` | `1.1` | `mesh_status_v1` | `controller_write` | no |
 | `mesh_status_get` | `1.1` | `mesh_status_v1` | `read` | no |
 | `mesh_status_rotate` | `1.1` | `mesh_status_v1` | `controller_write` | no |
@@ -635,6 +639,8 @@ ordinary request on the same connection runs (see "ordering and lifecycle rules"
 | `mesh_status_verified_get` | `1.1` | `mesh_status_v1` | `read` | no |
 | `mesh_status_history_list` | `1.1` | `mesh_status_v1` | `read` | no |
 | `mesh_status_history_day_get` | `1.1` | `mesh_status_v1` | `read` | no |
+| `serve_controller_auth_begin` | `1.1` | `serve_controller_auth_v1` | `controller_read` | no |
+| `serve_controller_auth_complete` | `1.1` | `serve_controller_auth_v1` | `controller_read` | no |
 <!-- /generated:methods -->
 
 ## common JSON-RPC shapes
@@ -4595,6 +4601,40 @@ registry; `-32000` when project storage is invalid or unavailable or the
 project limit is reached. An unnegotiated method returns `-32601`. Registry
 I/O and the Git check run off the event loop.
 
+### trusted controller integration (`serve_controller_auth_v1`)
+
+```mermaid
+flowchart LR
+    A["Unix, TCP, or WebSocket admission"] --> B["Ordinary serve controller"]
+    B --> C["Sign one connection challenge with the enrolled key"]
+    C --> D["Trusted controller on this connection"]
+    D --> E["Recheck local policy before begin, complete, or cancel"]
+    E --> F["Root proof remains separate"]
+```
+
+- on an idle epoch-28 home, enroll only the exported base64url ed25519 public key with
+  `zeta mesh controller enroll --name NAME --public-key PUBLIC_KEY_FILE`. use `rotate` or
+  `revoke` with `--expected-generation N`. no command takes the private key. `list` is offline too.
+- at protocol 1.1 or later, request and check both `serve_controller_auth_v1` and
+  `mesh_authority_v1`. a listener token, socket access, or same uid does not authenticate
+  a trusted controller. reconnect starts with no principal.
+- call `serve_controller_auth_begin` with `{name}`. sign the literal domain bytes
+  `zeta.serve.trusted-controller.v1` followed by one NUL and canonical utf-8 json (keys sorted,
+  no extra whitespace). the object has the returned `auth_id`, `challenge`, `instance_id`,
+  and `connection_id`, plus `credential_name` (the requested name), `credential_generation`
+  (returned `generation`), `protocol_version` (negotiated version), and `features` (all echoed
+  features sorted). send the unpadded base64url signature with `auth_id` to
+  `serve_controller_auth_complete` on the same connection. each submission uses its
+  attempt once. an attempt expires in 60 seconds; another begin replaces it.
+- reconcile from `mesh_root_authorization_list`. protected calls require a live
+  principal before request fields reach the root authority owner. reauthenticate when
+  enrollment changes; denial is `trusted_controller_required`. direct-only traffic
+  is not history, events, or telemetry. never store its material on the client.
+- keep root controls disabled without a pending row from list. this slice registers
+  no production domain effect owners. the test canary uses a fake durable owner and
+  throwaway webauthn keys. the local secure enclave producer is not wired here;
+  the host refuses that invocation without accepting a caller-supplied enclave proof.
+
 ### mesh status (`mesh_status_v1` feature)
 
 The verified list, get, and event return the receiver-verified status body.
@@ -4645,6 +4685,9 @@ Error descriptors are:
 | `mesh_status_stale_identity` | `-32005` | `stale_identity_revision` | mesh status identity revision changed |
 | `mesh_status_history_unavailable` | `-32005` | `history_unavailable` | mesh status history unavailable |
 | `mesh_status_day_unavailable` | `-32005` | `day_unavailable` | mesh status history day unavailable |
+| `trusted_controller_required` | `-32005` | `trusted_controller_required` | trusted controller required |
+| `trusted_controller_auth_failed` | `-32005` | `trusted_controller_auth_failed` | trusted controller authentication failed |
+| `trusted_controller_unavailable` | `-32005` | `trusted_controller_unavailable` | trusted controller authentication unavailable |
 | `mesh_authority_refused` | `-32005` | `mesh_authority_refused` | mesh authority refused |
 | `delivery_tool_policy_invalid` | `-32602` | none | invalid delivery_tool_policy |
 | `new_session_operation_conflict` | `-32005` | `new_session_operation_conflict` | session operation request differs |
@@ -5780,6 +5823,7 @@ negotiate a feature sees the behavior from before the feature existed.
 | `project_memory_entry_ops_v1` | `project_writes_v1` | none | `project_memory_update` format 2 accepts `add` and `update`; without it they return `-32602` |
 | `mesh_status_v1` | none | none | Publish closed signed status and read verified mesh snapshots. |
 | `mesh_authority_v1` | none | none | Inspect public authority, attest active deliveries, activate signed policy, and recover with signed CAS. |
+| `serve_controller_auth_v1` | none | none | Authenticate a named controller by direct challenge-response on an enrolled epoch-28 home. |
 | `inbox_reply_to_v1` | `project_writes_v1` | none | `project_inbox_send` accepts `mutation.in_reply_to`, the id of the attention item the message answers; without it the field returns `-32602` |
 | `home_settings_v1` | none | none | enables the [home settings](#home-settings-home_settings_v1-feature) resource family |
 | `agent_run_catalog_v1` | none | none | enables the [agent run catalog](#agent-run-catalog-agent_run_catalog_v1-feature) resource family |

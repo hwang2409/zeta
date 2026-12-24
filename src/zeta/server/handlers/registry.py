@@ -115,6 +115,12 @@ RESOLVE: dict[MethodDescriptor | tuple[str, str], Resolve] = {
     (mesh_status.FEATURE, "mesh_status_verified_get"): _N,
     (mesh_status.FEATURE, "mesh_status_history_list"): _N,
     (mesh_status.FEATURE, "mesh_status_history_day_get"): _N,
+    ("serve_controller_auth_v1", "serve_controller_auth_begin"): _N,
+    ("serve_controller_auth_v1", "serve_controller_auth_complete"): _N,
+    (mesh.FEATURE, "mesh_root_authorization_list"): _N,
+    (mesh.FEATURE, "mesh_root_authorization_begin"): _N,
+    (mesh.FEATURE, "mesh_root_authorization_complete"): _N,
+    (mesh.FEATURE, "mesh_root_authorization_cancel"): _N,
     (mesh.FEATURE, "mesh_inspect"): _N,
     (mesh.FEATURE, "mesh_attest"): _O,
     (mesh.FEATURE, "mesh_activate_policy"): _O,
@@ -894,14 +900,23 @@ async def dispatch(
     method: str,
     params: dict[str, Any],
 ) -> object:
-    if method != notification_context.REGISTER and "delivery_tool_policy" in params and (
-        method not in {"send", "steer"} or "delivery_tool_policy_v1" not in client.features  # type: ignore[attr-defined]
-    ):
-        raise ProtocolError(ErrorDescriptor.INVALID_PARAMS, "invalid params")
     handled, result = await client._route_request(request_id, method, params)  # type: ignore[attr-defined]
     if handled:
         return result
     descriptor = MethodDescriptor.for_wire(method, client.features)  # type: ignore[attr-defined]
+    if descriptor is not None and descriptor.access is Access.TRUSTED_CONTROLLER_WRITE:
+        # Deliberately precedes handler and shared parameter decoding.
+        await client.connections.require_trusted_controller(client)
+        return await descriptor.handler(client, request_id, params, None)
+    if isinstance(descriptor, ResourceDescriptor) and descriptor.feature == "serve_controller_auth_v1":
+        # The auth owner must consume a submitted attempt even when params are malformed.
+        require_access(client.role, method, descriptor.access, resource=True)
+        _require_negotiated(client, descriptor)
+        return await descriptor.handler(client, request_id, params, None)
+    if method != notification_context.REGISTER and "delivery_tool_policy" in params and (
+        method not in {"send", "steer"} or "delivery_tool_policy_v1" not in client.features  # type: ignore[attr-defined]
+    ):
+        raise ProtocolError(ErrorDescriptor.INVALID_PARAMS, "invalid params")
     if method == notification_context.REGISTER and descriptor is not None:
         _require_negotiated(client, descriptor)
     require_access(

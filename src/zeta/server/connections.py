@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import secrets
 import threading
 import time
 from collections import deque
@@ -24,6 +25,7 @@ from ..core.store._child_runs import (
 from ..core.thread_call import ThreadCallWorkers
 from ..protocol.types import without_tool_timing
 from . import content, event_contract
+from .controller_auth import ControllerAuthentication
 from .diagnostics import log_controller_refusal
 from .handlers import history, session, settings, validation
 from .handlers.history_projection import message_image_attachment
@@ -133,6 +135,7 @@ class _Connection:
     role: str | None = None
     protocol_version: str = "1.0"
     features: frozenset[str] = frozenset()
+    auth_connection_id: str = field(default_factory=lambda: secrets.token_urlsafe(32), repr=False)
     output: _OutputState | None = None
     paused: bool = False
     # set when the run loop sees the peer gone while a request still runs
@@ -175,6 +178,7 @@ class ConnectionRegistry(ReplayOutput):
         self._child_reader_lock = threading.Lock()
         self._reads = ThreadCallWorkers(loop, workers=2, name="zeta-read")
         self.state_reader = ReadCatalog(self.run_blocking)
+        self.controller_auth = ControllerAuthentication(loop, self.run_blocking)
 
     @property
     def frozen(self) -> bool:
@@ -299,6 +303,15 @@ class ConnectionRegistry(ReplayOutput):
         state.protocol_version = protocol_version
         state.features = features
 
+    async def begin_controller_auth(self, connection: Any, params: object):
+        return await self.controller_auth.begin(self._connections[connection], params)
+
+    async def complete_controller_auth(self, connection: Any, params: object):
+        return await self.controller_auth.complete(self._connections[connection], params)
+
+    async def require_trusted_controller(self, connection: Any) -> None:
+        await self.controller_auth.require(self._connections[connection])
+
     def is_controller(self, connection: Any) -> bool:
         state = self._connections.get(connection)
         return state is not None and state.role == "controller"
@@ -317,6 +330,7 @@ class ConnectionRegistry(ReplayOutput):
         if state is None:
             return None
         state.lost = True
+        self.controller_auth.forget(connection)
         return state.contended
 
     async def wait_for_lost_controller(self, deadline: float) -> None:
@@ -554,6 +568,7 @@ class ConnectionRegistry(ReplayOutput):
     def release(self, connection: Any) -> None:
         """Release physical role/output state, retaining the client until close."""
         self.invalidate_replay_connection(connection)
+        self.controller_auth.forget(connection)
         state = self._connections.get(connection)
         if state is None or state.role is None:
             return
@@ -568,7 +583,10 @@ class ConnectionRegistry(ReplayOutput):
 
     def unregister(self, connection: Any) -> None:
         """Remove a physically closed client and settle its output writer."""
+        self.controller_auth.forget(connection)
         state = self._connections.pop(connection, None)
+        if state is not None:
+            state.lost = True
         output = None if state is None else state.output
         if output is None:
             return
@@ -1329,6 +1347,9 @@ class ConnectionRegistry(ReplayOutput):
     def stop_admission(self) -> None:
         """Freeze new peers, requests and ordinary publications, not finalizers."""
         self._closed = True
+        for state in self._connections.values():
+            state.lost = True
+            self.controller_auth.forget(state.connection)
 
     async def stop_producers(self) -> None:
         self._unsubscribe_child_stream()
