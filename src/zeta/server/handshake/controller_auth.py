@@ -8,9 +8,9 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Literal
 
-from ..authority import controller_policy
-from ..authority import wire as w
-from .protocol import ErrorDescriptor, FeatureDescriptor, closed_error
+from ...authority import controller_policy
+from ...authority import wire as w
+from ..protocol import ErrorDescriptor, FeatureDescriptor, closed_error
 
 FEATURES = frozenset({FeatureDescriptor.SERVE_CONTROLLER_AUTH_V1, FeatureDescriptor.MESH_AUTHORITY_V1})
 _TTL = 60

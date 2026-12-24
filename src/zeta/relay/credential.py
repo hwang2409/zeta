@@ -8,7 +8,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from .._private_file import open_directory, open_file, publish
+from .._unix_permissions import open_directory, open_file, publish
 from .address import SLUG
 
 ID = re.compile(r"[0-9a-f]{32}")

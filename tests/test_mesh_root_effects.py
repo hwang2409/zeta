@@ -196,7 +196,9 @@ def test_restarted_owner_repairs_half_state_without_replaying_effect(mesh, monke
 
 
 @pytest.mark.platform
-def test_secure_enclave_completion_verifies_mocked_os_bytes(mesh, monkeypatch):
+def test_secure_enclave_completion_verifies_mocked_os_bytes_and_retries(mesh, monkeypatch):
+    from types import SimpleNamespace
+
     from cryptography.hazmat.primitives import hashes
     from cryptography.hazmat.primitives.asymmetric import utils
 
@@ -213,9 +215,11 @@ def test_secure_enclave_completion_verifies_mocked_os_bytes(mesh, monkeypatch):
     tbs = trust.stored()["root_authorizations"][0]["challenge_tbs"]
     expected = r.expectation("root_authorization", tbs)
     signature = None
+    prompts = []
 
     class OS:
         def sign(self, tag, public_key, message):
+            prompts.append(message)
             assert not store.authority_held()
             assert tag == w.binary(root["keychain_application_tag"], 32)
             assert public_key == w.binary(root["public_key_x963"], 65)
@@ -224,7 +228,7 @@ def test_secure_enclave_completion_verifies_mocked_os_bytes(mesh, monkeypatch):
 
     # test-contract: seam isolate Security.framework and LocalAuthentication from the machine.
     monkeypatch.setattr(mac, "_Security", OS)
-    monkeypatch.setattr(effects.sys, "platform", "darwin")
+    monkeypatch.setattr(effects, "sys", SimpleNamespace(platform="darwin"))
     secret = began["handoff_secret"]
     with pytest.raises(w.AuthorityRefusal, match="^invalid_signature$"):
         coordinator.complete(cid, secret, None, invoke_local=True)
@@ -233,7 +237,15 @@ def test_secure_enclave_completion_verifies_mocked_os_bytes(mesh, monkeypatch):
     signature = utils.encode_dss_signature(r_value, max(s, r._P256_ORDER - s))
     receipt = coordinator.complete(cid, secret, None, invoke_local=True)
     assert receipt["state"] == "authorized"
-    assert r.b64(signature).encode() not in trust.record.read_bytes()
+    committed = trust.record.read_bytes()
+    reopened = runtime(trust, TestDeployOperation(domain))
+    assert reopened.complete(cid, secret, None, invoke_local=True) == {**receipt, "duplicate": True}
+    with pytest.raises(w.AuthorityRefusal, match="^wrong_challenge$"):
+        reopened.complete(cid, r.b64(bytes(32)), None, invoke_local=True)
+    assert prompts == [expected.message, expected.message]  # invalid proof, then successful proof
+    assert trust.record.read_bytes() == committed
+    assert r.b64(signature).encode() not in committed
+    assert "result" not in w.decode((domain / (cid + ".json")).read_bytes())
 
 
 @pytest.mark.platform
@@ -324,3 +336,63 @@ def test_failed_owner_commit_latches_projection_until_repair(mesh):
     assert recovered.is_set()
     assert events[-1] == ("root_authorization_availability_changed", {"availability": "available", "code": None})
     assert coordinator.list()["rows"][0]["state"] == "authorized"
+
+
+@pytest.mark.platform
+@pytest.mark.asyncio
+async def test_root_hints_render_once_in_running_tui_and_do_not_replay(mesh, tmp_path):
+    import asyncio
+    from io import StringIO
+
+    from prompt_toolkit.input import create_pipe_input
+
+    from tests.support.branch_reads import branch_entries
+    from tests.support.owned import await_or_fail
+    from tests.test_tui import _test_tui_app, app_session, wait_until
+    from zeta.core.store import ConversationStore
+
+    trust, key, root, domain = mesh
+    owner = TestDeployOperation(domain)
+    session_store = ConversationStore(tmp_path / "sessions")
+    history = branch_entries(session_store)
+    output = StringIO()
+    app = _test_tui_app(session_store, output)
+    # test-contract: seam inject the throwaway durable owner into the normal TUI subscription.
+    app._authority_policy = AuthorityPolicy(trust.home, clock=trust.clock, _root_owners=effects.RootEffectRegistry({
+        CAP: effects.Registration(KIND, lambda: owner),
+    }))
+    coordinator = app._authority_policy._root_effects
+
+    def fail_owner(changes):
+        if changes.get("state") == "authorized":
+            raise OSError("test A2 cut")
+
+    with create_pipe_input() as pipe:
+        task = asyncio.create_task(app.run(app_session(app, pipe)))
+        try:
+            await asyncio.sleep(0)
+            await wait_until(lambda: not app._startup_replay_active)
+            _, began, assertion = await asyncio.to_thread(authorize, coordinator, trust, key, root)
+            cid = began["challenge_id"]
+            owner.injector = fail_owner
+            with pytest.raises(w.AuthorityRefusal, match="^authority_unavailable$"):
+                await asyncio.to_thread(coordinator.complete, cid, began["handoff_secret"], assertion)
+            await wait_until(lambda: "root authorization: unavailable" in output.getvalue())
+            owner.injector = lambda _changes: None
+            await wait_until(lambda: "root authorization: available" in output.getvalue())
+            authorized = await asyncio.to_thread(coordinator.list)
+            await asyncio.to_thread(coordinator.cancel, cid, authorized["rows"][0]["challenge_revision"])
+            await wait_until(lambda: "root authorization changed" in output.getvalue())
+            for label in ("required", "changed", ": unavailable", ": available"):
+                text = "root authorization" + (label if label.startswith(":") else " " + label)
+                assert output.getvalue().count(text) == 1
+            assert began["handoff_secret"] not in output.getvalue()
+        finally:
+            owner.injector = lambda _changes: None
+            pipe.send_text("\x04")
+            try:
+                await await_or_fail(task, what="close root hint TUI")
+            finally:
+                session_store.close()
+    with ConversationStore(session_store.root_dir, session_id=session_store.session_id) as reopened:
+        assert branch_entries(reopened) == history

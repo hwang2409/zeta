@@ -21,6 +21,7 @@ from ..storage_format import (
     ROOT_AUTHORIZATION_EPOCH,
     STATUS_FACTS_EPOCH,
     StorageFeature,
+    StorageFormatError,
     feature_enabled,
     verify,
 )
@@ -306,6 +307,14 @@ class Transaction:
         w.require(len(raw) <= _MAX_BYTES, "authority_capacity")
         with self._mesh(True) as dfd:
             atomic_publish_file(dfd, "authority.json", raw)
+
+
+def check_root_writer(home_fd: int, epoch: int) -> None:
+    """Refuse a rooted writer while its authority migration is incomplete."""
+    try:
+        Transaction(home_fd, epoch).read()
+    except w.AuthorityRefusal:
+        raise StorageFormatError("root_migration_incomplete") from None
 
 
 def migrate_relay_effects(fd: int, epoch: int) -> None:

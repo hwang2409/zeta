@@ -180,7 +180,14 @@ class PromptRuntimeMixin:
         )
         stop_root_events = None
         try:
-            # Only off-loop transactions emit these hints. The UI just renders them.
+            if self._stop_child_activity_watch is None:
+                self._stop_child_activity_watch = self._presenter.watch_child_activity(
+                    self.loop.store.session_id, self._invalidate_background_prompt
+                )
+            if not resume_ui:
+                self._begin_startup_replay()
+            # Mark startup replay active before awaiting subscription so it
+            # cannot appear complete before the transcript has loaded.
             if policy := getattr(self, "_authority_policy", None):
                 loop = asyncio.get_running_loop()
 
@@ -189,12 +196,6 @@ class PromptRuntimeMixin:
                         loop.call_soon_threadsafe(self._handle_background_event, StreamEvent(StreamEventType(kind), data=data))
 
                 stop_root_events = await asyncio.to_thread(policy._root_effects.subscribe, receive)
-            if self._stop_child_activity_watch is None:
-                self._stop_child_activity_watch = self._presenter.watch_child_activity(
-                    self.loop.store.session_id, self._invalidate_background_prompt
-                )
-            if not resume_ui:
-                self._begin_startup_replay()
             if (
                 getattr(self, "observer_host", None) is not None
                 and getattr(self, "_observer_start", None) is None

@@ -2411,6 +2411,7 @@ def test_rate_limit_hold_renders_as_waiting_text() -> None:
 
 
 def test_scrollback_stream_events_render() -> None:
+    from tests.test_mesh_root_effects import CAP, FACTS
     from tests.test_mesh_status import sample
     from zeta.core.session_tree_budget import _window_event_id
 
@@ -2423,7 +2424,18 @@ def test_scrollback_stream_events_render() -> None:
         StreamEventType.MESH_STATUS_VERIFIED: "mesh status: laptop · active · revision 7",
         StreamEventType.MESH_STATUS_INVALIDATED: "mesh status: 1 · security invalidated",
     }
+    root_row = {"challenge_id": "a" * 32, "capability": CAP, "device_id": "receiver",
+                "project_id": "example", "confirmation_facts": FACTS}
+    root_fixtures = {
+        StreamEventType.ROOT_AUTHORIZATION_REQUIRED: (
+            root_row | {"state": "pending", "expires_at": "2026-12-14T00:05:00.000000Z"}, " required"),
+        StreamEventType.ROOT_AUTHORIZATION_CHANGED: (
+            root_row | {"state": "authorized", "receipt_id": "b" * 64}, " changed"),
+        StreamEventType.ROOT_AUTHORIZATION_AVAILABILITY_CHANGED: (
+            {"availability": "available", "code": None}, ": available"),
+    }
     fixtures = {
+        **{kind: StreamEvent(kind, data=data) for kind, (data, _) in root_fixtures.items()},
         StreamEventType.MESH_STATUS_CHANGED: StreamEvent(
             StreamEventType.MESH_STATUS_CHANGED,
             data={"session_id": "a" * 32, "delivery": "pending", "status": mesh_status},
@@ -2533,6 +2545,9 @@ def test_scrollback_stream_events_render() -> None:
         assert rendered is not None, kind
         text = terminal_plain(rendered)
         assert "unavailable" not in text.lower(), kind
+        if kind in root_fixtures:
+            assert text.startswith(f"root authorization{root_fixtures[kind][1]}")
+            assert event_row(fixtures[kind]) is EventRow.NOTICE
         if kind in mesh_labels:
             assert text == mesh_labels[kind]
             assert event_row(fixtures[kind]) is EventRow.NOTICE

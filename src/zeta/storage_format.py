@@ -1074,13 +1074,8 @@ def _open_writer(home: Path, home_fd: int, identity: tuple[int, int], capability
         if epoch > capability:
             raise StorageFormatError(f"stored format {epoch} is newer than writer capability {capability}")
         if epoch >= ROOT_AUTHORIZATION_EPOCH:
-            from .authority.store import Transaction
-            from .authority.wire import AuthorityRefusal
-
-            try:
-                Transaction(home_fd, epoch).read()
-            except AuthorityRefusal:
-                raise StorageFormatError("root_migration_incomplete") from None
+            from .authority.store import check_root_writer
+            check_root_writer(home_fd, epoch)
         registered = _RegistryEntry(fd, os.dup(home_fd), identity, 1, epoch, {})
         _REGISTRY[identity] = registered
         return WriterLease(home, registered)

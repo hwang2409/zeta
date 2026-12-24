@@ -25,10 +25,10 @@ from ..core.store._child_runs import (
 from ..core.thread_call import ThreadCallWorkers
 from ..protocol.types import without_tool_timing
 from . import content, event_contract
-from .controller_auth import ControllerAuthentication
 from .diagnostics import log_controller_refusal
 from .handlers import history, session, settings, validation
 from .handlers.history_projection import message_image_attachment
+from .handshake.controller_auth import ControllerAuthentication
 from .protocol import (
     ErrorDescriptor,
     EventDescriptor,

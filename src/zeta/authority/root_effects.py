@@ -269,12 +269,17 @@ def _safe(row, owner_row):
 
 def _binding(tbs, owner_row):
     w.require(type(owner_row) is dict and owner_row.get("version") == 1, "effect_mismatch")
-    w.require(set((_BINDING + " challenge_id target owner_revision state").split()) <= owner_row.keys(), "effect_mismatch")
-    validate_binding(owner_row)
-    w.require(all(owner_row[key] == tbs[key] for key in ("challenge_id " + _BINDING).split()), "effect_mismatch")
-    w.target(owner_row["target"], tbs["capability"])
-    w.require(w.object_digest("target", owner_row["target"]) == tbs["target_digest"], "effect_mismatch")
-    w.integer(owner_row["owner_revision"], 1)
+    # Domain owners may store extra fields. Validate only the shared projection.
+    try:
+        shared = {key: owner_row[key] for key in ("challenge_id " + _BINDING).split()}
+        target, revision, _state = owner_row["target"], owner_row["owner_revision"], owner_row["state"]
+    except KeyError:
+        raise w.AuthorityRefusal("effect_mismatch") from None
+    validate_binding(shared)
+    w.require(all(tbs[key] == value for key, value in shared.items()), "effect_mismatch")
+    w.target(target, tbs["capability"])
+    w.require(w.object_digest("target", target) == tbs["target_digest"], "effect_mismatch")
+    w.integer(revision, 1)
 
 
 class RootEffectCoordinator:
@@ -550,26 +555,31 @@ class RootEffectCoordinator:
             before, version = copy.deepcopy(row), saved["owner_revision"]
             root = copy.deepcopy(active_root(state, "operator_root"))
             if invoke_local:
-                self._pending(before)
-                self._current(state, before, now)
                 w.require(root["descriptor"]["kind"] == "secure_enclave", "invalid_root_proof")
+                if before["state"] != "authorized":
+                    self._pending(before)
+                    self._current(state, before, now)
             w.require(not browser_only or root["descriptor"]["kind"] == "webauthn", "invalid_root_proof")
-        if invoke_local:
+        duplicate = before["state"] == "authorized"
+        if invoke_local and not duplicate:
             w.require(sys.platform == "darwin", "platform_unsupported")
             from ._mac_secure_enclave import MacSecureEnclaveRootAdapter
 
             descriptor = root["descriptor"]
             supplied_proof = MacSecureEnclaveRootAdapter().sign(
                 descriptor, proof.expectation("root_authorization", before["challenge_tbs"]))
-        proof_digest = w.sha(w.canonical(supplied_proof))
-        if before["state"] == "authorized":
-            w.require(before["root_proof_digest"] == proof_digest, "challenge_consumed")
-            duplicate = True
+        # An exact local retry has no client-supplied proof bytes. Recheck the
+        # stored proof and the matching handoff under the owner locks below.
+        if invoke_local and duplicate:
+            proof_digest = before["root_proof_digest"]
         else:
+            proof_digest = w.sha(w.canonical(supplied_proof))
+        if duplicate and not invoke_local:
+            w.require(before["root_proof_digest"] == proof_digest, "challenge_consumed")
+        if not duplicate:
             self._pending(before)
             verified = proof.verify_root_proof(root["descriptor"], "root_authorization", before["challenge_tbs"],
                                                supplied_proof, now)
-            duplicate = False
         with self._mutate() as (tx, state, now), self._owner(state, cid) as (row, _owner, locked, saved):
             if row["state"] == "authorized" and row["root_proof_digest"] == proof_digest:
                 self._current(state, row, now)

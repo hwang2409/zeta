@@ -8,8 +8,7 @@ import re
 import threading
 from pathlib import Path
 
-from .._private_file import open_directory, open_file, publish
-from .._unix_permissions import Absent, private_dir
+from .._unix_permissions import Absent, open_directory, open_file, private_dir, publish
 from ..storage_format import ROOT_AUTHORIZATION_EPOCH, offline_home
 from . import wire as w
 
