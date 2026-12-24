@@ -607,7 +607,10 @@ def _validate_replay(state: dict, *, witnessed: bool, relay_join_errors, status_
         elif status == "accepted":
             effect = w.exact(row["effect"], "kind id")
             if mid is not None and control and effect["kind"] == "control":
+                w.require(cap in {"work.request", "child.spawn"})
                 w.pattern(effect["id"], r"[0-9a-f]{64}")
+                if joined:
+                    w.require((matches[0]["principal"], matches[0]["authority"]) == ("front_door", "agent_delegated"))
             elif mid is not None:
                 w.require(cap == "work.request" and effect == {"kind": "inbox", "id": mid})
             else:

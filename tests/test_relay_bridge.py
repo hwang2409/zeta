@@ -993,6 +993,12 @@ async def test_control_ack_has_exact_durable_custody(tmp_path, monkeypatch, oper
                 snapshot = path.read_bytes()
                 await recover(home, loop)
                 assert path.read_bytes() == snapshot
+
+                altered = trust.stored()
+                [receipt] = [item for item in altered["receipts"] if item["receipt_id"] == row["receipt_id"]]
+                receipt["authority"] = "operator_originated"
+                trust.record.write_bytes(wire.canonical(altered))
+                assert await asyncio.to_thread(render_control, home, session) == "mesh control: state_unavailable"
             finally:
                 await asyncio.to_thread(reopened.store.close)
     finally:
