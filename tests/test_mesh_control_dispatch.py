@@ -167,8 +167,9 @@ def test_remaining_control_actions_screen_every_free_form_field(action, path):
 @pytest.mark.parametrize("case", (
     "commit", "wrong_target", "duplicate", "expired", "missing", "second_receipt", "two_pending",
     "retained_body", "wrong_digest", "unknown_field", "noncanonical", "wrong_home",
+    "interrupted_before_commit", "interrupted_after_commit",
 ))
-def test_initial_work_terminal_custody_requires_the_unique_exact_payload(tmp_path, case):
+def test_initial_work_terminal_custody_requires_the_unique_exact_payload(tmp_path, monkeypatch, case):
     from dataclasses import replace
     from datetime import timedelta
 
@@ -293,7 +294,36 @@ def test_initial_work_terminal_custody_requires_the_unique_exact_payload(tmp_pat
                 else:
                     assert path.read_bytes() == before
                 return
-            digest = owner.commit_initial_work(decision.receipt_id, now=trust.clock.now, **options)
+        if case in {"interrupted_before_commit", "interrupted_after_commit"}:
+            original = custody.atomic_publish_file
+
+            def interrupt(*args, **kwargs):
+                if case == "interrupted_after_commit":
+                    original(*args, **kwargs)
+                raise OSError("interrupted witness commit")
+
+            # test-contract: seam interrupt the existing atomic owner publish before or after replacement.
+            with monkeypatch.context() as fault:
+                fault.setattr(custody, "atomic_publish_file", interrupt)
+                with (trust.policy._transaction() as transaction,
+                      pytest.raises(OSError, match="interrupted witness commit")):
+                    custody.ControlOwner(transaction).commit_initial_work(
+                        decision.receipt_id, now=trust.clock.now, **options,
+                    )
+            snapshot = path.read_bytes()
+            assert (snapshot == before) == (case == "interrupted_before_commit")
+            assert inbox.decorate(item)["authority"] == "information"
+            with AuthorityPolicy(home)._transaction() as transaction:
+                digest = custody.ControlOwner(transaction).commit_initial_work(
+                    decision.receipt_id, now=trust.clock.now, **options,
+                )
+            if case == "interrupted_after_commit":
+                assert path.read_bytes() == snapshot
+        else:
+            with trust.policy._transaction() as transaction:
+                digest = custody.ControlOwner(transaction).commit_initial_work(
+                    decision.receipt_id, now=trust.clock.now, **options,
+                )
         raw = path.read_bytes()
         assert b"canonical_request" not in raw and body.encode() not in raw and title.encode() not in raw
         entry = wire.decode(raw)["rows"][decision.receipt_id]
@@ -310,7 +340,7 @@ def test_initial_work_terminal_custody_requires_the_unique_exact_payload(tmp_pat
                 custody.ControlOwner(transaction).commit_initial_work(decision.receipt_id, now=trust.clock.now, **options)
             assert path.read_bytes() == reserved
             return
-        if case != "commit":
+        if case in {"retained_body", "wrong_digest", "unknown_field", "noncanonical"}:
             parsed = wire.decode(raw)
             stored = parsed["rows"][decision.receipt_id]
             witness = stored["published_committed"]
