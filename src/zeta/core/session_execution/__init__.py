@@ -415,6 +415,16 @@ class SessionExecutionLease:
             ):
                 raise StaleSessionOwnerError("session execution capability is stale")
 
+    def assert_adopted(self, directory_fd: int, surface: OwnerSurface) -> None:
+        """Prove this live capability was transferred for the pinned session."""
+        self.assert_owned()
+        directory = os.fstat(directory_fd)
+        with _REGISTRY_LOCK:
+            owned = self._owned
+            if (self._closed or owned.state != "owned" or owned.pid != os.getpid()
+                    or owned.adopted_surface != surface or owned.identity != (directory.st_dev, directory.st_ino)):
+                raise StaleSessionOwnerError("session execution capability was not adopted for this session")
+
     @contextmanager
     def serialize_mutation(self) -> Iterator[None]:
         """Serialize mutations made through capabilities retained by this process."""

@@ -7,7 +7,7 @@ from contextlib import contextmanager
 from dataclasses import asdict, replace
 
 from ..authority import store, wire
-from ..core.session_execution import execution_owner_state
+from ..core.session_execution import OwnerSurface, SessionExecutionLease, execution_owner_state
 from ..core.session_files import session_directory
 from ..core.session_operation import OperationIdentity
 from ..project_inbox_provenance import inbox_payload
@@ -299,8 +299,10 @@ class SpawnReservation:
         wire.require(proof.generation == ticket.generation == life.generation, "effect_conflict")
         self._transition(life.revision, lambda prior: replace(prior, revision=prior.revision + 1), process=proof)
 
-    def prove_adoption(self, *, session_id, project_id, surface, generation, epoch, ready=False):
-        """Join the transferred lease to this process and its accepted spawn."""
+    def prove_adoption(self, *, session_id, project_id, surface: OwnerSurface, generation, epoch,
+                       ready_lease: SessionExecutionLease | None = None):
+        """Join the proposed handoff; commit readiness only with the adopted lease itself."""
+        ready = ready_lease is not None
         with storage._existing_home(self.home, write=ready) as transaction, storage.locked(
             self.home, self.device, expected_home_fd=transaction.fd, create=ready,
         ) as (publish, active, retired):
@@ -323,7 +325,10 @@ class SpawnReservation:
             with owner.locked() as (_, controls):
                 control = self._control(transaction, owner, controls, row)
                 wire.require(control["custody"] != "expired", "expired")
-                if ready:
+                if ready_lease is not None:
+                    with session_directory(self.home / "sessions", session_id, lifetime=True) as (_, fd):
+                        ready_lease.assert_adopted(fd, surface)
+                        ready_lease.assert_owned(epoch)
                     life = life.advance(life.revision, State.PROCESS_READY)
                     if life.publication == Publication.NONE:
                         life = life.advance(life.revision, State.READY)
