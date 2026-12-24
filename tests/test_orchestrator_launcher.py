@@ -201,21 +201,23 @@ def test_local_config_read_refuses_bad_modes_links_fifo_and_absence(tmp_path):
         os.close(root)
 
 
-def test_policy_does_not_grant_without_exact_permit_principal_target_and_action():
+@pytest.mark.parametrize("action", ["spawn", "stop", "restart"])
+def test_launcher_actions_share_exact_work_request_grant(action):
     target = AuthorityTarget("dev", PROJECT, "a" * 32)
     admission = Admission("permit", "policy_allowed", "r", "front_door", "agent_delegated", 1, {}, "peer")
+    request = spawn() if action == "spawn" else control(action, 1)
     args = {"admission": admission, "capability": "work.request", "signed_target": target,
-                "local_target": target, "allowed_actions": frozenset({"spawn"})}
-    require_launch_grant(spawn(), **args)
+            "local_target": target}
+    require_launch_grant(request, **args)
     for variant in (
         {"admission": replace(admission, principal="device")}, {"admission": replace(admission, result="deny")},
         {"admission": replace(admission, authority="operator_originated")},
         {"admission": replace(admission, authority="operator")},
         {"signed_target": replace(target, device_id="work")}, {"signed_target": replace(target, session_id="b" * 32)},
-        {"capability": "peer.request"}, {"allowed_actions": frozenset({"stop"})},
+        {"capability": "peer.request"},
     ):
         with pytest.raises(PolicyRefusal, match="policy_refused"):
-            require_launch_grant(spawn(), **(args | variant))
+            require_launch_grant(request, **(args | variant))
 
 
 def process_ready(*, initial_work):
