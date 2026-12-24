@@ -346,15 +346,16 @@ class _AppendTurnEndCommand(_StoreMutationCommand):
                 owned = {key: owner for key, owner in store._delivery_fold.wake_notifications.items()
                          if owner["origin_turn_id"] == terminal["turn_id"]}
                 rows = []
-                if terminal["state"] == "failed":
-                    rows.extend(_wake_notification_rows(store, owned, "waiting", {"reserved", "runnable"}))
-                else:
-                    cancelled = [key for key, owner in owned.items()
-                                 if owner["retry_state"] in {"waiting", "reserved", "runnable"}]
-                    rows.extend(_wake_notification_rows(store, cancelled, "cancelled", {"waiting", "reserved", "runnable"}))
-                    rows.extend(("wake_occurrence", settlement(terminal["turn_id"], "notification", key, "cancelled"))
-                                for key in cancelled)
-                store._append_many_unlocked([("wake_occurrence", terminal), *self.rows(), *rows])
+                failed = terminal["state"] == "failed"
+                if failed:
+                    rows.extend(_wake_notification_rows(store, owned, "waiting", {"runnable"}))
+                cancelled = [key for key, owner in owned.items() if owner["retry_state"] in (
+                    {"reserved"} if failed else {"waiting", "reserved", "runnable"}
+                )]
+                rows.extend(_wake_notification_rows(store, cancelled, "cancelled", {"waiting", "reserved", "runnable"}))
+                rows.extend(("wake_occurrence", settlement(terminal["turn_id"], "notification", key, "cancelled"))
+                            for key in cancelled)
+                store._append_many_unlocked([("wake_occurrence", terminal), *rows, *self.rows()])
             return
         if not self.inbox_message_ids:
             store._append_row("turn_end", self.data)
