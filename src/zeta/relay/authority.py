@@ -128,11 +128,13 @@ class _RelayControlEffect:
         w.require(self.payload == payload, "payload_mismatch")
         self.request.require_binding(capability=capability, project=target.project_id, session=target.session_id)
 
-    def prepare_control(self, store, row, *, accepted_at, now):
+    def prepare_control(self, store, state, row, *, accepted_at, now):
         self.require_binding(capability=row["capability"], target=self.target, payload=self.payload)
         w.require(w.sha(self.payload) == row["payload_digest"]
                   and w.object_digest("target", asdict(self.target)) == row["target_digest"], "effect_conflict")
-        return custody.ControlOwner(store).prepare(row, asdict(self.target), self.request, accepted_at=accepted_at, now=now)
+        return custody.ControlOwner(store).prepare(
+            state, row, asdict(self.target), self.request, accepted_at=accepted_at, now=now,
+        )
 
 
 def is_relay_control_effect(effect):

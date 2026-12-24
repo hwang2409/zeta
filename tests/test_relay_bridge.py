@@ -1005,10 +1005,23 @@ async def test_control_ack_has_exact_durable_custody(tmp_path, monkeypatch, oper
                     target=asdict(replace(target, session_id=session)), one_shot=False,
                     certificate_id=trust.session_certificate,
                 )
+                authority_before = trust.record.read_bytes()
                 await asyncio.to_thread(receive, h.bridge._inbox, second, wire.canonical(second_envelope).decode(),
                                         address=h.address, device="runner", project=h.project, session=session,
                                         expired=False)
                 complete = path.read_bytes()
+                authority_after = trust.record.read_bytes()
+                try:
+                    # The other custody row is unbacked. Even exact redelivery
+                    # of a healthy row cannot acknowledge this inconsistent store.
+                    trust.record.write_bytes(authority_before)
+                    with pytest.raises(wire.AuthorityRefusal, match="effect_conflict"):
+                        await asyncio.to_thread(receive, h.bridge._inbox, changed, wire.canonical(envelope).decode(),
+                                                address=h.address, device="runner", project=h.project,
+                                                session=session, expired=False)
+                    assert path.read_bytes() == complete
+                finally:
+                    trust.record.write_bytes(authority_after)
                 damaged = wire.decode(complete)
                 del damaged["rows"][row["receipt_id"]]
                 damaged_bytes = wire.canonical(damaged)

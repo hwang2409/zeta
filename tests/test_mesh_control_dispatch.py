@@ -49,21 +49,24 @@ def test_custody_barrier_and_epoch_refusal(tmp_path):
     authority.update(receipt_id=store.operation_key(authority), accepted_at=NOW,
                      effect_digest=custody.digest(MID, request.action, request.capability, target, body),
                      effect={"kind": "control", "id": body})
+    authority["state"] = "accepted"
+    state = {"replay": [authority]}
     with (store.locked(tmp_path, 29) as transaction,
           pytest.raises(AuthorityRefusal, match="^feature_disabled$"),
-          custody.ControlOwner(transaction).prepare(authority, target, request, accepted_at=NOW, now=wire.timestamp(NOW))):
+          custody.ControlOwner(transaction).prepare(state, authority, target, request, accepted_at=NOW,
+                                                    now=wire.timestamp(NOW))):
         pytest.fail("epoch 29 accepted custody")
     path = tmp_path / "mesh" / custody.FILE
     assert not path.exists()
     advance(tmp_path, expected_epoch=29, target_epoch=30)
     with store.locked(tmp_path, 30) as transaction:
         owner = custody.ControlOwner(transaction)
-        with owner.prepare(authority, target, request, accepted_at=NOW, now=wire.timestamp(NOW)) as publish:
+        with owner.prepare(state, authority, target, request, accepted_at=NOW, now=wire.timestamp(NOW)) as publish:
             assert not path.exists()
             publish()
         assert owner.prove([authority], sync=True) == []
         first = path.read_bytes()
-        with owner.prepare(authority, target, request, accepted_at=NOW, now=wire.timestamp(NOW)) as publish:
+        with owner.prepare(state, authority, target, request, accepted_at=NOW, now=wire.timestamp(NOW)) as publish:
             publish()
         assert path.read_bytes() == first
         wrong = dict(authority, payload_digest=wire.sha(b"different full carrier"))

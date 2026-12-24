@@ -120,18 +120,27 @@ class ControlOwner:
             and wire.object_digest("target", row["target"]) == authority["target_digest"]
         )
 
-    @classmethod
-    def require_exact_rows(cls, state, rows):
-        """Prove both directions of the accepted control index before using it."""
-        accepted = {} if state is None else {
+    @staticmethod
+    def _accepted(state):
+        return {} if state is None else {
             row["receipt_id"]: row for row in state["replay"]
             if row["state"] == "accepted" and row["effect"]["kind"] == "control"
         }
-        wire.require(rows.keys() == accepted.keys(), "effect_conflict")
+
+    @classmethod
+    def _require_rows(cls, accepted, rows, *, repairing=None):
+        wire.require(rows.keys() <= accepted.keys() and accepted.keys() - rows.keys() <= {repairing},
+                     "effect_conflict")
+        wire.require(all(cls._matches(entry, accepted[rid]) for rid, entry in rows.items()), "effect_conflict")
+
+    @classmethod
+    def require_exact_rows(cls, state, rows):
+        """Prove both directions of the accepted control index before using it."""
+        accepted = cls._accepted(state)
+        cls._require_rows(accepted, rows)
         if state is not None:
             errors = state.relay_join_errors
             wire.require(all(store.operation_key(row) not in errors for row in accepted.values()), "effect_conflict")
-        wire.require(all(cls._matches(entry, accepted[rid]) for rid, entry in rows.items()), "effect_conflict")
 
     @staticmethod
     def _encoded(rows):
@@ -140,7 +149,7 @@ class ControlOwner:
         return raw
 
     @contextmanager
-    def prepare(self, authority, target, request, *, accepted_at, now):
+    def prepare(self, state, authority, target, request, *, accepted_at, now):
         """Stage in memory; the returned publisher is the post-commit ack barrier."""
         store.require_lock()
         body = request.canonical.decode("utf-8")
@@ -150,6 +159,9 @@ class ControlOwner:
         join = receipt_join(expected, expected["effect"]["id"])
         deadline = wire.timestamp(accepted_at) + KEEP
         with self.locked(create=True) as (directory, rows):
+            # Exact redelivery can repair its own missing join, never other rows.
+            repairing = join.receipt_id if authority["state"] == "accepted" else None
+            self._require_rows(self._accepted(state), rows, repairing=repairing)
             existing = rows.get(join.receipt_id)
             if existing is not None:
                 wire.require(self._matches(existing, expected), "effect_conflict")
