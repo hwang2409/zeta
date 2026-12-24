@@ -307,7 +307,8 @@ async def test_staged_notification_batch_lifecycle(
 
 @pytest.mark.platform
 @pytest.mark.asyncio
-async def test_wake_notification_keeps_exact_failed_origin_after_reopen(tmp_path):
+@pytest.mark.parametrize("retry", [False, True])
+async def test_wake_notification_keeps_exact_failed_origin_after_reopen(tmp_path, retry):
     from zeta.mesh_status.occurrence import TurnBinding
 
     open_store = partial(ConversationStore, tmp_path, session_id="staged")
@@ -318,13 +319,17 @@ async def test_wake_notification_keeps_exact_failed_origin_after_reopen(tmp_path
         await store.begin_wake_occurrence(TurnBinding(turn_id, None))
         assert (await _stage(store, occurrence_turn_id=turn_id)).notification_ids == (notice.id,)
         await store.update_wake_notifications([notice.id], "runnable", expected={"reserved"})
-        await store.append_turn_end_async(turn_id, "error", mesh=True)
+        await store.append_turn_end_async(turn_id, "error", mesh=True, notification_retry=retry)
     finally:
         await asyncio.to_thread(store.close)
 
     store = await asyncio.to_thread(open_store)
     try:
         assert store.wake_terminal()["turn_id"] == turn_id
+        if not retry:
+            assert not store.delivery_fold.wake_notifications
+            assert not (await _stage(store)).notification_ids
+            return
         assert store.delivery_fold.wake_notifications[notice.id] == {
             "origin_turn_id": turn_id, "notification_id": notice.id, "retry_state": "waiting",
         }
@@ -347,7 +352,7 @@ async def test_unadmitted_notification_does_not_become_a_retry(tmp_path):
         notice = await _publish(store, "unadmitted")
         await store.begin_wake_occurrence(TurnBinding(turn_id, None))
         assert (await _stage(store, occurrence_turn_id=turn_id)).notification_ids == (notice.id,)
-        await store.append_turn_end_async(turn_id, "error", mesh=True)
+        await store.append_turn_end_async(turn_id, "error", mesh=True, notification_retry=True)
         assert not store.delivery_fold.wake_notifications, "a reserved claim did not pass authority and cannot retry"
         fresh = "c" * 32
         await store.begin_wake_occurrence(TurnBinding(fresh, None))

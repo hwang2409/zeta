@@ -337,6 +337,7 @@ class AgentNotificationMixin:
         run_id = self.agent_instance_id
         outcome = "finished"
         failure: object | None = None
+        notification_retry = False
 
         def settle(span: SpanHandle, span_outcome: str) -> None:
             span.set_outcome(span_outcome)
@@ -409,11 +410,21 @@ class AgentNotificationMixin:
                             turn_span = None
                         elif event.type is StreamEventType.ERROR:
                             failure = event.error
+                            if mesh is not None and notification_turn and failure is not None:
+                                from ..submission.notification_retry import (
+                                    NotificationFailure,
+                                    retryable_notification_failure,
+                                )
+
+                                notification_retry = (
+                                    getattr(failure, "code", None) == "subscription_limit"
+                                    or retryable_notification_failure(NotificationFailure(failure, event.data))
+                                )
                             outcome = "turn_limit" if getattr(failure, "code", None) == "max_turns" else "failed"
                         elif event.type is StreamEventType.AGENT_END:
                             event = await self._complete_inbox_delivery(
                                 event, turn_id, outcome, receipt, defer_turn_end=inbox_delivery is not None,
-                                mesh=mesh is not None,
+                                mesh=mesh is not None, notification_retry=notification_retry,
                             )
                         yield event
                 finally:
@@ -453,7 +464,7 @@ class AgentNotificationMixin:
 
     async def _complete_inbox_delivery(
         self, event: StreamEvent, turn_id: str | None, outcome: str,
-        receipt: set[str], *, defer_turn_end: bool, mesh: bool,
+        receipt: set[str], *, defer_turn_end: bool, mesh: bool, notification_retry: bool,
     ) -> StreamEvent:
         completed = outcome == "finished" and not self._abort_admitted and not (
             self.child_turn_control and self.child_turn_control.exhausted
@@ -464,7 +475,7 @@ class AgentNotificationMixin:
         if message_ids or getattr(self, "mesh_status_owner", None) is not None:
             reason = "completed" if completed else "user_stop" if self._abort_admitted else "error"
             await self.store.append_turn_end_async(turn_id or uuid.uuid4().hex, reason, inbox_message_ids=message_ids,
-                                                 mesh=mesh)
+                                                 mesh=mesh, notification_retry=notification_retry)
         return event
 
     @contextmanager

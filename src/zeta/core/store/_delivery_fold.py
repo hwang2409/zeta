@@ -349,7 +349,12 @@ class DeliveryFold:
             if (owner is None or owner["origin_turn_id"] != row["turn_id"]
                     or owner["retry_state"] != row["outcome"]):
                 raise ConversationIntegrityError("occurrence_conflict")
-            del self.wake_notifications[row["id"]]
+            key = row["id"]
+            if row["outcome"] == "failed":
+                self.active_notifications.pop(key, None)
+                self.active_ordinary_updates.pop(key, None)
+                self.staged_notification_batches = self.staged_notification_batches.acknowledged(key)
+            del self.wake_notifications[key]
 
     def _apply_turn_end(self, entry: ConversationEntry) -> None:
         self.last_turn_end = entry

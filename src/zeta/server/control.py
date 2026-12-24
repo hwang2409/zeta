@@ -1004,6 +1004,7 @@ class ServeControl:
         mesh = getattr(loop, "mesh_status_owner", None) is not None
         agent_end: StreamEvent | None = None
         terminal_events: list[StreamEvent] = []
+        notification_retry = False
 
         async def publish(
             event: StreamEvent,
@@ -1060,6 +1061,16 @@ class ServeControl:
                     async for event in events:
                         if event.type is StreamEventType.ERROR:
                             success = False
+                            if mesh and event.error is not None:
+                                from ..submission.notification_retry import (
+                                    NotificationFailure,
+                                    retryable_notification_failure,
+                                )
+
+                                notification_retry = (
+                                    getattr(event.error, "code", None) == "subscription_limit"
+                                    or retryable_notification_failure(NotificationFailure(event.error, event.data))
+                                )
                         if event.type is StreamEventType.AGENT_END:
                             agent_end = event
                         else:
@@ -1092,7 +1103,7 @@ class ServeControl:
                     self._close_deferred_replay(session_id)
                     outcome = await self.deliveries.finalize_or_fail(
                         session_id, state, turn_id, outcome,
-                        agent_end=agent_end, mesh=mesh,
+                        agent_end=agent_end, mesh=mesh, notification_retry=notification_retry,
                     )
         for event in terminal_events:
             await self._event(event, session_id=session_id, turn_id=turn_id)

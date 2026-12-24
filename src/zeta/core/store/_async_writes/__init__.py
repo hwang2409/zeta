@@ -328,6 +328,7 @@ class _AppendTurnEndCommand(_StoreMutationCommand):
     data: dict[str, Any]
     inbox_message_ids: tuple[str, ...]
     mesh: bool = False
+    notification_retry: bool = False
 
     def apply(self, store: Any) -> None:
         if self.mesh:
@@ -348,7 +349,11 @@ class _AppendTurnEndCommand(_StoreMutationCommand):
                 rows = []
                 failed = terminal["state"] == "failed"
                 if failed:
-                    rows.extend(_wake_notification_rows(store, owned, "waiting", {"runnable"}))
+                    result = "waiting" if self.notification_retry else "failed"
+                    rows.extend(_wake_notification_rows(store, owned, result, {"runnable"}))
+                    if result == "failed":
+                        rows.extend(("wake_occurrence", settlement(terminal["turn_id"], "notification", key, "failed"))
+                                    for key, owner in owned.items() if owner["retry_state"] == "runnable")
                 cancelled = [key for key, owner in owned.items() if owner["retry_state"] in (
                     {"reserved"} if failed else {"waiting", "reserved", "runnable"}
                 )]
