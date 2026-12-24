@@ -229,12 +229,21 @@ def _is_control(row):
     return type(action) is str and action.startswith("child.")
 
 
+def _ignore_control(home, mid):
+    # An information-only copy must not acknowledge a reserved carrier id.
+    # Otherwise a changed or stripped envelope could bypass exact custody proof.
+    with AuthorityPolicy(home)._transaction() as transaction:
+        state = transaction.read()
+        w.require(state is None or mid not in state.index.relay, "effect_conflict")
+    return False
+
+
 def _receive_control(home, record, row, carrier, *, device, project, session, expired):
     request = decode_control(row["body"].encode("utf-8"))
     w.require(row["kind"] == "change_request", "invalid_schema")
     # A control-shaped information row must not become model-visible inbox work.
     if carrier is None:
-        return False
+        return _ignore_control(home, record["id"])
     signed = w.signed("envelope", carrier.encode("utf-8"))
     env = signed["tbs"]
     w.require(s.relay_id(env) == record["id"], "target_mismatch")
@@ -245,7 +254,7 @@ def _receive_control(home, record, row, carrier, *, device, project, session, ex
     w.require(asdict(target) == env["target"], "target_mismatch")
     if env["authority"] == "operator_originated":
         # Relay provenance does not prove an active iMessage/web delivery.
-        return False
+        return _ignore_control(home, record["id"])
     try:
         metadata = read_session_metadata_locked(home / "sessions", session)
     except (FileNotFoundError, SessionError):

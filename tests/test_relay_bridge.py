@@ -841,6 +841,7 @@ async def test_control_ack_has_exact_durable_custody(tmp_path, monkeypatch, oper
     from zeta.orchestrator_launcher.custody import FILE
     from zeta.orchestrator_launcher.projection import render_control
     from zeta.orchestrator_launcher.recovery import recover
+    from zeta.relay.authority import receive
 
     home = tmp_path / ".zeta"
     trust = await asyncio.to_thread(make_trust, home, epoch=30)
@@ -906,6 +907,12 @@ async def test_control_ack_has_exact_durable_custody(tmp_path, monkeypatch, oper
             assert row["state"] == "accepted" and row["effect"]["kind"] == "control"
             assert entry["join"]["receipt_id"] == row["receipt_id"]
             assert projection == "mesh control:\n  child.cancel: accepted, delivery pending"
+            changed = {key: value for key, value in wire.decode(payload).items()
+                       if key not in {"version", "relay_message_id"}}
+            changed.update(id=mid, created_at=wire.ts(NOW), expires_at=wire.ts(NOW.replace(day=NOW.day + 1)))
+            with pytest.raises(wire.AuthorityRefusal, match="effect_conflict"):
+                await asyncio.to_thread(receive, h.bridge._inbox, changed, None, address=h.address,
+                                        device="runner", project=h.project, session=session, expired=False)
 
             # The transport is gone. Recovery still goes through the real
             # cancellation owner and proves the exact parent's missing run.
