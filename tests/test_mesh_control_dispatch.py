@@ -388,6 +388,10 @@ def test_initial_work_terminal_custody_requires_the_unique_exact_payload(tmp_pat
             with (trust.policy._transaction() as transaction,
                   pytest.raises(AuthorityRefusal, match="^effect_ambiguous$")):
                 custody.ControlOwner(transaction).commit_initial_work(decision.receipt_id, now=trust.clock.now, **options)
+            with pytest.raises(AuthorityRefusal, match="^effect_ambiguous$"):
+                trust.policy.admit(signed, payload, target, AdmissionFacts(
+                    source_project=project.project_id, budget=node_budget,
+                ), effect=effect)
             assert path.read_bytes() == reserved
             return
         if case in {"retained_body", "wrong_digest", "unknown_field", "noncanonical"}:

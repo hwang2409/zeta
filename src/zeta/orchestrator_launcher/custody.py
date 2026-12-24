@@ -204,6 +204,8 @@ class ControlOwner:
                     if not expiring:
                         wire.require(existing["terminal"] == terminal, "effect_conflict")
                     self._require_sole_spawn(rows, join.receipt_id, terminal["spawn_operation_digest"])
+                if witness := existing.get("published_committed"):
+                    self._require_sole_spawn(rows, join.receipt_id, witness["spawn_operation_digest"])
                 if expiring:
                     expire_pending(existing)
                 else:
