@@ -285,13 +285,26 @@ class SessionExecutionLease:
                     or owner.pid <= 0 or owner.pid == os.getpid()):
                 raise StaleSessionOwnerError("session execution capability cannot be transferred")
             fd = owned.fd
+
+            def prove_current_file():
+                try:
+                    current = os.stat(RUNTIME_LEASE_NAME, dir_fd=directory_fd, follow_symlinks=False)
+                    held = os.fstat(fd)
+                except OSError:
+                    raise StaleSessionOwnerError("session execution capability cannot be proved") from None
+                if not os.path.samestat(held, current) or held.st_nlink != 1:
+                    raise StaleSessionOwnerError("session execution capability was replaced")
+
+            prove_current_file()
             self._closed = True
             owned.refs = 0
             owned.state = "releasing"
         try:
             commit(self.epoch)
+            prove_current_file()
             _publish_owner(fd, owner, self.epoch)
             os.fsync(fd)
+            prove_current_file()
             send(fd)
         finally:
             # A failed send can be ambiguous. Never unlock or reuse a

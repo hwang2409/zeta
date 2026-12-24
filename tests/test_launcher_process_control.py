@@ -71,7 +71,7 @@ async def test_cooperative_stop_fences_process_lease_and_generation(tmp_path, mo
 
 @pytest.mark.platform
 @pytest.mark.parametrize("transport", ("inherited", "rendezvous"))
-@pytest.mark.parametrize("outcome", ("ok", "wrong_generation", "wrong_session", "commit_failed", "lease_retained", "lost_process"))
+@pytest.mark.parametrize("outcome", ("ok", "wrong_generation", "wrong_session", "commit_failed", "lease_retained", "lost_process", "lease_replaced"))
 def test_handoff_adopts_only_committed_generation(tmp_path, monkeypatch, outcome, transport):
     import socket
     import subprocess
@@ -185,13 +185,18 @@ except (OSError, ValueError):
                         transfer()
                         assert child.wait(timeout=hang_guard(10)) == 0
                         assert execution_owner_state(directory) is None
-                    elif outcome == "wrong_session":
-                        from zeta.core.session_execution import StaleSessionOwnerError
+                    elif outcome in {"wrong_session", "lease_replaced"}:
+                        from zeta.core.session_execution import (
+                            RUNTIME_LEASE_NAME,
+                            StaleSessionOwnerError,
+                        )
 
-                        try:
+                        if outcome == "lease_replaced":
+                            path = manager.sessions_dir / session / RUNTIME_LEASE_NAME
+                            path.rename(path.with_suffix(".replaced"))
+                            path.touch(mode=0o600)
+                        with pytest.raises(StaleSessionOwnerError):
                             transfer()
-                        except StaleSessionOwnerError:
-                            pass
                         assert not commits
                         lease.assert_owned()
                         assert child.wait(timeout=hang_guard(10)) == 2
