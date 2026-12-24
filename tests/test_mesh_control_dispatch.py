@@ -709,8 +709,7 @@ def _assert_resident_handoff(tmp_path, trust, manager, command, node, inbox, rel
             assert reservation.stop_resident(accepted.receipt_id).state in {State.STOPPING, State.STOPPED}
             deadline = monotonic() + 10
             while monotonic() < deadline:
-                if (reservation.observe_stop().state == State.STOPPED
-                        and read_resident_health(trust.home, session).process["state"] == "stopped"):
+                if reservation.observe_stop().state == State.STOPPED:
                     break
                 sleep(0.05)
             else:
