@@ -129,6 +129,7 @@ def require_launch_grant(
     set from active signed and local constraints. Not a verifier or dispatch seam.
     """
     if (admission.result != "permit" or admission.principal != "front_door"
+            or admission.authority != "agent_delegated"
             or capability != "work.request" or signed_target != local_target
             or local_target.session_id is None or local_target.attention_id is not None
             or local_target.project_id != request.project_id or request.action not in allowed_actions):

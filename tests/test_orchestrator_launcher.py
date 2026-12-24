@@ -203,12 +203,14 @@ def test_local_config_read_refuses_bad_modes_links_fifo_and_absence(tmp_path):
 
 def test_policy_does_not_grant_without_exact_permit_principal_target_and_action():
     target = AuthorityTarget("dev", PROJECT, "a" * 32)
-    admission = Admission("permit", "policy_allowed", "r", "front_door", "operator", 1, {}, "peer")
+    admission = Admission("permit", "policy_allowed", "r", "front_door", "agent_delegated", 1, {}, "peer")
     args = {"admission": admission, "capability": "work.request", "signed_target": target,
                 "local_target": target, "allowed_actions": frozenset({"spawn"})}
     require_launch_grant(spawn(), **args)
     for variant in (
         {"admission": replace(admission, principal="device")}, {"admission": replace(admission, result="deny")},
+        {"admission": replace(admission, authority="operator_originated")},
+        {"admission": replace(admission, authority="operator")},
         {"signed_target": replace(target, device_id="work")}, {"signed_target": replace(target, session_id="b" * 32)},
         {"capability": "peer.request"}, {"allowed_actions": frozenset({"stop"})},
     ):
