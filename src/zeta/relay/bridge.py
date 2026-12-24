@@ -273,8 +273,11 @@ class RelayBridge:
         self._renew_error = None
         self._backoff = 1
         self._name = name
-        if self._recover_control is not None and self._control_task is None:
-            # Custody belongs to the session, not to any successful join.
+        self.start_control_recovery()
+
+    def start_control_recovery(self) -> None:
+        """Start the local custody owner independently of a relay address or join."""
+        if self._state != "closed" and self._recover_control is not None and self._control_task is None:
             self._control_task = self._start_task(self._recover_controls())
 
     def _install_join(self, join: Join) -> None:

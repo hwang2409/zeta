@@ -126,11 +126,16 @@ class RelayMixin:
             await self.mesh_status_owner.start()
         if not self._durable_relay or self._relay_session is None:
             return
-        _, metadata = self._relay_session
-        if self.tool_registry.project_registry is None:
+        manager, metadata = self._relay_session
+        if self.tool_registry.project_registry is None or metadata.project_id is None or self.agent_depth:
             return
-        if metadata.relay_address is not None and self._claim_relay():
-            await self.relay_bridge.restore(metadata.relay_address)
+        controls = feature_enabled(manager.observed_storage_epoch, StorageFeature.MESH_CONTROL_DISPATCH)
+        if (controls or metadata.relay_address is not None) and self._claim_relay():
+            bridge = self.relay_bridge
+            if controls:
+                bridge.start_control_recovery()
+            if metadata.relay_address is not None:
+                await bridge.restore(metadata.relay_address)
 
     def _claim_relay(self) -> bool:
         if not self._relay_claimed:

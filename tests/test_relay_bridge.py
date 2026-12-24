@@ -631,6 +631,24 @@ async def test_restore_recovers_control_while_relay_is_unavailable(harness):
 
 
 @pytest.mark.asyncio
+async def test_accepted_controls_recover_without_a_saved_address(harness):
+    h = harness
+    recovered = asyncio.Event()
+
+    async def recover_control():
+        recovered.set()
+
+    await h.bridge.aclose()
+    h.bridge = h.make_bridge(h.home, recover_control=recover_control)
+    h.bridge.start_control_recovery()
+    h.bridge.start_control_recovery()
+    await await_or_fail(recovered.wait(), what="recover local custody without an address")
+    assert h.bridge.status()["address"] is None
+    assert len(h.tasks) == 1
+    assert h.wire.calls["join"] == 0
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("action", ["join", "leave"])
 async def test_cancelled_relay_action_drains_intent_save(harness, action):
     h = harness
