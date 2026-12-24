@@ -6,7 +6,16 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, Protocol
 
+from ..tools._shared._external_identity import identity
 from .state import Failure
+
+
+def live_birth(pid: int) -> str | None:
+    """Read the platform incarnation, not merely the existence of a pid."""
+    process = identity(pid)
+    if process is None or process.zombie:
+        return None
+    return ":".join(str(value) for value in process.birth)
 
 
 @dataclass(frozen=True, slots=True)

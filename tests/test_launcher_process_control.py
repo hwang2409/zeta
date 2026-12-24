@@ -13,7 +13,7 @@ import pytest
 from tests.support.owned import await_or_fail, hang_guard
 from zeta._unix_permissions import private_temp_parent
 from zeta.core.session_execution import OwnerHint, SessionExecutionLease
-from zeta.orchestrator_launcher.adapter import ProcessProof
+from zeta.orchestrator_launcher.adapter import ProcessProof, live_birth
 from zeta.orchestrator_launcher.process_control import request_stop, stop_endpoint
 
 
@@ -47,10 +47,13 @@ async def test_cooperative_stop_fences_process_lease_and_generation(tmp_path, mo
         try:
             with TemporaryDirectory(dir=private_temp_parent()) as short:
                 path = Path(short) / "stop.sock"
-                proof = ProcessProof(os.getpid(), "not-used", lease.epoch, 3)
+                birth = live_birth(os.getpid())
+                assert birth is not None
+                proof = ProcessProof(os.getpid(), birth, lease.epoch, 3)
                 async with stop_endpoint(path, lease=lease, generation=3, accept=accept):
                     assert stat.S_IMODE(path.stat().st_mode) == 0o600
                     for wrong in (replace(proof, generation=2), replace(proof, pid=1),
+                                  replace(proof, birth_token="0"),
                                   replace(proof, execution_epoch="f" * 32)):
                         assert await stop(path, wrong) == "unavailable"
                     assert not calls

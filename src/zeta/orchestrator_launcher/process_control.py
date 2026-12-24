@@ -17,7 +17,7 @@ from .._unix_permissions import Absent, private_dir
 from ..authority import wire
 from ..core.session_execution import StaleSessionOwnerError
 from ..core.session_files import SessionError
-from .adapter import ProcessProof
+from .adapter import ProcessProof, live_birth
 
 _TIMEOUT = 2
 _REPLY = {b"s": "signalled", b"b": "not_quiescent"}
@@ -139,7 +139,7 @@ def request_stop(path: Path, proof: ProcessProof) -> str:
             _socket_info(directory.fd, path.name)
             peer.settimeout(_TIMEOUT)
             peer.connect(str(path))
-            if _peer_pid(peer) != proof.pid:
+            if _peer_pid(peer) != proof.pid or live_birth(proof.pid) != proof.birth_token:
                 return "unavailable"
             peer.sendall(frame)
             peer.shutdown(socket.SHUT_WR)
