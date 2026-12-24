@@ -169,6 +169,12 @@ def test_local_policy_can_only_narrow_models_tools_budget_and_approval(tmp_path)
             parse_node_config(CONFIG + invalid, device_id="dev")
 
 
+def test_local_config_caps_active_processes():
+    assert parse_node_config(CONFIG.replace(b"launches = 1", b"launches = 32"), device_id="dev").max_active_launches == 32
+    with pytest.raises(PolicyRefusal, match="^launcher_unavailable$"):
+        parse_node_config(CONFIG.replace(b"launches = 1", b"launches = 33"), device_id="dev")
+
+
 @pytest.mark.platform
 def test_local_config_read_refuses_bad_modes_links_fifo_and_absence(tmp_path):
     mesh = tmp_path / "mesh"

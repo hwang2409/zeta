@@ -191,7 +191,7 @@ def parse_node_config(data: bytes, *, device_id: str) -> NodeConfig:
         wire.require(type(row["version"]) is int and row["version"] == 1)
         wire.require(wire.device(row["device_id"]) == device_id)
         active = wire.integer(row["max_active_launches"], 1)
-        wire.require(active <= 256)
+        wire.require(active <= 32)
         launchers = _section(row["launchers"], 32, _launcher)
         profiles = _section(row["profiles"], 64, _profile)
         wire.require(all(set(item.profiles) <= profiles.keys() for item in launchers.values()))
