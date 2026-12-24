@@ -228,3 +228,65 @@ except (OSError, ValueError):
             lease.close()
     finally:
         os.close(directory)
+
+
+@pytest.mark.platform
+@pytest.mark.parametrize(("transport", "peer", "accepted"), (
+    ("inherited", "launcher", True), ("inherited", "child", True), ("inherited", "other", False),
+    ("rendezvous", "child", True), ("rendezvous", "launcher", False), ("rendezvous", "other", False),
+))
+def test_handoff_to_a_live_silent_child_fails_typed_without_signalling_it(tmp_path, monkeypatch, transport,
+                                                                          peer, accepted):
+    import socket
+    import subprocess
+    import threading
+
+    from zeta.authority.wire import AuthorityRefusal
+    from zeta.orchestrator_launcher import bootstrap
+    from zeta.tools._shared._external_identity import identity
+
+    # test-contract: seam shorten the fixed outer start limit so a silent child fails in about a second.
+    monkeypatch.setattr(bootstrap, "_START_LIMIT", 1, raising=False)
+    directory = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        lease = SessionExecutionLease.acquire(directory, session_id="test", owner=OwnerHint("headless"))
+        try:
+            left, right = socket.socketpair()
+            with left, right, subprocess.Popen(["/bin/sleep", "60"], pass_fds=(right.fileno(),)) as child:
+                try:
+                    right.close()
+                    process = identity(child.pid)
+                    assert process is not None
+                    reported = {"launcher": os.getpid(), "child": child.pid, "other": 1}[peer]
+                    # test-contract: seam report the peer pid Darwin may observe for this socket.
+                    monkeypatch.setattr(bootstrap, "_peer_pid", lambda _: reported)
+                    outcome = []
+
+                    def transfer():
+                        try:
+                            bootstrap.offer(left, lease, sessions=tmp_path, session_id="0" * 32,
+                                            owner=OwnerHint("headless", child.pid), generation=1,
+                                            birth=process.birth, commit=outcome.append,
+                                            inherited=transport == "inherited")
+                        except Exception as exc:  # noqa: BLE001 - asserted below
+                            outcome.append(exc)
+
+                    worker = threading.Thread(target=transfer, daemon=True)
+                    worker.start()
+                    worker.join(hang_guard(10))
+                    assert not worker.is_alive(), "launcher waits forever on a live child that never sends"
+                    failure, = outcome
+                    if accepted:
+                        assert isinstance(failure, AuthorityRefusal) and failure.code == "process_start_failed", \
+                            f"a valid peer must reach the typed start failure, got {failure!r}"
+                    else:
+                        assert isinstance(failure, OSError) and "peer mismatch" in str(failure), \
+                            f"an unproved peer must be refused, got {failure!r}"
+                    assert left.fileno() == -1, "the launcher must close its end so the child sees EOF"
+                    assert child.poll() is None, "the launcher must not signal the child"
+                finally:
+                    child.kill()
+        finally:
+            lease.close()
+    finally:
+        os.close(directory)

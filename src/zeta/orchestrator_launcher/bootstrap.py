@@ -23,6 +23,8 @@ from .reservation import SpawnReservation
 
 _TIMEOUT = 3
 _LIVENESS_POLL = 0.05
+# Hang guard for a live but silent child, not a start-up latency budget.
+_START_LIMIT = 60
 _HELLO = b"zeta-launch-v1\0"
 _SURFACES = {"tui": b"t", "headless": b"h"}
 
@@ -52,11 +54,19 @@ def _timeout(connection: socket.socket, deadline: float) -> None:
 
 
 def _await_child(sock: socket.socket, alive: Callable[[], None]) -> None:
-    """Child start-up is not on the handshake clock; only the exact child's liveness bounds it."""
+    """Child start-up is not on the handshake clock; the exact child's liveness bounds it.
+
+    A live child that never sends (stopped, or stuck in a syscall) meets one fixed outer
+    limit instead. The child is not signalled: the caller closes its end, so the child
+    reads EOF or gets EPIPE and exits by itself.
+    """
+    limit = monotonic() + _START_LIMIT
     with selectors.DefaultSelector() as selector:
         selector.register(sock, selectors.EVENT_READ)
         while not selector.select(_LIVENESS_POLL):
             alive()
+            if monotonic() >= limit:
+                raise wire.AuthorityRefusal("process_start_failed")
 
 
 @contextmanager
@@ -110,8 +120,13 @@ def offer(connection: socket.socket, lease: SessionExecutionLease, *, sessions: 
             if process is None or process.birth != birth or process.zombie or (inherited and process.parent != os.getpid()):
                 raise OSError("launcher handoff process mismatch")
 
-        # Darwin reports the peer end's last user, so prove the peer before the child can send.
-        if _peer_pid(connection) != (os.getpid() if inherited else owner.pid):
+        # Darwin reports the peer end's last user: for an inherited socketpair that is this
+        # launcher until the exact child takes over the end, then that child. Both are sound:
+        # this process created the pair and passed the other end only to the exact child,
+        # whose pid, birth and parent prove_process checks. A rendezvous peer connected on
+        # its own, so only the exact child pid is accepted there.
+        peers = {os.getpid(), owner.pid} if inherited else {owner.pid}
+        if _peer_pid(connection) not in peers:
             raise OSError("launcher handoff peer mismatch")
         _await_child(connection, prove_process)
         deadline = monotonic() + _TIMEOUT

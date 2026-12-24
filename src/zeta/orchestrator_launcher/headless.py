@@ -132,16 +132,20 @@ def _start_pane(reservation, adapter, cwd, session, project, ticket, lease):
             wire.pattern(window, r"@[0-9]{1,20}")
             wire.pattern(pid_text, r"[1-9][0-9]{0,8}")
             pid = int(pid_text)
+            started = identity(pid)
+            wire.require(started is not None and not started.zombie, "process_start_failed")
+
             def alive():
+                # The birth pins the exact pane process; a reused pid must not keep the wait going.
                 observed = identity(pid)
-                wire.require(observed is not None and not observed.zombie, "process_start_failed")
+                wire.require(observed is not None and not observed.zombie and observed.birth == started.birth,
+                             "process_start_failed")
 
             with accept(alive) as connection:
-                observed = identity(pid)
-                wire.require(observed is not None and not observed.zombie, "process_start_failed")
-                proof = TmuxProcessProof(pid, ":".join(map(str, observed.birth)), lease.epoch,
+                alive()
+                proof = TmuxProcessProof(pid, ":".join(map(str, started.birth)), lease.epoch,
                                          ticket.generation, window)
                 offer(connection, lease, sessions=reservation.home / "sessions", session_id=session,
-                      owner=OwnerHint("headless", pid), generation=ticket.generation, birth=observed.birth,
+                      owner=OwnerHint("headless", pid), generation=ticket.generation, birth=started.birth,
                       commit=lambda _: reservation.commit(ticket, proof))
                 return proof
