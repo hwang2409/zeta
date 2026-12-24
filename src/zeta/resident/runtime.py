@@ -53,6 +53,7 @@ from ..relay.address import canonical_relay_assignment_senders, valid_address
 from ..relay.message import address_project
 from ..runtime.composition import BackendBuilder, RuntimeComposition, compose_runtime
 from ..runtime.loop import AgentLoop
+from ..runtime.offload import join_offload
 from ..runtime.prompt_resume import resume_prompt
 from ..storage_format import (
     StorageFeature,
@@ -657,12 +658,15 @@ class ResidentSession:
             )
 
         # Stage A: acquire leases and validate exact session/project/relay/policy off-loop.
-        target = await asyncio.to_thread(
+        target, cancelled = await join_offload(
             _validate_resident_target,
             resolved_home,
             session_id,
             project_id,
         )
+        if cancelled is not None:
+            await cls._release_validated_target(target)
+            raise cancelled
 
         # Stage B: open (never create or upgrade) exact version-3 resident budget before composition.
         budget = SessionTreeBudget(
@@ -798,9 +802,14 @@ class ResidentSession:
 
     @staticmethod
     async def _release_validated_target(target: _ValidatedResidentTarget) -> None:
-        with suppress(Exception):
-            await asyncio.to_thread(target.opened.store.close)
-        await asyncio.to_thread(_release_manager_leases, target.manager)
+        def close():
+            with suppress(Exception):
+                target.opened.store.close()
+            _release_manager_leases(target.manager)
+
+        _, cancelled = await join_offload(close)
+        if cancelled is not None:
+            raise cancelled
 
     @property
     def session_id(self) -> str:

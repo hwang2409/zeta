@@ -177,6 +177,55 @@ async def _create_resident_fixture_async(
     return await asyncio.to_thread(_create_resident_fixture, tmp_path, **kwargs)
 
 
+@pytest.mark.asyncio
+async def test_cancel_during_target_open_releases_execution_owner(tmp_path, monkeypatch):
+    from zeta.resident import runtime
+
+    home, _, session_id, project_id, _ = await _create_resident_fixture_async(tmp_path)
+    validate = runtime._validate_resident_target
+    loop = asyncio.get_running_loop()
+    entered, finished = asyncio.Event(), asyncio.Event()
+    allow_return = threading.Event()
+    targets = []
+
+    def pause(*args):
+        target = validate(*args)
+        targets.append(target)
+        try:
+            loop.call_soon_threadsafe(entered.set)
+            if not allow_return.wait(hang_guard()):
+                raise AssertionError("test did not release validation")
+            return target
+        finally:
+            loop.call_soon_threadsafe(finished.set)
+
+    # test-contract: seam park the real validation worker while it owns the lease.
+    monkeypatch.setattr(runtime, "_validate_resident_target", pause)
+    opening = asyncio.create_task(ResidentSession.open(home, session_id, project_id))
+    try:
+        await await_or_fail(entered.wait(), what="hold the execution lease")
+        opening.cancel()
+        frame = loop.create_future()
+        loop.call_soon(frame.set_result, None)
+        await await_or_fail(frame, what="deliver cancellation to resident open")
+        assert not opening.done(), "resident open detached a worker that still owns the execution lease"
+        allow_return.set()
+        with pytest.raises(asyncio.CancelledError):
+            await await_or_fail(opening, what="release target and propagate cancellation")
+        fd = os.open(home / "sessions" / session_id, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            assert execution_owner_state(fd) is None
+        finally:
+            os.close(fd)
+    finally:
+        allow_return.set()
+        await await_or_fail(finished.wait(), what="join target validation")
+        await await_or_fail(asyncio.gather(opening, return_exceptions=True), what="join resident open")
+        for target in targets:
+            await asyncio.to_thread(target.opened.store.close)
+            await asyncio.to_thread(runtime._release_manager_leases, target.manager)
+
+
 def _write_account(home: Path, provider: str = "anthropic", label: str = "primary") -> AccountId:
     account = AccountId(provider, label)
     tokens = OAuthTokens(
