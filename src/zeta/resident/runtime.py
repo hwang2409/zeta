@@ -7,7 +7,7 @@ import os
 import re
 import signal
 from collections.abc import Callable
-from contextlib import suppress
+from contextlib import nullcontext, suppress
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -45,6 +45,7 @@ from ..core.session_tree_budget.ledger import (
     BudgetWindowSnapshot,
 )
 from ..core.store import TranscriptLoadError
+from ..orchestrator_launcher.bootstrap import ReservedHandoff
 from ..project_errors import ProjectNotFoundError, ProjectRegistryError
 from ..project_registry import Project
 from ..project_schema import PROJECT_ID_PATTERN
@@ -248,6 +249,7 @@ def _validate_resident_target(
     home: Path,
     session_id: str,
     project_id: str,
+    handoff: ReservedHandoff | None = None,
 ) -> _ValidatedResidentTarget:
     """Acquire leases and validate exact session/project/relay/policy structure off-loop."""
     if not home.is_dir() or not (home / "sessions").is_dir():
@@ -280,7 +282,12 @@ def _validate_resident_target(
             raise ResidentStartupError(detail, exit_code=EXIT_STORAGE_EPOCH)
 
         try:
-            opened = manager.open(session_id)
+            adoption = (nullcontext() if handoff is None else
+                        handoff.receive(home, session_id, project_id, "headless"))
+            with adoption as lease:
+                opened = manager.open(session_id)
+                if lease is not None:
+                    opened.store.execution_lease.assert_owned(lease.epoch)
         except SessionOwnedError as exc:
             raise ResidentStartupError(str(exc), exit_code=EXIT_SESSION_OWNED) from exc
         except SessionNotFoundError as exc:
@@ -379,9 +386,15 @@ def _validate_resident_target(
                 f"invalid relay assignment sender policy: {exc}",
                 exit_code=EXIT_POLICY_INVALID,
             ) from exc
-        if not senders:
+        if not senders and handoff is None:
             raise ResidentStartupError(
                 f"session {session_id} has no authorized relay assignment senders configured",
+                exit_code=EXIT_POLICY_INVALID,
+            )
+
+        if senders and handoff is not None:
+            raise ResidentStartupError(
+                "launcher resident has standing relay assignment senders",
                 exit_code=EXIT_POLICY_INVALID,
             )
 
@@ -644,6 +657,7 @@ class ResidentSession:
         clock: UtcWindowClock | None = None,
         on_health_change: Callable[[ResidentHealth], None] | None = None,
         heartbeat_interval: float = RESIDENT_HEALTH_HEARTBEAT_SECONDS,
+        _launcher_handoff: ReservedHandoff | None = None,
     ) -> ResidentSession:
         started_at = _utc_iso()
         resolved_home = Path(home).expanduser().absolute()
@@ -664,6 +678,7 @@ class ResidentSession:
             resolved_home,
             session_id,
             project_id,
+            _launcher_handoff,
         )
         if cancelled is not None:
             await cls._release_validated_target(target)
@@ -756,7 +771,10 @@ class ResidentSession:
             with resident._health_publisher.defer():
                 await resident._loop.activate()
                 resident._loop.set_background_wake_callback(None)
-                await resident._execution.reconcile_startup()
+                # A launcher lease does not authorize ordinary relay assignments.
+                # Leave the legacy executor closed until the launcher joins exist.
+                if _launcher_handoff is None:
+                    await resident._execution.reconcile_startup()
                 resident._starting = False
                 resident._process_state = resident._compute_live_process_state()
                 await resident._publish_health_now()
@@ -802,7 +820,8 @@ class ResidentSession:
                 reason="runtime_error",
                 health=resident.health(),
             ) from exc
-        resident._execution.start()
+        if _launcher_handoff is None:
+            resident._execution.start()
         resident._start_heartbeat()
         return resident
 

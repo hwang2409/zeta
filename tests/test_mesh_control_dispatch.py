@@ -454,7 +454,7 @@ def test_initial_work_terminal_custody_requires_the_unique_exact_payload(tmp_pat
         elif case == "launcher_cas":
             from tests.test_orchestrator_launcher import CONFIG, PROJECT as CONFIG_PROJECT
             from zeta.orchestrator_launcher import storage
-            from zeta.orchestrator_launcher.adapter import StartTicket, TmuxProcessProof
+            from zeta.orchestrator_launcher.adapter import StartTicket, TmuxProcessProof, live_birth
             from zeta.orchestrator_launcher.policy import parse_node_config
             from zeta.orchestrator_launcher.reservation import SpawnReservation
             from zeta.orchestrator_launcher.state import State
@@ -469,8 +469,19 @@ def test_initial_work_terminal_custody_requires_the_unique_exact_payload(tmp_pat
                                                    slug="receiver", node_session=target.session_id)
             reservation.advance(1, State.SESSION_READY)
             start = reservation.advance(2, State.STARTING, max_active=config.max_active_launches)
+            adoption = {"session_id": session, "project_id": project.project_id, "surface": "tui",
+                        "generation": start.generation, "epoch": "a" * 32}
+            with pytest.raises(AuthorityRefusal, match="^effect_conflict$"):
+                reservation.prove_adoption(**adoption)
+            pid = os.getpid()
+            birth = live_birth(pid)
+            assert birth is not None
             reservation.commit(StartTicket(identity.operation_digest, start.generation),
-                               TmuxProcessProof(123, "42:23", "a" * 32, start.generation, "@1"))
+                               TmuxProcessProof(pid, birth, "a" * 32, start.generation, "@1"))
+            for changed in ({"epoch": "b" * 32}, {"surface": "headless"}, {"generation": start.generation + 1}):
+                with pytest.raises(AuthorityRefusal, match="^effect_conflict$"):
+                    reservation.prove_adoption(**(adoption | changed))
+            reservation.prove_adoption(**adoption)
             ready = reservation.advance(start.revision + 1, State.PROCESS_READY)
             with trust.policy._transaction() as transaction:
                 revision, proposed = reservation.begin_publication(transaction, ready.revision, now=trust.clock.now)

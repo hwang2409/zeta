@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import os
 from dataclasses import asdict, replace
 
 from ..authority import store, wire
-from ..project_inbox_provenance import inbox_payload
 from ..core.session_operation import OperationIdentity
+from ..project_inbox_provenance import inbox_payload
 from . import storage
-from .adapter import ProcessProof, StartTicket, TmuxProcessProof
+from .adapter import ProcessProof, StartTicket, TmuxProcessProof, live_birth
 from .custody import ControlOwner
 from .initial_work import derive, initial_work_id
 from .policy import NodeConfig, Tmux
@@ -203,6 +204,31 @@ class SpawnReservation:
         life = _lifecycle(row)
         wire.require(proof.generation == ticket.generation == life.generation, "effect_conflict")
         self._transition(life.revision, lambda prior: replace(prior, revision=prior.revision + 1), process=proof)
+
+    def prove_adoption(self, *, session_id, project_id, surface, generation, epoch):
+        """Join the transferred lease to this process and its accepted spawn."""
+        with storage._existing_home(self.home, write=False) as transaction, storage.locked(
+            self.home, self.device, expected_home_fd=transaction.fd,
+        ) as (_, active, retired):
+            row = active["records"].get(self.operation_digest)
+            wire.require(row is not None and not any(
+                item.get("launcher_operation_digest") == self.operation_digest
+                for item in retired["entries"].values()
+            ), "effect_conflict")
+            life = _checked(row, self.operation_digest)
+            wire.require(life.state == State.STARTING and row["session_id"] == session_id
+                         and row["project_id"] == project_id
+                         and ("headless" if surface == "headless" else "tmux") == row["adapter"]
+                         and surface in {"headless", "tui"}, "effect_conflict")
+            proof = _process(row, life)
+            birth = live_birth(os.getpid())
+            wire.require(proof is not None and birth is not None and (
+                proof.pid, proof.birth_token, proof.execution_epoch, proof.generation,
+            ) == (os.getpid(), birth, epoch, generation), "effect_conflict")
+            owner = ControlOwner(transaction)
+            with owner.locked() as (_, controls):
+                control = self._control(transaction, owner, controls, row)
+                wire.require(control["custody"] != "expired", "expired")
 
     def begin_publication(self, transaction, revision, *, now):
         """Reserve delivery before returning screened bytes to the inbox owner."""

@@ -7,6 +7,7 @@ import os
 import socket
 from collections.abc import Callable
 from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from time import monotonic
 
@@ -16,6 +17,7 @@ from ..core.session_execution import OwnerHint, OwnerSurface, SessionExecutionLe
 from ..core.session_files import session_directory
 from ..tools._shared._external_identity import identity
 from .process_control import _peer_pid, _socket_info, private_listener
+from .reservation import SpawnReservation
 
 _TIMEOUT = 3
 _HELLO = b"zeta-launch-v1\0"
@@ -113,6 +115,27 @@ def offer(connection: socket.socket, lease: SessionExecutionLease, *, sessions: 
         prove_process()
         with session_directory(sessions, session_id, lifetime=True) as (_, directory):
             lease.handoff(directory, owner, commit, send)
+
+
+@dataclass(frozen=True, slots=True)
+class ReservedHandoff:
+    """One launch locator. Authority comes from SCM_RIGHTS and the persisted proof."""
+
+    connection: socket.socket
+    device: str
+    operation_digest: str
+    generation: int
+    parent_pid: int
+
+    def receive(self, home, session_id, project_id, surface: OwnerSurface):
+        reservation = SpawnReservation(home, self.device, self.operation_digest)
+
+        def prove(epoch):
+            reservation.prove_adoption(session_id=session_id, project_id=project_id, surface=surface,
+                                       generation=self.generation, epoch=epoch)
+
+        return adopt(self.connection, sessions=home / "sessions", session_id=session_id, surface=surface,
+                     generation=self.generation, expected_parent=self.parent_pid, prove=prove)
 
 
 @contextmanager
