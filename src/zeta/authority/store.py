@@ -231,10 +231,17 @@ def read_mesh_json(directory: int, name: str, limit: int) -> dict | None:
         _qualify(info, directory=False)
         w.require(info.st_size <= limit, "invalid_store")
         data = stream.read(limit + 1)
-    w.require(len(data) <= limit, "invalid_store")
-    value = w.decode(data)
-    w.require(w.canonical(value) == data, "invalid_store")
-    return value
+        w.require(len(data) == info.st_size, "invalid_store")
+        value = w.decode(data)
+        w.require(w.canonical(value) == data, "invalid_store")
+        try:
+            current = os.stat(name, dir_fd=directory, follow_symlinks=False)
+        except FileNotFoundError:
+            raise w.AuthorityRefusal("invalid_store") from None
+        _qualify(current, directory=False)
+        w.require(os.path.samestat(info, current) and (info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+                  == (current.st_size, current.st_mtime_ns, current.st_ctime_ns), "invalid_store")
+        return value
 
 
 class Transaction:

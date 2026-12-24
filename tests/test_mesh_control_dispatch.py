@@ -103,6 +103,30 @@ def test_launcher_storage_epoch_and_unsafe_lock(tmp_path):
         pytest.fail("old writer opened launcher home")
 
 
+def test_launcher_read_refuses_replacement_during_snapshot(tmp_path, monkeypatch):
+    from zeta.orchestrator_launcher import storage
+
+    advance(tmp_path, expected_epoch=0, target_epoch=30)
+    with storage.locked(tmp_path, "runner", create=True) as (directory, active, _):
+        storage.publish(directory, storage.ACTIVE, active)
+    decode = wire.decode
+
+    def replace_after_read(raw):
+        parsed = decode(raw)
+        if parsed == active:
+            path = tmp_path / "mesh" / storage.ACTIVE
+            replacement = path.with_suffix(".replacement")
+            replacement.write_bytes(raw)
+            replacement.chmod(0o600)
+            replacement.replace(path)
+        return parsed
+
+    # test-contract: seam replace the exact owner file after its bytes are read.
+    monkeypatch.setattr(wire, "decode", replace_after_read)
+    with pytest.raises(AuthorityRefusal, match="^invalid_store$"), storage.locked(tmp_path, "runner"):
+        pytest.fail("launcher accepted a replaced owner snapshot")
+
+
 def test_manual_relay_address_has_one_durable_session_owner(tmp_path):
     from contextlib import ExitStack
 
