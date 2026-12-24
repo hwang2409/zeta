@@ -77,42 +77,50 @@ def test_handoff_adopts_only_committed_generation(tmp_path, monkeypatch, outcome
     import subprocess
     import sys
 
+    from zeta.core.session import SessionManager
     from zeta.core.session_execution import execution_owner_state
     from zeta.orchestrator_launcher.bootstrap import offer, rendezvous
+    from zeta.storage_format import advance
     from zeta.tools._shared._external_identity import identity
 
-    session = "1" * 32
-    (tmp_path / session).mkdir()
+    home = tmp_path / "home"
+    advance(home, expected_epoch=0, target_epoch=30)
+    surface = "headless" if transport == "inherited" else "tui"
+    manager = SessionManager(home, owner_surface=surface)
+    created = manager.create(provider="ollama", model="llama3.2", cwd=tmp_path, auto_project=False)
+    session = created.metadata.session_id
+    created.store.close()
     code = '''
 import os
 import socket
 import sys
 from pathlib import Path
-from zeta.core.session_execution import OwnerHint, SessionExecutionLease
-from zeta.core.session_files import session_directory
+from zeta.core.session import SessionManager
 from zeta.orchestrator_launcher.bootstrap import adopt, connect_rendezvous
-root, session, locator, parent, epoch, generation = sys.argv[1:]
+home, session, locator, parent, epoch, generation, surface = sys.argv[1:]
 
 def prove(received):
     assert received == epoch
 
 try:
     connection = socket.socket(fileno=int(locator)) if locator.isdecimal() else connect_rendezvous(Path(locator))
-    with adopt(connection, sessions=Path(root), session_id=session,
-               surface="headless", generation=int(generation), expected_parent=int(parent), prove=prove):
-        with session_directory(Path(root), session) as (_, directory):
-            lease = SessionExecutionLease.acquire(directory, session_id=session, owner=OwnerHint("headless"))
-            try:
-                assert lease.epoch == epoch
-                lease.assert_owned()
-            finally:
-                lease.close()
+    manager = SessionManager(home, owner_surface=surface)
+    with adopt(connection, sessions=manager.sessions_dir, session_id=session,
+               surface=surface, generation=int(generation), expected_parent=int(parent), prove=prove):
+        opened = manager.open(session)
+        try:
+            lease = opened.store.execution_lease
+            assert lease.epoch == epoch
+            lease.assert_owned()
+            assert opened.metadata.session_id == session
+        finally:
+            opened.store.close()
 except (OSError, ValueError):
     sys.exit(2)
 '''
-    directory = os.open(tmp_path / session, os.O_RDONLY | os.O_DIRECTORY)
+    directory = os.open(manager.sessions_dir / session, os.O_RDONLY | os.O_DIRECTORY)
     try:
-        lease = SessionExecutionLease.acquire(directory, session_id=session, owner=OwnerHint("headless"))
+        lease = SessionExecutionLease.acquire(directory, session_id=session, owner=OwnerHint(surface))
         try:
             with ExitStack() as stack:
                 if transport == "inherited":
@@ -126,8 +134,8 @@ except (OSError, ValueError):
                     accept = stack.enter_context(rendezvous(path))
                     locator, pass_fds = str(path), ()
                 child = stack.enter_context(subprocess.Popen(
-                    [sys.executable, "-c", code, str(tmp_path), session, locator, str(os.getpid()),
-                     lease.epoch, "2" if outcome == "wrong_generation" else "1"], pass_fds=pass_fds,
+                    [sys.executable, "-c", code, str(home), session, locator, str(os.getpid()),
+                     lease.epoch, "2" if outcome == "wrong_generation" else "1", surface], pass_fds=pass_fds,
                 ))
                 try:
                     if transport == "inherited":
@@ -152,7 +160,7 @@ except (OSError, ValueError):
                             monkeypatch.setattr("zeta.orchestrator_launcher.bootstrap.identity", lambda _: None)
 
                     def transfer():
-                        offer(left, lease, session_id=session, owner=OwnerHint("headless", child.pid),
+                        offer(left, lease, session_id=session, owner=OwnerHint(surface, child.pid),
                               generation=1, birth=process.birth, commit=commit, inherited=transport == "inherited")
 
                     if outcome == "ok":
@@ -162,7 +170,7 @@ except (OSError, ValueError):
                     elif outcome == "lease_retained":
                         from zeta.core.session_execution import StaleSessionOwnerError
 
-                        borrow = SessionExecutionLease.acquire(directory, session_id=session, owner=OwnerHint("headless"))
+                        borrow = SessionExecutionLease.acquire(directory, session_id=session, owner=OwnerHint(surface))
                         try:
                             with pytest.raises(StaleSessionOwnerError):
                                 transfer()
