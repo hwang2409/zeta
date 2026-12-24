@@ -250,7 +250,7 @@ def test_publication_gate_goes_from_reservation_to_committed_before_ready():
 
 def test_retire_keeps_prior_readiness_separate_from_unpublished_work():
     row = process_ready(initial_work=True)
-    terminal = row.advance(row.revision, State.FAILED, failure=Failure.PROCESS_EXITED)
+    terminal = row.advance(row.revision, State.CRASHED, failure=Failure.PROCESS_EXITED)
     with pytest.raises(TransitionRefused, match="state_unavailable"):
         terminal.retire(terminal.revision, process_and_lease_absent=True, initial_work_absent=False)
     retiring, outcome = terminal.retire(terminal.revision, process_and_lease_absent=True, initial_work_absent=True)

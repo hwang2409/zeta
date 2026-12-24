@@ -59,7 +59,7 @@ def session_home(tmp_path):
         manager._storage_lease.close()
 
 
-def bootstrap_signed(trust, *, device="receiver", project="example", child_spawn=False):
+def bootstrap_signed(trust, *, device="receiver", project="example", child_spawn=False, **policy_updates):
     from cryptography.hazmat.primitives.asymmetric import ec
 
     from tests.test_mesh_authority_upgrade import bootstrap_v2, prove
@@ -69,7 +69,7 @@ def bootstrap_signed(trust, *, device="receiver", project="example", child_spawn
     capabilities = (("child.spawn",) if child_spawn else ()) + ("session.create", "work.request")
     descriptor = bootstrap_v2(trust, key, kind="secure_enclave", grants=[
         {**scope, "capability": name} for name in capabilities
-    ])
+    ], **policy_updates)
     tbs = trust.certificate(issuer_root_key_id=descriptor["root_key_id"],
                             **({"capability_ceiling": list(capabilities)} if child_spawn else {}),
                             target_ceiling={"device_ids": [device], "project_ids": [project]})["tbs"]

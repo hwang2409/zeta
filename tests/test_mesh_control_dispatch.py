@@ -285,6 +285,7 @@ def test_initial_work_terminal_custody_requires_the_unique_exact_payload(tmp_pat
 
     home = tmp_path / ".zeta"
     trust = make_trust(home, epoch=30)
+    policy_updates = {}
     if case == "resident_handoff":
         from datetime import UTC, datetime
 
@@ -294,9 +295,10 @@ def test_initial_work_terminal_custody_requires_the_unique_exact_payload(tmp_pat
         trust.clock.now = datetime.now(UTC)
         monkeypatch.setattr(test_authority_policy, "NOW", trust.clock.now)
         monkeypatch.setattr(test_mesh_authority_upgrade, "NOW", trust.clock.now)
+        policy_updates["budgets"] = test_authority_policy.policy_tbs()["budgets"] | {"max_daily_assignments": 4}
     _, registry, project, _ = _projects(tmp_path)
     registry._storage_lease.close()
-    bootstrap_signed(trust, device="receiver", project=project.project_id)
+    bootstrap_signed(trust, device="receiver", project=project.project_id, **policy_updates)
     registry = ProjectRegistry(home / "projects")
     manager = SessionManager(home)
     trust.policy = AuthorityPolicy(home, sessions=manager, clock=trust.clock)
@@ -599,8 +601,9 @@ def _assert_resident_handoff(tmp_path, trust, manager, command, node, inbox, rel
     from zeta.orchestrator_launcher.headless import start_resident
     from zeta.orchestrator_launcher.policy import Headless, parse_node_config
     from zeta.orchestrator_launcher.reservation import SpawnReservation
-    from zeta.orchestrator_launcher.state import State
-    from zeta.relay.authority import _payload, receive
+    from zeta.orchestrator_launcher.state import State, TransitionRefused
+    from zeta.authority import AdmissionFacts
+    from zeta.relay.authority import _CONTROL_ADAPTER, _payload, _RelayControlEffect, receive
     from zeta.resident.health import ResidentHealthNotFoundError, read_resident_health
 
     config = parse_node_config(CONFIG.replace(b'device_id = "dev"', b'device_id = "receiver"')
@@ -676,3 +679,45 @@ def _assert_resident_handoff(tmp_path, trust, manager, command, node, inbox, rel
     finally:
         if live_birth(proof.pid) == proof.birth_token:
             os.kill(proof.pid, signal.SIGTERM)
+
+    deadline = monotonic() + 10
+    while monotonic() < deadline:
+        crashed = reservation.observe_exit()
+        if crashed.state == State.CRASHED:
+            break
+        sleep(0.05)
+    else:
+        pytest.fail("exited process still owns its lease")
+    restart = decode_control(wire.canonical({
+        "version": 1, "action": "restart", "operation_id": "restart-test", "project_id": node.project_id,
+        "spawn_operation_id": command.request.operation_id, "expected_revision": crashed.revision,
+        "reason": "operator_requested",
+    }))
+    restart_id = "6" * 32
+    payload = _payload(dict(relay_row, body=restart.canonical.decode()), restart_id)
+    envelope = trust.envelope("work.request", payload, operation="relay:" + restart_id, target=asdict(node),
+                              one_shot=False, certificate_id=trust.session_certificate)
+    effect = _RelayControlEffect(_CONTROL_ADAPTER, {"id": restart_id}, restart, node, payload, False)
+    accepted = trust.policy.admit(envelope, payload, node, AdmissionFacts(
+        source_project=node.project_id, budget=SessionTreeBudget(trust.home, node.session_id, "a" * 32),
+    ), effect=effect)
+    assert accepted.result == "permit", accepted.reason
+    with trust.policy._transaction() as transaction:
+        starting = reservation.reserve_restart(transaction, accepted.receipt_id, config, now=trust.clock.now)
+    assert starting.generation == proof.generation + 1
+    replacement = start_resident(reservation, config)
+    try:
+        assert replacement.execution_epoch != proof.execution_epoch
+        deadline = monotonic() + 10
+        while monotonic() < deadline:
+            if reservation.snapshot()["lifecycle"]["state"] == State.PROCESS_READY:
+                break
+            sleep(0.05)
+        else:
+            pytest.fail("replacement resident did not adopt its generation")
+        with trust.policy._transaction() as transaction, pytest.raises(TransitionRefused):
+            reservation.reserve_restart(transaction, accepted.receipt_id, config, now=trust.clock.now)
+        assert reservation.snapshot()["process"] == asdict(replacement)
+    finally:
+        if live_birth(replacement.pid) == replacement.birth_token:
+            os.kill(replacement.pid, signal.SIGTERM)

@@ -6,14 +6,16 @@ import os
 from dataclasses import asdict, replace
 
 from ..authority import store, wire
+from ..core.session_execution import execution_owner_state
+from ..core.session_files import session_directory
 from ..core.session_operation import OperationIdentity
 from ..project_inbox_provenance import inbox_payload
 from . import storage
 from .adapter import ProcessProof, StartTicket, TmuxProcessProof, live_birth
-from .custody import ControlOwner
+from .custody import ControlOwner, validate_dispatch
 from .initial_work import derive, initial_work_id
 from .policy import NodeConfig, Tmux
-from .request import Spawn, launcher_id
+from .request import Control, Spawn, launcher_id
 from .state import (
     Failure,
     Lifecycle,
@@ -160,15 +162,17 @@ class SpawnReservation:
             publish(storage.ACTIVE, active)
         return owner
 
-    def snapshot(self):
-        with storage.locked(self.home, self.device) as (_, active, _):
+    def snapshot(self, *, expected_home_fd=None):
+        with storage.locked(self.home, self.device, expected_home_fd=expected_home_fd) as (_, active, _):
             row = active["records"].get(self.operation_digest)
             wire.require(row is not None, "effect_missing")
             _checked(row, self.operation_digest)
             return row
 
-    def _transition(self, revision, transition, *, process=None, max_active=None):
-        with storage.locked(self.home, self.device, create=True) as (publish, active, _):
+    def _transition(self, revision, transition, *, process=None, max_active=None, expected_home_fd=None):
+        with storage.locked(self.home, self.device, create=True, expected_home_fd=expected_home_fd) as (
+            publish, active, _,
+        ):
             row = active["records"].get(self.operation_digest)
             wire.require(row is not None, "effect_missing")
             prior = _checked(row, self.operation_digest)
@@ -196,6 +200,51 @@ class SpawnReservation:
         """Commit a local observation against the revision that requested it."""
         return self._transition(revision, lambda life: life.advance(revision, state, failure=failure),
                                 max_active=max_active)
+
+    def _process_and_lease_absent(self, row):
+        life = _lifecycle(row)
+        proof = _process(row, life)
+        with session_directory(self.home / "sessions", row["session_id"], lifetime=True) as (_, fd):
+            return execution_owner_state(fd) is None and (
+                proof is None or live_birth(proof.pid) != proof.birth_token
+            )
+
+    def observe_exit(self):
+        """Classify only a proved generation after both process and lease are gone."""
+        row = self.snapshot()
+        life = _lifecycle(row)
+        if row["process"] is None or life.state not in {State.STARTING, State.PROCESS_READY, State.READY}:
+            return life
+        if not self._process_and_lease_absent(row):
+            return life
+        if life.state == State.STARTING:
+            return self.advance(life.revision, State.FAILED, failure=Failure.PROCESS_START_FAILED)
+        return self.advance(life.revision, State.CRASHED, failure=Failure.PROCESS_EXITED)
+
+    def reserve_restart(self, transaction, receipt_id, config: NodeConfig, *, now):
+        """Prove the accepted restart request before reserving the next generation."""
+        store.require_lock()
+        row = self.snapshot(expected_home_fd=transaction.fd)
+        wire.require(config.device_id == self.device and row["config_digest"] == config.digest,
+                     "configuration_changed")
+        owner = ControlOwner(transaction)
+        with owner.locked() as (_, controls):
+            self._control(transaction, owner, controls, row)
+            control = controls.get(receipt_id)
+            wire.require(control is not None and control["action"] == "restart"
+                         and control["custody"] == "dispatch_pending"
+                         and control["target"] == {"device_id": self.device, "project_id": row["project_id"],
+                                                   "session_id": row["node_session_id"], "attention_id": None},
+                         "effect_conflict")
+            wire.require(now < wire.timestamp(control["dispatch"]["expires_at"]), "expired")
+            request = validate_dispatch(control["dispatch"]).request
+            wire.require(isinstance(request, Control) and request.spawn_operation_digest == self.operation_digest,
+                         "effect_conflict")
+        _lifecycle(row)._cas(request.expected_revision)
+        absent = self._process_and_lease_absent(row)
+        return self._transition(request.expected_revision, lambda life: life.begin_control(
+            request, old_process_and_lease_absent=absent,
+        ), max_active=config.max_active_launches, expected_home_fd=transaction.fd)
 
     def commit(self, ticket: StartTicket, proof: ProcessProof) -> None:
         """StartBarrier: persist the single transferred execution generation."""
