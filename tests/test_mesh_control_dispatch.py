@@ -663,16 +663,21 @@ def _assert_resident_handoff(trust, manager, command, node, inbox, relay_row, si
     import asyncio
     import json
     import signal
+    import subprocess
     import sys
     from dataclasses import replace
     from datetime import timedelta
     from pathlib import Path
+    from tempfile import TemporaryFile
     from time import monotonic, sleep
+    from types import SimpleNamespace
 
+    from tests.support.owned import hang_guard
     from tests.test_orchestrator_launcher import CONFIG
     from tests.test_orchestrator_launcher import PROJECT as CONFIG_PROJECT
     from zeta.authority import AdmissionFacts
     from zeta.core.session_tree_budget import SessionTreeBudget
+    from zeta.orchestrator_launcher import headless
     from zeta.orchestrator_launcher.adapter import (
         ProcessProof,
         TmuxProcessProof,
@@ -715,7 +720,21 @@ def _assert_resident_handoff(trust, manager, command, node, inbox, relay_row, si
     custody_path = trust.home / "mesh" / custody.FILE
     entry, = wire.decode(custody_path.read_bytes())["rows"].values()
     assert entry["dispatch"]["canonical_request"] == command.canonical.decode()
-    assert asyncio.run(dispatch(manager, entry, command.request)) == (State.STARTING, False)
+    child_stderr, children = TemporaryFile(), []  # noqa: SIM115 - closed in the launch finally below
+
+    def keep_child(*args, **kwargs):
+        children.append(subprocess.Popen(*args, **(kwargs | {"stderr": child_stderr})))
+        return children[-1]
+
+    try:
+        with pytest.MonkeyPatch.context() as patch:
+            # test-contract: seam keep the headless child's exit code and stderr for the failure report.
+            patch.setattr(headless, "subprocess", SimpleNamespace(Popen=keep_child, DEVNULL=subprocess.DEVNULL,
+                                                                  run=subprocess.run))
+            assert asyncio.run(dispatch(manager, entry, command.request)) == (State.STARTING, False)
+    except BaseException:
+        child_stderr.close()
+        raise
     reservation = SpawnReservation(trust.home, config.device_id, command.request.identity.operation_digest)
     launched = reservation.snapshot()
     session, address = launched["session_id"], launched["relay_address"]
@@ -725,7 +744,11 @@ def _assert_resident_handoff(trust, manager, command, node, inbox, relay_row, si
         deadline = monotonic() + 10
         while monotonic() < deadline:
             if live_birth(proof.pid) != proof.birth_token:
-                pytest.fail("launcher-created resident exited before opening its lease")
+                exit_code = children[-1].wait(hang_guard(10)) if children else None
+                child_stderr.seek(0)
+                pytest.fail(f"launcher-created resident exited before opening its lease: exit={exit_code} "
+                            f"lifecycle={reservation.snapshot()['lifecycle']} "
+                            f"stderr={child_stderr.read()[-2000:].decode(errors='replace')!r}")
             ready = reservation.snapshot()
             if ready["lifecycle"]["state"] == expected:
                 break
@@ -795,6 +818,7 @@ def _assert_resident_handoff(trust, manager, command, node, inbox, relay_row, si
         else:
             pytest.fail("launcher-created resident did not reserve verified work")
     finally:
+        child_stderr.close()
         if live_birth(proof.pid) == proof.birth_token:
             os.kill(proof.pid, signal.SIGTERM)
 
