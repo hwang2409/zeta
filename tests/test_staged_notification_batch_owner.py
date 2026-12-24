@@ -429,7 +429,7 @@ async def test_retry_dispatch_reopens_original_claim_not_newer_notification(tmp_
         if newer:
             await store.begin_wake_occurrence(TurnBinding(third, "local"))
             assert store.delivery_fold.wake_notifications[notice.id]["origin_turn_id"] == origin
-            await store.append_turn_end_async(third, "error", mesh=True, notification_retry=True, retry_batch=waiting)
+            await store.append_turn_end_async(third, "error", mesh=True, retry_batch=waiting)
             assert not store.delivery_fold.wake_notifications
         else:
             await store.append_turn_end_async(second, "error", mesh=True, notification_retry=True, retry_batch=waiting)
@@ -450,5 +450,36 @@ async def test_retry_dispatch_reopens_original_claim_not_newer_notification(tmp_
             await store.append_turn_end_async(third, "error", mesh=True, retry_batch=waiting)
         assert store.delivery_fold.wake_retry_batch() is None
         assert (await _stage(store)).notification_ids == (unrelated.id,)
+    finally:
+        await asyncio.to_thread(store.close)
+
+
+@pytest.mark.platform
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("state", "reason"), [("completed", "completed"), ("cancelled", "user_stop"), ("failed", None)])
+async def test_restart_reconciles_only_unambiguous_terminal_first_prefix(tmp_path, state, reason):
+    from zeta.authority.wire import AuthorityRefusal
+    from zeta.mesh_status.occurrence import TurnBinding
+
+    turn_id = "a" * 32
+    open_store = partial(ConversationStore, tmp_path, session_id="staged")
+    store = await asyncio.to_thread(open_store)
+    try:
+        await store.begin_wake_occurrence(TurnBinding(turn_id, "web", True))
+        terminal = {"op": "terminal", "turn_id": turn_id, "state": state}
+        await asyncio.to_thread(store.append_many, [("wake_occurrence", terminal)])
+    finally:
+        await asyncio.to_thread(store.close)
+    store = await asyncio.to_thread(open_store)
+    try:
+        if reason is None:
+            with pytest.raises(AuthorityRefusal, match="^wake_source_unavailable$"):
+                await store.recover_wake_occurrences()
+            assert store.last_turn_end() is None
+        else:
+            await store.recover_wake_occurrences()
+            await store.recover_wake_occurrences()
+            assert store.last_turn_end().data == {"turn_id": turn_id, "reason": reason}
+            assert store.wake_terminal() == terminal | {"request_source": "web", "notify_on_complete": True}
     finally:
         await asyncio.to_thread(store.close)

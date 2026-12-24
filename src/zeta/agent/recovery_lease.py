@@ -129,9 +129,9 @@ def settle_child_occurrence(root, target, identity, stores=(), *, owners=None):
 
 
 def repair_child_transfer_prefixes(root: ConversationStore) -> None:
-    """Reconcile transfer and terminal prefixes before any child can run."""
+    """Repair copied ownership before the existing child recovery resolves terminal receipts."""
     from ..mesh_status import store as status_store
-    from ..mesh_status.occurrence import child_owners, child_state, split_child_copies
+    from ..mesh_status.occurrence import child_owners, split_child_copies
 
     lease = root._storage_lease
     if not status_store.enabled(lease.observed_epoch) or not any(
@@ -148,13 +148,6 @@ def repair_child_transfer_prefixes(root: ConversationStore) -> None:
                 target = _open_owner(root, target_path, stores, leases)
                 stores.append(target)
                 source.transfer_agent_child(target, identity)
-            owners = child_owners(root)
-            for identity, copies in owners.items():
-                path, marker = min(copies, key=lambda item: len(item[0].parts))
-                if child_state(path, identity, marker) in {"completed", "failed", "cancelled"}:
-                    target = _open_owner(root, path, stores, leases)
-                    stores.append(target)
-                    settle_child_occurrence(root, target, identity, stores, owners=owners)
 
 
 def acquire_recovery_subtree(
