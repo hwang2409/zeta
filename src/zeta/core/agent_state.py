@@ -774,7 +774,7 @@ class AgentStateMixin:
     def transfer_agent_child(self, target, marker_key: str) -> str | None:
         from ..authority import wire as w
         from ..mesh_status import store as status_store
-        from ..mesh_status.occurrence import child_origin
+        from ..mesh_status.occurrence import child_origin, owner_session_id
 
         lease = self._storage_lease
         source_dir, target_dir = os.fstat(self.directory_fd), os.fstat(target.directory_fd)
@@ -788,7 +788,7 @@ class AgentStateMixin:
                 w.require(marker is not None and "wake_origin" in marker, "wake_source_unavailable")
                 child_id = marker.get("child_instance_id", marker_key)
                 origin = marker["wake_origin"]
-                receipt = {"state": "transferred", "to_session_id": target.session_id}
+                receipt = {"state": "transferred", "to_session_id": owner_session_id(target.session_dir)}
                 w.require(origin["transfer"] in (None, receipt), "wake_source_unavailable")
                 moved = origin | {"transfer": receipt}
                 child_origin(moved, child_id)

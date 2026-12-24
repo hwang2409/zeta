@@ -59,6 +59,33 @@ def open_child_store(store: ConversationStore, path: Path) -> ConversationStore 
     )
 
 
+def repair_child_transfer_prefixes(root: ConversationStore) -> None:
+    """Complete the copy-before-receipt prefix before normal child recovery."""
+    from ..authority import wire as w
+    from ..mesh_status import store as status_store
+    from ..mesh_status.occurrence import child_owners, split_child_copies
+
+    if not any("wake_origin" in marker for marker in root.agent_children().values()):
+        return
+    lease = root._storage_lease
+    with status_store.authority_fence(lease.home, lease.observed_epoch, pinned_fd=lease.directory_fd):
+        pending = tuple(split_child_copies(child_owners(root)))
+        if not pending:
+            return
+        with ExitStack() as leases:
+            stores = {root.session_dir: root}
+            for path in sorted({path for _, source, target in pending for path in (source, target)}):
+                if path in stores:
+                    continue
+                store = open_child_store(root, path)
+                w.require(store is not None, "wake_source_unavailable")
+                leases.enter_context(store)
+                w.require(leases.enter_context(store.orphan_recovery_lease()), "wake_source_unavailable")
+                stores[path] = store
+            for identity, source, target in pending:
+                stores[source].transfer_agent_child(stores[target], identity)
+
+
 def acquire_recovery_subtree(
     parent_store: ConversationStore,
     child_path: Path,
@@ -101,6 +128,8 @@ def acquire_recovery_subtree(
         )
         return False
     recovery_stores[child_path] = child_store
+    from ..mesh_status.occurrence import child_transfer
+
     return all(
         acquire_recovery_subtree(
             child_store,
@@ -108,7 +137,7 @@ def acquire_recovery_subtree(
             leases,
             recovery_stores, retained=retained,
         )
-        for marker in child_store.agent_children().values()
+        for marker in child_store.agent_children().values() if child_transfer(marker) is None
     )
 
 

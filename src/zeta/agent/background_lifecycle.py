@@ -257,9 +257,12 @@ def _decide_recovered_child(
     under a settled one is re-homed to the nearest surviving ancestor.
     """
 
+    from ..mesh_status.occurrence import child_transfer
     from ..runtime.approval_recovery import repair_delegated_child
     from .adoption import adopt_agent_children
 
+    if child_transfer(marker) is not None:
+        return
     child_path = Path(marker["child_session_path"])
     child_store = stores.get(child_path)
     child_instance_id = marker.get(
@@ -418,6 +421,10 @@ def _recover_agent_children(
     *,
     should_stop: Callable[[], bool] | None = None,
 ) -> set[PolicyRevision]:
+    from ..mesh_status.occurrence import child_transfer
+    from .recovery_lease import repair_child_transfer_prefixes
+
+    repair_child_transfer_prefixes(loop.store)
     policy_bounds: set[PolicyRevision] = set()
     child_markers = loop.store.agent_children()
     if not child_markers:
@@ -425,6 +432,8 @@ def _recover_agent_children(
         return policy_bounds
     surviving: set[str] = set()
     for marker_key, marker in child_markers.items():
+        if child_transfer(marker) is not None:
+            continue
         if should_stop is not None and should_stop():
             return policy_bounds
         child_path = Path(marker["child_session_path"])

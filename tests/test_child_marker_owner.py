@@ -493,3 +493,53 @@ async def test_mesh_child_capacity_survives_new_turns(tmp_path):
         assert len(store.agent_children()) == 32
     finally:
         await asyncio.to_thread(store.close)
+
+
+@pytest.mark.platform
+@pytest.mark.asyncio
+async def test_mesh_child_transfer_repairs_copy_before_receipt(tmp_path):
+    from zeta.agent.recovery_lease import (
+        open_child_store,
+        repair_child_transfer_prefixes,
+    )
+    from zeta.mesh_status.occurrence import TurnBinding
+
+    root = await asyncio.to_thread(ConversationStore, tmp_path / "sessions", session_id="root")
+    origin = "a" * 32
+    source_path = root.session_dir / "agents" / "1"
+    run_path = source_path / "agents" / "2"
+
+    def command(path, identity):
+        return _RegisterAgentChildCommand(
+            tool_call=ToolCall(identity, "agent", {}), child_session_path=str(path),
+            child_instance_id=identity, description="child", background=True,
+            agent_type=None, accepts_follow_ups=False, explicit_finish=False, turns_used=0,
+            wake_origin={"origin_turn_id": origin, "transfer": None},
+        )
+
+    try:
+        await root.begin_wake_occurrence(TurnBinding(origin, "local"))
+        await _commit(root, command(source_path, "root:1"))
+        source = await asyncio.to_thread(open_child_store, root, source_path)
+        assert source is not None
+        try:
+            with source.orphan_recovery_lease() as leased:
+                assert leased
+                await _commit(source, command(run_path, "root:1:2"))
+        finally:
+            await asyncio.to_thread(source.close)
+        # The target copy is durable but the source receipt has not been written.
+        await _commit(root, command(run_path, "root:1:2"))
+        await asyncio.wait_for(asyncio.to_thread(repair_child_transfer_prefixes, root), 10)
+        await asyncio.wait_for(asyncio.to_thread(repair_child_transfer_prefixes, root), 10)
+        source = await asyncio.to_thread(open_child_store, root, source_path)
+        assert source is not None
+        try:
+            assert source.agent_children()["root:1:2"]["wake_origin"] == {
+                "origin_turn_id": origin, "transfer": {"state": "transferred", "to_session_id": "root"},
+            }
+            assert root.agent_children()["root:1:2"]["wake_origin"]["transfer"] is None
+        finally:
+            await asyncio.to_thread(source.close)
+    finally:
+        await asyncio.to_thread(root.close)

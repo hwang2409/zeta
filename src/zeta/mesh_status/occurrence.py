@@ -177,6 +177,30 @@ def owner_session_id(path):
     return ":".join((path.name, *reversed(segments)))
 
 
+def child_transfer(marker):
+    return (marker.get("wake_origin") or {}).get("transfer")
+
+
+def split_child_copies(owners):
+    """Validate the owner graph and identify exact target-copy prefixes."""
+    for identity, copies in owners.items():
+        if len(copies) == 1:
+            w.require(child_transfer(copies[0][1]) is None, "wake_source_unavailable")
+            continue
+        (target, new), (source, old) = sorted(copies, key=lambda item: len(item[0].parts))
+        w.require(source != target and source.is_relative_to(target) and child_transfer(new) is None,
+                  "wake_source_unavailable")
+        w.require(old["wake_origin"]["origin_turn_id"] == new["wake_origin"]["origin_turn_id"]
+                  and old["child_session_path"] == new["child_session_path"]
+                  and old["tool_call"]["id"] == new["tool_call"]["id"], "wake_source_unavailable")
+        receipt = child_transfer(old)
+        if receipt is None:
+            yield identity, source, target
+        else:
+            w.require(receipt == {"state": "transferred", "to_session_id": owner_session_id(target)},
+                      "wake_source_unavailable")
+
+
 def child_pending(store, turn_id):
     pending = False
     for identity, owners in child_owners(store).items():

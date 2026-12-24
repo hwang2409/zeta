@@ -87,8 +87,10 @@ async def _close_child_approval_history(
 async def resume_agent_children(
     loop: AgentLoop, bindings: Mapping[PolicyRevision, CausalToolPolicyOwner],
 ) -> None:
+    from ..mesh_status.occurrence import child_transfer
+
     for marker in loop.store.agent_children().values():
-        if not marker.get("background") or "resume" not in marker:
+        if child_transfer(marker) is not None or not marker.get("background") or "resume" not in marker:
             continue
         path = Path(marker["child_session_path"])
         leases = ExitStack()
@@ -241,7 +243,11 @@ async def _resume_child(
             if "next_retry_at" in state:
                 suspension["next_retry_at"] = state["next_retry_at"]
             await owner.publish_suspension_notice(episode, suspension)
+        from ..mesh_status.occurrence import child_transfer
+
         for descendant in store.agent_children().values():
+            if child_transfer(descendant) is not None:
+                continue
             if nested := stores.get(Path(descendant["child_session_path"])):
                 await _resume_child(child, descendant, nested, stores, retained, bindings)
         await owner.reconcile_questions()
