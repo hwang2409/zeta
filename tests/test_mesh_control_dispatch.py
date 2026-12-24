@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+from contextlib import contextmanager
 from dataclasses import asdict
 from datetime import UTC, datetime
 
@@ -264,7 +265,7 @@ def test_remaining_control_actions_screen_every_free_form_field(action, path):
     "commit", "wrong_target", "duplicate", "expired", "missing", "second_receipt", "two_pending",
     "retained_body", "wrong_digest", "unknown_field", "noncanonical", "wrong_home",
     "interrupted_before_commit", "interrupted_after_commit", "expired_competing", "expired_retry_mismatch",
-    "expired_wrong_identity", "expired_two_pending", "launcher_cas", "resident_handoff", "resident_stop",
+    "expired_wrong_identity", "expired_two_pending", "launcher_cas", "resident_handoff", "resident_stop", "resident_tmux", "resident_worktree",
 ))
 def test_initial_work_terminal_custody_requires_the_unique_exact_payload(tmp_path, monkeypatch, case):
     from dataclasses import replace
@@ -286,7 +287,7 @@ def test_initial_work_terminal_custody_requires_the_unique_exact_payload(tmp_pat
     home = tmp_path / ".zeta"
     trust = make_trust(home, epoch=30)
     policy_updates = {}
-    if case in {"resident_handoff", "resident_stop"}:
+    if case.startswith("resident_"):
         from datetime import UTC, datetime
 
         from tests import test_authority_policy, test_mesh_authority_upgrade
@@ -296,9 +297,14 @@ def test_initial_work_terminal_custody_requires_the_unique_exact_payload(tmp_pat
         monkeypatch.setattr(test_authority_policy, "NOW", trust.clock.now)
         monkeypatch.setattr(test_mesh_authority_upgrade, "NOW", trust.clock.now)
         policy_updates["budgets"] = test_authority_policy.policy_tbs()["budgets"] | {"max_daily_assignments": 4}
-    if case in {"resident_handoff", "resident_stop"}:
+    if case.startswith("resident_"):
         registry = ProjectRegistry(home / "projects")
-        project = registry.create_project("launcher", "launcher fixture", str(tmp_path))
+        root = tmp_path
+        if case == "resident_worktree":
+            from tests.test_worktree_recovery import _init_repo
+
+            root, _ = _init_repo(tmp_path / "repository")
+        project = registry.create_project("launcher", "launcher fixture", str(root))
     else:
         _, registry, project, _ = _projects(tmp_path)
     registry._storage_lease.close()
@@ -317,7 +323,9 @@ def test_initial_work_terminal_custody_requires_the_unique_exact_payload(tmp_pat
         title, body = "test initial work", "check the worktree"
         command = decode_control(wire.canonical({
             "version": 1, "action": "spawn", "operation_id": "test-initial-work", "project_id": project.project_id,
-            "launcher_id": "resident", "profile_id": "general", "model": None, "workspace": {"kind": "project_root"},
+            "launcher_id": "resident", "profile_id": "general", "model": None,
+            "workspace": ({"kind": "worktree", "name": "launch", "base": "main", "branch": "launch"}
+                          if case == "resident_worktree" else {"kind": "project_root"}),
             "notify_on_complete": False, "initial_work": None if case == "resident_stop" else {"kind": "change_request", "title": title, "body": body},
         }))
         address = f"receiver/{project.project_id}/mesh-node"
@@ -328,8 +336,12 @@ def test_initial_work_terminal_custody_requires_the_unique_exact_payload(tmp_pat
         signed = trust.envelope("work.request", payload, operation="relay:" + MID, target=asdict(target),
                                 one_shot=False, certificate_id=trust.session_certificate)
         inbox = ProjectInbox(registry, sessions_root=home / "sessions")
-        if case in {"resident_handoff", "resident_stop"}:
-            _assert_resident_handoff(trust, manager, command, target, inbox, row, signed)
+        if case.startswith("resident_"):
+            from contextlib import ExitStack
+
+            with ExitStack() as stack:
+                tmux = stack.enter_context(_private_tmux()) if case == "resident_tmux" else None
+                _assert_resident_handoff(trust, manager, command, target, inbox, row, signed, tmux=tmux)
             return
         # test-contract: seam use the real signed effect owner without enabling launcher relay ingress.
         effect = _RelayControlEffect(_CONTROL_ADAPTER, {"id": MID}, command, target, payload, False)
@@ -493,7 +505,7 @@ def test_initial_work_terminal_custody_requires_the_unique_exact_payload(tmp_pat
                                                    slug="receiver", node_session=target.session_id)
             reservation.advance(1, State.SESSION_READY)
             start = reservation.advance(2, State.STARTING, max_active=config.max_active_launches)
-            adoption = {"session_id": session, "project_id": project.project_id, "surface": "tui",
+            adoption = {"session_id": session, "project_id": project.project_id, "surface": "headless",
                         "generation": start.generation, "epoch": "a" * 32}
             with pytest.raises(AuthorityRefusal, match="^effect_conflict$"):
                 reservation.prove_adoption(**adoption)
@@ -502,7 +514,7 @@ def test_initial_work_terminal_custody_requires_the_unique_exact_payload(tmp_pat
             assert birth is not None
             reservation.commit(StartTicket(identity.operation_digest, start.generation),
                                TmuxProcessProof(pid, birth, "a" * 32, start.generation, "@1"))
-            for changed in ({"epoch": "b" * 32}, {"surface": "headless"}, {"generation": start.generation + 1}):
+            for changed in ({"epoch": "b" * 32}, {"surface": "tui"}, {"generation": start.generation + 1}):
                 with pytest.raises(AuthorityRefusal, match="^effect_conflict$"):
                     reservation.prove_adoption(**(adoption | changed))
             reservation.prove_adoption(**adoption)
@@ -625,7 +637,29 @@ def test_initial_work_terminal_custody_requires_the_unique_exact_payload(tmp_pat
         registry._storage_lease.close()
 
 
-def _assert_resident_handoff(trust, manager, command, node, inbox, relay_row, signed):
+@contextmanager
+def _private_tmux():
+    from pathlib import Path
+    from shutil import which
+    from subprocess import run
+    from tempfile import TemporaryDirectory
+
+    from tests.support.owned import hang_guard
+
+    executable = which("tmux")
+    if executable is None:
+        pytest.skip("tmux is not installed")
+    with TemporaryDirectory(prefix="zeta-test-tmux-", dir="/tmp") as directory:
+        socket = Path(directory).resolve() / "server"
+        cli = (executable, "-S", str(socket), "-f", "/dev/null")
+        run((*cli, "new-session", "-d", "-s", "dev", "/bin/sleep", "60"), timeout=hang_guard(15), check=True)
+        try:
+            yield executable, socket
+        finally:
+            run((*cli, "kill-server"), timeout=hang_guard(15), check=False)
+
+
+def _assert_resident_handoff(trust, manager, command, node, inbox, relay_row, signed, *, tmux):
     import asyncio
     import json
     import signal
@@ -639,7 +673,11 @@ def _assert_resident_handoff(trust, manager, command, node, inbox, relay_row, si
     from tests.test_orchestrator_launcher import PROJECT as CONFIG_PROJECT
     from zeta.authority import AdmissionFacts
     from zeta.core.session_tree_budget import SessionTreeBudget
-    from zeta.orchestrator_launcher.adapter import ProcessProof, live_birth
+    from zeta.orchestrator_launcher.adapter import (
+        ProcessProof,
+        TmuxProcessProof,
+        live_birth,
+    )
     from zeta.orchestrator_launcher.headless import start_resident
     from zeta.orchestrator_launcher.launch import dispatch
     from zeta.orchestrator_launcher.reservation import SpawnReservation
@@ -658,8 +696,13 @@ def _assert_resident_handoff(trust, manager, command, node, inbox, relay_row, si
           .replace(b'/usr/bin/zeta', str(Path(sys.executable).with_name("zeta")).encode())
           .replace(b'kind = "tmux"', b'kind = "headless"'))
     config_file = trust.home / "mesh" / "node-launchers.toml"
-    config_file.write_bytes(b"\n".join(row for row in cfg.splitlines()
-                                       if not row.startswith((b"executable", b"tmux_"))))
+    if tmux is None:
+        cfg = b"\n".join(row for row in cfg.splitlines() if not row.startswith((b"executable", b"tmux_")))
+    else:
+        cfg = (cfg.replace(b'kind = "headless"', b'kind = "tmux"')
+               .replace(b'/usr/bin/tmux', str(tmux[0]).encode())
+               .replace(b'/var/tmp/slice5.sock', str(tmux[1]).encode()))
+    config_file.write_bytes(cfg)
     config_file.chmod(0o600)
     from zeta.orchestrator_launcher.launch import _config
 
@@ -676,7 +719,7 @@ def _assert_resident_handoff(trust, manager, command, node, inbox, relay_row, si
     reservation = SpawnReservation(trust.home, config.device_id, command.request.identity.operation_digest)
     launched = reservation.snapshot()
     session, address = launched["session_id"], launched["relay_address"]
-    proof = ProcessProof(**launched["process"])
+    proof = (ProcessProof if tmux is None else TmuxProcessProof)(**launched["process"])
     expected = State.READY
     try:
         deadline = monotonic() + 10

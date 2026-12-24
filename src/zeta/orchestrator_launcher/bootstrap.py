@@ -163,6 +163,21 @@ def inherited_handoff(locator: str):
 
 
 @contextmanager
+def pane_handoff(locator: str):
+    """Locate the private pane rendezvous; adoption still needs the committed lease."""
+    fields = locator.split(":", 4)
+    wire.require(len(fields) == 5, "invalid_delivery")
+    parent, device, digest, generation, path = fields
+    wire.pattern(parent, r"[1-9][0-9]{0,8}")
+    wire.pattern(generation, r"[1-9][0-9]{0,18}")
+    wire.device(device)
+    wire.pattern(digest, r"[0-9a-f]{64}")
+    wire.require(int(generation) < 2**63 and Path(path).is_absolute(), "invalid_delivery")
+    with connect_rendezvous(Path(path)) as connection:
+        yield ReservedHandoff(connection, device, digest, int(generation), int(parent))
+
+
+@contextmanager
 def adopt(connection: socket.socket, *, sessions: Path, session_id: str, surface: OwnerSurface,
           generation: int, expected_parent: int, prove: Callable[[str], None]):
     """Adopt one OS-transferred file description, then run the normal session opener."""

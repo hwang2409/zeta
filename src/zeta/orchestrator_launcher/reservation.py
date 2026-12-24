@@ -7,6 +7,11 @@ from contextlib import contextmanager
 from dataclasses import asdict, replace
 
 from ..authority import store, wire
+from ..core.child_spawn_operation import (
+    RepositoryIdentity,
+    WorktreeReservation,
+    WorktreeTarget,
+)
 from ..core.session_execution import (
     OwnerSurface,
     SessionExecutionLease,
@@ -101,9 +106,18 @@ def _publication(row, lifecycle, operation_digest):
         wire.digest(initial["witness_digest"])
 
 
+def _workspace(value):
+    wire.exact(value, "repository worktree")
+    return WorktreeTarget(RepositoryIdentity.from_mapping(value["repository"]),
+                          WorktreeReservation.from_mapping(value["worktree"]))
+
+
 def _checked(row, operation_digest):
-    wire.exact(row, "request_digest join project_id launcher_id profile_id adapter config_digest node_session_id "
-                    "session_operation_digest session_id relay_address lifecycle process initial_work")
+    keys = ("request_digest join project_id launcher_id profile_id adapter config_digest node_session_id "
+            "session_operation_digest session_id relay_address lifecycle process initial_work")
+    wire.exact(row, keys + (" worktree" if "worktree" in row else ""))
+    if "worktree" in row:
+        _workspace(row["worktree"])
     _hex(row["request_digest"])
     join = ReceiptJoin(**wire.exact(row["join"], "receipt_id operation_key_digest payload_digest effect_digest "
                                                 "carrier_id body_digest"))
@@ -173,6 +187,19 @@ class SpawnReservation:
             wire.require(row is not None, "effect_missing")
             _checked(row, self.operation_digest)
             return row
+
+    def reserve_workspace(self, target: WorktreeTarget):
+        """Persist the resolved base before git can create a checkout."""
+        with storage.locked(self.home, self.device, create=True) as (publish, active, _):
+            row = active["records"].get(self.operation_digest)
+            wire.require(row is not None, "effect_missing")
+            life = _checked(row, self.operation_digest)
+            if "worktree" in row:
+                return _workspace(row["worktree"])
+            wire.require(life.state == State.RESERVED, "operation_busy")
+            row["worktree"] = {"repository": target.repository.to_dict(), "worktree": target.worktree.to_dict()}
+            self._save(publish, active, row)
+            return target
 
     def _transition(self, revision, transition, *, process=None, max_active=None, expected_home_fd=None, control=None):
         with storage.locked(self.home, self.device, create=True, expected_home_fd=expected_home_fd) as (
@@ -300,7 +327,7 @@ class SpawnReservation:
         if life.state == State.STOPPING:
             return self.observe_stop()
         proof = _process(row, life)
-        if life.state != State.READY or proof is None or row["adapter"] != "headless":
+        if life.state != State.READY or proof is None:
             raise TransitionRefused(Refusal.OPERATION_BUSY)
         result = request_stop(stop_path(self.home, self.operation_digest, proof.execution_epoch), proof, receipt_id)
         if result == "not_quiescent":
@@ -339,8 +366,7 @@ class SpawnReservation:
             life = _checked(row, self.operation_digest)
             wire.require(life.state == State.STARTING and row["session_id"] == session_id
                          and row["project_id"] == project_id
-                         and ("headless" if surface == "headless" else "tmux") == row["adapter"]
-                         and surface in {"headless", "tui"}, "effect_conflict")
+                         and surface == "headless", "effect_conflict")
             proof = _process(row, life)
             birth = live_birth(os.getpid())
             wire.require(proof is not None and birth is not None and (
@@ -368,7 +394,7 @@ class SpawnReservation:
             if life.state == State.READY and life.publication == Publication.NONE:
                 return
             proof = _process(row, life)
-            wire.require(row["adapter"] == "headless" and life.state == State.PROCESS_READY
+            wire.require(life.state == State.PROCESS_READY
                          and proof is not None and (proof.pid, proof.birth_token, proof.generation,
                                                      proof.execution_epoch) == (
                              os.getpid(), live_birth(os.getpid()), generation, lease.epoch,

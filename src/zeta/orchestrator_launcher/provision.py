@@ -8,7 +8,6 @@ from ..authority import AuthorityTarget, wire
 from ..runtime.offload import await_joined_offload
 from . import budget
 from .custody import ControlOwner, validate_dispatch
-from .policy import Headless
 from .state import State
 
 
@@ -20,7 +19,7 @@ async def provision_resident(reservation, config, request, authority, manager, p
     """
     row = await await_joined_offload(reservation.snapshot)
     selection = config.select(request)
-    wire.require(config.device_id == reservation.device and isinstance(selection.adapter, Headless)
+    wire.require(config.device_id == reservation.device
                  and config.digest == row["config_digest"]
                  and request.identity.operation_digest == reservation.operation_digest
                  and request.identity.request_digest == row["request_digest"]
