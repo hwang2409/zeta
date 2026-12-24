@@ -937,7 +937,7 @@ class AuthorityPolicy:
             if row["state"] == "pending":
                 w.require(now < w.timestamp(row["attempt_deadline"]), "claim_expired")
             accepted_at = row["accepted_at"] or w.ts(now)
-            with owner.prepare_control(store, row, accepted_at=accepted_at) as publish:
+            with owner.prepare_control(store, row, accepted_at=accepted_at, now=now) as publish:
                 if row["state"] == "pending":
                     _terminalize(state, row, now, reservation)
                     store.commit(state, accepted_at)

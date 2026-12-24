@@ -140,7 +140,7 @@ class ControlOwner:
         return raw
 
     @contextmanager
-    def prepare(self, authority, target, request, *, accepted_at):
+    def prepare(self, authority, target, request, *, accepted_at, now):
         """Stage in memory; the returned publisher is the post-commit ack barrier."""
         store.require_lock()
         body = request.canonical.decode("utf-8")
@@ -148,26 +148,34 @@ class ControlOwner:
         expected = {**authority, "accepted_at": accepted_at,
                     "effect": {"kind": "control", "id": body_digest(request.canonical)}}
         join = receipt_join(expected, expected["effect"]["id"])
+        deadline = wire.timestamp(accepted_at) + KEEP
         with self.locked(create=True) as (directory, rows):
             existing = rows.get(join.receipt_id)
             if existing is not None:
                 wire.require(self._matches(existing, expected), "effect_conflict")
-                # A previous publish may have been interrupted after rename.
-                yield lambda: os.fsync(directory)
-                return
-            wire.require(not any(row["join"]["carrier_id"] == join.carrier_id for row in rows.values()),
-                         "effect_conflict")
-            wire.require(sum(row["custody"] == "dispatch_pending" for row in rows.values()) < MAX_PENDING,
-                         "authority_capacity")
-            rows[join.receipt_id] = {
-                "join": asdict(join), "target": target, "action": request.action,
-                "capability": request.capability, "accepted_at": accepted_at,
-                "custody": "dispatch_pending", "state": "delivery_pending",
-                "dispatch": {"key": DISPATCH_KEY, "version": 1, "action": request.action,
-                             "capability": request.capability, "canonical_request": body,
-                             "created_at": accepted_at,
-                             "expires_at": wire.ts(wire.timestamp(accepted_at) + KEEP)},
-            }
+                if existing["custody"] == "dispatch_pending" and now >= deadline:
+                    del existing["dispatch"]
+                    existing.update(custody="expired", state="state_unavailable")
+                else:
+                    # An earlier publish may have been interrupted after rename.
+                    yield lambda: os.fsync(directory)
+                    return
+            else:
+                wire.require(not any(row["join"]["carrier_id"] == join.carrier_id for row in rows.values()),
+                             "effect_conflict")
+                entry = rows[join.receipt_id] = {
+                    "join": asdict(join), "target": target, "action": request.action,
+                    "capability": request.capability, "accepted_at": accepted_at,
+                    "custody": "expired", "state": "state_unavailable",
+                }
+                if now < deadline:
+                    wire.require(sum(row["custody"] == "dispatch_pending" for row in rows.values()) < MAX_PENDING,
+                                 "authority_capacity")
+                    entry.update(custody="dispatch_pending", state="delivery_pending", dispatch={
+                        "key": DISPATCH_KEY, "version": 1, "action": request.action,
+                        "capability": request.capability, "canonical_request": body,
+                        "created_at": accepted_at, "expires_at": wire.ts(deadline),
+                    })
             _validate_row(rows[join.receipt_id])
             raw = self._encoded(rows)
             yield lambda: atomic_publish_file(directory, FILE, raw)

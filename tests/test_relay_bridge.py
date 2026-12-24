@@ -891,8 +891,9 @@ async def test_control_ack_has_exact_durable_custody(tmp_path, monkeypatch, oper
     h = _Harness(home, registry, project.project_id)
     manager = await asyncio.to_thread(SessionManager, home)
     trust.policy = AuthorityPolicy(home, sessions=manager, clock=trust.clock)
-    # test-contract: seam hold the signed fixture's authority and projection clocks fixed
-    monkeypatch.setattr(AuthorityPolicy, "_now", lambda _: NOW)
+    current = NOW
+    # test-contract: seam share one clock across authority, recovery, and projection
+    monkeypatch.setattr(AuthorityPolicy, "_now", lambda _: current)
     target = AuthorityTarget("runner", h.project)
     creation = trust.envelope("session.create", PAYLOAD, operation="control-target", target=asdict(target),
                               one_shot=False, certificate_id=trust.session_certificate)
@@ -1015,6 +1016,24 @@ async def test_control_ack_has_exact_durable_custody(tmp_path, monkeypatch, oper
                 await recover(home, loop)
                 assert path.read_bytes() == damaged_bytes
                 path.write_bytes(complete)
+
+                # If the effect never made it to disk, exact redelivery may
+                # repair the receipt join but must not resurrect expired bytes.
+                missing = wire.decode(complete)
+                [second_receipt] = set(missing["rows"]) - {row["receipt_id"]}
+                del missing["rows"][second_receipt]
+                path.write_bytes(wire.canonical(missing))
+                current = NOW + timedelta(days=7)
+                await asyncio.to_thread(receive, h.bridge._inbox, second, wire.canonical(second_envelope).decode(),
+                                        address=h.address, device="runner", project=h.project, session=session,
+                                        expired=True)
+                expired_entry = wire.decode(path.read_bytes())["rows"][second_receipt]
+                assert expired_entry["custody"] == "expired"
+                assert expired_entry["state"] == "state_unavailable"
+                assert "dispatch" not in expired_entry
+                snapshot = path.read_bytes()
+                await recover(home, loop)
+                assert path.read_bytes() == snapshot
 
                 altered = trust.stored()
                 [receipt] = [item for item in altered["receipts"] if item["receipt_id"] == row["receipt_id"]]
