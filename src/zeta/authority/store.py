@@ -16,7 +16,13 @@ from pathlib import Path
 
 from .._unix_permissions import Absent, private_dir
 from ..core.session_files import atomic_publish_file
-from ..storage_format import RELAY_EFFECT_EPOCH, StorageFeature, feature_enabled, verify
+from ..storage_format import (
+    RELAY_EFFECT_EPOCH,
+    STATUS_FACTS_EPOCH,
+    StorageFeature,
+    feature_enabled,
+    verify,
+)
 from . import wire as w
 
 _MAX_BYTES = 64 << 20
@@ -252,7 +258,7 @@ class Transaction:
                 w.require(len(presence) <= 1 and (not witnessed or presence != {False}))
                 witnessed = presence == {True}
             join_errors = set() if witnessed and not migrating else None
-            validate(state, witnessed=witnessed, relay_join_errors=join_errors, status_facts=feature_enabled(self.epoch, StorageFeature.MESH_STATUS))
+            validate(state, witnessed=witnessed, relay_join_errors=join_errors, status_facts=self.epoch >= STATUS_FACTS_EPOCH)
             if migrating and self.epoch < RELAY_EFFECT_EPOCH:
                 w.require(all(relay_id(row) is None for row in state["replay"]))
             if feature_enabled(self.epoch, StorageFeature.MESH_STATUS_RECEIVERS):
@@ -275,7 +281,7 @@ class Transaction:
             self._head = head
 
     def _publish(self, state, *, witnessed):
-        validate(state, witnessed=witnessed, status_facts=feature_enabled(self.epoch, StorageFeature.MESH_STATUS))
+        validate(state, witnessed=witnessed, status_facts=self.epoch >= STATUS_FACTS_EPOCH)
         raw = w.canonical(state)
         w.require(len(raw) <= _MAX_BYTES, "authority_capacity")
         with self._mesh(True) as dfd:

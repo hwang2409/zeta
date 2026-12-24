@@ -33,8 +33,8 @@ GRANT = {"capability": "status.publish", "projects": [PROJECT], "machines": ["re
 
 def facts():
     return {"session_id": "a" * 32, "project_id": PROJECT, "relay_address": SENDER, "wake_facts": {
-        "tap_operation_ids": [], "terminal": None, "retry_pending": False, "recovery_pending": False,
-        "budget": {"used": None, "limit": None, "exhausted": False}, "blockers": [],
+        "tap_operation_ids": [], "tap_expiries": [], "terminal": None, "retry_pending": False, "recovery_pending": False,
+        "budget": {"used": None, "limit": None, "exhausted": False, "metric": None, "scope": None}, "blockers": [],
     }, "observed": {
         "runtime": {"state": "idle", "resident": True, "launcher": "serve", "health": "unknown"},
         "budgets": {"tokens": None, "assignments": None, "in_flight": 0},
@@ -74,18 +74,30 @@ def status_certificate(trust, **updates):
     return trust.certificate(**(fields | updates))
 
 
+@pytest.fixture(autouse=True)
+def observation_clock(monkeypatch):
+    from zeta.mesh_status import bootstrap
+
+    class Clock:
+        @staticmethod
+        def now(_timezone):
+            return NOW
+
+    monkeypatch.setattr(bootstrap, "datetime", Clock)
+
+
 @pytest.fixture
 def pair(tmp_path):
-    trust = make_trust(tmp_path / "test-home", epoch=26)
+    trust = make_trust(tmp_path / "test-home", epoch=27)
     trust.bootstrap(grants=[GRANT])
     certificate = trust.install(status_certificate(trust))
     directory = trust.home / "test-session"
     directory.mkdir(mode=0o700)
     fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
     try:
-        producer = MeshStatus(trust.home, 26, fd, device_id="receiver", certificate_id=certificate,
+        producer = MeshStatus(trust.home, 27, fd, device_id="receiver", certificate_id=certificate,
                               signer=MemorySigner(trust.subject), clock=trust.clock)
-        receiver = MeshStatusReceiver(trust.home, 26, clock=trust.clock)
+        receiver = MeshStatusReceiver(trust.home, 27, clock=trust.clock)
         yield trust, producer, receiver, directory
     finally:
         os.close(fd)
@@ -160,7 +172,7 @@ def test_status_requires_standing_grant_and_device_certificate(pair, policy_upda
     if certificate_updates:
         certificate = trust.install(status_certificate(trust, **certificate_updates))
         tbs["signer"]["certificate_id"] = certificate
-        producer = MeshStatus(trust.home, 26, producer.directory_fd, device_id="receiver", certificate_id=certificate,
+        producer = MeshStatus(trust.home, 27, producer.directory_fd, device_id="receiver", certificate_id=certificate,
                               signer=MemorySigner(trust.subject), clock=trust.clock)
     local_file = directory / store.LOCAL
     receiver_file = trust.home / "mesh" / store.RECEIVERS
@@ -268,7 +280,7 @@ def crash(event, body):
         os._exit(42)  # Durable replay state exists, but import never returns to its caller.
 
 subscribe(home, crash)
-MeshStatusReceiver(home, 26, clock=lambda: now).import_relay(
+MeshStatusReceiver(home, 27, clock=lambda: now).import_relay(
     authenticated_ingress(sender, "a" * 32, message_id(raw), now), raw)
 """
     crashed = subprocess.run([sys.executable, "-c", code, str(trust.home), w.ts(NOW), SENDER],
@@ -276,7 +288,7 @@ MeshStatusReceiver(home, 26, clock=lambda: now).import_relay(
     assert crashed.returncode == 42
     receiver_file = trust.home / "mesh" / store.RECEIVERS
     before = receiver_file.stat().st_ino, receiver_file.read_bytes()
-    restarted = MeshStatusReceiver(trust.home, 26, clock=trust.clock)
+    restarted = MeshStatusReceiver(trust.home, 27, clock=trust.clock)
     assert restarted.list_verified() == []
     seen = []
     close = subscribe(trust.home, lambda event, body: seen.append(event))
@@ -314,7 +326,7 @@ def test_import_serializes_with_authority_write(pair, monkeypatch):
             writer_contended.set()
         return real_flock(fd, operation)
 
-    receiver = MeshStatusReceiver(trust.home, 26, clock=import_clock)
+    receiver = MeshStatusReceiver(trust.home, 27, clock=import_clock)
     seen = []
     close = subscribe(trust.home, lambda event, body: seen.append((event, body)))
     monkeypatch.setattr(fcntl, "flock", observe_writer_flock)
@@ -331,7 +343,9 @@ def test_import_serializes_with_authority_write(pair, monkeypatch):
             assert imported.result(timeout=hang_guard()) == "verified"
             assert written.result(timeout=hang_guard()).state_revision == revision + 1
         assert receiver.list_verified() == []
-        assert seen == [("mesh_status_verified", signed["tbs"]), ("mesh_status_invalidated", {
+        assert seen[0][0] == "mesh_status_verified"
+        assert seen[0][1]["orchestrator_id"] == signed["tbs"]["orchestrator_id"]
+        assert seen[1:] == [("mesh_status_invalidated", {
             "heads": [{"device_id": "receiver", "orchestrator_id": signed["tbs"]["orchestrator_id"]}],
             "reason": "authority_changed", "authority_state_revision": revision + 1,
         })]
@@ -401,16 +415,16 @@ def test_epoch_and_persistent_fence(tmp_path):
     assert not (home / "mesh" / store.FENCE).exists()
     with pytest.raises(AuthorityRefusal, match="feature_disabled"):
         MeshStatusReceiver(home, 25).list_verified()
-    advance(home, expected_epoch=25, target_epoch=26)
+    advance(home, expected_epoch=25, target_epoch=27)
     fence = home / "mesh" / store.FENCE
     initial = fence.stat().st_ino
-    assert MeshStatusReceiver(home, 26).list_verified() == []
+    assert MeshStatusReceiver(home, 27).list_verified() == []
     assert fence.stat().st_ino == initial
     with pytest.raises(StorageFormatError):
         verify(home, capability=25)
     fence.chmod(0o644)
     with pytest.raises(AuthorityRefusal, match="invalid_status_fence"):
-        MeshStatusReceiver(home, 26).list_verified()
+        MeshStatusReceiver(home, 27).list_verified()
     assert fence.stat().st_ino == initial
 
 
@@ -439,7 +453,7 @@ def test_real_tui_render_labels_parent_and_invalidation():
     assert render_event(StreamEvent(StreamEventType.MESH_STATUS_INVALIDATED, data={
         "heads": [{"device_id": "receiver", "orchestrator_id": tbs["orchestrator_id"]}],
         "reason": "authority_changed", "authority_state_revision": 4,
-    })).plain == "mesh status removed: 1 · authority_changed"
+    })).plain == "mesh status: 1 · security invalidated"
 
 
 @pytest.mark.asyncio
@@ -472,14 +486,25 @@ async def test_real_serve_socket_negotiates_status_and_removes_invalidated_view(
         await _request(other_reader, other_writer, 1, "hello", {"protocol_version": "1.2", "role": "observer",
                                                                "features": ["serve_observers"]})
         source = facts()
-        source["wake_facts"]["budget"] = {"used": 12, "limit": 12, "exhausted": True}
+        source["wake_facts"]["budget"] = {
+            "used": 12, "limit": 12, "exhausted": True, "metric": "tokens", "scope": "lifetime",
+        }
         signed = await asyncio.to_thread(producer.publish, DECLARED, 0, facts=source)
         assert await asyncio.to_thread(deliver, receiver, signed, trust.clock.now) == "verified"
         event = await _event(reader, "mesh_status_verified")
-        assert event["data"] == signed["tbs"]
-        assert (await _request(reader, writer, 4, "mesh_status_verified_list", {}))[-1]["result"] == {
-            "statuses": [signed["tbs"]],
-        }
+        from zeta.protocol.types import StreamEvent, StreamEventType
+        from zeta.tui.render import render_event
+
+        row = render_event(StreamEvent(StreamEventType.MESH_STATUS_VERIFIED, data=event["data"]))
+        assert row.plain == "mesh status: receiver · active · revision 1 · budget exhausted"
+        assert "observed" not in event["data"] and "declared" not in event["data"]
+        metadata = (await _request(reader, writer, 4, "mesh_status_verified_list", {}))[-1]["result"]
+        [descriptor] = metadata["identities"]
+        expected = descriptor.pop("identity_revision")
+        params = {"identity": descriptor, "expected_identity_revision": expected}
+        current = (await _request(reader, writer, 14, "mesh_status_verified_get", params))[-1]["result"]
+        assert [row["reason"] for row in current["current_episodes"]] == ["budget_exhausted"]
+        assert current["shell"]["presentation_state"] == "active"
         old_status_frames = await _request(other_reader, other_writer, 2, "status", {})
         assert "mesh_status" not in old_status_frames[-1]["result"]
         assert all(frame.get("params", {}).get("event") != "mesh_status_verified" for frame in old_status_frames)
@@ -487,8 +512,21 @@ async def test_real_serve_socket_negotiates_status_and_removes_invalidated_view(
         await asyncio.to_thread(lambda: trust.policy.activate_policy(policy, trust.policy.inspect().state_revision))
         event = await _event(reader, "mesh_status_invalidated")
         assert event["data"]["reason"] == "authority_changed"
-        assert (await _request(reader, writer, 5, "mesh_status_verified_get", {"device_id": "receiver"}))[-1]["result"] == {
-            "status": None,
+        stale = (await _request(reader, writer, 5, "mesh_status_verified_get", params))[-1]["error"]["data"]
+        assert stale["code"] == "stale_identity_revision"
+        params["expected_identity_revision"] = stale["current_identity_revision"]
+        invalidated = (await _request(reader, writer, 6, "mesh_status_verified_get", params))[-1]["result"]
+        assert invalidated["head"] is None
+        assert invalidated["shell"]["presentation_state"] == "security_invalidated"
+        assert [row["reason"] for row in invalidated["current_episodes"]] == ["security_event"]
+        day = w.ts(trust.clock.now)[:10]
+        history = (await _request(reader, writer, 7, "mesh_status_history_list", {"since_day": day}))[-1]["result"]
+        assert [row["utc_day"] for row in history["days"]] == [day]
+        body = (await _request(reader, writer, 8, "mesh_status_history_day_get", {"utc_day": day}))[-1]["result"]
+        [entry] = body["identities"]
+        assert {(cell["reason"], cell["source_outcome"]) for cell in entry["cells"]} == {
+            ("budget_exhausted", "episode_opened"), ("budget_exhausted", "episode_closed"),
+            ("security_event", "security_invalidated"),
         }
     finally:
         if other_writer is not None:
@@ -509,7 +547,7 @@ async def test_loopback_relay_commits_before_ack_and_never_writes_inbox(tmp_path
     from zeta.project_registry import ProjectRegistry
 
     home = tmp_path / ".zeta"
-    trust = await asyncio.to_thread(make_trust, home, epoch=26)
+    trust = await asyncio.to_thread(make_trust, home, epoch=27)
     _, registry, _, project = await asyncio.to_thread(_projects, tmp_path)
     # Release the registry's writer lease for offline, public-only setup.
     await asyncio.to_thread(registry._storage_lease.close)
@@ -527,13 +565,13 @@ async def test_loopback_relay_commits_before_ack_and_never_writes_inbox(tmp_path
     h.wire.time = int((NOW - _NOW).total_seconds())
     await h.bridge.aclose()
     h.bridge = h.make_bridge(home, session=opened.metadata.session_id)
-    receiver = MeshStatusReceiver(home, 26, clock=trust.clock)
+    receiver = MeshStatusReceiver(home, 27, clock=trust.clock)
     monkeypatch.setattr(transport, "MeshStatusReceiver", lambda *_: receiver)
     try:
         await asyncio.to_thread(manager.set_relay_assignment_senders, opened.metadata, (h.address,))
         await _enroll(h, home)
         await asyncio.wait_for(h.join(), hang_guard(10))
-        producer = MeshStatus(home, 26, opened.store.directory_fd, device_id="receiver", certificate_id=certificate,
+        producer = MeshStatus(home, 27, opened.store.directory_fd, device_id="receiver", certificate_id=certificate,
                               signer=MemorySigner(trust.subject), clock=trust.clock)
         observed = facts() | {"project_id": project.project_id, "relay_address": h.address,
                               "session_id": opened.metadata.session_id}
@@ -669,25 +707,6 @@ def test_wake_occurrence_commit_and_verified_continuity(pair):
     assert reopened["blocked_at"] == w.ts(trust.clock.now)
 
 
-def test_daily_history_admission_uses_headers_not_current_shell_count():
-    from zeta.authority.policy import StatusRejected
-    from zeta.mesh_status.transport import admit_history_identity
-
-    identities = [{"mesh_id": w.sha(b"mesh"), "device_id": "device", "orchestrator_id": f"{i:032x}"}
-                  for i in range(257)]
-    day, next_day = "2026-01-01", "2026-01-02"
-    assert admit_history_identity([], day, []) == [{"utc_day": day, "identities": []}]
-    staged = admit_history_identity([], day, identities[:255], identities[255])
-    assert staged == [{"utc_day": day, "identities": [row | {"cells": []} for row in identities[:256]]}]
-    before = w.canonical(staged)
-    with pytest.raises(StatusRejected, match="^history_identity_capacity$"):
-        admit_history_identity(staged, day, identities[1:256], identities[256])
-    assert w.canonical(staged) == before
-    assert admit_history_identity(staged, day, identities[1:256], identities[0]) == staged
-    rollover = admit_history_identity(staged, next_day, identities[1:256], identities[256])
-    assert rollover == staged + [{"utc_day": next_day, "identities": [row | {"cells": []} for row in identities[1:]]}]
-
-
 @pytest.mark.platform
 def test_same_identity_certificate_rotation_reuses_shell_and_revocation_frees_it(pair):
     trust, producer, receiver, _ = pair
@@ -698,7 +717,7 @@ def test_same_identity_certificate_rotation_reuses_shell_and_revocation_frees_it
     producer.certificate_id = trust.install(status_certificate(trust, not_after=w.ts(NOW + timedelta(minutes=30))))
     assert receiver.list_verified() == []
     assert w.decode(path.read_bytes())["shells"][0]["presentation_state"] == "security_invalidated"
-    trust.clock.now += timedelta(seconds=1)
+    trust.clock.now += schema.SKEW + timedelta(seconds=1)
     rotated = producer.refresh("heartbeat", facts=facts())
     assert deliver(receiver, rotated, trust.clock.now) == "verified"
     [shell] = w.decode(path.read_bytes())["shells"]
@@ -733,9 +752,10 @@ def test_receiver_maximum_shell_and_head_store_fits_bound():
         state["heads"].append(identity | {"certificate_id": digest, "subject_key_id": digest, "policy_id": "p" * 128,
                                           "policy_revision": w.MAX_INTEGER, "revision": w.MAX_INTEGER, "digest": digest,
                                           "expires_at": stamp, "state": "invalidated", "invalidated_reason": "authority_changed",
+                                          "generation": {"state_revision": 1, "digest": digest}, "tap_deadlines": {},
                                           "invalidated_authority_revision": w.MAX_INTEGER})
     encoded = w.canonical(state)
-    assert len(encoded) <= store.MAX_RECEIVERS == 2_097_152
+    assert len(encoded) <= store.MAX_RECEIVERS == 67_108_864
     assert decode_receivers(encoded) == state
 
 
@@ -755,7 +775,7 @@ def test_receiver_preserves_occurrence_continuity_without_projection(pair, confl
         assert deliver(receiver, first) == "verified"
     finally:
         close()
-    restarted = MeshStatusReceiver(trust.home, 26, clock=trust.clock)
+    restarted = MeshStatusReceiver(trust.home, 27, clock=trust.clock)
     assert restarted.list_verified() == []
     path = trust.home / "mesh" / store.RECEIVERS
     retained = path.read_bytes()

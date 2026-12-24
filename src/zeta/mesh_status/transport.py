@@ -2,7 +2,6 @@
 
 from enum import StrEnum
 
-from ..authority import wire as w
 from ..authority.policy import StatusRejected
 from ..core.session import read_session_metadata_locked
 from . import schema, store
@@ -44,30 +43,3 @@ def consume_status(inbox, join, session, project, message) -> StatusImportDispos
     except Exception:  # noqa: BLE001 - uncertain local failures must never ack
         return result.TRANSIENT_RETRY
     return result.COMMIT
-
-
-def admit_history_identity(history_days, utc_day, shells, candidate=None):
-    """Stage today's header in a validated, tentative epoch-27 receiver value.
-
-    Call under the status fence before any shell mutation (including removal).
-    No separate counter or list: the history identity headers are admission.
-    The caller publishes this value only with the accepted receiver replace.
-    """
-    identity_fields = ("mesh_id", "device_id", "orchestrator_id")
-
-    def key(row):
-        return tuple(row[field] for field in identity_fields)
-
-    def header(row):
-        return {field: row[field] for field in identity_fields} | {"cells": []}
-
-    w.day(utc_day)
-    existing = next((day for day in history_days if day["utc_day"] == utc_day), None)
-    identities = list(existing["identities"]) if existing is not None else [header(shell) for shell in shells]
-    if candidate is not None and not any(key(row) == key(candidate) for row in identities):
-        if len(identities) >= 256:
-            raise StatusRejected("history_identity_capacity")
-        identities.append(header(candidate))
-    identities.sort(key=key)
-    staged = {"utc_day": utc_day, "identities": identities}
-    return sorted([day for day in history_days if day is not existing] + [staged], key=lambda day: day["utc_day"])

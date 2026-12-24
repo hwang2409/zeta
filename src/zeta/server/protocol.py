@@ -34,6 +34,11 @@ class ErrorDescriptor(Enum):
         None,
         "params have the wrong shape, value, or negotiated capability",
     )
+    MESH_STATUS_UNAVAILABLE = (-32005, "receiver_unavailable", "mesh status read unavailable")
+    MESH_STATUS_IDENTITY_UNAVAILABLE = (-32005, "identity_unavailable", "mesh status identity unavailable")
+    MESH_STATUS_STALE_IDENTITY = (-32005, "stale_identity_revision", "mesh status identity revision changed")
+    MESH_STATUS_HISTORY_UNAVAILABLE = (-32005, "history_unavailable", "mesh status history unavailable")
+    MESH_STATUS_DAY_UNAVAILABLE = (-32005, "day_unavailable", "mesh status history day unavailable")
     MESH_AUTHORITY_REFUSED = (-32005, "mesh_authority_refused", "mesh authority refused")
     DELIVERY_TOOL_POLICY_INVALID = (
         -32602, None, "invalid delivery_tool_policy",
@@ -296,6 +301,13 @@ class ErrorDescriptor(Enum):
             data.update(fields)
             data["code"] = self.data_code
         return data
+
+
+_MESH_STATUS_READ_ERRORS = {value.data_code: value for value in (
+    ErrorDescriptor.MESH_STATUS_UNAVAILABLE, ErrorDescriptor.MESH_STATUS_IDENTITY_UNAVAILABLE,
+    ErrorDescriptor.MESH_STATUS_STALE_IDENTITY, ErrorDescriptor.MESH_STATUS_HISTORY_UNAVAILABLE,
+    ErrorDescriptor.MESH_STATUS_DAY_UNAVAILABLE,
+)}
 
 
 class SlashResultKindDescriptor(StrEnum):
@@ -984,6 +996,11 @@ class ProtocolError(Exception):
         self.message = message
         self.data = descriptor.data(data)
         self.request_id = _safe_request_id(request_id)
+
+
+def mesh_status_read_error(result: dict) -> ProtocolError:
+    descriptor = _MESH_STATUS_READ_ERRORS[result["code"]]
+    return ProtocolError(descriptor, "mesh status read unavailable", {k: v for k, v in result.items() if k != "code"})
 
 
 def closed_error(descriptor: ErrorDescriptor) -> ProtocolError:

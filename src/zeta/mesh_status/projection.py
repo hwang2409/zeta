@@ -29,9 +29,20 @@ def local_label(view):
     return f"{prefix}: revision {status['revision']} · {status['observed']['runtime']['state']} · {view['delivery']}"
 
 
+def verified_hint(unit, dispositions):
+    shell, head = unit["shell"], unit["head"]
+    return {"mesh_id": shell["mesh_id"], "device_id": shell["device_id"], "orchestrator_id": shell["orchestrator_id"],
+            "revision": head["revision"], "identity_revision": unit["identity_revision"],
+            "presentation_state": shell["presentation_state"], "dispositions": dispositions}
+
+
 def event_label(event, data):
     if event == "mesh_status_invalidated":
-        return f"mesh status removed: {len(data['heads'])} · {data['reason']}"
+        reason = data["reason"]
+        state = "security invalidated" if reason == "authority_changed" else "offline" if reason in ("expired", "rotated") else "superseded"
+        return f"mesh status: {len(data['heads'])} · {state}"
     if event == "mesh_status_verified":
-        return f"mesh status verified: {data['device_id']} · revision {data['revision']}"
+        prefix = f"mesh status: {data['device_id']} · {data['presentation_state']} · revision {data['revision']}"
+        opened = [row["reason"].replace("_", " ") for row in data["dispositions"] if row["phase"] == "open"]
+        return f"{prefix} · {', '.join(sorted(set(opened)))}" if opened else prefix
     return local_label({"scope": data.get("scope", "local"), "status": data["status"], "delivery": data["delivery"]})

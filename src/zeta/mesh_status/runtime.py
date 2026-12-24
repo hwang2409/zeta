@@ -175,7 +175,9 @@ class StatusOwner:
             state, health, address, terminal, budget_owner, last_result, recovery = source
             budgets = budget_owner.status_snapshot(now) if budget_owner else None
             budget = (budgets.total or budgets.utc_day) if budgets else None
-            exhausted = bool(budgets and any(view.exhausted for view in (budgets.total, budgets.utc_day) if view))
+            exhausted = next((view for view in (budgets.total, budgets.utc_day) if view and view.exhausted), None) if budgets else None
+            wake_budget = exhausted or budget
+            metric = exhausted.exhausted[0] if exhausted else "tokens"
             store = self.loop.store
             from .occurrence import child_pending
 
@@ -196,9 +198,11 @@ class StatusOwner:
                     "attention": attention, "children": children, "last_result": last_result,
                 }, "wake_facts": {"terminal": terminal, "retry_pending": retry,
                                   "recovery_pending": recovery, "blockers": [], "budget": {
-                                      "used": budget.used.tokens if budget else None,
-                                      "limit": budget.limits.tokens if budget else None,
-                                      "exhausted": exhausted,
+                                      "used": getattr(wake_budget.used, metric) if wake_budget else None,
+                                      "limit": getattr(wake_budget.limits, metric) if wake_budget else None,
+                                      "exhausted": exhausted is not None,
+                                      "metric": metric if wake_budget else None,
+                                      "scope": getattr(wake_budget, "window_id", "lifetime") if wake_budget else None,
                                   }}}
 
     async def _reconcile(self):

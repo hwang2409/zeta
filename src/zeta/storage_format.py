@@ -27,7 +27,8 @@ from .locking import format_lock, open_created, shape_lock
 from .mesh_status.bootstrap import _initialize_fresh_mesh_status, _publish_format_file
 from .session_incarnation import migrate_incarnations
 
-WRITER_EPOCH: Final = 26
+WRITER_EPOCH: Final = 27
+STATUS_FACTS_EPOCH: Final = 26
 RELAY_EFFECT_EPOCH: Final = 25
 P06_FEATURE_EPOCH: Final = 6
 CHILD_QUESTION_STATES: Final = frozenset({"pending", "answered", "withdrawn"})
@@ -103,8 +104,8 @@ FEATURE_EPOCHS: Final[dict[StorageFeature, int]] = {
     StorageFeature.IDEMPOTENT_CHILD_RUN_SPAWN: 21,
     StorageFeature.MESH_AUTHORITY: 22,
     StorageFeature.RELAY_INBOX_EFFECT: 25,
-    StorageFeature.MESH_STATUS: 26,
-    StorageFeature.MESH_STATUS_RECEIVERS: 26,
+    StorageFeature.MESH_STATUS: 27,
+    StorageFeature.MESH_STATUS_RECEIVERS: 27,
     StorageFeature.VERIFIED_ATTENTION_REPLY: 23,
     StorageFeature.DELIVERY_TOOL_POLICY_CHILD: 16,  # child resume lower bound and non-replayable approvals
     StorageFeature.CHILD_QUESTION_HOLD: 13,
@@ -213,7 +214,9 @@ ACCEPTED_KEY_SETS: Final[dict[str, frozenset[str]]] = {
     "wake_retry_message_metadata": frozenset({"zeta.step_delivery"}),
     "zeta.mesh_status.v1": frozenset({"tbs", "signature"}),
     "zeta.mesh_status_receivers.v1": frozenset({"version", "state", "rebuild_started_at",
-                                               "authority_digest", "heads", "shells"}),
+                                               "authority_digest", "heads", "shells", "authority_generation",
+                                               "authority_changed_at", "current_episodes", "tombstones",
+                                               "history_observed_since", "history_days"}),
     "acp_config": frozenset({"agents"}),
     "acp_agent_config": frozenset({"command", "args", "enabled"}),
     # Retired: stored google entries stay readable; no writer.

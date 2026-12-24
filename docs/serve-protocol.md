@@ -633,6 +633,8 @@ ordinary request on the same connection runs (see "ordering and lifecycle rules"
 | `mesh_status_recover` | `1.1` | `mesh_status_v1` | `controller_write` | no |
 | `mesh_status_verified_list` | `1.1` | `mesh_status_v1` | `read` | no |
 | `mesh_status_verified_get` | `1.1` | `mesh_status_v1` | `read` | no |
+| `mesh_status_history_list` | `1.1` | `mesh_status_v1` | `read` | no |
+| `mesh_status_history_day_get` | `1.1` | `mesh_status_v1` | `read` | no |
 <!-- /generated:methods -->
 
 ## common JSON-RPC shapes
@@ -4638,6 +4640,11 @@ Error descriptors are:
 | `invalid_request` | `-32600` | none | invalid JSON-RPC request or duplicate handshake |
 | `method_not_found` | `-32601` | none | method or negotiated feature is not supported |
 | `invalid_params` | `-32602` | none | params have the wrong shape, value, or negotiated capability |
+| `mesh_status_unavailable` | `-32005` | `receiver_unavailable` | mesh status read unavailable |
+| `mesh_status_identity_unavailable` | `-32005` | `identity_unavailable` | mesh status identity unavailable |
+| `mesh_status_stale_identity` | `-32005` | `stale_identity_revision` | mesh status identity revision changed |
+| `mesh_status_history_unavailable` | `-32005` | `history_unavailable` | mesh status history unavailable |
+| `mesh_status_day_unavailable` | `-32005` | `day_unavailable` | mesh status history day unavailable |
 | `mesh_authority_refused` | `-32005` | `mesh_authority_refused` | mesh authority refused |
 | `delivery_tool_policy_invalid` | `-32602` | none | invalid delivery_tool_policy |
 | `new_session_operation_conflict` | `-32005` | `new_session_operation_conflict` | session operation request differs |
