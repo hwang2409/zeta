@@ -290,3 +290,45 @@ def test_control_replay_preserves_exact_result_and_refuses_changed_receipt_or_re
             replay.exact_result(changed)
     with pytest.raises(ValueError, match="invalid control result"):
         ControlResult("stop", 7, 1, "ready")
+
+
+@pytest.mark.platform
+def test_durable_spawn_start_fences_retries_and_caps(tmp_path):
+    from zeta.authority import AuthorityRefusal
+    from zeta.orchestrator_launcher.adapter import StartTicket, TmuxProcessProof
+    from zeta.orchestrator_launcher.reservation import SpawnReservation
+    from zeta.storage_format import advance
+
+    advance(tmp_path, expected_epoch=0, target_epoch=30)
+    config = parse_node_config(CONFIG, device_id="dev")
+    join = ReceiptJoin("sha256:" + "a" * 64, "a" * 64, "sha256:" + "b" * 64,
+                       "c" * 64, "d" * 32, "e" * 64)
+    spawn = decode_request(canonical(SPAWN))
+    target = {"slug": "dev", "node_session": "f" * 32}
+    owner = SpawnReservation.reserve(tmp_path, config, spawn, join, **target)
+    expected = OperationIdentity.from_wire(spawn.operation_id, {})
+    assert owner.snapshot()["session_id"] == expected.session_id
+    assert owner.snapshot()["relay_address"] == f"dev/{PROJECT}/{expected.session_id}"
+    with pytest.raises(TransitionRefused, match="^operation_conflict$"):
+        changed = decode_request(canonical(SPAWN | {"notify_on_complete": True}))
+        SpawnReservation.reserve(tmp_path, config, changed, join, **target)
+    owner.advance(1, State.SESSION_READY)
+    start = owner.advance(2, State.STARTING, max_active=config.max_active_launches)
+    with pytest.raises(TransitionRefused, match="^revision_conflict$"):
+        owner.advance(2, State.STARTING, max_active=config.max_active_launches)
+    second = decode_request(canonical(SPAWN | {"operation_id": "second"}))
+    other_join = replace(join, receipt_id="sha256:" + "1" * 64, operation_key_digest="1" * 64,
+                         carrier_id="2" * 32)
+    other = SpawnReservation.reserve(tmp_path, config, second, other_join, **target)
+    other.advance(1, State.SESSION_READY)
+    with pytest.raises(AuthorityRefusal, match="^launcher_unavailable$"):
+        other.advance(2, State.STARTING, max_active=config.max_active_launches)
+    assert other.snapshot()["lifecycle"]["state"] == "session_ready"
+    proof = TmuxProcessProof(123, "42:23", "a" * 32, start.generation, "@1")
+    ticket = StartTicket(spawn.identity.operation_digest, start.generation)
+    owner.commit(ticket, proof)
+    reopened = SpawnReservation.reserve(tmp_path, config, spawn, join, **target)
+    with pytest.raises(AuthorityRefusal, match="^effect_conflict$"):
+        reopened.commit(ticket, proof)
+    assert reopened.snapshot()["process"]["execution_epoch"] == proof.execution_epoch
+    assert reopened.advance(start.revision + 1, State.PROCESS_READY).was_ready
