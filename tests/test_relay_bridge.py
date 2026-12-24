@@ -715,7 +715,7 @@ async def test_unverifiable_carrier_is_durable_information(harness):
 
 @pytest.mark.platform
 @pytest.mark.asyncio
-@pytest.mark.parametrize("cut", ["pending", "accepted", "before_ack", "target", "payload", "effect", "unreadable", "ambiguous", "receipt"])
+@pytest.mark.parametrize("cut", ["pending", "accepted", "before_ack", "target", "payload", "effect", "unreadable", "ambiguous", "receipt", "operator_originated"])
 async def test_signed_relay_recovers_exact_effect(tmp_path, monkeypatch, caplog, cut):
     from dataclasses import asdict, replace
 
@@ -764,8 +764,10 @@ async def test_signed_relay_recovers_exact_effect(tmp_path, monkeypatch, caplog,
                                   "from_session_id": session, "to_session_id": session, "kind": "change_request",
                                   "title": "relay work", "body": "throwaway message", "in_reply_to": None})
         target = replace(target, session_id=session)
+        source = {"authority": "operator_originated", "source": {"class": "imessage", "event_id": "event"}}
         envelope = trust.envelope("work.request", payload, operation="relay:" + mid, target=asdict(target),
-                                  one_shot=False, certificate_id=trust.session_certificate)
+                                  one_shot=False, certificate_id=trust.session_certificate,
+                                  **(source if cut == "operator_originated" else {}))
         carrier = json.dumps(envelope, indent=1)
         with pytest.raises(AuthorityRefusal, match="reserved_operation"):
             await asyncio.to_thread(trust.policy.admit, envelope, payload, target, AdmissionFacts())
@@ -805,7 +807,7 @@ async def test_signed_relay_recovers_exact_effect(tmp_path, monkeypatch, caplog,
                                        message_id=mid, authority_envelope=carrier)
             assert sent["authority_carried"] is True
             assert (await h.wire.next("send"))["authority_envelope"] == carrier
-            if cut in {"target", "payload"}:
+            if cut in {"target", "payload", "operator_originated"}:
                 await h.wire.next("ack")
                 [information] = (await asyncio.to_thread(h.inbox.list, h.project))["new"]
                 assert information["authority"] == "information"

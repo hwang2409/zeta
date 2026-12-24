@@ -875,10 +875,12 @@ class AuthorityPolicy:
         w.require((mid is not None) == relay, "reserved_operation")
         if relay:
             w.require(effect.record["id"] == mid and not execution_recheck, "target_mismatch")
+            # A relay carrier does not prove active operator delivery, even
+            # when the envelope itself was signed by a trusted front door.
+            w.require((env["principal"], env["authority"]) == ("front_door", "agent_delegated"), "invalid_delivery")
         w.require(capability is None or capability == cap, "capability_mismatch")
         if control:
             effect.require_binding(capability=cap, target=target, payload=payload)
-            w.require((env["principal"], env["authority"]) == ("front_door", "agent_delegated"), "invalid_delivery")
         elif effect is not None:
             w.require((cap, effect.kind) in {("work.request", "inbox"), ("attention.reply", "attention")},
                       "capability_mismatch")

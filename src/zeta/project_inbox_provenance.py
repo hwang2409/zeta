@@ -49,7 +49,9 @@ def inbox_payload(record: dict[str, Any]) -> bytes:
 
 def matches_receipt(record: dict[str, Any], receipt: InboxReceipt) -> bool:
     if receipt.effect_digest is not None:
-        return record.get("origin") == "relay" and relay_effect_digest(record) == receipt.effect_digest
+        return (record.get("origin") == "relay"
+                and (receipt.principal, receipt.authority) == ("front_door", "agent_delegated")
+                and relay_effect_digest(record) == receipt.effect_digest)
     return record.get("origin") != "relay" and w.sha(inbox_payload(record)) == receipt.payload_digest
 
 
