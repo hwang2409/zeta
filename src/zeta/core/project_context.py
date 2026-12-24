@@ -132,6 +132,7 @@ class ProjectDiscovery:
     project: Project | None = None
     registry_busy: bool = False
     git_unavailable: bool = False  # distinct from a successful discovery outside a repository
+    timed_out: bool = False  # Git ran past the discovery budget; geometry is unknown, not wrong
 
 
 def _run_discovery_git(
@@ -180,13 +181,14 @@ def discover_project(
     *,
     user_home: str | Path | None = None,
     filesystem_root: str | Path | None = None,
+    timeout: float = _GIT_TIMEOUT,
 ) -> ProjectDiscovery:
-    """Discover repository geometry once, with one overall two-second limit."""
+    """Discover repository geometry once, within one overall time budget (two seconds by default)."""
 
     directory = Path(cwd or Path.cwd()).expanduser().resolve()
     home = Path(user_home or Path.home()).expanduser().resolve()
     root = Path(filesystem_root or directory.anchor).expanduser().resolve()
-    deadline = _monotonic() + _GIT_TIMEOUT
+    deadline = _monotonic() + timeout
     geometry, geometry_error = _run_discovery_git(
         directory,
         [
@@ -210,13 +212,14 @@ def discover_project(
         return ProjectDiscovery(
             directory, directory, None, None, home, root, eligible,
             git_unavailable=geometry_error != "non-repository",
+            timed_out=geometry_error == "timeout",
         )
     repo_root, git_dir, common_dir = (
         Path(line).expanduser().resolve() for line in lines
     )
     primary = repo_root
     if git_dir != common_dir:
-        worktrees, _ = _run_discovery_git(
+        worktrees, worktrees_error = _run_discovery_git(
             directory, ["worktree", "list", "--porcelain"], deadline=deadline
         )
         first = (
@@ -238,7 +241,7 @@ def discover_project(
             )
             return ProjectDiscovery(
                 directory, repo_root, common_dir, None, home, root, False,
-                git_unavailable=True,
+                git_unavailable=True, timed_out=worktrees_error == "timeout",
             )
         primary = Path(first.removeprefix("worktree ")).expanduser().resolve()
         # A separate Git directory can be reported instead of its checkout.
