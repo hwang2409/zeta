@@ -961,11 +961,17 @@ class SessionManager(PromptCompositionMixin, SessionPreferenceMixin):
         self._copy_metadata(metadata, current)
 
     def set_relay_address(self, metadata: SessionMetadata, address: str | None) -> None:
+        from ..relay.allocation import allocate
+
         def update(item: SessionMetadata) -> SessionMetadata:
             item.relay_address = address
             return item
 
-        current = self._mutate(metadata.session_id, update, execution_lease=metadata._execution_lease)
+        allocation = (allocate(self, metadata.session_id, address)
+                      if feature_enabled(self.observed_storage_epoch, StorageFeature.ORCHESTRATOR_LAUNCHER)
+                      else nullcontext())
+        with allocation:
+            current = self._mutate(metadata.session_id, update, execution_lease=metadata._execution_lease)
         self._copy_metadata(metadata, current)
 
     def set_relay_assignment_senders(self, metadata: SessionMetadata, senders: Sequence[str]) -> str | None:

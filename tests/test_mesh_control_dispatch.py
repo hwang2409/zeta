@@ -97,3 +97,34 @@ def test_launcher_storage_epoch_and_unsafe_lock(tmp_path):
         pytest.fail("launcher opened an unsafe lock")
     with pytest.raises(StorageFormatError), open_writer(tmp_path, capability=29):
         pytest.fail("old writer opened launcher home")
+
+
+def test_manual_relay_address_has_one_durable_session_owner(tmp_path):
+    from contextlib import ExitStack
+
+    from tests.test_project_inbox import _projects
+    from zeta.core.session import SessionManager, read_session_metadata
+    from zeta.core.session_files import SessionError
+
+    home = tmp_path / ".zeta"
+    advance(home, expected_epoch=0, target_epoch=30)
+    with ExitStack() as stack:
+        _, registry, project, _ = _projects(tmp_path)
+        stack.callback(registry._storage_lease.close)
+        manager = SessionManager(home)
+        stack.callback(manager._storage_lease.close)
+        sessions = []
+        for _ in range(2):
+            opened = manager.create(provider="codex", model="offline", cwd=tmp_path,
+                                    project_id=project.project_id, auto_project=False)
+            stack.callback(opened.store.close)
+            sessions.append(opened.metadata)
+        left, right = sessions
+        address = f"runner/{project.project_id}/shared"
+        manager.set_relay_address(left, address)
+        with pytest.raises(SessionError, match="^relay_address_conflict$"):
+            manager.set_relay_address(right, address)
+        assert read_session_metadata(manager.sessions_dir, right.session_id).relay_address is None
+        manager.set_relay_address(left, None)
+        manager.set_relay_address(right, address)
+        assert read_session_metadata(manager.sessions_dir, right.session_id).relay_address == address

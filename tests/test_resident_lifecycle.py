@@ -62,7 +62,14 @@ from zeta.resident import (
     ResidentStartupError,
 )
 from zeta.runtime._async_close import CloseOutcome
-from zeta.storage_format import WRITER_EPOCH, open_writer
+from zeta.storage_format import (
+    FEATURE_EPOCHS,
+    WRITER_EPOCH,
+    StorageFeature,
+    open_writer,
+)
+
+_PRE_RESIDENT_EPOCH = FEATURE_EPOCHS[StorageFeature.SESSION_TREE_BUDGET_RESIDENT_V1] - 1
 
 _FAKE_RELAY_EPOCH = datetime(2026, 1, 1, tzinfo=UTC)
 
@@ -365,7 +372,7 @@ async def test_validation_exit_codes_session_project_relay_policy_epoch(tmp_path
         reg._storage_lease.close()
         mgr = SessionManager(home_cwd, owner_surface="headless")
         bad_opened = mgr.create(provider="claude", model="claude-sonnet-4-6", cwd=outside, project_id=pid_cwd)
-        mgr.set_relay_address(bad_opened.metadata, f"node-a/{pid_cwd}/resident")
+        mgr.set_relay_address(bad_opened.metadata, f"node-a/{pid_cwd}/outside")
         mgr.set_relay_assignment_senders(bad_opened.metadata, ("ctrl/p_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/lead",))
         bad_sid = bad_opened.metadata.session_id
         bad_opened.store.close()
@@ -406,14 +413,14 @@ async def test_validation_exit_codes_session_project_relay_policy_epoch(tmp_path
 
     # 69: home writer epoch below the resident development epoch (with explicit advance command)
     home6, _, sid6, pid6, _ = await _create_resident_fixture_async(
-        tmp_path / "case6", with_v3_budget=False, epoch=WRITER_EPOCH - 1
+        tmp_path / "case6", with_v3_budget=False, epoch=_PRE_RESIDENT_EPOCH
     )
     with pytest.raises(ResidentStartupError) as exc:
         await ResidentSession.open(home6, sid6, pid6)
     assert exc.value.exit_code == EXIT_STORAGE_EPOCH
-    assert f"zeta storage-format advance --expected-epoch {WRITER_EPOCH - 1} --target-epoch {WRITER_EPOCH}" in str(exc.value)
+    assert f"zeta storage-format advance --expected-epoch {_PRE_RESIDENT_EPOCH} --target-epoch {WRITER_EPOCH}" in str(exc.value)
     # Home manifest was not mutated.
-    assert json.loads((home6 / "storage-format.json").read_text(encoding="utf-8"))["writer_epoch"] == WRITER_EPOCH - 1
+    assert json.loads((home6 / "storage-format.json").read_text(encoding="utf-8"))["writer_epoch"] == _PRE_RESIDENT_EPOCH
 
 
 @pytest.mark.platform
@@ -1334,9 +1341,9 @@ def test_subprocess_epoch_gate_and_advance_instruction(tmp_path: Path) -> None:
     setup_code = (
         "import json, sys; from pathlib import Path; "
         "from tests.test_resident_lifecycle import _create_resident_fixture; "
-        "from zeta.storage_format import WRITER_EPOCH; "
+        "from tests.test_resident_lifecycle import _PRE_RESIDENT_EPOCH; "
         "home, _, sid, pid, _ = _create_resident_fixture("
-        "Path(sys.argv[1]), with_v3_budget=False, epoch=WRITER_EPOCH - 1); "
+        "Path(sys.argv[1]), with_v3_budget=False, epoch=_PRE_RESIDENT_EPOCH); "
         "print(json.dumps([str(home), sid, pid]))"
     )
     setup_env = {**os.environ, "ZETA_HOME": str(tmp_path / "home"), "ZETA_TEST_LIVE_HOME": "1"}
@@ -1369,7 +1376,7 @@ def test_subprocess_epoch_gate_and_advance_instruction(tmp_path: Path) -> None:
     assert res.returncode == EXIT_STORAGE_EPOCH
     assert res.stdout == ""
     assert (
-        f"zeta storage-format advance --expected-epoch {WRITER_EPOCH - 1} "
+        f"zeta storage-format advance --expected-epoch {_PRE_RESIDENT_EPOCH} "
         f"--target-epoch {WRITER_EPOCH}"
     ) in res.stderr
 
@@ -1380,7 +1387,7 @@ def test_subprocess_epoch_gate_and_advance_instruction(tmp_path: Path) -> None:
             "storage-format",
             "advance",
             "--expected-epoch",
-            str(WRITER_EPOCH - 1),
+            str(_PRE_RESIDENT_EPOCH),
             "--target-epoch",
             str(WRITER_EPOCH),
         ],
