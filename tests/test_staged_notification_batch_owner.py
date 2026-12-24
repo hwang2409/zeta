@@ -360,3 +360,31 @@ async def test_unadmitted_notification_does_not_become_a_retry(tmp_path):
         assert store.delivery_fold.wake_notifications.get(notice.id, {}).get("origin_turn_id") == fresh
     finally:
         await asyncio.to_thread(store.close)
+
+
+@pytest.mark.platform
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reason", ["completed", "user_stop", "error", "disconnect"])
+async def test_restart_completes_exact_turn_end_prefix(tmp_path, reason):
+    from zeta.mesh_status.occurrence import STATES, TurnBinding
+
+    open_store = partial(ConversationStore, tmp_path, session_id="staged")
+    turn_id = "a" * 32
+    store = await asyncio.to_thread(open_store)
+    try:
+        await store.begin_wake_occurrence(TurnBinding(turn_id, "web", True))
+        await store.append_turn_end_async(turn_id, reason)
+    finally:
+        await asyncio.to_thread(store.close)
+
+    store = await asyncio.to_thread(open_store)
+    try:
+        await store.recover_wake_occurrences()
+        await store.recover_wake_occurrences()
+        assert store.wake_terminal() == {
+            "op": "terminal", "turn_id": turn_id, "state": STATES[reason],
+            "request_source": "web", "notify_on_complete": True,
+        }
+        assert store.last_turn_end().data == {"turn_id": turn_id, "reason": reason}
+    finally:
+        await asyncio.to_thread(store.close)

@@ -339,7 +339,7 @@ class TurnHistoryMixin:
 
     def wake_terminal(self: ConversationStore):
         fold = self._delivery_fold
-        if fold.wake_terminal is not fold.wake_result:
+        if fold.has_split_wake_terminal():
             raise ValueError("wake_source_unavailable")
         return fold.wake_result
 

@@ -281,15 +281,32 @@ class _WakeNotificationStateCommand(_StoreMutationCommand):
 @dataclass(frozen=True, slots=True, kw_only=True)
 class _RecoverWakeOccurrencesCommand(_StoreMutationCommand):
     def apply(self, store: Any) -> None:
-        from ....mesh_status.occurrence import settlement
+        from ....authority import wire as w
+        from ....mesh_status.occurrence import STATES, settlement
 
         with _occurrence_fence(store), store._append_lock():
             fold = store._delivery_fold
             rows = []
-            terminal = fold.wake_terminal
-            if terminal is not fold.wake_result:
-                # Do not invent a missing inbox receipt or stop reason.
-                raise ValueError("wake_source_unavailable")
+            if fold.has_split_wake_terminal():
+                binding, terminal, end = fold.wake_binding, fold.wake_terminal, fold.last_turn_end
+                tip = store.entry(store._resident_rows.rows[-1])
+                w.require(binding is not None, "wake_source_unavailable")
+                turn_id = binding["turn_id"]
+                if end is not None and end.data["turn_id"] == turn_id:
+                    w.require(tip.id == end.id and (terminal is None or terminal["turn_id"] != turn_id),
+                              "wake_source_unavailable")
+                    rows.append(("wake_occurrence", {"op": "terminal", "turn_id": turn_id,
+                                                     "state": STATES[end.data["reason"]]}))
+                else:
+                    # The closed failed state cannot distinguish error/disconnect.
+                    # Current writers always leave the exact turn_end first.
+                    reasons = {"completed": "completed", "cancelled": "user_stop"}
+                    w.require(terminal is not None and terminal["turn_id"] == turn_id
+                              and terminal["state"] in reasons
+                              and tip.type == "wake_occurrence" and tip.data == {
+                                  "op": "terminal", "turn_id": turn_id, "state": terminal["state"],
+                              }, "wake_source_unavailable")
+                    rows.append(("turn_end", {"turn_id": turn_id, "reason": reasons[terminal["state"]]}))
             for key, owner in fold.wake_notifications.items():
                 state, turn_id = owner["retry_state"], owner["origin_turn_id"]
                 if state in {"completed", "failed", "cancelled"}:
@@ -360,7 +377,7 @@ class _AppendTurnEndCommand(_StoreMutationCommand):
                 rows.extend(_wake_notification_rows(store, cancelled, "cancelled", {"waiting", "reserved", "runnable"}))
                 rows.extend(("wake_occurrence", settlement(terminal["turn_id"], "notification", key, "cancelled"))
                             for key in cancelled)
-                store._append_many_unlocked([("wake_occurrence", terminal), *rows, *self.rows()])
+                store._append_many_unlocked([*rows, *self.rows(), ("wake_occurrence", terminal)])
             return
         if not self.inbox_message_ids:
             store._append_row("turn_end", self.data)

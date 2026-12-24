@@ -234,7 +234,7 @@ class DeliveryFold:
         if entry_type == "client_delivery" and "outcome" in entry.data:
             self._apply_client_delivery_policy(entry.data)
         elif entry_type == "wake_occurrence":
-            self.apply_wake_occurrence(entry.data)
+            self.apply_wake_occurrence(entry)
         elif entry_type == "turn_end":
             self._apply_turn_end(entry)
         elif entry_type == "warning" and entry.data.get("kind") == "turn_inbox_delivery":
@@ -330,7 +330,8 @@ class DeliveryFold:
         finally:
             self._validated_message = None
 
-    def apply_wake_occurrence(self, row):
+    def apply_wake_occurrence(self, entry):
+        row = entry.data
         if row["op"] == "begin":
             if self.wake_binding is not None and self.wake_binding["turn_id"] == row["turn_id"] and self.wake_binding != row:
                 raise ConversationIntegrityError("occurrence_conflict")
@@ -344,6 +345,13 @@ class DeliveryFold:
             if binding is None or binding["turn_id"] != row["turn_id"]:
                 raise ConversationIntegrityError("missing wake occurrence binding")
             self.wake_terminal = row | {key: binding[key] for key in ("request_source", "notify_on_complete")}
+            end = self.last_turn_end
+            if end is not None and end.data["turn_id"] == row["turn_id"]:
+                from ...mesh_status.occurrence import STATES
+
+                if end.id != entry.parent_id or STATES[end.data["reason"]] != row["state"]:
+                    raise ConversationIntegrityError("occurrence_conflict")
+                self.wake_result = self.wake_terminal
         elif row["kind"] == "notification":
             owner = self.wake_notifications.get(row["id"])
             if (owner is None or owner["origin_turn_id"] != row["turn_id"]
@@ -355,6 +363,14 @@ class DeliveryFold:
                 self.active_ordinary_updates.pop(key, None)
                 self.staged_notification_batches = self.staged_notification_batches.acknowledged(key)
             del self.wake_notifications[key]
+
+    def has_split_wake_terminal(self) -> bool:
+        end = self.last_turn_end
+        return self.wake_terminal is not self.wake_result or (
+            end is not None and self.wake_binding is not None
+            and end.data["turn_id"] == self.wake_binding["turn_id"]
+            and self.wake_result is None
+        )
 
     def _apply_turn_end(self, entry: ConversationEntry) -> None:
         self.last_turn_end = entry
