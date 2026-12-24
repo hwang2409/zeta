@@ -191,7 +191,7 @@ def test_remaining_control_actions_screen_every_free_form_field(action, path):
 @pytest.mark.parametrize("case", (
     "commit", "wrong_target", "duplicate", "expired", "missing", "second_receipt", "two_pending",
     "retained_body", "wrong_digest", "unknown_field", "noncanonical", "wrong_home",
-    "interrupted_before_commit", "interrupted_after_commit",
+    "interrupted_before_commit", "interrupted_after_commit", "expired_competing", "expired_retry_mismatch",
 ))
 def test_initial_work_terminal_custody_requires_the_unique_exact_payload(tmp_path, monkeypatch, case):
     from dataclasses import replace
@@ -301,22 +301,48 @@ def test_initial_work_terminal_custody_requires_the_unique_exact_payload(tmp_pat
                     custody.ControlOwner(transaction).commit_initial_work(receipt_id, now=trust.clock.now, **options)
             assert path.read_bytes() == reserved
             return
+        if case.startswith("expired"):
+            deadline = trust.clock.now + timedelta(days=7)
+            with (trust.policy._transaction() as transaction, pytest.raises(AuthorityRefusal, match="^expired$")):
+                custody.ControlOwner(transaction).commit_initial_work(decision.receipt_id, now=deadline, **options)
+            expired = wire.decode(path.read_bytes())
+            entry = expired["rows"][decision.receipt_id]
+            assert entry["custody"] == "expired"
+            assert "dispatch" not in entry and "published_committed" not in entry
+            assert entry["terminal"] == {"spawn_operation_digest": identity.operation_digest,
+                                         "spawn_request_digest": identity.request_digest,
+                                         "expires_at": wire.ts(deadline), "session_id": session}
+            facts = AdmissionFacts(source_project=project.project_id, budget=node_budget)
+            if case == "expired":
+                snapshot = path.read_bytes()
+                replay = trust.policy.admit(signed, payload, target, facts, effect=effect)
+                assert replay.receipt_id == decision.receipt_id and replay.result == "permit"
+                assert path.read_bytes() == snapshot
+            elif case == "expired_retry_mismatch":
+                entry["terminal"]["session_id"] = SESSION
+                path.write_bytes(wire.canonical(expired))
+                snapshot = path.read_bytes()
+                with pytest.raises(AuthorityRefusal, match="^effect_conflict$"):
+                    trust.policy.admit(signed, payload, target, facts, effect=effect)
+                assert path.read_bytes() == snapshot
+            else:
+                second = admit_second()
+                snapshot = path.read_bytes()
+                with (trust.policy._transaction() as transaction,
+                      pytest.raises(AuthorityRefusal, match="^effect_ambiguous$")):
+                    custody.ControlOwner(transaction).commit_initial_work(second, now=trust.clock.now, **options)
+                with pytest.raises(AuthorityRefusal, match="^effect_ambiguous$"):
+                    trust.policy.admit(signed, payload, target, facts, effect=effect)
+                assert path.read_bytes() == snapshot
+            return
         with trust.policy._transaction() as transaction:
             owner = custody.ControlOwner(transaction)
-            if case in {"wrong_target", "duplicate", "expired", "missing"}:
+            if case in {"wrong_target", "duplicate", "missing"}:
                 reason = {"wrong_target": "effect_digest_mismatch", "duplicate": "effect_ambiguous",
-                          "expired": "expired", "missing": "effect_missing"}[case]
-                now = trust.clock.now + timedelta(days=7 if case == "expired" else 0)
+                          "missing": "effect_missing"}[case]
                 with pytest.raises(AuthorityRefusal, match=f"^{reason}$"):
-                    owner.commit_initial_work(decision.receipt_id, now=now, **options)
-                if case == "expired":
-                    expired_entry = wire.decode(path.read_bytes())["rows"][decision.receipt_id]
-                    assert expired_entry["custody"] == "expired"
-                    assert "dispatch" not in expired_entry and "published_committed" not in expired_entry
-                    with pytest.raises(AuthorityRefusal, match="^expired$"):
-                        owner.commit_initial_work(decision.receipt_id, now=now, **options)
-                else:
-                    assert path.read_bytes() == before
+                    owner.commit_initial_work(decision.receipt_id, now=trust.clock.now, **options)
+                assert path.read_bytes() == before
                 return
         if case in {"interrupted_before_commit", "interrupted_after_commit"}:
             original = custody.atomic_publish_file

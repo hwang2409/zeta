@@ -5,7 +5,7 @@ from __future__ import annotations
 from ..authority import AuthorityPolicy, AuthorityRefusal, wire
 from ..core.session_files import SessionError, atomic_publish_file
 from ..runtime.offload import await_joined_offload
-from .custody import FILE, ControlOwner
+from .custody import FILE, ControlOwner, expire_pending
 from .dispatch_request import ChildRequest, decode_control
 
 
@@ -26,8 +26,7 @@ def _pending(home, session):
                     if entry["custody"] != "dispatch_pending":
                         continue
                     if now >= wire.timestamp(entry["dispatch"]["expires_at"]):
-                        del entry["dispatch"]
-                        entry.update(custody="expired", state="state_unavailable")
+                        expire_pending(entry)
                         changed = True
                     elif entry["target"]["session_id"] == session:
                         selected.append(entry)

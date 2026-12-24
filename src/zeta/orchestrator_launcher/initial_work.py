@@ -36,19 +36,36 @@ def _terminal_digest(row):
     }))
 
 
+def terminal_identity(request: Spawn, expires_at: str):
+    return {
+        "spawn_operation_digest": request.identity.operation_digest,
+        "spawn_request_digest": request.identity.request_digest,
+        "expires_at": expires_at,
+        "session_id": OperationIdentity.from_wire(request.operation_id, {}).session_id,
+    }
+
+
+def validate_terminal(value):
+    terminal = wire.exact(value, TERMINAL_FIELDS)
+    _hex(terminal["spawn_operation_digest"])
+    _hex(terminal["spawn_request_digest"])
+    _hex(terminal["session_id"], 32)
+    wire.timestamp(terminal["expires_at"])
+    return terminal
+
+
 def validate_committed(row):
     """Check the immutable terminal projection; this alone grants no trust."""
-    terminal = wire.exact(row["terminal"], TERMINAL_FIELDS)
+    terminal = validate_terminal(row["terminal"])
     witness = wire.exact(row["published_committed"], WITNESS_FIELDS)
     wire.require(row["action"] == "spawn" and row["custody"] == "handed_off"
                  and row["capability"] == "work.request" and row["state"] == "completed"
                  and "dispatch" not in row)
     wire.require(type(witness["version"]) is int and witness["version"] == 1
                  and witness["derivation"] == DERIVATION and len(wire.canonical(witness)) <= 2048)
-    op = _hex(terminal["spawn_operation_digest"])
-    req = _hex(terminal["spawn_request_digest"])
-    session = _hex(terminal["session_id"], 32)
-    wire.timestamp(terminal["expires_at"])
+    op = terminal["spawn_operation_digest"]
+    req = terminal["spawn_request_digest"]
+    session = terminal["session_id"]
     wire.digest(witness["inbox_payload_digest"])
     wire.require(witness == {
         "version": 1,

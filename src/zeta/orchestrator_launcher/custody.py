@@ -14,7 +14,13 @@ from ..memory.safety import contains_secret
 from ..project_inbox_provenance import inbox_payload
 from ..storage_format import ACCEPTED_KEY_SETS, StorageFeature, feature_enabled
 from .dispatch_request import body_digest, capability_for, decode_control
-from .initial_work import derive, terminalize, validate_committed
+from .initial_work import (
+    derive,
+    terminal_identity,
+    terminalize,
+    validate_committed,
+    validate_terminal,
+)
 from .request import Spawn
 from .state import Failure, ReceiptJoin, Refusal, State
 
@@ -57,10 +63,22 @@ def validate_dispatch(payload):
     return request
 
 
+def expire_pending(entry):
+    """Delete screened bytes; for spawn preserve only the closed terminal identity."""
+    payload = entry["dispatch"]
+    request = validate_dispatch(payload).request
+    if isinstance(request, Spawn):
+        entry["terminal"] = terminal_identity(request, payload["expires_at"])
+    del entry["dispatch"]
+    entry.update(custody="expired", state="state_unavailable")
+    _validate_row(entry)
+
+
 def _validate_row(row):
     pending = row.get("custody") == "dispatch_pending"
     committed = "published_committed" in row
-    variant = " dispatch" if pending else " terminal published_committed" if committed else ""
+    expired_spawn = row.get("custody") == "expired" and row.get("action") == "spawn"
+    variant = " dispatch" if pending else " terminal published_committed" if committed else " terminal" if expired_spawn else ""
     wire.exact(row, "join target action capability accepted_at custody state" + variant)
     wire.enum(row["custody"], {"dispatch_pending", "handed_off", "expired"})
     join = ReceiptJoin(**wire.exact(row["join"], "receipt_id operation_key_digest payload_digest effect_digest "
@@ -82,7 +100,9 @@ def _validate_row(row):
         request.require_binding(capability=cap, project=target["project_id"], session=target["session_id"])
     if committed:
         validate_committed(row)
-        wire.require(wire.timestamp(row["terminal"]["expires_at"]) == wire.timestamp(row["accepted_at"]) + KEEP)
+    if committed or expired_spawn:
+        terminal = validate_terminal(row["terminal"])
+        wire.require(wire.timestamp(terminal["expires_at"]) == wire.timestamp(row["accepted_at"]) + KEEP)
     return join
 
 
@@ -178,9 +198,14 @@ class ControlOwner:
             existing = rows.get(join.receipt_id)
             if existing is not None:
                 wire.require(self._matches(existing, expected), "effect_conflict")
-                if existing["custody"] == "dispatch_pending" and now >= deadline:
-                    del existing["dispatch"]
-                    existing.update(custody="expired", state="state_unavailable")
+                expiring = existing["custody"] == "dispatch_pending" and now >= deadline
+                if isinstance(request.request, Spawn) and (expiring or existing["custody"] == "expired"):
+                    terminal = terminal_identity(request.request, wire.ts(deadline))
+                    if not expiring:
+                        wire.require(existing["terminal"] == terminal, "effect_conflict")
+                    self._require_sole_spawn(rows, join.receipt_id, terminal["spawn_operation_digest"])
+                if expiring:
+                    expire_pending(existing)
                 else:
                     # An earlier publish may have been interrupted after rename.
                     yield lambda: os.fsync(directory)
@@ -201,6 +226,10 @@ class ControlOwner:
                         "capability": request.capability, "canonical_request": body,
                         "created_at": accepted_at, "expires_at": wire.ts(deadline),
                     })
+                elif isinstance(request.request, Spawn):
+                    terminal = terminal_identity(request.request, wire.ts(deadline))
+                    self._require_sole_spawn(rows, join.receipt_id, terminal["spawn_operation_digest"])
+                    entry["terminal"] = terminal
             _validate_row(rows[join.receipt_id])
             raw = self._encoded(rows)
             yield lambda: atomic_publish_file(directory, FILE, raw)
@@ -212,8 +241,8 @@ class ControlOwner:
         for other_id, row in rows.items():
             if other_id == receipt_id or row["action"] != "spawn":
                 continue
-            if witness := row.get("published_committed"):
-                other_digest = witness["spawn_operation_digest"]
+            if terminal := row.get("terminal"):
+                other_digest = terminal["spawn_operation_digest"]
             elif row["custody"] == "dispatch_pending":
                 request = validate_dispatch(row["dispatch"]).request
                 wire.require(isinstance(request, Spawn), "effect_conflict")
@@ -251,8 +280,7 @@ class ControlOwner:
                 wire.require(entry["custody"] != "expired", "expired")
                 if (entry["custody"] == "dispatch_pending"
                         and now >= wire.timestamp(entry["dispatch"]["expires_at"])):
-                    del entry["dispatch"]
-                    entry.update(custody="expired", state="state_unavailable")
+                    expire_pending(entry)
                     atomic_publish_file(directory, FILE, self._encoded(rows))
                     raise wire.AuthorityRefusal("expired")
                 expected = derive(entry, now=now, **identity)
