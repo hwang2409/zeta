@@ -1144,17 +1144,22 @@ class ResidentSession:
                     or self._loop.store.pending_approval_page_now(limit=1).items):
                 return False
             self._admission_closed = True
+            cancellation = DeferredCancellation()
             try:
-                await DeferredCancellation().finish(asyncio.to_thread(
+                await cancellation.finish(asyncio.to_thread(
                     reservation.accept_resident_stop, receipt_id, epoch=lease.epoch,
                     generation=handoff.generation, now=datetime.now(UTC),
                 ))
             except (AuthorityRefusal, TransitionRefused, OSError, SessionError, StorageFormatError):
+                if cancellation.cancelled:
+                    raise asyncio.CancelledError
                 if not self._shutdown_latched:
                     self._admission_closed = False
                     self._execution.wake()
                 return False
             self.request_shutdown("launcher_stop")
+            if cancellation.cancelled:
+                raise asyncio.CancelledError
             return True
 
         await self._launch_endpoints.enter_async_context(stop_endpoint(

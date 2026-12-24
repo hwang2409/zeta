@@ -684,15 +684,20 @@ def _assert_resident_handoff(tmp_path, trust, manager, command, node, inbox, rel
                 source_project=node.project_id, budget=SessionTreeBudget(trust.home, node.session_id, "a" * 32),
             ), effect=effect)
             assert accepted.result == "permit", accepted.reason
+            from zeta.orchestrator_launcher.process_control import request_stop, stop_path
+
+            endpoint = stop_path(trust.home, reservation.operation_digest, proof.execution_epoch)
+            assert request_stop(endpoint, proof, "sha256:" + "0" * 64) != "signalled"
+            assert reservation.snapshot()["lifecycle"]["state"] == State.READY
             assert reservation.stop_resident(accepted.receipt_id).state in {State.STOPPING, State.STOPPED}
             deadline = monotonic() + 10
             while monotonic() < deadline:
-                if reservation.observe_stop().state == State.STOPPED:
+                if (reservation.observe_stop().state == State.STOPPED
+                        and read_resident_health(trust.home, session).process["state"] == "stopped"):
                     break
                 sleep(0.05)
             else:
                 pytest.fail("cooperative stop did not release the exact process and lease")
-            assert read_resident_health(trust.home, session).process["state"] == "stopped"
             return
         mid = "5" * 32
         work = dict(relay_row, id=mid, to=address, to_session_id=session, title="relay work", body="check status",
