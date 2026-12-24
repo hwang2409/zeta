@@ -1314,8 +1314,10 @@ def _main(argv: list[str] | None = None) -> int:
         return _run_inbox(args)
     if args.command == "serve":
         from ..server import ServerAlreadyListeningError, ZetaServer, run_server
+        from .process_name import ensure_darwin_process_name_after_admission
 
         try:
+            ensure_darwin_process_name_after_admission(env_home())
             server = ZetaServer(
                 cwd=args.cwd,
                 socket_path=args.socket_path,
@@ -1386,8 +1388,13 @@ def _main(argv: list[str] | None = None) -> int:
         parser.error("--force-provider requires --model")
     if args.prompt is not None:
         from ..runtime.headless import run_headless
+        from .process_name import ensure_darwin_process_name_after_admission
 
-        return run_headless(args, args.prompt)
+        return run_headless(
+            args,
+            args.prompt,
+            before_writers=ensure_darwin_process_name_after_admission,
+        )
     if args.format != "text":
         parser.error("--format requires --print")
     return _run_tui_command(args, entrypoint, original_argv)
