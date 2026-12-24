@@ -515,6 +515,9 @@ def test_initial_work_terminal_custody_requires_the_unique_exact_payload(tmp_pat
             assert inbox.decorate(item)["authority"] == "information"
             assert inbox.claim(project.project_id, message_id, session) is None
             assert message_id not in inbox.new_ids(project.project_id, session_id=session)
+            assert not inbox.claim_wake(project.project_id, (message_id,))
+            listed = inbox.list(project.project_id, session_id=session)
+            assert [record["authority"] for record in listed["new"] if record["id"] == message_id] == ["information"]
             stored = inbox.message(project.project_id, message_id)
             assert stored is not None and inbox.decorate(stored[1])["authority"] == "information"
             reopened = SpawnReservation(home, config.device_id, identity.operation_digest)
@@ -529,8 +532,17 @@ def test_initial_work_terminal_custody_requires_the_unique_exact_payload(tmp_pat
                 inbox._publish_record(dirs[2], message_id + ".json", joined)
             with trust.policy._transaction() as transaction, pytest.raises(AuthorityRefusal, match="effect_ambiguous"):
                 reopened.prove_publication(transaction, inbox=inbox)
+            assert not inbox.claim_wake(project.project_id, (message_id,))
+            with trust.policy._transaction() as transaction, pytest.raises(AuthorityRefusal, match="effect_ambiguous"):
+                with reopened.publication_guard(transaction, inbox=inbox, exclusive=True):
+                    pytest.fail("ambiguous publication reached its action")
             with inbox._held_directories(project.project_id) as dirs:
                 os.unlink(message_id + ".json", dir_fd=dirs[2])
+                inbox._publish_record(dirs[0], message_id + ".json", dict(joined, body="changed work"))
+            with trust.policy._transaction() as transaction, pytest.raises(AuthorityRefusal, match="effect_digest_mismatch"):
+                reopened.prove_publication(transaction, inbox=inbox)
+            with inbox._held_directories(project.project_id) as dirs:
+                inbox._publish_record(dirs[0], message_id + ".json", joined)
         else:
             with trust.policy._transaction() as transaction:
                 digest = custody.ControlOwner(transaction).commit_initial_work(

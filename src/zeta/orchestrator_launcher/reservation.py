@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from contextlib import contextmanager
 from dataclasses import asdict, replace
 
 from ..authority import store, wire
@@ -380,6 +381,12 @@ class SpawnReservation:
 
     def prove_publication(self, transaction, *, inbox):
         """Rejoin a committed publication without creating or repairing any row."""
+        with self.publication_guard(transaction, inbox=inbox) as (_, _, record):
+            return record
+
+    @contextmanager
+    def publication_guard(self, transaction, *, inbox, exclusive=False):
+        """Hold the exact joined row and all owners through an inbox action."""
         store.require_lock()
         wire.require(inbox.observed_epoch == transaction.epoch and os.path.samestat(
             os.fstat(inbox.registry._storage_lease.directory_fd), os.fstat(transaction.fd),
@@ -410,16 +417,16 @@ class SpawnReservation:
                               witness["inbox_payload_digest"]) == (self.operation_digest, row["request_digest"],
                                                                   mid, project, session, publication["payload_digest"]),
                              "effect_conflict")
-                with inbox._lock(project, exclusive=False) as project_fd:
+                with inbox._lock(project, exclusive=exclusive) as project_fd:
                     with inbox._directory_handles(project_fd, create=False) as dirs:
                         found = find_unique(inbox, dirs, mid)
                         wire.require(found is not None, "effect_missing")
-                        _, record = found
+                        stage, record = found
                         wire.require((record["id"], record["to_project"], record["to_session"],
                                       wire.sha(inbox_payload(record))) == (mid, project, session,
                                                                         publication["payload_digest"]),
                                      "effect_digest_mismatch")
-                        return record
+                        yield dirs, stage, record
 
     def _control(self, transaction, owner, controls, row):
         owner.require_exact_rows(transaction.read(), controls)

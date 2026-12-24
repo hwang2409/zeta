@@ -897,6 +897,15 @@ class ProjectInbox:
         now_ns = time.time_ns()
         self._ensure_directories(target.project_id)
         with self._directories(target.project_id, create=True) as dirs:
+            for message_id in message_ids:
+                filename = f"{_id(message_id)}.json"
+                for stage in dirs[:3]:
+                    try:
+                        record = self._read_record(stage, filename, dirs[3], resolve_body=False)
+                    except FileNotFoundError:
+                        continue
+                    if is_launcher_publication(record):
+                        return False
             wake_fd = dirs[4]
             for existing in os.listdir(wake_fd):
                 info = os.stat(existing, dir_fd=wake_fd, follow_symlinks=False)
@@ -1005,7 +1014,7 @@ class ProjectInbox:
             receipts = self._receipts(strict=True)
             for selected_record in selected:
                 charge()
-                if selected_record["id"] in receipts:
+                if is_launcher_publication(selected_record) or selected_record["id"] in receipts:
                     raise InboxError("session references a reserved inbox effect")
                 name = f"{selected_record['id']}.json"
                 record = self._read_record(
