@@ -111,6 +111,13 @@ class AutonomySource:
                   "policy_chain_conflict")
         w.require(preparation.operator_root["kind"] == "secure_enclave", "unsupported_root_kind")
         tbs["previous_policy_digest"] = preparation.policy_digest
+        existing_times = dict(preparation.revocation_times)
+        for row in tbs["revocations"]:
+            existing_time = existing_times.get((row["kind"], row["id"]))
+            if existing_time is None:
+                row["effective_at"] = tbs["issued_at"]
+            else:
+                w.require(row["effective_at"] == existing_time, "revocation_not_monotonic")
         r.validate_tbs("policy", tbs)
         proof = self._adapter_factory().sign(preparation.operator_root, r.expectation("policy", tbs))
         rooted = r.rooted_object("policy", w.decode(w.canonical({"tbs": tbs, "root_proof": proof})))

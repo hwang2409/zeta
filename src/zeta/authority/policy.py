@@ -116,6 +116,7 @@ class PolicyActivationPreparation:
     policy_revision: int
     policy_digest: str
     operator_root: dict
+    revocation_times: tuple[tuple[tuple[str, str], str], ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -507,7 +508,7 @@ class AuthorityPolicy:
         w.require(not any(row["state"] == "pending" for row in state.index.pending), "operation_in_progress")
 
     def prepare_policy_activation(self) -> PolicyActivationPreparation:
-        """Return the public head and usable operator descriptor under one lock."""
+        """Return the public head, bounded revocation times and operator descriptor under one lock."""
         with self._transaction() as store:
             state, now = self._existing(store), self._now()
             self._reconcile_expired(store, state, now)
@@ -519,6 +520,7 @@ class AuthorityPolicy:
             return PolicyActivationPreparation(
                 state["state_revision"], active["policy_id"], head["revision"], head["policy_digest"],
                 r.descriptor(w.decode(w.canonical(operator["descriptor"]))),
+                tuple(s.revocation_map(head["revocations"]).items()),
             )
 
     def activate_policy(self, policy, expected_state_revision: int) -> AuthorityProjection:

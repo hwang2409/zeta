@@ -2,6 +2,7 @@
 
 import os
 from dataclasses import fields
+from datetime import timedelta
 
 import pytest
 from cryptography.hazmat.primitives import hashes
@@ -192,6 +193,49 @@ def test_refusals_after_prepare_do_not_create_signer(tmp_path, kind, case, code)
     assert trust.policy.inspect() == before
 
 
+def test_source_stamps_new_revocation_and_preserves_it_on_later_activation(tmp_path):
+    trust = make_trust(tmp_path / "home", epoch=28)
+    key = ec.generate_private_key(ec.SECP256R1())
+    descriptor = bootstrap_v2(trust, key, kind="secure_enclave")
+    cert_id = install_certificate(trust, key, descriptor)
+    activation = AutonomySource(trust.policy, clock=trust.clock,
+                                adapter_factory=lambda: MemoryRootAdapter(key))
+
+    def source(revision, effective_at):
+        rows = f'[{{kind = "certificate", id = "{cert_id}", effective_at = "{effective_at}"}}]'
+        write_source(trust.home, SOURCE.replace("revision = 2", f"revision = {revision}")
+                     .replace("revocations = []", f"revocations = {rows}").encode())
+
+    before = trust.policy.inspect()
+    assert before.active_certificates == 1
+    stamp = wire.ts(trust.clock())
+    source(2, wire.ts(trust.clock() - timedelta(seconds=1)))
+    try:
+        first = activation.activate(before.state_revision)
+    except AuthorityRefusal as error:
+        pytest.fail(f"new source revocation must activate: {error}")
+    expected = [{"kind": "certificate", "id": cert_id, "effective_at": stamp}]
+    assert first.policy["tbs"]["revocations"] == expected
+    assert first.policy["tbs"]["issued_at"] == stamp
+    assert (first.projection.policy_revision, first.projection.active_certificates) == (2, 0)
+    assert trust.policy.prepare_policy_activation().revocation_times == ((("certificate", cert_id), stamp),)
+
+    trust.clock.now += timedelta(seconds=1)
+    source(3, stamp)
+    later = activation.activate(first.projection.state_revision)
+    assert later.policy["tbs"]["revocations"] == expected
+    assert later.policy["tbs"]["issued_at"] == wire.ts(trust.clock())
+    assert later.policy["tbs"]["issued_at"] != stamp
+    assert (later.projection.policy_revision, later.projection.active_certificates) == (3, 0)
+
+    trust.clock.now += timedelta(seconds=1)
+    source(4, wire.ts(trust.clock()))
+    with pytest.raises(AuthorityRefusal, match="^revocation_not_monotonic$"):
+        AutonomySource(trust.policy, clock=trust.clock, adapter_factory=unexpected).activate(
+            later.projection.state_revision)
+    assert trust.policy.inspect() == later.projection
+
+
 @pytest.mark.parametrize("race", [False, True])
 def test_public_snapshot_and_final_cas(tmp_path, race):
     trust = make_trust(tmp_path / "home", epoch=28)
@@ -201,7 +245,8 @@ def test_public_snapshot_and_final_cas(tmp_path, race):
     prep = trust.policy.prepare_policy_activation()
     assert not store.authority_held()
     assert {field.name for field in fields(prep)} == {
-        "expected_state_revision", "policy_id", "policy_revision", "policy_digest", "operator_root"}
+        "expected_state_revision", "policy_id", "policy_revision", "policy_digest", "operator_root", "revocation_times"}
+    assert prep.revocation_times == ()
     assert prep.operator_root == descriptor
     prep.operator_root.clear()
     assert trust.policy.prepare_policy_activation().operator_root == descriptor
