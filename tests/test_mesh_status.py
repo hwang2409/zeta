@@ -842,6 +842,65 @@ def test_publication_uses_pending_tap_receipts_only(pair):
     assert refreshed["tbs"]["wake_facts"]["tap_operation_ids"] == []
 
 
+def _serve_status_certificate(trust, root):
+    from zeta.project_registry import ProjectRegistry
+
+    registry = ProjectRegistry(trust.home / "projects")
+    try:
+        project = registry.create_project("status", "status", root)
+    finally:
+        registry._storage_lease.close()
+    grant = GRANT | {"projects": [project.project_id]}
+    successor = sign("policy", trust.successor(grants=[grant]), trust.operator)
+    trust.policy.activate_policy(successor, trust.policy.inspect().state_revision)
+    return trust.install(status_certificate(trust, target_ceiling={"device_ids": ["receiver"],
+                                                                  "project_ids": [project.project_id]}))
+
+
+@pytest.mark.asyncio
+@pytest.mark.platform
+async def test_serve_status_publishes_with_single_signer_entry_point(pair, monkeypatch):
+    import asyncio
+    from functools import partial
+    from importlib.metadata import EntryPoint, EntryPoints
+    from types import ModuleType
+
+    from tests.support.fake_backend import FakeBackend
+    from tests.test_server import _connect, _request, _socket_path, close_serve
+    from zeta.mesh_status import runtime
+    from zeta.server import ZetaServer
+
+    trust, _, _, _ = pair
+    root = trust.home.parent / "workspace"
+    root.mkdir()
+    certificate = await asyncio.to_thread(_serve_status_certificate, trust, root)
+    signer = MemorySigner(trust.subject)
+    adapter = ModuleType("mesh_status_test_adapter")
+    adapter.create_signer = lambda: signer
+    monkeypatch.setitem(sys.modules, adapter.__name__, adapter)
+    points = EntryPoints((EntryPoint("test-signer", f"{adapter.__name__}:create_signer", "zeta.mesh_status_signers"),))
+    # test-contract: seam supplies stdlib discovery results and a fixed clock; serve loads the adapter and signs.
+    monkeypatch.setattr(runtime, "entry_points", points.select)
+    monkeypatch.setattr(runtime, "MeshStatus", partial(MeshStatus, clock=trust.clock))
+    monkeypatch.setenv("ZETA_MESH_STATUS_SIGNER", "test-signer")
+    monkeypatch.setenv("ZETA_MESH_STATUS_DEVICE", "receiver")
+    monkeypatch.setenv("ZETA_MESH_STATUS_CERTIFICATE", certificate)
+    monkeypatch.delenv("ZETA_MESH_STATUS_RECIPIENT", raising=False)
+
+    server = ZetaServer(home=trust.home, cwd=root, socket_path=_socket_path(trust.home), provider="codex",
+                        backend_factory=lambda *_: (FakeBackend([]), "offline"))
+    reader, writer = await _connect(server)
+    try:
+        await _request(reader, writer, 1, "hello", {"protocol_version": "1.2", "features": ["mesh_status_v1"]})
+        await _request(reader, writer, 2, "new_session", {"provider": "codex"})
+        result = (await _request(reader, writer, 3, "mesh_status_publish", {**DECLARED, "expected_revision": 0}))[-1]
+        assert "result" in result, result
+        assert result["result"]["state"] == "ready"
+        assert result["result"]["status"]["signer"] == {"key_id": signer.key_id, "certificate_id": certificate}
+    finally:
+        await close_serve(server, writer)
+
+
 @pytest.mark.asyncio
 @pytest.mark.platform
 @pytest.mark.parametrize(("source", "notify"), [
@@ -855,7 +914,6 @@ async def test_serve_status_signs_durable_authenticated_request_binding(pair, mo
     from tests.test_server import _connect, _event, _request, _socket_path, close_serve
     from zeta.authority.signer import AuthoritySigner
     from zeta.mesh_status import runtime
-    from zeta.project_registry import ProjectRegistry
     from zeta.protocol.types import TextContent
     from zeta.server import ZetaServer
 
@@ -863,19 +921,7 @@ async def test_serve_status_signs_durable_authenticated_request_binding(pair, mo
     root = trust.home.parent / "workspace"
     root.mkdir()
 
-    def project_setup():
-        registry = ProjectRegistry(trust.home / "projects")
-        try:
-            project = registry.create_project("status", "status", root)
-        finally:
-            registry._storage_lease.close()
-        grant = GRANT | {"projects": [project.project_id]}
-        successor = sign("policy", trust.successor(grants=[grant]), trust.operator)
-        trust.policy.activate_policy(successor, trust.policy.inspect().state_revision)
-        return trust.install(status_certificate(trust, target_ceiling={"device_ids": ["receiver"],
-                                                                      "project_ids": [project.project_id]}))
-
-    certificate = await asyncio.to_thread(project_setup)
+    certificate = await asyncio.to_thread(_serve_status_certificate, trust, root)
 
     def configured(home, epoch, fd):
         return MeshStatus(home, epoch, fd, device_id="receiver", certificate_id=certificate,
