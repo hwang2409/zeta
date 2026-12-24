@@ -8,6 +8,7 @@ from datetime import timedelta
 from io import StringIO
 
 import pytest
+from cryptography.hazmat.primitives.asymmetric import ec
 from rich.console import Console
 
 from tests.support.fake_backend import FakeBackend
@@ -22,8 +23,16 @@ from tests.test_authority_policy import (
     recovery_bundle,
     sign,
 )
-from zeta.authority import AdmissionFacts, AuthorityRefusal, wire
+from tests.test_autonomy_source import (
+    MemoryRootAdapter,
+    install_certificate,
+    write_source,
+)
+from tests.test_mesh_authority_upgrade import bootstrap_v2
+from zeta.authority import AdmissionFacts, AuthorityRefusal, AutonomySource, wire
 from zeta.authority.signer import ActiveDelivery, AuthoritySigner
+from zeta.cli import mesh as mesh_cli
+from zeta.cli.main import main
 from zeta.core.store import ConversationStore
 from zeta.runtime.loop import AgentLoop
 from zeta.server import ZetaServer
@@ -173,6 +182,74 @@ async def test_negotiated_serve_signing_and_signed_cas(tmp_path):
         assert (restored["receiving"], restored["signing"]) == ("policy_required", "policy_required")
     finally:
         await close_serve(server, writer)
+
+
+def test_cli_autonomy_artifact_activates_through_negotiated_serve(tmp_path, monkeypatch, capsys):
+    source = make_trust(tmp_path / "source", epoch=28)
+    receiver = make_trust(tmp_path / "receiver", epoch=28)
+    receiver.recovery = source.recovery
+    key = ec.generate_private_key(ec.SECP256R1())
+    descriptor = bootstrap_v2(source, key, kind="secure_enclave")
+    assert bootstrap_v2(receiver, key, kind="secure_enclave") == descriptor
+    before = source.policy.prepare_policy_activation()
+    assert receiver.policy.prepare_policy_activation() == before
+    cert_ids = [install_certificate(home, key, descriptor) for home in (source, receiver)]
+    monkeypatch.setenv("ZETA_HOME", str(source.home))
+    monkeypatch.setattr(mesh_cli, "AutonomySource", lambda policy: AutonomySource(
+        policy, clock=source.clock, adapter_factory=lambda: MemoryRootAdapter(key)))
+    command = ["mesh", "autonomy", "activate", "--expected-state-revision"]
+    assert main([*command, str(before.expected_state_revision)]) == 2
+    refusal = capsys.readouterr()
+    assert refusal.out == ""
+    assert refusal.err == (
+        "zeta mesh: autonomy_source_unavailable: $ZETA_HOME/mesh/autonomy.toml "
+        "must be a single-link, owner-only regular file (mode 0600)\n"
+    )
+    local_file = write_source(source.home)
+    assert main([*command, str(before.expected_state_revision)]) == 2
+    assert capsys.readouterr().err == "zeta mesh: state_revision_conflict\n"
+    assert main([*command, str(source.policy.inspect().state_revision)]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert set(result) == {"policy", "projection"}
+    assert set(result["policy"]) == {"tbs", "root_proof"}
+    assert wire.decode(wire.canonical(result["policy"])) == result["policy"]
+    assert result["projection"]["policy_revision"] == 2
+
+    monkeypatch.setenv("ZETA_HOME", str(receiver.home))
+
+    async def exchange():
+        server = ZetaServer(home=receiver.home, cwd=receiver.home, socket_path=short_socket_path(tmp_path),
+                            provider="codex", backend_factory=lambda *_: (FakeBackend([]), "offline"))
+        writer = None
+        try:
+            await server.start()
+            reader, writer = await asyncio.wait_for(asyncio.open_unix_connection(str(server.socket_path)), hang_guard(10))
+
+            async def call(method, params=None):
+                return (await request(reader, writer, method, method, params or {}))[-1]["result"]
+
+            hello = await call("hello", {"protocol_version": "1.1", "features": [FEATURE]})
+            assert FEATURE in hello["capabilities"]["features"]
+            current = await call("mesh_inspect")
+            assert current["policy_revision"] == 1
+            applied = await call("mesh_activate_policy", {"policy": result["policy"],
+                                                          "expected_state_revision": current["state_revision"]})
+            assert applied["policy_revision"] == 2
+            local_file.unlink()
+            assert (await call("mesh_inspect"))["policy_revision"] == 2
+            assert (await call("status"))["mesh_authority"]["policy_revision"] == 2
+        finally:
+            await close_serve(server, writer)
+
+    asyncio.run(exchange())
+    assert receiver.policy.prepare_policy_activation() == source.policy.prepare_policy_activation()
+    assert source.policy.inspect().policy_revision == 2
+    for home, cert_id in zip((source, receiver), cert_ids, strict=True):
+        envelope = home.envelope("work.request", b"work", one_shot=False,
+                                 certificate_id=cert_id, policy_revision=2)
+        admission = home.policy.admit(envelope, b"work", TARGET, AdmissionFacts())
+        assert (admission.result, admission.reason, admission.policy_revision) == (
+            "tap_required", "policy_requires_tap", 2)
 
 
 @pytest.mark.asyncio

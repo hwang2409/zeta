@@ -109,10 +109,15 @@ _zeta() {
                                 list) ;;
                                 *) _arguments '1:action:(list enroll rotate revoke)' ;;
                             esac ;;
+                        autonomy)
+                            case ${original_words[command_index+2]} in
+                                activate) _arguments '--expected-state-revision=[current state revision]:revision:' ;;
+                                *) _arguments '1:action:(activate)' ;;
+                            esac ;;
                         recover) _arguments '1:recovery bundle:_files' ;;
                         certificate) _arguments '1:action:(install)' '2:public certificate:_files' '--expected-state-revision=[current state revision]:revision:' ;;
                         status-receivers) _arguments '1:action:(rebuild)' '--expected=[receiver state]:state:(missing corrupt)' ;;
-                        *) _arguments '1:action:(inspect bootstrap certificate controller recover status-receivers)' ;;
+                        *) _arguments '1:action:(inspect autonomy bootstrap certificate controller recover status-receivers)' ;;
                     esac
                     ;;
                 remote)
@@ -281,6 +286,11 @@ def bash_script() -> str:
                         list) ;;
                         *) COMPREPLY=( $(compgen -W "list enroll rotate revoke" -- "$cur") ) ;;
                     esac ;;
+                autonomy)
+                    case "${COMP_WORDS[command_index+2]}" in
+                        activate) COMPREPLY=( $(compgen -W "--expected-state-revision" -- "$cur") ) ;;
+                        *) COMPREPLY=( $(compgen -W "activate" -- "$cur") ) ;;
+                    esac ;;
                 recover) COMPREPLY=( $(compgen -f -- "$cur") ) ;;
                 certificate) COMPREPLY=( $(compgen -W "install --expected-state-revision" -- "$cur") ) ;;
                 status-receivers)
@@ -293,7 +303,7 @@ def bash_script() -> str:
                     else
                         COMPREPLY=( $(compgen -W "rebuild" -- "$cur") )
                     fi ;;
-                *) COMPREPLY=( $(compgen -W "inspect bootstrap certificate controller recover status-receivers" -- "$cur") ) ;;
+                *) COMPREPLY=( $(compgen -W "inspect autonomy bootstrap certificate controller recover status-receivers" -- "$cur") ) ;;
             esac
             ;;
         remote)
