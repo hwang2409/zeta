@@ -528,6 +528,7 @@ BACKGROUND_EVENTS_RENDERED_IMMEDIATELY = frozenset({
     StreamEventType.NOTIFICATION_CONTEXT_ASSOCIATED,
     StreamEventType.SESSION_TREE_BUDGET_CHANGED,
     StreamEventType.SESSION_TREE_BUDGET_WINDOW_CHANGED,
+    StreamEventType.SESSION_TREE_BUDGET_CONFIG_CHANGED,
     StreamEventType.ERROR,
     StreamEventType.CONFIG_CHANGED,
     StreamEventType.CHILD_MESSAGE_DELIVERED,
@@ -537,6 +538,7 @@ STREAM_EVENTS_RENDERED = frozenset({
     StreamEventType.DELIVERY_TOOL_POLICY_CHANGED,
     StreamEventType.SESSION_TREE_BUDGET_CHANGED,
     StreamEventType.SESSION_TREE_BUDGET_WINDOW_CHANGED,
+    StreamEventType.SESSION_TREE_BUDGET_CONFIG_CHANGED,
     StreamEventType.SESSION_SETTINGS_CHANGED,
     StreamEventType.MESSAGE_END,
     StreamEventType.RETRY,
@@ -610,6 +612,7 @@ EVENT_ROWS: dict[StreamEventType, EventRow | Callable[[StreamEvent, bool], Event
     StreamEventType.DELIVERY_TOOL_POLICY_CHANGED: EventRow.NOTICE,
     StreamEventType.SESSION_TREE_BUDGET_CHANGED: EventRow.NOTICE,
     StreamEventType.SESSION_TREE_BUDGET_WINDOW_CHANGED: EventRow.NOTICE,
+    StreamEventType.SESSION_TREE_BUDGET_CONFIG_CHANGED: EventRow.NOTICE,
     StreamEventType.RETRY: _retry_row,
     StreamEventType.AGENT_NOTIFICATION: _notification_row,
     # the deferred `[zeta] skill refresh` harness row
