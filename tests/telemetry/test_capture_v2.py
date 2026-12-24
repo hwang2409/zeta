@@ -1595,8 +1595,8 @@ def test_giant_scalar_and_deep_nesting_fixed_rss_and_two_reads(tmp_path: Path) -
         assert res.status == "available"
         members = _v2_obj_map(res.content)
         assert members == [(0, "safe", giant_safe), (1, "payload", REDACTED_SECRET)]
-        _inspect_no_secret_leak(env.telemetry_dir, env.server.ledger, (b"GIANT-SECRET-TAIL",))
         _assert_zero_spools(env)
+        _inspect_no_secret_leak(env.telemetry_dir, env.server.ledger, (b"GIANT-SECRET-TAIL",))
 
         # 2. Deep nesting (depth 1,500 > Python default recursion limit 1000 & > 64-frame in-memory stack!)
         depth = 1500
@@ -1617,8 +1617,8 @@ def test_giant_scalar_and_deep_nesting_fixed_rss_and_two_reads(tmp_path: Path) -
             assert isinstance(cur, list) and len(cur) == 2 and cur[0] == "a"
             cur = cur[1][0]
         assert cur == REDACTED_SECRET
-        _inspect_no_secret_leak(env.telemetry_dir, env.server.ledger, (b"DEEP-SECRET",))
         _assert_zero_spools(env)
+        _inspect_no_secret_leak(env.telemetry_dir, env.server.ledger, (b"DEEP-SECRET",))
 
 
 
