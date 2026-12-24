@@ -103,6 +103,15 @@ def test_launcher_storage_epoch_and_unsafe_lock(tmp_path):
         pytest.fail("old writer opened launcher home")
 
 
+def test_launcher_read_does_not_initialize_storage(tmp_path):
+    from zeta.orchestrator_launcher import storage
+
+    home = tmp_path / "new-home"
+    with pytest.raises((FileNotFoundError, StorageFormatError)), storage.locked(home, "runner"):
+        pytest.fail("a launcher snapshot was available without existing storage")
+    assert not home.exists()
+
+
 def test_launcher_read_refuses_replacement_during_snapshot(tmp_path, monkeypatch):
     from zeta.orchestrator_launcher import storage
 

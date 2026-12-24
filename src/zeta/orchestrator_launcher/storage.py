@@ -5,11 +5,19 @@ from __future__ import annotations
 import fcntl
 import os
 from contextlib import contextmanager
+from pathlib import Path
 
+from .._unix_permissions import Absent, private_dir
 from ..authority import wire
 from ..authority.store import Transaction, _qualify, read_mesh_json
 from ..core.session_files import atomic_publish_file
-from ..storage_format import StorageFeature, feature_enabled, open_writer
+from ..storage_format import (
+    WRITER_EPOCH,
+    StorageFeature,
+    _read_manifest,
+    feature_enabled,
+    open_writer,
+)
 
 ACTIVE = "orchestrator_launches.v1.json"
 TOMBSTONES = "orchestrator_tombstones.v1.json"
@@ -36,27 +44,42 @@ def _aggregate(value, device, **maps):
 
 
 @contextmanager
+def _existing_home(home, *, write):
+    path = Path(home).expanduser()
+    directory = private_dir(path, create=False)
+    if isinstance(directory, Absent):
+        raise FileNotFoundError(path)
+    with directory:
+        epoch = _read_manifest(path, directory.fd)
+        wire.require(epoch <= WRITER_EPOCH and feature_enabled(epoch, StorageFeature.ORCHESTRATOR_LAUNCHER),
+                     "feature_disabled")
+        if not write:
+            yield Transaction(directory.fd, epoch)
+            return
+        info = os.fstat(directory.fd)
+        with open_writer(path, expected_identity=(info.st_dev, info.st_ino)) as lease:
+            wire.require(lease.observed_epoch == epoch, "state_unavailable")
+            yield Transaction(lease.directory_fd, epoch)
+
+
+@contextmanager
 def locked(home, device, *, create=False):
-    """Serialize launcher CAS writers on an epoch-gated, pinned home directory."""
+    """Read existing launcher state or serialize an epoch-gated CAS write."""
     wire.device(device)
-    with open_writer(home) as lease:
-        epoch = lease.observed_epoch
-        wire.require(feature_enabled(epoch, StorageFeature.ORCHESTRATOR_LAUNCHER), "feature_disabled")
-        transaction = Transaction(lease.directory_fd, epoch)
-        with transaction._mesh(create) as directory:
-            flags = (os.O_RDWR | os.O_CREAT) if create else os.O_RDONLY
-            fd = os.open(LOCK, flags | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600, dir_fd=directory)
-            try:
-                _qualify(os.fstat(fd), directory=False)
-                fcntl.flock(fd, fcntl.LOCK_EX if create else fcntl.LOCK_SH)
-                wire.require(os.path.samestat(os.fstat(fd), os.stat(LOCK, dir_fd=directory, follow_symlinks=False)),
-                             "state_unavailable")
-                active = _aggregate(read_mesh_json(directory, ACTIVE, ACTIVE_BYTES), device,
-                                    records=MAX_RECORDS, controls=MAX_CONTROLS, latest_status=MAX_RECORDS)
-                tombstones = _aggregate(read_mesh_json(directory, TOMBSTONES, TOMBSTONE_BYTES), device, entries=MAX_TOMBSTONES)
-                yield directory, active, tombstones
-            finally:
-                os.close(fd)
+    with _existing_home(home, write=create) as transaction, transaction._mesh(create) as directory:
+        flags = (os.O_RDWR | os.O_CREAT) if create else os.O_RDONLY
+        fd = os.open(LOCK, flags | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600, dir_fd=directory)
+        try:
+            _qualify(os.fstat(fd), directory=False)
+            fcntl.flock(fd, fcntl.LOCK_EX if create else fcntl.LOCK_SH)
+            wire.require(os.path.samestat(os.fstat(fd), os.stat(LOCK, dir_fd=directory, follow_symlinks=False)),
+                         "state_unavailable")
+            active = _aggregate(read_mesh_json(directory, ACTIVE, ACTIVE_BYTES), device,
+                                records=MAX_RECORDS, controls=MAX_CONTROLS, latest_status=MAX_RECORDS)
+            tombstones = _aggregate(read_mesh_json(directory, TOMBSTONES, TOMBSTONE_BYTES), device, entries=MAX_TOMBSTONES)
+            yield directory, active, tombstones
+        finally:
+            os.close(fd)
 
 
 def publish(directory, name, data):
