@@ -53,6 +53,7 @@ import calendar
 import hashlib
 import importlib.util
 import os
+import stat
 import subprocess
 import sys
 import time
@@ -102,18 +103,36 @@ def alive(pid: int) -> bool:
     return True
 
 
-def process_cwds() -> list[Path]:
-    """The cwd of every process this user can see."""
+def process_cwds(worktrees: Path) -> list[Path]:
+    """Find cwd paths in the worktrees tree without resolving any reported path."""
+    failure = "cannot check which worktrees are in use"
     try:
-        # lsof exits 1 when it cannot read some processes; the readable ones are still printed
-        out = subprocess.run(
-            ["lsof", "-a", "-d", "cwd", "-Fn"], capture_output=True, text=True, timeout=GIT_TIMEOUT, check=False,
-        ).stdout
+        mode = worktrees.lstat().st_mode
     except FileNotFoundError:
-        raise Refused("lsof is not on PATH; cannot check which worktrees are in use", USAGE) from None
-    if not out:
-        raise Refused("lsof printed no process cwds; cannot check which worktrees are in use", USAGE)
-    return [Path(line[1:]) for line in out.splitlines() if line.startswith("n/")]
+        return []  # no worktree directories; stale may still find gone receipts
+    except OSError as error:
+        raise Refused(f"{failure}: {error}", USAGE) from None
+    if not stat.S_ISDIR(mode):
+        raise Refused(f"{failure}: {worktrees} is not a real directory", USAGE)
+    try:
+        # +D scans only this tree. Cross mount points, but do not follow symlinks.
+        # Run from the tree root so even an otherwise idle tree has a known cwd match.
+        # -w disables warning suppression so partial traversal is visible on stderr.
+        probe = subprocess.run(
+            ["lsof", "-w", "-a", "-d", "cwd", "-F0fn", "-x", "f", "+D", str(worktrees)],
+            cwd=worktrees, capture_output=True, timeout=GIT_TIMEOUT, check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise Refused(f"{failure}: {error}", USAGE) from None
+    # macOS lsof can exit 1 just because some +D entries have no matching cwd.
+    # Warnings/errors, or no positive root match, make the check inconclusive.
+    if probe.stderr or probe.returncode not in (0, 1):
+        raise Refused(f"{failure}: lsof exited {probe.returncode}: {os.fsdecode(probe.stderr).strip()}", USAGE)
+    fields = probe.stdout.split(b"\0")
+    cwds = [Path(os.fsdecode(field[1:])) for field in fields if field.startswith(b"n")]
+    if worktrees not in cwds or len(cwds) != fields.count(b"\nfcwd") or any(not c.is_relative_to(worktrees) for c in cwds):
+        raise Refused(f"{failure}: lsof returned incomplete or unscoped cwd data", USAGE)
+    return cwds
 
 
 def sha256(path: Path) -> str:
@@ -169,7 +188,7 @@ def stale_one(repo: Repo, name: str, apply: bool, cwds: list[Path]) -> None:
                 raise Refused(f"refusing: {path} is the primary checkout")
             if not git(path, "for-each-ref", "--contains", "HEAD", "refs/remotes/"):
                 raise Refused(f"refusing: HEAD of {path} is in no remote-tracking ref (unpushed commits)")
-            users = [c for c in cwds if c.resolve().is_relative_to(path)]
+            users = [c for c in cwds if c.is_relative_to(path)]
             if users:
                 raise Refused(f"refusing: {path} is the cwd of a running process ({users[0]})")
         if state not in ("present", "gone"):
@@ -197,7 +216,7 @@ def old(created_at: object) -> bool:
 def stale(repo: Repo, apply: bool) -> None:
     """stale_one for every receipt; a kept worktree is reported, not an error."""
     names = sorted(p.stem for p in repo.receipts.glob("*.json")) if repo.receipts.is_dir() else []
-    cwds = process_cwds()
+    cwds = process_cwds(repo.root / ".worktrees") if names else []
     for name in names:
         try:
             stale_one(repo, name, apply, cwds)

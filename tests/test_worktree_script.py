@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import select
+import shlex
 import shutil
 import signal
 import subprocess
@@ -269,6 +270,50 @@ def test_cancelled_prepare_leaves_orphan_and_deletes_nothing(repo: Path) -> None
     assert (repo / ".worktrees/w1").is_dir()
 
 
+def test_stale_apply_refuses_partial_lsof_results_without_changes(repo: Path) -> None:
+    assert prepare(repo).returncode == 0
+    ended = subprocess.Popen([sys.executable, "-c", ""])
+    ended.wait(GUARD)
+    record = receipt(repo)
+    data = json.loads(record.read_text())
+    record.write_text(json.dumps({**data, "owner_pid": ended.pid, "created_at": "2000-01-01T00:00:00Z"}))
+    git(repo, "update-ref", "refs/remotes/origin/main", "main")
+    worktrees = (repo / ".worktrees").resolve()
+    shim = repo.parent / "bin/lsof"
+    # A partial scan still finds the root cwd; only stderr distinguishes it from a usable result.
+    shim.write_text(
+        '#!/bin/sh\n'
+        'warn=yes\nscope=\n'
+        'while [ "$#" -gt 0 ]; do\n'
+        '    case "$1" in\n'
+        '        +w) warn=no ;;\n'
+        '        -w) warn=yes ;;\n'
+        '        +D) shift; scope=$1 ;;\n'
+        '    esac\n'
+        '    shift\n'
+        'done\n'
+        f'[ "$scope" = {shlex.quote(str(worktrees))} ] && [ "$PWD" = "$scope" ] || exit 3\n'
+        'printf "p123\\000\\nfcwd\\000n%s\\000\\n" "$scope"\n'
+        'if [ "$warn" = yes ]; then\n'
+        '    echo "lsof: WARNING: incomplete traversal" >&2\n'
+        'fi\n'
+        'exit 1\n'
+    )
+    shim.chmod(0o755)
+    before = record.read_bytes()
+    registered = git(repo, "worktree", "list", "--porcelain")
+
+    result = run(repo, "stale", "--apply")
+
+    assert (worktrees / "w1").is_dir(), "stale removed a worktree after a partial lsof scan"
+    assert record.read_bytes() == before
+    assert git(repo, "worktree", "list", "--porcelain") == registered
+    assert result.returncode == 2, result
+    assert "cannot check which worktrees are in use" in result.stderr
+    assert "lsof: WARNING: incomplete traversal" in result.stderr
+    assert not result.stdout
+
+
 def test_stale_removes_only_clean_pushed_unused_worktrees_of_dead_owners(repo: Path) -> None:
     ended = subprocess.Popen([sys.executable, "-c", ""])
     ended.wait(GUARD)
@@ -289,7 +334,20 @@ def test_stale_removes_only_clean_pushed_unused_worktrees_of_dead_owners(repo: P
     git(repo, "update-ref", "refs/remotes/origin/main", "main")
     (repo / ".worktrees/dirty/new.txt").write_text("work")
     git(repo / ".worktrees/unpushed", "commit", "-q", "--allow-empty", "-m", "local only")
-    busy = subprocess.Popen(["sleep", str(GUARD)], cwd=repo / ".worktrees/busy")
+    # Require source-side scoping without handing the script any protected path.
+    lsof = shutil.which("lsof")
+    assert lsof is not None
+    worktrees = (repo / ".worktrees").resolve()
+    shim = repo.parent / "bin/lsof"
+    shim.write_text(
+        '#!/bin/sh\nprev=\nfor arg do\n'
+        f'    if [ "$prev" = +D ] && [ "$arg" = {shlex.quote(str(worktrees))} ]; then\n'
+        f'        exec {shlex.quote(lsof)} "$@"\n'
+        '    fi\n    prev=$arg\ndone\necho "expected lsof scoped to .worktrees" >&2\nexit 1\n'
+    )
+    shim.chmod(0o755)
+    nested = worktrees / "busy/src/zeta"
+    busy = subprocess.Popen(["sleep", str(GUARD)], cwd=nested)
     try:
         dry = run(repo, "stale")
         assert f"dry run: would remove {(repo / '.worktrees/dead').resolve()} " in dry.stdout, dry.stderr

@@ -285,6 +285,7 @@ def pytest_configure(config: pytest.Config) -> None:
         "ZETA_TEST_AUDIT_LEDGER": guard._ledger,
         "ZETA_TEST_LIVE_HOME": live_home,
         "ZETA_TEST_OWNERSHIP_TOKEN": guard._ownership_token,
+        "ZETA_TEST_TCC_GUARD": "1",
     }.items():
         # test-contract: bootstrap isolate every pytest path and its subprocesses.
         monkeypatch.setenv(name, str(value))
