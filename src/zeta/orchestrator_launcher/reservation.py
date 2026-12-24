@@ -227,11 +227,19 @@ class SpawnReservation:
         row = self.snapshot(expected_home_fd=transaction.fd)
         wire.require(config.device_id == self.device and row["config_digest"] == config.digest,
                      "configuration_changed")
+        request = self._pending_control(transaction, row, receipt_id, "restart", now)
+        _lifecycle(row)._cas(request.expected_revision)
+        absent = self._process_and_lease_absent(row)
+        return self._transition(request.expected_revision, lambda life: life.begin_control(
+            request, old_process_and_lease_absent=absent,
+        ), max_active=config.max_active_launches, expected_home_fd=transaction.fd)
+
+    def _pending_control(self, transaction, row, receipt_id, action, now):
         owner = ControlOwner(transaction)
         with owner.locked() as (_, controls):
             self._control(transaction, owner, controls, row)
             control = controls.get(receipt_id)
-            wire.require(control is not None and control["action"] == "restart"
+            wire.require(control is not None and control["action"] == action
                          and control["custody"] == "dispatch_pending"
                          and control["target"] == {"device_id": self.device, "project_id": row["project_id"],
                                                    "session_id": row["node_session_id"], "attention_id": None},
@@ -240,11 +248,47 @@ class SpawnReservation:
             request = validate_dispatch(control["dispatch"]).request
             wire.require(isinstance(request, Control) and request.spawn_operation_digest == self.operation_digest,
                          "effect_conflict")
-        _lifecycle(row)._cas(request.expected_revision)
-        absent = self._process_and_lease_absent(row)
-        return self._transition(request.expected_revision, lambda life: life.begin_control(
-            request, old_process_and_lease_absent=absent,
-        ), max_active=config.max_active_launches, expected_home_fd=transaction.fd)
+        return request
+
+    def accept_resident_stop(self, receipt_id, *, epoch, generation, now):
+        """The resident commits only its own exact, authorized stop generation."""
+        from ..authority import AuthorityPolicy
+
+        with AuthorityPolicy(self.home)._transaction() as transaction:
+            row = self.snapshot(expected_home_fd=transaction.fd)
+            life = _lifecycle(row)
+            proof = _process(row, life)
+            wire.require(life.state == State.READY and proof is not None and (
+                proof.pid, proof.birth_token, proof.execution_epoch, proof.generation,
+            ) == (os.getpid(), live_birth(os.getpid()), epoch, generation), "effect_conflict")
+            request = self._pending_control(transaction, row, receipt_id, "stop", now)
+            self._transition(request.expected_revision, lambda prior: prior.begin_control(request, quiescent=True),
+                             expected_home_fd=transaction.fd)
+
+    def stop_resident(self, receipt_id):
+        """Send a bounded cooperative request, never a signal to a PID."""
+        from .process_control import request_stop, stop_path
+
+        row = self.snapshot()
+        life = _lifecycle(row)
+        if life.state == State.STOPPING:
+            return self.observe_stop()
+        proof = _process(row, life)
+        if life.state != State.READY or proof is None or row["adapter"] != "headless":
+            raise TransitionRefused(Refusal.OPERATION_BUSY)
+        result = request_stop(stop_path(self.home, self.operation_digest, proof.execution_epoch), proof, receipt_id)
+        if result == "not_quiescent":
+            raise TransitionRefused(Refusal.NOT_QUIESCENT)
+        return self.observe_stop()
+
+    def observe_stop(self):
+        row = self.snapshot()
+        life = _lifecycle(row)
+        if life.state != State.STOPPING or not self._process_and_lease_absent(row):
+            return life
+        return self._transition(life.revision, lambda prior: prior.finish_stop(
+            life.revision, process_and_lease_absent=True,
+        ))
 
     def commit(self, ticket: StartTicket, proof: ProcessProof) -> None:
         """StartBarrier: persist the single transferred execution generation."""

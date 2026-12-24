@@ -7,7 +7,7 @@ import os
 import re
 import signal
 from collections.abc import Callable
-from contextlib import nullcontext, suppress
+from contextlib import AsyncExitStack, nullcontext, suppress
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -15,7 +15,7 @@ from typing import Any, Literal
 
 from ..accounts.home import AccountHomes
 from ..attention_forks import read_attention_fork
-from ..authority import AuthorityPolicy
+from ..authority import AuthorityPolicy, AuthorityRefusal
 from ..config.settings import ResolvedConfig, SettingsError, load_settings
 from ..config.settings import resolve as resolve_settings
 from ..config.tool_policy import ToolPolicy
@@ -47,6 +47,9 @@ from ..core.session_tree_budget.ledger import (
 )
 from ..core.store import TranscriptLoadError
 from ..orchestrator_launcher.bootstrap import ReservedHandoff
+from ..orchestrator_launcher.process_control import stop_endpoint, stop_path
+from ..orchestrator_launcher.reservation import SpawnReservation
+from ..orchestrator_launcher.state import TransitionRefused
 from ..project_errors import ProjectNotFoundError, ProjectRegistryError
 from ..project_registry import Project
 from ..project_schema import PROJECT_ID_PATTERN
@@ -590,6 +593,7 @@ class ResidentSession:
         on_health_change: Callable[[ResidentHealth], None] | None = None,
         heartbeat_interval: float = RESIDENT_HEALTH_HEARTBEAT_SECONDS,
     ) -> None:
+        self._launch_endpoints = AsyncExitStack()
         self._home = home
         self._session_id = session_id
         self._project_id = project_id
@@ -779,6 +783,7 @@ class ResidentSession:
                 resident._process_state = resident._compute_live_process_state()
                 await resident._publish_health_now()
                 if _launcher_handoff is not None:
+                    await resident._serve_launcher_stop(_launcher_handoff)
                     await DeferredCancellation().finish(asyncio.to_thread(
                         _launcher_handoff.mark_resident_ready, resolved_home, session_id, project_id,
                         target.opened.store.execution_lease,
@@ -1127,6 +1132,35 @@ class ResidentSession:
         self._budget_snapshot = snapshot
         return snapshot
 
+    async def _serve_launcher_stop(self, handoff: ReservedHandoff) -> None:
+        lease = self._composition.opened.store.execution_lease
+        reservation = SpawnReservation(self._home, handoff.device, handoff.operation_digest)
+        path = await asyncio.to_thread(stop_path, self._home, handoff.operation_digest, lease.epoch, create=True)
+
+        async def accept(receipt_id):
+            if (self._admission_closed or self._shutdown_event.is_set()
+                    or not self._execution.idle_event.is_set() or self._loop.has_running_work
+                    or self._notification_task is not None or self._loop._inbox_delivery_in_flight
+                    or self._loop.store.pending_approval_page_now(limit=1).items):
+                return False
+            self._admission_closed = True
+            try:
+                await DeferredCancellation().finish(asyncio.to_thread(
+                    reservation.accept_resident_stop, receipt_id, epoch=lease.epoch,
+                    generation=handoff.generation, now=datetime.now(UTC),
+                ))
+            except (AuthorityRefusal, TransitionRefused, OSError, SessionError, StorageFormatError):
+                if not self._shutdown_latched:
+                    self._admission_closed = False
+                    self._execution.wake()
+                return False
+            self.request_shutdown("launcher_stop")
+            return True
+
+        await self._launch_endpoints.enter_async_context(stop_endpoint(
+            path, lease=lease, generation=handoff.generation, accept=accept,
+        ))
+
     def _install_signal_handlers(
         self, event_loop: asyncio.AbstractEventLoop
     ) -> tuple[int, ...]:
@@ -1225,6 +1259,8 @@ class ResidentSession:
         self._process_state = "stopping"
         self._inbox_turn_state = "stopping"
         self._publish_health()
+
+        await self._launch_endpoints.aclose()
 
         # 2. Detach resident inbox scheduling and abort any running turn via existing seam.
         self._detach_inbox_scheduling()

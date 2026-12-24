@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import ctypes
+import hashlib
 import os
 import socket
 import stat
@@ -50,6 +51,19 @@ def _frame(epoch: str, generation: int) -> bytes:
     return b"zeta-stop-v1\0" + bytes.fromhex(epoch) + generation.to_bytes(8, "big")
 
 
+def stop_path(home: Path, operation: str, epoch: str, *, create: bool = False) -> Path:
+    # Unix socket paths are short even when the session directory is not.
+    parent = Path("/tmp").resolve() / f"zeta-stop-{os.geteuid()}"
+    if create:
+        directory = private_dir(parent, create=True)
+        if isinstance(directory, Absent):
+            raise OSError("missing process control directory")
+        with directory:
+            pass
+    key = hashlib.sha256(os.fsencode(home.resolve()) + b"\0" + (operation + epoch).encode("ascii"))
+    return parent / key.hexdigest()[:48]
+
+
 def _socket_info(directory: int, name: str) -> os.stat_result:
     result = os.stat(name, dir_fd=directory, follow_symlinks=False)
     if (not stat.S_ISSOCK(result.st_mode) or stat.S_IMODE(result.st_mode) != 0o600
@@ -63,8 +77,8 @@ async def stop_endpoint(path: Path, *, lease, generation: int, accept):
     """Serve one fixed-size frame at a time, fenced by the runtime's exact lease.
 
     The caller owns the short, private runtime directory and the generation.
-    `accept` runs synchronously on the resident loop and must atomically verify
-    quiescence, close admission and latch shutdown when returning true.
+    `accept` takes the exact authority receipt digest. It must check quiescence,
+    close admission and commit the stop before returning true.
     """
     frame = _frame(lease.epoch, generation)
     lease.assert_owned()
@@ -80,15 +94,16 @@ async def stop_endpoint(path: Path, *, lease, generation: int, accept):
                 peer.setblocking(False)
                 async with asyncio.timeout(_TIMEOUT):
                     received = bytearray()
-                    while len(received) <= len(frame):
-                        block = await event_loop.sock_recv(peer, len(frame) + 1 - len(received))
+                    while len(received) <= len(frame) + 32:
+                        block = await event_loop.sock_recv(peer, len(frame) + 33 - len(received))
                         if not block:
                             break
                         received.extend(block)
-                    if received != frame:
-                        continue
-                    lease.assert_owned()
-                    stopped = accept()
+                if len(received) != len(frame) + 32 or not received.startswith(frame):
+                    continue
+                lease.assert_owned()
+                stopped = await accept("sha256:" + received[len(frame):].hex())
+                async with asyncio.timeout(_TIMEOUT):
                     await event_loop.sock_sendall(peer, b"s" if stopped else b"b")
             # The shutdown decision is final even if its requester disconnects
             # before receiving the acknowledgement.
@@ -128,10 +143,10 @@ def private_listener(path: Path):
                     os.unlink(path.name, dir_fd=directory.fd)
 
 
-def request_stop(path: Path, proof: ProcessProof) -> str:
+def request_stop(path: Path, proof: ProcessProof, receipt_id: str) -> str:
     """Only the connected process can confirm a stop; no pid-based fallback."""
     try:
-        frame = _frame(proof.execution_epoch, proof.generation)
+        frame = _frame(proof.execution_epoch, proof.generation) + bytes.fromhex(wire.digest(receipt_id)[7:])
         directory = private_dir(path.parent, create=False)
         if isinstance(directory, Absent):
             return "unavailable"

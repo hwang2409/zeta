@@ -22,7 +22,7 @@ from zeta.orchestrator_launcher.process_control import request_stop, stop_endpoi
 @pytest.mark.parametrize("lose_ack", (False, True))
 async def test_cooperative_stop_fences_process_lease_and_generation(tmp_path, monkeypatch, lose_ack):
     async def stop(path, proof):
-        return await await_or_fail(asyncio.to_thread(request_stop, path, proof), what="cooperative stop reply")
+        return await await_or_fail(asyncio.to_thread(request_stop, path, proof, "sha256:" + "1" * 64), what="cooperative stop reply")
 
     calls = []
     if lose_ack:
@@ -37,8 +37,8 @@ async def test_cooperative_stop_fences_process_lease_and_generation(tmp_path, mo
         # test-contract: seam lose only the acknowledgement after shutdown commits.
         monkeypatch.setattr(event_loop, "sock_sendall", send_or_disconnect)
 
-    def accept():
-        calls.append(None)
+    async def accept(receipt_id):
+        calls.append(receipt_id)
         return len(calls) == 2
 
     directory = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
@@ -60,7 +60,7 @@ async def test_cooperative_stop_fences_process_lease_and_generation(tmp_path, mo
                     assert await stop(path, proof) == "not_quiescent"
                     assert await stop(path, proof) == ("unavailable" if lose_ack else "signalled")
                     assert await stop(path, proof) == "unavailable"
-                    assert len(calls) == 2, "a committed stop must never re-enter shutdown after acknowledgement loss"
+                    assert calls == ["sha256:" + "1" * 64] * 2, "a committed stop must never re-enter shutdown after acknowledgement loss"
                 assert not path.exists()
                 assert await stop(path, proof) == "unavailable"
         finally:

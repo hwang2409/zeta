@@ -264,7 +264,7 @@ def test_remaining_control_actions_screen_every_free_form_field(action, path):
     "commit", "wrong_target", "duplicate", "expired", "missing", "second_receipt", "two_pending",
     "retained_body", "wrong_digest", "unknown_field", "noncanonical", "wrong_home",
     "interrupted_before_commit", "interrupted_after_commit", "expired_competing", "expired_retry_mismatch",
-    "expired_wrong_identity", "expired_two_pending", "launcher_cas", "resident_handoff",
+    "expired_wrong_identity", "expired_two_pending", "launcher_cas", "resident_handoff", "resident_stop",
 ))
 def test_initial_work_terminal_custody_requires_the_unique_exact_payload(tmp_path, monkeypatch, case):
     from dataclasses import replace
@@ -286,7 +286,7 @@ def test_initial_work_terminal_custody_requires_the_unique_exact_payload(tmp_pat
     home = tmp_path / ".zeta"
     trust = make_trust(home, epoch=30)
     policy_updates = {}
-    if case == "resident_handoff":
+    if case in {"resident_handoff", "resident_stop"}:
         from datetime import UTC, datetime
 
         from tests import test_authority_policy, test_mesh_authority_upgrade
@@ -314,7 +314,7 @@ def test_initial_work_terminal_custody_requires_the_unique_exact_payload(tmp_pat
         command = decode_control(wire.canonical({
             "version": 1, "action": "spawn", "operation_id": "test-initial-work", "project_id": project.project_id,
             "launcher_id": "resident", "profile_id": "general", "model": None, "workspace": {"kind": "project_root"},
-            "notify_on_complete": False, "initial_work": {"kind": "change_request", "title": title, "body": body},
+            "notify_on_complete": False, "initial_work": None if case == "resident_stop" else {"kind": "change_request", "title": title, "body": body},
         }))
         address = f"receiver/{project.project_id}/mesh-node"
         row = {"from": address, "from_session_id": target.session_id, "to": address,
@@ -346,7 +346,7 @@ def test_initial_work_terminal_custody_requires_the_unique_exact_payload(tmp_pat
         options = {"operation_digest": identity.operation_digest, "request_digest": identity.request_digest,
                    "session_id": session, "inbox": inbox}
 
-        if case == "resident_handoff":
+        if case in {"resident_handoff", "resident_stop"}:
             _assert_resident_handoff(tmp_path, trust, manager, command, target, inbox, row, before, decision)
             return
 
@@ -639,6 +639,7 @@ def _assert_resident_handoff(tmp_path, trust, manager, command, node, inbox, rel
     ))
     asyncio.run(provision_resident(reservation, config, command.request, trust.policy, manager, prepared))
     proof = start_resident(reservation, config)
+    expected = State.READY if command.request.initial_work is None else State.PROCESS_READY
     try:
         deadline = monotonic() + 10
         while monotonic() < deadline:
@@ -647,7 +648,7 @@ def _assert_resident_handoff(tmp_path, trust, manager, command, node, inbox, rel
             try:
                 health = read_resident_health(trust.home, session)
                 if (health.process["state"] in {"ready", "degraded"}
-                        and reservation.snapshot()["lifecycle"]["state"] == State.PROCESS_READY):
+                        and reservation.snapshot()["lifecycle"]["state"] == expected):
                     break
             except ResidentHealthNotFoundError:
                 pass
@@ -655,6 +656,32 @@ def _assert_resident_handoff(tmp_path, trust, manager, command, node, inbox, rel
         else:
             pytest.fail("launcher-created resident did not open its lease")
         assert health.process["pid"] == proof.pid
+        if expected == State.READY:
+            stop = decode_control(wire.canonical({
+                "version": 1, "action": "stop", "operation_id": "stop-test", "project_id": node.project_id,
+                "spawn_operation_id": command.request.operation_id,
+                "expected_revision": reservation.snapshot()["lifecycle"]["revision"],
+                "reason": "operator_requested",
+            }))
+            mid = "7" * 32
+            payload = _payload(dict(relay_row, body=stop.canonical.decode()), mid)
+            envelope = trust.envelope("work.request", payload, operation="relay:" + mid, target=asdict(node),
+                                      one_shot=False, certificate_id=trust.session_certificate)
+            effect = _RelayControlEffect(_CONTROL_ADAPTER, {"id": mid}, stop, node, payload, False)
+            accepted = trust.policy.admit(envelope, payload, node, AdmissionFacts(
+                source_project=node.project_id, budget=SessionTreeBudget(trust.home, node.session_id, "a" * 32),
+            ), effect=effect)
+            assert accepted.result == "permit", accepted.reason
+            assert reservation.stop_resident(accepted.receipt_id).state in {State.STOPPING, State.STOPPED}
+            deadline = monotonic() + 10
+            while monotonic() < deadline:
+                if reservation.observe_stop().state == State.STOPPED:
+                    break
+                sleep(0.05)
+            else:
+                pytest.fail("cooperative stop did not release the exact process and lease")
+            assert read_resident_health(trust.home, session).process["state"] == "stopped"
+            return
         mid = "5" * 32
         work = dict(relay_row, id=mid, to=address, to_session_id=session, title="relay work", body="check status",
                     created_at=wire.ts(trust.clock.now), expires_at=wire.ts(trust.clock.now + timedelta(minutes=1)))
