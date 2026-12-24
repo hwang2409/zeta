@@ -699,6 +699,12 @@ def _assert_resident_handoff(tmp_path, trust, manager, command, node, inbox, rel
             else:
                 pytest.fail("cooperative stop did not release the exact process and lease")
             return
+        with trust.policy._transaction() as transaction:
+            revision, _ = reservation.begin_publication(
+                transaction, reservation.snapshot()["lifecycle"]["revision"], now=trust.clock.now,
+            )
+            committed = reservation.commit_publication(transaction, revision, inbox=inbox, now=trust.clock.now)
+        assert committed.state == State.PROCESS_READY
         mid = "5" * 32
         work = dict(relay_row, id=mid, to=address, to_session_id=session, title="relay work", body="check status",
                     created_at=wire.ts(trust.clock.now), expires_at=wire.ts(trust.clock.now + timedelta(minutes=1)))

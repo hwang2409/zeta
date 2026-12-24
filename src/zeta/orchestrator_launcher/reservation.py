@@ -325,7 +325,7 @@ class SpawnReservation:
                 wire.require(control["custody"] != "expired", "expired")
                 if ready:
                     life = life.advance(life.revision, State.PROCESS_READY)
-                    if life.publication in (Publication.NONE, Publication.COMMITTED):
+                    if life.publication == Publication.NONE:
                         life = life.advance(life.revision, State.READY)
                     row["lifecycle"] = asdict(life)
                     self._save(publish, active, row)
