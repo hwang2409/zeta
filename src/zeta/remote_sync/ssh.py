@@ -91,10 +91,12 @@ _REMOTE_OPEN_CREATED = f"\n_CREATE_RACE_RETRIES = {_CREATE_RACE_RETRIES}\n{inspe
 _REMOTE_WRITER_EPOCH = rf'''
 import contextlib, fcntl, json, os, pathlib, secrets, stat, sys, time
 from pathlib import Path
+from datetime import datetime, timezone
 _PROJECT_LOCKS_FEATURE_EPOCH = {FEATURE_EPOCHS[StorageFeature.PROJECT_LOCKS]}
 _SESSION_INCARNATION_EPOCH = {FEATURE_EPOCHS[StorageFeature.SESSION_INCARNATION]}
 _WRITER_EPOCH = WRITER_EPOCH = {writer_epoch()}
 _MESH_STATUS_EPOCH = {storage_format._MESH_STATUS_EPOCH}
+_ROOT_AUTHORIZATION_EPOCH = {storage_format.ROOT_AUTHORIZATION_EPOCH}
 FENCE = {bootstrap.FENCE!r}
 RECEIVERS = {bootstrap.RECEIVERS!r}
 EMPTY_HEAD = {bootstrap.EMPTY_HEAD!r}
@@ -112,6 +114,27 @@ def _epoch_fail(reason): print(f"zeta-remote: {{reason}}", file=sys.stderr); sys
 {_REMOTE_LEASE_HOME}
 {_REMOTE_OPEN_CREATED}
 
+def _require_remote_root_writer(home_fd):
+    # The standalone writer cannot validate provisioned v2 authority without
+    # zeta. It can continue to write homes that have never configured authority.
+    try:
+        try:
+            mesh = os.open("mesh", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=home_fd)
+        except FileNotFoundError:
+            return
+        try:
+            for name in ("authority-upgrade.v1.json", "authority.json"):
+                try:
+                    os.stat(name, dir_fd=mesh, follow_symlinks=False)
+                except FileNotFoundError:
+                    continue
+                _epoch_fail("root_migration_incomplete" if name != "authority.json"
+                            else "epoch-28 authority requires a zeta writer on the remote host")
+        finally:
+            os.close(mesh)
+    except OSError:
+        _epoch_fail("root_migration_incomplete")
+
 def _writer_epoch(home):
     # storage_format.open_writer's lease: bootstrap only an empty home, then
     # retain a shared stored-format lease for the life of this program.
@@ -128,13 +151,15 @@ def _writer_epoch(home):
         if reason: _epoch_fail(f"{{_missing_manifest_text(home)}} on the remote host, with ZETA_HOME set to that path")
         with os.fdopen(os.open(_MANIFEST, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=home_fd)) as stream:
             manifest = json.load(stream)
+        if type(manifest) is not dict or set(manifest) != {{"writer_epoch"}}: _epoch_fail("remote stored-format manifest is invalid")
+        epoch = manifest.get("writer_epoch")
+        if type(epoch) is not int or epoch < 1 or epoch > _WRITER_EPOCH: _epoch_fail(f"remote stored-format epoch {{epoch!r}} is unsupported (this zeta writes epoch {{_WRITER_EPOCH}})")
+        if epoch >= _ROOT_AUTHORIZATION_EPOCH:
+            _require_remote_root_writer(home_fd)
     except (OSError, ValueError):
         os.close(lock_fd); _epoch_fail("remote stored-format manifest is unreadable")
     finally:
         os.close(home_fd)
-    if type(manifest) is not dict or set(manifest) != {{"writer_epoch"}}: _epoch_fail("remote stored-format manifest is invalid")
-    epoch = manifest.get("writer_epoch")
-    if type(epoch) is not int or epoch < 1 or epoch > _WRITER_EPOCH: _epoch_fail(f"remote stored-format epoch {{epoch!r}} is unsupported (this zeta writes epoch {{_WRITER_EPOCH}})")
     _LEASE = (lock_fd, epoch)
     return epoch
 '''

@@ -73,7 +73,7 @@ def _fake_owner(monkeypatch, is_type):
             return SimpleNamespace(st_mode=info.st_mode, st_uid=os.getuid() + 1, st_nlink=info.st_nlink)
         return info
 
-    monkeypatch.setattr(credential.os, "fstat", fstat)
+    monkeypatch.setattr(os, "fstat", fstat)
 
 
 def test_roundtrip_and_atomic_publication(tmp_path, monkeypatch):
@@ -88,8 +88,8 @@ def test_roundtrip_and_atomic_publication(tmp_path, monkeypatch):
         calls.append("rename")
         return replace(*args, **kwargs)
 
-    monkeypatch.setattr(credential.os, "fsync", record_fsync)
-    monkeypatch.setattr(credential.os, "replace", record_replace)
+    monkeypatch.setattr(os, "fsync", record_fsync)
+    monkeypatch.setattr(os, "replace", record_replace)
     assert load_credential(tmp_path) is None
     original, updated = _credential(), _credential()
     path = save_credential(tmp_path, original)
@@ -111,7 +111,7 @@ def test_failure_before_rename_keeps_original_and_removes_temporary(tmp_path, mo
     def fail(_fd):
         raise OSError(errno.EIO, updated.bearer)
 
-    monkeypatch.setattr(credential.os, "fsync", fail)
+    monkeypatch.setattr(os, "fsync", fail)
     with pytest.raises(CredentialError, match="cannot write") as error:
         save_credential(tmp_path, updated, replace=True)
     assert updated.bearer not in repr(error.value)

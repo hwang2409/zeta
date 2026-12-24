@@ -30,6 +30,7 @@ WRITE_COMMAND = "uv run python -m zeta.server.protocol_schema --write"
 # one line per feature for the feature table; requirements and implications come from FeatureDescriptor
 FEATURE_EFFECTS: dict[FeatureDescriptor, str] = {
     FeatureDescriptor.MESH_STATUS_V1: "Publish closed signed status and read verified mesh snapshots.",
+    FeatureDescriptor.SERVE_CONTROLLER_AUTH_V1: "Authenticate a named controller by direct challenge-response on an enrolled epoch-28 home.",
     FeatureDescriptor.MESH_AUTHORITY_V1: "Inspect public authority, attest active deliveries, activate signed policy, and recover with signed CAS.",
     FeatureDescriptor.IDEMPOTENT_NEW_SESSION_V1: (
         'protocol 1.1 or later: recover the exact session created by `new_session(operation_id)` on an enabled home'
@@ -382,7 +383,8 @@ def bundle() -> str:
         "methods": {
             item.wire: {
                 "since": item.since or "1.0", "feature": item.feature, "access": item.access.value,
-                "control_lane": item.control_lane, **methods.METHODS[item.wire],
+                "control_lane": item.control_lane, **({"direct_only": True} if getattr(item, "direct_only", False) else {}),
+                **methods.METHODS[item.wire],
             }
             for item in served.values()
         },

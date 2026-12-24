@@ -161,12 +161,11 @@ class SlashHandlerMixin(TelemetryPanelMixin):
         return build_slash_status(self._status_snapshot())
 
     def mesh_status_input(self):
-        from ...authority import AuthorityPolicy
         from ...authority.signer import inspect_authority
 
         home = self._zeta_home or env_home()
         signer = self._authority_signer
-        policy = signer.policy if signer is not None else AuthorityPolicy(home)
+        policy = self._authority_policy
         if policy.home != home.absolute():
             raise ValueError("authority signer must use the TUI home")
         viewed = self._viewed_session_path().name

@@ -13,6 +13,7 @@ from collections.abc import Callable
 from contextlib import AsyncExitStack
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from ..config.tool_policy import parse_tool_patterns
@@ -495,6 +496,7 @@ def build_parser() -> argparse.ArgumentParser:
     storage_format_advance.add_argument(
         "--target-epoch", type=int, default=writer_epoch()
     )
+    storage_format_advance.add_argument("--root-migration", type=Path)
     completion_parser = commands.add_parser(
         "completion",
         help="print a static shell completion script",
@@ -1312,8 +1314,10 @@ def _main(argv: list[str] | None = None) -> int:
         return _run_inbox(args)
     if args.command == "serve":
         from ..server import ServerAlreadyListeningError, ZetaServer, run_server
+        from .process_name import ensure_darwin_process_name_after_admission
 
         try:
+            ensure_darwin_process_name_after_admission(env_home())
             server = ZetaServer(
                 cwd=args.cwd,
                 socket_path=args.socket_path,
@@ -1370,6 +1374,7 @@ def _main(argv: list[str] | None = None) -> int:
                 env_home(),
                 expected_epoch=args.expected_epoch,
                 target_epoch=args.target_epoch,
+                root_migration=args.root_migration,
             )
         except StorageFormatError as exc:
             print(f"zeta storage-format: {exc}", file=sys.stderr)
@@ -1383,8 +1388,13 @@ def _main(argv: list[str] | None = None) -> int:
         parser.error("--force-provider requires --model")
     if args.prompt is not None:
         from ..runtime.headless import run_headless
+        from .process_name import ensure_darwin_process_name_after_admission
 
-        return run_headless(args, args.prompt)
+        return run_headless(
+            args,
+            args.prompt,
+            before_writers=ensure_darwin_process_name_after_admission,
+        )
     if args.format != "text":
         parser.error("--format requires --print")
     return _run_tui_command(args, entrypoint, original_argv)

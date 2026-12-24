@@ -56,6 +56,7 @@ _MODULES = {
     # Product modules whose job is one of the categories: a test that uses them starts
     # real processes, ptys, sockets, or lock files even if its own code never does.
     "zeta.core.process": PROCESSES,
+    "zeta.cli.process_name": PROCESSES,
     "zeta.tools.bash": PROCESSES,
     "zeta.tools.zeta_background": PROCESSES,
     "zeta.tools._shared.process": PROCESSES,
@@ -89,6 +90,7 @@ _MODULES = {
     "zeta.remote.host": SOCKETS,
     "zeta.locking": FILE_LOCKS,
     "zeta.authority.store": FILE_LOCKS,
+    "zeta.authority.controller_policy": FILE_LOCKS,
     "zeta.mesh_status.store": FILE_LOCKS,
     "zeta.relay.authority": FILE_LOCKS,
     "zeta.remote_sync.operation": FILE_LOCKS,

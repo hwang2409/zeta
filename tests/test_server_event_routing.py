@@ -29,14 +29,17 @@ from zeta.storage_format import advance
 ])
 @pytest.mark.asyncio
 async def test_event_routing_table(tmp_path: Path, transport: Transport, case: str, monkeypatch: pytest.MonkeyPatch) -> None:
-    assert len(EventDescriptor) == 59
+    assert len(EventDescriptor) == 62
     assert Counter(event.destination for event in EventDescriptor) == {
-        "session": 51, "connection": 2, "global": 6,
+        "session": 51, "connection": 2, "global": 9,
     }
     assert EventDescriptor.SESSION_TREE_BUDGET_WINDOW_CHANGED.features == {"session_tree_budget_windows_v1"}
     for event in (EventDescriptor.MESH_STATUS_CHANGED, EventDescriptor.MESH_STATUS_VERIFIED,
                   EventDescriptor.MESH_STATUS_INVALIDATED):
         assert event.destination == "global" and event.features == {"mesh_status_v1"}
+    for event in (EventDescriptor.ROOT_AUTHORIZATION_REQUIRED, EventDescriptor.ROOT_AUTHORIZATION_CHANGED,
+                  EventDescriptor.ROOT_AUTHORIZATION_AVAILABILITY_CHANGED):
+        assert event.destination == "global" and event.features == {"mesh_authority_v1"}
     if case == "notification-context":
         await asyncio.to_thread(advance, tmp_path, expected_epoch=0, target_epoch=17)
     server = replay_server(tmp_path, transport, _backend_factory)

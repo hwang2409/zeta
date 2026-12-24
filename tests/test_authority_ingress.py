@@ -27,7 +27,7 @@ from zeta.project_inbox_replies import poll_snapshot
 from zeta.project_registry import ProjectRegistry
 from zeta.protocol.types import ToolCall
 from zeta.session_retention import RetentionPlanner
-from zeta.storage_format import StorageFormatError, open_writer, writer_epoch
+from zeta.storage_format import StorageFormatError, open_writer
 from zeta.tools.approval_gate import ApprovalAuthority, ApprovalGate
 
 pytestmark = pytest.mark.platform
@@ -39,7 +39,7 @@ class Cut(Exception):
 
 @pytest.fixture
 def mesh(tmp_path, request):
-    trust = make_trust(tmp_path / ".zeta", epoch=getattr(request, "param", writer_epoch()))
+    trust = make_trust(tmp_path / ".zeta", epoch=getattr(request, "param", 27))
     scope = {"projects": ["*"], "machines": ["receiver"], "conditions": []}
     trust.bootstrap(grants=[dict(scope, capability=cap) for cap in ("attention.reply", "work.request")])
     registry = ProjectRegistry(trust.home / "projects")
@@ -219,7 +219,7 @@ def test_attention_other_replies_stay_open(mesh, case):
 
 
 @pytest.mark.asyncio
-async def test_approval_needs_exact_root_and_delivery_narrowing_wins(mesh):
+async def test_generic_approval_cannot_become_a_root_effect_owner(mesh):
     env, trust, cert, _ = mesh
     cap = "feature.first_port"
     target = AuthorityTarget("receiver", env.project)
@@ -234,13 +234,14 @@ async def test_approval_needs_exact_root_and_delivery_narrowing_wins(mesh):
     async def run(**kwargs):
         return await gate.run(call, {}, signal, lambda current: current, capability=capability, **kwargs)
 
-    assert "tap_required" in (await run()).result.content
+    assert "root_effect_owner_unavailable" in (await run()).result.content
     action = ApprovalAuthority(cap)
-    assert "tap_required" in (await run()).result.content
+    assert "root_effect_owner_unavailable" in (await run()).result.content
     action = ApprovalAuthority(cap, root)
     assert (await run(floor="deny")).result is not None
-    assert (await run()).result is None
-    assert "operation_replayed" in (await run()).result.content
+    before = trust.record.read_bytes()
+    assert "root_effect_owner_unavailable" in (await run()).result.content
+    assert trust.record.read_bytes() == before
 
 
 def test_attention_pending_cut_does_not_publish_and_exact_retry_can_apply(mesh, monkeypatch):
@@ -267,9 +268,9 @@ def test_attention_pending_cut_does_not_publish_and_exact_retry_can_apply(mesh, 
 @pytest.mark.asyncio
 async def test_approval_rechecks_narrowing_after_the_hook(mesh):
     env, trust, _, _ = mesh
-    cap = "feature.first_port"
+    cap = "repo.merge"
     target = AuthorityTarget("receiver", env.project)
-    inquiry = request(trust, cap, target, b"exact port", operation="narrow-after-hook")
+    inquiry = request(trust, cap, target, b'{"force":false}', operation="narrow-after-hook")
     action = ApprovalAuthority(cap, inquiry)
 
     def narrow(*_):

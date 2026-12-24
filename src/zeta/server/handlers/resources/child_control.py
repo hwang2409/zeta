@@ -63,10 +63,8 @@ def _active(runtime, params):
 async def child_run_spawn(client, request_id, params, controller):
     from ....agent.child_run_owner import ChildControlError
     from ....agent.runner import spawn_child
-    from ....core.child_spawn_operation import (
-        ChildSpawnOperationIdentity,
-        canonical_wire_worktree,
-    )
+    from ....core.child_spawn_operation import ChildSpawnOperationIdentity
+    from ....worktrees.request import canonical_wire_worktree
     from ...protocol import ErrorDescriptor, invalid_resource_params, resource_error
 
     idempotent_negotiated = IDEMPOTENT_FEATURE in client.features

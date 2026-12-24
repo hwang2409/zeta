@@ -38,8 +38,12 @@ def _blocker(value):
 
 
 def validate(value):
-    facts = w.exact(value, "tap_operation_ids terminal retry_pending recovery_pending budget blockers")
+    facts = w.exact(value, "tap_operation_ids tap_expiries terminal retry_pending recovery_pending budget blockers")
     w.sequence(facts["tap_operation_ids"], w.oid, 32, order=lambda oid: oid)
+    deadlines = facts["tap_expiries"]
+    w.require(type(deadlines) is list and len(facts["tap_operation_ids"]) == len(deadlines))
+    for expiry in deadlines:
+        w.timestamp(expiry)
     terminal = facts["terminal"]
     if terminal is not None:
         w.exact(terminal, "result_id state request_source notify_on_complete")
@@ -51,13 +55,17 @@ def validate(value):
     for field in ("retry_pending", "recovery_pending"):
         w.require(type(facts[field]) is bool)
         w.require(not facts[field] or (terminal is not None and terminal["state"] == "failed"))
-    budget = w.exact(facts["budget"], "used limit exhausted")
+    budget = w.exact(facts["budget"], "used limit exhausted metric scope")
     used, limit, exhausted = budget["used"], budget["limit"], budget["exhausted"]
     w.require(type(exhausted) is bool)
     if used is None or limit is None:
         w.require(used is None and limit is None and not exhausted)
+        w.require(budget["metric"] is None and budget["scope"] is None)
     else:
         w.require(w.integer(used) < w.integer(limit, 1) or exhausted)
+        w.enum(budget["metric"], ("requests", "tokens", "provider_turns"))
+        if budget["scope"] != "lifetime":
+            w.day(budget["scope"])
     w.sequence(facts["blockers"], _blocker, 32, order=lambda row: row["blocker_id"])
     w.require(len(w.canonical(facts)) <= MAX_BYTES, "object_too_large")
 

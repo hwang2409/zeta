@@ -689,3 +689,54 @@ def test_default_tool_policy_keeps_provider_request_bytes_identical(
         value, separators=(",", ":"), sort_keys=True
     ).encode()
     assert encode(payloads(explicit_default)) == encode(payloads(baseline))
+
+
+@pytest.mark.asyncio
+@pytest.mark.platform
+async def test_prepared_session_tool_policy_survives_retry_and_wider_tui_resume(tmp_path, monkeypatch):
+    from zeta.config.tool_policy import ToolPolicy
+    from zeta.core.session import SessionManager
+    from zeta.core.session_operation import InitialSessionSettings
+    from zeta.core.session_operation.transaction import PreparedInitialSession
+    from zeta.tui.app import create_app
+
+    home = tmp_path / "home"
+    home.mkdir(mode=0o700)
+    monkeypatch.setenv("ZETA_HOME", str(home))
+    monkeypatch.chdir(tmp_path)
+    prepared = PreparedInitialSession(
+        InitialSessionSettings("codex", "gpt-5.4", str(tmp_path.resolve()), "deny"),
+        tool_allow=("read", "bash"),
+    ).narrow_tools(ToolPolicy.create(("read", "write"), ("bash",)))
+    manager = await asyncio.to_thread(SessionManager, home)
+    operation = await manager.create_or_recover_operation("tool-profile", {}, prepare=lambda: prepared)
+    try:
+        session_id = operation.generation.session_id
+    finally:
+        operation.close()
+
+    def never_prepare():
+        pytest.fail("an exact retry must not re-resolve the policy")
+
+    retry = await manager.create_or_recover_operation("tool-profile", {}, prepare=never_prepare)
+    try:
+        assert retry.duplicate and retry.generation.session_id == session_id
+        assert retry.opened.metadata.approval_mode == "deny"
+        assert retry.opened.metadata.tool_allow_layers == (("read", "bash"), ("read", "write"))
+        assert retry.opened.metadata.tool_deny == ("bash",)
+    finally:
+        retry.close()
+    app = await asyncio.to_thread(create_app, build_parser().parse_args([
+        "--resume", session_id, "--provider", "codex", "--tools", "read,write,bash",
+    ]))
+    try:
+        registry = app.loop.tool_registry
+        assert registry.tool_is_allowed("read")
+        assert not registry.tool_is_allowed("write")
+        assert not registry.tool_is_allowed("bash")
+        assert app.approval_policy.default == "deny"
+        assert manager.read_metadata(session_id).tool_allow_layers == (
+            ("read", "bash"), ("read", "write"), ("read", "write", "bash"),
+        )
+    finally:
+        await app.close()

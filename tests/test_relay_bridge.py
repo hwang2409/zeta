@@ -691,10 +691,10 @@ async def test_signed_relay_recovers_exact_effect(tmp_path, monkeypatch, caplog,
     )
     from zeta.authority.session import SessionPreparation
     from zeta.core.session import SessionManager
-    from zeta.storage_format import writer_epoch
+    from zeta.storage_format import ROOT_AUTHORIZATION_EPOCH
 
     home = tmp_path / ".zeta"
-    trust = await asyncio.to_thread(make_trust, home, epoch=writer_epoch())
+    trust = await asyncio.to_thread(make_trust, home, epoch=ROOT_AUTHORIZATION_EPOCH - 1)
     await asyncio.to_thread(trust.bootstrap)
     _, registry, _, project = await asyncio.to_thread(_projects, tmp_path)
     h = _Harness(home, registry, project.project_id)
