@@ -313,16 +313,21 @@ class AgentNotificationMixin:
         self._notification_turn_scheduled = False
         self._turn_active = True
         mesh = getattr(self, "mesh_status_owner", None)
-        if mesh is not None:
-            mesh.changed()
         if mesh is not None and occurrence_turn_id is None:
             from ..mesh_status.occurrence import TurnBinding
 
             occurrence_turn_id = uuid.uuid4().hex
-            await self.store.begin_wake_occurrence(TurnBinding(
-                occurrence_turn_id, wake_request.source if wake_request is not None else None,
-                wake_request.notify if wake_request is not None else False,
-            ))
+            try:
+                await self.store.begin_wake_occurrence(TurnBinding(
+                    occurrence_turn_id, wake_request.source if wake_request is not None else None,
+                    wake_request.notify if wake_request is not None else False,
+                ))
+            except BaseException:
+                self._turn_active = False
+                mesh.changed()
+                raise
+        if mesh is not None:
+            mesh.changed()
         self._mesh_occurrence_id = occurrence_turn_id if mesh is not None else None
         turn_id = occurrence_turn_id
         telemetry = self.telemetry
