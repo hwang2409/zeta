@@ -261,7 +261,6 @@ class ZetaServer:
         self._frame_writes = FrameWriteOwner()
         self._idle_drain: asyncio.Task[None] | None = None
         self._stop_mesh_events = None
-        self._stop_mesh_status = None
         self._close_task: CloseOnce | None = None
         self.foreground_event_publisher = foreground_event_publisher or ForegroundEventPublisher()
         self._account_homes = None if self._borrowed else runtime.account_homes
@@ -501,11 +500,9 @@ class ZetaServer:
             except BaseException:
                 await self.close()
                 raise
-        from .handlers.resources.mesh import watch_mismatches
-        from .handlers.resources.mesh_status import watch as watch_mesh_status
+        from .handlers.resources.mesh_status import watch_mesh_events
 
-        self._stop_mesh_events = await watch_mismatches(self)
-        self._stop_mesh_status = await watch_mesh_status(self)
+        self._stop_mesh_events = await watch_mesh_events(self)
         self._idle_drain = asyncio.create_task(_drain_released_leases())
         if self._foreground_event_publisher is not None:
             self._foreground_subscription = self._foreground_event_publisher.subscribe()
@@ -563,11 +560,8 @@ class ZetaServer:
         await attempt(self._close_foreground_events())
         if self._retention_owner is not None:
             await attempt(self._retention_owner.stop())
-        if self._stop_mesh_status is not None:
-            await self._stop_mesh_status()
-            self._stop_mesh_status = None
         if self._stop_mesh_events is not None:
-            self._stop_mesh_events()
+            await attempt(self._stop_mesh_events())
             self._stop_mesh_events = None
         if self._idle_drain is not None:
             self._idle_drain.cancel()

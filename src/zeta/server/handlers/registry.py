@@ -293,7 +293,12 @@ async def resume(client, request_id, params, controller):
 
 
 async def send(client, request_id, params, controller):
-    return await controller.control.deliveries.send(controller, params, client.features, ingress=client)
+    control = controller.control
+    signer = client.server.authority_signer
+    if (signer is not None and signer.session_id == controller.runtime.session_id
+            and (delivery := signer.current_delivery(client)) is not None):
+        return await control.deliveries.send(controller, params, client.features, ingress=delivery)
+    return await control.deliveries.send(controller, params, client.features)
 
 
 async def steer(client, request_id, params, controller):

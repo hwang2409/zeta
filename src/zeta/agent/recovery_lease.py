@@ -64,12 +64,20 @@ def _open_owner(root, path, stores, leases):
 
     for store in stores:
         if store.session_dir == path and not store._closed:
-            return store
+            return _on_worker(store, leases)
     store = open_child_store(root, path)
     w.require(store is not None, "wake_source_unavailable")
     leases.enter_context(store)
     w.require(leases.enter_context(store.orphan_recovery_lease()), "wake_source_unavailable")
     return store
+
+
+def _on_worker(store: ConversationStore, leases: ExitStack) -> ConversationStore:
+    """Keep a live execution lease, but never mutate a foreign resident store."""
+    owner = store._owner_thread_id
+    if owner is None or owner == threading.get_ident():
+        return store
+    return leases.enter_context(store._new_persistent_durable_writer())
 
 
 def settle_child_occurrence(root, target, identity, stores=(), *, owners=None):
@@ -100,6 +108,7 @@ def settle_child_occurrence(root, target, identity, stores=(), *, owners=None):
 
     w.require(":" not in owner_session_id(root.session_dir), "wake_source_unavailable")
     with ExitStack() as leases:
+        root = _on_worker(root, leases)
         receipt = None
         if receipts:
             (source_path, source_marker), = receipts

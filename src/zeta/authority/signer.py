@@ -30,6 +30,11 @@ class ActiveDelivery:
     event_id: str
     notify_on_complete: bool
 
+    def capture_turn(self, turn_id: str):
+        from ..mesh_status.occurrence import TurnBinding
+
+        return TurnBinding(turn_id, self.source_class, self.notify_on_complete)
+
 
 class AuthoritySigner:
     """One front-door session. The verified ingress owns the delivery lifetime.
@@ -81,14 +86,6 @@ class AuthoritySigner:
     def current_delivery(self, owner: object) -> ActiveDelivery | None:
         with self._lock:
             return self._active.get(owner)
-
-    def capture_turn(self, owner: object, turn_id: str):
-        from ..mesh_status.occurrence import TurnBinding
-
-        with self._lock:
-            active = self._active.get(owner)
-            return TurnBinding(turn_id, None if active is None else active.source_class,
-                               False if active is None else active.notify_on_complete)
 
     def _require_active(self, delivery: ActiveDelivery | None) -> None:
         with self._lock:

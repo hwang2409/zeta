@@ -337,9 +337,13 @@ async def test_completed_inbox_wake_does_not_repeat_after_sigterm(
             if torn:
                 # Simulate a durable prefix of the append: keep the receipt but
                 # lose the final turn_end row. It must not suppress retry.
-                assert rows[-1]["type"] == "turn_end"
-                assert rows[-2]["data"].get("message_ids") == [message_id]
-                transcript.write_bytes(b"".join(lines[:-1]))
+                end_index = next(i for i, row in enumerate(rows) if row["type"] == "turn_end")
+                assert rows[end_index - 1]["data"].get("message_ids") == [message_id]
+                if origin == "relay":
+                    assert rows[end_index + 1]["data"] == {
+                        "op": "terminal", "turn_id": start["data"]["turn_id"], "state": "completed",
+                    }
+                transcript.write_bytes(b"".join(lines[:end_index]))
             [claim] = (home / "projects" / project_id / "inbox" / "wake").glob("*.wake")
             # Expire the real 10-second claim without a wall-clock sleep.
             expired = time.time() - 11

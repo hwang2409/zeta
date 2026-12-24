@@ -9,7 +9,6 @@ import fcntl
 import hashlib
 import json
 import os
-import secrets
 import stat
 import sys
 import threading
@@ -25,6 +24,7 @@ from typing import Any, Final, Self
 
 from ._unix_permissions import Absent, private_dir
 from .locking import format_lock, open_created, shape_lock
+from .mesh_status.bootstrap import _initialize_fresh_mesh_status, _publish_format_file
 from .session_incarnation import migrate_incarnations
 
 WRITER_EPOCH: Final = 26
@@ -994,7 +994,8 @@ def _lease_home(fd: int, home: Path, home_fd: int) -> str:
         # the pid lets a waiting first start name this process; the lock is not stored state
         os.pwrite(fd, f"{os.getpid()}\n".encode(), 0)
         try:
-            _initialize_mesh_status(home_fd, 0, WRITER_EPOCH)
+            if WRITER_EPOCH >= _MESH_STATUS_EPOCH:
+                _initialize_fresh_mesh_status(home_fd)
             _publish_manifest(home_fd, WRITER_EPOCH)
         finally:
             os.ftruncate(fd, 0)
@@ -1067,20 +1068,7 @@ def _open_writer(home: Path, home_fd: int, identity: tuple[int, int], capability
 
 
 def _publish_manifest(home_fd: int, epoch: int) -> None:
-    temporary = f".{_MANIFEST}.{secrets.token_hex(16)}.tmp"
-    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=home_fd)
-    try:
-        with os.fdopen(fd, "wb") as stream:
-            stream.write(f'{{"writer_epoch":{epoch}}}\n'.encode())
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temporary, _MANIFEST, src_dir_fd=home_fd, dst_dir_fd=home_fd)
-        os.fsync(home_fd)
-    finally:
-        try:
-            os.unlink(temporary, dir_fd=home_fd)
-        except FileNotFoundError:
-            pass
+    _publish_format_file(home_fd, _MANIFEST, f'{{"writer_epoch":{epoch}}}\n'.encode())
 
 
 @contextmanager
@@ -1109,6 +1097,9 @@ def offline_home(home: Path):
         if epoch > WRITER_EPOCH:
             raise StorageFormatError("stored format is newer than writer capability")
         yield epoch, fd
+
+
+_MESH_STATUS_EPOCH = FEATURE_EPOCHS[StorageFeature.MESH_STATUS_RECEIVERS]
 
 
 def _initialize_mesh_status(fd: int, observed: int, target: int) -> None:

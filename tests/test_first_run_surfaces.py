@@ -167,6 +167,7 @@ def test_browser_failure_shows_url_and_esc_or_sigint_drains_login(tmp_path, canc
     assert not (tmp_path / "home").exists()
     assert {str(p.relative_to(tmp_path / "auth")) for p in (tmp_path / "auth").rglob("*") if p.is_file()} == {
         "storage-format.json", ".storage-format.lock", "account-locks/anthropic/login.lock",
+        "mesh/status.fence", "mesh/status_receivers.v1.json",
     }
 
 

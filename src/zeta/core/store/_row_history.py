@@ -348,12 +348,12 @@ class TurnHistoryMixin:
 
     async def append_turn_end_async(
         self: ConversationStore, turn_id: str, reason: TurnEndReason,
-        *, inbox_message_ids: tuple[str, ...] = (), mesh=False, notification_retry=False, retry_batch=None,
+        *, inbox_message_ids: tuple[str, ...] = (), notification_retry=False, retry_batch=None,
     ) -> None:
         data = {"turn_id": turn_id, "reason": reason}
         validate_turn_end_data(data)
         await self._commit_storage_command(_AppendTurnEndCommand(
-            data=data, inbox_message_ids=inbox_message_ids if reason == "completed" else (), mesh=mesh, notification_retry=notification_retry, retry_batch=retry_batch,
+            data=data, inbox_message_ids=inbox_message_ids if reason == "completed" else (), notification_retry=notification_retry, retry_batch=retry_batch,
         ))
 
 

@@ -322,7 +322,7 @@ async def test_wake_notification_keeps_exact_failed_origin_after_reopen(tmp_path
         await store.begin_wake_occurrence(TurnBinding(turn_id, None))
         assert (await _stage(store, occurrence_turn_id=turn_id)).notification_ids == (notice.id,)
         await store.update_wake_notifications([notice.id], "runnable", expected={"reserved"})
-        await store.append_turn_end_async(turn_id, "error", mesh=True, notification_retry=retry)
+        await store.append_turn_end_async(turn_id, "error", notification_retry=retry)
     finally:
         await asyncio.to_thread(store.close)
 
@@ -355,7 +355,7 @@ async def test_unadmitted_notification_does_not_become_a_retry(tmp_path):
         notice = await _publish(store, "unadmitted")
         await store.begin_wake_occurrence(TurnBinding(turn_id, None))
         assert (await _stage(store, occurrence_turn_id=turn_id)).notification_ids == (notice.id,)
-        await store.append_turn_end_async(turn_id, "error", mesh=True, notification_retry=True)
+        await store.append_turn_end_async(turn_id, "error", notification_retry=True)
         assert not store.delivery_fold.wake_notifications, "a reserved claim did not pass authority and cannot retry"
         fresh = "c" * 32
         await store.begin_wake_occurrence(TurnBinding(fresh, None))
@@ -376,7 +376,8 @@ async def test_restart_completes_exact_turn_end_prefix(tmp_path, reason):
     store = await asyncio.to_thread(open_store)
     try:
         await store.begin_wake_occurrence(TurnBinding(turn_id, "web", True))
-        await store.append_turn_end_async(turn_id, reason)
+        # Keep the exact on-disk prefix of the composite terminal append.
+        await asyncio.to_thread(store._append_row, "turn_end", {"turn_id": turn_id, "reason": reason})
     finally:
         await asyncio.to_thread(store.close)
 
@@ -408,7 +409,7 @@ async def test_retry_dispatch_reopens_original_claim_not_newer_notification(tmp_
         await store.begin_wake_occurrence(TurnBinding(origin, None))
         assert (await _stage(store, occurrence_turn_id=origin)).notification_ids == (notice.id,)
         await store.update_wake_notifications([notice.id], "runnable", expected={"reserved"}, origin=origin)
-        await store.append_turn_end_async(origin, "error", mesh=True, notification_retry=True)
+        await store.append_turn_end_async(origin, "error", notification_retry=True)
         unrelated = await _publish(store, "unrelated")
     finally:
         await asyncio.to_thread(store.close)
@@ -429,10 +430,10 @@ async def test_retry_dispatch_reopens_original_claim_not_newer_notification(tmp_
         if newer:
             await store.begin_wake_occurrence(TurnBinding(third, "local"))
             assert store.delivery_fold.wake_notifications[notice.id]["origin_turn_id"] == origin
-            await store.append_turn_end_async(third, "error", mesh=True, retry_batch=waiting)
+            await store.append_turn_end_async(third, "error", retry_batch=waiting)
             assert not store.delivery_fold.wake_notifications
         else:
-            await store.append_turn_end_async(second, "error", mesh=True, notification_retry=True, retry_batch=waiting)
+            await store.append_turn_end_async(second, "error", notification_retry=True, retry_batch=waiting)
             assert store.delivery_fold.wake_retry_batch() == waiting
     finally:
         await asyncio.to_thread(store.close)
@@ -447,7 +448,7 @@ async def test_retry_dispatch_reopens_original_claim_not_newer_notification(tmp_
             claim = await _stage(store, occurrence_turn_id=third, retry_batch=waiting)
             assert claim.notification_ids == (notice.id,)
             await store.update_wake_notifications([notice.id], "runnable", expected={"waiting"}, origin=origin)
-            await store.append_turn_end_async(third, "error", mesh=True, retry_batch=waiting)
+            await store.append_turn_end_async(third, "error", retry_batch=waiting)
         assert store.delivery_fold.wake_retry_batch() is None
         assert (await _stage(store)).notification_ids == (unrelated.id,)
     finally:

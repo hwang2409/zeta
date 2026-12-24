@@ -425,7 +425,10 @@ def test_cancellation_and_publication_durable_boundaries(launch: LaunchInput, mo
     store = AccountStore(launch.account_home)
     with pytest.raises(KeyboardInterrupt), store.provider_login_lock("codex"):
         raise KeyboardInterrupt
-    assert set(_files(launch.account_home)) == {"storage-format.json", ".storage-format.lock", "account-locks/codex/login.lock"}
+    assert set(_files(launch.account_home)) == {
+        "storage-format.json", ".storage-format.lock", "account-locks/codex/login.lock",
+        "mesh/status.fence", "mesh/status_receivers.v1.json",
+    }
     assert stat.S_IMODE(launch.account_home.stat().st_mode) == 0o700
     assert not launch.home.exists()
     original = _publish(launch.account_home, "codex", "original")

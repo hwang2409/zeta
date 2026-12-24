@@ -486,7 +486,7 @@ async def test_mesh_child_capacity_survives_new_turns(tmp_path):
         await store.begin_wake_occurrence(TurnBinding(first, "local"))
         for index in range(1, 33):
             await register(index, first)
-        await store.append_turn_end_async(first, "error", mesh=True)
+        await store.append_turn_end_async(first, "error")
         await store.begin_wake_occurrence(TurnBinding(latest, "local"))
         with pytest.raises(AuthorityRefusal, match="occurrence_capacity"):
             await register(33, latest)
@@ -569,10 +569,10 @@ async def test_mesh_child_transfer_repairs_copy_before_receipt(tmp_path, monkeyp
                 await asyncio.to_thread(source.close)
             return
         # Let the adopted run finish under an origin older than three newer turns.
-        await root.append_turn_end_async(origin, "error", mesh=True)
+        await root.append_turn_end_async(origin, "error")
         for new in ("b" * 32, "c" * 32, "d" * 32):
             await root.begin_wake_occurrence(TurnBinding(new, "local"))
-            await root.append_turn_end_async(new, "completed", mesh=True)
+            await root.append_turn_end_async(new, "completed")
 
         def terminalize():
             with ConversationStore(run_path.parent, session_id=run_path.name) as run:

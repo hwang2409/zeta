@@ -1026,6 +1026,9 @@ async def test_exact_store_command_labels_before_lock(tmp_path, monkeypatch):
         DeliverClientSteering deliver_client_steering
         DropClientSteering drop_client_steering
         AppendWakeStart append_wake_start
+        BeginWakeOccurrence begin_wake_occurrence
+        RecoverWakeOccurrences recover_wake_occurrences
+        WakeNotificationState wake_notification_state
         AppendTurnEnd append_turn_end
         RecordNotificationDelivery record_notification_delivery
         PresentNotifications present_notifications

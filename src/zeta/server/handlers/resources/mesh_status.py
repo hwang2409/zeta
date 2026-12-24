@@ -102,6 +102,20 @@ async def watch(server):
     return close
 
 
+async def watch_mesh_events(server):
+    """Start and stop both mesh event sources as one serve lifetime."""
+    from contextlib import AsyncExitStack
+
+    from .mesh import watch_mismatches
+
+    async with AsyncExitStack() as owners:
+        if (stop := await watch_mismatches(server)) is not None:
+            owners.callback(stop)
+        if (stop_status := await watch(server)) is not None:
+            owners.push_async_callback(stop_status)
+        return owners.pop_all().aclose
+
+
 METHODS = (
     ResourceMethod("mesh_status_publish", Access.CONTROLLER_WRITE, _local("publish"), since="1.1"),
     ResourceMethod("mesh_status_get", Access.READ, _local("get"), since="1.1"),

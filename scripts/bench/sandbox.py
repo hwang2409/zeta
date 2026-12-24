@@ -181,6 +181,7 @@ def copy_replay_home(
     With `children=False` each session's child-agent tree (`agents/`) is left out.
     """
     from zeta.session_incarnation import LOCAL_NAMES, create_incarnation
+    from zeta.storage_format import advance, verify
 
     if not session_ids or any(
         sid in {"", ".", ".."} or Path(sid).parts != (sid,) or "\x00" in sid
@@ -192,7 +193,8 @@ def copy_replay_home(
     (home / "sessions").mkdir(mode=0o700)
     (home / "projects").mkdir(mode=0o700)
     with _directory(source_home) as root, _directory("sessions", root) as sessions:
-        _copy_file(root, "storage-format.json", home / "storage-format.json", optional=True)
+        # Preserve the format, not the source home's authority or receiver state.
+        advance(home, expected_epoch=0, target_epoch=verify(source_home).writer_epoch)
         projects = set()
         for sid in dict.fromkeys(session_ids):
             target = home / "sessions" / sid

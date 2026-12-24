@@ -34,6 +34,7 @@ from ..locking import (
     domain_lock_name,
     open_created,
 )
+from ..mesh_status import bootstrap
 from ..session_incarnation import LOCAL_NAMES, remote_publication_source
 from ..storage_format import (
     ACCEPTED_KEY_SETS,
@@ -74,7 +75,10 @@ _REMOTE_LEASE_HOME = "\n".join(
         storage_format._home_has_gated_state,
         storage_format._say_waiting,
         storage_format._wait_for_bootstrap,
+        storage_format._publish_format_file,
         storage_format._publish_manifest,
+        bootstrap.empty_receivers,
+        storage_format._initialize_fresh_mesh_status,
         storage_format._lease_home,
         storage_format._missing_manifest_text,
     )
@@ -90,6 +94,10 @@ from pathlib import Path
 _PROJECT_LOCKS_FEATURE_EPOCH = {FEATURE_EPOCHS[StorageFeature.PROJECT_LOCKS]}
 _SESSION_INCARNATION_EPOCH = {FEATURE_EPOCHS[StorageFeature.SESSION_INCARNATION]}
 _WRITER_EPOCH = WRITER_EPOCH = {writer_epoch()}
+_MESH_STATUS_EPOCH = {storage_format._MESH_STATUS_EPOCH}
+FENCE = {bootstrap.FENCE!r}
+RECEIVERS = {bootstrap.RECEIVERS!r}
+EMPTY_HEAD = {bootstrap.EMPTY_HEAD!r}
 GATED_HOME_PATHS = {GATED_HOME_PATHS!r}
 _MANIFEST = {storage_format._MANIFEST!r}
 _BOOTSTRAP_WAIT_SECONDS = {storage_format._BOOTSTRAP_WAIT_SECONDS!r}

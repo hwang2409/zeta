@@ -464,7 +464,7 @@ class AgentNotificationMixin:
                         elif event.type is StreamEventType.AGENT_END:
                             event = await self._complete_inbox_delivery(
                                 event, turn_id, outcome, receipt, defer_turn_end=inbox_delivery is not None,
-                                mesh=mesh is not None, notification_retry=notification_retry, retry_batch=retry_batch,
+                                notification_retry=notification_retry, retry_batch=retry_batch,
                             )
                         yield event
                 finally:
@@ -507,7 +507,7 @@ class AgentNotificationMixin:
 
     async def _complete_inbox_delivery(
         self, event: StreamEvent, turn_id: str | None, outcome: str,
-        receipt: set[str], *, defer_turn_end: bool, mesh: bool, notification_retry: bool, retry_batch=None,
+        receipt: set[str], *, defer_turn_end: bool, notification_retry: bool, retry_batch=None,
     ) -> StreamEvent:
         completed = outcome == "finished" and not self._abort_admitted and not (
             self.child_turn_control and self.child_turn_control.exhausted
@@ -518,7 +518,7 @@ class AgentNotificationMixin:
         if message_ids or getattr(self, "mesh_status_owner", None) is not None:
             reason = "completed" if completed else "user_stop" if self._abort_admitted else "error"
             await self.store.append_turn_end_async(turn_id or uuid.uuid4().hex, reason, inbox_message_ids=message_ids,
-                                                 mesh=mesh, notification_retry=notification_retry, retry_batch=retry_batch)
+                                                 notification_retry=notification_retry, retry_batch=retry_batch)
         return event
 
     @contextmanager
