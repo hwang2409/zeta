@@ -166,7 +166,7 @@ def test_remaining_control_actions_screen_every_free_form_field(action, path):
 
 @pytest.mark.parametrize("case", (
     "commit", "wrong_target", "duplicate", "expired", "missing", "second_receipt", "two_pending",
-    "retained_body", "wrong_digest", "unknown_field", "noncanonical",
+    "retained_body", "wrong_digest", "unknown_field", "noncanonical", "wrong_home",
 ))
 def test_initial_work_terminal_custody_requires_the_unique_exact_payload(tmp_path, case):
     from dataclasses import replace
@@ -236,6 +236,24 @@ def test_initial_work_terminal_custody_requires_the_unique_exact_payload(tmp_pat
         before = path.read_bytes()
         options = {"operation_digest": identity.operation_digest, "request_digest": identity.request_digest,
                    "session_id": session, "inbox": inbox}
+
+        if case == "wrong_home":
+            # Reject a different home before attempting any inbox lookup.
+            other_home = tmp_path / "other"
+            advance(other_home, expected_epoch=0, target_epoch=30)
+            other_registry = ProjectRegistry(other_home / "projects")
+            try:
+                other_inbox = ProjectInbox(other_registry, sessions_root=other_home / "sessions")
+                with (trust.policy._transaction() as transaction,
+                      pytest.raises(AuthorityRefusal, match="^target_mismatch$")):
+                    custody.ControlOwner(transaction).commit_initial_work(
+                        decision.receipt_id, now=trust.clock.now, **dict(options, inbox=other_inbox),
+                    )
+                assert path.read_bytes() == before
+            finally:
+                other_registry._storage_lease.close()
+            return
+
         def admit_second():
             other_mid = "4" * 32
             other_payload = _payload(row, other_mid)

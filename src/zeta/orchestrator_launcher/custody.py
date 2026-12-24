@@ -228,6 +228,10 @@ class ControlOwner:
         does not publish, release delivery, or grant trusted reads.
         """
         store.require_lock()
+        inbox_home = inbox.registry._storage_lease.directory_fd
+        wire.require(inbox.observed_epoch == self._transaction.epoch
+                     and os.path.samestat(os.fstat(inbox_home), os.fstat(self._transaction.fd)),
+                     "target_mismatch")
         state = self._transaction.read()
         with self.locked() as (directory, rows):
             self.require_exact_rows(state, rows)
