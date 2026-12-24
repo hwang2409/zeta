@@ -112,7 +112,8 @@ def test_launcher_read_does_not_initialize_storage(tmp_path):
     assert not home.exists()
 
 
-def test_launcher_read_refuses_replacement_during_snapshot(tmp_path, monkeypatch):
+@pytest.mark.parametrize("replaced", ("state", "lock"))
+def test_launcher_read_refuses_replacement_during_snapshot(tmp_path, monkeypatch, replaced):
     from zeta.orchestrator_launcher import storage
 
     advance(tmp_path, expected_epoch=0, target_epoch=30)
@@ -123,9 +124,9 @@ def test_launcher_read_refuses_replacement_during_snapshot(tmp_path, monkeypatch
     def replace_after_read(raw):
         parsed = decode(raw)
         if parsed == active:
-            path = tmp_path / "mesh" / storage.ACTIVE
+            path = tmp_path / "mesh" / (storage.ACTIVE if replaced == "state" else storage.LOCK)
             replacement = path.with_suffix(".replacement")
-            replacement.write_bytes(raw)
+            replacement.write_bytes(raw if replaced == "state" else b"")
             replacement.chmod(0o600)
             replacement.replace(path)
         return parsed

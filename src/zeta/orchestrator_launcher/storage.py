@@ -77,6 +77,11 @@ def locked(home, device, *, create=False):
             active = _aggregate(read_mesh_json(directory, ACTIVE, ACTIVE_BYTES), device,
                                 records=MAX_RECORDS, controls=MAX_CONTROLS, latest_status=MAX_RECORDS)
             tombstones = _aggregate(read_mesh_json(directory, TOMBSTONES, TOMBSTONE_BYTES), device, entries=MAX_TOMBSTONES)
+            # The paired snapshot is usable only while this inode is still
+            # the launcher owner's lock. Recheck after reading both files.
+            _qualify(os.fstat(fd), directory=False)
+            wire.require(os.path.samestat(os.fstat(fd), os.stat(LOCK, dir_fd=directory, follow_symlinks=False)),
+                         "invalid_store")
             yield directory, active, tombstones
         finally:
             os.close(fd)
