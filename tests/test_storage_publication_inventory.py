@@ -9,6 +9,12 @@ _DURABILITY_CALLBACKS = {
     ("mesh_status/store.py", "write", "atomic_publish_file"),  # under status.fence or the exclusive epoch advance
     ("authority/upgrade.py", "publish", "atomic_publish_file"),  # offline root migration under the exclusive format lock
     ("authority/store.py", "_publish", "atomic_publish_file"),  # commit and migration hold the private-home authority lock
+    # Epoch-30 control custody: each write holds the authority lock and the custody flock.
+    ("orchestrator_launcher/custody.py", "prepare", "atomic_publish_file"),
+    ("orchestrator_launcher/custody.py", "commit_initial_work", "atomic_publish_file"),
+    ("orchestrator_launcher/recovery.py", "_pending", "atomic_publish_file"),
+    ("orchestrator_launcher/recovery.py", "_record", "atomic_publish_file"),
+    ("orchestrator_launcher/storage.py", "publish", "atomic_publish_file"),  # epoch-30 gated, under the proven launcher flock
     ("core/session.py", "create", "atomic_publish_file"),  # private operation staging
     ("core/session_operation/transaction.py", "finalize", "atomic_publish_file"),  # under stripe and generation pin, gated for v1/v2
     ("core/child_spawn_operation/__init__.py", "_publish_aggregate_locked", "atomic_publish_file"),  # under operation owner + aggregate flock, epoch 21 gated
@@ -168,6 +174,8 @@ _RAW_DELETION = {
     ("telemetry/receiver/process.py", "_unlink", "unlink"),
     # Ephemeral capture socket and receiver-owned 0600 spool files only.
     ("telemetry/receiver/capture.py", "_bind_socket", "unlink"),
+    # Its own bound control socket, removed only while the inode is unchanged.
+    ("orchestrator_launcher/process_control.py", "private_listener", "unlink"),
     ("telemetry/receiver/capture.py", "close", "unlink"),
     ("telemetry/spool.py", "open_and_cleanup", "unlink"),
     ("telemetry/spool.py", "create_file", "unlink"),

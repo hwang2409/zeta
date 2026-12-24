@@ -57,7 +57,13 @@ from zeta.resident import (
 from zeta.resident import health as resident_health
 from zeta.runtime.loop import AgentLoop
 from zeta.skills import SkillCatalog
-from zeta.storage_format import WRITER_EPOCH, advance, open_writer
+from zeta.storage_format import (
+    FEATURE_EPOCHS,
+    WRITER_EPOCH,
+    StorageFeature,
+    advance,
+    open_writer,
+)
 from zeta.tui.app import TUIApp
 from zeta.tui.layout import viewed_session_status
 from zeta.tui.render import format_status
@@ -849,7 +855,9 @@ async def test_serve_resident_health_negotiation_access_errors_and_slash_render(
 
     # 2. Pre-resident mesh home must NOT negotiate resident_health_v1 and must reject resident_health with -32601.
     root21 = tmp_path / "epoch21"
-    await asyncio.to_thread(_prepare_serve_home, root21, WRITER_EPOCH - 1)
+    await asyncio.to_thread(
+        _prepare_serve_home, root21, FEATURE_EPOCHS[StorageFeature.SESSION_TREE_BUDGET_RESIDENT_V1] - 1
+    )
     contract21 = await ServeContract.start(root21, "unix")
     try:
         c21 = await contract21.connect("controller")

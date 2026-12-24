@@ -46,6 +46,8 @@ _KEY_SET_CHECK_ALLOWLIST: tuple[tuple[str, str, str], ...] = (
     ("zeta.mesh_status.wake", "dispositions", "in-memory value"),
     ("zeta.mesh_status.wake", "transition", "in-memory value"),
     # Launcher profile references are checked against local settings, not a stored payload shape.
+    # Receipt-ID indexes matched against the authority store, not keys of a stored payload shape.
+    ("zeta.orchestrator_launcher.custody", "_require_rows", "in-memory value"),
     ("zeta.orchestrator_launcher.policy", "parse_node_config", "settings"),
     ("zeta.project_memory_history", "_validate_updates", "in-memory value"),
     ("zeta.project_memory_history", "_import_memory_locked", "in-memory value"),

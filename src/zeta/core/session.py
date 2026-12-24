@@ -967,9 +967,8 @@ class SessionManager(PromptCompositionMixin, SessionPreferenceMixin):
             item.relay_address = address
             return item
 
-        allocation = (allocate(self, metadata.session_id, address)
-                      if feature_enabled(self.observed_storage_epoch, StorageFeature.ORCHESTRATOR_LAUNCHER)
-                      else nullcontext())
+        launcher = feature_enabled(self.observed_storage_epoch, StorageFeature.ORCHESTRATOR_LAUNCHER)
+        allocation = allocate(self, metadata.session_id, address) if launcher else nullcontext()
         with allocation:
             current = self._mutate(metadata.session_id, update, execution_lease=metadata._execution_lease)
         self._copy_metadata(metadata, current)
