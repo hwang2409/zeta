@@ -9,6 +9,7 @@ from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
+from ...config.tool_policy import ToolPolicy
 from ...storage_format import StorageFeature, feature_enabled
 from ..session_execution import RUNTIME_LEASE_NAME, execution_owner_state
 from ..session_files import (
@@ -54,6 +55,13 @@ class PreparedInitialSession:
     tool_allow_layers: tuple[tuple[str, ...], ...] = ()
     compaction_budget: int = 200_000
     budget_pinned: bool = False
+
+    def narrow_tools(self, upper_bound: ToolPolicy) -> PreparedInitialSession:
+        """Persist the intersection through SessionManager's ordinary metadata owner."""
+        local = ToolPolicy.create(self.tool_allow, self.tool_deny, allow_layers=self.tool_allow_layers)
+        policy = local.narrowed_by(upper_bound)
+        return replace(self, tool_allow=policy.allow, tool_deny=policy.deny,
+                       tool_allow_layers=policy.allow_layers)
 
 
 @dataclass(slots=True)

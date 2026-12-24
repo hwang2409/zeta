@@ -6,7 +6,6 @@ import fcntl
 import hashlib
 import json
 import os
-import re
 import stat
 import weakref
 from collections.abc import Callable, Iterator, Mapping
@@ -23,6 +22,12 @@ from ...storage_format import (
     feature_enabled,
     reject_unknown_keys,
     release_later,
+)
+from ...worktrees import NAME
+from ...worktrees.request import (
+    MAX_BRANCH_BYTES,
+    MAX_WORKTREE_NAME_BYTES,
+    canonical_wire_worktree,
 )
 from ..session_files import (
     atomic_publish_file,
@@ -72,15 +77,12 @@ MAX_AGGREGATE_BYTES: Final = (
 
 MAX_OPERATION_ID_BYTES: Final = 128
 MAX_PATH_BYTES: Final = 4096
-MAX_WORKTREE_NAME_BYTES: Final = 255
-MAX_BRANCH_BYTES: Final = 1024
 MAX_RUN_ID_BYTES: Final = 512
 MAX_UINT64: Final = (1 << 64) - 1
 
 OPERATION_ID_DOMAIN: Final = b"zeta.child_run_spawn.operation_id.v1\0"
 REQUEST_IDENTITY_DOMAIN: Final = b"zeta.child_run_spawn.request-identity.v1\0"
 
-WORKTREE_NAME_RE: Final = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 _HEX_CHARS: Final = frozenset("0123456789abcdef")
 
 OperationVariant = Literal["ordinary", "worktree"]
@@ -241,7 +243,7 @@ def _validate_uint64(value: object, label: str, *, minimum: int) -> int:
 def _validate_worktree_name(value: object) -> str:
     raw = _utf8_bytes(value, "worktree.name")
     assert isinstance(value, str)
-    if not 1 <= len(raw) <= MAX_WORKTREE_NAME_BYTES or not WORKTREE_NAME_RE.fullmatch(value):
+    if not 1 <= len(raw) <= MAX_WORKTREE_NAME_BYTES or not NAME.fullmatch(value):
         raise ChildSpawnOperationInvalidError("invalid worktree.name")
     return value
 
@@ -512,7 +514,7 @@ class ChildSpawnOperationIdentity:
                 if value is None:
                     canonical_value = None
                 else:
-                    canonical_value = _canonical_wire_worktree(value)
+                    canonical_value = canonical_wire_worktree(value)
                     variant = "worktree"
             elif key == "background":
                 if value is not None and type(value) is not bool:
@@ -541,35 +543,6 @@ class ChildSpawnOperationIdentity:
             ).hexdigest(),
             variant=variant,
         )
-
-
-def canonical_wire_worktree(value: object) -> dict[str, str]:
-    if type(value) is not dict:
-        raise ValueError("worktree must be an object with name, base, and optional branch")
-    keys = value.keys()
-    if not ({"name", "base"} <= keys <= {"name", "base", "branch"}):
-        raise ValueError("worktree must be an object with name, base, and optional branch")
-    name = value["name"]
-    base = value["base"]
-    branch = value.get("branch", name)
-    if not all(type(item) is str and item.strip() for item in (name, base, branch)):
-        raise ValueError("worktree name, base, and branch must be nonempty strings")
-    try:
-        name_bytes = name.encode("utf-8")
-        base_bytes = base.encode("utf-8")
-        branch_bytes = branch.encode("utf-8")
-    except UnicodeError:
-        raise ValueError("worktree fields must be strict UTF-8") from None
-    if len(name_bytes) > MAX_WORKTREE_NAME_BYTES or not WORKTREE_NAME_RE.fullmatch(name):
-        raise ValueError(f"bad worktree name {name!r}")
-    if len(base_bytes) > MAX_BRANCH_BYTES or "\x00" in base or base != base.strip():
-        raise ValueError(f"bad worktree base {base!r}")
-    if len(branch_bytes) > MAX_BRANCH_BYTES or "\x00" in branch or branch != branch.strip():
-        raise ValueError(f"bad worktree branch {branch!r}")
-    return {"name": name, "base": base, "branch": branch}
-
-
-_canonical_wire_worktree = canonical_wire_worktree
 
 
 @dataclass(frozen=True, slots=True)

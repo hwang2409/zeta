@@ -419,7 +419,7 @@ def resolve_worktree_target(cwd: Path, *, name: str, base: str, branch: str) -> 
     repo = Repo(cwd)
     target_path = repo.path(name)
     git(repo.root, "check-ref-format", "--branch", branch)
-    base_sha = git(repo.root, "rev-parse", "--verify", f"{base}^{{commit}}").strip()
+    base_sha = git(repo.root, "rev-parse", "--verify", "--end-of-options", f"{base}^{{commit}}").strip()
     if not _is_hex_sha(base_sha):
         raise Refused(f"resolved base {base_sha!r} is not a valid commit SHA")
     identity = repo.identity()

@@ -28,7 +28,6 @@ from ..core.store._async_writes import _RecordWorktreeStateCommand
 from ..runtime.offload import await_joined_offload
 from ..tools._shared.cwd_state import require_bash_cwd
 from . import (
-    NAME,
     Refused,
     Repo,
     ReservedTarget,
@@ -39,6 +38,7 @@ from . import (
     resolve_worktree_target,
     verify_existing_worktree,
 )
+from .request import canonical_wire_worktree
 
 logger = logging.getLogger(__name__)
 
@@ -58,17 +58,6 @@ class ReservedWorktree:
     target: WorktreeTarget
     owner: str
     record: dict[str, str]
-
-
-def _parse_request(value: object) -> WorktreeRequest | str:
-    if type(value) is not dict or not {"name", "base"} <= value.keys() <= {"name", "base", "branch"}:
-        return "worktree must be an object with name, base, and optional branch"
-    name, base, branch = value["name"], value["base"], value.get("branch", value["name"])
-    if not all(type(item) is str and item.strip() for item in (name, base, branch)):
-        return "worktree name, base, and branch must be nonempty strings"
-    if not NAME.fullmatch(name):
-        return f"bad worktree name {name!r}: use letters, digits, '.', '_', '-'"
-    return WorktreeRequest(name, base, branch)
 
 
 def resolve_target(request: WorktreeRequest, repository_cwd: Path) -> WorktreeTarget:
@@ -242,10 +231,10 @@ class ChildDirectory:
                 return "agent error: pass cwd or worktree, not both", False
             if loop.plan_mode:
                 return "agent error: worktree is unavailable in plan mode; it creates a git worktree", False
-            request = _parse_request(worktree)
-            if isinstance(request, str):
-                return f"agent error: {request}", False
-            self.request = request
+            try:
+                self.request = WorktreeRequest(**canonical_wire_worktree(worktree))
+            except ValueError as exc:
+                return f"agent error: {exc}", False
         elif cwd is None and preset.requires_cwd:
             return f"agent error: preset {preset.name!r} requires cwd; pass the intended worktree path", True
         elif cwd is not None:

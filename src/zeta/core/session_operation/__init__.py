@@ -53,6 +53,16 @@ def _canonical(value):
                       allow_nan=False).encode("utf-8")
 
 
+def operation_id_bytes(operation_id: object) -> bytes:
+    try:
+        raw = operation_id.encode("utf-8") if isinstance(operation_id, str) else b""
+    except UnicodeError:
+        raise ValueError("operation ID must be strict UTF-8") from None
+    if not 1 <= len(raw) <= 128:
+        raise ValueError("operation ID must be 1–128 UTF-8 bytes")
+    return raw
+
+
 @dataclass(frozen=True, slots=True)
 class OperationIdentity:
     operation_digest: str
@@ -65,12 +75,7 @@ class OperationIdentity:
 
     @classmethod
     def from_wire(cls, operation_id: str, params: Mapping[str, object]) -> OperationIdentity:
-        try:
-            raw = operation_id.encode("utf-8") if isinstance(operation_id, str) else b""
-        except UnicodeError:
-            raise ValueError("operation ID must be strict UTF-8") from None
-        if not 1 <= len(raw) <= 128:
-            raise ValueError("operation ID must be 1–128 UTF-8 bytes")
+        raw = operation_id_bytes(operation_id)
         version = 2 if _WINDOW in params else 1
         identity = {"version": version}
         if version == 2:
