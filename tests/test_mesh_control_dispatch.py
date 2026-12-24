@@ -609,7 +609,7 @@ def _assert_resident_handoff(tmp_path, trust, manager, command, node, inbox, rel
     from tests.test_authority_session import prepare
     from tests.test_orchestrator_launcher import CONFIG, PROJECT as CONFIG_PROJECT
     from zeta.core.session_tree_budget import SessionTreeBudget
-    from zeta.orchestrator_launcher import budget
+    from zeta.orchestrator_launcher.provision import provision_resident
     from zeta.orchestrator_launcher.adapter import live_birth
     from zeta.orchestrator_launcher.headless import start_resident
     from zeta.orchestrator_launcher.policy import Headless, parse_node_config
@@ -637,18 +637,7 @@ def _assert_resident_handoff(tmp_path, trust, manager, command, node, inbox, rel
     prepared = replace(prepared, project_id=node.project_id, settings=replace(
         prepared.settings, provider=selection.profile.provider, model=selection.model, cwd=str(tmp_path),
     ))
-    with trust.policy._transaction() as transaction:
-        prepared, budget_config = budget.resolve(manager, transaction.read(), node, selection, prepared,
-                                                 now=trust.clock.now)
-        opened = manager.create(provider=prepared.settings.provider, model=prepared.settings.model, cwd=tmp_path,
-                                project_id=node.project_id, _session_id=session)
-        try:
-            manager.set_relay_address(opened.metadata, address)
-            assert opened.metadata.relay_assignment_senders == ()
-            budget.publish(manager, opened, budget_config)
-        finally:
-            opened.store.close()
-    ready = reservation.advance(1, State.SESSION_READY)
+    ready = asyncio.run(provision_resident(reservation, config, command.request, trust.policy, manager, prepared))
     reservation.advance(ready.revision, State.STARTING, max_active=config.max_active_launches)
     proof = start_resident(reservation, config)
     try:
