@@ -4646,12 +4646,13 @@ flowchart LR
 ### distribute an autonomy policy (`mesh_authority_v1` feature)
 
 ```text
-$ZETA_HOME/autonomy.toml → local activation → result.policy → mesh_activate_policy on another home
+$ZETA_HOME/mesh/autonomy.toml → local activation → result.policy → mesh_activate_policy on another home
 ```
 
 Run `zeta mesh autonomy activate --expected-state-revision N` locally with the enrolled
 Secure Enclave operator root. The fixed source must be an owner-only, single-link,
-regular file with mode `0600`. The CLI emits `policy` (`{tbs, root_proof}`) and
+regular file with mode `0600` in the private `mesh` directory. There is no
+home-root fallback. The CLI emits `policy` (`{tbs, root_proof}`) and
 `projection`. Send only `policy` as the `policy` parameter of the existing
 `mesh_activate_policy` method, with `expected_state_revision` from the receiving
 home's `mesh_inspect`. Runtime admission reads the committed authority state, not TOML.

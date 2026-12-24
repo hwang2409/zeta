@@ -191,7 +191,6 @@ def test_cli_autonomy_artifact_activates_through_negotiated_serve(tmp_path, monk
     before = source.policy.prepare_policy_activation()
     assert receiver.policy.prepare_policy_activation() == before
     cert_ids = [install_certificate(home, key, descriptor) for home in (source, receiver)]
-    local_file = write_source(source.home)
     monkeypatch.setenv("ZETA_HOME", str(source.home))
     monkeypatch.setattr(mesh_cli, "AutonomySource", lambda policy: AutonomySource(
         policy, clock=source.clock, adapter_factory=lambda: MemoryRootAdapter(key)))
@@ -199,7 +198,13 @@ def test_cli_autonomy_artifact_activates_through_negotiated_serve(tmp_path, monk
     assert main([*command, str(before.expected_state_revision)]) == 2
     refusal = capsys.readouterr()
     assert refusal.out == ""
-    assert refusal.err == "zeta mesh: state_revision_conflict\n"
+    assert refusal.err == (
+        "zeta mesh: autonomy_source_unavailable: $ZETA_HOME/mesh/autonomy.toml "
+        "must be a single-link, owner-only regular file (mode 0600)\n"
+    )
+    local_file = write_source(source.home)
+    assert main([*command, str(before.expected_state_revision)]) == 2
+    assert capsys.readouterr().err == "zeta mesh: state_revision_conflict\n"
     assert main([*command, str(source.policy.inspect().state_revision)]) == 0
     result = json.loads(capsys.readouterr().out)
     assert set(result) == {"policy", "projection"}

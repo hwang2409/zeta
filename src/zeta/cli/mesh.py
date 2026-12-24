@@ -13,6 +13,7 @@ from ..authority import (
     AutonomySource,
     TrustedRootPins,
 )
+from ..authority.autonomy_source import SOURCE_PATH
 from ..authority.controller_policy import PolicyUnavailable, offline_command
 from ..storage_format import StorageFormatError
 
@@ -23,7 +24,9 @@ def add_mesh_parser(commands):
     actions.add_parser("inspect")
     autonomy = actions.add_parser("autonomy", help="manage the local autonomy policy")
     activate = autonomy.add_subparsers(dest="autonomy_action", required=True).add_parser(
-        "activate", help="sign and commit $ZETA_HOME/autonomy.toml")
+        "activate", help=f"sign and commit {SOURCE_PATH}",
+        description=f"Sign and commit {SOURCE_PATH} (owner-only regular file, mode 0600).",
+    )
     activate.add_argument("--expected-state-revision", required=True, type=int)
     controller = actions.add_parser("controller", help="manage offline trusted controller public keys")
     controller_actions = controller.add_subparsers(dest="controller_action", required=True)
@@ -88,7 +91,10 @@ def run_mesh(args, home: Path) -> int:
                 result = {"certificate_id": policy.install_certificate(_public_file(args.file, 64 << 10),
                                                                         args.expected_state_revision, auth)}
     except AuthorityRefusal as exc:
-        print(f"zeta mesh: {exc.code}", file=sys.stderr)
+        source_detail = f": {SOURCE_PATH} must be a single-link, owner-only regular file (mode 0600)" if (
+            exc.code == "autonomy_source_unavailable"
+        ) else ""
+        print(f"zeta mesh: {exc.code}{source_detail}", file=sys.stderr)
         return 2
     except PolicyUnavailable:
         print("zeta mesh: trusted_controller_unavailable", file=sys.stderr)

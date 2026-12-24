@@ -10,14 +10,20 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Protocol
 
-from .._unix_permissions import PrivateDir, UnsafeDirectory, open_file, private_dir
+from .._unix_permissions import (
+    PrivateDir,
+    UnsafeDirectory,
+    open_directory,
+    open_file,
+    private_dir,
+)
 from . import root_authorization as r
 from . import wire as w
 from .policy import AuthorityPolicy, AuthorityProjection
 
-_LABEL = "autonomy.toml"
+SOURCE_PATH = "$ZETA_HOME/mesh/autonomy.toml"
 _SOURCE_LIMIT = 64 << 10
-_SOURCE_FIELDS = frozenset(["version", "policy_id", "revision", "defaults", "budgets", "grants", "require_tap", "revocations"])
+_SOURCE_FIELDS = "version policy_id revision defaults budgets grants require_tap revocations expires_at"
 
 
 @dataclass(frozen=True, slots=True)
@@ -43,8 +49,12 @@ def _read_source(home: Path) -> bytes:
     try:
         directory = private_dir(home, create=False)
         w.require(isinstance(directory, PrivateDir), "autonomy_source_unavailable")
-        with directory, open_file(directory.fd, _LABEL, label=_LABEL, error=UnsafeSource,
-                                  owner_uid=os.geteuid()) as stream:
+        with (
+            directory,
+            open_directory("mesh", label="mesh", error=UnsafeSource, parent_fd=directory.fd) as mesh_fd,
+            open_file(mesh_fd, "autonomy.toml", label=SOURCE_PATH, error=UnsafeSource,
+                      owner_uid=os.geteuid()) as stream,
+        ):
             data = stream.read(_SOURCE_LIMIT + 1)
     except (OSError, UnsafeDirectory, UnsafeSource):
         raise w.AuthorityRefusal("autonomy_source_unavailable") from None
@@ -55,7 +65,9 @@ def _read_source(home: Path) -> bytes:
 def _source_tbs(data: bytes, now: datetime) -> dict:
     try:
         source = tomllib.loads(data.decode("utf-8"))
-        w.require(source.keys() - {"expires_at"} == _SOURCE_FIELDS)
+        # Validate the editable input, not the stored signed policy shape.
+        source.setdefault("expires_at", None)
+        w.exact(source, _SOURCE_FIELDS)
         w.integer(source["revision"], 2)
         for key in ("grants", "require_tap", "revocations"):
             w.require(type(source[key]) is list)
@@ -74,7 +86,6 @@ def _source_tbs(data: bytes, now: datetime) -> dict:
     except (ValueError, KeyError, TypeError, RecursionError):
         raise w.AuthorityRefusal("invalid_schema") from None
 
-    source.setdefault("expires_at", None)
     source["issued_at"] = w.ts(now)
     # Validate before preparation can reconcile claims. Only the real head digest is signed.
     source["previous_policy_digest"] = w.sha(b"")

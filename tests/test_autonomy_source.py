@@ -55,7 +55,11 @@ conditions = []
 
 
 def write_source(home, data=None):
-    path = home / "autonomy.toml"
+    return write_private_file(home / "mesh" / "autonomy.toml", data)
+
+
+def write_private_file(path, data=None):
+    path.parent.mkdir(mode=0o700, exist_ok=True)
     path.write_bytes(SOURCE.encode() if data is None else data)
     path.chmod(0o600)
     return path
@@ -85,9 +89,10 @@ def unexpected():
 
 
 @pytest.mark.parametrize(("case", "code"), [
-    ("missing", "autonomy_source_unavailable"), ("mesh_only", "autonomy_source_unavailable"),
+    ("missing", "autonomy_source_unavailable"), ("root_only", "autonomy_source_unavailable"),
     ("symlink", "autonomy_source_unavailable"), ("hardlink", "autonomy_source_unavailable"),
     ("fifo", "autonomy_source_unavailable"), ("directory", "autonomy_source_unavailable"),
+    ("mesh_symlink", "autonomy_source_unavailable"), ("mesh_mode", "autonomy_source_unavailable"),
     ("home_mode", "autonomy_source_unavailable"), ("unsafe_ancestor", "autonomy_source_unavailable"),
     ("home_symlink", "autonomy_source_unavailable"), ("wrong_uid", "autonomy_source_unavailable"),
     ("0400", "autonomy_source_unavailable"), ("0640", "autonomy_source_unavailable"),
@@ -97,10 +102,15 @@ def test_unsafe_file_refused_before_prepare(tmp_path, monkeypatch, case, code):
     tmp_path.chmod(0o700)
     home = tmp_path / "home"
     home.mkdir(mode=0o700)
-    path = home / "autonomy.toml"
-    if case == "mesh_only":
-        (home / "mesh").mkdir(mode=0o700)
-        write_source(home / "mesh")
+    mesh = home / "mesh"
+    mesh.mkdir(mode=0o700)
+    path = mesh / "autonomy.toml"
+    if case == "root_only":
+        write_private_file(home / "autonomy.toml")
+    elif case == "mesh_symlink":
+        target = write_source(tmp_path).parent
+        mesh.rmdir()
+        mesh.symlink_to(target, target_is_directory=True)
     elif case == "symlink":
         path.symlink_to(write_source(tmp_path))
     elif case == "hardlink":
@@ -111,7 +121,9 @@ def test_unsafe_file_refused_before_prepare(tmp_path, monkeypatch, case, code):
         path.mkdir(mode=0o700)
     elif case != "missing":
         write_source(home, b"x" * 65537 if case == "oversize" else SOURCE.encode())
-        if case == "home_mode":
+        if case == "mesh_mode":
+            mesh.chmod(0o755)
+        elif case == "home_mode":
             home.chmod(0o755)
         elif case == "unsafe_ancestor":
             tmp_path.chmod(0o777)
