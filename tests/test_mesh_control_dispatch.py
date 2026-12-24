@@ -335,10 +335,11 @@ def test_initial_work_terminal_custody_requires_the_unique_exact_payload(tmp_pat
         assert inbox.decorate(item)["authority"] == "information"
         with inbox._held_directories(project.project_id) as dirs:
             os.unlink(message_id + ".json", dir_fd=dirs[0])
-        with AuthorityPolicy(home)._transaction() as transaction:
-            assert custody.ControlOwner(transaction).commit_initial_work(
+        with (AuthorityPolicy(home)._transaction() as transaction,
+              pytest.raises(AuthorityRefusal, match="^effect_missing$")):
+            custody.ControlOwner(transaction).commit_initial_work(
                 decision.receipt_id, now=trust.clock.now, **options,
-            ) == digest
+            )
         with inbox._held_directories(project.project_id) as dirs, pytest.raises(FileNotFoundError):
             inbox._read_record(dirs[0], message_id + ".json", dirs[3])
         assert path.read_bytes() == raw

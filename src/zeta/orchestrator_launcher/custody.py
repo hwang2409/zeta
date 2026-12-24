@@ -11,6 +11,7 @@ from datetime import timedelta
 from ..authority import store, wire
 from ..core.session_files import atomic_publish_file, open_session_file
 from ..memory.safety import contains_secret
+from ..project_inbox_provenance import inbox_payload
 from ..storage_format import ACCEPTED_KEY_SETS, StorageFeature, feature_enabled
 from .dispatch_request import body_digest, capability_for, decode_control
 from .initial_work import derive, terminalize, validate_committed
@@ -245,21 +246,21 @@ class ControlOwner:
                 wire.require((committed["spawn_operation_digest"], committed["spawn_request_digest"],
                               committed["target_session_id"]) == (operation_digest, request_digest, session_id),
                              "effect_conflict")
-                self._require_sole_spawn(rows, receipt_id, operation_digest)
-                os.fsync(directory)
-                return validate_committed(entry)
-            wire.require(entry["custody"] != "expired", "expired")
-            if (entry["custody"] == "dispatch_pending"
-                    and now >= wire.timestamp(entry["dispatch"]["expires_at"])):
-                del entry["dispatch"]
-                entry.update(custody="expired", state="state_unavailable")
-                atomic_publish_file(directory, FILE, self._encoded(rows))
-                raise wire.AuthorityRefusal("expired")
-            expected = derive(entry, now=now, **identity)
+                project, message_id = committed["target_project_id"], committed["initial_work_id"]
+            else:
+                wire.require(entry["custody"] != "expired", "expired")
+                if (entry["custody"] == "dispatch_pending"
+                        and now >= wire.timestamp(entry["dispatch"]["expires_at"])):
+                    del entry["dispatch"]
+                    entry.update(custody="expired", state="state_unavailable")
+                    atomic_publish_file(directory, FILE, self._encoded(rows))
+                    raise wire.AuthorityRefusal("expired")
+                expected = derive(entry, now=now, **identity)
+                project, message_id = expected["to_project"], expected["id"]
             self._require_sole_spawn(rows, receipt_id, operation_digest)
-            with inbox._held_directories(expected["to_project"]) as dirs:
+            with inbox._held_directories(project) as dirs:
                 found = []
-                name = expected["id"] + ".json"
+                name = message_id + ".json"
                 for stage in dirs[:3]:
                     try:
                         found.append((stage, inbox._read_record(stage, name, dirs[3])))
@@ -268,6 +269,13 @@ class ControlOwner:
                 wire.require(len(found) == 1, "effect_missing" if not found else "effect_ambiguous")
                 stage, record = found[0]
                 wire.require(stage == dirs[0], "effect_conflict")
+                if committed is not None:
+                    wire.require((record["id"], record["to_project"], record["to_session"],
+                                  wire.sha(inbox_payload(record))) == (message_id, project, session_id,
+                                                                    committed["inbox_payload_digest"]),
+                                 "effect_digest_mismatch")
+                    os.fsync(directory)
+                    return validate_committed(entry)
                 rows[receipt_id] = terminalize(entry, record, now=now, **identity)
                 # A prior publication can have failed after its rename.
                 os.fsync(dirs[3])
