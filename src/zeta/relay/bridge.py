@@ -14,6 +14,7 @@ import httpx
 
 from ..project_inbox import InboxError, ProjectInbox
 from .client import (
+    ID,
     AddressPage,
     Join,
     Message,
@@ -127,6 +128,7 @@ class RelayBridge:
         transport: httpx.AsyncBaseTransport | None = None,
         now: Callable[[], datetime] = lambda: datetime.now(UTC),
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+        on_state_change: Callable[[], None] | None = None,
     ) -> None:
         self._home = home
         self._inbox = inbox
@@ -139,6 +141,7 @@ class RelayBridge:
         self._transport = transport
         self._now = now
         self._sleep = sleep
+        self._on_state_change = on_state_change
         self._lifecycle = asyncio.Lock()
         self._auth = asyncio.Lock()
         self._stop = asyncio.Event()
@@ -157,6 +160,11 @@ class RelayBridge:
         self._last_error: str | None = None
         self._backoff = 1
         self._degraded_cursor: int | None = None
+
+    def _emit_state_change(self) -> None:
+        if self._on_state_change is not None:
+            with suppress(Exception):
+                self._on_state_change()
 
     def status(self) -> dict[str, str | None]:
         state, error = self._state, self._last_error
@@ -191,6 +199,7 @@ class RelayBridge:
             except CredentialError:
                 self._state, self._last_error = "degraded", _ENROLLMENT
                 self._stream_checked.set()
+                self._emit_state_change()
                 return
             except _RELAY_ERRORS as exc:
                 if isinstance(exc, RelayError) and exc.status in (401, 403):
@@ -199,6 +208,7 @@ class RelayBridge:
                 if isinstance(exc, RelayError) and 400 <= exc.status < 500 and exc.status != 429:
                     self._state, self._last_error = "degraded", "relay rejected the saved address"
                     self._stream_checked.set()
+                    self._emit_state_change()
                     return
                 await self._reconnect(exc)
                 continue
@@ -311,6 +321,7 @@ class RelayBridge:
             finally:
                 self._state, self._last_error = "closed", None
                 self._renew_error = None
+                self._emit_state_change()
 
     async def _stop_owner(self) -> None:
         self._stop.set()
@@ -340,7 +351,10 @@ class RelayBridge:
         """Send a signed intent with its preselected id, or send ordinary information."""
         if authority_envelope is not None and message_id is None:
             raise RelayError(422, "invalid_request")
-        message_id = message_id or uuid4().hex
+        if message_id is None:
+            message_id = uuid4().hex
+        elif type(message_id) is not str or not ID.fullmatch(message_id):
+            raise RelayError(422, "invalid_request")
         signed = authority_envelope is not None
 
         async def deliver(join: Join):
@@ -414,6 +428,7 @@ class RelayBridge:
         self._state, self._last_error = "degraded", _REVOKED
         self._stop.set()
         self._stream_checked.set()
+        self._emit_state_change()
         self._notice("revoked")
 
     async def _supervise(self) -> None:
@@ -502,6 +517,7 @@ class RelayBridge:
         if self._degraded_cursor is None and self._lease_remaining() > 0:
             self._state, self._last_error = "live", None
             self._stream_checked.set()
+            self._emit_state_change()
 
     async def _stream(self) -> None:
         replacement: Join | None = None
@@ -531,6 +547,7 @@ class RelayBridge:
                 if isinstance(error, InboxError) else _RETRYING
             )
             self._stream_checked.set()
+            self._emit_state_change()
             await self._sleep(self._backoff)
             self._backoff = min(30, self._backoff * 2)
 

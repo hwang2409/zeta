@@ -19,6 +19,7 @@ from . import (
     process_status,
     project_init,
     project_writes,
+    resident_health,
     session_read,
     telemetry_evidence,
 )
@@ -44,4 +45,5 @@ FAMILIES = (
     mesh,
     mesh_status,
     controller_auth,
+    resident_health,
 )

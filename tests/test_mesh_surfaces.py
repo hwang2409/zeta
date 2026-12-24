@@ -241,12 +241,16 @@ async def test_mismatch_event_and_tui_render_only_aggregate(tmp_path, monkeypatc
     from datetime import timedelta
 
     from tests.support.server_client import event
-    from tests.test_authority_session import SimulatedCrash, mesh_admit, session_path
+    from tests.test_authority_session import (
+        SimulatedCrash,
+        bootstrap_signed,
+        mesh_admit,
+        session_path,
+    )
     from zeta.authority import AuthorityPolicy, store
 
-    trust = make_trust(tmp_path)
-    trust.bootstrap()
-    trust.install()
+    trust = make_trust(tmp_path, epoch=29)
+    bootstrap_signed(trust)
     server = ZetaServer(home=tmp_path, cwd=tmp_path, socket_path=short_socket_path(tmp_path))
     trust.policy = AuthorityPolicy(tmp_path, clock=trust.clock, sessions=server.manager)
     server.authority_signer = AuthoritySigner(trust.policy, "front-door")

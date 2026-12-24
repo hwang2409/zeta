@@ -163,6 +163,7 @@ def finalize(manager, opened, expected, *, mesh_row=None):
         if mesh_row is None:
             SessionTreeBudget(manager.home, session_id, store.execution_lease.epoch)._initialize(
                 settings.session_tree_budget, window_policy=settings.session_tree_budget_window,
+                assignment_limit=settings.assignment_limit,
                 pinned=(manager.observed_storage_epoch, fd),
             )
         with finalization_proof(manager, session_id, fd, artifact, mesh_row) if mesh_row else nullcontext():

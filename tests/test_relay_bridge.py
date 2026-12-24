@@ -681,7 +681,7 @@ async def test_signed_relay_recovers_exact_effect(tmp_path, monkeypatch, caplog,
     from dataclasses import asdict, replace
 
     from tests.test_authority_policy import NOW, make_trust
-    from tests.test_authority_session import PAYLOAD, prepare
+    from tests.test_authority_session import PAYLOAD, bootstrap_signed, prepare
     from zeta.authority import (
         AdmissionFacts,
         AuthorityPolicy,
@@ -691,19 +691,22 @@ async def test_signed_relay_recovers_exact_effect(tmp_path, monkeypatch, caplog,
     )
     from zeta.authority.session import SessionPreparation
     from zeta.core.session import SessionManager
-    from zeta.storage_format import ROOT_AUTHORIZATION_EPOCH
+    from zeta.resident._execution import _scan_new_trusted_assignments_sync
 
     home = tmp_path / ".zeta"
-    trust = await asyncio.to_thread(make_trust, home, epoch=ROOT_AUTHORIZATION_EPOCH - 1)
-    await asyncio.to_thread(trust.bootstrap)
+    trust = await asyncio.to_thread(make_trust, home, epoch=29)
     _, registry, _, project = await asyncio.to_thread(_projects, tmp_path)
+    registry._storage_lease.close()
+    await asyncio.to_thread(bootstrap_signed, trust, device="runner", project=project.project_id)
+    registry = await asyncio.to_thread(type(registry), home / "projects")
     h = _Harness(home, registry, project.project_id)
     manager = await asyncio.to_thread(SessionManager, home)
     trust.policy = AuthorityPolicy(home, sessions=manager, clock=trust.clock)
     # test-contract: seam hold authority time fixed for throwaway signed objects
     monkeypatch.setattr(AuthorityPolicy, "_now", lambda _: NOW)
     target = AuthorityTarget("runner", h.project)
-    creation = trust.envelope("session.create", PAYLOAD, operation="relay-target", target=asdict(target))
+    creation = trust.envelope("session.create", PAYLOAD, operation="relay-target", target=asdict(target),
+                              one_shot=False, certificate_id=trust.session_certificate)
     facts = AdmissionFacts(session=SessionPreparation(lambda _: replace(prepare(home), project_id=h.project)))
     try:
         admitted = await asyncio.to_thread(trust.policy.admit, creation, PAYLOAD, target, facts)
@@ -722,7 +725,8 @@ async def test_signed_relay_recovers_exact_effect(tmp_path, monkeypatch, caplog,
                                   "from_session_id": session, "to_session_id": session, "kind": "change_request",
                                   "title": "relay work", "body": "throwaway message", "in_reply_to": None})
         target = replace(target, session_id=session)
-        envelope = trust.envelope("work.request", payload, operation="relay:" + mid, target=asdict(target))
+        envelope = trust.envelope("work.request", payload, operation="relay:" + mid, target=asdict(target),
+                                  one_shot=False, certificate_id=trust.session_certificate)
         carrier = json.dumps(envelope, indent=1)
         with pytest.raises(AuthorityRefusal, match="reserved_operation"):
             await asyncio.to_thread(trust.policy.admit, envelope, payload, target, AdmissionFacts())
@@ -812,6 +816,8 @@ async def test_signed_relay_recovers_exact_effect(tmp_path, monkeypatch, caplog,
         assert record["id"] == mid and record["authority"] == "trusted_assignment"
         assert record["created_at"] == "2026-01-01T00:00:00Z"
         assert record["mesh_receipt_id"] == row["receipt_id"]
+        candidates = await asyncio.to_thread(_scan_new_trusted_assignments_sync, h.inbox, h.project, session)
+        assert [candidate.message_id for candidate in candidates] == [mid]
         assert "to" not in record and "authority_envelope" not in record
         assert len(trust.stored()["receipts"]) == 2 and h.wakes.qsize() == 1
         assert carrier not in caplog.text and "throwaway message" not in caplog.text

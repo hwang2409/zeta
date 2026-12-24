@@ -27,7 +27,7 @@ from .locking import format_lock, open_created, shape_lock
 from .mesh_status.bootstrap import _initialize_fresh_mesh_status, _publish_format_file
 from .session_incarnation import migrate_incarnations
 
-WRITER_EPOCH: Final = 28
+WRITER_EPOCH: Final = 29
 STATUS_FACTS_EPOCH: Final = 26
 RELAY_EFFECT_EPOCH: Final = 25
 P06_FEATURE_EPOCH: Final = 6
@@ -72,6 +72,7 @@ class StorageFeature(StrEnum):
     MESH_STATUS = "mesh_status"
     MESH_STATUS_RECEIVERS = "mesh_status_receivers"
     VERIFIED_ATTENTION_REPLY = "verified_attention_reply"
+    SESSION_TREE_BUDGET_RESIDENT_V1 = "session_tree_budget_resident_v1"
     GOOGLE_ACCOUNT = "google_account"  # stored google entries stay readable; no writer
 
 
@@ -109,6 +110,7 @@ FEATURE_EPOCHS: Final[dict[StorageFeature, int]] = {
     StorageFeature.MESH_STATUS: 27,
     StorageFeature.MESH_STATUS_RECEIVERS: 27,
     StorageFeature.VERIFIED_ATTENTION_REPLY: 23,
+    StorageFeature.SESSION_TREE_BUDGET_RESIDENT_V1: 29,
     StorageFeature.DELIVERY_TOOL_POLICY_CHILD: 16,  # child resume lower bound and non-replayable approvals
     StorageFeature.CHILD_QUESTION_HOLD: 13,
     StorageFeature.PROVIDER_RECOVERY: 13,
@@ -265,11 +267,11 @@ ACCEPTED_KEY_SETS: Final[dict[str, frozenset[str]]] = {
     }),
     "zeta.session_tree_budget_v3": frozenset({
         "version", "root_session_id", "config", "total", "current_window_id", "windows",
-        "in_flight_attempts", "outbox", "updated_at",
+        "in_flight_attempts", "outbox", "resident_reconciliation", "last_token_settlement",
     }),
     "zeta.session_tree_budget_windows_v1": frozenset({
         "version", "root_session_id", "config", "current_window_id", "windows",
-        "in_flight_attempts", "outbox",
+        "in_flight_attempts", "outbox", "resident_reconciliation",
     }),
     "zeta.new_session_operation_v1": frozenset({
         "version", "operation_digest", "request_identity_digest", "initial_settings", "initial_settings_state",
@@ -1151,7 +1153,10 @@ def advance(home: str | Path, *, expected_epoch: int, target_epoch: int | None =
                 if root_transition and observed in (expected_epoch, target):
                     publish(fd, observed, root_migration, _publish_manifest)
                     return
-                if store.stage_present() or store.read() is not None:
+                if store.stage_present():
+                    raise AuthorityRefusal("root_migration_inconsistent")
+                state = store.read()
+                if observed < ROOT_AUTHORIZATION_EPOCH and state is not None:
                     raise AuthorityRefusal("root_migration_inconsistent")
             except AuthorityRefusal as exc:
                 raise StorageFormatError(exc.code) from None

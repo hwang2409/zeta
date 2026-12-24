@@ -128,6 +128,9 @@ def compose_runtime(
     require_selected_account: bool = True,
     telemetry: Telemetry | None = None,
     durable_relay: bool = False,
+    backend: CompletionBackend | None = None,
+    account_context: SessionAccountContext | None = None,
+    defer_account_context: bool = False,
 ) -> RuntimeComposition:
     """Build one session, policy, loop, and tool registry for any frontend."""
 
@@ -201,15 +204,23 @@ def compose_runtime(
             else None
         )
         homes = account_homes if account_homes is not None else AccountHomes()
-        account_context = SessionAccountContext.load(
-            home, manager, metadata, account_runtime=homes.open(account_home(home))
-        )
-        if require_selected_account:
-            account_context.require_active_available(provider, recorder=capture_recorder)
-        backend_kwargs.update(account_context.backend_kwargs(provider, recorder=capture_recorder if not require_selected_account else None))
-        backend, selected_model = backend_builder(
-            provider, session_model, **backend_kwargs
-        )
+        if backend is not None:
+            selected_model = session_model or default_model(provider) or "unknown"
+            if account_context is None and not defer_account_context:
+                account_context = SessionAccountContext.load(
+                    home, manager, metadata, account_runtime=homes.open(account_home(home))
+                )
+        else:
+            if account_context is None:
+                account_context = SessionAccountContext.load(
+                    home, manager, metadata, account_runtime=homes.open(account_home(home))
+                )
+            if require_selected_account:
+                account_context.require_active_available(provider, recorder=capture_recorder)
+            backend_kwargs.update(account_context.backend_kwargs(provider, recorder=capture_recorder if not require_selected_account else None))
+            backend, selected_model = backend_builder(
+                provider, session_model, **backend_kwargs
+            )
         model_window = getattr(backend, "model_context_window", None)
         if provider == "ollama" and type(model_window) is int and model_window > 0:
             requested_budget = effective_budget if budget_pinned else model_window
@@ -280,7 +291,7 @@ def compose_runtime(
         )
         memory_enabled = memory_off is None
         memory_account = None
-        if memory_enabled:
+        if memory_enabled and account_context is not None:
             memory_provider = provider_for_model(config.memory_model)
             if account_provider(memory_provider) is not None:
                 memory_account = account_context.resolve(memory_provider)
@@ -493,7 +504,7 @@ def compose_runtime(
                         credential_fingerprint,
                         AccountHome(account_context.store).credentials(memory_provider, memory_account),
                     )
-                    if memory_account is not None
+                    if memory_account is not None and account_context is not None
                     else lambda: None
                 ),
             )

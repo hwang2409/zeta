@@ -297,7 +297,7 @@ def _run_roundtrips(source: Path, predecessor_epoch: int) -> None:
 
         advance_from = predecessor_epoch if WRITER_EPOCH > predecessor_epoch else None
         candidate_command = _roundtrip_command(home, "candidate", advance_from=advance_from, skipped=skipped)
-        if (advance_from, WRITER_EPOCH) == (27, 28):
+        if advance_from == 27 and WRITER_EPOCH >= 28:
             candidate_command += ("--exercise-root-migration", str(Path(temporary) / "test-root-migration.json"))
         candidate = _run_phase(
             candidate_command,
