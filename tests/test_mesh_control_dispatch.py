@@ -103,6 +103,26 @@ def test_launcher_storage_epoch_and_unsafe_lock(tmp_path):
         pytest.fail("old writer opened launcher home")
 
 
+def test_control_projection_checks_epoch_on_the_home_it_reads(tmp_path, monkeypatch):
+    from zeta.orchestrator_launcher import projection
+
+    home = tmp_path / "current"
+    older = tmp_path / "older"
+    advance(home, expected_epoch=0, target_epoch=30)
+    advance(older, expected_epoch=0, target_epoch=29)
+    private_dir = projection.private_dir
+
+    def open_replaced_home(path, *, create):
+        assert path == home
+        home.rename(tmp_path / "previous")
+        older.rename(home)
+        return private_dir(path, create=create)
+
+    # test-contract: seam replace the home immediately before opening the snapshot.
+    monkeypatch.setattr(projection, "private_dir", open_replaced_home)
+    assert projection.render_control(home, "a" * 32) == "mesh control: not enabled"
+
+
 def test_launcher_read_does_not_initialize_storage(tmp_path):
     from zeta.orchestrator_launcher import storage
 

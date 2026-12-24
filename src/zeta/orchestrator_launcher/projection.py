@@ -4,20 +4,22 @@ from __future__ import annotations
 
 from .._unix_permissions import Absent, private_dir
 from ..authority import AuthorityPolicy, store, wire
-from ..storage_format import StorageFormatError, verify
+from ..storage_format import StorageFormatError, _read_manifest, writer_epoch
 from .custody import FILE, MAX_BYTES, ControlOwner, enabled
 
 
 def render_control(home, session_id, *, parent_view=False):
     label = "parent mesh control" if parent_view else "mesh control"
     try:
-        epoch = verify(home).writer_epoch
-        if not enabled(epoch):
-            return f"{label}: not enabled"
         directory = private_dir(home, create=False)
         if isinstance(directory, Absent):
             return f"{label}: unavailable"
         with directory:
+            epoch = _read_manifest(home, directory.fd)
+            if epoch > writer_epoch():
+                return f"{label}: state_unavailable"
+            if not enabled(epoch):
+                return f"{label}: not enabled"
             transaction = store.Transaction(directory.fd, epoch)
             owner = ControlOwner(transaction)
             try:
