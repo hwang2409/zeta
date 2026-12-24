@@ -110,6 +110,15 @@ class AuthorityProjection:
 
 
 @dataclass(frozen=True, slots=True)
+class PolicyActivationPreparation:
+    expected_state_revision: int
+    policy_id: str
+    policy_revision: int
+    policy_digest: str
+    operator_root: dict
+
+
+@dataclass(frozen=True, slots=True)
 class AuthorityWindows:
     """Local verifier maxima; no remote object can select these bounds."""
 
@@ -496,6 +505,21 @@ class AuthorityPolicy:
 
     def _live_claims(self, state: dict) -> None:
         w.require(not any(row["state"] == "pending" for row in state.index.pending), "operation_in_progress")
+
+    def prepare_policy_activation(self) -> PolicyActivationPreparation:
+        """Return the public head and usable operator descriptor under one lock."""
+        with self._transaction() as store:
+            state, now = self._existing(store), self._now()
+            self._reconcile_expired(store, state, now)
+            active = self._active(state)
+            operator = s.active_root(state, "operator_root")
+            self._remote_root(operator, now)
+            w.require("descriptor" in operator, "root_authorization_required")
+            head = state["policy_head"]
+            return PolicyActivationPreparation(
+                state["state_revision"], active["policy_id"], head["revision"], head["policy_digest"],
+                r.descriptor(w.decode(w.canonical(operator["descriptor"]))),
+            )
 
     def activate_policy(self, policy, expected_state_revision: int) -> AuthorityProjection:
         with self._transaction() as store:

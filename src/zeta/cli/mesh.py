@@ -1,4 +1,4 @@
-"""Offline-only CLI for pinned public mesh trust and inspection."""
+"""Local CLI for mesh authority management and inspection."""
 
 from __future__ import annotations
 
@@ -7,15 +7,24 @@ import sys
 from dataclasses import asdict
 from pathlib import Path
 
-from ..authority import AuthorityPolicy, AuthorityRefusal, TrustedRootPins
+from ..authority import (
+    AuthorityPolicy,
+    AuthorityRefusal,
+    AutonomySource,
+    TrustedRootPins,
+)
 from ..authority.controller_policy import PolicyUnavailable, offline_command
 from ..storage_format import StorageFormatError
 
 
 def add_mesh_parser(commands):
-    mesh = commands.add_parser("mesh", help="inspect or import offline mesh public authority")
+    mesh = commands.add_parser("mesh", help="inspect or manage local mesh authority")
     actions = mesh.add_subparsers(dest="mesh_action", required=True)
     actions.add_parser("inspect")
+    autonomy = actions.add_parser("autonomy", help="manage the local autonomy policy")
+    activate = autonomy.add_subparsers(dest="autonomy_action", required=True).add_parser(
+        "activate", help="sign and commit $ZETA_HOME/autonomy.toml")
+    activate.add_argument("--expected-state-revision", required=True, type=int)
     controller = actions.add_parser("controller", help="manage offline trusted controller public keys")
     controller_actions = controller.add_subparsers(dest="controller_action", required=True)
     controller_actions.add_parser("list")
@@ -59,6 +68,8 @@ def run_mesh(args, home: Path) -> int:
                                      expected_generation=getattr(args, "expected_generation", None))
         elif args.mesh_action == "inspect":
             result = asdict(policy.inspect())
+        elif args.mesh_action == "autonomy":
+            result = asdict(AutonomySource(policy).activate(args.expected_state_revision))
         elif args.mesh_action == "status-receivers":
             from ..mesh_status.receiver import MeshStatusReceiver
             from ..storage_format import offline_home
