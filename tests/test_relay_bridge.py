@@ -825,3 +825,86 @@ async def test_signed_relay_recovers_exact_effect(tmp_path, monkeypatch, caplog,
         await h.bridge.aclose()
         await asyncio.to_thread(manager._storage_lease.close)
         await asyncio.to_thread(registry._storage_lease.close)
+
+
+@pytest.mark.platform
+@pytest.mark.parametrize("operator_originated", [False, True])
+async def test_control_ack_has_exact_durable_custody(tmp_path, monkeypatch, operator_originated):
+    from dataclasses import asdict, replace
+
+    from tests.test_authority_policy import NOW, make_trust
+    from tests.test_authority_session import PAYLOAD, bootstrap_signed, prepare
+    from zeta.authority import AdmissionFacts, AuthorityPolicy, AuthorityTarget, wire
+    from zeta.authority.session import SessionPreparation
+    from zeta.core.session import SessionManager
+    from zeta.orchestrator_launcher.custody import FILE
+    from zeta.orchestrator_launcher.projection import render_control
+
+    home = tmp_path / ".zeta"
+    trust = await asyncio.to_thread(make_trust, home, epoch=30)
+    _, registry, _, project = await asyncio.to_thread(_projects, tmp_path)
+    registry._storage_lease.close()
+    await asyncio.to_thread(bootstrap_signed, trust, device="runner", project=project.project_id)
+    registry = await asyncio.to_thread(type(registry), home / "projects")
+    h = _Harness(home, registry, project.project_id)
+    manager = await asyncio.to_thread(SessionManager, home)
+    trust.policy = AuthorityPolicy(home, sessions=manager, clock=trust.clock)
+    # test-contract: seam hold the signed fixture's authority and projection clocks fixed
+    monkeypatch.setattr(AuthorityPolicy, "_now", lambda _: NOW)
+    target = AuthorityTarget("runner", h.project)
+    creation = trust.envelope("session.create", PAYLOAD, operation="control-target", target=asdict(target),
+                              one_shot=False, certificate_id=trust.session_certificate)
+    facts = AdmissionFacts(session=SessionPreparation(lambda _: replace(prepare(home), project_id=h.project)))
+    try:
+        admitted = await asyncio.to_thread(trust.policy.admit, creation, PAYLOAD, target, facts)
+        session = admitted.effect["id"]
+        opened = await asyncio.to_thread(manager.open, session)
+        try:
+            await asyncio.to_thread(manager.set_relay_assignment_senders, opened.metadata, (h.address,))
+        finally:
+            await asyncio.to_thread(opened.store.close)
+        h.bridge = h.make_bridge(home, session=session)
+        h.wire.fake.authority = True
+        await _enroll(h, home)
+        await h.join()
+        mid = "4" * 32
+        body = wire.canonical({"version": 1, "action": "child.cancel", "parent_session_id": session,
+                               "run_id": session + ":1", "reason": "user_cancelled"}).decode()
+        title = "cancel request"
+        payload = wire.canonical({"version": 1, "relay_message_id": mid, "from": h.address, "to": h.address,
+                                  "from_session_id": session, "to_session_id": session, "kind": "change_request",
+                                  "title": title, "body": body, "in_reply_to": None})
+        source = {"authority": "operator_originated", "source": {"class": "imessage", "event_id": "event"}}
+        envelope = trust.envelope(
+            "work.request", payload, operation="relay:" + mid, target=asdict(replace(target, session_id=session)),
+            one_shot=False, certificate_id=trust.session_certificate, **(source if operator_originated else {}),
+        )
+        observed = []
+
+        async def capture_ack(request):
+            path = home / "mesh" / FILE
+            observed.append(json.loads(path.read_bytes()) if path.is_file() else None)
+            return await h.wire.fake.handle(request)
+
+        h.wire.faults["ack"].append(capture_ack)
+        await h.bridge.send(h.address, "change_request", title, body, message_id=mid,
+                            authority_envelope=wire.canonical(envelope).decode())
+        await h.wire.next("ack")
+        projection = await asyncio.to_thread(render_control, home, session)
+        assert not (await h.records())
+        if operator_originated:
+            assert observed == [None]
+            assert projection == "mesh control: none"
+            assert len(trust.stored()["replay"]) == 1
+        else:
+            [owner] = observed
+            [entry] = owner["rows"].values()
+            assert entry["dispatch"]["canonical_request"] == body
+            [row] = [row for row in trust.stored()["replay"] if row["operation_id"] == "relay:" + mid]
+            assert row["state"] == "accepted" and row["effect"]["kind"] == "control"
+            assert entry["join"]["receipt_id"] == row["receipt_id"]
+            assert "child.cancel:" in projection and body not in projection
+    finally:
+        await h.bridge.aclose()
+        manager._storage_lease.close()
+        registry._storage_lease.close()

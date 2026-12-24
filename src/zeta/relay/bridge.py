@@ -129,6 +129,7 @@ class RelayBridge:
         now: Callable[[], datetime] = lambda: datetime.now(UTC),
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
         on_state_change: Callable[[], None] | None = None,
+        recover_control: Callable[[], Awaitable[None]] | None = None,
     ) -> None:
         self._home = home
         self._inbox = inbox
@@ -142,6 +143,8 @@ class RelayBridge:
         self._now = now
         self._sleep = sleep
         self._on_state_change = on_state_change
+        self._recover_control = recover_control
+        self._control_wake = asyncio.Event()
         self._lifecycle = asyncio.Lock()
         self._auth = asyncio.Lock()
         self._stop = asyncio.Event()
@@ -437,6 +440,8 @@ class RelayBridge:
             asyncio.create_task(self._renew()),
             asyncio.create_task(self._stop.wait()),
         )
+        if self._recover_control is not None:
+            children += (asyncio.create_task(self._recover_controls()),)
         self._started.set()
         try:
             done, _ = await asyncio.wait(children, return_when=asyncio.FIRST_COMPLETED)
@@ -447,6 +452,17 @@ class RelayBridge:
             cleanup = asyncio.create_task(self._shutdown((*children, *self._requests)))
             await _drain(cleanup)
             cleanup.result()
+
+    async def _recover_controls(self) -> None:
+        assert self._recover_control is not None
+        while not self._stop.is_set():
+            self._control_wake.clear()
+            await self._recover_control()
+            try:
+                async with asyncio.timeout(5):
+                    await self._control_wake.wait()
+            except TimeoutError:
+                pass
 
     async def _shutdown(self, tasks: tuple[asyncio.Task[Any], ...]) -> None:
         for task in tasks:
@@ -582,6 +598,7 @@ class RelayBridge:
         if self._degraded_cursor is not None and cursor >= self._degraded_cursor:
             self._degraded_cursor = None
         self._backoff = 1
+        self._control_wake.set()
         self._mark_live()
 
     async def _recover_stream(self, failed: Join, replacement: Join | None) -> Join | None:

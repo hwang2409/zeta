@@ -164,6 +164,9 @@ class RelayMixin:
                 if self._relay_transport is not None
                 else {}
             )
+            from ...orchestrator_launcher.custody import enabled as control_enabled
+            from ...orchestrator_launcher.recovery import recover
+
             self._relay_bridge = RelayBridge(
                 home, ProjectInbox(projects, sessions_root=home / "sessions"),
                 project_id=project_id, session_id=self.store.session_id,
@@ -171,6 +174,7 @@ class RelayMixin:
                 save_address=self._save_relay_address if self._durable_relay else None,
                 start_task=self._create_task,
                 on_state_change=self._relay_state_callback,
+                recover_control=(lambda: recover(home, self)) if control_enabled(projects.observed_storage_epoch) else None,
                 **extra,  # type: ignore[arg-type]
             )
         return self._relay_bridge

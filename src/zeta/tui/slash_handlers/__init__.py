@@ -1151,6 +1151,14 @@ class SlashHandlerMixin(TelemetryPanelMixin):
             args, busy=lambda: self.active or bool(self.pending_approvals),
         )
 
+    async def slash_mesh_control(self) -> str:
+        from ...orchestrator_launcher.projection import render_control
+
+        home = self._zeta_home or env_home()
+        root = self.loop.store.session_dir
+        return await asyncio.to_thread(render_control, home, self.loop.store.session_id,
+                                       parent_view=self._viewed_session_path() != root)
+
     async def slash_resident_health(self, args: str) -> str:
         home = self._zeta_home or env_home()
         return await asyncio.to_thread(run_resident_health_slash, home, args)

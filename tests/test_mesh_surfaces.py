@@ -158,6 +158,8 @@ async def test_negotiated_serve_signing_and_signed_cas(tmp_path):
         assert (status["receiving"], status["signing"]) == ("ready", "unhealthy")
         slash = (await call("slash_run", {"text": "/mesh status", "session_id": session_id}))["result"]
         assert "receiving=ready signing=unhealthy" in slash["text"]
+        control = (await call("slash_run", {"text": "/mesh control", "session_id": session_id}))["result"]
+        assert control["text"] == "mesh control: not enabled"
         commands = (await call("slash_list", {"session_id": session_id}))["result"]["commands"]
         assert "mesh" in {command["name"] for command in commands}
         policy = sign("policy", trust.successor(), trust.operator)
@@ -234,6 +236,8 @@ async def test_cli_tui_and_child_status_render_public_projection(tmp_path, monke
         app._handle_slash_output(await app._slash_commands.dispatch_async(app, "/status text"))
         assert "mesh: receiving=ready signing=not_applicable" in output.getvalue()
         assert "parent mesh: signing=not_configured" in output.getvalue()
+        app._handle_slash_output(await app._slash_commands.dispatch_async(app, "/mesh control"))
+        assert "parent mesh control: not enabled" in output.getvalue()
 
 
 @pytest.mark.asyncio

@@ -626,8 +626,9 @@ def _validate_replay(state: dict, *, witnessed: bool, relay_join_errors, status_
                     if any(receipt["operation_key_digest"] not in relay_join_errors for receipt in rows)}
     w.require(not receipts)
     for mid, rows in relay_rows.items():
-        ambiguous = len(rows) != 1 or any(row["state"] == "accepted" and row["effect"] != {"kind": "inbox", "id": mid}
-                                         for row in rows)
+        # Each accepted effect shape is already checked above. Only duplicate
+        # relay ids can make an otherwise valid join ambiguous at this point.
+        ambiguous = len(rows) != 1
         if ambiguous:
             w.require(relay_join_errors is not None and any(row["state"] == "accepted" for row in rows))
             relay_join_errors.update(operation_key(row) for row in rows if row["state"] == "accepted")
