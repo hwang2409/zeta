@@ -463,6 +463,7 @@ def test_idempotent_child_run_spawn_fixed_at_shared_epoch_21() -> None:
         storage_format.StorageFeature.RELAY_INBOX_EFFECT,
         storage_format.StorageFeature.MESH_STATUS,
         storage_format.StorageFeature.MESH_STATUS_RECEIVERS,
+        storage_format.StorageFeature.ROOT_AUTHORIZATION,
     } == set(upgrade.features)
 
 

@@ -28,7 +28,6 @@ from .mesh_status.bootstrap import _initialize_fresh_mesh_status, _publish_forma
 from .session_incarnation import migrate_incarnations
 
 WRITER_EPOCH: Final = 28
-ROOT_AUTHORIZATION_EPOCH: Final = 28
 STATUS_FACTS_EPOCH: Final = 26
 RELAY_EFFECT_EPOCH: Final = 25
 P06_FEATURE_EPOCH: Final = 6
@@ -105,7 +104,7 @@ FEATURE_EPOCHS: Final[dict[StorageFeature, int]] = {
     StorageFeature.MCP_MEMORY_EXCLUSION: 21,
     StorageFeature.IDEMPOTENT_CHILD_RUN_SPAWN: 21,
     StorageFeature.MESH_AUTHORITY: 22,
-    StorageFeature.ROOT_AUTHORIZATION: ROOT_AUTHORIZATION_EPOCH,
+    StorageFeature.ROOT_AUTHORIZATION: 28,
     StorageFeature.RELAY_INBOX_EFFECT: 25,
     StorageFeature.MESH_STATUS: 27,
     StorageFeature.MESH_STATUS_RECEIVERS: 27,
@@ -119,6 +118,9 @@ FEATURE_EPOCHS: Final[dict[StorageFeature, int]] = {
     StorageFeature.APPROVAL_RESTART_REASON: 9,
     StorageFeature.INBOX_DURABLE_INTENT: 10,
 }
+
+
+ROOT_AUTHORIZATION_EPOCH: Final = FEATURE_EPOCHS[StorageFeature.ROOT_AUTHORIZATION]
 
 
 def feature_enabled(home_epoch: int, feature: StorageFeature) -> bool:
