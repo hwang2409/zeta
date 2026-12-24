@@ -104,6 +104,7 @@ class _LoopbackRelayHub:
         self.url = ""
         self._tasks: set[asyncio.Task[Any]] = set()
         self._reply_events: dict[str, asyncio.Event] = {}
+        self._ack_events: dict[int, asyncio.Event] = {}
 
     async def start(self) -> None:
         self.server = await asyncio.start_server(self._handle_client, "127.0.0.1", 0)
@@ -121,7 +122,9 @@ class _LoopbackRelayHub:
         for task in list(self._tasks):
             task.cancel()
         if self._tasks:
-            await asyncio.gather(*self._tasks, return_exceptions=True)
+            await await_or_fail(
+                asyncio.gather(*self._tasks, return_exceptions=True), what="relay client shutdown"
+            )
         self._tasks.clear()
 
     def watch_reply(self, in_reply_to: str) -> asyncio.Event:
@@ -130,6 +133,13 @@ class _LoopbackRelayHub:
             msg.data.get("kind") == "reply" and msg.data.get("in_reply_to") == in_reply_to
             for msg in self.fake._messages.values()
         ):
+            event.set()
+        return event
+
+    def watch_ack(self, message_id: str) -> asyncio.Event:
+        message = self.fake._messages[message_id]
+        event = self._ack_events.setdefault(message.cursor, asyncio.Event())
+        if self.fake._acked.get(message.recipient, 0) >= message.cursor:
             event.set()
         return event
 
@@ -152,6 +162,10 @@ class _LoopbackRelayHub:
                 in_reply_to = body.get("in_reply_to")
                 if isinstance(in_reply_to, str) and in_reply_to in self._reply_events:
                     self._reply_events[in_reply_to].set()
+        elif route == "ack" and response.status_code == 200:
+            event = self._ack_events.get(response.json()["acked_cursor"])
+            if event is not None:
+                event.set()
         return response
 
     async def _handle_client(
@@ -763,16 +777,10 @@ async def test_qualification_real_command_lifecycle_exact_sender_zero_startup_tu
             wrong_case_join, aid_case, relay_address, "change_request", "case", "ignore", None
         )
 
-        # Wait until both relay messages are durably imported into project inbox.
-        async def _wait_imported(ids: set[str]) -> None:
-            while True:
-                snap = await asyncio.to_thread(_read_inbox_snapshot, home, project_id)
-                present = {row["id"] for row in snap["new"]}
-                if ids.issubset(present):
-                    return
-                await asyncio.sleep(0.02)
-
-        await await_or_fail(_wait_imported({aid_unauth, aid_case}), what="untrusted relay imports")
+        # The bridge imports each message before acknowledging its cursor in stream order.
+        await await_or_fail(hub.watch_ack(aid_case).wait(), what="untrusted relay imports")
+        snap = await asyncio.to_thread(_read_inbox_snapshot, home, project_id)
+        assert {aid_unauth, aid_case} <= {row["id"] for row in snap["new"]}
         assert _read_trace(trace_path) == []
 
         # 4. Authorized exact sender -> ONE turn and ONE reply over real relay stream!
