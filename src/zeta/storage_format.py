@@ -74,6 +74,7 @@ class StorageFeature(StrEnum):
     VERIFIED_ATTENTION_REPLY = "verified_attention_reply"
     SESSION_TREE_BUDGET_RESIDENT_V1 = "session_tree_budget_resident_v1"
     MESH_CONTROL_DISPATCH = "mesh_control_dispatch"
+    ORCHESTRATOR_LAUNCHER = "orchestrator_launcher"
     GOOGLE_ACCOUNT = "google_account"  # stored google entries stay readable; no writer
 
 
@@ -113,6 +114,7 @@ FEATURE_EPOCHS: Final[dict[StorageFeature, int]] = {
     StorageFeature.VERIFIED_ATTENTION_REPLY: 23,
     StorageFeature.SESSION_TREE_BUDGET_RESIDENT_V1: 29,
     StorageFeature.MESH_CONTROL_DISPATCH: 30,
+    StorageFeature.ORCHESTRATOR_LAUNCHER: 30,
     StorageFeature.DELIVERY_TOOL_POLICY_CHILD: 16,  # child resume lower bound and non-replayable approvals
     StorageFeature.CHILD_QUESTION_HOLD: 13,
     StorageFeature.PROVIDER_RECOVERY: 13,

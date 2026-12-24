@@ -70,3 +70,30 @@ def test_custody_barrier_and_epoch_refusal(tmp_path):
         assert owner.prove([wrong])[0]["reason"] == "effect_digest_mismatch"
     with pytest.raises(StorageFormatError), open_writer(tmp_path, capability=29):
         pytest.fail("old writer opened dispatch home")
+
+
+def test_launcher_storage_epoch_and_unsafe_lock(tmp_path):
+    import os
+
+    from zeta.orchestrator_launcher import storage
+
+    advance(tmp_path, expected_epoch=0, target_epoch=29)
+    with pytest.raises(AuthorityRefusal, match="^feature_disabled$"), storage.locked(tmp_path, "runner", create=True):
+        pytest.fail("epoch 29 opened launcher storage")
+    assert not (tmp_path / "mesh" / storage.LOCK).exists()
+    advance(tmp_path, expected_epoch=29, target_epoch=30)
+    with storage.locked(tmp_path, "runner", create=True) as (directory, active, retired):
+        assert not active["records"] and not retired["entries"]
+        storage.publish(directory, storage.ACTIVE, active)
+        storage.publish(directory, storage.TOMBSTONES, retired)
+    assert os.stat(tmp_path / "mesh" / storage.ACTIVE).st_mode & 0o777 == 0o600
+    with storage.locked(tmp_path, "runner") as (_, active, retired):
+        assert active == {"version": 1, "device_id": "runner", "records": {}, "controls": {}, "latest_status": {}}
+        assert retired == {"version": 1, "device_id": "runner", "entries": {}}
+    with pytest.raises(AuthorityRefusal), storage.locked(tmp_path, "other", create=True):
+        pytest.fail("another device claimed existing launcher storage")
+    (tmp_path / "mesh" / storage.LOCK).chmod(0o644)
+    with pytest.raises(AuthorityRefusal, match="^invalid_store$"), storage.locked(tmp_path, "runner", create=True):
+        pytest.fail("launcher opened an unsafe lock")
+    with pytest.raises(StorageFormatError), open_writer(tmp_path, capability=29):
+        pytest.fail("old writer opened launcher home")

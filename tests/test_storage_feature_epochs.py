@@ -224,6 +224,7 @@ async def test_main_epoch_16_advances_all_final_shapes_to_17(tmp_path):
         feature.ROOT_AUTHORIZATION: 28,
         feature.SESSION_TREE_BUDGET_RESIDENT_V1: 29,
         feature.MESH_CONTROL_DISPATCH: 30,
+        feature.ORCHESTRATOR_LAUNCHER: 30,
     }
     limits, policy = BudgetLimits(5, 100, 5), BudgetWindowPolicy((70, 90))
     wire = {"session_tree_budget": asdict(limits), "session_tree_budget_window": policy.to_wire()}
@@ -466,6 +467,7 @@ def test_idempotent_child_run_spawn_fixed_at_shared_epoch_21() -> None:
         storage_format.StorageFeature.ROOT_AUTHORIZATION,
         storage_format.StorageFeature.SESSION_TREE_BUDGET_RESIDENT_V1,
         storage_format.StorageFeature.MESH_CONTROL_DISPATCH,
+        storage_format.StorageFeature.ORCHESTRATOR_LAUNCHER,
     } == set(upgrade.features)
 
 
