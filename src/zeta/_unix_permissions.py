@@ -345,15 +345,17 @@ def open_directory(directory: Path | str, *, label: str, error: type[Exception],
         os.close(fd)
 
 
-def _require_owner_mode(info: os.stat_result, name: str, mode: int, error: type[Exception]) -> None:
-    if info.st_uid != os.getuid():
+def _require_owner_mode(info: os.stat_result, name: str, mode: int, error: type[Exception], *,
+                        owner_uid: int | None = None) -> None:
+    if info.st_uid != (os.getuid() if owner_uid is None else owner_uid):
         raise error(f"{name} must be owned by the current user")
     if stat.S_IMODE(info.st_mode) != mode:
         raise error(f"{name} must have mode {mode:04o}")
 
 
 @contextmanager
-def open_file(directory: int, filename: str, *, label: str, error: type[Exception]) -> Iterator[BinaryIO]:
+def open_file(directory: int, filename: str, *, label: str, error: type[Exception],
+              owner_uid: int | None = None) -> Iterator[BinaryIO]:
     """Open the credential file only when it is safe to read or replace; never parse it."""
     try:
         fd = os.open(filename, os.O_RDONLY | os.O_NONBLOCK | _NOFOLLOW, dir_fd=directory)
@@ -361,12 +363,15 @@ def open_file(directory: int, filename: str, *, label: str, error: type[Exceptio
         if exc.errno == errno.ELOOP:
             raise error(f"{label} must not be a symlink") from None
         raise
-    with os.fdopen(fd, "rb") as file:
-        info = os.fstat(file.fileno())
+    try:
+        info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
             raise error(f"{label} must be a single-link regular file")
-        _require_owner_mode(info, label, 0o600, error)
-        yield file
+        _require_owner_mode(info, label, 0o600, error, owner_uid=owner_uid)
+        with os.fdopen(fd, "rb", closefd=False) as file:
+            yield file
+    finally:
+        os.close(fd)
 
 
 def publish(directory: int, filename: str, data: bytes) -> None:
