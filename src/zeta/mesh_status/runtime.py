@@ -38,7 +38,7 @@ def _configured(home, epoch, fd):
             w.digest(certificate)
             matches = entry_points(group="zeta.mesh_status_signers", name=name)
             if len(matches) == 1:
-                signer = matches[0].load()()
+                signer = next(iter(matches)).load()()
         except Exception:  # noqa: BLE001 - an external adapter may fail during loading
             signer = None
     return MeshStatus(home, epoch, fd, device_id=device, certificate_id=certificate, signer=signer), (
