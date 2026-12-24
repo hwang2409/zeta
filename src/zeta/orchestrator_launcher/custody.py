@@ -11,7 +11,7 @@ from datetime import timedelta
 from ..authority import store, wire
 from ..core.session_files import atomic_publish_file, open_session_file
 from ..memory.safety import contains_secret
-from ..storage_format import StorageFeature, feature_enabled
+from ..storage_format import ACCEPTED_KEY_SETS, StorageFeature, feature_enabled
 from .dispatch_request import body_digest, capability_for, decode_control
 from .state import Failure, ReceiptJoin, Refusal, State
 
@@ -42,6 +42,18 @@ def receipt_join(authority, effect_id):
                        store.relay_id(authority), effect_id)
 
 
+def validate_dispatch(payload):
+    fields = ACCEPTED_KEY_SETS["zeta.mesh_control_dispatch_v1"]
+    wire.require(type(payload) is dict and payload.keys() == fields)
+    wire.require(payload["key"] == DISPATCH_KEY and type(payload["version"]) is int and payload["version"] == 1)
+    wire.require(wire.timestamp(payload["expires_at"]) == wire.timestamp(payload["created_at"]) + KEEP)
+    text = payload["canonical_request"]
+    wire.require(type(text) is str)
+    request = decode_control(text.encode("utf-8"))
+    wire.require((request.action, request.capability) == (payload["action"], payload["capability"]))
+    return request
+
+
 def _validate_row(row):
     pending = row.get("custody") == "dispatch_pending"
     wire.exact(row, "join target action capability accepted_at custody state" + (" dispatch" if pending else ""))
@@ -54,20 +66,14 @@ def _validate_row(row):
     wire.target(target, cap)
     wire.pattern(target["session_id"], r"[0-9a-f]{32}")
     wire.require(join.effect_digest == digest(join.carrier_id, action, cap, target, join.body_digest))
-    accepted = wire.timestamp(row["accepted_at"])
+    wire.timestamp(row["accepted_at"])
     wire.enum(row["state"], _RESULTS)
     wire.require(row["custody"] != "expired" or row["state"] == "state_unavailable")
     if pending:
-        payload = wire.exact(row["dispatch"], "key version action capability canonical_request created_at expires_at")
-        wire.require(payload["key"] == DISPATCH_KEY and type(payload["version"]) is int and payload["version"] == 1)
-        wire.require((payload["action"], payload["capability"], payload["created_at"]) ==
-                     (action, cap, row["accepted_at"]))
-        wire.require(wire.timestamp(payload["expires_at"]) == accepted + KEEP)
-        text = payload["canonical_request"]
-        wire.require(type(text) is str)
-        body = text.encode("utf-8")
-        request = decode_control(body)
-        wire.require(request.action == action and body_digest(body) == join.body_digest)
+        payload = row["dispatch"]
+        request = validate_dispatch(payload)
+        wire.require(payload["created_at"] == row["accepted_at"] and request.action == action
+                     and body_digest(request.canonical) == join.body_digest)
         request.require_binding(capability=cap, project=target["project_id"], session=target["session_id"])
     return join
 

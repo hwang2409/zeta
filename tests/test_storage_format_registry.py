@@ -291,6 +291,7 @@ def test_strict_production_validators_are_bound_to_registry(
         "registered_at": "2026-12-01T00:00:00.000Z", "expires_at": "2026-12-01T00:01:00.000Z",
     }
     from zeta.core.store.notification_context import validate_matches
+    from zeta.orchestrator_launcher.custody import validate_dispatch
 
     match = {
         "registration_row_id": "registration", "work": {"kind": "background_task", "id": "task-000000000001"},
@@ -1692,6 +1693,17 @@ def test_strict_production_validators_are_bound_to_registry(
              "initial_settings_state": "pending"},
             frozenset({"version", "operation_digest", "request_identity_digest",
                        "initial_settings", "initial_settings_state"}),
+        ),
+        ShapeCase(
+            "zeta.mesh_control_dispatch_v1",
+            validate_dispatch,
+            {"key": "zeta.mesh_control_dispatch_v1", "version": 1,
+             "action": "child.cancel", "capability": "work.request",
+             "canonical_request": _canonical({"version": 1, "action": "child.cancel",
+                                              "parent_session_id": "a" * 32,
+                                              "run_id": "run:1", "reason": "user_cancelled"}).decode(),
+             "created_at": "2026-12-01T00:00:00.000000Z", "expires_at": "2026-12-08T00:00:00.000000Z"},
+            frozenset({"key", "version", "action", "capability", "canonical_request", "created_at", "expires_at"}),
         ),
         ShapeCase(
             "zeta.child_run_spawn_operation_v1",
