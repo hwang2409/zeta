@@ -90,6 +90,7 @@ _MODULES = {
     "zeta.remote.host": SOCKETS,
     "zeta.locking": FILE_LOCKS,
     "zeta.authority.store": FILE_LOCKS,
+    "zeta.authority.controller_policy": FILE_LOCKS,
     "zeta.mesh_status.store": FILE_LOCKS,
     "zeta.relay.authority": FILE_LOCKS,
     "zeta.remote_sync.operation": FILE_LOCKS,

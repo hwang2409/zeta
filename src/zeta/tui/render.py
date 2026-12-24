@@ -518,9 +518,14 @@ def _compact_notification_text(value: str, limit: int) -> str:
 
 # Every stream event is owned by scrollback, another TUI component, or is hidden
 # by design. Keep this exhaustive when adding a StreamEventType member.
+ROOT_AUTHORIZATION_EVENTS = frozenset({
+    StreamEventType.ROOT_AUTHORIZATION_REQUIRED,
+    StreamEventType.ROOT_AUTHORIZATION_CHANGED,
+    StreamEventType.ROOT_AUTHORIZATION_AVAILABILITY_CHANGED,
+})
 MESH_STATUS_EVENTS = frozenset({StreamEventType.MESH_STATUS_CHANGED, StreamEventType.MESH_STATUS_VERIFIED,
                                StreamEventType.MESH_STATUS_INVALIDATED})
-BACKGROUND_EVENTS_RENDERED_IMMEDIATELY = MESH_STATUS_EVENTS | frozenset({
+BACKGROUND_EVENTS_RENDERED_IMMEDIATELY = ROOT_AUTHORIZATION_EVENTS | MESH_STATUS_EVENTS | frozenset({
     StreamEventType.NOTIFICATION_CONTEXT_ASSOCIATED,
     StreamEventType.SESSION_TREE_BUDGET_CHANGED,
     StreamEventType.SESSION_TREE_BUDGET_WINDOW_CHANGED,
@@ -528,7 +533,7 @@ BACKGROUND_EVENTS_RENDERED_IMMEDIATELY = MESH_STATUS_EVENTS | frozenset({
     StreamEventType.CONFIG_CHANGED,
     StreamEventType.CHILD_MESSAGE_DELIVERED,
 })
-STREAM_EVENTS_RENDERED = MESH_STATUS_EVENTS | frozenset({
+STREAM_EVENTS_RENDERED = ROOT_AUTHORIZATION_EVENTS | MESH_STATUS_EVENTS | frozenset({
     StreamEventType.NOTIFICATION_CONTEXT_ASSOCIATED,
     StreamEventType.DELIVERY_TOOL_POLICY_CHANGED,
     StreamEventType.SESSION_TREE_BUDGET_CHANGED,
@@ -618,6 +623,9 @@ EVENT_ROWS: dict[StreamEventType, EventRow | Callable[[StreamEvent, bool], Event
     StreamEventType.ACCOUNT_STATE_UNKNOWN: EventRow.NOTICE,
     StreamEventType.SESSION_SETTINGS_CHANGED: EventRow.NOTICE,
     StreamEventType.CHILD_MESSAGE_DELIVERED: EventRow.NOTICE,
+    StreamEventType.ROOT_AUTHORIZATION_REQUIRED: EventRow.NOTICE,
+    StreamEventType.ROOT_AUTHORIZATION_CHANGED: EventRow.NOTICE,
+    StreamEventType.ROOT_AUTHORIZATION_AVAILABILITY_CHANGED: EventRow.NOTICE,
     StreamEventType.MESH_STATUS_CHANGED: EventRow.NOTICE,
     StreamEventType.MESH_STATUS_VERIFIED: EventRow.NOTICE,
     StreamEventType.MESH_STATUS_INVALIDATED: EventRow.NOTICE,
@@ -879,6 +887,10 @@ def render_event(
     Text deltas return None. The app owns their newline buffer and status bar.
     """
 
+    if event.type in ROOT_AUTHORIZATION_EVENTS:
+        from ..authority.root_projection import render_event_lines
+
+        return Text("\n".join(render_event_lines(event.type.value, event.data)), style=theme.WARNING)
     if event.type in MESH_STATUS_EVENTS:
         from ..mesh_status.projection import event_label
 

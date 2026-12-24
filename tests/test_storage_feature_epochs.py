@@ -192,8 +192,8 @@ async def test_main_epoch_16_advances_all_final_shapes_to_17(tmp_path):
     # main's tool timing took port + 1; the telemetry port (port + 2) owns SESSION_INCARNATION only;
     # Attention replies took port + 3; the serve train shares port + 4.
     # The relay effect witness takes feature-only epoch 25.
-    # Signed status and its receiver store share feature-only epoch 26.
-    assert storage_format.writer_epoch() == 26
+    # Signed status and its receiver store share feature-only epoch 27.
+    assert storage_format.writer_epoch() == 28
     feature = storage_format.StorageFeature
     shipped = {
         feature.SESSION_TREE_BUDGET,
@@ -221,8 +221,9 @@ async def test_main_epoch_16_advances_all_final_shapes_to_17(tmp_path):
         feature.MESH_AUTHORITY: 22,
         feature.VERIFIED_ATTENTION_REPLY: 23,
         feature.RELAY_INBOX_EFFECT: 25,
-        feature.MESH_STATUS: 26,
-        feature.MESH_STATUS_RECEIVERS: 26,
+        feature.MESH_STATUS: 27,
+        feature.MESH_STATUS_RECEIVERS: 27,
+        feature.ROOT_AUTHORIZATION: 28,
     }
     limits, policy = BudgetLimits(5, 100, 5), BudgetWindowPolicy((70, 90))
     wire = {"session_tree_budget": asdict(limits), "session_tree_budget_window": policy.to_wire()}
@@ -462,6 +463,7 @@ def test_idempotent_child_run_spawn_fixed_at_shared_epoch_21() -> None:
         storage_format.StorageFeature.RELAY_INBOX_EFFECT,
         storage_format.StorageFeature.MESH_STATUS,
         storage_format.StorageFeature.MESH_STATUS_RECEIVERS,
+        storage_format.StorageFeature.ROOT_AUTHORIZATION,
     } == set(upgrade.features)
 
 

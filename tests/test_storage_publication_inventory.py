@@ -7,6 +7,7 @@ from pathlib import Path
 # immutable payloads, or for an intrinsic append format.
 _DURABILITY_CALLBACKS = {
     ("mesh_status/store.py", "write", "atomic_publish_file"),  # under status.fence or the exclusive epoch advance
+    ("authority/upgrade.py", "publish", "atomic_publish_file"),  # offline root migration under the exclusive format lock
     ("authority/store.py", "_publish", "atomic_publish_file"),  # commit and migration hold the private-home authority lock
     ("core/session.py", "create", "atomic_publish_file"),  # private operation staging
     ("core/session_operation/transaction.py", "finalize", "atomic_publish_file"),  # under stripe and generation pin, gated for v1/v2
@@ -85,8 +86,8 @@ _RAW_PUBLICATION = {
     # Redacted transient process status, visible only under the active lease.
     ("subscription_proxy/status.py", "_publish", "os.replace"),
     ("remote/descriptor.py", "publish", "os.replace"),
-    # Standalone enrollment secret, not session or project stored-format state.
-    ("relay/credential.py", "_publish", "os.replace"),
+    # Private-file replacement under the caller's lock (relay enrollment and controller policy).
+    ("_unix_permissions.py", "publish", "os.replace"),
     ("mcp/management.py", "_atomic_json", "os.replace"),
     ("mcp/oauth_store.py", "_publish_locked", "os.replace"),
     ("mcp/stderr_log.py", "_rotate", "os.replace"),
@@ -121,6 +122,7 @@ _RAW_DELETION = {
     ("cli/process_name.py", "_materialize_alias", "unlink"),
     ("cli/process_name.py", "_cleanup_old_aliases", "unlink"),
     ("accounts/logout.py", "_remove_directory_files", "unlink"),
+    ("authority/upgrade.py", "publish", "unlink"),  # retire the stage after the authority and manifest commit
     ("accounts/publication.py", "atomic_publish", "unlink"),
     # Stale unpublished credential temps only; the canonical file is untouched.
     ("accounts/publication.py", "discard_credential_temps", "unlink"),
@@ -134,7 +136,7 @@ _RAW_DELETION = {
     # Bounded cleanup of inactive process-status files, not stored session data.
     ("subscription_proxy/status.py", "_remove", "unlink"),
     # Removes only the unpublished temporary secret.
-    ("relay/credential.py", "_publish", "unlink"),
+    ("_unix_permissions.py", "publish", "unlink"),
     ("core/checkpoints/workspace.py", "_current_tree_sha", "unlink"),
     ("core/checkpoints/workspace.py", "_materialise_tree", "unlink"),
     ("core/checkpoints/workspace.py", "_prune_stale_entries", "unlink"),

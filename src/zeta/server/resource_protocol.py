@@ -25,6 +25,7 @@ class Access(StrEnum):
     SESSION_MUTATION = "session_mutation"
     DELIVERY = "delivery"
     CONTROLLER_WRITE = "controller_write"
+    TRUSTED_CONTROLLER_WRITE = "trusted_controller_write"
 
 
 @dataclass(frozen=True)
@@ -34,6 +35,7 @@ class ResourceMethod:
     handler: Callable[..., Awaitable[Any]]
     since: str | None = None
     extends_legacy: bool = False
+    direct_only: bool = False
 
 
 @dataclass(frozen=True)
@@ -44,6 +46,7 @@ class ResourceDescriptor:
     access: Access
     handler: Callable[..., Awaitable[Any]]
     extends_legacy: bool
+    direct_only: bool
     # resource methods use the default version and feature errors and never run on the control lane
     unavailable: ClassVar[None] = None
     control_lane: ClassVar[bool] = False
@@ -69,11 +72,12 @@ def collect_families() -> tuple[ResourceDescriptor, ...]:
             raise RuntimeError("duplicate or empty serve resource family")
         flags.add(family.FEATURE)
         for method in family.METHODS:
-            if method.access not in {Access.READ, Access.CONTROLLER_READ, Access.CONTROLLER_WRITE, Access.SESSION_MUTATION}:
+            if method.access not in {Access.READ, Access.CONTROLLER_READ, Access.CONTROLLER_WRITE,
+                                     Access.TRUSTED_CONTROLLER_WRITE, Access.SESSION_MUTATION}:
                 raise RuntimeError("serve resource methods must declare resource access")
             descriptors.append(ResourceDescriptor(
                 method.wire, method.since, family.FEATURE, method.access, _close_handler_errors(method.handler),
-                method.extends_legacy,
+                method.extends_legacy, method.direct_only,
             ))
     return tuple(descriptors)
 

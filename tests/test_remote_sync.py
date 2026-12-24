@@ -2254,12 +2254,17 @@ def test_p06_3_generated_project_programs_match_fresh_home_epoch(
         snapshot
     )
 
+    from zeta.mesh_status.receiver import decode_receivers
     from zeta.mesh_status.store import FENCE, RECEIVERS, status_transaction
 
+    local = decode_receivers((local_home / "mesh" / RECEIVERS).read_bytes())
+    local.pop("history_observed_since")  # Each home captures its own epoch observation boundary.
     for home in (fetch_home, install_home):
         with status_transaction(home, expected_epoch):
-            for name in (FENCE, RECEIVERS):
-                assert (home / "mesh" / name).read_bytes() == (local_home / "mesh" / name).read_bytes()
+            assert (home / "mesh" / FENCE).read_bytes() == b""
+            receiver = decode_receivers((home / "mesh" / RECEIVERS).read_bytes())
+            receiver.pop("history_observed_since")
+            assert receiver == local
 
 
 @pytest.mark.parametrize(
@@ -4234,3 +4239,21 @@ def test_transfer_serializes_ordinary_install_with_authority(tmp_path, monkeypat
     # A new call opens its own guard after success/rollback; exact bytes survive.
     transfer()
     assert installed.read_bytes() == expected
+
+
+@pytest.mark.platform
+@pytest.mark.parametrize("artifact", ["authority-upgrade.v1.json", "authority.json"])
+def test_remote_standalone_writer_cannot_bypass_epoch28_authority_gate(tmp_path, artifact):
+    from tests.support.owned import hang_guard
+
+    home = tmp_path / "home"
+    with open_writer(home):
+        pass
+    mesh = home / "mesh"
+    mesh.mkdir(mode=0o700, exist_ok=True)
+    (mesh / artifact).write_bytes(b"{}")
+    result = subprocess.run([sys.executable, "-c", ssh_module._REMOTE_WRITER_EPOCH
+                             + "\n_writer_epoch(Path(sys.argv[1]))", str(home)],
+                            check=False, capture_output=True, timeout=hang_guard(10))
+    assert result.returncode == 53, result.stderr
+    assert (mesh / artifact).read_bytes() == b"{}"

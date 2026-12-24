@@ -140,7 +140,8 @@ class MeshStatus:
             observed["budgets"] = observed["budgets"] | {"assignments": permit.assignments}
             schema.declared(declarations)
             previous = old if rotation is None else None
-            wake = facts["wake_facts"] | {"tap_operation_ids": list(permit.tap_operation_ids), "blockers": wake_facts.declared_occurrences(
+            wake = facts["wake_facts"] | {"tap_operation_ids": [op for op, _ in permit.taps],
+                                         "tap_expiries": [expiry for _, expiry in permit.taps], "blockers": wake_facts.declared_occurrences(
                 declarations["blockers"], previous, identity, w.ts(now))}
             tbs = {"schema": "mesh_status.v1", "mesh_id": permit.mesh_id, "device_id": self.device_id,
                    "orchestrator_id": identity, "project_id": facts["project_id"], "relay_address": facts["relay_address"],

@@ -943,6 +943,9 @@
             }
           ]
         },
+        "parent_root_authorization": {
+          "$ref": "#/$defs/RootAuthorizationProjection"
+        },
         "parent_signing": {
           "anyOf": [
             {
@@ -986,6 +989,9 @@
               "type": "null"
             }
           ]
+        },
+        "root_authorization": {
+          "$ref": "#/$defs/RootAuthorizationProjection"
         },
         "signing": {
           "enum": [
@@ -1229,6 +1235,1774 @@
         "complete",
         "serve",
         "sessions"
+      ],
+      "type": "object"
+    },
+    "RootAuthorizationAvailabilityChanged": {
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "availability": {
+              "const": "available"
+            },
+            "code": {
+              "type": "null"
+            }
+          },
+          "required": [
+            "availability",
+            "code"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "availability": {
+              "const": "unavailable"
+            },
+            "code": {
+              "const": "authority_unavailable"
+            }
+          },
+          "required": [
+            "availability",
+            "code"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "RootAuthorizationChanged": {
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "capability": {
+              "const": "deploy.production"
+            },
+            "challenge_id": {
+              "pattern": "^[0-9a-f]{32}$",
+              "type": "string"
+            },
+            "confirmation_facts": {
+              "$ref": "#/$defs/RootFacts.deploy.production"
+            },
+            "device_id": {
+              "pattern": "^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$",
+              "type": "string"
+            },
+            "project_id": {
+              "anyOf": [
+                {
+                  "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "receipt_id": {
+              "anyOf": [
+                {
+                  "pattern": "^sha256:[0-9a-f]{64}$",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "state": {
+              "enum": [
+                "pending",
+                "authorized",
+                "consumed",
+                "complete",
+                "canceled",
+                "canceled_after_authorization",
+                "expired",
+                "security_invalidated",
+                "effect_mismatch"
+              ]
+            }
+          },
+          "required": [
+            "capability",
+            "challenge_id",
+            "confirmation_facts",
+            "device_id",
+            "project_id",
+            "receipt_id",
+            "state"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "capability": {
+              "const": "storage.advance"
+            },
+            "challenge_id": {
+              "pattern": "^[0-9a-f]{32}$",
+              "type": "string"
+            },
+            "confirmation_facts": {
+              "$ref": "#/$defs/RootFacts.storage.advance"
+            },
+            "device_id": {
+              "pattern": "^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$",
+              "type": "string"
+            },
+            "project_id": {
+              "anyOf": [
+                {
+                  "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "receipt_id": {
+              "anyOf": [
+                {
+                  "pattern": "^sha256:[0-9a-f]{64}$",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "state": {
+              "enum": [
+                "pending",
+                "authorized",
+                "consumed",
+                "complete",
+                "canceled",
+                "canceled_after_authorization",
+                "expired",
+                "security_invalidated",
+                "effect_mismatch"
+              ]
+            }
+          },
+          "required": [
+            "capability",
+            "challenge_id",
+            "confirmation_facts",
+            "device_id",
+            "project_id",
+            "receipt_id",
+            "state"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "capability": {
+              "const": "data.delete"
+            },
+            "challenge_id": {
+              "pattern": "^[0-9a-f]{32}$",
+              "type": "string"
+            },
+            "confirmation_facts": {
+              "$ref": "#/$defs/RootFacts.data.delete"
+            },
+            "device_id": {
+              "pattern": "^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$",
+              "type": "string"
+            },
+            "project_id": {
+              "anyOf": [
+                {
+                  "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "receipt_id": {
+              "anyOf": [
+                {
+                  "pattern": "^sha256:[0-9a-f]{64}$",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "state": {
+              "enum": [
+                "pending",
+                "authorized",
+                "consumed",
+                "complete",
+                "canceled",
+                "canceled_after_authorization",
+                "expired",
+                "security_invalidated",
+                "effect_mismatch"
+              ]
+            }
+          },
+          "required": [
+            "capability",
+            "challenge_id",
+            "confirmation_facts",
+            "device_id",
+            "project_id",
+            "receipt_id",
+            "state"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "capability": {
+              "const": "repo.force_push"
+            },
+            "challenge_id": {
+              "pattern": "^[0-9a-f]{32}$",
+              "type": "string"
+            },
+            "confirmation_facts": {
+              "$ref": "#/$defs/RootFacts.repo.force_push"
+            },
+            "device_id": {
+              "pattern": "^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$",
+              "type": "string"
+            },
+            "project_id": {
+              "anyOf": [
+                {
+                  "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "receipt_id": {
+              "anyOf": [
+                {
+                  "pattern": "^sha256:[0-9a-f]{64}$",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "state": {
+              "enum": [
+                "pending",
+                "authorized",
+                "consumed",
+                "complete",
+                "canceled",
+                "canceled_after_authorization",
+                "expired",
+                "security_invalidated",
+                "effect_mismatch"
+              ]
+            }
+          },
+          "required": [
+            "capability",
+            "challenge_id",
+            "confirmation_facts",
+            "device_id",
+            "project_id",
+            "receipt_id",
+            "state"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "capability": {
+              "const": "spend.raise"
+            },
+            "challenge_id": {
+              "pattern": "^[0-9a-f]{32}$",
+              "type": "string"
+            },
+            "confirmation_facts": {
+              "$ref": "#/$defs/RootFacts.spend.raise"
+            },
+            "device_id": {
+              "pattern": "^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$",
+              "type": "string"
+            },
+            "project_id": {
+              "anyOf": [
+                {
+                  "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "receipt_id": {
+              "anyOf": [
+                {
+                  "pattern": "^sha256:[0-9a-f]{64}$",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "state": {
+              "enum": [
+                "pending",
+                "authorized",
+                "consumed",
+                "complete",
+                "canceled",
+                "canceled_after_authorization",
+                "expired",
+                "security_invalidated",
+                "effect_mismatch"
+              ]
+            }
+          },
+          "required": [
+            "capability",
+            "challenge_id",
+            "confirmation_facts",
+            "device_id",
+            "project_id",
+            "receipt_id",
+            "state"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "capability": {
+              "const": "feature.first_port"
+            },
+            "challenge_id": {
+              "pattern": "^[0-9a-f]{32}$",
+              "type": "string"
+            },
+            "confirmation_facts": {
+              "$ref": "#/$defs/RootFacts.feature.first_port"
+            },
+            "device_id": {
+              "pattern": "^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$",
+              "type": "string"
+            },
+            "project_id": {
+              "anyOf": [
+                {
+                  "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "receipt_id": {
+              "anyOf": [
+                {
+                  "pattern": "^sha256:[0-9a-f]{64}$",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "state": {
+              "enum": [
+                "pending",
+                "authorized",
+                "consumed",
+                "complete",
+                "canceled",
+                "canceled_after_authorization",
+                "expired",
+                "security_invalidated",
+                "effect_mismatch"
+              ]
+            }
+          },
+          "required": [
+            "capability",
+            "challenge_id",
+            "confirmation_facts",
+            "device_id",
+            "project_id",
+            "receipt_id",
+            "state"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "capability": {
+              "const": "credential.grant"
+            },
+            "challenge_id": {
+              "pattern": "^[0-9a-f]{32}$",
+              "type": "string"
+            },
+            "confirmation_facts": {
+              "$ref": "#/$defs/RootFacts.credential.grant"
+            },
+            "device_id": {
+              "pattern": "^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$",
+              "type": "string"
+            },
+            "project_id": {
+              "anyOf": [
+                {
+                  "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "receipt_id": {
+              "anyOf": [
+                {
+                  "pattern": "^sha256:[0-9a-f]{64}$",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "state": {
+              "enum": [
+                "pending",
+                "authorized",
+                "consumed",
+                "complete",
+                "canceled",
+                "canceled_after_authorization",
+                "expired",
+                "security_invalidated",
+                "effect_mismatch"
+              ]
+            }
+          },
+          "required": [
+            "capability",
+            "challenge_id",
+            "confirmation_facts",
+            "device_id",
+            "project_id",
+            "receipt_id",
+            "state"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "RootAuthorizationProjection": {
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "availability": {
+              "const": "available"
+            },
+            "rows": {
+              "items": {
+                "$ref": "#/$defs/RootAuthorizationRow"
+              },
+              "maxItems": 256,
+              "minItems": 0,
+              "type": "array",
+              "uniqueItems": true
+            }
+          },
+          "required": [
+            "availability",
+            "rows"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "availability": {
+              "const": "unavailable"
+            },
+            "code": {
+              "const": "authority_unavailable"
+            }
+          },
+          "required": [
+            "availability",
+            "code"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "RootAuthorizationRequired": {
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "capability": {
+              "const": "deploy.production"
+            },
+            "challenge_id": {
+              "pattern": "^[0-9a-f]{32}$",
+              "type": "string"
+            },
+            "confirmation_facts": {
+              "$ref": "#/$defs/RootFacts.deploy.production"
+            },
+            "device_id": {
+              "pattern": "^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$",
+              "type": "string"
+            },
+            "expires_at": {
+              "type": "string"
+            },
+            "project_id": {
+              "anyOf": [
+                {
+                  "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "state": {
+              "const": "pending"
+            }
+          },
+          "required": [
+            "capability",
+            "challenge_id",
+            "confirmation_facts",
+            "device_id",
+            "expires_at",
+            "project_id",
+            "state"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "capability": {
+              "const": "storage.advance"
+            },
+            "challenge_id": {
+              "pattern": "^[0-9a-f]{32}$",
+              "type": "string"
+            },
+            "confirmation_facts": {
+              "$ref": "#/$defs/RootFacts.storage.advance"
+            },
+            "device_id": {
+              "pattern": "^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$",
+              "type": "string"
+            },
+            "expires_at": {
+              "type": "string"
+            },
+            "project_id": {
+              "anyOf": [
+                {
+                  "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "state": {
+              "const": "pending"
+            }
+          },
+          "required": [
+            "capability",
+            "challenge_id",
+            "confirmation_facts",
+            "device_id",
+            "expires_at",
+            "project_id",
+            "state"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "capability": {
+              "const": "data.delete"
+            },
+            "challenge_id": {
+              "pattern": "^[0-9a-f]{32}$",
+              "type": "string"
+            },
+            "confirmation_facts": {
+              "$ref": "#/$defs/RootFacts.data.delete"
+            },
+            "device_id": {
+              "pattern": "^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$",
+              "type": "string"
+            },
+            "expires_at": {
+              "type": "string"
+            },
+            "project_id": {
+              "anyOf": [
+                {
+                  "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "state": {
+              "const": "pending"
+            }
+          },
+          "required": [
+            "capability",
+            "challenge_id",
+            "confirmation_facts",
+            "device_id",
+            "expires_at",
+            "project_id",
+            "state"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "capability": {
+              "const": "repo.force_push"
+            },
+            "challenge_id": {
+              "pattern": "^[0-9a-f]{32}$",
+              "type": "string"
+            },
+            "confirmation_facts": {
+              "$ref": "#/$defs/RootFacts.repo.force_push"
+            },
+            "device_id": {
+              "pattern": "^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$",
+              "type": "string"
+            },
+            "expires_at": {
+              "type": "string"
+            },
+            "project_id": {
+              "anyOf": [
+                {
+                  "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "state": {
+              "const": "pending"
+            }
+          },
+          "required": [
+            "capability",
+            "challenge_id",
+            "confirmation_facts",
+            "device_id",
+            "expires_at",
+            "project_id",
+            "state"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "capability": {
+              "const": "spend.raise"
+            },
+            "challenge_id": {
+              "pattern": "^[0-9a-f]{32}$",
+              "type": "string"
+            },
+            "confirmation_facts": {
+              "$ref": "#/$defs/RootFacts.spend.raise"
+            },
+            "device_id": {
+              "pattern": "^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$",
+              "type": "string"
+            },
+            "expires_at": {
+              "type": "string"
+            },
+            "project_id": {
+              "anyOf": [
+                {
+                  "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "state": {
+              "const": "pending"
+            }
+          },
+          "required": [
+            "capability",
+            "challenge_id",
+            "confirmation_facts",
+            "device_id",
+            "expires_at",
+            "project_id",
+            "state"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "capability": {
+              "const": "feature.first_port"
+            },
+            "challenge_id": {
+              "pattern": "^[0-9a-f]{32}$",
+              "type": "string"
+            },
+            "confirmation_facts": {
+              "$ref": "#/$defs/RootFacts.feature.first_port"
+            },
+            "device_id": {
+              "pattern": "^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$",
+              "type": "string"
+            },
+            "expires_at": {
+              "type": "string"
+            },
+            "project_id": {
+              "anyOf": [
+                {
+                  "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "state": {
+              "const": "pending"
+            }
+          },
+          "required": [
+            "capability",
+            "challenge_id",
+            "confirmation_facts",
+            "device_id",
+            "expires_at",
+            "project_id",
+            "state"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "capability": {
+              "const": "credential.grant"
+            },
+            "challenge_id": {
+              "pattern": "^[0-9a-f]{32}$",
+              "type": "string"
+            },
+            "confirmation_facts": {
+              "$ref": "#/$defs/RootFacts.credential.grant"
+            },
+            "device_id": {
+              "pattern": "^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$",
+              "type": "string"
+            },
+            "expires_at": {
+              "type": "string"
+            },
+            "project_id": {
+              "anyOf": [
+                {
+                  "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "state": {
+              "const": "pending"
+            }
+          },
+          "required": [
+            "capability",
+            "challenge_id",
+            "confirmation_facts",
+            "device_id",
+            "expires_at",
+            "project_id",
+            "state"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "RootAuthorizationRow": {
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "capability": {
+              "const": "deploy.production"
+            },
+            "challenge_id": {
+              "pattern": "^[0-9a-f]{32}$",
+              "type": "string"
+            },
+            "challenge_revision": {
+              "maximum": 9223372036854775807,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "confirmation_facts": {
+              "$ref": "#/$defs/RootFacts.deploy.production"
+            },
+            "device_id": {
+              "pattern": "^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$",
+              "type": "string"
+            },
+            "expires_at": {
+              "type": "string"
+            },
+            "project_id": {
+              "anyOf": [
+                {
+                  "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "receipt_id": {
+              "anyOf": [
+                {
+                  "pattern": "^sha256:[0-9a-f]{64}$",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "state": {
+              "enum": [
+                "pending",
+                "authorized",
+                "consumed",
+                "complete",
+                "canceled",
+                "canceled_after_authorization",
+                "expired",
+                "security_invalidated",
+                "effect_mismatch"
+              ]
+            }
+          },
+          "required": [
+            "capability",
+            "challenge_id",
+            "challenge_revision",
+            "confirmation_facts",
+            "device_id",
+            "expires_at",
+            "project_id",
+            "receipt_id",
+            "state"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "capability": {
+              "const": "storage.advance"
+            },
+            "challenge_id": {
+              "pattern": "^[0-9a-f]{32}$",
+              "type": "string"
+            },
+            "challenge_revision": {
+              "maximum": 9223372036854775807,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "confirmation_facts": {
+              "$ref": "#/$defs/RootFacts.storage.advance"
+            },
+            "device_id": {
+              "pattern": "^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$",
+              "type": "string"
+            },
+            "expires_at": {
+              "type": "string"
+            },
+            "project_id": {
+              "anyOf": [
+                {
+                  "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "receipt_id": {
+              "anyOf": [
+                {
+                  "pattern": "^sha256:[0-9a-f]{64}$",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "state": {
+              "enum": [
+                "pending",
+                "authorized",
+                "consumed",
+                "complete",
+                "canceled",
+                "canceled_after_authorization",
+                "expired",
+                "security_invalidated",
+                "effect_mismatch"
+              ]
+            }
+          },
+          "required": [
+            "capability",
+            "challenge_id",
+            "challenge_revision",
+            "confirmation_facts",
+            "device_id",
+            "expires_at",
+            "project_id",
+            "receipt_id",
+            "state"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "capability": {
+              "const": "data.delete"
+            },
+            "challenge_id": {
+              "pattern": "^[0-9a-f]{32}$",
+              "type": "string"
+            },
+            "challenge_revision": {
+              "maximum": 9223372036854775807,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "confirmation_facts": {
+              "$ref": "#/$defs/RootFacts.data.delete"
+            },
+            "device_id": {
+              "pattern": "^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$",
+              "type": "string"
+            },
+            "expires_at": {
+              "type": "string"
+            },
+            "project_id": {
+              "anyOf": [
+                {
+                  "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "receipt_id": {
+              "anyOf": [
+                {
+                  "pattern": "^sha256:[0-9a-f]{64}$",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "state": {
+              "enum": [
+                "pending",
+                "authorized",
+                "consumed",
+                "complete",
+                "canceled",
+                "canceled_after_authorization",
+                "expired",
+                "security_invalidated",
+                "effect_mismatch"
+              ]
+            }
+          },
+          "required": [
+            "capability",
+            "challenge_id",
+            "challenge_revision",
+            "confirmation_facts",
+            "device_id",
+            "expires_at",
+            "project_id",
+            "receipt_id",
+            "state"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "capability": {
+              "const": "repo.force_push"
+            },
+            "challenge_id": {
+              "pattern": "^[0-9a-f]{32}$",
+              "type": "string"
+            },
+            "challenge_revision": {
+              "maximum": 9223372036854775807,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "confirmation_facts": {
+              "$ref": "#/$defs/RootFacts.repo.force_push"
+            },
+            "device_id": {
+              "pattern": "^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$",
+              "type": "string"
+            },
+            "expires_at": {
+              "type": "string"
+            },
+            "project_id": {
+              "anyOf": [
+                {
+                  "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "receipt_id": {
+              "anyOf": [
+                {
+                  "pattern": "^sha256:[0-9a-f]{64}$",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "state": {
+              "enum": [
+                "pending",
+                "authorized",
+                "consumed",
+                "complete",
+                "canceled",
+                "canceled_after_authorization",
+                "expired",
+                "security_invalidated",
+                "effect_mismatch"
+              ]
+            }
+          },
+          "required": [
+            "capability",
+            "challenge_id",
+            "challenge_revision",
+            "confirmation_facts",
+            "device_id",
+            "expires_at",
+            "project_id",
+            "receipt_id",
+            "state"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "capability": {
+              "const": "spend.raise"
+            },
+            "challenge_id": {
+              "pattern": "^[0-9a-f]{32}$",
+              "type": "string"
+            },
+            "challenge_revision": {
+              "maximum": 9223372036854775807,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "confirmation_facts": {
+              "$ref": "#/$defs/RootFacts.spend.raise"
+            },
+            "device_id": {
+              "pattern": "^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$",
+              "type": "string"
+            },
+            "expires_at": {
+              "type": "string"
+            },
+            "project_id": {
+              "anyOf": [
+                {
+                  "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "receipt_id": {
+              "anyOf": [
+                {
+                  "pattern": "^sha256:[0-9a-f]{64}$",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "state": {
+              "enum": [
+                "pending",
+                "authorized",
+                "consumed",
+                "complete",
+                "canceled",
+                "canceled_after_authorization",
+                "expired",
+                "security_invalidated",
+                "effect_mismatch"
+              ]
+            }
+          },
+          "required": [
+            "capability",
+            "challenge_id",
+            "challenge_revision",
+            "confirmation_facts",
+            "device_id",
+            "expires_at",
+            "project_id",
+            "receipt_id",
+            "state"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "capability": {
+              "const": "feature.first_port"
+            },
+            "challenge_id": {
+              "pattern": "^[0-9a-f]{32}$",
+              "type": "string"
+            },
+            "challenge_revision": {
+              "maximum": 9223372036854775807,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "confirmation_facts": {
+              "$ref": "#/$defs/RootFacts.feature.first_port"
+            },
+            "device_id": {
+              "pattern": "^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$",
+              "type": "string"
+            },
+            "expires_at": {
+              "type": "string"
+            },
+            "project_id": {
+              "anyOf": [
+                {
+                  "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "receipt_id": {
+              "anyOf": [
+                {
+                  "pattern": "^sha256:[0-9a-f]{64}$",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "state": {
+              "enum": [
+                "pending",
+                "authorized",
+                "consumed",
+                "complete",
+                "canceled",
+                "canceled_after_authorization",
+                "expired",
+                "security_invalidated",
+                "effect_mismatch"
+              ]
+            }
+          },
+          "required": [
+            "capability",
+            "challenge_id",
+            "challenge_revision",
+            "confirmation_facts",
+            "device_id",
+            "expires_at",
+            "project_id",
+            "receipt_id",
+            "state"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "capability": {
+              "const": "credential.grant"
+            },
+            "challenge_id": {
+              "pattern": "^[0-9a-f]{32}$",
+              "type": "string"
+            },
+            "challenge_revision": {
+              "maximum": 9223372036854775807,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "confirmation_facts": {
+              "$ref": "#/$defs/RootFacts.credential.grant"
+            },
+            "device_id": {
+              "pattern": "^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$",
+              "type": "string"
+            },
+            "expires_at": {
+              "type": "string"
+            },
+            "project_id": {
+              "anyOf": [
+                {
+                  "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "receipt_id": {
+              "anyOf": [
+                {
+                  "pattern": "^sha256:[0-9a-f]{64}$",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "state": {
+              "enum": [
+                "pending",
+                "authorized",
+                "consumed",
+                "complete",
+                "canceled",
+                "canceled_after_authorization",
+                "expired",
+                "security_invalidated",
+                "effect_mismatch"
+              ]
+            }
+          },
+          "required": [
+            "capability",
+            "challenge_id",
+            "challenge_revision",
+            "confirmation_facts",
+            "device_id",
+            "expires_at",
+            "project_id",
+            "receipt_id",
+            "state"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "RootFacts.credential.grant": {
+      "additionalProperties": false,
+      "properties": {
+        "grant": {
+          "oneOf": [
+            {
+              "additionalProperties": false,
+              "properties": {
+                "account_slot": {
+                  "pattern": "^[A-Za-z0-9_:-]{1,128}$",
+                  "type": "string"
+                },
+                "kind": {
+                  "const": "provider_oauth"
+                },
+                "provider": {
+                  "enum": [
+                    "anthropic",
+                    "codex"
+                  ]
+                },
+                "scopes": {
+                  "items": {
+                    "pattern": "^[a-z0-9][a-z0-9._:/-]{0,127}$",
+                    "type": "string"
+                  },
+                  "maxItems": 32,
+                  "minItems": 1,
+                  "type": "array",
+                  "uniqueItems": true
+                }
+              },
+              "required": [
+                "account_slot",
+                "kind",
+                "provider",
+                "scopes"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "credential_slot": {
+                  "pattern": "^[A-Za-z0-9_:-]{1,128}$",
+                  "type": "string"
+                },
+                "kind": {
+                  "const": "api_credential"
+                },
+                "provider": {
+                  "enum": [
+                    "anthropic",
+                    "codex"
+                  ]
+                },
+                "scopes": {
+                  "items": {
+                    "pattern": "^[a-z0-9][a-z0-9._:/-]{0,127}$",
+                    "type": "string"
+                  },
+                  "maxItems": 32,
+                  "minItems": 1,
+                  "type": "array",
+                  "uniqueItems": true
+                }
+              },
+              "required": [
+                "credential_slot",
+                "kind",
+                "provider",
+                "scopes"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "bundle_id": {
+                  "pattern": "^[A-Za-z0-9-]+(?:\\.[A-Za-z0-9-]+)+$",
+                  "type": "string"
+                },
+                "kind": {
+                  "const": "os_permission"
+                },
+                "permissions": {
+                  "items": {
+                    "enum": [
+                      "accessibility",
+                      "automation",
+                      "camera",
+                      "full_disk_access",
+                      "location",
+                      "microphone",
+                      "notifications",
+                      "screen_recording"
+                    ]
+                  },
+                  "maxItems": 8,
+                  "minItems": 1,
+                  "type": "array",
+                  "uniqueItems": true
+                },
+                "target_device_id": {
+                  "pattern": "^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "bundle_id",
+                "kind",
+                "permissions",
+                "target_device_id"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "kind": {
+                  "const": "passkey_enrollment"
+                },
+                "purpose": {
+                  "enum": [
+                    "account_login",
+                    "device_join",
+                    "operator_root"
+                  ]
+                },
+                "rp_id": {
+                  "pattern": "^[a-z0-9-]+(?:\\.[a-z0-9-]+)+$",
+                  "type": "string"
+                },
+                "target_device_id": {
+                  "pattern": "^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "purpose",
+                "rp_id",
+                "target_device_id"
+              ],
+              "type": "object"
+            }
+          ]
+        },
+        "kind": {
+          "const": "credential.grant"
+        }
+      },
+      "required": [
+        "grant",
+        "kind"
+      ],
+      "type": "object"
+    },
+    "RootFacts.data.delete": {
+      "additionalProperties": false,
+      "properties": {
+        "count": {
+          "maximum": 9223372036854775807,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "kind": {
+          "const": "data.delete"
+        },
+        "resource": {
+          "additionalProperties": false,
+          "properties": {
+            "id": {
+              "pattern": "^[A-Za-z0-9_:-]{1,128}$",
+              "type": "string"
+            },
+            "kind": {
+              "pattern": "^[A-Za-z0-9_:-]{1,128}$",
+              "type": "string"
+            }
+          },
+          "required": [
+            "id",
+            "kind"
+          ],
+          "type": "object"
+        }
+      },
+      "required": [
+        "count",
+        "kind",
+        "resource"
+      ],
+      "type": "object"
+    },
+    "RootFacts.deploy.production": {
+      "additionalProperties": false,
+      "properties": {
+        "environment": {
+          "pattern": "^[A-Za-z0-9_:-]{1,128}$",
+          "type": "string"
+        },
+        "kind": {
+          "const": "deploy.production"
+        },
+        "revision": {
+          "pattern": "^[A-Za-z0-9_:-]{1,128}$",
+          "type": "string"
+        },
+        "rollback": {
+          "oneOf": [
+            {
+              "additionalProperties": false,
+              "properties": {
+                "mode": {
+                  "const": "revision"
+                },
+                "revision": {
+                  "pattern": "^[A-Za-z0-9_:-]{1,128}$",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "mode",
+                "revision"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "mode": {
+                  "const": "unavailable"
+                },
+                "revision": {
+                  "type": "null"
+                }
+              },
+              "required": [
+                "mode",
+                "revision"
+              ],
+              "type": "object"
+            }
+          ]
+        }
+      },
+      "required": [
+        "environment",
+        "kind",
+        "revision",
+        "rollback"
+      ],
+      "type": "object"
+    },
+    "RootFacts.feature.first_port": {
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "const": "feature.first_port"
+        },
+        "revision": {
+          "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$",
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "revision"
+      ],
+      "type": "object"
+    },
+    "RootFacts.repo.force_push": {
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "const": "repo.force_push"
+        },
+        "new": {
+          "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$",
+          "type": "string"
+        },
+        "old": {
+          "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$",
+          "type": "string"
+        },
+        "ref": {
+          "pattern": "^refs/heads/[A-Za-z0-9_./-]{1,117}$",
+          "type": "string"
+        },
+        "repo": {
+          "pattern": "^[A-Za-z0-9_:-]{1,128}$",
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "new",
+        "old",
+        "ref",
+        "repo"
+      ],
+      "type": "object"
+    },
+    "RootFacts.spend.raise": {
+      "additionalProperties": false,
+      "properties": {
+        "amount": {
+          "additionalProperties": false,
+          "properties": {
+            "currency": {
+              "pattern": "^[A-Z]{3}$",
+              "type": "string"
+            },
+            "minor_units": {
+              "maximum": 9223372036854775807,
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "currency",
+            "minor_units"
+          ],
+          "type": "object"
+        },
+        "kind": {
+          "const": "spend.raise"
+        },
+        "vendor": {
+          "pattern": "^[A-Za-z0-9_:-]{1,128}$",
+          "type": "string"
+        }
+      },
+      "required": [
+        "amount",
+        "kind",
+        "vendor"
+      ],
+      "type": "object"
+    },
+    "RootFacts.storage.advance": {
+      "additionalProperties": false,
+      "properties": {
+        "from_epoch": {
+          "maximum": 9223372036854775807,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "homes": {
+          "items": {
+            "additionalProperties": false,
+            "properties": {
+              "device_id": {
+                "pattern": "^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$",
+                "type": "string"
+              },
+              "home_id": {
+                "pattern": "^[A-Za-z0-9_:-]{1,128}$",
+                "type": "string"
+              }
+            },
+            "required": [
+              "device_id",
+              "home_id"
+            ],
+            "type": "object"
+          },
+          "maxItems": 32,
+          "minItems": 1,
+          "type": "array",
+          "uniqueItems": true
+        },
+        "kind": {
+          "const": "storage.advance"
+        },
+        "to_epoch": {
+          "maximum": 9223372036854775807,
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "from_epoch",
+        "homes",
+        "kind",
+        "to_epoch"
       ],
       "type": "object"
     },
@@ -6302,6 +8076,86 @@
       "data_code": "mesh_authority_refused",
       "meaning": "mesh authority refused"
     },
+    "mesh_status_day_unavailable": {
+      "code": -32005,
+      "data": {
+        "properties": {
+          "code": {
+            "const": "day_unavailable"
+          }
+        },
+        "required": [
+          "code"
+        ],
+        "type": "object"
+      },
+      "data_code": "day_unavailable",
+      "meaning": "mesh status history day unavailable"
+    },
+    "mesh_status_history_unavailable": {
+      "code": -32005,
+      "data": {
+        "properties": {
+          "code": {
+            "const": "history_unavailable"
+          }
+        },
+        "required": [
+          "code"
+        ],
+        "type": "object"
+      },
+      "data_code": "history_unavailable",
+      "meaning": "mesh status history unavailable"
+    },
+    "mesh_status_identity_unavailable": {
+      "code": -32005,
+      "data": {
+        "properties": {
+          "code": {
+            "const": "identity_unavailable"
+          }
+        },
+        "required": [
+          "code"
+        ],
+        "type": "object"
+      },
+      "data_code": "identity_unavailable",
+      "meaning": "mesh status identity unavailable"
+    },
+    "mesh_status_stale_identity": {
+      "code": -32005,
+      "data": {
+        "properties": {
+          "code": {
+            "const": "stale_identity_revision"
+          }
+        },
+        "required": [
+          "code"
+        ],
+        "type": "object"
+      },
+      "data_code": "stale_identity_revision",
+      "meaning": "mesh status identity revision changed"
+    },
+    "mesh_status_unavailable": {
+      "code": -32005,
+      "data": {
+        "properties": {
+          "code": {
+            "const": "receiver_unavailable"
+          }
+        },
+        "required": [
+          "code"
+        ],
+        "type": "object"
+      },
+      "data_code": "receiver_unavailable",
+      "meaning": "mesh status read unavailable"
+    },
     "method_not_found": {
       "code": -32601,
       "data": {
@@ -7598,6 +9452,54 @@
       },
       "data_code": "transcript_repair_requires_upgrade",
       "meaning": "transcript repair requires the stored-format upgrade"
+    },
+    "trusted_controller_auth_failed": {
+      "code": -32005,
+      "data": {
+        "properties": {
+          "code": {
+            "const": "trusted_controller_auth_failed"
+          }
+        },
+        "required": [
+          "code"
+        ],
+        "type": "object"
+      },
+      "data_code": "trusted_controller_auth_failed",
+      "meaning": "trusted controller authentication failed"
+    },
+    "trusted_controller_required": {
+      "code": -32005,
+      "data": {
+        "properties": {
+          "code": {
+            "const": "trusted_controller_required"
+          }
+        },
+        "required": [
+          "code"
+        ],
+        "type": "object"
+      },
+      "data_code": "trusted_controller_required",
+      "meaning": "trusted controller required"
+    },
+    "trusted_controller_unavailable": {
+      "code": -32005,
+      "data": {
+        "properties": {
+          "code": {
+            "const": "trusted_controller_unavailable"
+          }
+        },
+        "required": [
+          "code"
+        ],
+        "type": "object"
+      },
+      "data_code": "trusted_controller_unavailable",
+      "meaning": "trusted controller authentication unavailable"
     },
     "unattached_idle_timeout": {
       "code": -32001,
@@ -9553,6 +11455,93 @@
         "type": "object"
       }
     },
+    "root_authorization_availability_changed": {
+      "access": "read",
+      "destination": "global",
+      "features": [
+        "mesh_authority_v1"
+      ],
+      "field_features": {},
+      "legacy_observers": false,
+      "params": {
+        "allOf": [
+          {
+            "$ref": "#/$defs/EventParams"
+          }
+        ],
+        "properties": {
+          "data": {
+            "$ref": "#/$defs/RootAuthorizationAvailabilityChanged"
+          },
+          "event": {
+            "const": "root_authorization_availability_changed"
+          }
+        },
+        "required": [
+          "data",
+          "event"
+        ],
+        "type": "object"
+      }
+    },
+    "root_authorization_changed": {
+      "access": "read",
+      "destination": "global",
+      "features": [
+        "mesh_authority_v1"
+      ],
+      "field_features": {},
+      "legacy_observers": false,
+      "params": {
+        "allOf": [
+          {
+            "$ref": "#/$defs/EventParams"
+          }
+        ],
+        "properties": {
+          "data": {
+            "$ref": "#/$defs/RootAuthorizationChanged"
+          },
+          "event": {
+            "const": "root_authorization_changed"
+          }
+        },
+        "required": [
+          "data",
+          "event"
+        ],
+        "type": "object"
+      }
+    },
+    "root_authorization_required": {
+      "access": "read",
+      "destination": "global",
+      "features": [
+        "mesh_authority_v1"
+      ],
+      "field_features": {},
+      "legacy_observers": false,
+      "params": {
+        "allOf": [
+          {
+            "$ref": "#/$defs/EventParams"
+          }
+        ],
+        "properties": {
+          "data": {
+            "$ref": "#/$defs/RootAuthorizationRequired"
+          },
+          "event": {
+            "const": "root_authorization_required"
+          }
+        },
+        "required": [
+          "data",
+          "event"
+        ],
+        "type": "object"
+      }
+    },
     "served_turn_end": {
       "access": "read",
       "destination": "session",
@@ -11340,6 +13329,10 @@
       "requires": []
     },
     "send_images_delivery_id": {
+      "implies": [],
+      "requires": []
+    },
+    "serve_controller_auth_v1": {
       "implies": [],
       "requires": []
     },
@@ -14880,7 +16873,8 @@
             "properties": {
               "signature": {
                 "pattern": "^[A-Za-z0-9_-]{86}$",
-                "type": "string"
+                "type": "string",
+                "x-sensitive": true
               },
               "tbs": {
                 "type": "object"
@@ -14979,7 +16973,8 @@
         "properties": {
           "signature": {
             "pattern": "^[A-Za-z0-9_-]{86}$",
-            "type": "string"
+            "type": "string",
+            "x-sensitive": true
           },
           "tbs": {
             "type": "object"
@@ -15021,7 +17016,8 @@
             "properties": {
               "signature": {
                 "pattern": "^[A-Za-z0-9_-]{86}$",
-                "type": "string"
+                "type": "string",
+                "x-sensitive": true
               },
               "tbs": {
                 "type": "object"
@@ -15079,6 +17075,1827 @@
       },
       "since": "1.1"
     },
+    "mesh_root_authorization_begin": {
+      "access": "trusted_controller_write",
+      "control_lane": false,
+      "direct_only": true,
+      "feature": "mesh_authority_v1",
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "challenge_id": {
+            "pattern": "^[0-9a-f]{32}$",
+            "type": "string"
+          },
+          "expected_revision": {
+            "maximum": 9223372036854775807,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "challenge_id",
+          "expected_revision"
+        ],
+        "type": "object"
+      },
+      "result": {
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "capability": {
+                "const": "deploy.production"
+              },
+              "challenge_id": {
+                "pattern": "^[0-9a-f]{32}$",
+                "type": "string"
+              },
+              "challenge_revision": {
+                "maximum": 9223372036854775807,
+                "minimum": 1,
+                "type": "integer"
+              },
+              "confirmation_facts": {
+                "$ref": "#/$defs/RootFacts.deploy.production"
+              },
+              "device_id": {
+                "pattern": "^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$",
+                "type": "string"
+              },
+              "expires_at": {
+                "type": "string"
+              },
+              "handoff_secret": {
+                "pattern": "^[A-Za-z0-9_-]{43}$",
+                "type": "string",
+                "x-sensitive": true
+              },
+              "project_id": {
+                "anyOf": [
+                  {
+                    "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$",
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "public_options": {
+                "type": "object",
+                "x-sensitive": true
+              },
+              "receipt_id": {
+                "anyOf": [
+                  {
+                    "pattern": "^sha256:[0-9a-f]{64}$",
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "state": {
+                "enum": [
+                  "pending",
+                  "authorized",
+                  "consumed",
+                  "complete",
+                  "canceled",
+                  "canceled_after_authorization",
+                  "expired",
+                  "security_invalidated",
+                  "effect_mismatch"
+                ]
+              }
+            },
+            "required": [
+              "capability",
+              "challenge_id",
+              "challenge_revision",
+              "confirmation_facts",
+              "device_id",
+              "expires_at",
+              "handoff_secret",
+              "project_id",
+              "public_options",
+              "receipt_id",
+              "state"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "capability": {
+                "const": "storage.advance"
+              },
+              "challenge_id": {
+                "pattern": "^[0-9a-f]{32}$",
+                "type": "string"
+              },
+              "challenge_revision": {
+                "maximum": 9223372036854775807,
+                "minimum": 1,
+                "type": "integer"
+              },
+              "confirmation_facts": {
+                "$ref": "#/$defs/RootFacts.storage.advance"
+              },
+              "device_id": {
+                "pattern": "^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$",
+                "type": "string"
+              },
+              "expires_at": {
+                "type": "string"
+              },
+              "handoff_secret": {
+                "pattern": "^[A-Za-z0-9_-]{43}$",
+                "type": "string",
+                "x-sensitive": true
+              },
+              "project_id": {
+                "anyOf": [
+                  {
+                    "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$",
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "public_options": {
+                "type": "object",
+                "x-sensitive": true
+              },
+              "receipt_id": {
+                "anyOf": [
+                  {
+                    "pattern": "^sha256:[0-9a-f]{64}$",
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "state": {
+                "enum": [
+                  "pending",
+                  "authorized",
+                  "consumed",
+                  "complete",
+                  "canceled",
+                  "canceled_after_authorization",
+                  "expired",
+                  "security_invalidated",
+                  "effect_mismatch"
+                ]
+              }
+            },
+            "required": [
+              "capability",
+              "challenge_id",
+              "challenge_revision",
+              "confirmation_facts",
+              "device_id",
+              "expires_at",
+              "handoff_secret",
+              "project_id",
+              "public_options",
+              "receipt_id",
+              "state"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "capability": {
+                "const": "data.delete"
+              },
+              "challenge_id": {
+                "pattern": "^[0-9a-f]{32}$",
+                "type": "string"
+              },
+              "challenge_revision": {
+                "maximum": 9223372036854775807,
+                "minimum": 1,
+                "type": "integer"
+              },
+              "confirmation_facts": {
+                "$ref": "#/$defs/RootFacts.data.delete"
+              },
+              "device_id": {
+                "pattern": "^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$",
+                "type": "string"
+              },
+              "expires_at": {
+                "type": "string"
+              },
+              "handoff_secret": {
+                "pattern": "^[A-Za-z0-9_-]{43}$",
+                "type": "string",
+                "x-sensitive": true
+              },
+              "project_id": {
+                "anyOf": [
+                  {
+                    "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$",
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "public_options": {
+                "type": "object",
+                "x-sensitive": true
+              },
+              "receipt_id": {
+                "anyOf": [
+                  {
+                    "pattern": "^sha256:[0-9a-f]{64}$",
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "state": {
+                "enum": [
+                  "pending",
+                  "authorized",
+                  "consumed",
+                  "complete",
+                  "canceled",
+                  "canceled_after_authorization",
+                  "expired",
+                  "security_invalidated",
+                  "effect_mismatch"
+                ]
+              }
+            },
+            "required": [
+              "capability",
+              "challenge_id",
+              "challenge_revision",
+              "confirmation_facts",
+              "device_id",
+              "expires_at",
+              "handoff_secret",
+              "project_id",
+              "public_options",
+              "receipt_id",
+              "state"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "capability": {
+                "const": "repo.force_push"
+              },
+              "challenge_id": {
+                "pattern": "^[0-9a-f]{32}$",
+                "type": "string"
+              },
+              "challenge_revision": {
+                "maximum": 9223372036854775807,
+                "minimum": 1,
+                "type": "integer"
+              },
+              "confirmation_facts": {
+                "$ref": "#/$defs/RootFacts.repo.force_push"
+              },
+              "device_id": {
+                "pattern": "^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$",
+                "type": "string"
+              },
+              "expires_at": {
+                "type": "string"
+              },
+              "handoff_secret": {
+                "pattern": "^[A-Za-z0-9_-]{43}$",
+                "type": "string",
+                "x-sensitive": true
+              },
+              "project_id": {
+                "anyOf": [
+                  {
+                    "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$",
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "public_options": {
+                "type": "object",
+                "x-sensitive": true
+              },
+              "receipt_id": {
+                "anyOf": [
+                  {
+                    "pattern": "^sha256:[0-9a-f]{64}$",
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "state": {
+                "enum": [
+                  "pending",
+                  "authorized",
+                  "consumed",
+                  "complete",
+                  "canceled",
+                  "canceled_after_authorization",
+                  "expired",
+                  "security_invalidated",
+                  "effect_mismatch"
+                ]
+              }
+            },
+            "required": [
+              "capability",
+              "challenge_id",
+              "challenge_revision",
+              "confirmation_facts",
+              "device_id",
+              "expires_at",
+              "handoff_secret",
+              "project_id",
+              "public_options",
+              "receipt_id",
+              "state"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "capability": {
+                "const": "spend.raise"
+              },
+              "challenge_id": {
+                "pattern": "^[0-9a-f]{32}$",
+                "type": "string"
+              },
+              "challenge_revision": {
+                "maximum": 9223372036854775807,
+                "minimum": 1,
+                "type": "integer"
+              },
+              "confirmation_facts": {
+                "$ref": "#/$defs/RootFacts.spend.raise"
+              },
+              "device_id": {
+                "pattern": "^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$",
+                "type": "string"
+              },
+              "expires_at": {
+                "type": "string"
+              },
+              "handoff_secret": {
+                "pattern": "^[A-Za-z0-9_-]{43}$",
+                "type": "string",
+                "x-sensitive": true
+              },
+              "project_id": {
+                "anyOf": [
+                  {
+                    "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$",
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "public_options": {
+                "type": "object",
+                "x-sensitive": true
+              },
+              "receipt_id": {
+                "anyOf": [
+                  {
+                    "pattern": "^sha256:[0-9a-f]{64}$",
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "state": {
+                "enum": [
+                  "pending",
+                  "authorized",
+                  "consumed",
+                  "complete",
+                  "canceled",
+                  "canceled_after_authorization",
+                  "expired",
+                  "security_invalidated",
+                  "effect_mismatch"
+                ]
+              }
+            },
+            "required": [
+              "capability",
+              "challenge_id",
+              "challenge_revision",
+              "confirmation_facts",
+              "device_id",
+              "expires_at",
+              "handoff_secret",
+              "project_id",
+              "public_options",
+              "receipt_id",
+              "state"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "capability": {
+                "const": "feature.first_port"
+              },
+              "challenge_id": {
+                "pattern": "^[0-9a-f]{32}$",
+                "type": "string"
+              },
+              "challenge_revision": {
+                "maximum": 9223372036854775807,
+                "minimum": 1,
+                "type": "integer"
+              },
+              "confirmation_facts": {
+                "$ref": "#/$defs/RootFacts.feature.first_port"
+              },
+              "device_id": {
+                "pattern": "^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$",
+                "type": "string"
+              },
+              "expires_at": {
+                "type": "string"
+              },
+              "handoff_secret": {
+                "pattern": "^[A-Za-z0-9_-]{43}$",
+                "type": "string",
+                "x-sensitive": true
+              },
+              "project_id": {
+                "anyOf": [
+                  {
+                    "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$",
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "public_options": {
+                "type": "object",
+                "x-sensitive": true
+              },
+              "receipt_id": {
+                "anyOf": [
+                  {
+                    "pattern": "^sha256:[0-9a-f]{64}$",
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "state": {
+                "enum": [
+                  "pending",
+                  "authorized",
+                  "consumed",
+                  "complete",
+                  "canceled",
+                  "canceled_after_authorization",
+                  "expired",
+                  "security_invalidated",
+                  "effect_mismatch"
+                ]
+              }
+            },
+            "required": [
+              "capability",
+              "challenge_id",
+              "challenge_revision",
+              "confirmation_facts",
+              "device_id",
+              "expires_at",
+              "handoff_secret",
+              "project_id",
+              "public_options",
+              "receipt_id",
+              "state"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "capability": {
+                "const": "credential.grant"
+              },
+              "challenge_id": {
+                "pattern": "^[0-9a-f]{32}$",
+                "type": "string"
+              },
+              "challenge_revision": {
+                "maximum": 9223372036854775807,
+                "minimum": 1,
+                "type": "integer"
+              },
+              "confirmation_facts": {
+                "$ref": "#/$defs/RootFacts.credential.grant"
+              },
+              "device_id": {
+                "pattern": "^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$",
+                "type": "string"
+              },
+              "expires_at": {
+                "type": "string"
+              },
+              "handoff_secret": {
+                "pattern": "^[A-Za-z0-9_-]{43}$",
+                "type": "string",
+                "x-sensitive": true
+              },
+              "project_id": {
+                "anyOf": [
+                  {
+                    "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$",
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "public_options": {
+                "type": "object",
+                "x-sensitive": true
+              },
+              "receipt_id": {
+                "anyOf": [
+                  {
+                    "pattern": "^sha256:[0-9a-f]{64}$",
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "state": {
+                "enum": [
+                  "pending",
+                  "authorized",
+                  "consumed",
+                  "complete",
+                  "canceled",
+                  "canceled_after_authorization",
+                  "expired",
+                  "security_invalidated",
+                  "effect_mismatch"
+                ]
+              }
+            },
+            "required": [
+              "capability",
+              "challenge_id",
+              "challenge_revision",
+              "confirmation_facts",
+              "device_id",
+              "expires_at",
+              "handoff_secret",
+              "project_id",
+              "public_options",
+              "receipt_id",
+              "state"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "since": "1.1"
+    },
+    "mesh_root_authorization_cancel": {
+      "access": "trusted_controller_write",
+      "control_lane": false,
+      "feature": "mesh_authority_v1",
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "challenge_id": {
+            "pattern": "^[0-9a-f]{32}$",
+            "type": "string"
+          },
+          "expected_revision": {
+            "maximum": 9223372036854775807,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "challenge_id",
+          "expected_revision"
+        ],
+        "type": "object"
+      },
+      "result": {
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "capability": {
+                "const": "deploy.production"
+              },
+              "challenge_id": {
+                "pattern": "^[0-9a-f]{32}$",
+                "type": "string"
+              },
+              "challenge_revision": {
+                "maximum": 9223372036854775807,
+                "minimum": 1,
+                "type": "integer"
+              },
+              "confirmation_facts": {
+                "$ref": "#/$defs/RootFacts.deploy.production"
+              },
+              "device_id": {
+                "pattern": "^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$",
+                "type": "string"
+              },
+              "duplicate": {
+                "type": "boolean"
+              },
+              "expires_at": {
+                "type": "string"
+              },
+              "project_id": {
+                "anyOf": [
+                  {
+                    "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$",
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "receipt_id": {
+                "anyOf": [
+                  {
+                    "pattern": "^sha256:[0-9a-f]{64}$",
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "state": {
+                "enum": [
+                  "pending",
+                  "authorized",
+                  "consumed",
+                  "complete",
+                  "canceled",
+                  "canceled_after_authorization",
+                  "expired",
+                  "security_invalidated",
+                  "effect_mismatch"
+                ]
+              }
+            },
+            "required": [
+              "capability",
+              "challenge_id",
+              "challenge_revision",
+              "confirmation_facts",
+              "device_id",
+              "duplicate",
+              "expires_at",
+              "project_id",
+              "receipt_id",
+              "state"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "capability": {
+                "const": "storage.advance"
+              },
+              "challenge_id": {
+                "pattern": "^[0-9a-f]{32}$",
+                "type": "string"
+              },
+              "challenge_revision": {
+                "maximum": 9223372036854775807,
+                "minimum": 1,
+                "type": "integer"
+              },
+              "confirmation_facts": {
+                "$ref": "#/$defs/RootFacts.storage.advance"
+              },
+              "device_id": {
+                "pattern": "^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$",
+                "type": "string"
+              },
+              "duplicate": {
+                "type": "boolean"
+              },
+              "expires_at": {
+                "type": "string"
+              },
+              "project_id": {
+                "anyOf": [
+                  {
+                    "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$",
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "receipt_id": {
+                "anyOf": [
+                  {
+                    "pattern": "^sha256:[0-9a-f]{64}$",
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "state": {
+                "enum": [
+                  "pending",
+                  "authorized",
+                  "consumed",
+                  "complete",
+                  "canceled",
+                  "canceled_after_authorization",
+                  "expired",
+                  "security_invalidated",
+                  "effect_mismatch"
+                ]
+              }
+            },
+            "required": [
+              "capability",
+              "challenge_id",
+              "challenge_revision",
+              "confirmation_facts",
+              "device_id",
+              "duplicate",
+              "expires_at",
+              "project_id",
+              "receipt_id",
+              "state"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "capability": {
+                "const": "data.delete"
+              },
+              "challenge_id": {
+                "pattern": "^[0-9a-f]{32}$",
+                "type": "string"
+              },
+              "challenge_revision": {
+                "maximum": 9223372036854775807,
+                "minimum": 1,
+                "type": "integer"
+              },
+              "confirmation_facts": {
+                "$ref": "#/$defs/RootFacts.data.delete"
+              },
+              "device_id": {
+                "pattern": "^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$",
+                "type": "string"
+              },
+              "duplicate": {
+                "type": "boolean"
+              },
+              "expires_at": {
+                "type": "string"
+              },
+              "project_id": {
+                "anyOf": [
+                  {
+                    "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$",
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "receipt_id": {
+                "anyOf": [
+                  {
+                    "pattern": "^sha256:[0-9a-f]{64}$",
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "state": {
+                "enum": [
+                  "pending",
+                  "authorized",
+                  "consumed",
+                  "complete",
+                  "canceled",
+                  "canceled_after_authorization",
+                  "expired",
+                  "security_invalidated",
+                  "effect_mismatch"
+                ]
+              }
+            },
+            "required": [
+              "capability",
+              "challenge_id",
+              "challenge_revision",
+              "confirmation_facts",
+              "device_id",
+              "duplicate",
+              "expires_at",
+              "project_id",
+              "receipt_id",
+              "state"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "capability": {
+                "const": "repo.force_push"
+              },
+              "challenge_id": {
+                "pattern": "^[0-9a-f]{32}$",
+                "type": "string"
+              },
+              "challenge_revision": {
+                "maximum": 9223372036854775807,
+                "minimum": 1,
+                "type": "integer"
+              },
+              "confirmation_facts": {
+                "$ref": "#/$defs/RootFacts.repo.force_push"
+              },
+              "device_id": {
+                "pattern": "^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$",
+                "type": "string"
+              },
+              "duplicate": {
+                "type": "boolean"
+              },
+              "expires_at": {
+                "type": "string"
+              },
+              "project_id": {
+                "anyOf": [
+                  {
+                    "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$",
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "receipt_id": {
+                "anyOf": [
+                  {
+                    "pattern": "^sha256:[0-9a-f]{64}$",
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "state": {
+                "enum": [
+                  "pending",
+                  "authorized",
+                  "consumed",
+                  "complete",
+                  "canceled",
+                  "canceled_after_authorization",
+                  "expired",
+                  "security_invalidated",
+                  "effect_mismatch"
+                ]
+              }
+            },
+            "required": [
+              "capability",
+              "challenge_id",
+              "challenge_revision",
+              "confirmation_facts",
+              "device_id",
+              "duplicate",
+              "expires_at",
+              "project_id",
+              "receipt_id",
+              "state"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "capability": {
+                "const": "spend.raise"
+              },
+              "challenge_id": {
+                "pattern": "^[0-9a-f]{32}$",
+                "type": "string"
+              },
+              "challenge_revision": {
+                "maximum": 9223372036854775807,
+                "minimum": 1,
+                "type": "integer"
+              },
+              "confirmation_facts": {
+                "$ref": "#/$defs/RootFacts.spend.raise"
+              },
+              "device_id": {
+                "pattern": "^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$",
+                "type": "string"
+              },
+              "duplicate": {
+                "type": "boolean"
+              },
+              "expires_at": {
+                "type": "string"
+              },
+              "project_id": {
+                "anyOf": [
+                  {
+                    "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$",
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "receipt_id": {
+                "anyOf": [
+                  {
+                    "pattern": "^sha256:[0-9a-f]{64}$",
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "state": {
+                "enum": [
+                  "pending",
+                  "authorized",
+                  "consumed",
+                  "complete",
+                  "canceled",
+                  "canceled_after_authorization",
+                  "expired",
+                  "security_invalidated",
+                  "effect_mismatch"
+                ]
+              }
+            },
+            "required": [
+              "capability",
+              "challenge_id",
+              "challenge_revision",
+              "confirmation_facts",
+              "device_id",
+              "duplicate",
+              "expires_at",
+              "project_id",
+              "receipt_id",
+              "state"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "capability": {
+                "const": "feature.first_port"
+              },
+              "challenge_id": {
+                "pattern": "^[0-9a-f]{32}$",
+                "type": "string"
+              },
+              "challenge_revision": {
+                "maximum": 9223372036854775807,
+                "minimum": 1,
+                "type": "integer"
+              },
+              "confirmation_facts": {
+                "$ref": "#/$defs/RootFacts.feature.first_port"
+              },
+              "device_id": {
+                "pattern": "^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$",
+                "type": "string"
+              },
+              "duplicate": {
+                "type": "boolean"
+              },
+              "expires_at": {
+                "type": "string"
+              },
+              "project_id": {
+                "anyOf": [
+                  {
+                    "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$",
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "receipt_id": {
+                "anyOf": [
+                  {
+                    "pattern": "^sha256:[0-9a-f]{64}$",
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "state": {
+                "enum": [
+                  "pending",
+                  "authorized",
+                  "consumed",
+                  "complete",
+                  "canceled",
+                  "canceled_after_authorization",
+                  "expired",
+                  "security_invalidated",
+                  "effect_mismatch"
+                ]
+              }
+            },
+            "required": [
+              "capability",
+              "challenge_id",
+              "challenge_revision",
+              "confirmation_facts",
+              "device_id",
+              "duplicate",
+              "expires_at",
+              "project_id",
+              "receipt_id",
+              "state"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "capability": {
+                "const": "credential.grant"
+              },
+              "challenge_id": {
+                "pattern": "^[0-9a-f]{32}$",
+                "type": "string"
+              },
+              "challenge_revision": {
+                "maximum": 9223372036854775807,
+                "minimum": 1,
+                "type": "integer"
+              },
+              "confirmation_facts": {
+                "$ref": "#/$defs/RootFacts.credential.grant"
+              },
+              "device_id": {
+                "pattern": "^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$",
+                "type": "string"
+              },
+              "duplicate": {
+                "type": "boolean"
+              },
+              "expires_at": {
+                "type": "string"
+              },
+              "project_id": {
+                "anyOf": [
+                  {
+                    "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$",
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "receipt_id": {
+                "anyOf": [
+                  {
+                    "pattern": "^sha256:[0-9a-f]{64}$",
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "state": {
+                "enum": [
+                  "pending",
+                  "authorized",
+                  "consumed",
+                  "complete",
+                  "canceled",
+                  "canceled_after_authorization",
+                  "expired",
+                  "security_invalidated",
+                  "effect_mismatch"
+                ]
+              }
+            },
+            "required": [
+              "capability",
+              "challenge_id",
+              "challenge_revision",
+              "confirmation_facts",
+              "device_id",
+              "duplicate",
+              "expires_at",
+              "project_id",
+              "receipt_id",
+              "state"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "since": "1.1"
+    },
+    "mesh_root_authorization_complete": {
+      "access": "trusted_controller_write",
+      "control_lane": false,
+      "direct_only": true,
+      "feature": "mesh_authority_v1",
+      "params": {
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "challenge_id": {
+                "pattern": "^[0-9a-f]{32}$",
+                "type": "string"
+              },
+              "handoff_secret": {
+                "pattern": "^[A-Za-z0-9_-]{43}$",
+                "type": "string",
+                "x-sensitive": true
+              },
+              "root_proof": {
+                "type": "object",
+                "x-sensitive": true
+              }
+            },
+            "required": [
+              "challenge_id",
+              "handoff_secret",
+              "root_proof"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "challenge_id": {
+                "pattern": "^[0-9a-f]{32}$",
+                "type": "string"
+              },
+              "handoff_secret": {
+                "pattern": "^[A-Za-z0-9_-]{43}$",
+                "type": "string",
+                "x-sensitive": true
+              },
+              "invoke_local": {
+                "const": true
+              }
+            },
+            "required": [
+              "challenge_id",
+              "handoff_secret",
+              "invoke_local"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "result": {
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "capability": {
+                "const": "deploy.production"
+              },
+              "challenge_id": {
+                "pattern": "^[0-9a-f]{32}$",
+                "type": "string"
+              },
+              "challenge_revision": {
+                "maximum": 9223372036854775807,
+                "minimum": 1,
+                "type": "integer"
+              },
+              "confirmation_facts": {
+                "$ref": "#/$defs/RootFacts.deploy.production"
+              },
+              "device_id": {
+                "pattern": "^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$",
+                "type": "string"
+              },
+              "duplicate": {
+                "type": "boolean"
+              },
+              "expires_at": {
+                "type": "string"
+              },
+              "project_id": {
+                "anyOf": [
+                  {
+                    "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$",
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "receipt_id": {
+                "anyOf": [
+                  {
+                    "pattern": "^sha256:[0-9a-f]{64}$",
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "state": {
+                "enum": [
+                  "pending",
+                  "authorized",
+                  "consumed",
+                  "complete",
+                  "canceled",
+                  "canceled_after_authorization",
+                  "expired",
+                  "security_invalidated",
+                  "effect_mismatch"
+                ]
+              }
+            },
+            "required": [
+              "capability",
+              "challenge_id",
+              "challenge_revision",
+              "confirmation_facts",
+              "device_id",
+              "duplicate",
+              "expires_at",
+              "project_id",
+              "receipt_id",
+              "state"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "capability": {
+                "const": "storage.advance"
+              },
+              "challenge_id": {
+                "pattern": "^[0-9a-f]{32}$",
+                "type": "string"
+              },
+              "challenge_revision": {
+                "maximum": 9223372036854775807,
+                "minimum": 1,
+                "type": "integer"
+              },
+              "confirmation_facts": {
+                "$ref": "#/$defs/RootFacts.storage.advance"
+              },
+              "device_id": {
+                "pattern": "^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$",
+                "type": "string"
+              },
+              "duplicate": {
+                "type": "boolean"
+              },
+              "expires_at": {
+                "type": "string"
+              },
+              "project_id": {
+                "anyOf": [
+                  {
+                    "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$",
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "receipt_id": {
+                "anyOf": [
+                  {
+                    "pattern": "^sha256:[0-9a-f]{64}$",
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "state": {
+                "enum": [
+                  "pending",
+                  "authorized",
+                  "consumed",
+                  "complete",
+                  "canceled",
+                  "canceled_after_authorization",
+                  "expired",
+                  "security_invalidated",
+                  "effect_mismatch"
+                ]
+              }
+            },
+            "required": [
+              "capability",
+              "challenge_id",
+              "challenge_revision",
+              "confirmation_facts",
+              "device_id",
+              "duplicate",
+              "expires_at",
+              "project_id",
+              "receipt_id",
+              "state"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "capability": {
+                "const": "data.delete"
+              },
+              "challenge_id": {
+                "pattern": "^[0-9a-f]{32}$",
+                "type": "string"
+              },
+              "challenge_revision": {
+                "maximum": 9223372036854775807,
+                "minimum": 1,
+                "type": "integer"
+              },
+              "confirmation_facts": {
+                "$ref": "#/$defs/RootFacts.data.delete"
+              },
+              "device_id": {
+                "pattern": "^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$",
+                "type": "string"
+              },
+              "duplicate": {
+                "type": "boolean"
+              },
+              "expires_at": {
+                "type": "string"
+              },
+              "project_id": {
+                "anyOf": [
+                  {
+                    "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$",
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "receipt_id": {
+                "anyOf": [
+                  {
+                    "pattern": "^sha256:[0-9a-f]{64}$",
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "state": {
+                "enum": [
+                  "pending",
+                  "authorized",
+                  "consumed",
+                  "complete",
+                  "canceled",
+                  "canceled_after_authorization",
+                  "expired",
+                  "security_invalidated",
+                  "effect_mismatch"
+                ]
+              }
+            },
+            "required": [
+              "capability",
+              "challenge_id",
+              "challenge_revision",
+              "confirmation_facts",
+              "device_id",
+              "duplicate",
+              "expires_at",
+              "project_id",
+              "receipt_id",
+              "state"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "capability": {
+                "const": "repo.force_push"
+              },
+              "challenge_id": {
+                "pattern": "^[0-9a-f]{32}$",
+                "type": "string"
+              },
+              "challenge_revision": {
+                "maximum": 9223372036854775807,
+                "minimum": 1,
+                "type": "integer"
+              },
+              "confirmation_facts": {
+                "$ref": "#/$defs/RootFacts.repo.force_push"
+              },
+              "device_id": {
+                "pattern": "^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$",
+                "type": "string"
+              },
+              "duplicate": {
+                "type": "boolean"
+              },
+              "expires_at": {
+                "type": "string"
+              },
+              "project_id": {
+                "anyOf": [
+                  {
+                    "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$",
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "receipt_id": {
+                "anyOf": [
+                  {
+                    "pattern": "^sha256:[0-9a-f]{64}$",
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "state": {
+                "enum": [
+                  "pending",
+                  "authorized",
+                  "consumed",
+                  "complete",
+                  "canceled",
+                  "canceled_after_authorization",
+                  "expired",
+                  "security_invalidated",
+                  "effect_mismatch"
+                ]
+              }
+            },
+            "required": [
+              "capability",
+              "challenge_id",
+              "challenge_revision",
+              "confirmation_facts",
+              "device_id",
+              "duplicate",
+              "expires_at",
+              "project_id",
+              "receipt_id",
+              "state"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "capability": {
+                "const": "spend.raise"
+              },
+              "challenge_id": {
+                "pattern": "^[0-9a-f]{32}$",
+                "type": "string"
+              },
+              "challenge_revision": {
+                "maximum": 9223372036854775807,
+                "minimum": 1,
+                "type": "integer"
+              },
+              "confirmation_facts": {
+                "$ref": "#/$defs/RootFacts.spend.raise"
+              },
+              "device_id": {
+                "pattern": "^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$",
+                "type": "string"
+              },
+              "duplicate": {
+                "type": "boolean"
+              },
+              "expires_at": {
+                "type": "string"
+              },
+              "project_id": {
+                "anyOf": [
+                  {
+                    "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$",
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "receipt_id": {
+                "anyOf": [
+                  {
+                    "pattern": "^sha256:[0-9a-f]{64}$",
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "state": {
+                "enum": [
+                  "pending",
+                  "authorized",
+                  "consumed",
+                  "complete",
+                  "canceled",
+                  "canceled_after_authorization",
+                  "expired",
+                  "security_invalidated",
+                  "effect_mismatch"
+                ]
+              }
+            },
+            "required": [
+              "capability",
+              "challenge_id",
+              "challenge_revision",
+              "confirmation_facts",
+              "device_id",
+              "duplicate",
+              "expires_at",
+              "project_id",
+              "receipt_id",
+              "state"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "capability": {
+                "const": "feature.first_port"
+              },
+              "challenge_id": {
+                "pattern": "^[0-9a-f]{32}$",
+                "type": "string"
+              },
+              "challenge_revision": {
+                "maximum": 9223372036854775807,
+                "minimum": 1,
+                "type": "integer"
+              },
+              "confirmation_facts": {
+                "$ref": "#/$defs/RootFacts.feature.first_port"
+              },
+              "device_id": {
+                "pattern": "^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$",
+                "type": "string"
+              },
+              "duplicate": {
+                "type": "boolean"
+              },
+              "expires_at": {
+                "type": "string"
+              },
+              "project_id": {
+                "anyOf": [
+                  {
+                    "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$",
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "receipt_id": {
+                "anyOf": [
+                  {
+                    "pattern": "^sha256:[0-9a-f]{64}$",
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "state": {
+                "enum": [
+                  "pending",
+                  "authorized",
+                  "consumed",
+                  "complete",
+                  "canceled",
+                  "canceled_after_authorization",
+                  "expired",
+                  "security_invalidated",
+                  "effect_mismatch"
+                ]
+              }
+            },
+            "required": [
+              "capability",
+              "challenge_id",
+              "challenge_revision",
+              "confirmation_facts",
+              "device_id",
+              "duplicate",
+              "expires_at",
+              "project_id",
+              "receipt_id",
+              "state"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "capability": {
+                "const": "credential.grant"
+              },
+              "challenge_id": {
+                "pattern": "^[0-9a-f]{32}$",
+                "type": "string"
+              },
+              "challenge_revision": {
+                "maximum": 9223372036854775807,
+                "minimum": 1,
+                "type": "integer"
+              },
+              "confirmation_facts": {
+                "$ref": "#/$defs/RootFacts.credential.grant"
+              },
+              "device_id": {
+                "pattern": "^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$",
+                "type": "string"
+              },
+              "duplicate": {
+                "type": "boolean"
+              },
+              "expires_at": {
+                "type": "string"
+              },
+              "project_id": {
+                "anyOf": [
+                  {
+                    "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$",
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "receipt_id": {
+                "anyOf": [
+                  {
+                    "pattern": "^sha256:[0-9a-f]{64}$",
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "state": {
+                "enum": [
+                  "pending",
+                  "authorized",
+                  "consumed",
+                  "complete",
+                  "canceled",
+                  "canceled_after_authorization",
+                  "expired",
+                  "security_invalidated",
+                  "effect_mismatch"
+                ]
+              }
+            },
+            "required": [
+              "capability",
+              "challenge_id",
+              "challenge_revision",
+              "confirmation_facts",
+              "device_id",
+              "duplicate",
+              "expires_at",
+              "project_id",
+              "receipt_id",
+              "state"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "since": "1.1"
+    },
+    "mesh_root_authorization_list": {
+      "access": "read",
+      "control_lane": false,
+      "feature": "mesh_authority_v1",
+      "params": {
+        "additionalProperties": false,
+        "type": "object"
+      },
+      "result": {
+        "$ref": "#/$defs/RootAuthorizationProjection"
+      },
+      "since": "1.1"
+    },
     "mesh_status_get": {
       "access": "read",
       "control_lane": false,
@@ -15110,6 +18927,183 @@
           "delivery",
           "state",
           "status"
+        ],
+        "type": "object"
+      },
+      "since": "1.1"
+    },
+    "mesh_status_history_day_get": {
+      "access": "read",
+      "control_lane": false,
+      "feature": "mesh_status_v1",
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "utc_day": {
+            "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "utc_day"
+        ],
+        "type": "object"
+      },
+      "result": {
+        "additionalProperties": false,
+        "properties": {
+          "day_revision": {
+            "pattern": "^[0-9a-f]{64}$",
+            "type": "string"
+          },
+          "identities": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "cells": {
+                  "items": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "count": {
+                        "type": "integer"
+                      },
+                      "first_occurred_at": {
+                        "type": "string"
+                      },
+                      "last_occurred_at": {
+                        "type": "string"
+                      },
+                      "reason": {
+                        "enum": [
+                          "security_event",
+                          "one_way_tap",
+                          "terminal_failure",
+                          "budget_exhausted",
+                          "unresolved_blocker",
+                          "requested_work_complete"
+                        ]
+                      },
+                      "source_outcome": {
+                        "enum": [
+                          "episode_opened",
+                          "episode_closed",
+                          "security_invalidated"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "count",
+                      "first_occurred_at",
+                      "last_occurred_at",
+                      "reason",
+                      "source_outcome"
+                    ],
+                    "type": "object"
+                  },
+                  "maxItems": 18,
+                  "type": "array"
+                },
+                "device_id": {
+                  "type": "string"
+                },
+                "mesh_id": {
+                  "type": "string"
+                },
+                "orchestrator_id": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "cells",
+                "device_id",
+                "mesh_id",
+                "orchestrator_id"
+              ],
+              "type": "object"
+            },
+            "maxItems": 256,
+            "type": "array"
+          },
+          "utc_day": {
+            "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "day_revision",
+          "identities",
+          "utc_day"
+        ],
+        "type": "object"
+      },
+      "since": "1.1"
+    },
+    "mesh_status_history_list": {
+      "access": "read",
+      "control_lane": false,
+      "feature": "mesh_status_v1",
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "since_day": {
+            "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "since_day"
+        ],
+        "type": "object"
+      },
+      "result": {
+        "additionalProperties": false,
+        "properties": {
+          "completeness": {
+            "additionalProperties": false,
+            "properties": {
+              "since": {
+                "type": "string"
+              },
+              "state": {
+                "const": "complete_since"
+              },
+              "through": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "since",
+              "state",
+              "through"
+            ],
+            "type": "object"
+          },
+          "days": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "day_revision": {
+                  "pattern": "^[0-9a-f]{64}$",
+                  "type": "string"
+                },
+                "utc_day": {
+                  "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "day_revision",
+                "utc_day"
+              ],
+              "type": "object"
+            },
+            "maxItems": 31,
+            "type": "array"
+          }
+        },
+        "required": [
+          "completeness",
+          "days"
         ],
         "type": "object"
       },
@@ -15284,18 +19278,48 @@
       "params": {
         "additionalProperties": false,
         "properties": {
-          "device_id": {
+          "expected_identity_revision": {
+            "pattern": "^[0-9a-f]{64}$",
             "type": "string"
+          },
+          "identity": {
+            "additionalProperties": false,
+            "properties": {
+              "device_id": {
+                "type": "string"
+              },
+              "mesh_id": {
+                "type": "string"
+              },
+              "orchestrator_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "device_id",
+              "mesh_id",
+              "orchestrator_id"
+            ],
+            "type": "object"
           }
         },
         "required": [
-          "device_id"
+          "expected_identity_revision",
+          "identity"
         ],
         "type": "object"
       },
       "result": {
+        "additionalProperties": false,
         "properties": {
-          "status": {
+          "current_episodes": {
+            "items": {
+              "type": "object"
+            },
+            "maxItems": 64,
+            "type": "array"
+          },
+          "head": {
             "anyOf": [
               {
                 "type": "object"
@@ -15304,10 +19328,20 @@
                 "type": "null"
               }
             ]
+          },
+          "identity_revision": {
+            "pattern": "^[0-9a-f]{64}$",
+            "type": "string"
+          },
+          "shell": {
+            "type": "object"
           }
         },
         "required": [
-          "status"
+          "current_episodes",
+          "head",
+          "identity_revision",
+          "shell"
         ],
         "type": "object"
       },
@@ -15322,16 +19356,45 @@
         "type": "object"
       },
       "result": {
+        "additionalProperties": false,
         "properties": {
-          "statuses": {
+          "identities": {
             "items": {
+              "additionalProperties": false,
+              "properties": {
+                "device_id": {
+                  "type": "string"
+                },
+                "identity_revision": {
+                  "pattern": "^[0-9a-f]{64}$",
+                  "type": "string"
+                },
+                "mesh_id": {
+                  "type": "string"
+                },
+                "orchestrator_id": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "device_id",
+                "identity_revision",
+                "mesh_id",
+                "orchestrator_id"
+              ],
               "type": "object"
             },
+            "maxItems": 256,
             "type": "array"
+          },
+          "membership_revision": {
+            "pattern": "^[0-9a-f]{64}$",
+            "type": "string"
           }
         },
         "required": [
-          "statuses"
+          "identities",
+          "membership_revision"
         ],
         "type": "object"
       },
@@ -16882,6 +20945,120 @@
         },
         "required": [
           "accepted"
+        ],
+        "type": "object"
+      },
+      "since": "1.1"
+    },
+    "serve_controller_auth_begin": {
+      "access": "controller_read",
+      "control_lane": false,
+      "direct_only": true,
+      "feature": "serve_controller_auth_v1",
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "pattern": "^[a-z][a-z0-9-]{0,31}$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "type": "object"
+      },
+      "result": {
+        "additionalProperties": false,
+        "properties": {
+          "auth_id": {
+            "pattern": "^[A-Za-z0-9_-]{43}$",
+            "type": "string",
+            "x-sensitive": true
+          },
+          "challenge": {
+            "pattern": "^[A-Za-z0-9_-]{43}$",
+            "type": "string",
+            "x-sensitive": true
+          },
+          "connection_id": {
+            "pattern": "^[A-Za-z0-9_-]{43}$",
+            "type": "string",
+            "x-sensitive": true
+          },
+          "expires_at": {
+            "type": "string"
+          },
+          "generation": {
+            "maximum": 9223372036854775807,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "instance_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "auth_id",
+          "challenge",
+          "connection_id",
+          "expires_at",
+          "generation",
+          "instance_id"
+        ],
+        "type": "object"
+      },
+      "since": "1.1"
+    },
+    "serve_controller_auth_complete": {
+      "access": "controller_read",
+      "control_lane": false,
+      "direct_only": true,
+      "feature": "serve_controller_auth_v1",
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "auth_id": {
+            "pattern": "^[A-Za-z0-9_-]{43}$",
+            "type": "string",
+            "x-sensitive": true
+          },
+          "signature": {
+            "pattern": "^[A-Za-z0-9_-]{86}$",
+            "type": "string",
+            "x-sensitive": true
+          }
+        },
+        "required": [
+          "auth_id",
+          "signature"
+        ],
+        "type": "object"
+      },
+      "result": {
+        "additionalProperties": false,
+        "properties": {
+          "authenticated": {
+            "const": true
+          },
+          "class": {
+            "const": "trusted_controller"
+          },
+          "generation": {
+            "maximum": 9223372036854775807,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "name": {
+            "pattern": "^[a-z][a-z0-9-]{0,31}$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "authenticated",
+          "class",
+          "generation",
+          "name"
         ],
         "type": "object"
       },
