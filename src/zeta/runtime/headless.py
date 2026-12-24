@@ -51,6 +51,8 @@ import argparse
 import asyncio
 import json
 import sys
+from collections.abc import Callable
+from pathlib import Path
 from typing import IO, Any
 
 from ..core.session import SessionError
@@ -85,7 +87,12 @@ def report_setup(error: SetupRequired, *, json_output: bool = False) -> int:
     return exit_status(outcome)
 
 
-def run_headless(args: argparse.Namespace, prompt: str) -> int:
+def run_headless(
+    args: argparse.Namespace,
+    prompt: str,
+    *,
+    before_writers: Callable[[Path], None] | None = None,
+) -> int:
     """Build the loop from CLI args, then drive one headless turn."""
 
     if not prompt.strip():
@@ -95,7 +102,7 @@ def run_headless(args: argparse.Namespace, prompt: str) -> int:
     from ..tui.app import create_app
 
     try:
-        app = create_app(args)
+        app = create_app(args, before_writers=before_writers)
     except SetupRequired as exc:
         return report_setup(exc, json_output=args.format == "json")
     except (SessionError, TranscriptLoadError) as exc:
