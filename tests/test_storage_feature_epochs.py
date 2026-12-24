@@ -191,8 +191,9 @@ async def test_main_epoch_16_advances_all_final_shapes_to_17(tmp_path):
     predecessor, port = 16, 17
     # main's tool timing took port + 1; the telemetry port (port + 2) owns SESSION_INCARNATION only;
     # attention message replies took port + 3; shared epoch 21 (port + 4) owns
-    # RELAY_ASSIGNMENT_SENDERS, MCP_MEMORY_EXCLUSION, and IDEMPOTENT_CHILD_RUN_SPAWN.
-    assert storage_format.writer_epoch() == port + 4
+    # RELAY_ASSIGNMENT_SENDERS, MCP_MEMORY_EXCLUSION, and IDEMPOTENT_CHILD_RUN_SPAWN;
+    # epoch 22 (port + 5) owns SESSION_TREE_BUDGET_MUTATION.
+    assert storage_format.writer_epoch() == port + 5
     feature = storage_format.StorageFeature
     shipped = {
         feature.SESSION_TREE_BUDGET,
@@ -217,6 +218,7 @@ async def test_main_epoch_16_advances_all_final_shapes_to_17(tmp_path):
         feature.RELAY_ASSIGNMENT_SENDERS: port + 4,
         feature.MCP_MEMORY_EXCLUSION: port + 4,
         feature.IDEMPOTENT_CHILD_RUN_SPAWN: port + 4,
+        feature.SESSION_TREE_BUDGET_MUTATION: port + 5,
     }
     limits, policy = BudgetLimits(5, 100, 5), BudgetWindowPolicy((70, 90))
     wire = {"session_tree_budget": asdict(limits), "session_tree_budget_window": policy.to_wire()}
@@ -413,7 +415,7 @@ def test_mcp_memory_exclusion_is_fixed_at_shared_epoch_21() -> None:
     assert storage_format.FEATURE_EPOCHS[storage_format.StorageFeature.RELAY_ASSIGNMENT_SENDERS] == 21
     assert storage_format.FEATURE_EPOCHS[storage_format.StorageFeature.MCP_MEMORY_EXCLUSION] == 21
     assert storage_format.FEATURE_EPOCHS[storage_format.StorageFeature.IDEMPOTENT_CHILD_RUN_SPAWN] == 21
-    assert storage_format.writer_epoch() == 21
+    assert storage_format.writer_epoch() >= 21
     assert not storage_format.feature_enabled(20, storage_format.StorageFeature.RELAY_ASSIGNMENT_SENDERS)
     assert storage_format.feature_enabled(21, storage_format.StorageFeature.RELAY_ASSIGNMENT_SENDERS)
     assert not storage_format.feature_enabled(20, storage_format.StorageFeature.MCP_MEMORY_EXCLUSION)
@@ -441,16 +443,17 @@ def test_idempotent_child_run_spawn_fixed_at_shared_epoch_21() -> None:
     feature = storage_format.StorageFeature.IDEMPOTENT_CHILD_RUN_SPAWN
     assert literal_epochs["StorageFeature.IDEMPOTENT_CHILD_RUN_SPAWN"] == 21
     assert storage_format.FEATURE_EPOCHS[feature] == 21
-    assert storage_format.writer_epoch() == 21
+    assert storage_format.writer_epoch() >= 21
     assert not storage_format.feature_enabled(20, feature)
     assert storage_format.feature_enabled(21, feature)
     upgrade = storage_format.storage_upgrade(20)
     assert upgrade is not None
-    assert upgrade.target_epoch == 21
+    assert upgrade.target_epoch == storage_format.writer_epoch()
     assert {
         storage_format.StorageFeature.RELAY_ASSIGNMENT_SENDERS,
         storage_format.StorageFeature.MCP_MEMORY_EXCLUSION,
         feature,
+        storage_format.StorageFeature.SESSION_TREE_BUDGET_MUTATION,
     } == set(upgrade.features)
 
 

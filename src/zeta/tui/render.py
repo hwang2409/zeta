@@ -16,7 +16,13 @@ from rich.syntax import Syntax
 from rich.text import Text
 
 from ..core.delivery_tool_policy import parse_policy_summary
-from ..core.session_tree_budget import BudgetError, parse_crossing, parse_window_event
+from ..core.session_tree_budget import (
+    BudgetError,
+    BudgetWindowSnapshot,
+    parse_config_changed,
+    parse_crossing,
+    parse_window_event,
+)
 from ..memory.safety import redact_secrets
 from ..protocol.types import (
     ErrorInfo,
@@ -894,6 +900,20 @@ def render_event(
             threshold = event.data["threshold_percent"]
             return Text(f"{label} warning: {metric} reached {threshold}% ({used:,}/{limit:,})", style=theme.WARNING)
         return Text(f"{label} exhausted: {metric} ({used:,}/{limit:,})", style=theme.ERROR)
+    if event.type is StreamEventType.SESSION_TREE_BUDGET_CONFIG_CHANGED:
+        try:
+            state, snapshot = parse_config_changed(event.data)
+        except BudgetError:
+            return None
+        if state == "cleared":
+            return Text("root budget cleared")
+        assert snapshot is not None
+        prefix = "root budget today replaced" if isinstance(snapshot, BudgetWindowSnapshot) else "root budget replaced"
+        return Text(
+            f"{prefix}: requests {snapshot.used.requests}/{snapshot.limits.requests}, "
+            f"tokens {snapshot.used.tokens}/{snapshot.limits.tokens}, "
+            f"provider turns {snapshot.used.provider_turns}/{snapshot.limits.provider_turns}"
+        )
     if event.type is StreamEventType.SESSION_TREE_BUDGET_CHANGED:
         try:
             crossing, snapshot = parse_crossing(event.data)

@@ -268,10 +268,11 @@ async def _setup(self, body: Any, params: dict[str, Any], controller: SessionUse
                 if exc.window_conflict and _WINDOW_FEATURE in self.features:
                     descriptor = ErrorDescriptor.SESSION_TREE_BUDGET_WINDOW_CONFLICT
                     raise ProtocolError(descriptor, descriptor.meaning, {
-                        _BUDGET: asdict(exc.limits),
+                        _BUDGET: None if exc.limits is None else asdict(exc.limits),
                         _WINDOW: exc.policy.to_wire() if exc.policy is not None else None,
                     }) from None
-                raise ProtocolError(ErrorDescriptor.SESSION_TREE_BUDGET_CONFLICT, str(exc), asdict(exc.limits)) from None
+                data = None if exc.limits is None else asdict(exc.limits)
+                raise ProtocolError(ErrorDescriptor.SESSION_TREE_BUDGET_CONFLICT, str(exc), data) from None
             except BudgetEnableBusy:
                 raise ProtocolError(ErrorDescriptor.SESSION_TREE_BUDGET_ENABLE_BUSY, "session tree is not idle") from None
             except BudgetError:

@@ -15,6 +15,7 @@ from ..core.session_tree_budget import (
     BudgetError,
     BudgetSnapshot,
     BudgetWindowSnapshot,
+    parse_config_changed,
     parse_crossing,
     parse_window_event,
 )
@@ -66,6 +67,14 @@ async def publish_budget_event(
 
             await notify(EventDescriptor.SESSION_TREE_BUDGET_WINDOW_CHANGED, session_id,
                          data=dict(event.data), replay_row=RowFacts(seq=event.row_seq))
+        return True
+    if event.type is StreamEventType.SESSION_TREE_BUDGET_CONFIG_CHANGED:
+        try:
+            _state, snapshot = parse_config_changed(event.data)
+        except BudgetError:
+            return True
+        if root == session_id and (snapshot is None or snapshot.root_session_id == root):
+            await notify(EventDescriptor.SESSION_TREE_BUDGET_CONFIG_CHANGED, session_id, data=dict(event.data))
         return True
     if event.type is StreamEventType.SESSION_TREE_BUDGET_CHANGED:
         try:
@@ -384,12 +393,14 @@ def approval_end_for_features(
 
 
 def shape_history_rows(
-    rows: list[dict[str, object]], *, include_restart_reason: bool, tool_timing: bool
+    rows: list[dict[str, object]], *, include_restart_reason: bool, tool_timing: bool,
+    budget_set: bool = True,
 ) -> list[dict[str, object]]:
-    """Strip ``server_restarted`` from projected ``approval_end`` history rows and
-    tool timing from ``tool_result`` rows for a connection without those features.
-    Only removes bytes, so cached page sizes stay safe."""
-    if include_restart_reason and tool_timing:
+    """Strip ``server_restarted`` from projected ``approval_end`` history rows,
+    tool timing from ``tool_result`` rows, and ``generation_id`` from window budget
+    rows for a connection without those features. Only removes bytes, so cached page
+    sizes stay safe."""
+    if include_restart_reason and tool_timing and budget_set:
         return rows
     shaped: list[dict[str, object]] = []
     for row in rows:
@@ -397,6 +408,13 @@ def shape_history_rows(
             row = approval_end_for_features(row, include_restart_reason=False)
         if not tool_timing and isinstance(result := row.get("tool_result"), dict) and "started_at" in result:
             row = {**row, "tool_result": without_tool_timing(result)}
+        if (
+            not budget_set
+            and row.get("event") == EventDescriptor.SESSION_TREE_BUDGET_WINDOW_CHANGED
+            and isinstance(data := row.get("data"), dict)
+            and "generation_id" in data
+        ):
+            row = {**row, "data": {key: value for key, value in data.items() if key != "generation_id"}}
         shaped.append(row)
     return shaped
 
@@ -499,6 +517,7 @@ STREAM_EVENT_WIRE_EVENTS = {
     StreamEventType.DELIVERY_TOOL_POLICY_CHANGED: EventDescriptor.DELIVERY_TOOL_POLICY_CHANGED,
     StreamEventType.SESSION_TREE_BUDGET_WINDOW_CHANGED: EventDescriptor.SESSION_TREE_BUDGET_WINDOW_CHANGED,
     StreamEventType.SESSION_TREE_BUDGET_CHANGED: EventDescriptor.SESSION_TREE_BUDGET_CHANGED,
+    StreamEventType.SESSION_TREE_BUDGET_CONFIG_CHANGED: EventDescriptor.SESSION_TREE_BUDGET_CONFIG_CHANGED,
     StreamEventType.ERROR: EventDescriptor.ERROR,
 }
 

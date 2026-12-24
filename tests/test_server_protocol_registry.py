@@ -88,6 +88,7 @@ _EXPECTED_OWNERSHIP = {
         mcp_auth_complete_v1:mcp_auth_complete
         project_writes_v1:project_memory_update project_writes_v1:project_inbox_send
         project_init_v1:project_init login_callback_submit_v1:login_complete
+        session_tree_budget_set_v1:session_tree_budget_set
     """,
     Resolve.OBSERVER_VIEW: """
         status content_read model_catalog session_settings delivery_status session_grants
@@ -283,6 +284,10 @@ _OWNER_FAILURE_CASES = {
         "project_id": "test-project",
         "mutation": {"kind": "question", "title": "test", "body": "test", "delivery_id": "test-delivery"},
     }),
+    "session_tree_budget_set": (
+        "zeta.server.handlers.resources.session_tree_budget._execute_set_budget",
+        {"session_id": "0" * 32, "operation_id": "op-1", "budget": None},
+    ),
 }
 
 
@@ -1704,6 +1709,30 @@ STRUCTURED_ERROR_FIXTURES = (
         None,
         b'{"jsonrpc":"2.0","id":7,"error":{"code":-32005,"message":"child spawn operation capacity reached","data":{"code":"child_run_spawn_operation_capacity"}}}\n',
     ),
+    (
+        ErrorDescriptor.SESSION_TREE_BUDGET_NOT_CONFIGURED,
+        "session tree budget is not configured",
+        None,
+        b'{"jsonrpc":"2.0","id":7,"error":{"code":-32005,"message":"session tree budget is not configured","data":{"code":"session_tree_budget_not_configured"}}}\n',
+    ),
+    (
+        ErrorDescriptor.SESSION_TREE_BUDGET_SET_OPERATION_CONFLICT,
+        "session tree budget operation request differs",
+        None,
+        b'{"jsonrpc":"2.0","id":7,"error":{"code":-32005,"message":"session tree budget operation request differs","data":{"code":"session_tree_budget_set_operation_conflict"}}}\n',
+    ),
+    (
+        ErrorDescriptor.SESSION_TREE_BUDGET_SET_OPERATION_LIMIT,
+        "session tree budget operation limit reached",
+        None,
+        b'{"jsonrpc":"2.0","id":7,"error":{"code":-32005,"message":"session tree budget operation limit reached","data":{"code":"session_tree_budget_set_operation_limit"}}}\n',
+    ),
+    (
+        ErrorDescriptor.SESSION_TREE_BUDGET_STORAGE_ERROR,
+        "session tree budget storage failure",
+        None,
+        b'{"jsonrpc":"2.0","id":7,"error":{"code":-32603,"message":"session tree budget storage failure","data":{"code":"session_tree_budget_storage_error"}}}\n',
+    ),
 )
 
 
@@ -1898,7 +1927,12 @@ def test_idempotent_child_run_spawn_feature_requires_control_and_is_epoch_21_gat
     assert "idempotent_child_run_spawn_v1" in storage_upgrade_signal(upgrade_19)["unavailable_features"]
     upgrade_20 = storage_upgrade(20)
     assert upgrade_20 is not None
-    assert {"relay_assignment_senders_v1", "idempotent_child_run_spawn_v1"} == set(
-        storage_upgrade_signal(upgrade_20)["unavailable_features"]
-    )
-    assert storage_upgrade(21) is None
+    assert {
+        "relay_assignment_senders_v1",
+        "idempotent_child_run_spawn_v1",
+        "session_tree_budget_set_v1",
+    } == set(storage_upgrade_signal(upgrade_20)["unavailable_features"])
+    upgrade_21 = storage_upgrade(21)
+    assert upgrade_21 is not None
+    assert storage_upgrade_signal(upgrade_21)["unavailable_features"] == ["session_tree_budget_set_v1"]
+    assert storage_upgrade(22) is None

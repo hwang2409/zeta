@@ -11,6 +11,7 @@ _DURABILITY_CALLBACKS = {
     ("core/child_spawn_operation/__init__.py", "_publish_aggregate_locked", "atomic_publish_file"),  # under operation owner + aggregate flock, epoch 21 gated
     # Both ledger versions publish through this root-scoped, epoch-gated flock.
     ("core/session_tree_budget/__init__.py", "_publish", "atomic_publish_file"),
+    ("core/session_tree_budget/_receipts.py", "publish_receipt", "atomic_publish_file"),
     ("core/transcript_recovery/__init__.py", "_abandon_recovery", "write_json_file"),
     ("core/transcript_recovery/__init__.py", "reconcile_pending", "write_json_file"),
     ("core/transcript_recovery/__init__.py", "repair_transcript", "write_json_file"),

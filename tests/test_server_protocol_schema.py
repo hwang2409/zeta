@@ -151,6 +151,43 @@ _CHILD = {"child_instance_id": "c1", "child_session_path": "agents/1", "descript
             "message": "home instructions refreshed",
         },
     }),
+    # ZETA-577: session_tree_budget_set params/results/events/errors
+    ("/methods/session_tree_budget_set/params", {
+        "session_id": _HEX, "operation_id": "op-replace",
+        "budget": {
+            "limits": {"request_limit": 10, "token_limit": 1000, "provider_turn_limit": 10},
+            "window": None,
+        },
+    }),
+    ("/methods/session_tree_budget_set/params", {
+        "session_id": _HEX, "operation_id": "op-window",
+        "budget": {
+            "limits": {"request_limit": 10, "token_limit": 1000, "provider_turn_limit": 10},
+            "window": {"kind": "utc_day", "warning_percents": [70, 90]},
+        },
+    }),
+    ("/methods/session_tree_budget_set/params", {
+        "session_id": _HEX, "operation_id": "op-clear", "budget": None,
+    }),
+    ("/methods/session_tree_budget_set/result", {
+        "session_id": _HEX, "duplicate": False, "change_id": "a" * 64, "state": "cleared",
+        "session_tree_budget": None, "session_tree_budget_window": None,
+    }),
+    ("/events/session_tree_budget_config_changed/params", {
+        "event": "session_tree_budget_config_changed", "session_id": _HEX,
+        "data": {
+            "change_id": "a" * 64, "state": "cleared",
+            "session_tree_budget": None, "session_tree_budget_window": None,
+        },
+    }),
+    ("/events/session_tree_budget_config_changed/params", {
+        "event": "session_tree_budget_config_changed", "session_id": _HEX,
+        "data": {"change_id": "a" * 64, "state": "cleared", "session_tree_budget": None},
+    }),
+    ("/errors/session_tree_budget_not_configured/data", {"code": "session_tree_budget_not_configured"}),
+    ("/errors/session_tree_budget_set_operation_conflict/data", {"code": "session_tree_budget_set_operation_conflict"}),
+    ("/errors/session_tree_budget_set_operation_limit/data", {"code": "session_tree_budget_set_operation_limit"}),
+    ("/errors/session_tree_budget_storage_error/data", {"code": "session_tree_budget_storage_error"}),
 ])
 def test_schema_accepts_real_wire_payloads(pointer: str, value: dict[str, object]) -> None:
     from tests.support.serve_contract import check_schema

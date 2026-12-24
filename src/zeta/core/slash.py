@@ -39,7 +39,7 @@ from .commands.slash_registry import (
     never,
 )
 from .project_context import discover_project_root, project_instructions_command
-from .session_tree_budget import BudgetSnapshot
+from .session_tree_budget import BudgetSnapshot, BudgetWindowSnapshot
 from .store import ConversationEntry
 from .store._rows import TranscriptRows, compaction_tokens_saved
 
@@ -576,7 +576,7 @@ class SlashStatus:
     otel_live: Mapping[str, Any] | None = None
     codex_proxy_configured: bool | None = None
     parent_status: bool = False
-    session_tree_budget: BudgetSnapshot | None = None
+    session_tree_budget: BudgetSnapshot | BudgetWindowSnapshot | None = None
 
 
 @dataclass(frozen=True, slots=True)

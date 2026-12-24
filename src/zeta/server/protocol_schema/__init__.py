@@ -33,6 +33,9 @@ FEATURE_EFFECTS: dict[FeatureDescriptor, str] = {
         'protocol 1.1 or later: recover the exact session created by `new_session(operation_id)` on an enabled home'
     ),
     FeatureDescriptor.SESSION_TREE_BUDGET_WINDOWS_V1: "Configure UTC-day windows and observe committed budget changes (protocol 1.2).",
+    FeatureDescriptor.SESSION_TREE_BUDGET_SET_V1: (
+        "Replace or clear an existing root session-tree budget idempotently with `session_tree_budget_set` (protocol 1.2)."
+    ),
     FeatureDescriptor.SESSION_TREE_BUDGET_V1: "Configure and observe an immutable root session-tree usage budget.",
     FeatureDescriptor.MCP_ACTION_REVISION_V1: (
         '`mcp_server_test`, `mcp_auth_start`, and `mcp_auth_logout` accept the revision from '
@@ -351,6 +354,12 @@ def _error_data(item: ErrorDescriptor) -> dict[str, object]:
     if (
         item.name.startswith("NEW_SESSION_OPERATION_")
         or item is ErrorDescriptor.SESSION_TREE_BUDGET_WINDOW_CONFLICT
+        or item in {
+            ErrorDescriptor.SESSION_TREE_BUDGET_NOT_CONFIGURED,
+            ErrorDescriptor.SESSION_TREE_BUDGET_SET_OPERATION_CONFLICT,
+            ErrorDescriptor.SESSION_TREE_BUDGET_SET_OPERATION_LIMIT,
+            ErrorDescriptor.SESSION_TREE_BUDGET_STORAGE_ERROR,
+        }
         or item is ErrorDescriptor.SECRET_DETECTED
     ):
         schema["additionalProperties"] = False

@@ -222,6 +222,8 @@ RESOLVE: dict[MethodDescriptor | tuple[str, str], Resolve] = {
     ("project_writes_v1", "project_inbox_send"): _O,
     # session_history_read_v1
     ("session_history_read_v1", "session_history_read"): _V,
+    # session_tree_budget_set_v1
+    ("session_tree_budget_set_v1", "session_tree_budget_set"): _O,
 }
 
 
