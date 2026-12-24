@@ -67,7 +67,10 @@ def _existing_home(home, *, write, expected_home_fd=None):
 @contextmanager
 def locked(home, device, *, create=False, expected_home_fd=None):
     """Read existing launcher state or serialize an epoch-gated CAS write."""
-    wire.device(device)
+    if device is not None:
+        wire.device(device)
+    else:
+        wire.require(not create)
     with (_existing_home(home, write=create, expected_home_fd=expected_home_fd) as transaction,
           transaction._mesh(create) as directory):
         flags = (os.O_RDWR | os.O_CREAT) if create else os.O_RDONLY
@@ -77,7 +80,11 @@ def locked(home, device, *, create=False, expected_home_fd=None):
             fcntl.flock(fd, fcntl.LOCK_EX if create else fcntl.LOCK_SH)
             wire.require(os.path.samestat(os.fstat(fd), os.stat(LOCK, dir_fd=directory, follow_symlinks=False)),
                          "state_unavailable")
-            active = _aggregate(read_mesh_json(directory, ACTIVE, ACTIVE_BYTES), device,
+            raw_active = read_mesh_json(directory, ACTIVE, ACTIVE_BYTES)
+            if device is None:
+                wire.require(type(raw_active) is dict, "effect_missing")
+                device = wire.device(raw_active.get("device_id"))
+            active = _aggregate(raw_active, device,
                                 records=MAX_RECORDS, controls=MAX_CONTROLS, latest_status=MAX_RECORDS)
             tombstones = _aggregate(read_mesh_json(directory, TOMBSTONES, TOMBSTONE_BYTES), device, entries=MAX_TOMBSTONES)
             # The paired snapshot is usable only while this inode is still

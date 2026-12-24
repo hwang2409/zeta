@@ -7,7 +7,6 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from ..project_inbox import RELAY_ORIGIN, InboxError, _id
-from ..project_inbox_provenance import is_launcher_publication
 from ..relay.message import is_timestamp
 from ..state_snapshot import timestamp_ns
 
@@ -55,19 +54,19 @@ def poll_snapshot(
     inbox._ensure_directories(target.project_id)
     invalid: list[dict[str, str]] = []
     known = {} if known is None else known
-    with inbox._directories(target.project_id, create=True) as dirs:
+    with inbox._action_rows(target.project_id) as (dirs, proof):
         inbox._recover_stale(
-            *dirs[:3], bodies_fd=dirs[3], inbox_fd=dirs[5], invalid=invalid
+            *dirs[:3], bodies_fd=dirs[3], inbox_fd=dirs[5], invalid=invalid, proof=proof, dirs=dirs
         )
         records = inbox._read_directory(
             dirs[0], dirs[3], status="new", invalid=invalid, resolve_body=False
         )
-        records = [record for record in records if not is_launcher_publication(record)]
+        records = [record for record in records if proof.allows(inbox, dirs, record)]
         candidates = [
             _reply_candidate("new", record)
             for record in records
         ]
-        candidates += _cached_reply_candidates(inbox, dirs, known)
+        candidates += _cached_reply_candidates(inbox, dirs, known, proof)
     if session_id is not None:
         session_id = _id(session_id, "session id")
         records = [
@@ -94,6 +93,7 @@ def _cached_reply_candidates(
     inbox: ProjectInbox,
     dirs: tuple[int, ...],
     known: dict[tuple[str, str], ReplyCandidate | None],
+    proof,
 ) -> list[ReplyCandidate | None]:
     """Claimed and done candidates; read each record once, while it stays there."""
     candidates: list[ReplyCandidate | None] = []
@@ -109,6 +109,11 @@ def _cached_reply_candidates(
                 except InboxError:
                     record = None
                 known[(status, name)] = record and _reply_candidate(status, record)
+                if record and proof.reserved(record):
+                    if proof.allows(inbox, dirs, record):
+                        candidates.append(known[(status, name)])
+                    del known[(status, name)]
+                    continue
             candidates.append(known[(status, name)])
     for key in set(known) - listed:
         del known[key]

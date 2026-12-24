@@ -467,9 +467,14 @@ def test_initial_work_terminal_custody_requires_the_unique_exact_payload(tmp_pat
             if case == "interrupted_after_commit":
                 assert path.read_bytes() == snapshot
         elif case == "launcher_cas":
-            from tests.test_orchestrator_launcher import CONFIG, PROJECT as CONFIG_PROJECT
+            from tests.test_orchestrator_launcher import CONFIG
+            from tests.test_orchestrator_launcher import PROJECT as CONFIG_PROJECT
             from zeta.orchestrator_launcher import storage
-            from zeta.orchestrator_launcher.adapter import StartTicket, TmuxProcessProof, live_birth
+            from zeta.orchestrator_launcher.adapter import (
+                StartTicket,
+                TmuxProcessProof,
+                live_birth,
+            )
             from zeta.orchestrator_launcher.policy import parse_node_config
             from zeta.orchestrator_launcher.reservation import SpawnReservation
             from zeta.orchestrator_launcher.state import State
@@ -528,14 +533,22 @@ def test_initial_work_terminal_custody_requires_the_unique_exact_payload(tmp_pat
             with trust.policy._transaction() as transaction:
                 joined = reopened.prove_publication(transaction, inbox=inbox)
             assert joined == stored[1]
+            assert inbox.read(project.project_id)["new"][0]["authority"] == "trusted_assignment"
+            assert inbox.state_rows(project.project_id, message_id=message_id)["message"]["trusted_assignment"]
+            assert message_id in inbox.new_ids(project.project_id, session_id=session)
             with inbox._held_directories(project.project_id) as dirs:
                 inbox._publish_record(dirs[2], message_id + ".json", joined)
+            assert not inbox.state_rows(project.project_id, message_id=message_id)["message"]["trusted_assignment"]
+            assert inbox.claim(project.project_id, message_id, session) is None
             with trust.policy._transaction() as transaction, pytest.raises(AuthorityRefusal, match="effect_ambiguous"):
                 reopened.prove_publication(transaction, inbox=inbox)
             assert not inbox.claim_wake(project.project_id, (message_id,))
-            with trust.policy._transaction() as transaction, pytest.raises(AuthorityRefusal, match="effect_ambiguous"):
-                with reopened.publication_guard(transaction, inbox=inbox, exclusive=True):
-                    pytest.fail("ambiguous publication reached its action")
+            with (
+                trust.policy._transaction() as transaction,
+                pytest.raises(AuthorityRefusal, match="effect_ambiguous"),
+                reopened.publication_guard(transaction, inbox=inbox, exclusive=True),
+            ):
+                pytest.fail("ambiguous publication reached its action")
             with inbox._held_directories(project.project_id) as dirs:
                 os.unlink(message_id + ".json", dir_fd=dirs[2])
                 inbox._publish_record(dirs[0], message_id + ".json", dict(joined, body="changed work"))
@@ -619,16 +632,22 @@ def _assert_resident_handoff(tmp_path, trust, manager, command, node, inbox, rel
     from time import monotonic, sleep
 
     from tests.test_authority_session import prepare
-    from tests.test_orchestrator_launcher import CONFIG, PROJECT as CONFIG_PROJECT
+    from tests.test_orchestrator_launcher import CONFIG
+    from tests.test_orchestrator_launcher import PROJECT as CONFIG_PROJECT
+    from zeta.authority import AdmissionFacts
     from zeta.core.session_tree_budget import SessionTreeBudget
-    from zeta.orchestrator_launcher.provision import provision_resident
     from zeta.orchestrator_launcher.adapter import live_birth
     from zeta.orchestrator_launcher.headless import start_resident
     from zeta.orchestrator_launcher.policy import Headless, parse_node_config
+    from zeta.orchestrator_launcher.provision import provision_resident
     from zeta.orchestrator_launcher.reservation import SpawnReservation
     from zeta.orchestrator_launcher.state import State, TransitionRefused
-    from zeta.authority import AdmissionFacts
-    from zeta.relay.authority import _CONTROL_ADAPTER, _payload, _RelayControlEffect, receive
+    from zeta.relay.authority import (
+        _CONTROL_ADAPTER,
+        _payload,
+        _RelayControlEffect,
+        receive,
+    )
     from zeta.resident.health import ResidentHealthNotFoundError, read_resident_health
 
     config = parse_node_config(CONFIG.replace(b'device_id = "dev"', b'device_id = "receiver"')
@@ -684,7 +703,10 @@ def _assert_resident_handoff(tmp_path, trust, manager, command, node, inbox, rel
                 source_project=node.project_id, budget=SessionTreeBudget(trust.home, node.session_id, "a" * 32),
             ), effect=effect)
             assert accepted.result == "permit", accepted.reason
-            from zeta.orchestrator_launcher.process_control import request_stop, stop_path
+            from zeta.orchestrator_launcher.process_control import (
+                request_stop,
+                stop_path,
+            )
 
             endpoint = stop_path(trust.home, reservation.operation_digest, proof.execution_epoch)
             assert request_stop(endpoint, proof, "sha256:" + "0" * 64) != "signalled"

@@ -102,11 +102,9 @@ def _execution_receipts(request, monkeypatch):
 
 def _install_execution_receipts(setattr_):
     from zeta import project_inbox
-    from zeta.resident import _execution
 
     # test-contract: exercise execution after an admitted effect without provisioning hundreds of signed claims.
     setattr_(project_inbox, "decorate", _simulate_accepted_relay_receipts)
-    setattr_(_execution, "decorate", _simulate_accepted_relay_receipts)
 
 
 class _MutableClock:

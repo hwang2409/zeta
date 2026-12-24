@@ -7,7 +7,11 @@ from contextlib import contextmanager
 from dataclasses import asdict, replace
 
 from ..authority import store, wire
-from ..core.session_execution import OwnerSurface, SessionExecutionLease, execution_owner_state
+from ..core.session_execution import (
+    OwnerSurface,
+    SessionExecutionLease,
+    execution_owner_state,
+)
 from ..core.session_files import session_directory
 from ..core.session_operation import OperationIdentity
 from ..project_inbox_provenance import inbox_payload
@@ -402,7 +406,7 @@ class SpawnReservation:
             life = _checked(row, self.operation_digest)
             wire.require(life.publication == Publication.COMMITTED, "effect_conflict")
             publication = row["initial_work"]
-            mid, project, session = publication["id"], row["project_id"], row["session_id"]
+            mid, project = publication["id"], row["project_id"]
             for key, other in active["records"].items():
                 if key != self.operation_digest:
                     _checked(other, key)
@@ -413,28 +417,47 @@ class SpawnReservation:
                              "effect_ambiguous")
             owner = ControlOwner(transaction)
             with owner.locked() as (_, controls):
-                control = self._control(transaction, owner, controls, row)
-                witness = control.get("published_committed")
-                wire.require(witness is not None and validate_committed(control) == publication["witness_digest"],
-                             "effect_conflict")
-                wire.require((witness["spawn_operation_digest"], witness["spawn_request_digest"],
-                              witness["initial_work_id"], witness["target_project_id"], witness["target_session_id"],
-                              witness["inbox_payload_digest"]) == (self.operation_digest, row["request_digest"],
-                                                                  mid, project, session, publication["payload_digest"]),
-                             "effect_conflict")
-                with inbox._lock(project, exclusive=exclusive) as project_fd:
-                    with inbox._directory_handles(project_fd, create=False) as dirs:
-                        found = find_unique(inbox, dirs, mid)
-                        wire.require(found is not None, "effect_missing")
-                        stage, record = found
-                        wire.require((record["id"], record["to_project"], record["to_session"],
-                                      wire.sha(inbox_payload(record))) == (mid, project, session,
-                                                                        publication["payload_digest"]),
-                                     "effect_digest_mismatch")
-                        yield dirs, stage, record
+                state = transaction.read()
+                owner.require_exact_rows(state, controls)
+                with (
+                    inbox._lock(project, exclusive=exclusive) as project_fd,
+                    inbox._directory_handles(project_fd, create=False) as dirs,
+                ):
+                    stage, record, _ = self.join_publication(state, owner, controls, row, inbox, dirs)
+                    yield dirs, stage, record
+
+    def join_publication(self, state, owner, controls, row, inbox, dirs):
+        """Prove the publication in one authority/launcher/custody/inbox snapshot."""
+        publication = row["initial_work"]
+        mid, project, session = publication["id"], row["project_id"], row["session_id"]
+        control = self._spawn_control(owner, controls, row)
+        witness = control.get("published_committed")
+        wire.require(witness is not None and validate_committed(control) == publication["witness_digest"],
+                     "effect_conflict")
+        wire.require((witness["spawn_operation_digest"], witness["spawn_request_digest"],
+                      witness["initial_work_id"], witness["target_project_id"], witness["target_session_id"],
+                      witness["inbox_payload_digest"]) == (self.operation_digest, row["request_digest"],
+                                                          mid, project, session, publication["payload_digest"]),
+                     "effect_conflict")
+        found = find_unique(inbox, dirs, mid)
+        wire.require(found is not None, "effect_missing")
+        stage, record = found
+        wire.require((record["id"], record["to_project"], record["to_session"],
+                      wire.sha(inbox_payload(record))) == (mid, project, session, publication["payload_digest"]),
+                     "effect_digest_mismatch")
+        rid = row["join"]["receipt_id"]
+        receipt, = [item for item in state["receipts"] if item["receipt_id"] == rid]
+        replay, = [item for item in state["replay"] if item["receipt_id"] == rid]
+        return stage, record, store.InboxReceipt(
+            rid, replay["issuer_key_id"], receipt["principal"], receipt["authority"],
+            replay["policy_revision"], replay["payload_digest"], replay["effect_digest"],
+        )
 
     def _control(self, transaction, owner, controls, row):
         owner.require_exact_rows(transaction.read(), controls)
+        return self._spawn_control(owner, controls, row)
+
+    def _spawn_control(self, owner, controls, row):
         control = controls.get(row["join"]["receipt_id"])
         wire.require(control is not None and control["join"] == row["join"] and control["action"] == "spawn"
                      and control["target"] == {"device_id": self.device, "project_id": row["project_id"],

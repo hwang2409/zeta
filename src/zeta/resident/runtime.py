@@ -1155,7 +1155,6 @@ class ResidentSession:
                     raise asyncio.CancelledError
                 if not self._shutdown_latched:
                     self._admission_closed = False
-                    self._execution.wake()
                 return False
             self.request_shutdown("launcher_stop")
             if cancellation.cancelled:
