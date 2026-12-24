@@ -852,4 +852,4 @@ def _assert_resident_handoff(trust, manager, command, node, inbox, relay_row, si
     with pytest.raises(TransitionRefused, match="spawn_retired"):
         reservation.reserve(trust.home, config, command.request, custody.ReceiptJoin(**entry["join"]),
                             slug="receiver", node_session=node.session_id)
-    assert inbox.state_rows(node.project_id, message_id=initial["id"])["authority"] == "trusted_assignment"
+    assert inbox.state_rows(node.project_id, message_id=initial["id"])["message"]["trusted_assignment"]
