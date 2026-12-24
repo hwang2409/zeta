@@ -93,6 +93,9 @@ EXIT_STORAGE_EPOCH = 69
 EXIT_STORAGE_OR_RUNTIME_ERROR = 70
 EXIT_SIGINT = 130
 
+# Validation runs off the event loop, so a loaded machine gets more time than the interactive 2 s budget.
+RESIDENT_GIT_DISCOVERY_TIMEOUT = 30.0
+
 _SESSION_ID_RE = re.compile(r"[0-9a-f]{32}\Z")
 _ACTIVE_TURN_ABORT_WAIT_SECONDS = 5.0
 
@@ -352,7 +355,15 @@ def _validate_resident_target(
                 f"session {session_id} cwd does not match its store",
                 exit_code=EXIT_SESSION_INVALID,
             )
-        discovery = discover_project(session_cwd, user_home=login_home())
+        discovery = discover_project(
+            session_cwd, user_home=login_home(), timeout=RESIDENT_GIT_DISCOVERY_TIMEOUT
+        )
+        if discovery.timed_out:
+            raise ResidentStartupError(
+                f"git project discovery timed out after {RESIDENT_GIT_DISCOVERY_TIMEOUT:g} s "
+                f"for session working directory: {metadata.cwd}",
+                exit_code=EXIT_STORAGE_OR_RUNTIME_ERROR,
+            )
         if discovery.git_unavailable:
             raise ResidentStartupError(
                 f"cannot verify repository geometry for session working directory: {metadata.cwd}",

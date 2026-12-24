@@ -26,6 +26,7 @@ from zeta.accounts import (
     AccountId,
 )
 from zeta.cli.main import build_parser, main
+from zeta.core import project_context
 from zeta.core.session import SessionManager
 from zeta.core.session_execution import execution_owner_state
 from zeta.core.session_tree_budget import (
@@ -561,6 +562,48 @@ async def test_validation_exit_codes_session_project_relay_policy_epoch(tmp_path
     assert f"zeta storage-format advance --expected-epoch {_PRE_RESIDENT_EPOCH} --target-epoch {WRITER_EPOCH}" in str(exc.value)
     # Home manifest was not mutated.
     assert json.loads((home6 / "storage-format.json").read_text(encoding="utf-8"))["writer_epoch"] == _PRE_RESIDENT_EPOCH
+
+
+class _SlowGitClock:
+    """Discovery clock where each read is `step` seconds after the last, like a Git call that slow."""
+
+    def __init__(self, step: float) -> None:
+        self._now = 1_000.0
+        self._step = step
+        self._lock = threading.Lock()
+
+    def __call__(self) -> float:
+        with self._lock:
+            self._now += self._step
+            return self._now
+
+
+@pytest.mark.asyncio
+async def test_slow_git_discovery_does_not_refuse_resident_start_as_bad_geometry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Git slower than the interactive 2 s budget, but within the resident budget, still starts.
+    home, _, session_id, project_id, _ = await _create_resident_fixture_async(tmp_path / "slow")
+    # test-contract: seam the discovery clock stands in for a slow git without real sleeps
+    monkeypatch.setattr(project_context, "_monotonic", _SlowGitClock(3.0))
+    try:
+        resident = await ResidentSession.open(home, session_id, project_id)
+    except ResidentStartupError as exc:
+        pytest.fail(f"slow git discovery refused the resident start: exit={exc.exit_code} {exc}")
+    try:
+        assert resident.session_id == session_id
+    finally:
+        await resident.close("test_done")
+
+    # Past the resident budget the start fails with a timeout, never a geometry refusal.
+    home2, _, session_id2, project_id2, _ = await _create_resident_fixture_async(tmp_path / "stuck")
+    # test-contract: seam the discovery clock stands in for a slow git without real sleeps
+    monkeypatch.setattr(project_context, "_monotonic", _SlowGitClock(31.0))
+    with pytest.raises(ResidentStartupError) as exc_info:
+        await ResidentSession.open(home2, session_id2, project_id2)
+    assert "git project discovery timed out after 30 s" in str(exc_info.value)
+    assert "repository geometry" not in str(exc_info.value)
+    assert exc_info.value.exit_code == EXIT_STORAGE_OR_RUNTIME_ERROR
 
 
 @pytest.mark.platform
