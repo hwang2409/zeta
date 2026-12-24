@@ -224,9 +224,11 @@ class _DropClientSteeringCommand(_StoreMutationCommand):
 @dataclass(frozen=True, slots=True, kw_only=True)
 class _AppendWakeStartCommand(_StoreMutationCommand):
     data: dict[str, Any]
+    turn_id: str | None
 
     def apply(self, store: Any) -> Any:
-        return store._append_row("warning", self.data)
+        with store._append_lock():
+            return store._append_row_unlocked("warning", self.data, entry_id=self.turn_id)
 
 
 def _occurrence_fence(store):

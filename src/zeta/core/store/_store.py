@@ -807,6 +807,7 @@ class ConversationStore(
         *,
         deadline: float | None = None,
         copy_data: bool = True,
+        entry_id: str | None = None,
     ) -> ConversationEntry:
         self._assert_owner_thread()
         validated_notice = isinstance(data, _ValidatedAgentNotification)
@@ -818,7 +819,8 @@ class ConversationStore(
         prior_ids = self._entry_ids
         if parent_id is not None and parent_id not in prior_ids:
             raise ConversationIntegrityError(f"missing prior parent {parent_id}")
-        entry_id = uuid.uuid4().hex
+        if entry_id is None:
+            entry_id = uuid.uuid4().hex
         if entry_id in prior_ids:
             raise ConversationIntegrityError(f"duplicate conversation id: {entry_id}")
         entry = ConversationEntry(

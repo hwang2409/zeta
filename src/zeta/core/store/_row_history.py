@@ -314,11 +314,14 @@ def wake_turn_start_data(entry: ConversationEntry) -> dict[str, Any] | None:
 
 class TurnHistoryMixin:
     async def append_wake_start_async(
-        self: ConversationStore, cause: list[dict[str, Any]],
+        self: ConversationStore, cause: list[dict[str, Any]], *, turn_id: str | None,
     ) -> ConversationEntry:
-        # A warning row is transcript-only; it does not add a model message.
+        # The transcript-only row owns the identity used by live and replay.
+        if turn_id is not None and _TURN_ID(turn_id) is None:
+            raise ValueError("invalid wake start turn id")
         return await self._commit_storage_command(_AppendWakeStartCommand(
             data={"kind": WAKE_START, "message": "turn started by a wake", "cause": cause},
+            turn_id=turn_id,
         ))
 
     def last_turn_end(self: ConversationStore) -> ConversationEntry | None:
