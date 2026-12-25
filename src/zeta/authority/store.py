@@ -298,7 +298,8 @@ class Transaction:
                 witnessed = presence == {True}
             join_errors = set() if witnessed and not migrating else None
             validate(state, witnessed=witnessed, relay_join_errors=join_errors, status_facts=self.epoch >= STATUS_FACTS_EPOCH, rooted=rooted,
-                     control=feature_enabled(self.epoch, StorageFeature.MESH_CONTROL_DISPATCH))
+                     control=feature_enabled(self.epoch, StorageFeature.MESH_CONTROL_DISPATCH),
+                     issuer=feature_enabled(self.epoch, StorageFeature.MESH_DEVICE_ISSUER))
             if migrating and self.epoch < RELAY_EFFECT_EPOCH:
                 w.require(all(relay_id(row) is None for row in state["replay"]))
             if feature_enabled(self.epoch, StorageFeature.MESH_STATUS_RECEIVERS):
@@ -323,7 +324,8 @@ class Transaction:
     def _publish(self, state, *, witnessed):
         validate(state, witnessed=witnessed, status_facts=self.epoch >= STATUS_FACTS_EPOCH,
                  rooted=self.epoch >= ROOT_AUTHORIZATION_EPOCH,
-                 control=feature_enabled(self.epoch, StorageFeature.MESH_CONTROL_DISPATCH))
+                 control=feature_enabled(self.epoch, StorageFeature.MESH_CONTROL_DISPATCH),
+                 issuer=feature_enabled(self.epoch, StorageFeature.MESH_DEVICE_ISSUER))
         raw = w.canonical(state)
         w.require(len(raw) <= _MAX_BYTES, "authority_capacity")
         with self._mesh(True) as dfd:
@@ -448,7 +450,8 @@ def validate_revocation_targets(state: dict, rows: dict) -> None:
               "invalid_revocation_target")
 
 
-def validate(state: dict, *, witnessed: bool, relay_join_errors=None, status_facts=False, rooted=False, control=False) -> None:
+def validate(state: dict, *, witnessed: bool, relay_join_errors=None, status_facts=False, rooted=False, control=False,
+             issuer=False) -> None:
     w.exact(dict(state), "version state_revision updated_at roots certificates policy_head active_policy replay receipts"
             + (" root_authorizations" if rooted else ""))
     w.require(w.integer(state["version"]) == (2 if rooted else 1))
@@ -541,7 +544,11 @@ def validate(state: dict, *, witnessed: bool, relay_join_errors=None, status_fac
                 w.require(cert["status_at"] == cert["recorded_at"])
             else:
                 w.require(status == "expired" and cert["status_at"] == tbs["not_after"])
-    validate_revocation_targets(state, revoked)
+    if issuer:
+        w.require(all(not (kind == "subject_key" and key in root_ids) for kind, key in revoked),
+                  "invalid_revocation_target")
+    else:
+        validate_revocation_targets(state, revoked)
     _validate_replay(state, witnessed=witnessed, relay_join_errors=relay_join_errors, status_facts=status_facts, control=control)
 
 

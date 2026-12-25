@@ -12,6 +12,7 @@ from ..authority import (
     AuthorityRefusal,
     AutonomySource,
     TrustedRootPins,
+    setup_root,
 )
 from ..authority.autonomy_source import SOURCE_PATH
 from ..authority.controller_policy import PolicyUnavailable, offline_command
@@ -41,6 +42,8 @@ def add_mesh_parser(commands):
     receivers = actions.add_parser("status-receivers")
     rebuild = receivers.add_subparsers(dest="receiver_action", required=True).add_parser("rebuild")
     rebuild.add_argument("--expected", choices=("missing", "corrupt"), required=True)
+    setup = actions.add_parser("setup-root", help="enroll a Secure Enclave root and bootstrap offline")
+    setup.add_argument("--recovery-public-key", required=True, type=Path)
     bootstrap = actions.add_parser("bootstrap", help="pin a new verifier to externally verified roots")
     bootstrap.add_argument("--bundle", required=True, type=Path)
     bootstrap.add_argument("--operator-key-id", required=True, help="out-of-band operator key id")
@@ -51,7 +54,6 @@ def add_mesh_parser(commands):
     certificate = actions.add_parser("certificate")
     install = certificate.add_subparsers(dest="certificate_action", required=True).add_parser("install")
     install.add_argument("file", type=Path)
-    install.add_argument("--expected-state-revision", required=True, type=int)
 
 
 def _public_file(path: Path, limit: int) -> bytes:
@@ -79,6 +81,8 @@ def run_mesh(args, home: Path) -> int:
 
             with offline_home(home) as (epoch, _):
                 result = {"state": MeshStatusReceiver(home, epoch).rebuild(args.expected)}
+        elif args.mesh_action == "setup-root":
+            result = asdict(setup_root(policy, args.recovery_public_key))
         elif args.mesh_action == "bootstrap":
             pins = TrustedRootPins(args.operator_key_id, args.recovery_key_id)
             with policy._offline_setup(pins) as auth:
@@ -87,9 +91,7 @@ def run_mesh(args, home: Path) -> int:
             with policy._offline_setup() as auth:
                 result = asdict(policy.recover_offline(_public_file(args.file, 32 << 10), auth))
         else:
-            with policy._offline_setup() as auth:
-                result = {"certificate_id": policy.install_certificate(_public_file(args.file, 64 << 10),
-                                                                        args.expected_state_revision, auth)}
+            result = {"certificate_id": policy.install_certificate(_public_file(args.file, 64 << 10))}
     except AuthorityRefusal as exc:
         source_detail = f": {SOURCE_PATH} must be a single-link, owner-only regular file (mode 0600)" if (
             exc.code == "autonomy_source_unavailable"

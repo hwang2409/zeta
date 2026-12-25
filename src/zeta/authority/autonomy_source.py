@@ -17,6 +17,7 @@ from .._unix_permissions import (
     open_file,
     private_dir,
 )
+from ..storage_format import StorageFeature, feature_enabled, verify
 from . import root_authorization as r
 from . import wire as w
 from .policy import AuthorityPolicy, AuthorityProjection
@@ -62,13 +63,13 @@ def _read_source(home: Path) -> bytes:
     return data
 
 
-def _source_tbs(data: bytes, now: datetime) -> dict:
+def _source_tbs(data: bytes, now: datetime, *, minimum_revision: int = 2) -> dict:
     try:
         source = tomllib.loads(data.decode("utf-8"))
         # Validate the editable input, not the stored signed policy shape.
         source.setdefault("expires_at", None)
         w.exact(source, _SOURCE_FIELDS)
-        w.integer(source["revision"], 2)
+        w.integer(source["revision"], minimum_revision)
         for key in ("grants", "require_tap", "revocations"):
             w.require(type(source[key]) is list)
             for row in source[key]:
@@ -88,7 +89,7 @@ def _source_tbs(data: bytes, now: datetime) -> dict:
 
     source["issued_at"] = w.ts(now)
     # Validate before preparation can reconcile claims. Only the real head digest is signed.
-    source["previous_policy_digest"] = w.sha(b"")
+    source["previous_policy_digest"] = None if source["revision"] == 1 else w.sha(b"")
     r.validate_tbs("policy", source)
     return source
 
@@ -121,5 +122,17 @@ class AutonomySource:
         r.validate_tbs("policy", tbs)
         proof = self._adapter_factory().sign(preparation.operator_root, r.expectation("policy", tbs))
         rooted = r.rooted_object("policy", w.decode(w.canonical({"tbs": tbs, "root_proof": proof})))
+        cache_issuer = feature_enabled(verify(self._policy.home).writer_epoch, StorageFeature.MESH_DEVICE_ISSUER)
+        if cache_issuer:
+            from .issuance import (
+                MAX_POLICY_BYTES,
+                cache_policy_candidate,
+                prune_policies_to_head,
+            )
+
+            if len(w.canonical(rooted)) <= MAX_POLICY_BYTES:
+                cache_policy_candidate(self._policy.home, rooted, keep_digest=preparation.policy_digest, now=now)
         projection = self._policy.activate_policy(rooted, preparation.expected_state_revision)
+        if cache_issuer:
+            prune_policies_to_head(self._policy.home, head_digest=w.object_digest("policy", tbs), now=now)
         return PolicyActivationResult(policy=rooted, projection=projection)

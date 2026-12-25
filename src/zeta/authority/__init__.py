@@ -1,6 +1,7 @@
 """Mesh authority policy and explicit local policy activation."""
 
 from .autonomy_source import AutonomySource, PolicyActivationResult
+from .issuance import DeviceCertificateIssuance, issue_device_certificate, setup_root
 from .policy import (
            Admission,
            AdmissionFacts,
@@ -8,6 +9,7 @@ from .policy import (
            AuthorityProjection,
            AuthorityRequest,
            AuthorityTarget,
+           JoinPins,
            PolicyActivationPreparation,
            TrustedRootPins,
 )
@@ -23,7 +25,11 @@ __all__ = [
            "AuthorityRequest",
            "AuthorityTarget",
            "AutonomySource",
+           "DeviceCertificateIssuance",
+           "JoinPins",
            "PolicyActivationPreparation",
            "PolicyActivationResult",
            "TrustedRootPins",
+           "issue_device_certificate",
+           "setup_root",
 ]

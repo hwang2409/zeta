@@ -16,6 +16,8 @@ from ..storage_format import (
     RELAY_EFFECT_EPOCH,
     ROOT_AUTHORIZATION_EPOCH,
     STATUS_FACTS_EPOCH,
+    StorageFeature,
+    feature_enabled,
     offline_home,
     verify,
 )
@@ -42,6 +44,28 @@ class AuthorityTarget:
 class TrustedRootPins:
     operator_key_id: str
     recovery_key_id: str
+
+
+@dataclass(frozen=True, slots=True)
+class JoinPins:
+    operator_key_id: str
+    recovery_key_id: str
+    policy_id: str
+    policy_revision: int
+    policy_digest: str
+
+
+@dataclass(frozen=True, slots=True)
+class DeviceIssuanceSnapshot:
+    operator_root: dict
+    operator_key_id: str
+    operator_bounds: tuple[datetime, datetime | None]
+    root_key_ids: frozenset[str]
+    revocations: dict[tuple[str, str], str]
+    certificates: tuple[dict, ...]
+    policy_head_digest: str
+    policy_revision: int
+    epoch: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -464,36 +488,131 @@ class AuthorityPolicy:
         store.commit(state, stamp)
         return self._project(state, now)
 
-    def install_certificate(self, certificate, expected_state_revision: int, auth: OfflineSetupAuthorization) -> str:
-        store = self._offline_store(auth)
-        rooted = store.epoch >= ROOT_AUTHORIZATION_EPOCH
-        signed = r.rooted_object("certificate", certificate) if rooted else w.signed("certificate", certificate)
-        tbs = signed["tbs"]
-        cid = w.object_digest("certificate", tbs)
-        state = self._existing(store)
-        now = self._now()
-        self._reconcile_expired(store, state, now, offline=True)
-        self._cas(state, expected_state_revision)
-        self._active(state)
-        operator = s.active_root(state, "operator_root")
-        w.require(tbs["issuer_root_key_id"] == operator["key_id"], "untrusted_issuer")
-        w.require(all(row["key_id"] != tbs["subject_key_id"] for row in state["roots"]), "role_key_conflict")
-        bounds = s.root_bounds(tbs)
-        w.valid_at(bounds, now)
-        w.within(bounds, self._remote_root(operator, now))
-        w.duration(bounds, self._windows.front_door_certificate if tbs["kind"] == "front_door" else self._windows.peer_certificate)
-        if rooted:
-            signed = {"tbs": tbs, "proof_receipt": self.verify_root_proof(operator, "certificate", tbs,
-                                                                       signed["root_proof"], now)}
-        else:
-            w.verify("certificate", signed, operator["public_key"])
-        stamp = w.ts(now)
-        cert = {"certificate_id": cid, **signed, "status": "active", "recorded_at": stamp, "status_at": stamp}
-        w.require(not s.matched_revocations(cert, s.revocation_map(state["policy_head"]["revocations"])), "certificate_revoked")
-        if not any(row["certificate_id"] == cid for row in state["certificates"]):
-            state["certificates"].append(cert)
+    def install_certificate(self, certificate) -> str:
+        with self._transaction() as store:
+            rooted = store.epoch >= ROOT_AUTHORIZATION_EPOCH
+            signed = r.rooted_object("certificate", certificate) if rooted else w.signed("certificate", certificate)
+            tbs = signed["tbs"]
+            cid = w.object_digest("certificate", tbs)
+            state = self._existing(store)
+            now = self._now()
+            self._reconcile_expired(store, state, now)
+            self._active(state)
+            operator = s.active_root(state, "operator_root")
+            w.require(tbs["issuer_root_key_id"] == operator["key_id"], "untrusted_issuer")
+            w.require(all(row["key_id"] != tbs["subject_key_id"] for row in state["roots"]), "role_key_conflict")
+            bounds = s.root_bounds(tbs)
+            w.valid_at(bounds, now)
+            w.within(bounds, self._remote_root(operator, now))
+            w.duration(bounds, self._windows.front_door_certificate if tbs["kind"] == "front_door" else self._windows.peer_certificate)
+            if rooted:
+                signed = {"tbs": tbs, "proof_receipt": self.verify_root_proof(operator, "certificate", tbs,
+                                                                           signed["root_proof"], now)}
+            else:
+                w.verify("certificate", signed, operator["public_key"])
+            stamp = w.ts(now)
+            cert = {"certificate_id": cid, **signed, "status": "active", "recorded_at": stamp, "status_at": stamp}
+            w.require(not s.matched_revocations(cert, s.revocation_map(state["policy_head"]["revocations"])), "certificate_revoked")
+            if not any(row["certificate_id"] == cid for row in state["certificates"]):
+                state["certificates"].append(cert)
+                store.commit(state, stamp)
+            return cid
+
+    def install_joined(self, roots, policy, pins: JoinPins) -> AuthorityProjection:
+        w.digest(pins.operator_key_id)
+        w.digest(pins.recovery_key_id)
+        w.require(pins.operator_key_id != pins.recovery_key_id, "pin_mismatch")
+        w.oid(pins.policy_id)
+        w.integer(pins.policy_revision, 1)
+        w.digest(pins.policy_digest)
+        with self._transaction() as store:
+            w.require(feature_enabled(store.epoch, StorageFeature.MESH_DEVICE_ISSUER), "feature_disabled")
+            now = self._now()
+            stamp = w.ts(now)
+            parsed_roots = w.exact(w.decode(roots), "operator_root recovery_root")
+            operator = r.root_row(r.descriptor(parsed_roots["operator_root"]), stamp)
+            recovery = parsed_roots["recovery_root"]
+            w.root(recovery, "recovery_root")
+            signed = r.rooted_object("policy", policy)
+            w.require((operator["key_id"], recovery["key_id"]) == (pins.operator_key_id, pins.recovery_key_id),
+                      "pin_mismatch")
+            self._remote_root(recovery, now)
+            digest, saved = self._validate_policy(signed, operator, now)
+            tbs = signed["tbs"]
+            w.require((tbs["policy_id"], tbs["revision"], digest) ==
+                      (pins.policy_id, pins.policy_revision, pins.policy_digest), "pin_mismatch")
+            previous = store.read()
+            if previous is not None:
+                self._reconcile_expired(store, previous, now)
+                current_operator = s.active_root(previous, "operator_root")
+                current_recovery = s.active_root(previous, "recovery_root")
+                recovery_public = {k: current_recovery[k] for k in ("role", "key_id", "public_key", "not_before", "not_after")}
+                w.require(current_operator.get("descriptor") == operator["descriptor"]
+                          and recovery_public == recovery, "already_initialized")
+                return self._adopt_policy_in_tx(store, previous, signed, now)
+            state = {
+                "version": 2, "state_revision": 0, "certificates": [], "replay": [], "receipts": [],
+                "roots": [operator, {**recovery, "status": "active", "installed_at": stamp, "retired_at": None}],
+                "root_authorizations": [],
+            }
+            self._set_policy(state, saved, digest, stamp)
             store.commit(state, stamp)
-        return cid
+            return self._project(state, now)
+
+    def _adopt_policy_in_tx(self, store: s.Transaction, state: dict, signed: dict, now: datetime) -> AuthorityProjection:
+        tbs = signed["tbs"]
+        operator = s.active_root(state, "operator_root")
+        digest, saved = self._validate_policy(signed, operator, now)
+        active = self._active(state)
+        head = state["policy_head"]
+        if digest == head["policy_digest"]:
+            return self._project(state, now)
+        w.require(tbs["policy_id"] == active["policy_id"] and tbs["revision"] > head["revision"],
+                  "policy_chain_conflict")
+        prev, current = s.revocation_map(head["revocations"]), s.revocation_map(tbs["revocations"])
+        w.require(prev.items() <= current.items(), "revocation_not_monotonic")
+        self._live_claims(state)
+        for row in state["certificates"]:
+            if row["status"] != "retired" and (matches := s.matched_revocations(row, current)):
+                when = min(matches)
+                w.require(row["status"] != "revoked" or row["status_at"] == when, "invalid_revocation_time")
+                row.update(status="revoked", status_at=when)
+        stamp = w.ts(now)
+        self._set_policy(state, saved, digest, stamp)
+        store.commit(state, stamp)
+        return self._project(state, now)
+
+    def adopt_policy(self, policy) -> AuthorityProjection:
+        with self._transaction() as store:
+            w.require(feature_enabled(store.epoch, StorageFeature.MESH_DEVICE_ISSUER), "feature_disabled")
+            signed = r.rooted_object("policy", policy)
+            state, now = self._existing(store), self._now()
+            self._reconcile_expired(store, state, now)
+            return self._adopt_policy_in_tx(store, state, signed, now)
+
+    def prepare_device_issuance(self) -> DeviceIssuanceSnapshot:
+        """Snapshot authority facts for device certificate issuance without holding the lock across signing."""
+        with self._transaction() as store:
+            w.require(feature_enabled(store.epoch, StorageFeature.MESH_DEVICE_ISSUER), "feature_disabled")
+            state, now = self._existing(store), self._now()
+            self._reconcile_expired(store, state, now)
+            self._active(state)
+            operator = s.active_root(state, "operator_root")
+            bounds = self._remote_root(operator, now)
+            w.require("descriptor" in operator, "root_authorization_required")
+            w.require(operator["descriptor"]["kind"] == "secure_enclave", "unsupported_root_kind")
+            head = state["policy_head"]
+            return DeviceIssuanceSnapshot(
+                operator_root=r.descriptor(w.decode(w.canonical(operator["descriptor"]))),
+                operator_key_id=operator["key_id"],
+                operator_bounds=bounds,
+                root_key_ids=frozenset(row["key_id"] for row in state["roots"]),
+                revocations=s.revocation_map(head["revocations"]),
+                certificates=tuple(w.decode(w.canonical(row)) for row in state["certificates"]),
+                policy_head_digest=head["policy_digest"],
+                policy_revision=head["revision"],
+                epoch=store.epoch,
+            )
 
     @staticmethod
     def _existing(store: s.Transaction) -> dict:
