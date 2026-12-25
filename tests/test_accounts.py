@@ -280,10 +280,17 @@ def test_waiter_outlives_refresh_bound_and_reuses_refreshed_tokens(
     )
     holder.start()
     try:
-        assert refresh_started.wait(timeout=20), "holder did not enter token refresh"
+        wait_ready(
+            refresh_started,
+            what="holder did not enter token refresh",
+            timeout=hang_guard(20),
+            process=holder,
+        )
         waiter.start()
-        # Spawn startup gets the holder's budget; only the post-startup behavior is bounded short.
-        assert waiter_started.wait(timeout=20), "waiter did not start"
+        # Spawn startup gets a hang guard; only the post-startup behavior is bounded short.
+        wait_ready(
+            waiter_started, what="waiter did not start", timeout=hang_guard(20), process=waiter
+        )
         crossed = old_bound_crossed.wait(timeout=5)
         release.set()
         holder.join(timeout=10)
@@ -666,10 +673,17 @@ def test_turn_behind_production_refresh_holder_shows_lock_notice(
     )
     holder.start()
     try:
-        assert started.wait(timeout=20), "holder did not enter token refresh"
+        wait_ready(
+            started,
+            what="holder did not enter token refresh",
+            timeout=hang_guard(20),
+            process=holder,
+        )
         before = (lock_path.stat(), lock_path.read_bytes())
         turn.start()
-        first = turn_result.get(timeout=60)
+        first = wait_ready(
+            turn_result, what="turn sent no first result", timeout=hang_guard(60), process=turn
+        )
         assert first[0] == "retry", "the turn waited out the holder with no lock notice"
         assert first[1]["kind"] == "account_lock_wait"
         turn_wait = oauth_module.ACCOUNT_LOCK_TURN_WAIT_SECONDS
@@ -694,11 +708,14 @@ def test_turn_behind_production_refresh_holder_shows_lock_notice(
             os.close(probe)
         checked.set()
         retries = [first]
-        while (message := turn_result.get(timeout=60))[0] == "retry":
+        while (
+            message := wait_ready(
+                turn_result, what="turn sent no result", timeout=hang_guard(60), process=turn
+            )
+        )[0] == "retry":
             retries.append(message)
         _, event_types, error_codes, card_at, bearers = message
-        turn.join(timeout=20)
-        assert turn.exitcode == 0
+        assert join_spawned(turn, what="lock-notice turn", timeout=hang_guard(20)) == 0
         if holder_finishes:
             assert error_codes == []
             assert event_types[-4:] == ["message_update", "message_end", "turn_end", "agent_end"]
@@ -712,8 +729,7 @@ def test_turn_behind_production_refresh_holder_shows_lock_notice(
             assert len(retries) < MAX_ACCOUNT_LOCK_ATTEMPTS
             assert holder.is_alive() and not done.is_set()
             release.set()
-        holder.join(timeout=20)
-        assert holder.exitcode == 0
+        assert join_spawned(holder, what="refresh holder", timeout=hang_guard(20)) == 0
         assert holder_result.get(timeout=hang_guard(10)) == ("ok", holder_refreshed_token())
         stored = json.loads(
             named_account_credentials(tmp_path, "codex", "work").path.read_text()
