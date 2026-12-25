@@ -30,8 +30,8 @@ WRITE_COMMAND = "uv run python -m zeta.server.protocol_schema --write"
 # one line per feature for the feature table; requirements and implications come from FeatureDescriptor
 FEATURE_EFFECTS: dict[FeatureDescriptor, str] = {
     FeatureDescriptor.MESH_STATUS_V1: "Publish closed signed status and read verified mesh snapshots.",
-    FeatureDescriptor.SERVE_CONTROLLER_AUTH_V1: "Authenticate a named controller by direct challenge-response on an enrolled epoch-30 home.",
-    FeatureDescriptor.MESH_AUTHORITY_V1: "Inspect public authority, attest active deliveries, activate signed policy, and recover with signed CAS.",
+    FeatureDescriptor.SERVE_CONTROLLER_AUTH_V1: "Authenticate a named controller by direct challenge-response on an enrolled epoch-24 home.",
+    FeatureDescriptor.MESH_AUTHORITY_V1: "Inspect public authority, attest active deliveries, and activate signed policy.",
     FeatureDescriptor.IDEMPOTENT_NEW_SESSION_V1: (
         'protocol 1.1 or later: recover the exact session created by `new_session(operation_id)` on an enabled home'
     ),

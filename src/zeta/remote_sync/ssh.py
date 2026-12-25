@@ -95,8 +95,7 @@ from datetime import datetime, timezone
 _PROJECT_LOCKS_FEATURE_EPOCH = {FEATURE_EPOCHS[StorageFeature.PROJECT_LOCKS]}
 _SESSION_INCARNATION_EPOCH = {FEATURE_EPOCHS[StorageFeature.SESSION_INCARNATION]}
 _WRITER_EPOCH = WRITER_EPOCH = {writer_epoch()}
-_MESH_STATUS_EPOCH = {storage_format._MESH_STATUS_EPOCH}
-_ROOT_AUTHORIZATION_EPOCH = {storage_format.ROOT_AUTHORIZATION_EPOCH}
+_MESH_AUTHORITY_EPOCH = {FEATURE_EPOCHS[StorageFeature.MESH_AUTHORITY]}
 FENCE = {bootstrap.FENCE!r}
 RECEIVERS = {bootstrap.RECEIVERS!r}
 EMPTY_HEAD = {bootstrap.EMPTY_HEAD!r}
@@ -115,7 +114,7 @@ def _epoch_fail(reason): print(f"zeta-remote: {{reason}}", file=sys.stderr); sys
 {_REMOTE_OPEN_CREATED}
 
 def _require_remote_root_writer(home_fd):
-    # The standalone writer cannot validate provisioned v2 authority without
+    # The standalone writer cannot validate provisioned authority without
     # zeta. It can continue to write homes that have never configured authority.
     try:
         try:
@@ -123,17 +122,14 @@ def _require_remote_root_writer(home_fd):
         except FileNotFoundError:
             return
         try:
-            for name in ("authority-upgrade.v1.json", "authority.json"):
-                try:
-                    os.stat(name, dir_fd=mesh, follow_symlinks=False)
-                except FileNotFoundError:
-                    continue
-                _epoch_fail("root_migration_incomplete" if name != "authority.json"
-                            else "epoch-30 authority requires a zeta writer on the remote host")
+            os.stat("authority.json", dir_fd=mesh, follow_symlinks=False)
+        except FileNotFoundError:
+            return
         finally:
             os.close(mesh)
     except OSError:
-        _epoch_fail("root_migration_incomplete")
+        _epoch_fail("remote mesh authority is unreadable")
+    _epoch_fail("mesh authority requires a zeta writer on the remote host")
 
 def _writer_epoch(home):
     # storage_format.open_writer's lease: bootstrap only an empty home, then
@@ -154,7 +150,7 @@ def _writer_epoch(home):
         if type(manifest) is not dict or set(manifest) != {{"writer_epoch"}}: _epoch_fail("remote stored-format manifest is invalid")
         epoch = manifest.get("writer_epoch")
         if type(epoch) is not int or epoch < 1 or epoch > _WRITER_EPOCH: _epoch_fail(f"remote stored-format epoch {{epoch!r}} is unsupported (this zeta writes epoch {{_WRITER_EPOCH}})")
-        if epoch >= _ROOT_AUTHORIZATION_EPOCH:
+        if epoch >= _MESH_AUTHORITY_EPOCH:
             _require_remote_root_writer(home_fd)
     except (OSError, ValueError):
         os.close(lock_fd); _epoch_fail("remote stored-format manifest is unreadable")

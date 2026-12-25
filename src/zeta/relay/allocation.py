@@ -1,4 +1,4 @@
-"""Serialize durable relay-address ownership in an epoch-32 home."""
+"""Serialize durable relay-address ownership in an epoch-24 home."""
 
 from __future__ import annotations
 

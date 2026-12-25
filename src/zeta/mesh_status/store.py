@@ -12,8 +12,8 @@ from .._unix_permissions import Absent, private_dir
 from ..authority import store as authority
 from ..authority import wire as w
 from ..core.session_files import atomic_publish_file
-from ..storage_format import STATUS_FACTS_EPOCH, StorageFeature, feature_enabled
-from .bootstrap import FENCE, RECEIVERS, empty_receivers
+from ..storage_format import StorageFeature, feature_enabled
+from .bootstrap import EMPTY_HEAD, FENCE, RECEIVERS, empty_receivers
 
 __all__ = ["FENCE", "RECEIVERS", "empty_receivers"]
 
@@ -132,11 +132,17 @@ def write(dfd: int, name: str, row: dict, limit: int):
     atomic_publish_file(dfd, name, raw)
 
 
-def initialize(home_fd: int, previous_epoch: int):
+def initialize(home_fd: int):
     """Only under the exclusive storage format lock, before epoch publication."""
-    tx = authority.Transaction(home_fd, previous_epoch)
-    current = authority.security_head(tx.read())
+    tx = authority.Transaction(home_fd, 0)
     with tx._mesh(True) as mesh:
+        # A home below the mesh epoch never held authority.
+        try:
+            os.stat("authority.json", dir_fd=mesh, follow_symlinks=False)
+        except FileNotFoundError:
+            pass
+        else:
+            raise ValueError("mesh authority predates its storage epoch")
         try:
             fd = os.open(FENCE, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
                          0o600, dir_fd=mesh)
@@ -148,23 +154,14 @@ def initialize(home_fd: int, previous_epoch: int):
             os.fsync(fd)
         finally:
             os.close(fd)
-        row = empty_receivers(current.digest)
         try:
             old = read_bytes(mesh, RECEIVERS, MAX_RECEIVERS)
         except FileNotFoundError:
-            write(mesh, RECEIVERS, row, MAX_RECEIVERS)
+            write(mesh, RECEIVERS, empty_receivers(), MAX_RECEIVERS)
         else:
             from .receiver import decode_receivers
 
-            if previous_epoch == STATUS_FACTS_EPOCH and w.decode(old).keys() == {
-                "version", "state", "rebuild_started_at", "authority_digest", "heads", "shells",
-            }:
-                # Epoch 28 never observed source episodes. Do not carry its
-                # heads into epoch 29 as though they had an audit trail.
-                new = empty_receivers(current.digest, row["history_observed_since"])
-                write(mesh, RECEIVERS, new, MAX_RECEIVERS)
-            else:
-                existing = decode_receivers(old)
-                w.require(existing["authority_digest"] == current.digest and not existing["heads"],
-                          "invalid_receiver_store")
+            existing = decode_receivers(old)
+            w.require(existing["authority_digest"] == EMPTY_HEAD and not existing["heads"],
+                      "invalid_receiver_store")
         os.fsync(mesh)

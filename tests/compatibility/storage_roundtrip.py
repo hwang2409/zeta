@@ -270,54 +270,19 @@ def _mcp(home: Path, stage: str) -> dict[str, object] | None:
     return asyncio.run(operate())
 
 
-def _prepare_root_migration(home: Path, destination: Path) -> None:
-    """Seed only the throwaway compatibility home with short-lived test proof material."""
-    from datetime import UTC, datetime, timedelta
-
-    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-
-    from tests.test_authority_policy import NOW, Clock, Trust
-    from tests.test_mesh_authority_upgrade import recovery_input
-    from zeta.authority import AuthorityPolicy, wire
-
-    clock = Clock()
-    trust = Trust(home, clock, *(Ed25519PrivateKey.generate() for _ in range(3)), AuthorityPolicy(home, clock=clock))
-    trust.bootstrap()
-    trust.install()
-    bundle, _ = recovery_input(trust, now=max(datetime.now(UTC), NOW + timedelta(seconds=10)))
-    import os
-
-    with os.fdopen(os.open(destination, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as stream:
-        stream.write(wire.canonical(bundle))
-
-
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--home", type=Path, required=True)
     parser.add_argument("--stage", choices=("predecessor", "candidate", "reader"), required=True)
     parser.add_argument("--advance-from", type=int)
-    parser.add_argument("--exercise-root-migration", type=Path)
     parser.add_argument("--initialize-epoch", type=int)
     parser.add_argument("--skip", action="append", default=[])
     args = parser.parse_args()
-    migration = args.exercise_root_migration
-    if migration is not None and (args.advance_from != 29 or args.initialize_epoch is not None):
-        parser.error("--exercise-root-migration requires --advance-from 29")
     if args.initialize_epoch is not None:
         advance(args.home, expected_epoch=0, target_epoch=args.initialize_epoch)
         return 0
     if args.advance_from is not None:
-        if migration is None:
-            advance(args.home, expected_epoch=args.advance_from)
-        else:
-            from zeta.storage_format import ROOT_AUTHORIZATION_EPOCH
-
-            _prepare_root_migration(args.home, migration)
-            advance(args.home, expected_epoch=args.advance_from, target_epoch=ROOT_AUTHORIZATION_EPOCH,
-                    root_migration=migration)
-            migration.unlink()
-            if WRITER_EPOCH > ROOT_AUTHORIZATION_EPOCH:
-                advance(args.home, expected_epoch=ROOT_AUTHORIZATION_EPOCH)
+        advance(args.home, expected_epoch=args.advance_from)
     skip = set(args.skip)
 
     def run(family: str, operation: Callable[[Path, str], object]) -> object:

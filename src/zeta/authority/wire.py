@@ -15,9 +15,9 @@ REMOTE_CLOCK_SKEW_SECONDS = 120
 _SKEW = timedelta(seconds=REMOTE_CLOCK_SKEW_SECONDS)
 MAX_INTEGER = 2**63 - 1
 DOMAINS = {kind: f"zeta.mesh.{kind}.v1\0".encode() for kind in (
-    "certificate", "policy", "recovery", "envelope", "status", "target", "recovery.target",
+    "certificate", "policy", "envelope", "status", "target", "recovery.target",
 )}
-_CAPS = {"certificate": 32 << 10, "policy": 1 << 20, "recovery": 8 << 10, "envelope": 8 << 10}
+_CAPS = {"certificate": 32 << 10, "policy": 1 << 20, "envelope": 8 << 10}
 
 PRINCIPALS = frozenset({"operator", "front_door", "trusted_agent", "device"})
 AUTHORITIES = frozenset({"operator", "operator_originated", "agent_delegated", "trusted_agent"})
@@ -357,19 +357,7 @@ def _policy(row: dict) -> None:
     revocations(row["revocations"])
 
 
-def _recovery(row: dict) -> None:
-    exact(row, "version operation_id issued_at expires_at current_root_key_id replacement_root_public_key "
-          "replacement_root_key_id replacement_not_before replacement_not_after action")
-    oid(row["operation_id"])
-    digest(row["current_root_key_id"])
-    require(row["replacement_root_key_id"] == sha(binary(row["replacement_root_public_key"], 32)))
-    require(row["action"] == "replace_operator_root")
-    require(row["expires_at"] is not None and row["replacement_not_after"] is not None)
-    within(interval(row["issued_at"], row["expires_at"]),
-           interval(row["replacement_not_before"], row["replacement_not_after"]))
-
-
-_VALIDATORS = {"certificate": _certificate, "envelope": envelope_tbs, "policy": _policy, "recovery": _recovery}
+_VALIDATORS = {"certificate": _certificate, "envelope": envelope_tbs, "policy": _policy}
 
 
 def signed(kind: str, value: bytes | Mapping[str, object]) -> dict:
@@ -378,15 +366,4 @@ def signed(kind: str, value: bytes | Mapping[str, object]) -> dict:
     require(type(row["tbs"]) is dict and integer(row["tbs"].get("version")) == 1)
     _VALIDATORS[kind](row["tbs"])
     binary(row["signature"], 64)
-    return row
-
-
-def bundle(value: bytes | Mapping[str, object]) -> dict:
-    row = exact(decode(value), "version operator_root recovery_root policy")
-    require(len(canonical(row)) <= 2 << 20, "object_too_large")
-    require(integer(row["version"]) == 1)
-    root(row["operator_root"], "operator_root")
-    root(row["recovery_root"], "recovery_root")
-    require(row["operator_root"]["key_id"] != row["recovery_root"]["key_id"])
-    signed("policy", row["policy"])
     return row

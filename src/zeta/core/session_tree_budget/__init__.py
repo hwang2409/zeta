@@ -1020,14 +1020,6 @@ class SessionTreeBudget:
                 return self._apply(epoch, fd, ledger, initialize)
         return self._transact(initialize, create=limits is not None)
 
-    @staticmethod
-    def _reconciled_config(limits: BudgetLimits, policy: BudgetWindowPolicy, *,
-                           total_tokens: int, daily_tokens: int) -> dict:
-        requested = asdict(limits._counters())
-        return {"total_limits": {**requested, "tokens": min(requested["tokens"], total_tokens)},
-                "utc_day_limits": {**requested, "tokens": min(requested["tokens"], daily_tokens)},
-                "utc_day_policy": policy.to_wire()}
-
     @contextmanager
     def _reconciled_reservation(self, epoch: int, fd: int, config: dict | None, *, create: bool, pending: bool):
         """Hold a pinned ledger lock through the authority reservation/finalization."""
@@ -1090,8 +1082,8 @@ class SessionTreeBudget:
             return CombinedBudgetSnapshot(self._root, "no_total_counter", None, snap, in_flight, snap.updated_at)
         if isinstance(snap, BudgetSnapshot):
             return CombinedBudgetSnapshot(self._root, "no_daily_counter", snap, None, in_flight, snap.updated_at)
-        # Absent, or a cleared version-4 root: no counter limits admission.
-        return CombinedBudgetSnapshot(self._root, "unconfigured", None, None, 0, None)
+        # Absent, or a cleared version-4 root: no counter limits admission; live markers stay in flight.
+        return CombinedBudgetSnapshot(self._root, "unconfigured", None, None, in_flight, None)
 
     @contextmanager
     def _authority_snapshot(self):

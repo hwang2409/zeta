@@ -151,6 +151,8 @@ def _preflight_home(home: Path, node: _Node, supervisor: Supervisor, executable:
         ready = check(LaunchInput(home=home, account_home=account_home(home), cwd=root, user_home=login_home()))
     except SettingsError as exc:
         raise NodeSetupRequired("launcher_config", f"{exc}; fix settings.toml, then rerun zeta mesh join") from None
+    except ValueError as exc:  # an unknown provider name
+        raise NodeSetupRequired("provider_login", f"{exc}; set provider and model in settings.toml") from None
     if isinstance(ready, NeedsSetup):
         if ready.reason in ("home_unsafe", "settings_malformed", "settings_unsafe"):
             raise NodeSetupRequired("launcher_config", _setup_action(ready))

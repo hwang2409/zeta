@@ -18,7 +18,6 @@ from .._unix_permissions import (
     open_file,
     private_dir,
 )
-from ..storage_format import StorageFeature, feature_enabled, verify
 from . import root_authorization as r
 from . import wire as w
 from .policy import AuthorityPolicy, AuthorityProjection
@@ -129,22 +128,19 @@ class AutonomySource:
             r.validate_tbs("policy", tbs)
             proof = self._adapter_factory().sign(preparation.operator_root, r.expectation("policy", tbs))
             rooted = r.rooted_object("policy", w.decode(w.canonical({"tbs": tbs, "root_proof": proof})))
-            cache_issuer = feature_enabled(verify(self._policy.home).writer_epoch, StorageFeature.MESH_DEVICE_ISSUER)
-            if cache_issuer:
-                from .issuance import (
-                    MAX_POLICY_BYTES,
-                    cache_policy_candidate,
-                    prune_policies_to_head,
-                )
+            from .issuance import (
+                MAX_POLICY_BYTES,
+                cache_policy_candidate,
+                prune_policies_to_head,
+            )
 
-                if len(w.canonical(rooted)) <= MAX_POLICY_BYTES:
-                    cache_policy_candidate(self._policy.home, rooted, keep_digest=preparation.policy_digest, now=now)
+            if len(w.canonical(rooted)) <= MAX_POLICY_BYTES:
+                cache_policy_candidate(self._policy.home, rooted, keep_digest=preparation.policy_digest, now=now)
             projection = self._policy.activate_policy(rooted, preparation.expected_state_revision)
-            if cache_issuer:
-                try:
-                    prune_policies_to_head(self._policy.home, head_digest=w.object_digest("policy", tbs), now=now)
-                except w.AuthorityRefusal as exc:
-                    logging.getLogger(__name__).warning("mesh_issuer_prune_failed: %s", exc.code)
-                except OSError:
-                    logging.getLogger(__name__).warning("mesh_issuer_prune_failed")
+            try:
+                prune_policies_to_head(self._policy.home, head_digest=w.object_digest("policy", tbs), now=now)
+            except w.AuthorityRefusal as exc:
+                logging.getLogger(__name__).warning("mesh_issuer_prune_failed: %s", exc.code)
+            except OSError:
+                logging.getLogger(__name__).warning("mesh_issuer_prune_failed")
             return PolicyActivationResult(policy=rooted, projection=projection)

@@ -179,6 +179,11 @@ async def test_each_preflight_reason_stops_before_any_side_effect(tmp_path: Path
     with pytest.raises(NodeSetupRequired) as caught:
         await _node(home, joined, relay, supervisor, exe)
     assert caught.value.reason == "launcher_config" and "zzz-unknown" in caught.value.action
+    # An unknown provider is the provider setup reason, not a traceback.
+    await asyncio.to_thread(_settings, home, 'provider = "zzz-provider"\n')
+    with pytest.raises(NodeSetupRequired) as caught:
+        await _node(home, joined, relay, supervisor, exe)
+    assert caught.value.reason == "provider_login" and "zzz-provider" in caught.value.action
     # A zeta home under ~/Documents is refused like a project there.
     await asyncio.to_thread(_settings, home, OLLAMA)
     moved = tmp_path / "user" / "Documents" / "device"
