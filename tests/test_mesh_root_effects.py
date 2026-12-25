@@ -23,6 +23,11 @@ INTENT = {"operation_id": "exact-operation", "effect_id": "deploy-1", "effect_ki
           "payload_digest": w.sha(b"demo"), "confirmation_facts": FACTS}
 
 
+def plain_digest(result):
+    """This test registration's own result digest: the fake deploy result has no domain."""
+    return w.sha(w.canonical(result))
+
+
 class TestDeployOperation:
     """Fake domain: the mutation is a durable result in its existing op file."""
 
@@ -92,7 +97,7 @@ def mesh(tmp_path):
 
 def runtime(trust, owner):
     return AuthorityPolicy(trust.home, clock=trust.clock, _root_owners=effects.RootEffectRegistry({
-        CAP: effects.Registration(KIND, lambda _home: owner, effects.four_field_target),
+        CAP: effects.Registration(KIND, lambda _home: owner, effects.four_field_target, plain_digest),
     }))._root_effects
 
 
@@ -112,7 +117,8 @@ def exact_binding(tbs):
 
 
 @pytest.mark.platform
-@pytest.mark.parametrize("capability", sorted(w.ROOT_ONLY))
+# The device-join owner is the one production registration (tests/test_mesh_join_owner.py).
+@pytest.mark.parametrize("capability", sorted(w.ROOT_ONLY - {"device.join.authorize"}))
 def test_production_has_no_material_root_effect_owner(mesh, capability):
     trust, _, _, domain = mesh
     before = trust.record.read_bytes()
@@ -260,7 +266,7 @@ def test_durable_root_events_reach_wire_and_real_tui_render(mesh):
     trust, key, root, domain = mesh
     owner = TestDeployOperation(domain)
     policy = AuthorityPolicy(trust.home, clock=trust.clock, _root_owners=effects.RootEffectRegistry({
-        CAP: effects.Registration(KIND, lambda _home: owner, effects.four_field_target),
+        CAP: effects.Registration(KIND, lambda _home: owner, effects.four_field_target, plain_digest),
     }))
     coordinator = policy._root_effects
     events = []
@@ -359,7 +365,7 @@ async def test_root_hints_render_once_in_running_tui_and_do_not_replay(mesh, tmp
     app = _test_tui_app(session_store, output)
     # test-contract: seam inject the throwaway durable owner into the normal TUI subscription.
     app._authority_policy = AuthorityPolicy(trust.home, clock=trust.clock, _root_owners=effects.RootEffectRegistry({
-        CAP: effects.Registration(KIND, lambda _home: owner, effects.four_field_target),
+        CAP: effects.Registration(KIND, lambda _home: owner, effects.four_field_target, plain_digest),
     }))
     coordinator = app._authority_policy._root_effects
 

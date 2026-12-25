@@ -1,7 +1,7 @@
 """Closed root-effect facts for the three device-join capabilities.
 
-Pure validators and digests only. No owner is registered here: an owner and
-its registration arrive with its closed durable row and its domain effect.
+Pure validators and digests only: the join authorization J, its facts, the
+join owner result, and their domain-separated digests. Owners live elsewhere.
 """
 
 from __future__ import annotations
@@ -27,6 +27,17 @@ _PRESENT_FACTS = ("kind presentation_id presentation_generation join_id original
                   "original_bundle_digest target_commit_nonce completed_join_presentation_retained_until "
                   "authority_security_digest policy_id policy_revision policy_digest authority_generation "
                   "recovery_generation front_door_certificate_id " + _TARGET_FIELDS)
+_AUTHORIZATION = ("version join_authorization_id join_id invite_id csr_digest pairing_transcript_digest "
+                  "operator_root_key_id recovery_generation authority_security_digest authority_generation policy_id "
+                  "policy_revision policy_digest front_door_certificate_id device_certificate_tbs_digest "
+                  "node_manifest_digest relay_restrictions confirmation_facts created_at authorization_expires_at")
+_RELAY = "server machine_slug operation_id device_subject_key_id capabilities max_credential_generations not_after"
+_RESULT = ("version kind outcome operation_id effect_id device_id device_certificate_id certificate_recorded_at "
+           "failure")
+_AUTHORIZATION_DIGESTS = ("join_authorization_id csr_digest pairing_transcript_digest operator_root_key_id "
+                          "authority_security_digest policy_digest front_door_certificate_id "
+                          "device_certificate_tbs_digest node_manifest_digest")
+AUTHORIZATION_BYTES = 12 << 10
 _DIGESTS = ("original_effect_id original_immutable_receipt_id original_consumed_receipt_digest "
             "original_result_digest original_bundle_digest device_subject_key_id pairing_device_key_id "
             "device_certificate_id authority_security_digest policy_digest front_door_certificate_id")
@@ -73,8 +84,8 @@ def _present(value: dict) -> None:
     w.integer(value["device_key_generation"], 1)
     w.oid(value["policy_id"])
     w.integer(value["policy_revision"], 1)
-    w.integer(value["authority_generation"])
-    w.integer(value["recovery_generation"])
+    w.integer(value["authority_generation"], 1)
+    w.integer(value["recovery_generation"], 1)
 
 
 def confirmation_facts(capability: str, value: dict) -> None:
@@ -137,3 +148,74 @@ def presentation_target_digest(intent: dict) -> str:
     facts = intent["confirmation_facts"]
     return w.sha(b"zeta.mesh.join-result-presentation-target.v1\0"
                  + w.canonical({key: facts[key] for key in _TARGET_FIELDS.split()}))
+
+
+def join_authorization_id(authorization: dict) -> str:
+    """SHA256 under the join-authorization-id domain over J0, the complete J without its id."""
+    unsigned = {key: value for key, value in authorization.items() if key != "join_authorization_id"}
+    return w.sha(b"zeta.mesh.join-authorization-id.v1\0" + w.canonical(unsigned))
+
+
+def join_payload_digest(authorization: dict) -> str:
+    return w.sha(b"zeta.mesh.join-authorization-payload.v1\0" + w.canonical(authorization))
+
+
+def authorization(value: object) -> dict:
+    """The closed complete join authorization J: shape, cross-field equalities, and its recomputed id."""
+    w.require(type(value) is dict and len(w.canonical(value)) <= AUTHORIZATION_BYTES, "join_authorization_mismatch")
+    w.exact(value, _AUTHORIZATION)
+    w.require(w.integer(value["version"]) == 1)
+    for key in _AUTHORIZATION_DIGESTS.split():
+        w.digest(value[key])
+    join_id = _hex32(value["join_id"])
+    _hex32(value["invite_id"])
+    w.integer(value["recovery_generation"], 1)
+    w.integer(value["authority_generation"], 1)
+    w.oid(value["policy_id"])
+    w.integer(value["policy_revision"], 1)
+    facts = value["confirmation_facts"]
+    w.require(type(facts) is dict and facts.get("kind") == JOIN)
+    _join(facts)
+    relay = w.exact(value["relay_restrictions"], _RELAY)
+    w.integer(relay["max_credential_generations"], 1)
+    w.pattern(relay["machine_slug"], r"(?=.{1,32}$)[a-z0-9]+(?:-[a-z0-9]+)*")
+    w.timestamp(relay["not_after"])
+    start, stop = w.interval(value["created_at"], value["authorization_expires_at"])
+    w.require(stop is not None and stop - start <= AUTHORIZATION_LIMIT, "outside_validity")
+    # Every duplicated fact equals its one source; any drift is one typed refusal.
+    w.require(facts["join_id"] == join_id
+              and facts["pairing_transcript_digest"] == value["pairing_transcript_digest"]
+              and (facts["policy_id"], facts["policy_revision"]) == (value["policy_id"], value["policy_revision"])
+              and facts["authorization_expires_at"] == value["authorization_expires_at"]
+              and relay["operation_id"] == "device-join:" + join_id
+              and relay["device_subject_key_id"] == facts["device_subject_key_id"]
+              and relay["server"] == facts["relay_origin"] and relay["capabilities"] == facts["relay_capabilities"]
+              and value["join_authorization_id"] == join_authorization_id(value), "join_authorization_mismatch")
+    return value
+
+
+def not_before(source: object) -> datetime:
+    """J.created_at: the join certificate's not_before and the earliest moment J may be bound or reserved."""
+    return w.timestamp(source["created_at"])
+
+
+def join_owner_result(value: object) -> dict:
+    """The closed `device_join_owner_result.v1`: activated with a recorded certificate, or refused with a failure."""
+    w.exact(value, _RESULT)
+    w.require(w.integer(value["version"]) == 1 and value["kind"] == EFFECT_KINDS[JOIN])
+    w.pattern(value["operation_id"], r"device-join:[0-9a-f]{32}")
+    w.digest(value["effect_id"])
+    w.device(value["device_id"])
+    w.digest(value["device_certificate_id"])
+    if w.enum(value["outcome"], {"activated", "refused"}) == "activated":
+        w.timestamp(value["certificate_recorded_at"])
+        w.require(value["failure"] is None)
+    else:
+        w.require(value["certificate_recorded_at"] is None)
+        w.enum(value["failure"], {"head_changed", "authorization_expired"})
+    return value
+
+
+def join_result_digest(result: dict) -> str:
+    """SHA256 under the join owner-result domain; the coordinator and the owner store this one value."""
+    return w.sha(b"zeta.mesh.device-join-owner-result.v1\0" + w.canonical(join_owner_result(result)))

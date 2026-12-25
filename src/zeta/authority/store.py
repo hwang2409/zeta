@@ -141,8 +141,9 @@ def security_head(state: dict | None) -> SecurityHead:
                            r["tbs"]["not_before"], r["tbs"]["not_after"]) for r in state["certificates"])
     payload = {"roots": roots, "policy_head": state["policy_head"], "certificates": certificates}
     revoked = revocation_map(state["policy_head"]["revocations"])
+    index = certificate_index(state)
     active = frozenset(r["certificate_id"] for r in state["certificates"]
-                       if r["status"] == "active" and not matched_revocations(r, revoked))
+                       if r["status"] == "active" and not matched_revocations(r, revoked, index))
     return SecurityHead(state["state_revision"], w.sha(w.canonical(payload)), active)
 
 
@@ -250,6 +251,8 @@ class Transaction:
         self.epoch = epoch
         self._head = None
         self.changed_head = None
+        # certificate_id -> status of the last state read or published by this transaction.
+        self._certificates_read = None
 
     @contextmanager
     def _mesh(self, create: bool):
@@ -299,7 +302,8 @@ class Transaction:
             join_errors = set() if witnessed and not migrating else None
             validate(state, witnessed=witnessed, relay_join_errors=join_errors, status_facts=self.epoch >= STATUS_FACTS_EPOCH, rooted=rooted,
                      control=feature_enabled(self.epoch, StorageFeature.MESH_CONTROL_DISPATCH),
-                     receipts=feature_enabled(self.epoch, StorageFeature.MESH_DEVICE_JOIN))
+                     device_join=feature_enabled(self.epoch, StorageFeature.MESH_DEVICE_JOIN))
+            self._certificates_read = {row["certificate_id"]: row["status"] for row in state["certificates"]}
             if migrating and self.epoch < RELAY_EFFECT_EPOCH:
                 w.require(all(relay_id(row) is None for row in state["replay"]))
             if feature_enabled(self.epoch, StorageFeature.MESH_STATUS_RECEIVERS):
@@ -322,14 +326,17 @@ class Transaction:
             self._head = head
 
     def _publish(self, state, *, witnessed):
+        device_join = feature_enabled(self.epoch, StorageFeature.MESH_DEVICE_JOIN)
         validate(state, witnessed=witnessed, status_facts=self.epoch >= STATUS_FACTS_EPOCH,
                  rooted=self.epoch >= ROOT_AUTHORIZATION_EPOCH,
-                 control=feature_enabled(self.epoch, StorageFeature.MESH_CONTROL_DISPATCH),
-                 receipts=feature_enabled(self.epoch, StorageFeature.MESH_DEVICE_JOIN))
+                 control=feature_enabled(self.epoch, StorageFeature.MESH_CONTROL_DISPATCH), device_join=device_join)
+        if device_join:
+            _require_admitted(state, self._certificates_read or {})
         raw = w.canonical(state)
         w.require(len(raw) <= _MAX_BYTES, "authority_capacity")
         with self._mesh(True) as dfd:
             atomic_publish_file(dfd, "authority.json", raw)
+        self._certificates_read = {row["certificate_id"]: row["status"] for row in state["certificates"]}
 
 
 def check_root_writer(home_fd: int, epoch: int) -> None:
@@ -433,9 +440,32 @@ def root_bounds(row: dict):
     return w.interval(row["not_before"], row["not_after"])
 
 
-def matched_revocations(cert: dict, rows: dict) -> list[str]:
-    return [rows[key] for key in (("certificate", cert["certificate_id"]),
-                                  ("subject_key", cert["tbs"]["subject_key_id"])) if key in rows]
+def certificate_index(state: dict) -> dict:
+    return {row["certificate_id"]: row for row in state["certificates"]}
+
+
+def _effect_receipt(cert: dict) -> dict | None:
+    receipt = cert.get("proof_receipt")
+    return receipt if type(receipt) is dict and receipt.get("kind") == "root_effect" else None
+
+
+def lineage(index: dict, cert: dict) -> list[dict]:
+    """The certificate and every predecessor it supersedes; a direct or legacy row is its own lineage."""
+    out, seen = [cert], {cert["certificate_id"]}
+    while (receipt := _effect_receipt(out[-1])) is not None and receipt["supersedes"] is not None:
+        parent = index.get(receipt["supersedes"])
+        w.require(parent is not None and parent["certificate_id"] not in seen
+                  and len(out) < CAPACITY["certificates"], "invalid_store")
+        out.append(parent)
+        seen.add(parent["certificate_id"])
+    return out
+
+
+def matched_revocations(cert: dict, rows: dict, index: dict) -> list[str]:
+    """Revocation times of the certificate's lineage: distrust of a predecessor reaches every successor."""
+    return [rows[key] for row in lineage(index, cert)
+            for key in (("certificate", row["certificate_id"]), ("subject_key", row["tbs"]["subject_key_id"]))
+            if key in rows]
 
 
 def revocation_map(rows: list[dict]) -> dict:
@@ -451,7 +481,7 @@ def validate_revocation_targets(state: dict, rows: dict) -> None:
 
 
 def validate(state: dict, *, witnessed: bool, relay_join_errors=None, status_facts=False, rooted=False, control=False,
-             receipts=False) -> None:
+             device_join=False) -> None:
     w.exact(dict(state), "version state_revision updated_at roots certificates policy_head active_policy replay receipts"
             + (" root_authorizations" if rooted else ""))
     w.require(w.integer(state["version"]) == (2 if rooted else 1))
@@ -488,7 +518,7 @@ def validate(state: dict, *, witnessed: bool, relay_join_errors=None, status_fac
         from .root_effects import validate_rows
 
         validate_rows(state["root_authorizations"], {key for key, item in root_ids.items() if item["role"] == "operator_root"},
-                      receipts=receipts)
+                      receipts=device_join)
     operator = active["operator_root"]
     head = w.exact(state["policy_head"], "policy_digest revision revocations")
     w.digest(head["policy_digest"])
@@ -508,6 +538,7 @@ def validate(state: dict, *, witnessed: bool, relay_join_errors=None, status_fac
         w.require(head == {"policy_digest": w.object_digest("policy", tbs), "revision": tbs["revision"],
                            "revocations": tbs["revocations"]} and policy["policy_digest"] == head["policy_digest"])
     cert_ids = set()
+    index = certificate_index(state)
     for cert in state["certificates"]:
         w.exact(cert, "certificate_id tbs status recorded_at status_at " + ("proof_receipt" if rooted else "signature"))
         w.timestamp(cert["recorded_at"])
@@ -530,7 +561,9 @@ def validate(state: dict, *, witnessed: bool, relay_join_errors=None, status_fac
         else:
             w.require(issuer is not None and issuer["role"] == "operator_root")
             w.within(root_bounds(tbs), root_bounds(issuer))
-            if rooted:
+            if rooted and device_join and _effect_receipt(cert) is not None:
+                validate_effect_receipt(cert, state)
+            elif rooted:
                 validate_proof_receipt("certificate", tbs, cert["proof_receipt"], issuer)
             else:
                 w.verify("certificate", signed, issuer["public_key"])
@@ -538,13 +571,15 @@ def validate(state: dict, *, witnessed: bool, relay_join_errors=None, status_fac
             w.require(issuer is None or issuer["retired_at"] == cert["status_at"])
         else:
             w.require(policy is not None and issuer is operator)
-            rows = matched_revocations(cert, revoked)
+            rows = matched_revocations(cert, revoked, index)
             if rows:
                 w.require(status == "revoked" and cert["status_at"] == min(rows))
             elif status == "active":
                 w.require(cert["status_at"] == cert["recorded_at"])
             else:
                 w.require(status == "expired" and cert["status_at"] == tbs["not_after"])
+    if device_join:
+        _validate_effect_rows(state)
     validate_revocation_targets(state, revoked)
     _validate_replay(state, witnessed=witnessed, relay_join_errors=relay_join_errors, status_facts=status_facts, control=control)
 
@@ -562,6 +597,117 @@ def validate_proof_receipt(kind, tbs, receipt, root):
                   and receipt["condition"] == "counter_unavailable"))
     else:
         w.require(receipt["counter"] is receipt["condition"] is None)
+
+
+_EFFECT_RECEIPT = ("kind challenge_id receipt_id consumed_receipt_digest capability effect_kind effect_id root_key_id "
+                   "supersedes")
+_EFFECT_UNIQUE = ("challenge_id", "receipt_id", "consumed_receipt_digest", "effect_id")
+
+
+def _effect_shape(tbs: dict, receipt: object) -> dict:
+    """The closed `root_effect` provenance variant. Only a first join is admitted until rotation lands."""
+    from . import join_facts as join
+
+    w.exact(receipt, _EFFECT_RECEIPT)
+    w.require(len(w.canonical(receipt)) <= 640 and receipt["kind"] == "root_effect")
+    w.pattern(receipt["challenge_id"], r"[0-9a-f]{32}")
+    for key in ("receipt_id", "consumed_receipt_digest", "effect_id", "root_key_id"):
+        w.digest(receipt[key])
+    w.require((receipt["capability"], receipt["effect_kind"], receipt["supersedes"])
+              == (join.JOIN, join.EFFECT_KINDS[join.JOIN], None))
+    w.require(receipt["root_key_id"] == tbs["issuer_root_key_id"] and tbs["kind"] == "device")
+    return receipt
+
+
+def effect_certificate(state: dict, challenge_id: str) -> dict | None:
+    """The certificate a root-effect receipt admitted, if any (at most one by the cross-row rule)."""
+    return next((row for row in state["certificates"]
+                 if (receipt := _effect_receipt(row)) is not None and receipt["challenge_id"] == challenge_id), None)
+
+
+def _root_row(state: dict, challenge_id: str) -> dict | None:
+    return next((row for row in state["root_authorizations"] if row["challenge_id"] == challenge_id), None)
+
+
+def _effect_bound(tbs: dict, receipt: dict, row: dict) -> bool:
+    """The variant names exactly the coordinator's consumed receipt, and the TBS carries the bound subject key."""
+    from .root_effects import consumed_receipt_digest
+
+    challenge, consumed = row["challenge_tbs"], row["consumed_receipt"]
+    return (row["state"] in {"consumed", "complete"} and consumed is not None
+            and receipt["receipt_id"] == row["receipt_id"]
+            and receipt["consumed_receipt_digest"] == consumed_receipt_digest(consumed)
+            and tuple(receipt[key] for key in ("capability", "effect_kind", "effect_id", "root_key_id"))
+            == tuple(challenge[key] for key in ("capability", "effect_kind", "effect_id", "root_key_id"))
+            and tbs["subject_key_id"] == consumed["confirmation_facts"]["device_subject_key_id"])
+
+
+def validate_effect_receipt(cert: dict, state: dict) -> None:
+    receipt = _effect_shape(cert["tbs"], cert["proof_receipt"])
+    row = _root_row(state, receipt["challenge_id"])
+    # After the 31-day root-row deletion only the standalone rules remain.
+    w.require(row is None or _effect_bound(cert["tbs"], receipt, row))
+
+
+def _validate_effect_rows(state: dict) -> None:
+    """One receipt admits at most one certificate."""
+    seen = {key: set() for key in _EFFECT_UNIQUE}
+    for cert in state["certificates"]:
+        if (receipt := _effect_receipt(cert)) is not None:
+            for key in _EFFECT_UNIQUE:
+                w.require(receipt[key] not in seen[key])
+                seen[key].add(receipt[key])
+
+
+def _require_admitted(state: dict, read: dict) -> None:
+    """A provenance row this transaction did not read is published only while its receipt is `consumed`."""
+    for cert in state["certificates"]:
+        receipt = _effect_receipt(cert)
+        if receipt is not None and cert["certificate_id"] not in read:
+            row = _root_row(state, receipt["challenge_id"])
+            w.require(row is not None and row["state"] == "consumed", "certificate_receipt_mismatch")
+
+
+def admit_effect_certificate(tx: Transaction, state: dict, *, tbs: dict, proof_receipt: dict, now,
+                             max_duration: timedelta) -> str:
+    """The only writer of `root_effect` provenance: one certificate per consumed root receipt, one commit."""
+    w.require(feature_enabled(tx.epoch, StorageFeature.MESH_DEVICE_JOIN) and state["version"] == 2,
+              "feature_disabled")
+    try:
+        r.validate_tbs("certificate", tbs)
+        _effect_shape(tbs, proof_receipt)
+    except (w.AuthorityRefusal, KeyError, TypeError, AttributeError):
+        raise w.AuthorityRefusal("certificate_receipt_mismatch") from None
+    cid = w.object_digest("certificate", tbs)
+    index = certificate_index(state)
+    if (existing := index.get(cid)) is not None:
+        w.require(w.canonical([existing["tbs"], existing["proof_receipt"]]) == w.canonical([tbs, proof_receipt]),
+                  "operation_conflict")
+        return cid
+    w.require(all((other := _effect_receipt(row)) is None
+                  or all(other[key] != proof_receipt[key] for key in _EFFECT_UNIQUE)
+                  for row in state["certificates"]), "operation_conflict")
+    row = _root_row(state, proof_receipt["challenge_id"])
+    w.require(row is not None and row["state"] == "consumed" and _effect_bound(tbs, proof_receipt, row),
+              "certificate_receipt_mismatch")
+    challenge, policy, root = row["challenge_tbs"], state["active_policy"], active_root(state, "operator_root")
+    cert = {"certificate_id": cid, "tbs": tbs, "proof_receipt": proof_receipt}
+    w.require(root["key_id"] == proof_receipt["root_key_id"] and policy is not None
+              and (challenge["policy_id"], challenge["policy_revision"])
+              == (policy["tbs"]["policy_id"], state["policy_head"]["revision"])
+              and not matched_revocations(cert, revocation_map(state["policy_head"]["revocations"]), index),
+              "admission_head_changed")
+    subject = tbs["subject_key_id"]
+    w.require(all(item["key_id"] != subject for item in state["roots"])
+              and all(item["tbs"]["subject_key_id"] != subject for item in state["certificates"]), "role_key_conflict")
+    start, stop = root_bounds(tbs)
+    low, high = root_bounds(root)
+    w.require(start <= now < stop and low <= start and (high is None or stop <= high)
+              and stop - start <= max_duration, "admission_outside_validity")
+    stamp = w.ts(now)
+    state["certificates"].append({**cert, "status": "active", "recorded_at": stamp, "status_at": stamp})
+    tx.commit(state, stamp)
+    return cid
 
 
 def _validate_replay(state: dict, *, witnessed: bool, relay_join_errors, status_facts, control) -> None:

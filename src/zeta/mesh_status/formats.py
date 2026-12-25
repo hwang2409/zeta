@@ -16,6 +16,9 @@ MESH_KEY_SETS: dict[str, frozenset[str]] = {
         "authorized_at", "consumed_at", "canceled_at", "invalidated_at", "effect_result_digest",
         "immutable_receipt", "consumed_receipt",
     }),
+    # Epoch 31: the device-join owner file (`mesh/device_joins.v1.json`), closed by `authority.join_records`.
+    "mesh.device_joins.v1": frozenset({"version", "role", "operator_root_key_id", "registry_revision", "updated_at",
+                                       "reservations", "enrolled", "joins", "tombstones"}),
     "zeta.mesh_control_dispatch_v1": frozenset({"key", "version", "action", "capability",
         "canonical_request", "created_at", "expires_at"}),
     "zeta.mesh_status.v1": frozenset({"tbs", "signature"}),

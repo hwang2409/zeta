@@ -1,9 +1,10 @@
 """Root-only execution belongs to a registered, durable domain operation.
 
-The production registry is empty. Tool approval, storage advance, and ordinary
-signed envelopes cannot obtain an owner or execute through this module. From
-epoch 31 every row carries the coordinator's immutable receipt snapshot once
-authorized and its consumed snapshot once the owner completed.
+The production registry holds only the device-join owner. Tool approval,
+storage advance, and ordinary signed envelopes cannot obtain an owner or execute
+through this module. From epoch 31 every row carries the coordinator's
+immutable receipt snapshot once authorized and its consumed snapshot from the
+consume commit (a lost-result presentation: from the owner's completion).
 """
 
 from __future__ import annotations
@@ -161,9 +162,14 @@ def immutable_receipt(row) -> dict:
     return receipt
 
 
+def _presentation(row) -> bool:
+    return row["challenge_tbs"]["capability"] == join.PRESENT
+
+
 def consumed_receipt(row) -> dict:
-    """The immutable snapshot with only the owner commit time and result digest filled in."""
-    return {**immutable_receipt(row), "consumed_at": row["consumed_at"], "owner_result_digest": row["effect_result_digest"]}
+    """The immutable snapshot plus the consume time; only a presentation also binds the owner result."""
+    result = row["effect_result_digest"] if _presentation(row) else None
+    return {**immutable_receipt(row), "consumed_at": row["consumed_at"], "owner_result_digest": result}
 
 
 def consumed_receipt_digest(receipt: dict) -> str:
@@ -186,8 +192,8 @@ def _snapshots(row, version) -> None:
     for snapshot in (row["immutable_receipt"], row["consumed_receipt"]):
         w.require(snapshot is None or w.exact(snapshot, _RECEIPT) is snapshot)
     w.require(row["immutable_receipt"] == (immutable_receipt(row) if authorized else None), "effect_mismatch")
-    w.require(row["consumed_receipt"] == (consumed_receipt(row) if row["state"] == "complete" else None),
-              "effect_mismatch")
+    consumed = row["state"] == "complete" if _presentation(row) else row["state"] in _CONSUMED
+    w.require(row["consumed_receipt"] == (consumed_receipt(row) if consumed else None), "effect_mismatch")
 
 
 def validate_rows(rows, roots, *, receipts: bool = False) -> None:
@@ -275,6 +281,8 @@ class Registration:
     reopen: Callable[[Path], RootEffectOwner]
     # Pure and deterministic over the owner intent (or the owner row that stores it).
     target_digest: Callable[[dict], str]
+    # Pure: closed-validates one owner result and returns its domain-separated digest.
+    result_digest: Callable[[dict], str]
 
 
 class RootEffectRegistry:
@@ -299,8 +307,23 @@ class RootEffectRegistry:
         except (KeyError, TypeError, AttributeError):
             raise w.AuthorityRefusal("effect_mismatch") from None
 
+    def result_digest(self, capability: str, effect_kind: str, result: dict) -> str:
+        try:
+            return w.digest(self._entry(capability, effect_kind).result_digest(result))
+        except (KeyError, TypeError, AttributeError):
+            raise w.AuthorityRefusal("effect_mismatch") from None
 
-PRODUCTION_OWNERS = RootEffectRegistry({})
+
+def _join_owner(home: Path) -> RootEffectOwner:
+    from .join_owner import DeviceJoinOwner
+
+    return DeviceJoinOwner.production(home)
+
+
+PRODUCTION_OWNERS = RootEffectRegistry({
+    join.JOIN: Registration(join.EFFECT_KINDS[join.JOIN], _join_owner, join.join_target_digest,
+                            join.join_result_digest),
+})
 
 
 def _handoff(raw):
@@ -311,9 +334,17 @@ def _advance(row, state, **changes):
     row.update(state=state, challenge_revision=row["challenge_revision"] + 1, **changes)
 
 
+def _consume(row, consumed_at):
+    _advance(row, "consumed", consumed_at=consumed_at, handoff_secret_digest=None)
+    if not _presentation(row):
+        # The receipt that admits an owner effect exists before the owner runs.
+        row["consumed_receipt"] = consumed_receipt(row)
+
+
 def _complete(row, digest):
     _advance(row, "complete", effect_result_digest=digest)
-    row["consumed_receipt"] = consumed_receipt(row)
+    if _presentation(row):
+        row["consumed_receipt"] = consumed_receipt(row)
 
 
 def _authority_security(state):
@@ -475,7 +506,7 @@ class RootEffectCoordinator:
                         w.require(_head(state, tbs), "effect_mismatch")
                         reservation.cas(owner_revision, state="authorized", receipt_id=row["receipt_id"])
                     elif status == "authorized" and owner_status == "consuming":
-                        _advance(row, "consumed", consumed_at=saved["consumed_at"], handoff_secret_digest=None)
+                        _consume(row, saved["consumed_at"])
                         tx.commit(state, stamp)
                         recover.append((owner, cid))
                     elif (status, owner_status) in {("pending", "canceled"),
@@ -538,6 +569,9 @@ class RootEffectCoordinator:
                     with owner.lock(row["challenge_id"]) as reservation:
                         return _safe(row, reservation.read())
             if capability in join.JOIN_CAPABILITIES:
+                # A signed authorization from the future is refused before any row or gesture.
+                if capability == join.JOIN:
+                    w.require(join.not_before(source["target_source"]) <= now, "authorization_not_yet_valid")
                 # The coordinator's whole five-minute window must fit inside the signed bound.
                 w.require(now + WINDOW <= join.deadline(capability, binding["confirmation_facts"]),
                           "authorization_expired")
@@ -728,7 +762,7 @@ class RootEffectCoordinator:
                 attempt_key = w.sha(b"zeta.mesh.root-effect-attempt.v1\0" + w.canonical(
                     [tbs["effect_kind"], tbs["effect_id"], tbs["operation_id"]]))
                 locked.cas(saved["owner_revision"], state="consuming", consumed_at=stamp, attempt_key=attempt_key)
-                _advance(row, "consumed", consumed_at=stamp, handoff_secret_digest=None)
+                _consume(row, stamp)
                 tx.commit(state, stamp)
         with self._serial:
             try:
@@ -739,10 +773,11 @@ class RootEffectCoordinator:
 
     def _finish(self, owner, cid):
         result = owner.recover(cid)
-        digest = w.sha(w.canonical(result))
         with self._transaction() as tx:
             state = tx.read()
             with self._owner(state, cid) as (row, _owner, _locked, saved):
+                tbs = row["challenge_tbs"]
+                digest = self._registry.result_digest(tbs["capability"], tbs["effect_kind"], result)
                 w.require(saved["state"] == "complete" and saved["result_digest"] == digest, "effect_mismatch")
                 if row["state"] == "consumed":
                     _complete(row, digest)

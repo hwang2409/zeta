@@ -14,6 +14,7 @@ from tests.test_mesh_root_effects import (
     KIND,
     TestDeployOperation,
     exact_binding,
+    plain_digest,
     runtime,
 )
 from zeta.authority import AuthorityPolicy
@@ -45,7 +46,8 @@ def timed_join(created, expires):
 
 def join_runtime(trust, owner):
     return AuthorityPolicy(trust.home, clock=trust.clock, _root_owners=effects.RootEffectRegistry({
-        join.JOIN: effects.Registration("device_join_activation", lambda _home: owner, join.join_target_digest),
+        join.JOIN: effects.Registration("device_join_activation", lambda _home: owner, join.join_target_digest,
+                                        plain_digest),
     }))._root_effects
 
 
@@ -80,7 +82,8 @@ def test_rotation_facts_fail_closed_until_the_key_set_is_closed(facts):
 
 
 def test_unknown_capability_or_effect_kind_cannot_resolve(tmp_path):
-    registry = effects.RootEffectRegistry({CAP: effects.Registration(KIND, lambda _home: None, effects.four_field_target)})
+    registry = effects.RootEffectRegistry({CAP: effects.Registration(KIND, lambda _home: None, effects.four_field_target,
+                                                                     plain_digest)})
     for capability, kind in ((join.JOIN, "device_join_activation"), ("unknown.cap", KIND), (CAP, "device_join_activation"),
                              (CAP, "unknown_kind")):
         with pytest.raises(w.AuthorityRefusal, match="^root_effect_owner_unavailable$"):
@@ -90,7 +93,7 @@ def test_unknown_capability_or_effect_kind_cannot_resolve(tmp_path):
     for capability in ("unknown.cap", "work.request"):
         with pytest.raises(w.AuthorityRefusal):
             effects.RootEffectRegistry({capability: effects.Registration(KIND, lambda _home: None,
-                                                                         effects.four_field_target)})
+                                                                         effects.four_field_target, plain_digest)})
     with pytest.raises(w.AuthorityRefusal):
         effects.confirmation_facts("unknown.cap", {"kind": "unknown.cap"})
     binding = {"capability": join.PRESENT, "operation_id": TBS["operation_id"], "effect_id": TBS["effect_id"],
@@ -133,7 +136,7 @@ def test_receipt_snapshots_reproduce_the_r21_vector():
 
 
 @pytest.mark.platform
-@pytest.mark.parametrize("capability", sorted(w.DEVICE_JOIN))
+@pytest.mark.parametrize("capability", sorted(w.DEVICE_JOIN - {join.JOIN}))
 def test_production_join_capability_has_no_owner_and_writes_nothing(mesh, capability):
     trust, _, _, domain = mesh
     before = trust.record.read_bytes()
@@ -183,8 +186,10 @@ def test_transition_returns_stored_snapshots_and_tampered_snapshots_refuse(mesh)
     row = trust.stored()["root_authorizations"][0]
     assert (done.immutable_receipt, done.consumed_receipt) == (row["immutable_receipt"], row["consumed_receipt"])
     assert done.immutable_receipt == authorized["immutable_receipt"]
+    # The activation receipt is fixed in the consume commit, before the owner runs (r23-A).
     assert done.consumed_receipt == {**done.immutable_receipt, "consumed_at": row["consumed_at"],
-                                     "owner_result_digest": w.sha(w.canonical(done.result))}
+                                     "owner_result_digest": None}
+    assert row["effect_result_digest"] == plain_digest(done.result)
     state = trust.stored()
     state["root_authorizations"][0]["consumed_receipt"]["owner_result_digest"] = w.sha(b"forged")
     trust.record.write_bytes(w.canonical(state))

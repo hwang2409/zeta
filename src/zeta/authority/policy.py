@@ -258,8 +258,9 @@ def _current_taps(state, policy, device, project, session, now):
                                          "session_id": target_session, "attention_id": None})
                for target_session in (None, session)}
     revoked = s.revocation_map(state["policy_head"]["revocations"])
+    index = s.certificate_index(state)
     issuers = {row["tbs"]["subject_key_id"] for row in state["certificates"]
-               if row["status"] == "active" and not s.matched_revocations(row, revoked)
+               if row["status"] == "active" and not s.matched_revocations(row, revoked, index)
                and (row["tbs"]["not_after"] is None or w.timestamp(row["tbs"]["not_after"]) > now)}
     resolved = {}
     for row in state["replay"]:
@@ -368,7 +369,8 @@ class AuthorityPolicy:
                 w.require(cert["tbs"]["subject_key_id"] == key_id, "certificate_binding")
                 tbs = cert["tbs"]
                 w.require(cert["status"] == "active" and not s.matched_revocations(
-                    cert, s.revocation_map(state["policy_head"]["revocations"])), "certificate_revoked")
+                    cert, s.revocation_map(state["policy_head"]["revocations"]), s.certificate_index(state)),
+                    "certificate_revoked")
                 w.require(tbs["kind"] == "device" and tbs["issuer_root_key_id"] == operator["key_id"]
                           and "status.publish" in tbs["capability_ceiling"]
                           and device_id in tbs["target_ceiling"]["device_ids"]
@@ -490,7 +492,8 @@ class AuthorityPolicy:
             w.verify("certificate", signed, operator["public_key"])
         stamp = w.ts(now)
         cert = {"certificate_id": cid, **signed, "status": "active", "recorded_at": stamp, "status_at": stamp}
-        w.require(not s.matched_revocations(cert, s.revocation_map(state["policy_head"]["revocations"])), "certificate_revoked")
+        w.require(not s.matched_revocations(cert, s.revocation_map(state["policy_head"]["revocations"]),
+                                            s.certificate_index(state)), "certificate_revoked")
         if not any(row["certificate_id"] == cid for row in state["certificates"]):
             state["certificates"].append(cert)
             store.commit(state, stamp)
@@ -550,8 +553,9 @@ class AuthorityPolicy:
             w.require(all(when == tbs["issued_at"] for key, when in current.items() if key not in prev), "invalid_revocation_time")
             s.validate_revocation_targets(state, current)
             self._live_claims(state)
+            index = s.certificate_index(state)
             for row in state["certificates"]:
-                if row["status"] != "retired" and (matches := s.matched_revocations(row, current)):
+                if row["status"] != "retired" and (matches := s.matched_revocations(row, current, index)):
                     when = min(matches)
                     w.require(row["status"] != "revoked" or row["status_at"] == when, "invalid_revocation_time")
                     row.update(status="revoked", status_at=when)

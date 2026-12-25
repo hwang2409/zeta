@@ -10,6 +10,8 @@ _DURABILITY_CALLBACKS = {
     ("authority/upgrade.py", "publish", "atomic_publish_file"),  # offline root migration under the exclusive format lock
     ("authority/store.py", "_publish", "atomic_publish_file"),  # commit and migration hold the private-home authority lock
     # Epoch-30 control custody: each write holds the authority lock and the custody flock.
+    # Epoch-31 device-join owner: each replace holds the authority lock and the join-owner flock.
+    ("authority/join_owner.py", "replace", "atomic_publish_file"),
     ("orchestrator_launcher/custody.py", "prepare", "atomic_publish_file"),
     ("orchestrator_launcher/custody.py", "commit_initial_work", "atomic_publish_file"),
     ("orchestrator_launcher/recovery.py", "_pending", "atomic_publish_file"),
