@@ -28,6 +28,7 @@ from ..storage_format import (
     writer_epoch,
 )
 from .relay import add_relay_parser
+from .resident import add_resident_parser
 from .retention import create_tui_app
 
 if TYPE_CHECKING:
@@ -482,6 +483,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     add_remote_parser(commands)
     add_relay_parser(commands)
+    add_resident_parser(commands)
     storage_format_parser = commands.add_parser(
         "storage-format", help="manage the home stored-format gate"
     )
@@ -1156,6 +1158,8 @@ def _main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(original_argv)
     if args.command == "relay":
         return args.relay_handler(args)
+    if args.command == "resident":
+        return args.resident_handler(args)
     if args.command == "__remote_bridge":
         from ..remote.bridge import run as run_remote_bridge
 

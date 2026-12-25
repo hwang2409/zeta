@@ -63,6 +63,10 @@ _RAW_PUBLICATION = {
     ("session_retention/transaction.py", "_move_to_trash", "os.rename"),
     ("project_inbox.py", "claim", "os.rename"),
     ("project_inbox.py", "done_with_outcome", "os.rename"),
+    # Batched resident-reply state moves: fsync each replacement file and the
+    # source directory before renames, then fsync the destination before the
+    # source directory again to persist removals.
+    ("project_inbox.py", "_publish_and_move", "os.rename"),
     ("project_inbox.py", "_recover_stale", "os.rename"),
     ("project_memory_history.py", "_publish_mirror_file", "os.replace"),
     ("tools/_spill.py", "_publish_staged", "os.replace"),
@@ -83,6 +87,8 @@ _RAW_PUBLICATION = {
     ("server/transport.py", "write_connection_file", "os.replace"),
     # Redacted transient process status, visible only under the active lease.
     ("subscription_proxy/status.py", "_publish", "os.replace"),
+    # Lease-checked diagnostic projection, not authoritative session or budget state.
+    ("resident/health.py", "write_resident_health", "os.replace"),
     ("remote/descriptor.py", "publish", "os.replace"),
     # Standalone enrollment secret, not session or project stored-format state.
     ("relay/credential.py", "_publish", "os.replace"),
@@ -132,6 +138,8 @@ _RAW_DELETION = {
     ("subscription_proxy/runtime.py", "_remove_descriptor", "unlink"),
     # Bounded cleanup of inactive process-status files, not stored session data.
     ("subscription_proxy/status.py", "_remove", "unlink"),
+    # Failed publication cleans up only its private staging file.
+    ("resident/health.py", "write_resident_health", "unlink"),
     # Removes only the unpublished temporary secret.
     ("relay/credential.py", "_publish", "unlink"),
     ("core/checkpoints/workspace.py", "_current_tree_sha", "unlink"),

@@ -411,6 +411,7 @@ def _session_paths(root):
 )
 
 _REMOTE_OPERATION = (
+    "\nfrom dataclasses import asdict, dataclass\n"
     f"\nOPERATION_FILE = {session_operation.OPERATION_FILE!r}\n"
     f"MAX_NEW_SESSION_OPERATION_ARTIFACT_BYTES = {session_operation.MAX_NEW_SESSION_OPERATION_ARTIFACT_BYTES}\n"
     f"_OPERATION_EPOCH = {FEATURE_EPOCHS[StorageFeature.IDEMPOTENT_NEW_SESSION]}\n"
@@ -420,12 +421,24 @@ _REMOTE_OPERATION = (
     ) + "}\n"
     + "".join(f"{name} = frozenset({sorted(getattr(session_operation, name))!r})\n"
               for name in ("_SETTINGS_KEYS", "_SETTINGS_V2", "_BUDGET_KEYS"))
+    + f"_MAX_LIMIT = {session_tree_budget._MAX_LIMIT}\n"
+    f"RESIDENT_ASSIGNMENT_LIMIT = {session_tree_budget.RESIDENT_ASSIGNMENT_LIMIT}\n"
     + "\n".join(inspect.getsource(fn) for fn in (
         SessionError, session_tree_budget.BudgetError, session_tree_budget._count,
         session_tree_budget._invalid, session_tree_budget._object,
         session_tree_budget._window_policy_parts, session_tree_budget._validate_window_policy,
-        session_operation._canonical, session_operation._decode_operation, session_operation._read_operation,
     ))
+    # Remote Python 3.8 supports dataclasses, but not their slots option.
+    + "\n".join(inspect.getsource(cls).replace("@dataclass(frozen=True, slots=True)", "@dataclass(frozen=True)")
+                for cls in (session_tree_budget.BudgetWindowPolicy, session_tree_budget.BudgetCounters,
+                            session_tree_budget.BudgetLimits))
+    + "\n".join(inspect.getsource(fn) for fn in (
+        session_tree_budget._validate_resident_config,
+        session_operation._canonical, session_operation._parse_operation_window,
+        session_operation._decode_operation, session_operation._read_operation,
+    ))
+    + f"\nRESIDENT_LIMITS = {session_tree_budget.RESIDENT_LIMITS!r}\n"
+    f"RESIDENT_WINDOW_POLICY = {session_tree_budget.RESIDENT_WINDOW_POLICY!r}\n"
     + r'''
 def _check_operation(home, ident, fd, *, exporting=False):
     try:

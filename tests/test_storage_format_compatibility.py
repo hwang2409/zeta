@@ -459,7 +459,7 @@ def test_epoch_21_mcp_memory_exclusion_round_trips_and_epoch_20_writer_refuses(
     # and round-trips marked text/image/resource blocks across close/reopen.
     advance(home, expected_epoch=20, target_epoch=21)
     assert _manifest_epoch(home) == 21
-    assert WRITER_EPOCH == 21
+    assert WRITER_EPOCH >= 21
 
     marked_blocks = [
         {
@@ -560,7 +560,7 @@ def test_epoch_21_combined_home_round_trips_and_epoch_20_refuses_without_mutatio
     advance(home, expected_epoch=0, target_epoch=20)
     advance(home, expected_epoch=20, target_epoch=21)
     assert _manifest_epoch(home) == 21
-    assert WRITER_EPOCH == 21
+    assert WRITER_EPOCH >= 21
 
     meta = {"io.github.hwang2409.zeta/memory": "exclude"}
     base_sha = "b" * 40

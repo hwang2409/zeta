@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 
 from ...core.session import (
     SessionError,
@@ -36,6 +36,8 @@ class RelayMixin:
     _relay_session: tuple[SessionManager, SessionMetadata] | None = None
     _relay_claimed = False
     _durable_relay = False
+    _relay_transport: object | None = None
+    _relay_state_callback: Callable[[], None] | None = None
 
     def configure_relay(
         self, manager: SessionManager, metadata: SessionMetadata, *, durable: bool,
@@ -147,12 +149,19 @@ class RelayMixin:
             if not self._claim_relay():
                 raise RuntimeError("another runtime owns relay presence for this session")
             home = projects.root.parent
+            extra = (
+                {"transport": self._relay_transport}
+                if self._relay_transport is not None
+                else {}
+            )
             self._relay_bridge = RelayBridge(
                 home, ProjectInbox(projects, sessions_root=home / "sessions"),
                 project_id=project_id, session_id=self.store.session_id,
                 notify=self.notify_project_inbox_publication, notice=self._notice_relay,
                 save_address=self._save_relay_address if self._durable_relay else None,
                 start_task=self._create_task,
+                on_state_change=self._relay_state_callback,
+                **extra,  # type: ignore[arg-type]
             )
         return self._relay_bridge
 

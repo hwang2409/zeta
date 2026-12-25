@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import uuid
-from collections.abc import AsyncIterator, Callable, Iterator, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
 from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -35,6 +35,7 @@ from ..telemetry.facts import (
 )
 from .pending_delivery import (
     DeliveryPublications,
+    PreparedRequest,
     StepDeliveryFlow,
     delivery_preview,
 )
@@ -300,6 +301,7 @@ class AgentNotificationMixin:
         allow_assistant_reset: bool = True,
         task_deadline: float | None = None,
         inbox_delivery: set[str] | None = None,
+        before_dispatch: Callable[[PreparedRequest, StepDeliveryFlow], Awaitable[bool]] | None = None,
     ) -> AsyncIterator[StreamEvent]:
         self._notification_turn_scheduled = False
         self._turn_active = True
@@ -356,6 +358,7 @@ class AgentNotificationMixin:
                 task_deadline=task_deadline,
                 inbox_delivery=receipt,
                 delivery_scope=delivery_scope,
+                before_dispatch=before_dispatch,
             )
             try:
                 try:
@@ -531,6 +534,7 @@ class AgentNotificationMixin:
         host_instruction: str = "",
         task_deadline: float | None = None,
         inbox_delivery: set[str] | None = None,
+        before_dispatch: Callable[[PreparedRequest, StepDeliveryFlow], Awaitable[bool]] | None = None,
     ) -> AsyncIterator[StreamEvent]:
         if (
             not self._notification_turn_scheduled
@@ -548,4 +552,5 @@ class AgentNotificationMixin:
             host_environment=host_environment,
             host_instruction=host_instruction,
             task_deadline=task_deadline,
+            before_dispatch=before_dispatch,
         )

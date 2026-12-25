@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import copy
-import inspect
 import os
 from collections import deque
 from collections.abc import Awaitable, Callable, Mapping, Sequence
@@ -11,7 +10,6 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Protocol
 
-from ..mcp.prompt_commands import SlashPromptError
 from ..model_input import ModelInputEnvelope
 from ..protocol.types import (
     Message,
@@ -22,6 +20,7 @@ from ..protocol.types import (
 )
 from ..runtime.project_registry_state import ProjectRegistryState
 from ..skills import SkillCatalog
+from . import session_tree_budget as _budget
 from .checkpoints import active_branch
 from .commands.custom_commands import (
     CustomCommand,
@@ -32,14 +31,13 @@ from .commands.slash_registry import (
     ServeSlash,
     SlashCommand,
     SlashCommandRegistry,
-    SlashHandler,
     SlashLock,
     SlashSurface,
     always,
+    delegate,
     never,
 )
 from .project_context import discover_project_root, project_instructions_command
-from .session_tree_budget import BudgetSnapshot
 from .store import ConversationEntry
 from .store._rows import TranscriptRows, compaction_tokens_saved
 
@@ -576,7 +574,7 @@ class SlashStatus:
     otel_live: Mapping[str, Any] | None = None
     codex_proxy_configured: bool | None = None
     parent_status: bool = False
-    session_tree_budget: BudgetSnapshot | None = None
+    session_tree_budget: _budget.BudgetSnapshot | _budget.BudgetWindowSnapshot | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -610,9 +608,6 @@ def build_slash_status(snapshot: SlashStatusSnapshot) -> SlashStatus:
         checkpoint_count=sum(entry.type == "checkpoint" for entry in entries),
         compaction_history=compaction_history(entries, snapshot.token_counter),
     )
-
-
-type _SlashOutcome = str | ModelInputEnvelope | SlashPromptError
 
 
 class _TelemetryWork(Protocol):
@@ -716,6 +711,10 @@ class SlashSession(Protocol):
     def slash_inbox(self, args: str) -> str: ...
 
     async def slash_relay_authority(self, args: str) -> str: ...
+
+    async def slash_resident_budget(self, args: str) -> str: ...
+
+    async def slash_resident_health(self, args: str) -> str: ...
 
     def slash_theme(self, args: str) -> str: ...
 
@@ -1008,14 +1007,7 @@ def _format_status(status: SlashStatus) -> str:
         )
     lines.extend(_format_otel_health(status.otel_live, parent=status.parent_status))
     if (budget := status.session_tree_budget) is not None:
-        label = "root budget" if status.parent_status else "budget"
-        lines.extend((
-            f"{label}: {budget.state}",
-            f"  requests: {budget.used.requests}/{budget.limits.requests}",
-            f"  tokens: {budget.used.tokens}/{budget.limits.tokens}",
-            f"  provider turns: {budget.used.provider_turns}/{budget.limits.provider_turns}",
-            f"  in flight: {budget.in_flight}",
-        ))
+        lines.extend(_budget.format_budget_status_lines(budget, parent_status=status.parent_status))
     return "\n".join(lines)
 
 
@@ -1047,16 +1039,6 @@ def _format_estimated_cost(status: SlashStatus) -> str:
             return f"unavailable (cache-write price unavailable for model: {snapshot.model})"
         total += _snapshot_cost(status.provider, snapshot) or 0.0
     return f"${total:.6f}"
-
-
-def _delegate(method: str, *, strip: bool = False) -> SlashHandler:
-    """Await one session method; TUI methods are sync, serve methods async."""
-
-    async def handler(session: SlashSession, args: str) -> _SlashOutcome:
-        result = getattr(session, method)(args.strip() if strip else args)
-        return await result if inspect.isawaitable(result) else result
-
-    return handler
 
 
 def _prepare_status(
@@ -1235,7 +1217,7 @@ def _register_builtins(
     registry.register(
         safe(
             "mcp",
-            _delegate("slash_mcp", strip=True),
+            delegate("slash_mcp", strip=True),
             "show MCP server status",
             serve=ServeSlash(mutates=_mcp_mutates, runs_while_busy=never),
             reason=native,
@@ -1244,7 +1226,7 @@ def _register_builtins(
     registry.register(
         safe(
             "model",
-            _delegate("slash_model", strip=True),
+            delegate("slash_model", strip=True),
             "pick a model or switch to one: /model [name]",
             serve=ServeSlash(mutates=_has_args, runs_while_busy=_no_args),
             reason=loop_owned,
@@ -1253,7 +1235,7 @@ def _register_builtins(
     registry.register(
         safe(
             "vim",
-            _delegate("slash_vim", strip=True),
+            delegate("slash_vim", strip=True),
             "show or change vim mode",
             serve=ServeSlash(mutates=_vim_mutates, runs_while_busy=_no_args),
             reason=loop_owned,
@@ -1262,7 +1244,7 @@ def _register_builtins(
     registry.register(
         safe(
             "plan",
-            _delegate("slash_plan", strip=True),
+            delegate("slash_plan", strip=True),
             "show or change plan mode",
             serve=ServeSlash(),
             reason=loop_owned,
@@ -1271,7 +1253,7 @@ def _register_builtins(
     registry.register(
         safe(
             "implement",
-            _delegate("slash_implement", strip=True),
+            delegate("slash_implement", strip=True),
             "implement the proposed plan",
             serve=ServeSlash(),
             reason=loop_owned,
@@ -1306,7 +1288,7 @@ def _register_builtins(
         )
     )
     registry.register(
-        safe("paste", _delegate("slash_paste"), "paste an image", reason=native)
+        safe("paste", delegate("slash_paste"), "paste an image", reason=native)
     )
     registry.register(
         safe(
@@ -1327,11 +1309,11 @@ def _register_builtins(
         ("new", "slash_new", "start a fresh session in this window", loop_owned),
         ("name", "slash_name", "name the current session for the picker", loop_owned),
     ):
-        registry.register(safe(name, _delegate(method), description, reason=reason))
+        registry.register(safe(name, delegate(method), description, reason=reason))
     registry.register(
         safe(
             "project",
-            _delegate("slash_project"),
+            delegate("slash_project"),
             "show or initialize the current project",
             serve=ServeSlash(mutates=_project_mutates, runs_while_busy=_no_args),
             reason=native,
@@ -1340,7 +1322,7 @@ def _register_builtins(
     registry.register(
         safe(
             "inbox",
-            _delegate("slash_inbox"),
+            delegate("slash_inbox"),
             "list this project's inbox or send a message: /inbox send [--in-reply-to <attention-id>] <project> <kind> <title> -- <body>",
             serve=ServeSlash(mutates=never, runs_while_busy=_no_args),
             reason=native,
@@ -1349,16 +1331,28 @@ def _register_builtins(
     registry.register(
         safe(
             "relay-authority",
-            _delegate("slash_relay_authority"),
+            delegate("slash_relay_authority"),
             "show, set, or clear trusted relay assignment senders: /relay-authority [set <address>...|clear]",
             serve=ServeSlash(mutates=_has_args, runs_while_busy=_no_args, required_feature="relay_assignment_senders_v1"),
             reason=native,
         )
     )
+    registry.register(safe(
+        "resident-budget", delegate("slash_resident_budget"),
+        "show or enable the resident assignment budget: /resident-budget [enable]",
+        serve=ServeSlash(mutates=_has_args, runs_while_busy=_no_args, required_feature="resident_health_v1"),
+        reason=native,
+    ))
+    registry.register(safe(
+        "resident-health", delegate("slash_resident_health"),
+        "inspect resident session health: /resident-health <full-session-id>",
+        serve=ServeSlash(mutates=never, runs_while_busy=always, required_feature="resident_health_v1"),
+        reason=native,
+    ))
     registry.register(
         safe(
             "memory",
-            _delegate("slash_memory"),
+            delegate("slash_memory"),
             "show, retry, or undo automatic memory updates",
             serve=ServeSlash(
                 mutates=_memory_mutates, runs_while_busy=_memory_read_only
@@ -1369,7 +1363,7 @@ def _register_builtins(
     registry.register(
         safe(
             "repair-transcript",
-            _delegate("slash_repair_transcript"),
+            delegate("slash_repair_transcript"),
             "repair one corrupt transcript: /repair-transcript <session> confirm",
             serve=ServeSlash(mutates=always),
             reason=native,
@@ -1380,7 +1374,7 @@ def _register_builtins(
         ("runs", "slash_runs", "list live agent runs", pending),
         ("tasks", "slash_tasks", "inspect background processes", loop_owned),
     ):
-        registry.register(safe(name, _delegate(method), description, reason=reason))
+        registry.register(safe(name, delegate(method), description, reason=reason))
     for name, method, description in (
         ("pin", "slash_pin", "pin the attached root session"),
         ("unpin", "slash_unpin", "unpin the attached root session"),
@@ -1388,7 +1382,7 @@ def _register_builtins(
         registry.register(
             safe(
                 name,
-                _delegate(method, strip=True),
+                delegate(method, strip=True),
                 description,
                 serve=ServeSlash(mutates=always, runs_while_busy=_no_args),
                 reason=native,
@@ -1397,7 +1391,7 @@ def _register_builtins(
     registry.register(
         safe(
             "retention",
-            _delegate("slash_retention", strip=True),
+            delegate("slash_retention", strip=True),
             "show or change session retention: /retention [arm|disarm]",
             serve=ServeSlash(mutates=lambda args: args.strip() in {"arm", "disarm"}, runs_while_busy=_no_args),
             reason=native,
@@ -1406,7 +1400,7 @@ def _register_builtins(
     registry.register(
         safe(
             "decisions",
-            _delegate("slash_decisions"),
+            delegate("slash_decisions"),
             "read, reply, dismiss, or batch-reply to attention items; /decisions closed lists items a reply closed",
             serve=ServeSlash(mutates=_decisions_mutates, runs_while_busy=lambda args: not _decisions_mutates(args)),
             reason=native,
@@ -1415,22 +1409,22 @@ def _register_builtins(
     registry.register(
         safe(
             "send",
-            _delegate("slash_send"),
+            delegate("slash_send"),
             "send a follow-up to a run: /send <id> <message>",
             reason=native,
         )
     )
     if include_tui_only:
         registry.register(
-            safe("remote", _delegate("slash_remote"), "attach to a remote session", reason=native)
+            safe("remote", delegate("slash_remote"), "attach to a remote session", reason=native)
         )
         registry.register(
-            safe("detach", _delegate("slash_detach"), "return to the local session", reason=loop_owned)
+            safe("detach", delegate("slash_detach"), "return to the local session", reason=loop_owned)
         )
         registry.register(
             safe(
                 "steer",
-                _delegate("slash_steer"),
+                delegate("slash_steer"),
                 "steer the running turn with the oldest queued message",
                 reason=native,
             )
@@ -1455,23 +1449,23 @@ def _register_builtins(
     )
     approval = "completes a pending approval decision; never waits for input"
     registry.register(
-        safe("approve", _delegate("slash_approve"), "/approve [key]", reason=approval)
+        safe("approve", delegate("slash_approve"), "/approve [key]", reason=approval)
     )
     registry.register(
         safe(
             "always",
-            _delegate("slash_always"),
+            delegate("slash_always"),
             "/always [key] — allow this tool/action for the running session",
             reason=approval,
         )
     )
     registry.register(
-        safe("deny", _delegate("slash_deny"), "/deny [key]", reason=approval)
+        safe("deny", delegate("slash_deny"), "/deny [key]", reason=approval)
     )
     registry.register(
         safe(
             "accounts",
-            _delegate("slash_accounts"),
+            delegate("slash_accounts"),
             "list, switch, or label accounts",
             serve=ServeSlash(mutates=_has_args, runs_while_busy=_no_args),
             reason=native,
@@ -1480,7 +1474,7 @@ def _register_builtins(
     registry.register(
         safe(
             "restart",
-            _delegate("slash_restart"),
+            delegate("slash_restart"),
             "restart this session from the local checkout (reinstall after pyproject changes)",
             reason=loop_owned,
         )
