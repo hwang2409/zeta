@@ -135,6 +135,8 @@ _RAW_DELETION = {
     ("cli/process_name.py", "_cleanup_old_aliases", "unlink"),
     ("accounts/logout.py", "_remove_directory_files", "unlink"),
     ("authority/upgrade.py", "publish", "unlink"),  # retire the stage after the authority and manifest commit
+    # Removes only the device key this call created with O_EXCL when its first write fails.
+    ("mesh_status/device_key.py", "_create_key_exclusive", "unlink"),
     ("accounts/publication.py", "atomic_publish", "unlink"),
     # Stale unpublished credential temps only; the canonical file is untouched.
     ("accounts/publication.py", "discard_credential_temps", "unlink"),
