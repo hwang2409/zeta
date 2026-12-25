@@ -1,4 +1,4 @@
-"""The epoch-24 operation reservation, proof, and startup seam."""
+"""The mesh operation reservation, proof, and startup seam."""
 
 from __future__ import annotations
 
@@ -6,7 +6,7 @@ import hashlib
 import os
 from collections.abc import Callable
 from contextlib import ExitStack, contextmanager
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 
 from ..core.session_files import SessionError
 from ..core.session_operation import (
@@ -59,8 +59,10 @@ def preparation_digest(pending: bytes, root: str, config: dict) -> str:
 def _config(artifact: OperationArtifact, policy: dict) -> dict:
     limits, window = artifact.settings.session_tree_budget, artifact.settings.session_tree_budget_window
     w.require(limits is not None and window is not None and artifact.identity.version == 2, "invalid_session_budget")
-    return SessionTreeBudget._reconciled_config(limits, window, total_tokens=policy["budgets"]["max_tree_observed_tokens"],
-                                          daily_tokens=policy["budgets"]["max_daily_observed_tokens"])
+    requested = asdict(limits._counters())
+    return {"total_limits": {**requested, "tokens": min(requested["tokens"], policy["budgets"]["max_tree_observed_tokens"])},
+            "utc_day_limits": {**requested, "tokens": min(requested["tokens"], policy["budgets"]["max_daily_observed_tokens"])},
+            "utc_day_policy": window.to_wire()}
 
 
 def _prepare(env, payload, preparation):
@@ -176,7 +178,6 @@ def _provision(policy, transaction, state, row, attempt, prepared, config):
 
 
 def claim(policy, transaction, state, env, payload, preparation, binding, decision, now, active):
-    w.require(feature_enabled(transaction.epoch, StorageFeature.SESSION_TREE_BUDGET_RESIDENT_V1), "feature_disabled")
     prepared = _prepare(env, payload, preparation)
     artifact, pending = prepared[1:]
     config = _config(artifact, active)
@@ -189,7 +190,7 @@ def claim(policy, transaction, state, env, payload, preparation, binding, decisi
                   "operation_reserved")
         # The ordinary winner may have completed while claim creation waited.
         w.require(fd is None, "operation_reserved")
-        row = _claim(state, env, binding, now, decision, track_tap=feature_enabled(transaction.epoch, StorageFeature.MESH_STATUS))
+        row = _claim(state, env, binding, now, decision)
         transaction.commit(state, w.ts(now))
         if row["state"] == "pending":
             _provision(policy, transaction, state, row, attempt, prepared, config)

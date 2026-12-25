@@ -1,4 +1,4 @@
-"""The epoch-32 durable control owner; stores no relay or executable configuration."""
+"""The epoch-24 durable control owner; stores no relay or executable configuration."""
 
 from __future__ import annotations
 
@@ -113,7 +113,6 @@ class ControlOwner:
 
     @contextmanager
     def locked(self, *, create=False):
-        wire.require(enabled(self._transaction.epoch), "feature_disabled")
         with self._transaction._mesh(create) as directory:
             flags = os.O_RDWR | os.O_CREAT if create else os.O_RDONLY
             fd = open_session_file(directory, LOCK, flags)

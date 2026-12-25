@@ -13,11 +13,6 @@ from typing import TYPE_CHECKING, Protocol
 
 from .._unix_permissions import Absent, private_dir
 from ..storage_format import (
-    RELAY_EFFECT_EPOCH,
-    ROOT_AUTHORIZATION_EPOCH,
-    STATUS_FACTS_EPOCH,
-    StorageFeature,
-    feature_enabled,
     offline_home,
     verify,
 )
@@ -80,7 +75,6 @@ class AdmissionFacts:
     source_project: str | None = None
     authenticated_delivery: tuple[str, str] | None = None
     merge_facts: frozenset[str] = frozenset()
-    resolved_force_push: tuple[str, str, str] | None = None
     budget: SessionTreeBudget | None = None
     session: SessionPreparation | None = None
 
@@ -157,8 +151,6 @@ class AuthorityWindows:
     peer_certificate: timedelta = timedelta(days=30)
     operator_root: timedelta = timedelta(days=366)
     envelope: timedelta = timedelta(minutes=10)
-    root_one_shot: timedelta = timedelta(minutes=5)
-    recovery: timedelta = timedelta(minutes=10)
 
 
 def _utc_now() -> datetime:
@@ -183,16 +175,12 @@ def _matches(row: dict, target: dict, facts: AdmissionFacts) -> bool:
 
 def _decision(envelope: dict, policy: dict, facts: AdmissionFacts) -> tuple[str, str]:
     capability, target = envelope["capability"], envelope["target"]
-    one_shot = envelope["principal"] == "operator"
     if facts.denied:
         return "deny", "policy_denied"
-    if capability in w.ROOT_ONLY:
-        return ("permit", "root_one_shot") if one_shot else ("tap_required", "one_way_root_required")
-    if not one_shot and any(capability in row["capabilities"] and _matches(row, target, facts)
-                            for row in policy["require_tap"]):
+    if any(capability in row["capabilities"] and _matches(row, target, facts) for row in policy["require_tap"]):
         return "tap_required", "policy_requires_tap"
-    if one_shot or any(row["capability"] == capability and _matches(row, target, facts) for row in policy["grants"]):
-        return "permit", "root_one_shot" if one_shot else "policy_grant"
+    if any(row["capability"] == capability and _matches(row, target, facts) for row in policy["grants"]):
+        return "permit", "policy_grant"
     if (capability == "session.create" and policy["defaults"]["new_sessions"]
             or capability == "work.request" and policy["defaults"]["cross_project_requests"]
             and facts.source_project is not None and facts.source_project != target["project_id"]):
@@ -216,7 +204,7 @@ def _lookup(state: dict, issuer: str, operation: str) -> dict | None:
 
 
 def _claim(state: dict, envelope: dict, binding: dict, now: datetime,
-           decision: tuple[str, str], *, effect: dict | None = None, track_tap=False) -> dict:
+           decision: tuple[str, str], *, effect: dict | None = None) -> dict:
     w.require(len(state["replay"]) < s.CAPACITY["replay"], "authority_capacity")
     stamp = w.ts(now)
     result, reason = decision
@@ -229,7 +217,7 @@ def _claim(state: dict, envelope: dict, binding: dict, now: datetime,
         "assignment_day": w.day(now.date().isoformat()) if binding["capability"] in w.ASSIGNMENTS else None,
         "effect": effect,
     }
-    if track_tap and result == "tap_required" and w.timestamp(envelope["expires_at"]) > now:
+    if result == "tap_required" and w.timestamp(envelope["expires_at"]) > now:
         row["tap_expires_at"] = envelope["expires_at"]
     key = s.operation_key(row)
     row["receipt_id"] = key
@@ -438,30 +426,20 @@ class AuthorityPolicy:
         tbs = policy["tbs"]
         self._remote_root(operator, now)
         w.valid_at(w.interval(tbs["issued_at"], tbs["expires_at"]), now)
-        if "descriptor" in operator:
-            saved = {"tbs": tbs, "proof_receipt": self.verify_root_proof(operator, "policy", tbs,
-                                                                      policy["root_proof"], now)}
-        else:
-            w.verify("policy", policy, operator["public_key"])
-            saved = policy
+        saved = {"tbs": tbs, "proof_receipt": self.verify_root_proof(operator, "policy", tbs, policy["root_proof"], now)}
         return w.object_digest("policy", tbs), saved
 
     def bootstrap_inactive(self, bundle, pins: TrustedRootPins, auth: OfflineSetupAuthorization) -> AuthorityProjection:
         store = self._offline_store(auth)
-        rooted = store.epoch >= ROOT_AUTHORIZATION_EPOCH
         now = self._now()
-        if rooted:
-            if isinstance(bundle, bytes):
-                w.require(len(bundle) <= 2 << 20, "object_too_large")
-            parsed = w.exact(w.decode(bundle), "version operator_root recovery_root policy bootstrap_possession")
-            w.require(w.integer(parsed["version"]) == 2 and len(w.canonical(parsed)) <= 2 << 20)
-            operator = r.root_row(r.descriptor(parsed["operator_root"]), w.ts(now))
-            recovery = parsed["recovery_root"]
-            w.root(recovery, "recovery_root")
-            policy = r.rooted_object("policy", parsed["policy"])
-        else:
-            parsed = w.bundle(bundle)
-            operator, recovery, policy = (parsed[k] for k in ("operator_root", "recovery_root", "policy"))
+        if isinstance(bundle, bytes):
+            w.require(len(bundle) <= 2 << 20, "object_too_large")
+        parsed = w.exact(w.decode(bundle), "version operator_root recovery_root policy bootstrap_possession")
+        w.require(w.integer(parsed["version"]) == 2 and len(w.canonical(parsed)) <= 2 << 20)
+        operator = r.root_row(r.descriptor(parsed["operator_root"]), w.ts(now))
+        recovery = parsed["recovery_root"]
+        w.root(recovery, "recovery_root")
+        policy = r.rooted_object("policy", parsed["policy"])
         w.require(pins == auth._pins and (operator["key_id"], recovery["key_id"]) ==
                   (pins.operator_key_id, pins.recovery_key_id), "pin_mismatch")
         previous = store.read()
@@ -470,32 +448,28 @@ class AuthorityPolicy:
             raise w.AuthorityRefusal("already_initialized")
         stamp = w.ts(now)
         self._remote_root(recovery, now)
-        if rooted:
-            possession = w.exact(parsed["bootstrap_possession"], "tbs root_proof")
-            tbs = w.exact(possession["tbs"], "version purpose operator_root_digest recovery_root_key_id "
-                          "initial_policy_digest created_at nonce")
-            w.require(w.integer(tbs["version"]) == 2 and tbs["purpose"] == "initial_bootstrap"
-                      and tbs["operator_root_digest"] == operator["key_id"]
-                      and tbs["recovery_root_key_id"] == recovery["key_id"]
-                      and tbs["initial_policy_digest"] == w.object_digest("policy", policy["tbs"]))
-            w.binary(tbs["nonce"], 32)
-            w.require(timedelta(0) <= now - w.timestamp(tbs["created_at"]) < timedelta(minutes=5), "outside_validity")
-            self.verify_root_proof(operator, "bootstrap_possession", tbs, possession["root_proof"], now)
+        possession = w.exact(parsed["bootstrap_possession"], "tbs root_proof")
+        tbs = w.exact(possession["tbs"], "version purpose operator_root_digest recovery_root_key_id "
+                      "initial_policy_digest created_at nonce")
+        w.require(w.integer(tbs["version"]) == 2 and tbs["purpose"] == "initial_bootstrap"
+                  and tbs["operator_root_digest"] == operator["key_id"]
+                  and tbs["recovery_root_key_id"] == recovery["key_id"]
+                  and tbs["initial_policy_digest"] == w.object_digest("policy", policy["tbs"]))
+        w.binary(tbs["nonce"], 32)
+        w.require(timedelta(0) <= now - w.timestamp(tbs["created_at"]) < timedelta(minutes=5), "outside_validity")
+        self.verify_root_proof(operator, "bootstrap_possession", tbs, possession["root_proof"], now)
         digest, saved = self._validate_policy(policy, operator, now)
         w.require(policy["tbs"]["revision"] == 1 and not policy["tbs"]["revocations"], "policy_chain_conflict")
-        state = {"version": 1, "state_revision": 0, "certificates": [], "replay": [], "receipts": [],
+        state = {"version": 2, "state_revision": 0, "certificates": [], "replay": [], "receipts": [],
                  "roots": [{**root, "status": "active", "installed_at": stamp, "retired_at": None}
-                           for root in (operator, recovery)]}
-        if rooted:
-            state.update(version=2, root_authorizations=[])
+                           for root in (operator, recovery)], "root_authorizations": []}
         self._set_policy(state, saved, digest, stamp)
         store.commit(state, stamp)
         return self._project(state, now)
 
     def install_certificate(self, certificate) -> str:
         with self._transaction() as store:
-            rooted = store.epoch >= ROOT_AUTHORIZATION_EPOCH
-            signed = r.rooted_object("certificate", certificate) if rooted else w.signed("certificate", certificate)
+            signed = r.rooted_object("certificate", certificate)
             tbs = signed["tbs"]
             cid = w.object_digest("certificate", tbs)
             state = self._existing(store)
@@ -509,11 +483,8 @@ class AuthorityPolicy:
             w.valid_at(bounds, now)
             w.within(bounds, self._remote_root(operator, now))
             w.duration(bounds, self._windows.front_door_certificate if tbs["kind"] == "front_door" else self._windows.peer_certificate)
-            if rooted:
-                signed = {"tbs": tbs, "proof_receipt": self.verify_root_proof(operator, "certificate", tbs,
-                                                                           signed["root_proof"], now)}
-            else:
-                w.verify("certificate", signed, operator["public_key"])
+            signed = {"tbs": tbs, "proof_receipt": self.verify_root_proof(operator, "certificate", tbs,
+                                                                       signed["root_proof"], now)}
             stamp = w.ts(now)
             cert = {"certificate_id": cid, **signed, "status": "active", "recorded_at": stamp, "status_at": stamp}
             w.require(not s.matched_revocations(cert, s.revocation_map(state["policy_head"]["revocations"])), "certificate_revoked")
@@ -530,7 +501,6 @@ class AuthorityPolicy:
         w.integer(pins.policy_revision, 1)
         w.digest(pins.policy_digest)
         with self._transaction() as store:
-            w.require(feature_enabled(store.epoch, StorageFeature.MESH_DEVICE_ISSUER), "feature_disabled")
             now = self._now()
             stamp = w.ts(now)
             parsed_roots = w.exact(w.decode(roots), "operator_root recovery_root")
@@ -588,7 +558,6 @@ class AuthorityPolicy:
 
     def adopt_policy(self, policy) -> AuthorityProjection:
         with self._transaction() as store:
-            w.require(feature_enabled(store.epoch, StorageFeature.MESH_DEVICE_ISSUER), "feature_disabled")
             signed = r.rooted_object("policy", policy)
             state, now = self._existing(store), self._now()
             self._reconcile_expired(store, state, now)
@@ -597,7 +566,6 @@ class AuthorityPolicy:
     def prepare_device_issuance(self) -> DeviceIssuanceSnapshot:
         """Snapshot authority facts for device certificate issuance without holding the lock across signing."""
         with self._transaction() as store:
-            w.require(feature_enabled(store.epoch, StorageFeature.MESH_DEVICE_ISSUER), "feature_disabled")
             state, now = self._existing(store), self._now()
             self._reconcile_expired(store, state, now)
             active = self._active(state)
@@ -662,7 +630,7 @@ class AuthorityPolicy:
 
     def activate_policy(self, policy, expected_state_revision: int) -> AuthorityProjection:
         with self._transaction() as store:
-            signed = r.rooted_object("policy", policy) if store.epoch >= ROOT_AUTHORIZATION_EPOCH else w.signed("policy", policy)
+            signed = r.rooted_object("policy", policy)
             tbs = signed["tbs"]
             state, now = self._existing(store), self._now()
             self._reconcile_expired(store, state, now)
@@ -691,7 +659,6 @@ class AuthorityPolicy:
 
     def recover_offline(self, recovery, auth: OfflineSetupAuthorization) -> AuthorityProjection:
         store = self._offline_store(auth)
-        w.require(store.epoch >= ROOT_AUTHORIZATION_EPOCH, "feature_disabled")
         state, now = self._existing(store), self._now()
         recovery_root = s.active_root(state, "recovery_root")
         tbs, replacement, _proof = r.recovery_bundle(recovery, recovery_root, now)
@@ -727,62 +694,6 @@ class AuthorityPolicy:
         state["active_policy"] = None
         store.commit(state, stamp)
         return self._project(state, now)
-
-    def recover(self, recovery, expected_state_revision: int) -> Admission:
-        w.require(verify(self.home).writer_epoch < ROOT_AUTHORIZATION_EPOCH, "offline_required")
-        signed = w.signed("recovery", recovery)
-        tbs = signed["tbs"]
-        env_digest = w.object_digest("recovery", tbs)
-        with self._transaction() as store:
-            state, now = self._existing(store), self._now()
-            self._reconcile_expired(store, state, now)
-            w.require(store.epoch < ROOT_AUTHORIZATION_EPOCH, "offline_required")
-            recovery_root = s.active_root(state, "recovery_root")
-            w.verify("recovery", signed, recovery_root["public_key"])
-            replay = _lookup(state, recovery_root["key_id"], tbs["operation_id"])
-            if replay is not None:
-                w.require(replay["capability"] == "root.recover" and replay["envelope_digest"] == env_digest, "operation_conflict")
-                return _result(state, replay)
-            policy = self._active(state)
-            self._cas(state, expected_state_revision)
-            operator = s.active_root(state, "operator_root")
-            w.require(tbs["current_root_key_id"] == operator["key_id"], "untrusted_issuer")
-            self._remote_root(operator, now)
-            bounds = w.interval(tbs["issued_at"], tbs["expires_at"])
-            new_bounds = w.interval(tbs["replacement_not_before"], tbs["replacement_not_after"])
-            w.valid_at(bounds, now)
-            w.valid_at(new_bounds, now)
-            w.within(bounds, self._remote_root(recovery_root, now))
-            w.duration(bounds, self._windows.recovery)
-            w.duration(new_bounds, self._windows.operator_root)
-            replacement = tbs["replacement_root_key_id"]
-            w.require(all(root["key_id"] != replacement for root in state["roots"])
-                      and all(cert["tbs"]["subject_key_id"] != replacement for cert in state["certificates"])
-                      and ("subject_key", replacement) not in s.revocation_map(state["policy_head"]["revocations"]),
-                      "role_key_conflict")
-            self._live_claims(state)
-            stamp = w.ts(now)
-            operator.update(status="retired", retired_at=stamp)
-            for cert in state["certificates"]:
-                if cert["status"] != "retired":
-                    cert.update(status="retired", status_at=stamp)
-            state["roots"].append({"role": "operator_root", "key_id": replacement,
-                                   "public_key": tbs["replacement_root_public_key"], "status": "active",
-                                   "not_before": tbs["replacement_not_before"], "not_after": tbs["replacement_not_after"],
-                                   "installed_at": stamp, "retired_at": None})
-            state["active_policy"] = None
-            envelope = {"issuer_key_id": recovery_root["key_id"], "operation_id": tbs["operation_id"],
-                        "principal": "operator", "authority": "operator", "policy_id": policy["policy_id"],
-                        "policy_revision": policy["revision"]}
-            binding = {"capability": "root.recover", "target_digest": w.sha(w.DOMAINS["recovery.target"] + replacement.encode()),
-                       "envelope_digest": env_digest, "payload_digest": w.sha(b""),
-                       "session_operation_digest": None, "preparation_digest": None}
-            if store.epoch >= RELAY_EFFECT_EPOCH:
-                binding["effect_digest"] = None
-            row = _claim(state, envelope, binding, now, ("permit", "root_one_shot"),
-                         effect={"kind": "recovery", "id": replacement})
-            store.commit(state, stamp)
-            return _result(state, row)
 
     def _project(self, state: dict | None, now: datetime, *,
                  signer_key: str | None = None, signing: str = "not_applicable") -> AuthorityProjection:
@@ -884,26 +795,14 @@ class AuthorityPolicy:
                 return env, tbs["subject_public_key"]
             raise w.AuthorityRefusal("no_applicable_certificate")
 
-    def _verify_envelope(self, state: dict, signed: dict, facts: AdmissionFacts,
-                         now: datetime, *, historical: bool) -> None:
+    def _verify_envelope(self, state: dict, signed: dict, facts: AdmissionFacts, now: datetime) -> None:
         env = signed["tbs"]
-        issuer, source = env["issuer_key_id"], env["source"]
         interval = w.interval(env["issued_at"], env["expires_at"])
-        principal, authority = env["principal"], env["authority"]
         w.valid_at(interval, now)
-        w.duration(interval, self._windows.root_one_shot if principal == "operator" else self._windows.envelope)
-        if principal == "operator":
-            w.require(state["version"] == 1, "invalid_identity")
-            w.require((authority, source["class"], env["certificate_id"]) == ("operator", "root_one_shot", None), "invalid_identity")
-            root = next((row for row in state["roots"] if row["role"] == "operator_root" and row["key_id"] == issuer
-                         and (historical or row["status"] == "active")), None)
-            w.require(root is not None, "untrusted_issuer")
-            w.within(interval, self._remote_root(root, now))
-            w.verify("envelope", signed, root["public_key"])
-            return
+        w.duration(interval, self._windows.envelope)
         cert = next((row for row in state["certificates"] if row["certificate_id"] == env["certificate_id"]), None)
         w.require(cert is not None, "untrusted_issuer")
-        w.require((historical and state["version"] == 1) or cert["status"] == "active", "certificate_revoked")
+        w.require(cert["status"] == "active", "certificate_revoked")
         self._check_certificate_envelope(state, env, cert, facts, now)
         w.verify("envelope", signed, cert["tbs"]["subject_public_key"])
 
@@ -931,17 +830,10 @@ class AuthorityPolicy:
         self._remote_root(root, now)
 
     @staticmethod
-    def _verify_payload(capability: str, payload: bytes, facts: AdmissionFacts) -> None:
+    def _verify_payload(capability: str, payload: bytes) -> None:
         if capability == "repo.merge":
             row = w.decode(payload)
             w.require(type(row) is dict and row.get("force") is False, "invalid_payload")
-        if capability == "repo.force_push":
-            row = w.exact(w.decode(payload), "ref expected_old new")
-            ref = w.pattern(row["ref"], r"refs/[A-Za-z0-9_./-]+")
-            w.require(not any(part.startswith(".") or part.endswith((".lock", ".")) or not part for part in ref.split("/"))
-                      and ".." not in ref, "invalid_payload")
-            oids = tuple(w.pattern(row[key], r"(?:[0-9a-f]{40}|[0-9a-f]{64})") for key in ("expected_old", "new"))
-            w.require(facts.resolved_force_push == (ref, *oids), "invalid_payload")
 
     def _reconcile_expired(self, store, state, now, *, offline=False, requested=None, relay_retry=None):
         from ..relay.authority import prove_effects
@@ -990,15 +882,13 @@ class AuthorityPolicy:
     def admit(self, envelope, payload: bytes, target: AuthorityTarget, facts: AdmissionFacts,
               *, capability: str | None = None, effect: AdmissionEffect | None = None,
               execution_recheck: bool = False) -> Admission:
-        from ..orchestrator_launcher.custody import enabled as control_enabled
         from ..relay.authority import is_relay_control_effect, is_relay_effect
         from . import session
 
         signed = w.signed("envelope", envelope)
         env = signed["tbs"]
         cap = env["capability"]
-        w.require(cap not in w.ROOT_ONLY or verify(self.home).writer_epoch < ROOT_AUTHORIZATION_EPOCH,
-                  "root_effect_owner_unavailable")
+        w.require(cap not in w.ROOT_ONLY, "root_effect_owner_unavailable")
         mid = s.relay_id(env)
         control = is_relay_control_effect(effect)
         relay = is_relay_effect(effect) or control
@@ -1016,15 +906,11 @@ class AuthorityPolicy:
                       "capability_mismatch")
         w.require(type(payload) is bytes and w.sha(payload) == env["payload_digest"], "payload_mismatch")
         w.require(asdict(target) == env["target"], "target_mismatch")
-        self._verify_payload(cap, payload, facts)
+        self._verify_payload(cap, payload)
         with self._transaction() as store:
-            w.require(cap not in w.ROOT_ONLY or store.epoch < ROOT_AUTHORIZATION_EPOCH,
-                      "root_effect_owner_unavailable")
-            w.require(env["principal"] != "operator" or store.epoch < ROOT_AUTHORIZATION_EPOCH, "invalid_identity")
+            w.require(env["principal"] != "operator", "invalid_identity")
             state, now = self._existing(store), self._now()
             row = _lookup(state, env["issuer_key_id"], env["operation_id"])
-            w.require(not relay or store.epoch >= RELAY_EFFECT_EPOCH, "feature_disabled")
-            w.require(not control or control_enabled(store.epoch), "feature_disabled")
             if relay:
                 w.require(state.index.relay.get(mid) is row, "operation_conflict")
             binding = {"capability": cap, "target_digest": w.object_digest("target", env["target"]),
@@ -1034,8 +920,7 @@ class AuthorityPolicy:
                 w.require(all(row[key] == value for key, value in binding.items() if value is not None), "operation_conflict")
             if relay and row is not None:
                 w.require(row["effect_digest"] == effect.digest, "operation_conflict")
-            if store.epoch >= RELAY_EFFECT_EPOCH:
-                binding["effect_digest"] = effect.digest if relay else None
+            binding["effect_digest"] = effect.digest if relay else None
             self._reconcile_expired(store, state, now, requested=row["session_operation_digest"] if row else None,
                                     relay_retry=row if relay else None)
             w.require(not relay or row is not None or not effect.expired, "expired_delivery")
@@ -1044,12 +929,12 @@ class AuthorityPolicy:
                 w.require(row is not None and row["effect"] == {"kind": "admission", "id": row["receipt_id"]},
                           "operation_conflict")
                 w.require((env["policy_id"], env["policy_revision"]) == (policy["policy_id"], policy["revision"]), "policy_mismatch")
-                self._verify_envelope(state, signed, facts, now, historical=False)
+                self._verify_envelope(state, signed, facts, now)
                 w.valid_at(w.interval(policy["issued_at"], policy["expires_at"]), now)
                 w.require(_decision(env, policy, facts)[0] == "permit", "policy_denied")
                 return replace(_result(state, row), duplicate=True)
             validation_time = w.timestamp(row["claimed_at"]) if row is not None else now
-            self._verify_envelope(state, signed, facts, validation_time, historical=row is not None)
+            self._verify_envelope(state, signed, facts, validation_time)
             if row is not None:
                 if row["state"] != "denied":
                     w.require(not facts.denied, "policy_denied")
@@ -1083,7 +968,7 @@ class AuthorityPolicy:
                     decision = "deny", "policy_denied"
                 reservation = ({"kind": "admission", "id": s.operation_key(env)}
                                if decision[0] == "permit" and effect is None else None)
-                row = _claim(state, env, binding, now, decision, effect=reservation, track_tap=store.epoch >= STATUS_FACTS_EPOCH)
+                row = _claim(state, env, binding, now, decision, effect=reservation)
                 if effect is None or decision[0] != "permit":
                     store.commit(state, w.ts(now))
                     return _result(state, row)

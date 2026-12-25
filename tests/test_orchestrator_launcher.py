@@ -299,7 +299,7 @@ def test_durable_spawn_start_fences_retries_and_caps(tmp_path):
     from zeta.orchestrator_launcher.reservation import SpawnReservation
     from zeta.storage_format import advance
 
-    advance(tmp_path, expected_epoch=0, target_epoch=32)
+    advance(tmp_path, expected_epoch=0, target_epoch=24)
     config = parse_node_config(CONFIG, device_id="dev")
     join = ReceiptJoin("sha256:" + "a" * 64, "a" * 64, "sha256:" + "b" * 64,
                        "c" * 64, "d" * 32, "e" * 64)

@@ -124,7 +124,6 @@ RESOLVE: dict[MethodDescriptor | tuple[str, str], Resolve] = {
     (mesh.FEATURE, "mesh_inspect"): _N,
     (mesh.FEATURE, "mesh_attest"): _O,
     (mesh.FEATURE, "mesh_activate_policy"): _O,
-    (mesh.FEATURE, "mesh_recover"): _O,
     _M.RENAME_SESSION: _F,
     _M.DELETE_SESSION: _O,
     _M.REPAIR_TRANSCRIPT: _F,

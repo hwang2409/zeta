@@ -72,7 +72,7 @@ def _documented_slash_error_codes(document: str) -> set[str]:
 # Each key is either a legacy method or feature:method for a resource method.
 _EXPECTED_OWNERSHIP = {
     Resolve.OWNED: """
-        mesh_authority_v1:mesh_attest mesh_authority_v1:mesh_activate_policy mesh_authority_v1:mesh_recover
+        mesh_authority_v1:mesh_attest mesh_authority_v1:mesh_activate_policy
         mesh_status_v1:mesh_status_publish mesh_status_v1:mesh_status_recover mesh_status_v1:mesh_status_rotate
         notification_context_v1:notification_context_register
         new_session resume send steer delete_session send_images slash_list account_list
@@ -243,7 +243,6 @@ _OWNER_FAILURE_CASES = {
         "operation_id": "operation", "payload_digest": "sha256:" + "a" * 64,
     }),
     "mesh_activate_policy": ("zeta.authority.AuthorityPolicy.activate_policy", {"policy": {}, "expected_state_revision": 1}),
-    "mesh_recover": ("zeta.authority.AuthorityPolicy.recover", {"recovery": {}, "expected_state_revision": 1}),
     "notification_context_register": (
         "zeta.core.store.notification_context.NotificationContextRegistry.register",
         {"session_id": "test-session", "work": {"kind": "child_run", "id": "test-session:1"},
@@ -2063,45 +2062,8 @@ def test_idempotent_child_run_spawn_feature_requires_control_and_is_epoch_21_gat
     }
     upgrade_23 = storage_upgrade(23)
     assert upgrade_23 is not None
-    assert upgrade_23.target_epoch == 35
+    assert upgrade_23.target_epoch == 24
     assert set(storage_upgrade_signal(upgrade_23)["unavailable_features"]) == {
         "mesh_authority_v1", "mesh_status_v1", "serve_controller_auth_v1",
     }
-    upgrade_25 = storage_upgrade(25)
-    assert upgrade_25 is not None
-    assert set(upgrade_25.features) == {
-        StorageFeature.ROOT_AUTHORIZATION, StorageFeature.RELAY_INBOX_EFFECT, StorageFeature.MESH_STATUS, StorageFeature.MESH_STATUS_RECEIVERS,
-        StorageFeature.MESH_CONTROL_DISPATCH, StorageFeature.ORCHESTRATOR_LAUNCHER,
-        StorageFeature.MESH_DEVICE_ISSUER, StorageFeature.MESH_DEVICE_CONFIG,
-    }
-    assert storage_upgrade_signal(upgrade_25)["unavailable_features"] == ["mesh_status_v1", "serve_controller_auth_v1"]
-    upgrade_27 = storage_upgrade(27)
-    assert upgrade_27 is not None
-    assert set(upgrade_27.features) == {
-        StorageFeature.ROOT_AUTHORIZATION, StorageFeature.MESH_STATUS, StorageFeature.MESH_STATUS_RECEIVERS,
-        StorageFeature.MESH_CONTROL_DISPATCH, StorageFeature.ORCHESTRATOR_LAUNCHER,
-        StorageFeature.MESH_DEVICE_ISSUER, StorageFeature.MESH_DEVICE_CONFIG,
-    }
-    assert storage_upgrade_signal(upgrade_27)["unavailable_features"] == ["mesh_status_v1", "serve_controller_auth_v1"]
-    upgrade_29 = storage_upgrade(29)
-    assert upgrade_29 is not None
-    assert storage_upgrade_signal(upgrade_29)["unavailable_features"] == ["serve_controller_auth_v1"]
-    upgrade_30 = storage_upgrade(30)
-    assert upgrade_30 is not None
-    assert storage_upgrade_signal(upgrade_30)["unavailable_features"] == []
-    upgrade_31 = storage_upgrade(31)
-    assert upgrade_31 is not None
-    assert set(upgrade_31.features) == {
-        StorageFeature.MESH_CONTROL_DISPATCH, StorageFeature.ORCHESTRATOR_LAUNCHER,
-        StorageFeature.MESH_DEVICE_ISSUER, StorageFeature.MESH_DEVICE_CONFIG,
-    }
-    assert storage_upgrade_signal(upgrade_31)["unavailable_features"] == []
-    upgrade_32 = storage_upgrade(32)
-    assert upgrade_32 is not None
-    assert set(upgrade_32.features) == {StorageFeature.MESH_DEVICE_ISSUER, StorageFeature.MESH_DEVICE_CONFIG}
-    assert storage_upgrade_signal(upgrade_32)["unavailable_features"] == []
-    upgrade_34 = storage_upgrade(34)
-    assert upgrade_34 is not None
-    assert set(upgrade_34.features) == {StorageFeature.MESH_DEVICE_CONFIG}
-    assert storage_upgrade_signal(upgrade_34)["unavailable_features"] == []
-    assert storage_upgrade(35) is None
+    assert storage_upgrade(24) is None

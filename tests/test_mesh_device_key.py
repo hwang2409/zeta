@@ -22,14 +22,14 @@ from zeta.storage_format import advance
 pytestmark = pytest.mark.platform
 
 
-def _epoch33_home(tmp_path: Path, name: str = "device") -> Path:
+def _mesh_home(tmp_path: Path, name: str = "device") -> Path:
     home = tmp_path / name
-    advance(home, expected_epoch=0, target_epoch=35)
+    advance(home, expected_epoch=0, target_epoch=24)
     return home
 
 
 def test_device_key_created_0600_single_link_o_excl_and_reused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    home = _epoch33_home(tmp_path)
+    home = _mesh_home(tmp_path)
     open_flags: list[int] = []
     real_open = os.open
 
@@ -62,7 +62,7 @@ def test_device_key_created_0600_single_link_o_excl_and_reused(tmp_path: Path, m
 
 @pytest.mark.parametrize("case", ["mode_0644", "hardlink", "symlink", "dir_mode_0755", "corrupt_json"])
 def test_unsafe_device_key_refused_and_never_repaired(tmp_path: Path, case: str) -> None:
-    home = _epoch33_home(tmp_path)
+    home = _mesh_home(tmp_path)
     first = device_key.ensure_device_key(home, "mini")
     path = device_key.device_key_path(home)
     original_bytes = path.read_bytes()
@@ -105,7 +105,7 @@ def test_unsafe_device_key_refused_and_never_repaired(tmp_path: Path, case: str)
 
 
 def test_renew_crash_between_cert_install_and_device_json_keeps_matching_key(tmp_path: Path) -> None:
-    trust = make_trust(tmp_path / "device", epoch=35)
+    trust = make_trust(tmp_path / "device")
     op_key = ec.generate_private_key(ec.SECP256R1())
     descriptor = bootstrap_v2(trust, op_key, kind="secure_enclave")
     grant = GRANT | {"machines": ["mini"]}
@@ -185,8 +185,8 @@ def test_renew_crash_between_cert_install_and_device_json_keeps_matching_key(tmp
 
 
 def test_device_config_epoch_gate_and_fail_safe(tmp_path: Path) -> None:
-    home32 = tmp_path / "epoch32"
-    advance(home32, expected_epoch=0, target_epoch=34)
+    older = tmp_path / "main-epoch"
+    advance(older, expected_epoch=0, target_epoch=23)
     payload = {
         "version": 1,
         "device_id": "mini",
@@ -196,19 +196,19 @@ def test_device_config_epoch_gate_and_fail_safe(tmp_path: Path) -> None:
         "authority_address": "laptop/mesh/authority",
     }
     with pytest.raises(AuthorityRefusal, match="^feature_disabled$"):
-        device_key.write_device_config(home32, payload)
-    assert device_key.read_device_config(home32) is None
+        device_key.write_device_config(older, payload)
+    assert device_key.read_device_config(older) is None
 
-    home33 = _epoch33_home(tmp_path, "epoch33")
-    assert device_key.read_device_config(home33) is None
-    device_key.write_device_config(home33, payload)
-    cfg_path = device_key.device_config_path(home33)
+    home = _mesh_home(tmp_path, "mesh")
+    assert device_key.read_device_config(home) is None
+    device_key.write_device_config(home, payload)
+    cfg_path = device_key.device_config_path(home)
     assert stat.S_IMODE(cfg_path.lstat().st_mode) == 0o600
-    assert device_key.read_device_config(home33) == payload
+    assert device_key.read_device_config(home) == payload
 
     # Unsafe mode or invalid JSON fails safe to None.
     cfg_path.chmod(0o644)
-    assert device_key.read_device_config(home33) is None
+    assert device_key.read_device_config(home) is None
     cfg_path.chmod(0o600)
     cfg_path.write_bytes(b'{"version":1,"extra":true}')
-    assert device_key.read_device_config(home33) is None
+    assert device_key.read_device_config(home) is None

@@ -193,11 +193,8 @@ async def test_main_epoch_16_advances_all_final_shapes_to_17(tmp_path):
     # attention message replies took port + 3; shared epoch 21 (port + 4) owns
     # RELAY_ASSIGNMENT_SENDERS, MCP_MEMORY_EXCLUSION, and IDEMPOTENT_CHILD_RUN_SPAWN;
     # epoch 22 (port + 5) owns SESSION_TREE_BUDGET_RESIDENT_V1; epoch 23 (port + 6) owns
-    # SESSION_TREE_BUDGET_MUTATION.
-    # The relay effect witness takes feature-only epoch 27.
-    # Signed status and its receiver store share feature-only epoch 29.
-    # Mesh device issuer takes 34, device config takes 35.
-    assert storage_format.writer_epoch() == 35
+    # SESSION_TREE_BUDGET_MUTATION; every agent-mesh feature shares epoch 24 (port + 7).
+    assert storage_format.writer_epoch() == port + 7
     feature = storage_format.StorageFeature
     shipped = {
         feature.SESSION_TREE_BUDGET,
@@ -224,16 +221,12 @@ async def test_main_epoch_16_advances_all_final_shapes_to_17(tmp_path):
         feature.IDEMPOTENT_CHILD_RUN_SPAWN: port + 4,
         feature.SESSION_TREE_BUDGET_RESIDENT_V1: port + 5,
         feature.SESSION_TREE_BUDGET_MUTATION: port + 6,
-        feature.MESH_AUTHORITY: 24,
-        feature.VERIFIED_ATTENTION_REPLY: 25,
-        feature.RELAY_INBOX_EFFECT: 27,
-        feature.MESH_STATUS: 29,
-        feature.MESH_STATUS_RECEIVERS: 29,
-        feature.ROOT_AUTHORIZATION: 30,
-        feature.MESH_CONTROL_DISPATCH: 32,
-        feature.ORCHESTRATOR_LAUNCHER: 32,
-        feature.MESH_DEVICE_ISSUER: 34,
-        feature.MESH_DEVICE_CONFIG: 35,
+        **dict.fromkeys((
+            feature.MESH_AUTHORITY, feature.VERIFIED_ATTENTION_REPLY, feature.RELAY_INBOX_EFFECT,
+            feature.MESH_STATUS, feature.MESH_STATUS_RECEIVERS, feature.ROOT_AUTHORIZATION,
+            feature.MESH_CONTROL_DISPATCH, feature.ORCHESTRATOR_LAUNCHER, feature.MESH_DEVICE_ISSUER,
+            feature.MESH_DEVICE_CONFIG,
+        ), port + 7),
     }
     limits, policy = BudgetLimits(5, 100, 5), BudgetWindowPolicy((70, 90))
     wire = {"session_tree_budget": asdict(limits), "session_tree_budget_window": policy.to_wire()}

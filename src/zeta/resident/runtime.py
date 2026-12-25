@@ -61,7 +61,6 @@ from ..runtime.loop import AgentLoop
 from ..runtime.offload import join_offload
 from ..runtime.prompt_resume import resume_prompt
 from ..storage_format import (
-    RELAY_EFFECT_EPOCH,
     StorageFeature,
     StorageFormatError,
     feature_enabled,
@@ -403,7 +402,7 @@ def _validate_resident_target(
                 f"invalid relay assignment sender policy: {exc}",
                 exit_code=EXIT_POLICY_INVALID,
             ) from exc
-        if not senders and (manager.observed_storage_epoch < RELAY_EFFECT_EPOCH
+        if not senders and (not feature_enabled(manager.observed_storage_epoch, StorageFeature.RELAY_INBOX_EFFECT)
                             or AuthorityPolicy(home).inspect().receiving != "ready"):
             raise ResidentStartupError(
                 f"session {session_id} has no authorized relay assignment senders configured",

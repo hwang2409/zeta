@@ -77,16 +77,6 @@ async def activate_policy(client, request_id, params, controller):
     return await _work(client, job)
 
 
-async def recover(client, request_id, params, controller):
-    def job():
-        w.exact(params, "recovery expected_state_revision")
-        expected = w.integer(params["expected_state_revision"], 1)
-        result = asdict(_policy(client).recover(params["recovery"], expected))
-        return {key: value for key, value in result.items() if key not in {"issuer_key_id", "duplicate"}}
-
-    return await _work(client, job)
-
-
 async def watch_mismatches(server):
     """Relay the authority owner's existing deduplicated event, not its evidence."""
     import asyncio
@@ -185,7 +175,6 @@ METHODS = (
     ResourceMethod("mesh_inspect", Access.READ, inspect, since="1.1"),
     ResourceMethod("mesh_attest", Access.CONTROLLER_WRITE, attest, since="1.1"),
     ResourceMethod("mesh_activate_policy", Access.CONTROLLER_WRITE, activate_policy, since="1.1"),
-    ResourceMethod("mesh_recover", Access.CONTROLLER_WRITE, recover, since="1.1"),
     ResourceMethod("mesh_root_authorization_list", Access.READ, root_list, since="1.1"),
     ResourceMethod("mesh_root_authorization_begin", Access.TRUSTED_CONTROLLER_WRITE, root_begin, since="1.1", direct_only=True),
     ResourceMethod("mesh_root_authorization_complete", Access.TRUSTED_CONTROLLER_WRITE, root_complete, since="1.1", direct_only=True),

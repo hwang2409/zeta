@@ -627,7 +627,6 @@ ordinary request on the same connection runs (see "ordering and lifecycle rules"
 | `mesh_inspect` | `1.1` | `mesh_authority_v1` | `read` | no |
 | `mesh_attest` | `1.1` | `mesh_authority_v1` | `controller_write` | no |
 | `mesh_activate_policy` | `1.1` | `mesh_authority_v1` | `controller_write` | no |
-| `mesh_recover` | `1.1` | `mesh_authority_v1` | `controller_write` | no |
 | `mesh_root_authorization_list` | `1.1` | `mesh_authority_v1` | `read` | no |
 | `mesh_root_authorization_begin` | `1.1` | `mesh_authority_v1` | `trusted_controller_write` | no |
 | `mesh_root_authorization_complete` | `1.1` | `mesh_authority_v1` | `trusted_controller_write` | no |
@@ -824,7 +823,7 @@ message includes `author` (`user` or `agent`) and `authority` (`information` or
 and unsigned relay messages are always `information`. The addressed top-level
 session's exact `relay_assignment_senders` allowlist narrows eligible senders;
 it does not grant authority to unsigned messages or upgrade existing records.
-With the feature-only relay inbox effect epoch (27), a signed relay message can
+At the mesh storage epoch (24), a signed relay message can
 be a `trusted_assignment` only after Zeta verifies the negotiated opaque
 `authority_envelope`, accepts the exact local inbox effect, and proves its
 joined receipt. `authority_carried` is a transport result, not an admission.
@@ -2145,8 +2144,8 @@ An Attention row has two optional fields:
 
 An inbox reply closes only the named item, and only when the trusted
 receiving adapter supplies an exact `attention.reply` that `AuthorityPolicy`
-accepts from an authenticated operator-originated source or the operator root.
-This requires feature-branch storage epoch 25. An unsigned reply, even from
+accepts from an authenticated operator-originated source.
+This requires storage epoch 24. An unsigned reply, even from
 local user text, or a reply that fails admission does not close the item.
 This slice adds no public signed inbox request; `project_inbox_send` remains
 unsigned. A direct local resolution is a separate action.
@@ -4614,7 +4613,7 @@ flowchart LR
     E --> F["Root proof remains separate"]
 ```
 
-- on an idle epoch-30 home, enroll only the exported base64url ed25519 public key with
+- on an idle epoch-24 home, enroll only the exported base64url ed25519 public key with
   `zeta mesh controller enroll --name NAME --public-key PUBLIC_KEY_FILE`. use `rotate` or
   `revoke` with `--expected-generation N`. no command takes the private key. `list` is offline too.
 - at protocol 1.1 or later, request and check both `serve_controller_auth_v1` and
@@ -4764,7 +4763,6 @@ local check/write unavailable → leave cursor unacknowledged → retry
 The receiver retains at most 256 enrolled identities. Expiry removes the current
 head, not the enrollment slot. A verified certificate rotation reuses its
 identity; revocation releases the slot only after the receiver state change.
-The epoch-28 receiver store does not persist `wake_facts` or history.
 
 ### process status
 
@@ -5942,8 +5940,8 @@ negotiate a feature sees the behavior from before the feature existed.
 | `memory_profile_kinds` | `state_read_v1` | none | `state_memory` and `state_memory_detail` report the real kind of entries in projects with a non-default memory profile instead of `legacy`, and the `kind` filter accepts those kinds |
 | `project_memory_entry_ops_v1` | `project_writes_v1` | none | `project_memory_update` format 2 accepts `add` and `update`; without it they return `-32602` |
 | `mesh_status_v1` | none | none | Publish closed signed status and read verified mesh snapshots. |
-| `mesh_authority_v1` | none | none | Inspect public authority, attest active deliveries, activate signed policy, and recover with signed CAS. |
-| `serve_controller_auth_v1` | none | none | Authenticate a named controller by direct challenge-response on an enrolled epoch-30 home. |
+| `mesh_authority_v1` | none | none | Inspect public authority, attest active deliveries, and activate signed policy. |
+| `serve_controller_auth_v1` | none | none | Authenticate a named controller by direct challenge-response on an enrolled epoch-24 home. |
 | `inbox_reply_to_v1` | `project_writes_v1` | none | `project_inbox_send` accepts `mutation.in_reply_to`, the id of the attention item the message answers; without it the field returns `-32602` |
 | `home_settings_v1` | none | none | enables the [home settings](#home-settings-home_settings_v1-feature) resource family |
 | `agent_run_catalog_v1` | none | none | enables the [agent run catalog](#agent-run-catalog-agent_run_catalog_v1-feature) resource family |

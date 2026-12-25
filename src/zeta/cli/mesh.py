@@ -24,7 +24,7 @@ from ..authority.autonomy_source import SOURCE_PATH
 from ..authority.controller_policy import PolicyUnavailable, offline_command
 from ..authority.distribution import DistributeResult, run_distribute
 from ..authority.join import STATUS_GRANT_HINT, JoinLock, check_invite_preconditions
-from ..storage_format import StorageFeature, StorageFormatError, feature_enabled, verify
+from ..storage_format import StorageFormatError
 from ._hidden_input import read_hidden_input
 
 _MAX_ANSWER_BYTES = 64
@@ -143,8 +143,7 @@ def _activate(args, policy: AuthorityPolicy, home: Path) -> int:
     with join_lock(home) as lock:
         result = AutonomySource(policy).activate(args.expected_state_revision, held_lock=lock)
         print(json.dumps(asdict(result), sort_keys=True), flush=True)
-        if feature_enabled(verify(home).writer_epoch, StorageFeature.MESH_DEVICE_ISSUER):
-            _report_distribution(policy, held_lock=lock)
+        _report_distribution(policy, held_lock=lock)
     return 0
 
 

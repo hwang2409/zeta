@@ -46,7 +46,7 @@ class SimulatedCrash(RuntimeError):
 
 @pytest.fixture
 def session_home(tmp_path):
-    trust = make_trust(tmp_path, epoch=31)
+    trust = make_trust(tmp_path)
     bootstrap_signed(trust)
     manager = SessionManager(tmp_path)
     trust.policy = AuthorityPolicy(tmp_path, sessions=manager, clock=trust.clock)
@@ -77,7 +77,7 @@ def bootstrap_signed(trust, *, device="receiver", project="example", child_spawn
 
 
 def provision_budget(home):
-    trust = make_trust(home, epoch=31)
+    trust = make_trust(home)
     bootstrap_signed(trust)
     manager = SessionManager(home)
     trust.policy = AuthorityPolicy(home, sessions=manager, clock=trust.clock)
@@ -98,8 +98,7 @@ def prepare(home, *, legacy=False):
 
 def mesh_admit(trust, *, operation=ID, facts=None, **envelope):
     facts = facts or AdmissionFacts(session=SessionPreparation(lambda _: prepare(trust.home)))
-    return trust.policy.admit(trust.envelope("session.create", PAYLOAD, operation=operation, one_shot=False,
-                                              certificate_id=trust.session_certificate, **envelope),
+    return trust.policy.admit(trust.envelope("session.create", PAYLOAD, operation=operation, certificate_id=trust.session_certificate, **envelope),
                               PAYLOAD, TARGET, facts)
 
 
@@ -288,8 +287,7 @@ def test_expired_mismatch_globally_refuses_and_emits_only_on_set_change(session_
     import hashlib
 
     trust, _ = session_home
-    unrelated = trust.envelope("work.request", b"work", operation="unrelated", one_shot=False,
-                               certificate_id=trust.session_certificate)
+    unrelated = trust.envelope("work.request", b"work", operation="unrelated", certificate_id=trust.session_certificate)
     previous = trust.policy.admit(unrelated, b"work", TARGET, AdmissionFacts())
     commit = store.Transaction.commit
 
@@ -359,8 +357,7 @@ def test_fresh_policy_refuses_missing_or_corrupt_accepted_effect(session_home, d
             assert fresh.inspect().receiving == 'invalid'
             return
         request = {
-            'admit': lambda: fresh.admit(trust.envelope('work.request', b'', operation='unrelated', one_shot=False,
-                                                       certificate_id=trust.session_certificate),
+            'admit': lambda: fresh.admit(trust.envelope('work.request', b'', operation='unrelated', certificate_id=trust.session_certificate),
                                          b'', TARGET, AdmissionFacts()),
             'activate': lambda: fresh.activate_policy(trust.root_sign(trust.successor()), revision),
             'reconcile': fresh.reconcile,
@@ -555,3 +552,37 @@ def test_launcher_budget_is_bounded_by_exact_accepted_node(session_home):
                 assert stored == config and not used
         finally:
             opened.store.close()
+
+
+@pytest.mark.platform
+@pytest.mark.asyncio
+async def test_old_format_budget_roots_deny_mesh_work_without_a_counter(session_home):
+    from zeta.core.session_tree_budget import BudgetConfig
+    from zeta.storage_format import WRITER_EPOCH, advance
+
+    trust, _ = session_home
+    home = trust.home / "budget-home"
+    await asyncio.to_thread(advance, home, expected_epoch=0, target_epoch=WRITER_EPOCH)
+    limits = BudgetLimits(10, 1000, 10)
+    owners = {}
+    for name, root in (("v1", "1" * 32), ("v4", "4" * 32), ("cleared", "c" * 32)):
+        (home / "sessions" / root).mkdir(parents=True)
+        owner = SessionTreeBudget(home, root, "a" * 32)
+        await owner.create(limits)
+        if name != "v1":
+            await owner.set_config(f"op-{name}", BudgetConfig(limits, None))
+        owners[name] = owner
+    turn = await owners["cleared"].admit_turn(BudgetSource("c" * 32, "foreground"))
+    live = await turn.admit_attempt()
+    await owners["cleared"].set_config("op-clear", None)
+    states = {name: (await owner.combined_snapshot()) for name, owner in owners.items()}
+    assert {name: snap.accounting_state for name, snap in states.items()} == {
+        "v1": "no_daily_counter", "v4": "no_daily_counter", "cleared": "unconfigured"}
+    # A cleared root still reports the attempt that holds a live marker.
+    assert states["cleared"].in_flight == 1
+    for name, owner in owners.items():
+        envelope = trust.envelope("work.request", b"", operation=f"work-{name}", certificate_id=trust.session_certificate)
+        admission = await asyncio.to_thread(trust.policy.admit, envelope, b"", TARGET, AdmissionFacts(budget=owner))
+        assert (admission.result, admission.reason) == ("deny", "budget_counter_unavailable"), name
+    await live.settle({"input_tokens": 1, "output_tokens": 0})
+    await turn.retire()

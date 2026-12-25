@@ -16,23 +16,15 @@ from pathlib import Path
 
 from .._unix_permissions import Absent, private_dir
 from ..core.session_files import atomic_publish_file
-from ..storage_format import (
-    RELAY_EFFECT_EPOCH,
-    ROOT_AUTHORIZATION_EPOCH,
-    STATUS_FACTS_EPOCH,
-    StorageFeature,
-    StorageFormatError,
-    feature_enabled,
-    verify,
-)
+from ..storage_format import StorageFeature, feature_enabled, verify
 from . import root_authorization as r
 from . import wire as w
 
 _MAX_BYTES = 64 << 20
 CAPACITY = {"roots": 1024, "certificates": 4096, "replay": 50_000, "receipts": 50_000}
 REASONS = {
-    "permit": {"policy_grant", "root_one_shot", "offline_recovery"},
-    "tap_required": {"policy_requires_tap", "one_way_root_required"},
+    "permit": {"policy_grant", "offline_recovery"},
+    "tap_required": {"policy_requires_tap"},
     "deny": {"policy_denied", "assignment_limit", "budget_exhausted", "budget_counter_unavailable", "effect_not_started"},
 }
 LEASE = timedelta(minutes=10)
@@ -148,8 +140,8 @@ def security_head(state: dict | None) -> SecurityHead:
 
 @contextmanager
 def locked(home: Path, epoch: int, *, pinned_fd: int | None = None, nonblocking=False):
-    """Acquire the epoch-28 status fence before any authority transaction."""
-    from ..mesh_status.store import authority_fence, enabled, receiver_held
+    """Acquire the mesh status fence before any authority transaction."""
+    from ..mesh_status.store import authority_fence, receiver_held
 
     w.require(feature_enabled(epoch, StorageFeature.MESH_AUTHORITY), "feature_disabled")
     w.require(not authority_held() and not receiver_held(), "authority_lock_order")
@@ -165,7 +157,7 @@ def locked(home: Path, epoch: int, *, pinned_fd: int | None = None, nonblocking=
             with _locked_fd(pinned_fd, epoch, nonblocking) as store:
                 yield store
         finally:
-            if enabled(epoch) and store is not None and store.changed_head is not None:
+            if store is not None and store.changed_head is not None:
                 from ..mesh_status.receiver import reconcile_authority_commit
 
                 reconcile_authority_commit(home, *store.changed_head)
@@ -274,90 +266,33 @@ class Transaction:
         except FileNotFoundError:
             return None
 
-    def stage_present(self) -> bool:
-        from .upgrade import STAGE
-
+    def read(self) -> AuthorityState | None:
         try:
-            with self._mesh(False) as dfd:
-                os.stat(STAGE, dir_fd=dfd, follow_symlinks=False)
-        except FileNotFoundError:
-            return False
-        return True
-
-    def read(self, *, migrating: bool = False, offline_upgrade: bool = False) -> AuthorityState | None:
-        rooted = self.epoch >= ROOT_AUTHORIZATION_EPOCH
-        try:
-            w.require(not rooted or offline_upgrade or not self.stage_present(), "root_migration_incomplete")
             state = self.read_json("authority.json", _MAX_BYTES)
             if state is None:
                 return None
-            witnessed = self.epoch >= RELAY_EFFECT_EPOCH
-            if migrating:
-                presence = {"effect_digest" in row for row in state["replay"]}
-                w.require(len(presence) <= 1 and (not witnessed or presence != {False}))
-                witnessed = presence == {True}
-            join_errors = set() if witnessed and not migrating else None
-            validate(state, witnessed=witnessed, relay_join_errors=join_errors, status_facts=self.epoch >= STATUS_FACTS_EPOCH, rooted=rooted,
-                     control=feature_enabled(self.epoch, StorageFeature.MESH_CONTROL_DISPATCH),
-                     issuer=feature_enabled(self.epoch, StorageFeature.MESH_DEVICE_ISSUER))
-            if migrating and self.epoch < RELAY_EFFECT_EPOCH:
-                w.require(all(relay_id(row) is None for row in state["replay"]))
-            if feature_enabled(self.epoch, StorageFeature.MESH_STATUS_RECEIVERS):
-                self._head = security_head(state)
-            return AuthorityState(state, join_errors or set())
+            join_errors = set()
+            validate(state, relay_join_errors=join_errors)
+            self._head = security_head(state)
+            return AuthorityState(state, join_errors)
         except (OSError, w.AuthorityRefusal, OverflowError, RecursionError, TypeError, KeyError):
             security_event()
-            raise w.AuthorityRefusal("root_migration_incomplete" if rooted else "invalid_store") from None
+            raise w.AuthorityRefusal("invalid_store") from None
 
     def commit(self, state: dict, now: str) -> None:
         state["state_revision"] += 1
         state["updated_at"] = now
-        self._publish(state, witnessed=self.epoch >= RELAY_EFFECT_EPOCH)
-        if feature_enabled(self.epoch, StorageFeature.MESH_STATUS_RECEIVERS):
-            head = security_head(state)
-            if self._head is None or head.digest != self._head.digest:
-                self.changed_head = (head, w.timestamp(now))
-            elif self.changed_head is not None:
-                self.changed_head = (head, self.changed_head[1])
-            self._head = head
-
-    def _publish(self, state, *, witnessed):
-        validate(state, witnessed=witnessed, status_facts=self.epoch >= STATUS_FACTS_EPOCH,
-                 rooted=self.epoch >= ROOT_AUTHORIZATION_EPOCH,
-                 control=feature_enabled(self.epoch, StorageFeature.MESH_CONTROL_DISPATCH),
-                 issuer=feature_enabled(self.epoch, StorageFeature.MESH_DEVICE_ISSUER))
+        validate(state)
         raw = w.canonical(state)
         w.require(len(raw) <= _MAX_BYTES, "authority_capacity")
         with self._mesh(True) as dfd:
             atomic_publish_file(dfd, "authority.json", raw)
-
-
-def check_root_writer(home_fd: int, epoch: int) -> None:
-    """Refuse a rooted writer while its authority migration is incomplete."""
-    try:
-        Transaction(home_fd, epoch).read()
-    except w.AuthorityRefusal:
-        raise StorageFormatError("root_migration_incomplete") from None
-
-
-def migrate_relay_effects(fd: int, epoch: int) -> None:
-    # A newly created staging home cannot contain authority. In particular,
-    # session publication can initialize such a home under another authority lock.
-    try:
-        os.stat("mesh", dir_fd=fd, follow_symlinks=False)
-    except FileNotFoundError:
-        return
-    with _locked_fd(fd, epoch, False) as store:
-        state = store.read(migrating=True)
-        if state is None or not state["replay"]:
-            return
-        if "effect_digest" not in state["replay"][0]:
-            for row in state["replay"]:
-                row["effect_digest"] = None
-            store._publish(state, witnessed=True)
-        elif epoch < RELAY_EFFECT_EPOCH:
-            with store._mesh(False) as mesh:
-                os.fsync(mesh)
+        head = security_head(state)
+        if self._head is None or head.digest != self._head.digest:
+            self.changed_head = (head, w.timestamp(now))
+        elif self.changed_head is not None:
+            self.changed_head = (head, self.changed_head[1])
+        self._head = head
 
 
 @dataclass(frozen=True, slots=True)
@@ -450,11 +385,10 @@ def validate_revocation_targets(state: dict, rows: dict) -> None:
               "invalid_revocation_target")
 
 
-def validate(state: dict, *, witnessed: bool, relay_join_errors=None, status_facts=False, rooted=False, control=False,
-             issuer=False) -> None:
+def validate(state: dict, *, relay_join_errors=None) -> None:
     w.exact(dict(state), "version state_revision updated_at roots certificates policy_head active_policy replay receipts"
-            + (" root_authorizations" if rooted else ""))
-    w.require(w.integer(state["version"]) == (2 if rooted else 1))
+            " root_authorizations")
+    w.require(w.integer(state["version"]) == 2)
     w.integer(state["state_revision"], 1)
     w.timestamp(state["updated_at"])
     for name, limit in CAPACITY.items():
@@ -464,7 +398,7 @@ def validate(state: dict, *, witnessed: bool, relay_join_errors=None, status_fac
     active = {}
     for row in state["roots"]:
         role = w.enum(row["role"], {"operator_root", "recovery_root"})
-        if rooted and role == "operator_root":
+        if role == "operator_root":
             w.exact(row, "role key_id descriptor status not_before not_after installed_at retired_at counter")
             descriptor = r.descriptor(row["descriptor"])
             w.require((row["key_id"], row["not_before"], row["not_after"]) ==
@@ -484,10 +418,9 @@ def validate(state: dict, *, witnessed: bool, relay_join_errors=None, status_fac
         else:
             w.require(role == "operator_root" and w.timestamp(row["retired_at"]) >= installed)
     w.require(active.keys() == {"operator_root", "recovery_root"})
-    if rooted:
-        from .root_effects import validate_rows
+    from .root_effects import validate_rows
 
-        validate_rows(state["root_authorizations"], {key for key, item in root_ids.items() if item["role"] == "operator_root"})
+    validate_rows(state["root_authorizations"], {key for key, item in root_ids.items() if item["role"] == "operator_root"})
     operator = active["operator_root"]
     head = w.exact(state["policy_head"], "policy_digest revision revocations")
     w.digest(head["policy_digest"])
@@ -496,45 +429,29 @@ def validate(state: dict, *, witnessed: bool, relay_join_errors=None, status_fac
     revoked = revocation_map(head["revocations"])
     policy = state["active_policy"]
     if policy is not None:
-        w.exact(policy, "policy_digest tbs activated_at " + ("proof_receipt" if rooted else "signature"))
+        w.exact(policy, "policy_digest tbs activated_at proof_receipt")
         w.timestamp(policy["activated_at"])
         tbs = policy["tbs"]
-        if rooted:
-            validate_proof_receipt("policy", tbs, policy["proof_receipt"], operator)
-        else:
-            w.verify("policy", w.signed("policy", {"tbs": tbs, "signature": policy["signature"]}),
-                     operator["public_key"])
+        validate_proof_receipt("policy", tbs, policy["proof_receipt"], operator)
         w.require(head == {"policy_digest": w.object_digest("policy", tbs), "revision": tbs["revision"],
                            "revocations": tbs["revocations"]} and policy["policy_digest"] == head["policy_digest"])
     cert_ids = set()
     for cert in state["certificates"]:
-        w.exact(cert, "certificate_id tbs status recorded_at status_at " + ("proof_receipt" if rooted else "signature"))
+        w.exact(cert, "certificate_id tbs status recorded_at status_at proof_receipt")
         w.timestamp(cert["recorded_at"])
         w.timestamp(cert["status_at"])
         tbs = cert["tbs"]
-        if rooted:
-            r.validate_tbs("certificate", tbs)
-        else:
-            signed = w.signed("certificate", {"tbs": tbs, "signature": cert["signature"]})
+        r.validate_tbs("certificate", tbs)
         cid = w.object_digest("certificate", tbs)
         w.require(cert["certificate_id"] == cid and cid not in cert_ids and tbs["subject_key_id"] not in root_ids)
         cert_ids.add(cid)
         issuer = root_ids.get(tbs["issuer_root_key_id"])
         status = w.enum(cert["status"], {"active", "revoked", "expired", "retired"})
-        if rooted and issuer is None and status == "retired":
-            # A verified v1 certificate remains a historical revocation target,
-            # not an executable credential or alternate proof format.
-            w.exact(cert["proof_receipt"], "legacy_signature_digest")
-            w.digest(cert["proof_receipt"]["legacy_signature_digest"])
-        else:
-            w.require(issuer is not None and issuer["role"] == "operator_root")
-            w.within(root_bounds(tbs), root_bounds(issuer))
-            if rooted:
-                validate_proof_receipt("certificate", tbs, cert["proof_receipt"], issuer)
-            else:
-                w.verify("certificate", signed, issuer["public_key"])
+        w.require(issuer is not None and issuer["role"] == "operator_root")
+        w.within(root_bounds(tbs), root_bounds(issuer))
+        validate_proof_receipt("certificate", tbs, cert["proof_receipt"], issuer)
         if status == "retired":
-            w.require(issuer is None or issuer["retired_at"] == cert["status_at"])
+            w.require(issuer["retired_at"] == cert["status_at"])
         else:
             w.require(policy is not None and issuer is operator)
             rows = matched_revocations(cert, revoked)
@@ -544,12 +461,9 @@ def validate(state: dict, *, witnessed: bool, relay_join_errors=None, status_fac
                 w.require(cert["status_at"] == cert["recorded_at"])
             else:
                 w.require(status == "expired" and cert["status_at"] == tbs["not_after"])
-    if issuer:
-        w.require(all(not (kind == "subject_key" and key in root_ids) for kind, key in revoked),
-                  "invalid_revocation_target")
-    else:
-        validate_revocation_targets(state, revoked)
-    _validate_replay(state, witnessed=witnessed, relay_join_errors=relay_join_errors, status_facts=status_facts, control=control)
+    w.require(all(not (kind == "subject_key" and key in root_ids) for kind, key in revoked),
+              "invalid_revocation_target")
+    _validate_replay(state, relay_join_errors=relay_join_errors)
 
 
 def validate_proof_receipt(kind, tbs, receipt, root):
@@ -567,7 +481,7 @@ def validate_proof_receipt(kind, tbs, receipt, root):
         w.require(receipt["counter"] is receipt["condition"] is None)
 
 
-def _validate_replay(state: dict, *, witnessed: bool, relay_join_errors, status_facts, control) -> None:
+def _validate_replay(state: dict, *, relay_join_errors) -> None:
     receipts = defaultdict(list)
     relay_rows = defaultdict(list)
     for row in state["receipts"]:
@@ -582,8 +496,7 @@ def _validate_replay(state: dict, *, witnessed: bool, relay_join_errors, status_
         receipts[rid].append(row)
     seen, sessions = set(), set()
     for row in state["replay"]:
-        w.exact(row, _ROW + (" effect_digest" if witnessed else "")
-                + (" tap_expires_at" if status_facts and "tap_expires_at" in row else ""))
+        w.exact(row, _ROW + " effect_digest" + (" tap_expires_at" if "tap_expires_at" in row else ""))
         for key in ("issuer_key_id", "target_digest", "envelope_digest", "payload_digest"):
             w.digest(row[key])
         w.oid(row["operation_id"])
@@ -600,9 +513,8 @@ def _validate_replay(state: dict, *, witnessed: bool, relay_join_errors, status_
             sessions.add(key[:32])
         else:
             w.require(row["session_operation_digest"] is None and row["preparation_digest"] is None)
-        mid = relay_id(row) if witnessed else None
+        mid = relay_id(row)
         if mid is not None:
-            w.require(cap != "child.spawn" or control)
             relay_rows[mid].append(row)
             w.pattern(row["effect_digest"], r"[0-9a-f]{64}")
         else:
@@ -628,7 +540,7 @@ def _validate_replay(state: dict, *, witnessed: bool, relay_join_errors, status_
                       and result == "permit" and cap != "root.recover")
         elif status == "accepted":
             effect = w.exact(row["effect"], "kind id")
-            if mid is not None and control and effect["kind"] == "control":
+            if mid is not None and effect["kind"] == "control":
                 w.require(cap in {"work.request", "child.spawn"})
                 w.pattern(effect["id"], r"[0-9a-f]{64}")
                 if joined:

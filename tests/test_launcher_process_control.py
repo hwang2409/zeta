@@ -84,7 +84,7 @@ def test_handoff_adopts_only_committed_generation(tmp_path, monkeypatch, outcome
     from zeta.tools._shared._external_identity import identity
 
     home = tmp_path / "home"
-    advance(home, expected_epoch=0, target_epoch=32)
+    advance(home, expected_epoch=0, target_epoch=24)
     surface = "headless" if transport == "inherited" else "tui"
     manager = SessionManager(home, owner_surface=surface)
     created = manager.create(provider="ollama", model="llama3.2", cwd=tmp_path, auto_project=False)

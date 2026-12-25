@@ -7,14 +7,13 @@ from pathlib import Path
 # immutable payloads, or for an intrinsic append format.
 _DURABILITY_CALLBACKS = {
     ("mesh_status/store.py", "write", "atomic_publish_file"),  # under status.fence or the exclusive epoch advance
-    ("authority/upgrade.py", "publish", "atomic_publish_file"),  # offline root migration under the exclusive format lock
-    ("authority/store.py", "_publish", "atomic_publish_file"),  # commit and migration hold the private-home authority lock
-    # Epoch-32 control custody: each write holds the authority lock and the custody flock.
+    ("authority/store.py", "commit", "atomic_publish_file"),  # commit holds the private-home authority lock
+    # Mesh control custody: each write holds the authority lock and the custody flock.
     ("orchestrator_launcher/custody.py", "prepare", "atomic_publish_file"),
     ("orchestrator_launcher/custody.py", "commit_initial_work", "atomic_publish_file"),
     ("orchestrator_launcher/recovery.py", "_pending", "atomic_publish_file"),
     ("orchestrator_launcher/recovery.py", "_record", "atomic_publish_file"),
-    ("orchestrator_launcher/storage.py", "publish", "atomic_publish_file"),  # epoch-32 gated, under the proven launcher flock
+    ("orchestrator_launcher/storage.py", "publish", "atomic_publish_file"),  # mesh-epoch gated, under the proven launcher flock
     ("core/session.py", "create", "atomic_publish_file"),  # private operation staging
     ("core/session_operation/transaction.py", "finalize", "atomic_publish_file"),  # under stripe and generation pin, gated for v1/v2
     ("core/child_spawn_operation/__init__.py", "_publish_aggregate_locked", "atomic_publish_file"),  # under operation owner + aggregate flock, epoch 21 gated
@@ -135,7 +134,6 @@ _RAW_DELETION = {
     ("cli/process_name.py", "_materialize_alias", "unlink"),
     ("cli/process_name.py", "_cleanup_old_aliases", "unlink"),
     ("accounts/logout.py", "_remove_directory_files", "unlink"),
-    ("authority/upgrade.py", "publish", "unlink"),  # retire the stage after the authority and manifest commit
     # Removes only the device key this call created with O_EXCL when its first write fails.
     ("mesh_status/device_key.py", "_create_key_exclusive", "unlink"),
     ("accounts/publication.py", "atomic_publish", "unlink"),

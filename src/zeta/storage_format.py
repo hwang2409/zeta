@@ -28,9 +28,7 @@ from .mesh_status.bootstrap import _initialize_fresh_mesh_status, _publish_forma
 from .mesh_status.formats import MESH_KEY_SETS
 from .session_incarnation import migrate_incarnations
 
-WRITER_EPOCH: Final = 35
-STATUS_FACTS_EPOCH: Final = 28
-RELAY_EFFECT_EPOCH: Final = 27
+WRITER_EPOCH: Final = 24
 P06_FEATURE_EPOCH: Final = 6
 CHILD_QUESTION_STATES: Final = frozenset({"pending", "answered", "withdrawn"})
 
@@ -113,15 +111,15 @@ FEATURE_EPOCHS: Final[dict[StorageFeature, int]] = {
     StorageFeature.SESSION_TREE_BUDGET_MUTATION: 23,
     StorageFeature.SESSION_TREE_BUDGET_RESIDENT_V1: 22,
     StorageFeature.MESH_AUTHORITY: 24,
-    StorageFeature.ROOT_AUTHORIZATION: 30,
-    StorageFeature.RELAY_INBOX_EFFECT: 27,
-    StorageFeature.MESH_STATUS: 29,
-    StorageFeature.MESH_STATUS_RECEIVERS: 29,
-    StorageFeature.VERIFIED_ATTENTION_REPLY: 25,
-    StorageFeature.MESH_CONTROL_DISPATCH: 32,
-    StorageFeature.ORCHESTRATOR_LAUNCHER: 32,
-    StorageFeature.MESH_DEVICE_ISSUER: 34,  # mesh/issuer.json cache and device certificate issuance
-    StorageFeature.MESH_DEVICE_CONFIG: 35,  # mesh/device.json device identity and signer config
+    StorageFeature.ROOT_AUTHORIZATION: 24,
+    StorageFeature.RELAY_INBOX_EFFECT: 24,
+    StorageFeature.MESH_STATUS: 24,
+    StorageFeature.MESH_STATUS_RECEIVERS: 24,
+    StorageFeature.VERIFIED_ATTENTION_REPLY: 24,
+    StorageFeature.MESH_CONTROL_DISPATCH: 24,
+    StorageFeature.ORCHESTRATOR_LAUNCHER: 24,
+    StorageFeature.MESH_DEVICE_ISSUER: 24,  # mesh/issuer.json cache and device certificate issuance
+    StorageFeature.MESH_DEVICE_CONFIG: 24,  # mesh/device.json device identity and signer config
     StorageFeature.DELIVERY_TOOL_POLICY_CHILD: 16,  # child resume lower bound and non-replayable approvals
     StorageFeature.CHILD_QUESTION_HOLD: 13,
     StorageFeature.PROVIDER_RECOVERY: 13,
@@ -131,9 +129,6 @@ FEATURE_EPOCHS: Final[dict[StorageFeature, int]] = {
     StorageFeature.APPROVAL_RESTART_REASON: 9,
     StorageFeature.INBOX_DURABLE_INTENT: 10,
 }
-
-
-ROOT_AUTHORIZATION_EPOCH: Final = FEATURE_EPOCHS[StorageFeature.ROOT_AUTHORIZATION]
 
 
 def feature_enabled(home_epoch: int, feature: StorageFeature) -> bool:
@@ -1052,8 +1047,7 @@ def _lease_home(fd: int, home: Path, home_fd: int) -> str:
         # the pid lets a waiting first start name this process; the lock is not stored state
         os.pwrite(fd, f"{os.getpid()}\n".encode(), 0)
         try:
-            if WRITER_EPOCH >= _MESH_STATUS_EPOCH:
-                _initialize_fresh_mesh_status(home_fd)
+            _initialize_fresh_mesh_status(home_fd)
             _publish_manifest(home_fd, WRITER_EPOCH)
         finally:
             os.ftruncate(fd, 0)
@@ -1117,9 +1111,6 @@ def _open_writer(home: Path, home_fd: int, identity: tuple[int, int], capability
         epoch = _read_manifest(home, home_fd)
         if epoch > capability:
             raise StorageFormatError(f"stored format {epoch} is newer than writer capability {capability}")
-        if epoch >= ROOT_AUTHORIZATION_EPOCH:
-            from .authority.store import check_root_writer
-            check_root_writer(home_fd, epoch)
         registered = _RegistryEntry(fd, os.dup(home_fd), identity, 1, epoch, {})
         _REGISTRY[identity] = registered
         return WriterLease(home, registered)
@@ -1160,21 +1151,7 @@ def offline_home(home: Path):
         yield epoch, fd
 
 
-_MESH_STATUS_EPOCH = FEATURE_EPOCHS[StorageFeature.MESH_STATUS_RECEIVERS]
-
-
-def _initialize_mesh_status(fd: int, observed: int, target: int) -> None:
-    if observed < FEATURE_EPOCHS[StorageFeature.MESH_STATUS_RECEIVERS] <= target:
-        from .mesh_status.store import initialize
-
-        try:
-            initialize(fd, observed)
-        except (OSError, ValueError) as exc:
-            raise StorageFormatError("cannot initialize mesh status") from exc
-
-
-def advance(home: str | Path, *, expected_epoch: int, target_epoch: int | None = None,
-            root_migration: Path | None = None) -> None:
+def advance(home: str | Path, *, expected_epoch: int, target_epoch: int | None = None) -> None:
     """Advance an idle home to a strictly newer supported writer epoch."""
     target = WRITER_EPOCH if target_epoch is None else target_epoch
     if target > WRITER_EPOCH or target <= expected_epoch:
@@ -1182,33 +1159,8 @@ def advance(home: str | Path, *, expected_epoch: int, target_epoch: int | None =
     path = Path(home).expanduser()
     with format_lock(), _exclusive_home(path, create=True) as fd:
         observed = _read_manifest(path, fd, absent_epoch=0)
-        root_transition = (expected_epoch, target) == (ROOT_AUTHORIZATION_EPOCH - 1, ROOT_AUTHORIZATION_EPOCH)
-        if root_migration is not None and not root_transition:
-            raise StorageFormatError("root_migration_input_unused")
-        if target >= ROOT_AUTHORIZATION_EPOCH:
-            from .authority.upgrade import publish, require_clean_upgrade_state
-            from .authority.wire import AuthorityRefusal
-
-            try:
-                if root_transition and observed in (expected_epoch, target):
-                    publish(fd, observed, root_migration, _publish_manifest)
-                    return
-                require_clean_upgrade_state(fd, observed)
-            except AuthorityRefusal as exc:
-                raise StorageFormatError(exc.code) from None
-            except OSError:
-                raise StorageFormatError("root_migration_incomplete") from None
         migration = expected_epoch < FEATURE_EPOCHS[StorageFeature.SESSION_INCARNATION] <= target
-        relay_migration = expected_epoch < RELAY_EFFECT_EPOCH <= target
-        if relay_migration and (observed == expected_epoch or observed == target == RELAY_EFFECT_EPOCH):
-            from .authority.store import migrate_relay_effects
-            from .authority.wire import AuthorityRefusal
-
-            try:
-                migrate_relay_effects(fd, observed)
-            except (OSError, AuthorityRefusal) as exc:
-                raise StorageFormatError("cannot migrate relay authority effects") from exc
-        if (migration or relay_migration) and observed == target:
+        if migration and observed == target:
             # Publication may have completed before the caller observed success.
             os.fsync(fd)
             return
@@ -1219,7 +1171,13 @@ def advance(home: str | Path, *, expected_epoch: int, target_epoch: int | None =
                 migrate_incarnations(fd)
             except (OSError, ValueError) as exc:
                 raise StorageFormatError("cannot migrate session incarnations") from exc
-        _initialize_mesh_status(fd, max(observed, RELAY_EFFECT_EPOCH) if relay_migration else observed, target)
+        if observed < FEATURE_EPOCHS[StorageFeature.MESH_STATUS_RECEIVERS] <= target:
+            from .mesh_status.store import initialize
+
+            try:
+                initialize(fd)
+            except (OSError, ValueError) as exc:
+                raise StorageFormatError("cannot initialize mesh status") from exc
         _publish_manifest(fd, target)
 
 

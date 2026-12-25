@@ -48,8 +48,8 @@ def _relay() -> FakeRelay:
 
 
 def _home(path: Path):
-    advance(path, expected_epoch=0, target_epoch=35)
-    clock = make_trust(path.parent / f"{path.name}-clock", epoch=35).clock
+    advance(path, expected_epoch=0, target_epoch=24)
+    clock = make_trust(path.parent / f"{path.name}-clock").clock
     clock.now = datetime.now(UTC)  # the in-process resident signs on the real clock
     return clock
 

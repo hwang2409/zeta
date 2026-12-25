@@ -697,10 +697,6 @@ _SESSION = {
     "mesh_attest": (_params({"capability": STRING, "target": _MESH_TARGET, "operation_id": STRING,
                              "payload_digest": STRING}), _MESH_SIGNED),
     "mesh_activate_policy": (_params({"policy": _MESH_SIGNED, "expected_state_revision": INTEGER}), _ref("MeshAuthority")),
-    "mesh_recover": (_params({"recovery": _MESH_SIGNED, "expected_state_revision": INTEGER}), _object({
-        "result": _enum("permit"), "reason": STRING, "receipt_id": STRING, "principal": STRING,
-        "authority": STRING, "policy_revision": INTEGER, "effect": OBJECT,
-    })),
     "list_sessions": (
         _object(optional={"offset": _NONNEGATIVE, "limit": {"type": "integer", "minimum": 1}, "project_id": STRING}),
         # a protocol 1.0 row has no name
