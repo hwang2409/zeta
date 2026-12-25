@@ -663,12 +663,14 @@ class RelayBridge:
 
     def _publish(self, join: Join, message: Message):
         from ..authority import AuthorityRefusal
+        from ..authority.distribution import consume_authority_object
         from ..mesh_status.transport import StatusImportDisposition, consume_status
         from .authority import receive
 
-        disposition = consume_status(self._inbox, join, self._session_id, self._project_id, message)
-        if disposition is not StatusImportDisposition.NOT_STATUS:
-            return disposition
+        for consume in (consume_authority_object, consume_status):
+            disposition = consume(self._inbox, join, self._session_id, self._project_id, message)
+            if disposition is not StatusImportDisposition.NOT_STATUS:
+                return disposition
         if message.to != join.address or message.to_session_id != self._session_id:
             raise RelayProtocolError("relay message target does not match the current join")
         if message.expires_at <= self._now() and not self._signed_receive_enabled():
