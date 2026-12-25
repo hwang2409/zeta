@@ -673,13 +673,9 @@ def test_strict_production_validators_are_bound_to_registry(
                 "version": 1, "challenge_id": challenge_id, "challenge_revision": 1,
                 "challenge_tbs": challenge, "state": "pending"}
 
-    root_row_v2 = {**root_row, "version": 2, "immutable_receipt": None, "consumed_receipt": None}
     cases = [
         ShapeCase(root_shape, lambda payload: root_effects.validate_rows([payload], {root_id}),
                   root_row, frozenset(root_row)),
-        ShapeCase("mesh.root_authorization.v2",
-                  lambda payload: root_effects.validate_rows([payload], {root_id}, receipts=True),
-                  root_row_v2, frozenset(root_row_v2)),
         ShapeCase(
             "wake_retry_message_metadata",
             validate_retry_state_metadata,
@@ -1936,4 +1932,4 @@ def test_epoch_21_combined_registry_shapes_require_single_epoch_bump() -> None:
     mesh_parent = {**same_epoch_predecessor, "writer_epoch": 23}
     combined = storage_format.registry_dump()
     compare_registry_dumps(mesh_parent, combined)
-    assert combined["writer_epoch"] == 31
+    assert combined["writer_epoch"] == 30

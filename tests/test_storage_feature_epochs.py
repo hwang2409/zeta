@@ -190,8 +190,8 @@ async def test_main_epoch_16_advances_all_final_shapes_to_17(tmp_path):
     # Attention replies took port + 3; the serve train shares port + 4.
     # The relay effect witness takes feature-only epoch 25.
     # Signed status and its receiver store share feature-only epoch 27.
-    # The resident budget has its own development epoch 29; device-join root receipts take 31.
-    assert storage_format.writer_epoch() == 31
+    # The resident budget has its own development epoch 29.
+    assert storage_format.writer_epoch() == 30
     feature = storage_format.StorageFeature
     shipped = {
         feature.SESSION_TREE_BUDGET,
@@ -225,7 +225,6 @@ async def test_main_epoch_16_advances_all_final_shapes_to_17(tmp_path):
         feature.SESSION_TREE_BUDGET_RESIDENT_V1: 29,
         feature.MESH_CONTROL_DISPATCH: 30,
         feature.ORCHESTRATOR_LAUNCHER: 30,
-        feature.MESH_DEVICE_JOIN: 31,
     }
     limits, policy = BudgetLimits(5, 100, 5), BudgetWindowPolicy((70, 90))
     wire = {"session_tree_budget": asdict(limits), "session_tree_budget_window": policy.to_wire()}
@@ -469,7 +468,6 @@ def test_idempotent_child_run_spawn_fixed_at_shared_epoch_21() -> None:
         storage_format.StorageFeature.SESSION_TREE_BUDGET_RESIDENT_V1,
         storage_format.StorageFeature.MESH_CONTROL_DISPATCH,
         storage_format.StorageFeature.ORCHESTRATOR_LAUNCHER,
-        storage_format.StorageFeature.MESH_DEVICE_JOIN,
     } == set(upgrade.features)
 
 

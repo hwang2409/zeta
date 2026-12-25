@@ -9,13 +9,6 @@ MESH_KEY_SETS: dict[str, frozenset[str]] = {
         "root_proof_digest", "verification_kind", "authenticator_counter", "state", "receipt_id",
         "authorized_at", "consumed_at", "canceled_at", "invalidated_at", "effect_result_digest",
     }),
-    # Epoch 31: the v1 row plus nullable immutable and consumed receipt snapshots (root_effects._RECEIPT).
-    "mesh.root_authorization.v2": frozenset({
-        "version", "challenge_id", "challenge_revision", "challenge_tbs", "handoff_secret_digest",
-        "root_proof_digest", "verification_kind", "authenticator_counter", "state", "receipt_id",
-        "authorized_at", "consumed_at", "canceled_at", "invalidated_at", "effect_result_digest",
-        "immutable_receipt", "consumed_receipt",
-    }),
     "zeta.mesh_control_dispatch_v1": frozenset({"key", "version", "action", "capability",
         "canonical_request", "created_at", "expires_at"}),
     "zeta.mesh_status.v1": frozenset({"tbs", "signature"}),

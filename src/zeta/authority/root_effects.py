@@ -1,9 +1,7 @@
 """Root-only execution belongs to a registered, durable domain operation.
 
 The production registry is empty. Tool approval, storage advance, and ordinary
-signed envelopes cannot obtain an owner or execute through this module. From
-epoch 31 every row carries the coordinator's immutable receipt snapshot once
-authorized and its consumed snapshot once the owner completed.
+signed envelopes cannot obtain an owner or execute through this module.
 """
 
 from __future__ import annotations
@@ -17,12 +15,10 @@ from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass
 from datetime import timedelta
 from hmac import compare_digest
-from pathlib import Path
 from types import MappingProxyType
 from typing import Protocol
 
-from ..storage_format import ACCEPTED_KEY_SETS, StorageFeature, feature_enabled
-from . import join_facts as join
+from ..storage_format import ACCEPTED_KEY_SETS
 from . import root_authorization as proof
 from . import wire as w
 
@@ -32,13 +28,7 @@ _BOUND = "operation_id target_digest payload_digest effect_kind effect_id confir
 _BINDING = _BOUND + " effect_digest capability"
 _TBS = ("version challenge_id challenge_nonce created_at expires_at root_key_id authority_security_digest "
         "policy_id policy_revision " + _BINDING)
-_ROWS = {1: ACCEPTED_KEY_SETS["mesh.root_authorization.v1"], 2: ACCEPTED_KEY_SETS["mesh.root_authorization.v2"]}
-_RECEIPT = ("version receipt_id challenge_id capability operation_id target_digest payload_digest effect_kind effect_id "
-            "effect_digest confirmation_facts root_key_id policy_id policy_revision authorization_expires_at "
-            "authorized_at verification_kind authenticator_counter root_proof_digest reason result consumed_at "
-            "owner_result_digest")
-_RECEIPT_TBS = ("challenge_id", "capability", "operation_id", "target_digest", "payload_digest", "effect_kind",
-                "effect_id", "effect_digest", "confirmation_facts", "root_key_id", "policy_id", "policy_revision")
+_ROW = ACCEPTED_KEY_SETS["mesh.root_authorization.v1"]
 _TERMINAL = {"complete", "canceled", "canceled_after_authorization", "expired", "security_invalidated"}
 _CONSUMED = {"consumed", "complete"}
 _AUTHORIZED = _CONSUMED | {"authorized", "canceled_after_authorization"}
@@ -121,8 +111,6 @@ def confirmation_facts(cap: str, value: dict) -> None:
     elif cap == "feature.first_port":
         w.exact(value, "kind revision")
         _commit(value["revision"])
-    elif cap in join.JOIN_CAPABILITIES:
-        join.confirmation_facts(cap, value)
     else:
         w.exact(value, "kind grant")
         _credential(value["grant"])
@@ -135,8 +123,6 @@ def validate_binding(row):
     for key in ("target_digest", "payload_digest"):
         w.digest(row[key])
     confirmation_facts(capability, row["confirmation_facts"])
-    if capability in join.JOIN_CAPABILITIES:
-        join.binding(row)
     w.require(digest_effect(row) == row["effect_digest"], "effect_mismatch")
 
 
@@ -148,56 +134,12 @@ def _receipt_id(tbs):
     return w.sha(b"zeta.mesh.root-receipt.v1\0" + w.canonical(tbs))
 
 
-def immutable_receipt(row) -> dict:
-    """The receipt snapshot fixed by proof acceptance; `consumed_at` and the owner result stay null."""
-    tbs = row["challenge_tbs"]
-    receipt = {key: tbs[key] for key in _RECEIPT_TBS}
-    capability = tbs["capability"]
-    expiry = join.receipt_expiry(capability, tbs) if capability in join.JOIN_CAPABILITIES else tbs["expires_at"]
-    receipt.update(version=1, receipt_id=_receipt_id(tbs), authorization_expires_at=expiry,
-                   authorized_at=row["authorized_at"], verification_kind=row["verification_kind"],
-                   authenticator_counter=row["authenticator_counter"], root_proof_digest=row["root_proof_digest"],
-                   reason="root_presence", result="permit", consumed_at=None, owner_result_digest=None)
-    return receipt
-
-
-def consumed_receipt(row) -> dict:
-    """The immutable snapshot with only the owner commit time and result digest filled in."""
-    return {**immutable_receipt(row), "consumed_at": row["consumed_at"], "owner_result_digest": row["effect_result_digest"]}
-
-
-def consumed_receipt_digest(receipt: dict) -> str:
-    return w.sha(b"zeta.mesh.root-consumed-receipt.v1\0" + w.canonical(receipt))
-
-
-@dataclass(frozen=True, slots=True)
-class Transition:
-    """One consumed root effect: both receipt snapshots and the owner's deterministic result."""
-
-    immutable_receipt: dict
-    consumed_receipt: dict
-    result: dict
-
-
-def _snapshots(row, version) -> None:
-    if version == 1:
-        return
-    authorized = row["authorized_at"] is not None
-    for snapshot in (row["immutable_receipt"], row["consumed_receipt"]):
-        w.require(snapshot is None or w.exact(snapshot, _RECEIPT) is snapshot)
-    w.require(row["immutable_receipt"] == (immutable_receipt(row) if authorized else None), "effect_mismatch")
-    w.require(row["consumed_receipt"] == (consumed_receipt(row) if row["state"] == "complete" else None),
-              "effect_mismatch")
-
-
-def validate_rows(rows, roots, *, receipts: bool = False) -> None:
+def validate_rows(rows, roots) -> None:
     w.require(type(rows) is list and len(rows) <= LIMIT, "root_authorization_capacity")
-    version = 2 if receipts else 1
     order, ids, bindings = [], set(), set()
     for row in rows:
-        w.require(type(row) is dict and row.keys() == _ROWS[version])
-        # A v2 row holds the 8-KiB TBS plus two receipt snapshots of it.
-        w.require(len(w.canonical(row)) <= (16 if version == 1 else 32) << 10 and w.integer(row["version"]) == version)
+        w.require(type(row) is dict and row.keys() == _ROW)
+        w.require(len(w.canonical(row)) <= 16 << 10 and w.integer(row["version"]) == 1)
         tbs = w.exact(row["challenge_tbs"], _TBS)
         w.require(len(w.canonical(tbs)) <= 8 << 10 and w.integer(tbs["version"]) == 1)
         cid = _challenge_id(row["challenge_id"])
@@ -246,7 +188,6 @@ def validate_rows(rows, roots, *, receipts: bool = False) -> None:
             w.digest(row["effect_result_digest"])
         else:
             w.require(row["effect_result_digest"] is None)
-        _snapshots(row, version)
     w.require(order == sorted(order))
 
 
@@ -263,18 +204,10 @@ class RootEffectOwner(Protocol):
     def recover(self, challenge_id: str) -> dict: ...
 
 
-def four_field_target(intent: dict) -> str:
-    """The slice-4 target digest: the closed four-field target under the target domain."""
-    w.require("target_source" not in intent, "effect_mismatch")
-    return w.object_digest("target", intent["target"])
-
-
 @dataclass(frozen=True, slots=True)
 class Registration:
     kind: str
-    reopen: Callable[[Path], RootEffectOwner]
-    # Pure and deterministic over the owner intent (or the owner row that stores it).
-    target_digest: Callable[[dict], str]
+    reopen: Callable[[], RootEffectOwner]
 
 
 class RootEffectRegistry:
@@ -284,20 +217,11 @@ class RootEffectRegistry:
         w.require(all(capability in w.ROOT_ONLY and w.oid(row.kind) for capability, row in entries.items()))
         self._entries = MappingProxyType(dict(entries))
 
-    def _entry(self, capability: str, effect_kind: str | None) -> Registration:
+    def resolve(self, capability: str, effect_kind: str | None = None) -> RootEffectOwner:
         registration = self._entries.get(capability)
         w.require(registration is not None and (effect_kind is None or registration.kind == effect_kind),
                   "root_effect_owner_unavailable")
-        return registration
-
-    def resolve(self, capability: str, effect_kind: str | None = None, *, home: Path) -> RootEffectOwner:
-        return self._entry(capability, effect_kind).reopen(home)
-
-    def target_digest(self, capability: str, effect_kind: str, intent: dict) -> str:
-        try:
-            return w.digest(self._entry(capability, effect_kind).target_digest(intent))
-        except (KeyError, TypeError, AttributeError):
-            raise w.AuthorityRefusal("effect_mismatch") from None
+        return registration.reopen()
 
 
 PRODUCTION_OWNERS = RootEffectRegistry({})
@@ -309,11 +233,6 @@ def _handoff(raw):
 
 def _advance(row, state, **changes):
     row.update(state=state, challenge_revision=row["challenge_revision"] + 1, **changes)
-
-
-def _complete(row, digest):
-    _advance(row, "complete", effect_result_digest=digest)
-    row["consumed_receipt"] = consumed_receipt(row)
 
 
 def _authority_security(state):
@@ -348,7 +267,7 @@ def _safe(row, owner_row):
             "device_id": target["device_id"], "project_id": target["project_id"]}
 
 
-def _binding(tbs, owner_row, registry):
+def _binding(tbs, owner_row):
     w.require(type(owner_row) is dict and owner_row.get("version") == 1, "effect_mismatch")
     # Domain owners may store extra fields. Validate only the shared projection.
     try:
@@ -359,17 +278,15 @@ def _binding(tbs, owner_row, registry):
     validate_binding(shared)
     w.require(all(tbs[key] == value for key, value in shared.items()), "effect_mismatch")
     w.target(target, tbs["capability"])
-    w.require(registry.target_digest(tbs["capability"], tbs["effect_kind"], owner_row) == tbs["target_digest"],
-              "effect_mismatch")
+    w.require(w.object_digest("target", target) == tbs["target_digest"], "effect_mismatch")
     w.integer(revision, 1)
 
 
 class RootEffectCoordinator:
     """Blocking authority → owner transactions. Adapters may run only outside locks."""
 
-    def __init__(self, transaction, clock, registry=PRODUCTION_OWNERS, *, home: Path):
+    def __init__(self, transaction, clock, registry=PRODUCTION_OWNERS):
         self._transaction = transaction
-        self._home = home
         self._clock = clock
         self._registry = registry
         self._serial = threading.RLock()
@@ -454,14 +371,14 @@ class RootEffectCoordinator:
                     item["challenge_tbs"]["effect_kind"], item["challenge_id"])):
                 tbs = row["challenge_tbs"]
                 cid = row["challenge_id"]
-                owner = self._registry.resolve(tbs["capability"], tbs["effect_kind"], home=self._home)
+                owner = self._registry.resolve(tbs["capability"], tbs["effect_kind"])
                 with owner.lock(cid) as reservation:
                     saved = reservation.read()
                     if saved is None and row["state"] == "preparing":
                         state["root_authorizations"].remove(row)
                         tx.commit(state, stamp)
                         continue
-                    _binding(tbs, saved, self._registry)
+                    _binding(tbs, saved)
                     status, owner_status = row["state"], saved["state"]
                     owner_revision = saved["owner_revision"]
                     if owner_status in {"authorized", "consuming", "complete", "canceled_after_authorization"}:
@@ -485,7 +402,7 @@ class RootEffectCoordinator:
                     elif status == "consumed" and owner_status == "consuming":
                         recover.append((owner, cid))
                     elif status == "consumed" and owner_status == "complete":
-                        _complete(row, w.digest(saved["result_digest"]))
+                        _advance(row, "complete", effect_result_digest=w.digest(saved["result_digest"]))
                         tx.commit(state, stamp)
                     else:
                         w.require((status, owner_status) in {
@@ -513,22 +430,17 @@ class RootEffectCoordinator:
 
     def reserve(self, capability: str, owner_intent: dict) -> dict:
         """Trusted domain callers only. A missing registration is a pure refusal."""
-        owner = self._registry.resolve(capability, home=self._home)
-        intent = w.decode(owner_intent)
-        # Only an owner whose target digest is over a complete signed object carries that object.
-        keys = _BOUND.replace("target_digest", "target") + (" target_source" if "target_source" in intent else "")
-        intent = w.exact(intent, keys)
-        w.target(intent["target"], capability)
-        confirmation_facts(capability, intent["confirmation_facts"])
-        digest = self._registry.target_digest(capability, intent["effect_kind"], intent)
-        source = {key: intent.pop(key) for key in ("target", "target_source") if key in intent}
-        binding = {**intent, "target_digest": digest, "capability": capability}
+        owner = self._registry.resolve(capability)
+        intent = w.exact(w.decode(owner_intent), _BOUND.replace("target_digest", "target"))
+        target = intent.pop("target")
+        w.target(target, capability)
+        binding = {**intent, "target_digest": w.object_digest("target", target), "capability": capability}
         binding["effect_digest"] = digest_effect(binding)
         validate_binding(binding)
+        self._registry.resolve(capability, binding["effect_kind"])
         from .store import active_root
 
         with self._mutate() as (tx, state, now):
-            w.require(feature_enabled(tx.epoch, StorageFeature.MESH_DEVICE_JOIN), "feature_disabled")
             rows = state["root_authorizations"]
             for row in rows:
                 tbs = row["challenge_tbs"]
@@ -537,10 +449,6 @@ class RootEffectCoordinator:
                     w.require(all(tbs[key] == value for key, value in binding.items()), "operation_conflict")
                     with owner.lock(row["challenge_id"]) as reservation:
                         return _safe(row, reservation.read())
-            if capability in join.JOIN_CAPABILITIES:
-                # The coordinator's whole five-minute window must fit inside the signed bound.
-                w.require(now + WINDOW <= join.deadline(capability, binding["confirmation_facts"]),
-                          "authorization_expired")
             w.require(len(rows) < LIMIT, "root_authorization_capacity")
             policy = state["active_policy"]
             w.require(policy is not None, "policy_required")
@@ -552,9 +460,9 @@ class RootEffectCoordinator:
                    "created_at": stamp, "expires_at": w.ts(now + WINDOW), "root_key_id": root["key_id"],
                    "authority_security_digest": _authority_security(state), "policy_id": policy["tbs"]["policy_id"],
                    "policy_revision": policy["tbs"]["revision"]}
-            row = dict.fromkeys(_ROWS[2])
-            row.update(version=2, challenge_id=cid, challenge_revision=1, challenge_tbs=tbs, state="preparing")
-            reserved = {**binding, "version": 1, "challenge_id": cid, **source, "owner_revision": 1,
+            row = dict.fromkeys(_ROW)
+            row.update(version=1, challenge_id=cid, challenge_revision=1, challenge_tbs=tbs, state="preparing")
+            reserved = {**binding, "version": 1, "challenge_id": cid, "target": target, "owner_revision": 1,
                         "state": "awaiting_authorization"}
             with owner.lock(cid) as reservation:
                 w.require(reservation.read() is None, "operation_conflict")
@@ -562,7 +470,7 @@ class RootEffectCoordinator:
                 rows.sort(key=lambda current: (current["challenge_tbs"]["created_at"], current["challenge_id"]))
                 tx.commit(state, stamp)
                 reservation.create(reserved)
-                _binding(tbs, reservation.read(), self._registry)
+                _binding(tbs, reservation.read())
                 _advance(row, "pending")
                 tx.commit(state, stamp)
                 self._row_event(row, reserved, required=True)
@@ -574,10 +482,10 @@ class RootEffectCoordinator:
         row = next((row for row in state["root_authorizations"] if row["challenge_id"] == cid), None)
         w.require(row is not None, "challenge_not_found")
         tbs = row["challenge_tbs"]
-        owner = self._registry.resolve(tbs["capability"], tbs["effect_kind"], home=self._home)
+        owner = self._registry.resolve(tbs["capability"], tbs["effect_kind"])
         with owner.lock(cid) as reservation:
             saved = reservation.read()
-            _binding(tbs, saved, self._registry)
+            _binding(tbs, saved)
             yield row, owner, reservation, saved
 
     @staticmethod
@@ -691,8 +599,6 @@ class RootEffectCoordinator:
             _advance(row, "authorized", receipt_id=receipt, root_proof_digest=evidence["proof_digest"],
                      verification_kind=evidence["verification_kind"], authenticator_counter=evidence["counter"],
                      authorized_at=stamp)
-            # Proof acceptance and the immutable receipt snapshot are one atomic commit.
-            row["immutable_receipt"] = immutable_receipt(row)
             tx.commit(state, stamp)
             locked.cas(version, state="authorized", receipt_id=receipt)
             self._row_event(row, saved)
@@ -712,12 +618,11 @@ class RootEffectCoordinator:
             self._row_event(row, saved)
             return {**_safe(row, saved), "duplicate": False}
 
-    def transition(self, capability, cid, expected_binding) -> Transition:
-        """The only receipt consumption: the coordinator's own receipt, never caller receipt or proof bytes."""
-        self._registry.resolve(capability, home=self._home)
+    def consume(self, capability, cid, expected_binding, receipt):
+        self._registry.resolve(capability)
         with self._mutate() as (tx, state, now), self._owner(state, cid) as (row, owner, locked, saved):
             tbs = row["challenge_tbs"]
-            w.require(tbs["capability"] == capability
+            w.require(tbs["capability"] == capability and row["receipt_id"] == w.digest(receipt)
                       and expected_binding == {key: tbs[key] for key in _BINDING.split()}, "effect_mismatch")
             if row["state"] != "complete":
                 if row["state"] != "authorized":
@@ -745,10 +650,9 @@ class RootEffectCoordinator:
             with self._owner(state, cid) as (row, _owner, _locked, saved):
                 w.require(saved["state"] == "complete" and saved["result_digest"] == digest, "effect_mismatch")
                 if row["state"] == "consumed":
-                    _complete(row, digest)
+                    _advance(row, "complete", effect_result_digest=digest)
                     tx.commit(state, w.ts(self._clock()))
                     self._row_event(row, saved)
                 else:
                     w.require(row["state"] == "complete" and row["effect_result_digest"] == digest, "effect_mismatch")
-                return Transition(copy.deepcopy(row["immutable_receipt"]), copy.deepcopy(row["consumed_receipt"]),
-                                  result)
+        return result

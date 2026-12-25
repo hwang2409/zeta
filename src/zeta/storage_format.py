@@ -28,7 +28,7 @@ from .mesh_status.bootstrap import _initialize_fresh_mesh_status, _publish_forma
 from .mesh_status.formats import MESH_KEY_SETS
 from .session_incarnation import migrate_incarnations
 
-WRITER_EPOCH: Final = 31
+WRITER_EPOCH: Final = 30
 STATUS_FACTS_EPOCH: Final = 26
 RELAY_EFFECT_EPOCH: Final = 25
 P06_FEATURE_EPOCH: Final = 6
@@ -76,7 +76,6 @@ class StorageFeature(StrEnum):
     SESSION_TREE_BUDGET_RESIDENT_V1 = "session_tree_budget_resident_v1"
     MESH_CONTROL_DISPATCH = "mesh_control_dispatch"
     ORCHESTRATOR_LAUNCHER = "orchestrator_launcher"
-    MESH_DEVICE_JOIN = "mesh_device_join"
     GOOGLE_ACCOUNT = "google_account"  # stored google entries stay readable; no writer
 
 
@@ -117,7 +116,6 @@ FEATURE_EPOCHS: Final[dict[StorageFeature, int]] = {
     StorageFeature.SESSION_TREE_BUDGET_RESIDENT_V1: 29,
     StorageFeature.MESH_CONTROL_DISPATCH: 30,
     StorageFeature.ORCHESTRATOR_LAUNCHER: 30,
-    StorageFeature.MESH_DEVICE_JOIN: 31,  # root rows v2: closed join capabilities and receipt snapshots
     StorageFeature.DELIVERY_TOOL_POLICY_CHILD: 16,  # child resume lower bound and non-replayable approvals
     StorageFeature.CHILD_QUESTION_HOLD: 13,
     StorageFeature.PROVIDER_RECOVERY: 13,

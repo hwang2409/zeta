@@ -82,7 +82,7 @@ class _Reservation:
 
 @pytest.fixture
 def mesh(tmp_path):
-    trust = make_trust(tmp_path / "home", epoch=31)
+    trust = make_trust(tmp_path / "home", epoch=28)
     key = ec.generate_private_key(ec.SECP256R1())
     root = bootstrap_v2(trust, key)
     domain = tmp_path / "domain"
@@ -92,7 +92,7 @@ def mesh(tmp_path):
 
 def runtime(trust, owner):
     return AuthorityPolicy(trust.home, clock=trust.clock, _root_owners=effects.RootEffectRegistry({
-        CAP: effects.Registration(KIND, lambda _home: owner, effects.four_field_target),
+        CAP: effects.Registration(KIND, lambda: owner),
     }))._root_effects
 
 
@@ -140,7 +140,7 @@ def test_reservation_one_receipt_cancel_and_no_raw_proof(mesh):
     cancel = coordinator.cancel(cid, auth["challenge_revision"])
     assert cancel["state"] == "canceled_after_authorization"
     with pytest.raises(w.AuthorityRefusal, match="^authorization_canceled$"):
-        coordinator.transition(CAP, cid, exact_binding(tbs))
+        coordinator.consume(CAP, cid, exact_binding(tbs), auth["receipt_id"])
     assert w.decode((domain / (cid + ".json")).read_bytes())["state"] == "canceled_after_authorization"
 
 
@@ -180,7 +180,7 @@ def test_restarted_owner_repairs_half_state_without_replaying_effect(mesh, monke
         with monkeypatch.context() as patch:
             patch.setattr(store.Transaction, "commit", fail)
             with pytest.raises(w.AuthorityRefusal, match="^authority_unavailable$"):
-                coordinator.transition(CAP, cid, exact_binding(tbs))
+                coordinator.consume(CAP, cid, exact_binding(tbs), auth["receipt_id"])
     assert coordinator.list() == {"availability": "unavailable", "code": "authority_unavailable"}
     # test-contract: durability only the durable domain record proves no effect at the cut.
     assert "result" not in w.decode((domain / (cid + ".json")).read_bytes())
@@ -188,9 +188,9 @@ def test_restarted_owner_repairs_half_state_without_replaying_effect(mesh, monke
     if cut == "A2":
         auth = reopened.complete(cid, handoff["handoff_secret"], assertion)
         assert auth["duplicate"] is True
-    done = reopened.transition(CAP, cid, exact_binding(tbs))
-    assert done.result["deployed"] == 1 and trust.stored()["root_authorizations"][0]["state"] == "complete"
-    assert reopened.transition(CAP, cid, exact_binding(tbs)) == done
+    result = reopened.consume(CAP, cid, exact_binding(tbs), auth["receipt_id"])
+    assert result["deployed"] == 1 and trust.stored()["root_authorizations"][0]["state"] == "complete"
+    assert reopened.consume(CAP, cid, exact_binding(tbs), auth["receipt_id"]) == result
     with pytest.raises(w.AuthorityRefusal, match="^too_late$"):
         reopened.cancel(cid, auth["challenge_revision"])
 
@@ -206,7 +206,7 @@ def test_secure_enclave_completion_verifies_mocked_os_bytes_and_retries(mesh, mo
     from zeta.authority import root_authorization as r
 
     _, key, _, domain = mesh
-    trust = make_trust(domain.parent / "enclave-home", epoch=31)
+    trust = make_trust(domain.parent / "enclave-home", epoch=28)
     root = bootstrap_v2(trust, key, kind="secure_enclave")
     coordinator = runtime(trust, TestDeployOperation(domain))
     challenge = coordinator.reserve(CAP, INTENT)
@@ -260,7 +260,7 @@ def test_durable_root_events_reach_wire_and_real_tui_render(mesh):
     trust, key, root, domain = mesh
     owner = TestDeployOperation(domain)
     policy = AuthorityPolicy(trust.home, clock=trust.clock, _root_owners=effects.RootEffectRegistry({
-        CAP: effects.Registration(KIND, lambda _home: owner, effects.four_field_target),
+        CAP: effects.Registration(KIND, lambda: owner),
     }))
     coordinator = policy._root_effects
     events = []
@@ -359,7 +359,7 @@ async def test_root_hints_render_once_in_running_tui_and_do_not_replay(mesh, tmp
     app = _test_tui_app(session_store, output)
     # test-contract: seam inject the throwaway durable owner into the normal TUI subscription.
     app._authority_policy = AuthorityPolicy(trust.home, clock=trust.clock, _root_owners=effects.RootEffectRegistry({
-        CAP: effects.Registration(KIND, lambda _home: owner, effects.four_field_target),
+        CAP: effects.Registration(KIND, lambda: owner),
     }))
     coordinator = app._authority_policy._root_effects
 
