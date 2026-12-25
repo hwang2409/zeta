@@ -4180,13 +4180,12 @@ def test_transfer_serializes_ordinary_install_with_authority(tmp_path, monkeypat
             before = installed.read_bytes() if installed.exists() else None
         else:
             mesh = destination / "mesh"
-            mesh.mkdir(mode=0o700)
+            mesh.mkdir(mode=0o700, exist_ok=True)
             (mesh / "authority.json").write_bytes(b"{}")
             before = None
         if route == "push-ssh":
-            # The standalone SSH writer refuses signed-root homes before taking a snapshot.
-            expected_error = ("mesh authority requires a zeta writer" if fault in reserved_faults
-                              else "SSH import unavailable on a configured mesh home")
+            # The standalone SSH writer refuses any home with mesh authority before taking a snapshot.
+            expected_error = "mesh authority requires a zeta writer"
         else:
             expected_error = "operation_reserved" if fault in reserved_faults else "unsafe or unavailable"
         with pytest.raises(RemoteSyncError, match=expected_error):
