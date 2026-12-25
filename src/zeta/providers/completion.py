@@ -9,6 +9,7 @@ import random
 import time
 from collections import deque
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
+from contextlib import suppress
 from contextvars import ContextVar, copy_context
 from dataclasses import dataclass, field
 from enum import Enum, auto
@@ -704,6 +705,7 @@ class CompletionRun(AsyncIterator[StreamEvent]):
         self._committed = False
         self._emitted = False
         self._closed = False
+        self._turn_retired = False
         self._attempt_salvaged = False
         self._pending: deque[StreamEvent] = deque()
         self._pending_retry: RetryPlan | None = None
@@ -739,15 +741,14 @@ class CompletionRun(AsyncIterator[StreamEvent]):
                 await self._wait_for_retry(plan)
                 self._control.budget.record_retry(plan)
             if self._attempt is None and not await self._open_attempt():
-                self._closed = True
+                await self._terminate()
                 raise RuntimeError("provider retry budget exhausted")
             assert self._attempt is not None
             try:
                 signal = await self._read_signal(self._attempt)
             except StopAsyncIteration:
                 if self._attempt_salvaged:
-                    await self._finish_attempt()
-                    self._closed = True
+                    await self._terminate()
                     raise
                 error = PrematureCompletionError(
                     "provider stream ended before completion"
@@ -755,15 +756,14 @@ class CompletionRun(AsyncIterator[StreamEvent]):
                 retry = await self._retry_and_finish(error)
                 if retry:
                     continue
-                self._closed = True
+                await self._terminate(error)
                 raise error
             except BaseException as error:
                 if isinstance(error, asyncio.CancelledError):
                     # the canceller owns the outcome: the finish gate's timeout_at
                     # turns its own cancel into TimeoutError, an outside cancel stays
                     self._fact(Decision.CANCEL, result=Result.CANCELLED)
-                    await self._finish_attempt(error)
-                    self._closed = True
+                    await self._terminate(error)
                     raise
                 context = getattr(error, "diagnostic_context", None)
                 if isinstance(context, dict):
@@ -771,7 +771,7 @@ class CompletionRun(AsyncIterator[StreamEvent]):
                 retry = await self._retry_and_finish(error)
                 if retry:
                     continue
-                self._closed = True
+                await self._terminate(error)
                 raise
             now = self._clock.now()
             self._transport_deadline = now + self._transport_idle
@@ -805,11 +805,10 @@ class CompletionRun(AsyncIterator[StreamEvent]):
                 retry = await self._retry_and_finish(event.error, event.data)
                 if retry:
                     continue
-                self._closed = True
+                await self._terminate(event.error)
             self._observe(event)
             if terminal_event:
-                self._closed = True
-                await self._finish_attempt()
+                await self._terminate()
             return event
 
     def _fact(self, trigger: Decision, *, result: Result = Result.SUCCESS,
@@ -821,7 +820,7 @@ class CompletionRun(AsyncIterator[StreamEvent]):
 
     async def _open_attempt(self) -> bool:
         now = self._clock.now()
-        if not self._control.budget.start_attempt(
+        if self._closed or not self._control.budget.start_attempt(
             self._adapter.provider,
             now,
             is_rate_limit_hold=self._rate_limit_hold,
@@ -844,8 +843,7 @@ class CompletionRun(AsyncIterator[StreamEvent]):
                     self._messages, self._tool_schemas, self._token
                 )
         except BaseException as error:
-            self._closed = True
-            await self._finish_attempt(error)
+            await self._terminate(error)
             raise
         self._transport_deadline = None
         return True
@@ -971,8 +969,8 @@ class CompletionRun(AsyncIterator[StreamEvent]):
             self._retry_usage = None
             self._reset_emitted_output()
             return True
-        except BaseException:
-            self._closed = True
+        except BaseException as exc:
+            await self._terminate(exc)
             raise
 
     def _check_auth_replay_control(self) -> None:
@@ -1365,13 +1363,22 @@ class CompletionRun(AsyncIterator[StreamEvent]):
             ),
         )
 
-    async def aclose(self) -> None:
-        if self._closed and self._attempt is None:
-            return
+    async def _terminate(self, primary: BaseException | object | None = None) -> None:
         self._closed = True
-        # the caller abandoned an unfinished attempt: an ordinary cleanup
-        # failure is reported, a control exception still propagates.
-        await self._finish_attempt(_ABANDONED)
+        try:
+            await self._finish_attempt(primary)
+        finally:
+            if not self._turn_retired:
+                self._turn_retired = True
+                if (turn := self._control.session_tree_turn) is not None:
+                    from ..core.session_tree_budget import BudgetError
+                    with suppress(BudgetError):
+                        await turn.retire()
+
+    async def aclose(self) -> None:
+        if self._closed and self._attempt is None and self._lease is None and self._turn_retired:
+            return
+        await self._terminate(_ABANDONED)
 
     @staticmethod
     def _is_unauthorized(error: object) -> bool:

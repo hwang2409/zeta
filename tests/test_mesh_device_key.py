@@ -24,7 +24,7 @@ pytestmark = pytest.mark.platform
 
 def _epoch33_home(tmp_path: Path, name: str = "device") -> Path:
     home = tmp_path / name
-    advance(home, expected_epoch=0, target_epoch=33)
+    advance(home, expected_epoch=0, target_epoch=35)
     return home
 
 
@@ -105,7 +105,7 @@ def test_unsafe_device_key_refused_and_never_repaired(tmp_path: Path, case: str)
 
 
 def test_renew_crash_between_cert_install_and_device_json_keeps_matching_key(tmp_path: Path) -> None:
-    trust = make_trust(tmp_path / "device", epoch=33)
+    trust = make_trust(tmp_path / "device", epoch=35)
     op_key = ec.generate_private_key(ec.SECP256R1())
     descriptor = bootstrap_v2(trust, op_key, kind="secure_enclave")
     grant = GRANT | {"machines": ["mini"]}
@@ -151,7 +151,7 @@ def test_renew_crash_between_cert_install_and_device_json_keeps_matching_key(tmp
     cert2_id = trust.install({"tbs": cert2_tbs, "root_proof": prove(op_key, descriptor, "certificate", cert2_tbs)})
 
     # Crash window A: cert2 installed, device.json still points to cert1 -> signer picks current (key1).
-    cfg_a, signer_a = device_key.configured_device_signer(trust.home, 33)
+    cfg_a, signer_a = device_key.configured_device_signer(trust.home, 35)
     assert cfg_a is not None and cfg_a["certificate_id"] == cert1_id
     assert signer_a is not None and signer_a.key_id == key1.key_id and signer_a.healthy()
     sig_a = signer_a.sign(b"status-a")
@@ -166,7 +166,7 @@ def test_renew_crash_between_cert_install_and_device_json_keeps_matching_key(tmp
         "status_recipient": f"front/{PROJECT}/door",
         "authority_address": "laptop/mesh/authority",
     })
-    cfg_b, signer_b = device_key.configured_device_signer(trust.home, 33)
+    cfg_b, signer_b = device_key.configured_device_signer(trust.home, 35)
     assert cfg_b is not None and cfg_b["certificate_id"] == cert2_id
     assert signer_b is not None and signer_b.key_id == key2.key_id and signer_b.healthy()
     sig_b = signer_b.sign(b"status-b")
@@ -176,7 +176,7 @@ def test_renew_crash_between_cert_install_and_device_json_keeps_matching_key(tmp
     device_key.commit_pending_key(trust.home, "mini", key2.key_id)
     stored = json.loads(device_key.device_key_path(trust.home).read_bytes())
     assert stored["pending"] is None
-    cfg_c, signer_c = device_key.configured_device_signer(trust.home, 33)
+    cfg_c, signer_c = device_key.configured_device_signer(trust.home, 35)
     assert cfg_c is not None and signer_c is not None and signer_c.key_id == key2.key_id
     w.verify_ed25519(w.binary(key2.public_key, 32), signer_c.sign(b"status-c"), b"status-c")
 
@@ -186,7 +186,7 @@ def test_renew_crash_between_cert_install_and_device_json_keeps_matching_key(tmp
 
 def test_device_config_epoch_gate_and_fail_safe(tmp_path: Path) -> None:
     home32 = tmp_path / "epoch32"
-    advance(home32, expected_epoch=0, target_epoch=32)
+    advance(home32, expected_epoch=0, target_epoch=34)
     payload = {
         "version": 1,
         "device_id": "mini",

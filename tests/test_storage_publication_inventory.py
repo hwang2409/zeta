@@ -9,17 +9,18 @@ _DURABILITY_CALLBACKS = {
     ("mesh_status/store.py", "write", "atomic_publish_file"),  # under status.fence or the exclusive epoch advance
     ("authority/upgrade.py", "publish", "atomic_publish_file"),  # offline root migration under the exclusive format lock
     ("authority/store.py", "_publish", "atomic_publish_file"),  # commit and migration hold the private-home authority lock
-    # Epoch-30 control custody: each write holds the authority lock and the custody flock.
+    # Epoch-32 control custody: each write holds the authority lock and the custody flock.
     ("orchestrator_launcher/custody.py", "prepare", "atomic_publish_file"),
     ("orchestrator_launcher/custody.py", "commit_initial_work", "atomic_publish_file"),
     ("orchestrator_launcher/recovery.py", "_pending", "atomic_publish_file"),
     ("orchestrator_launcher/recovery.py", "_record", "atomic_publish_file"),
-    ("orchestrator_launcher/storage.py", "publish", "atomic_publish_file"),  # epoch-30 gated, under the proven launcher flock
+    ("orchestrator_launcher/storage.py", "publish", "atomic_publish_file"),  # epoch-32 gated, under the proven launcher flock
     ("core/session.py", "create", "atomic_publish_file"),  # private operation staging
     ("core/session_operation/transaction.py", "finalize", "atomic_publish_file"),  # under stripe and generation pin, gated for v1/v2
     ("core/child_spawn_operation/__init__.py", "_publish_aggregate_locked", "atomic_publish_file"),  # under operation owner + aggregate flock, epoch 21 gated
     # Both ledger versions publish through this root-scoped, epoch-gated flock.
     ("core/session_tree_budget/__init__.py", "_publish", "atomic_publish_file"),
+    ("core/session_tree_budget/_receipts.py", "publish_receipt", "atomic_publish_file"),
     ("core/transcript_recovery/__init__.py", "_abandon_recovery", "write_json_file"),
     ("core/transcript_recovery/__init__.py", "reconcile_pending", "write_json_file"),
     ("core/transcript_recovery/__init__.py", "repair_transcript", "write_json_file"),

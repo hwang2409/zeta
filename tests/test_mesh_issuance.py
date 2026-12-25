@@ -71,12 +71,12 @@ class ThrowawaySEAdapter:
 
 def _setup_authority(tmp_path, *, clock_now=NOW):
     home = tmp_path / "authority"
-    advance(home, expected_epoch=0, target_epoch=32)
+    advance(home, expected_epoch=0, target_epoch=34)
     write_source(home, REV1_SOURCE.encode())
     recovery = Ed25519PrivateKey.generate()
     rec_file = tmp_path / "recovery.pub"
     rec_file.write_text(b64(public(recovery)))
-    clock = make_trust(tmp_path / "clock-donor", epoch=32).clock
+    clock = make_trust(tmp_path / "clock-donor", epoch=34).clock
     clock.now = clock_now
     policy = AuthorityPolicy(home, clock=clock)
     adapter = ThrowawaySEAdapter()
@@ -92,7 +92,7 @@ def _device_pub() -> tuple[Ed25519PrivateKey, str, str]:
 
 def test_setup_root_cli_and_autonomy_source_issuer_cache(tmp_path, monkeypatch, capsys):
     home = tmp_path / "authority"
-    advance(home, expected_epoch=0, target_epoch=32)
+    advance(home, expected_epoch=0, target_epoch=34)
     write_source(home, REV1_SOURCE.encode())
     recovery = Ed25519PrivateKey.generate()
     rec_file = tmp_path / "recovery.pub"
@@ -428,12 +428,12 @@ def test_prune_failure_after_activate_warns_not_errors(tmp_path, monkeypatch, ca
 
 def test_setup_root_re_reads_now_before_possession_tbs(tmp_path):
     home = tmp_path / "authority"
-    advance(home, expected_epoch=0, target_epoch=33)
+    advance(home, expected_epoch=0, target_epoch=35)
     write_source(home, REV1_SOURCE.encode())
     recovery = Ed25519PrivateKey.generate()
     rec_file = tmp_path / "recovery.pub"
     rec_file.write_text(b64(public(recovery)))
-    clock = make_trust(tmp_path / "clock-donor", epoch=33).clock
+    clock = make_trust(tmp_path / "clock-donor", epoch=35).clock
     clock.now = NOW
     policy = AuthorityPolicy(home, clock=clock)
 

@@ -756,7 +756,7 @@ async def test_signed_relay_recovers_exact_effect(tmp_path, monkeypatch, caplog,
     from zeta.resident._execution import _scan_new_trusted_assignments_sync
 
     home = tmp_path / ".zeta"
-    trust = await asyncio.to_thread(make_trust, home, epoch=29)
+    trust = await asyncio.to_thread(make_trust, home, epoch=31)
     _, registry, _, project = await asyncio.to_thread(_projects, tmp_path)
     registry._storage_lease.close()
     await asyncio.to_thread(bootstrap_signed, trust, device="runner", project=project.project_id)
@@ -926,7 +926,7 @@ async def test_control_ack_has_exact_durable_custody(tmp_path, monkeypatch, oper
     from zeta.relay.authority import receive
 
     home = tmp_path / ".zeta"
-    trust = await asyncio.to_thread(make_trust, home, epoch=30)
+    trust = await asyncio.to_thread(make_trust, home, epoch=32)
     _, registry, _, project = await asyncio.to_thread(_projects, tmp_path)
     registry._storage_lease.close()
     await asyncio.to_thread(bootstrap_signed, trust, device="runner", project=project.project_id)
@@ -1116,7 +1116,7 @@ async def test_refused_control_rows_are_acked_and_do_not_block_signed_work(tmp_p
     from zeta.orchestrator_launcher.custody import FILE
 
     home = tmp_path / ".zeta"
-    trust = await asyncio.to_thread(make_trust, home, epoch=30)
+    trust = await asyncio.to_thread(make_trust, home, epoch=32)
     _, registry, _, project = await asyncio.to_thread(_projects, tmp_path)
     registry._storage_lease.close()
     await asyncio.to_thread(bootstrap_signed, trust, device="runner", project=project.project_id)

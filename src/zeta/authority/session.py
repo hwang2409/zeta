@@ -1,4 +1,4 @@
-"""The epoch-22 operation reservation, proof, and startup seam."""
+"""The epoch-24 operation reservation, proof, and startup seam."""
 
 from __future__ import annotations
 
@@ -25,11 +25,11 @@ from ..core.session_publication import (
     owned_publication_attempt,
     stripe_index,
 )
-from ..core.session_tree_budget import SessionTreeBudget
-from ..core.session_tree_budget.ledger import (
+from ..core.session_tree_budget import (
     BudgetError,
     BudgetLimits,
     BudgetWindowPolicy,
+    SessionTreeBudget,
 )
 from ..storage_format import StorageFeature, feature_enabled
 from . import store as s
@@ -300,7 +300,7 @@ def _effect_evidence(manager, row, active, publication):
 
 @contextmanager
 def read_only_publication(manager, session_id):
-    # Authority excludes epoch-22 publishers. Borrow an existing stripe, but
+    # Authority excludes epoch-24 publishers. Borrow an existing stripe, but
     # never create one just to diagnose an absent or invalid claim.
     with ExitStack() as stack:
         try:
@@ -332,7 +332,7 @@ def reconcile(manager, transaction, state, row, now, active):
 
 @contextmanager
 def operation_guard(manager, *, nonblocking=False):
-    """Epoch-22 ordinary/resume guard; older homes never open mesh state."""
+    """Epoch-24 ordinary/resume guard; older homes never open mesh state."""
     if not feature_enabled(manager.observed_storage_epoch, StorageFeature.MESH_AUTHORITY):
         yield None
         return

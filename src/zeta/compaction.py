@@ -107,7 +107,7 @@ from .core.context_parts.admission import (
     RequestBudgetExceeded,
     SessionRequestAdmission,
 )
-from .core.session_tree_budget.ledger import BudgetError
+from .core.session_tree_budget import BudgetError
 from .protocol.types import (
     CompletionBackend,
     ContentBlock,

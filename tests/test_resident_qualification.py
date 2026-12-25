@@ -1,7 +1,7 @@
 """Integrated restart and host-qualification tests for ZETA-560 slice 5.
 
 Exercises the real ``zeta resident run`` and ``zeta resident health`` CLI commands
-against a disposable advanced home (resident development epoch), persistent loopback FakeRelay hub,
+against a disposable advanced home (epoch 22), persistent loopback FakeRelay hub,
 real subprocess crash/signal boundaries (``SIGKILL`` and ``SIGTERM``), live provider
 credential recovery, UTC/token boundaries, and the >200 relay-outage rollover matrix.
 """
@@ -46,6 +46,7 @@ from tests.test_resident_execution import (
     _sent_replies,
 )
 from tests.test_resident_lifecycle import (
+    _BELOW_RESIDENT_EPOCH,
     _create_resident_fixture_async,
     _enroll_relay,
     _RelayWire,
@@ -56,16 +57,14 @@ from zeta.core.session import SessionManager
 from zeta.core.session_execution import execution_owner_state
 from zeta.core.session_tree_budget import (
     RESIDENT_ASSIGNMENT_LIMIT,
+    RESIDENT_LIMITS,
+    RESIDENT_TOKEN_LIMIT,
+    RESIDENT_WINDOW_POLICY,
+    BudgetSource,
     RelayEnvelope,
     SessionTreeBudget,
     render_resident_reply_body,
     resident_reply_id,
-)
-from zeta.core.session_tree_budget._resident import RESIDENT_TOKEN_LIMIT
-from zeta.core.session_tree_budget.ledger import (
-    RESIDENT_LIMITS,
-    RESIDENT_WINDOW_POLICY,
-    BudgetSource,
 )
 from zeta.project_inbox import ProjectInbox
 from zeta.project_registry import ProjectRegistry
@@ -87,13 +86,7 @@ from zeta.resident import (
 )
 from zeta.resident._execution import terminal_reply_title
 from zeta.resident.health import RESIDENT_HEALTH_SCHEMA
-from zeta.storage_format import (
-    FEATURE_EPOCHS,
-    WRITER_EPOCH,
-    StorageFeature,
-    StorageFormatError,
-    open_writer,
-)
+from zeta.storage_format import WRITER_EPOCH, StorageFormatError, open_writer
 
 pytestmark = pytest.mark.platform
 
@@ -651,22 +644,21 @@ async def _join_hub_sender(
 async def test_qualification_real_command_lifecycle_exact_sender_zero_startup_turn_and_rollback(
     tmp_path: Path,
 ) -> None:
-    before_resident = FEATURE_EPOCHS[StorageFeature.SESSION_TREE_BUDGET_RESIDENT_V1] - 1
-    # 1. Build a disposable home from before resident support in a short helper subprocess so no
+    # 1. Build a disposable epoch-21 home (pre-advance) in a short helper subprocess so no
     #    writer lease from this process collides with `zeta storage-format advance`.
     setup_code = (
         "import json, sys; from pathlib import Path; "
-        "from tests.test_resident_lifecycle import _create_resident_fixture, _write_account; "
+        "from tests.test_resident_lifecycle import _BELOW_RESIDENT_EPOCH, _create_resident_fixture, _write_account; "
         "from tests.test_resident_execution import _ALLOW_INBOX_RELAY_TOML; "
         "home, _, sid, pid, addr = _create_resident_fixture("
-        "Path(sys.argv[1]), with_v3_budget=False, epoch=int(sys.argv[2]), "
+        "Path(sys.argv[1]), with_v3_budget=False, epoch=_BELOW_RESIDENT_EPOCH, "
         "settings_toml=_ALLOW_INBOX_RELAY_TOML); "
         "_write_account(home); "
         "print(json.dumps([str(home), sid, pid, addr]))"
     )
     setup = await asyncio.to_thread(
         subprocess.run,
-        [sys.executable, "-c", setup_code, str(tmp_path / "live"), str(before_resident)],
+        [sys.executable, "-c", setup_code, str(tmp_path / "live")],
         stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
@@ -684,7 +676,7 @@ async def test_qualification_real_command_lifecycle_exact_sender_zero_startup_tu
         if item.is_file():
             assert item.stat().st_nlink == 1
 
-    # Unadvanced pre-resident home exits 69 with exact advance instruction.
+    # Unadvanced epoch-21 home exits 69 with exact advance instruction.
     env = {**os.environ, "ZETA_HOME": str(home), "ZETA_TEST_LIVE_HOME": "1"}
     pre_adv = await asyncio.to_thread(
         subprocess.run,
@@ -699,7 +691,7 @@ async def test_qualification_real_command_lifecycle_exact_sender_zero_startup_tu
     assert pre_adv.returncode == EXIT_STORAGE_EPOCH
     assert pre_adv.stdout == ""
     assert (
-        f"zeta storage-format advance --expected-epoch {before_resident} "
+        f"zeta storage-format advance --expected-epoch {_BELOW_RESIDENT_EPOCH} "
         f"--target-epoch {WRITER_EPOCH}"
     ) in pre_adv.stderr
 
@@ -711,7 +703,7 @@ async def test_qualification_real_command_lifecycle_exact_sender_zero_startup_tu
             "storage-format",
             "advance",
             "--expected-epoch",
-            str(before_resident),
+            str(_BELOW_RESIDENT_EPOCH),
             "--target-epoch",
             str(WRITER_EPOCH),
         ],
@@ -876,27 +868,28 @@ async def test_qualification_real_command_lifecycle_exact_sender_zero_startup_tu
         assert proc2.returncode == EXIT_OK
         assert stdout2 == ""
 
-        # 6. Pre-resident writer refusal leaves bytes unchanged; the pre-advance backup reopens cleanly.
+        # 6. Old-build whole-home refusal (capability 21) leaves bytes unchanged;
+        #    whole-home restore from pre-advance backup reopens cleanly at epoch 21.
         budget_file = home / "sessions" / session_id / "session_tree_budget.json"
         manifest_file = home / "storage-format.json"
         budget_before = budget_file.read_bytes()
         manifest_before = manifest_file.read_bytes()
         with pytest.raises(
             StorageFormatError,
-            match=f"stored format {WRITER_EPOCH} is newer than writer capability {before_resident}",
+            match=f"stored format {WRITER_EPOCH} is newer than writer capability {_BELOW_RESIDENT_EPOCH}",
         ):
-            await asyncio.to_thread(open_writer, home, capability=before_resident)
+            await asyncio.to_thread(open_writer, home, capability=_BELOW_RESIDENT_EPOCH)
         assert budget_file.read_bytes() == budget_before
         assert manifest_file.read_bytes() == manifest_before
 
         restored_home = tmp_path / "restored_pre_resident"
         await asyncio.to_thread(shutil.copytree, backup_home, restored_home)
 
-        def _verify_restored_pre_resident_epoch() -> int:
-            with open_writer(restored_home, capability=before_resident) as lease:
+        def _verify_restored_epoch21() -> int:
+            with open_writer(restored_home, capability=_BELOW_RESIDENT_EPOCH) as lease:
                 return lease.observed_epoch
 
-        assert await asyncio.to_thread(_verify_restored_pre_resident_epoch) == before_resident
+        assert await asyncio.to_thread(_verify_restored_epoch21) == _BELOW_RESIDENT_EPOCH
     finally:
         if proc1 is not None:
             _close_proc(proc1)

@@ -178,7 +178,7 @@ def test_invalid_source_refused_before_prepare(tmp_path, monkeypatch, data):
     ("secure_enclave", "wrong_revision", "policy_chain_conflict"),
 ])
 def test_refusals_after_prepare_do_not_create_signer(tmp_path, kind, case, code):
-    trust = make_trust(tmp_path / "home", epoch=28)
+    trust = make_trust(tmp_path / "home", epoch=30)
     bootstrap_v2(trust, ec.generate_private_key(ec.SECP256R1()), kind=kind)
     before = trust.policy.inspect()
     data = SOURCE
@@ -194,7 +194,7 @@ def test_refusals_after_prepare_do_not_create_signer(tmp_path, kind, case, code)
 
 
 def test_source_stamps_new_revocation_and_preserves_it_on_later_activation(tmp_path):
-    trust = make_trust(tmp_path / "home", epoch=28)
+    trust = make_trust(tmp_path / "home", epoch=30)
     key = ec.generate_private_key(ec.SECP256R1())
     descriptor = bootstrap_v2(trust, key, kind="secure_enclave")
     cert_id = install_certificate(trust, key, descriptor)
@@ -238,7 +238,7 @@ def test_source_stamps_new_revocation_and_preserves_it_on_later_activation(tmp_p
 
 @pytest.mark.parametrize("race", [False, True])
 def test_public_snapshot_and_final_cas(tmp_path, race):
-    trust = make_trust(tmp_path / "home", epoch=28)
+    trust = make_trust(tmp_path / "home", epoch=30)
     key = ec.generate_private_key(ec.SECP256R1())
     descriptor = bootstrap_v2(trust, key, kind="secure_enclave")
     source = write_source(trust.home)

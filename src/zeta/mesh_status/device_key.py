@@ -307,7 +307,7 @@ def read_device_config(home: Path, *, epoch: int | None = None) -> dict | None:
 
 
 def write_device_config(home: Path, config: dict) -> dict:
-    """Atomically write validated mesh/device.json (0600, canonical JSON) at epoch >= 33."""
+    """Atomically write validated mesh/device.json (0600, canonical JSON) at epoch >= 35."""
     w.require(feature_enabled(verify(home).writer_epoch, StorageFeature.MESH_DEVICE_CONFIG), "feature_disabled")
     validated = validate_device_config(config)
     encoded = w.canonical(validated)

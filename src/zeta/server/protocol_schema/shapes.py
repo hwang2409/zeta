@@ -207,10 +207,11 @@ DEFS: dict[str, dict[str, object]] = {
     }, {"assignments": _ref("ResidentAssignmentBudget")}, closed=True),
     "SessionTreeBudgetWindowEvent": {"oneOf": [
         _object({**_WINDOW_EVENT, **_WINDOW_SOURCE, "transition": {"const": "warning"},
-                 "threshold_percent": _PERCENT}, closed=True),
-        _object({**_WINDOW_EVENT, **_WINDOW_SOURCE, "transition": {"const": "exhausted"}}, closed=True),
+                 "threshold_percent": _PERCENT}, {"generation_id": _BUDGET_LIMIT}, closed=True),
+        _object({**_WINDOW_EVENT, **_WINDOW_SOURCE, "transition": {"const": "exhausted"}},
+                {"generation_id": _BUDGET_LIMIT}, closed=True),
         _object({**_WINDOW_EVENT, "transition": {"const": "renewal"}, "previous_window_id": _WINDOW_ID,
-                 "skipped_windows": _NONNEGATIVE}, closed=True),
+                 "skipped_windows": _NONNEGATIVE}, {"generation_id": _BUDGET_LIMIT}, closed=True),
     ]},
     "ToolCall": _object(
         {"id": STRING, "name": STRING, "arguments": OBJECT},
@@ -468,6 +469,11 @@ _EVENT_FIELDS: dict[str, tuple[dict[str, object], dict[str, object]]] = {
         "source_kind": _enum("foreground", "background", "notification", "compaction", "memory"),
         "session_tree_budget": _ref("SessionTreeBudget"),
     }, closed=True)}, {}),
+    "session_tree_budget_config_changed": ({"data": _object({
+        "change_id": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+        "state": _enum("active", "cleared"),
+        "session_tree_budget": _nullable(_ref("SessionTreeBudget")),
+    }, {"session_tree_budget_window": _nullable(_ref("SessionTreeBudgetWindow"))}, closed=True)}, {}),
     "delivery_status": (
         {
             "id": STRING, "role": {"const": "system"}, "delivery_id": STRING, "method": {"const": "steer"},
@@ -595,11 +601,11 @@ ERROR_DATA_FIELDS: dict[str, tuple[dict[str, object], dict[str, object]]] = {
     "NOTIFICATION_CONTEXT_TOO_LARGE": ({"limit_bytes": {"const": 16_384}, "bytes": INTEGER}, {}),
     "NOTIFICATION_CONTEXT_WORK_NOT_FOUND": ({"work": _object({"kind": _enum("child_run", "background_task"), "id": STRING})}, {}),
     "NOTIFICATION_CONTEXT_CAPACITY": ({"limit": {"const": 256}}, {}),
-    "SESSION_TREE_BUDGET_CONFLICT": (dict.fromkeys(
+    "SESSION_TREE_BUDGET_CONFLICT": ({}, dict.fromkeys(
         ("request_limit", "token_limit", "provider_turn_limit"), _BUDGET_LIMIT,
-    ), {}),
+    )),
     "SESSION_TREE_BUDGET_WINDOW_CONFLICT": ({
-        "session_tree_budget": _ref("SessionTreeBudgetLimits"),
+        "session_tree_budget": _nullable(_ref("SessionTreeBudgetLimits")),
         "session_tree_budget_window": _nullable(_ref("SessionTreeBudgetWindowPolicy")),
     }, {}),
     "PROTOCOL_MISMATCH": ({}, {"requested": True, "supported": STRINGS}),

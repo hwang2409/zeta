@@ -27,8 +27,11 @@ from ..core.session import (
 from ..core.session_files import SessionError
 from ..core.session_operation import InitialSessionSettings, OperationIdentity
 from ..core.session_operation.transaction import PreparedInitialSession
-from ..core.session_tree_budget import RESIDENT_ASSIGNMENT_LIMIT
-from ..core.session_tree_budget.ledger import RESIDENT_LIMITS, RESIDENT_WINDOW_POLICY
+from ..core.session_tree_budget import (
+    RESIDENT_ASSIGNMENT_LIMIT,
+    RESIDENT_LIMITS,
+    RESIDENT_WINDOW_POLICY,
+)
 from ..core.slash import resolve_session_budget
 from ..first_run import LaunchInput, NeedsSetup, check
 from ..models.catalog import default_model

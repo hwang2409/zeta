@@ -16,7 +16,8 @@ runs:
       id: fresh-old-home
       if: ${{ !cancelled() }}
       shell: bash
-      run: python scripts/smoke_old_home.py
+      # uv's Python: the self-hosted macOS runner has no `python` on PATH.
+      run: uv run --frozen python scripts/smoke_old_home.py
 
     # Empty on push; the script then compares with origin/main.
     - name: Compare stored-format predecessor

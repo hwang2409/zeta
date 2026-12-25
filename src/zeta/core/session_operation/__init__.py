@@ -13,7 +13,7 @@ from pathlib import Path
 from ...protocol import MAX_FRAME_BYTES
 from ...storage_format import ACCEPTED_KEY_SETS
 from ..session_files import SessionError, SessionInUseError, session_root
-from ..session_tree_budget.ledger import (
+from ..session_tree_budget import (
     BudgetError,
     BudgetLimits,
     BudgetWindowPolicy,

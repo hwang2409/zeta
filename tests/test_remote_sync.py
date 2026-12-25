@@ -3820,7 +3820,7 @@ def test_ssh_operation_round_trip_validates_versioned_settings(tmp_path, monkeyp
         OperationArtifact,
         OperationIdentity,
     )
-    from zeta.core.session_tree_budget.ledger import BudgetLimits, BudgetWindowPolicy
+    from zeta.core.session_tree_budget import BudgetLimits, BudgetWindowPolicy
 
     _install_ssh_shim(tmp_path, monkeypatch)
     source, target = tmp_path / "source", tmp_path / "target"
@@ -4185,7 +4185,7 @@ def test_transfer_serializes_ordinary_install_with_authority(tmp_path, monkeypat
             before = None
         if route == "push-ssh":
             # The standalone SSH writer refuses signed-root homes before taking a snapshot.
-            expected_error = ("epoch-28 authority requires a zeta writer" if fault in reserved_faults
+            expected_error = ("epoch-30 authority requires a zeta writer" if fault in reserved_faults
                               else "SSH import unavailable on a configured mesh home")
         else:
             expected_error = "operation_reserved" if fault in reserved_faults else "unsafe or unavailable"

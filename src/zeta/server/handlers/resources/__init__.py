@@ -1,6 +1,6 @@
 """Serve resource families, each with a local feature flag and method list."""
 
-from .. import resident_health
+from .. import resident_health, session_tree_budget
 from . import (
     account_list,
     agent_catalog,
@@ -35,6 +35,7 @@ FAMILIES = (
     library_writes,
     home_instruction,
     session_read,
+    session_tree_budget,
     project_writes,
     project_init,
     interaction,

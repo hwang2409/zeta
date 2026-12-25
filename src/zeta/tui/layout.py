@@ -31,7 +31,7 @@ from rich.cells import cell_len
 
 import zeta
 
-from ..core.session_tree_budget.ledger import BudgetWindowSnapshot
+from ..core.session_tree_budget import BudgetWindowSnapshot
 from ..runtime.update_notice import process_update_monitor
 from ..core.session import _preview_text
 from ..core.slash import context_window

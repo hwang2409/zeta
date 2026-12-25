@@ -29,9 +29,9 @@ from ...core.session_operation import (
 )
 from ...core.session_operation.transaction import OpenedOperationSession
 from ...core.session_publication import SessionPublicationInProgressError
-from ...core.session_tree_budget import BudgetEnableBusy
-from ...core.session_tree_budget.ledger import (
+from ...core.session_tree_budget import (
     BudgetConflict,
+    BudgetEnableBusy,
     BudgetError,
     BudgetLimits,
     BudgetWindowPolicy,
@@ -303,10 +303,11 @@ async def _setup(self, body: Any, params: dict[str, Any], controller: SessionUse
                     ):
                         window_wire = {**window_wire, "assignment_limit": exc.assignment_limit}
                     raise ProtocolError(descriptor, descriptor.meaning, {
-                        _BUDGET: asdict(exc.limits),
+                        _BUDGET: None if exc.limits is None else asdict(exc.limits),
                         _WINDOW: window_wire,
                     }) from None
-                raise ProtocolError(ErrorDescriptor.SESSION_TREE_BUDGET_CONFLICT, str(exc), asdict(exc.limits)) from None
+                data = None if exc.limits is None else asdict(exc.limits)
+                raise ProtocolError(ErrorDescriptor.SESSION_TREE_BUDGET_CONFLICT, str(exc), data) from None
             except BudgetEnableBusy:
                 raise ProtocolError(ErrorDescriptor.SESSION_TREE_BUDGET_ENABLE_BUSY, "session tree is not idle") from None
             except BudgetError:

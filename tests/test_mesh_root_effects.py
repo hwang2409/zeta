@@ -82,7 +82,7 @@ class _Reservation:
 
 @pytest.fixture
 def mesh(tmp_path):
-    trust = make_trust(tmp_path / "home", epoch=28)
+    trust = make_trust(tmp_path / "home", epoch=30)
     key = ec.generate_private_key(ec.SECP256R1())
     root = bootstrap_v2(trust, key)
     domain = tmp_path / "domain"
@@ -206,7 +206,7 @@ def test_secure_enclave_completion_verifies_mocked_os_bytes_and_retries(mesh, mo
     from zeta.authority import root_authorization as r
 
     _, key, _, domain = mesh
-    trust = make_trust(domain.parent / "enclave-home", epoch=28)
+    trust = make_trust(domain.parent / "enclave-home", epoch=30)
     root = bootstrap_v2(trust, key, kind="secure_enclave")
     coordinator = runtime(trust, TestDeployOperation(domain))
     challenge = coordinator.reserve(CAP, INTENT)

@@ -15,7 +15,7 @@ from zeta.server.server import ZetaServer
 from zeta.storage_format import FEATURE_EPOCHS, WRITER_EPOCH, StorageFeature, advance
 from zeta.tui.app import create_app
 
-# Verified attention is available from epoch 23, before the relay effect.
+# Verified attention is available from epoch 25, before the relay effect.
 _VERIFIED_EPOCH = FEATURE_EPOCHS[StorageFeature.VERIFIED_ATTENTION_REPLY]
 _OLDER = _VERIFIED_EPOCH - 1
 # the newest home without the serve-gated features named below

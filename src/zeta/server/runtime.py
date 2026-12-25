@@ -50,12 +50,10 @@ from ..core.session_operation.transaction import (
 )
 from ..core.session_tree_budget import (
     BudgetEnableBusy,
-    SessionTreeBudget,
-)
-from ..core.session_tree_budget.ledger import (
     BudgetLimits,
     BudgetWindowPolicy,
     BudgetWindowSnapshot,
+    SessionTreeBudget,
     compare_budget_config,
 )
 from ..core.slash import (

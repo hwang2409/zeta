@@ -49,7 +49,7 @@ def _signature(key, challenge, features):
 async def test_controller_requires_bound_proof_and_live_policy(mesh, tmp_path, monkeypatch, transport, local):
     trust, root_key, root, domain = mesh
     if local:
-        trust = make_trust(tmp_path / "enclave-home", epoch=28)
+        trust = make_trust(tmp_path / "enclave-home", epoch=30)
         root = bootstrap_v2(trust, root_key, kind="secure_enclave")
     home = trust.home
     key = Ed25519PrivateKey.generate()
@@ -181,7 +181,7 @@ async def test_controller_requires_bound_proof_and_live_policy(mesh, tmp_path, m
 
 def test_offline_controller_compare_and_swap_and_unsafe_policy(tmp_path):
     home = tmp_path / "home"
-    advance(home, expected_epoch=0, target_epoch=28)
+    advance(home, expected_epoch=0, target_epoch=30)
     file = tmp_path / "credential.pub"
     file.write_text(b64(Ed25519PrivateKey.generate().public_key().public_bytes_raw()))
     offline_command(home, "enroll", credential_name="door", public_key_file=file)

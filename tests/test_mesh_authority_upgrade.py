@@ -43,7 +43,7 @@ def recovery_input(trust, *, now, reason="rotation"):
 @pytest.mark.platform
 @pytest.mark.parametrize("cut", ["before_fence", "after_fence", "after_target"])
 def test_offline_upgrade_recovers_exact_durable_midpoint(tmp_path, monkeypatch, cut):
-    trust = make_trust(tmp_path / "authority", epoch=27)
+    trust = make_trust(tmp_path / "authority", epoch=29)
     trust.bootstrap()
     trust.install()
     source = trust.record.read_bytes()
@@ -80,7 +80,7 @@ def test_offline_upgrade_recovers_exact_durable_midpoint(tmp_path, monkeypatch, 
         patch.setattr(fmt, "_publish_manifest", manifest)
         patch.setattr(upgrade, "atomic_publish_file", publish)
         with pytest.raises(fmt.StorageFormatError, match="^root_migration_incomplete$"):
-            fmt.advance(trust.home, expected_epoch=27, target_epoch=28, root_migration=migration)
+            fmt.advance(trust.home, expected_epoch=29, target_epoch=30, root_migration=migration)
     staged = w.decode(stage.read_bytes())
     assert stage.stat().st_mode & 0o777 == 0o600
     target = w.canonical(staged["target_authority"])
@@ -88,21 +88,21 @@ def test_offline_upgrade_recovers_exact_durable_midpoint(tmp_path, monkeypatch, 
     assert bundle["replacement_root_possession"]["signature"].encode() not in target
     if cut == "before_fence":
         assert trust.record.read_bytes() == source
-        with fmt.open_writer(trust.home, capability=27) as lease:
-            assert lease.observed_epoch == 27
-        fmt.advance(trust.home, expected_epoch=27, target_epoch=28, root_migration=migration)
+        with fmt.open_writer(trust.home, capability=29) as lease:
+            assert lease.observed_epoch == 29
+        fmt.advance(trust.home, expected_epoch=29, target_epoch=30, root_migration=migration)
     else:
         with pytest.raises(fmt.StorageFormatError, match="^root_migration_incomplete$"):
             fmt.open_writer(trust.home)
         with pytest.raises(fmt.StorageFormatError, match="newer than writer capability"):
-            fmt.open_writer(trust.home, capability=27)
+            fmt.open_writer(trust.home, capability=29)
         migration.unlink()
-        fmt.advance(trust.home, expected_epoch=27, target_epoch=28)
+        fmt.advance(trust.home, expected_epoch=29, target_epoch=30)
     assert not stage.exists()
     assert trust.record.read_bytes() == target
     with fmt.open_writer(trust.home) as lease:
-        assert lease.observed_epoch == 28
-    fmt.advance(trust.home, expected_epoch=27, target_epoch=28)
+        assert lease.observed_epoch == 30
+    fmt.advance(trust.home, expected_epoch=29, target_epoch=30)
     assert trust.record.read_bytes() == target
 
 
@@ -128,7 +128,7 @@ def bootstrap_v2(trust, key, *, kind="webauthn", **policy_updates):
 
 @pytest.mark.platform
 def test_epoch28_bootstrap_policy_certificate_and_recovery_use_root_proofs(tmp_path):
-    trust = make_trust(tmp_path / "authority", epoch=28)
+    trust = make_trust(tmp_path / "authority", epoch=30)
     key = ec.generate_private_key(ec.SECP256R1())
     descriptor = bootstrap_v2(trust, key)
     certificate = trust.certificate(issuer_root_key_id=descriptor["root_key_id"])["tbs"]
@@ -156,7 +156,7 @@ def test_epoch28_bootstrap_policy_certificate_and_recovery_use_root_proofs(tmp_p
 @pytest.mark.platform
 @pytest.mark.parametrize("damage", ["mode", "digest", "source", "unknown-field"])
 def test_epoch28_refuses_damaged_stage_without_mutation(tmp_path, monkeypatch, damage):
-    trust = make_trust(tmp_path / "authority", epoch=27)
+    trust = make_trust(tmp_path / "authority", epoch=29)
     trust.bootstrap()
     now = max(datetime.now(UTC), NOW + timedelta(seconds=10))
     source_clock = type("FixedClock", (), {"now": staticmethod(lambda _tz: now)})
@@ -174,7 +174,7 @@ def test_epoch28_refuses_damaged_stage_without_mutation(tmp_path, monkeypatch, d
         # test-contract: durability observe refusal before any offline retry or mutation.
         patch.setattr(fmt, "_publish_manifest", fenced)
         with pytest.raises(fmt.StorageFormatError, match="^root_migration_incomplete$"):
-            fmt.advance(trust.home, expected_epoch=27, target_epoch=28, root_migration=migration)
+            fmt.advance(trust.home, expected_epoch=29, target_epoch=30, root_migration=migration)
     stage = trust.record.with_name(upgrade.STAGE)
     parsed = w.decode(stage.read_bytes())
     if damage == "mode":
@@ -190,7 +190,7 @@ def test_epoch28_refuses_damaged_stage_without_mutation(tmp_path, monkeypatch, d
     with pytest.raises(fmt.StorageFormatError, match="^root_migration_incomplete$"):
         fmt.open_writer(trust.home)
     with pytest.raises(fmt.StorageFormatError, match="^root_migration_inconsistent$"):
-        fmt.advance(trust.home, expected_epoch=27, target_epoch=28)
+        fmt.advance(trust.home, expected_epoch=29, target_epoch=30)
     assert (trust.record.read_bytes(), stage.read_bytes()) == before
 
 
@@ -201,10 +201,10 @@ def test_compatibility_roundtrip_uses_throwaway_root_migration(tmp_path, monkeyp
     from tests.compatibility.storage_roundtrip import main
 
     home = tmp_path / "home"
-    fmt.advance(home, expected_epoch=0, target_epoch=27)
+    fmt.advance(home, expected_epoch=0, target_epoch=29)
     migration = tmp_path / "temporary-proof.json"
     monkeypatch.setattr(sys, "argv", ["storage_roundtrip", "--home", str(home), "--stage", "candidate",
-                                     "--advance-from", "27", "--exercise-root-migration", str(migration),
+                                     "--advance-from", "29", "--exercise-root-migration", str(migration),
                                      "--skip", "session transcript and metadata", "--skip", "project memory and inbox",
                                      "--skip", "accounts metadata", "--skip", "mcp token store"])
     assert main() == 0
@@ -215,4 +215,4 @@ def test_compatibility_roundtrip_uses_throwaway_root_migration(tmp_path, monkeyp
     assert state["version"] == 2 and state["root_authorizations"] == []
     assert not migration.exists()
     with pytest.raises(fmt.StorageFormatError, match="newer than writer capability"):
-        fmt.open_writer(home, capability=27)
+        fmt.open_writer(home, capability=29)

@@ -15,20 +15,18 @@ import pytest
 
 from tests.support.owned import await_or_fail, hang_guard
 from tests.test_session_tree_budget import _CHILD, _OTHER, _OWNER, _ROOT, _root
+from zeta.core import session_tree_budget as budget_module
 from zeta.core.checkpoints.mutation import ConversationDedupeConflict
 from zeta.core.session import SessionManager
 from zeta.core.session_tree_budget import (
-    BudgetRefusal,
-    SessionTreeBudget,
-)
-from zeta.core.session_tree_budget import ledger as budget_ledger
-from zeta.core.session_tree_budget.ledger import (
     BudgetConflict,
     BudgetCounters,
     BudgetError,
     BudgetLimits,
+    BudgetRefusal,
     BudgetSource,
     BudgetWindowPolicy,
+    SessionTreeBudget,
 )
 from zeta.core.store import ConversationStore
 from zeta.protocol.types import Message, MessageRole, TextContent
@@ -205,7 +203,7 @@ async def test_failed_rollover_and_charge_leave_no_partial_commit(windowed, monk
     with monkeypatch.context() as patch:
         if stop == "cap":
             # test-contract: durability force the write cap while the last good ledger still fits
-            patch.setattr(budget_ledger, "_MAX_BYTES", len(before))
+            patch.setattr(budget_module, "_MAX_BYTES", len(before))
         else:
             patch.setattr(os, "replace", fail_replace)
         with pytest.raises(BudgetError, match="size limit" if stop == "cap" else "storage unavailable"):
@@ -426,7 +424,7 @@ asyncio.run(opened.store.append_budget_window_event_async(json.loads(sys.argv[3]
         await loop._drain_budget_window_events(await owner._pending_window_events())
         assert len(live) == live_after
         rows = [reopened.store.entry(ref) for ref in reopened.store.resident_refs()
-                if ref.type == budget_ledger.WINDOW_EVENT_ROW]
+                if ref.type == budget_module.WINDOW_EVENT_ROW]
         assert len(rows) == 1 and rows[0].data == event
         # test-contract: durability both new and duplicate appends clear the matching receipt.
         assert not await owner._pending_window_events()
@@ -481,7 +479,7 @@ async def _window_drain_with_resident_races(tmp_path, races: int):
 
 
 def _window_rows(store):
-    return [store.entry(ref).data for ref in store.resident_refs() if ref.type == budget_ledger.WINDOW_EVENT_ROW]
+    return [store.entry(ref).data for ref in store.resident_refs() if ref.type == budget_module.WINDOW_EVENT_ROW]
 
 
 @pytest.mark.platform

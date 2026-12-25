@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
+from contextlib import suppress
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
@@ -26,8 +27,7 @@ from ...telemetry.facts import (
 )
 from ...telemetry.final_body import current_logical_call, logical_call_scope
 from ...telemetry.owner import SessionOwner
-from ..session_tree_budget import SessionTreeBudget
-from ..session_tree_budget.ledger import BudgetPurpose, BudgetSource
+from ..session_tree_budget import BudgetPurpose, BudgetSource, SessionTreeBudget
 
 if TYPE_CHECKING:
     from ...telemetry import SpanHandle
@@ -133,12 +133,19 @@ class SessionRequestAdmission:
     ) -> Any:
         """Dispatch only an admitted request and record its exact estimate."""
 
+        turn = None
         if self.tree_budget is not None:
             turn = await self.tree_budget.admit_turn(BudgetSource(self.source_session_id, purpose))
             control = replace(control, session_tree_turn=turn)
         if estimated_tokens is None:
             # Memory reconciliation already owns its project capture scope.
-            return backend.complete(messages, tool_schemas, control=control)
+            try:
+                return backend.complete(messages, tool_schemas, control=control)
+            except BaseException:
+                if turn is not None:
+                    with suppress(Exception):
+                        await turn.retire()
+                raise
 
         recorder = self.capture_recorder
         socket_path = None
@@ -165,6 +172,9 @@ class SessionRequestAdmission:
                 return backend.complete(messages, tool_schemas, control=control)
             except BaseException as exc:
                 outcome = Result.CANCELLED if isinstance(exc, asyncio.CancelledError) else Result.FAILED
+                if turn is not None:
+                    with suppress(Exception):
+                        await turn.retire()
                 raise
             finally:
                 if operation is not None:

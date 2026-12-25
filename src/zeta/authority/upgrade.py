@@ -36,7 +36,7 @@ def _stage(store: s.Transaction) -> dict | None:
     if stage is None:
         return None
     w.exact(stage, "version from_epoch to_epoch source_authority_digest target_authority_digest target_authority")
-    w.require(tuple(w.integer(stage[key]) for key in ("version", "from_epoch", "to_epoch")) == (1, 27, 28))
+    w.require(tuple(w.integer(stage[key]) for key in ("version", "from_epoch", "to_epoch")) == (1, 29, 30))
     w.digest(stage["source_authority_digest"])
     target = stage["target_authority"]
     _validate(target, target=True)
@@ -106,7 +106,7 @@ def publish(fd: int, observed: int, migration: Path | None, commit_manifest) -> 
             stage = _stage(store)
             source = store.read_json("authority.json", s._MAX_BYTES)
             w.require(source is not None, "root_migration_inconsistent")
-            if observed == 27 or source.get("version") == 1:
+            if observed == 29 or source.get("version") == 1:
                 _validate(source, target=False)
             elif stage is None:
                 s.validate(source, witnessed=True, status_facts=True, rooted=True)
@@ -114,7 +114,7 @@ def publish(fd: int, observed: int, migration: Path | None, commit_manifest) -> 
                 _validate(source, target=True)
         except (OSError, w.AuthorityRefusal, TypeError, KeyError, OverflowError, RecursionError):
             raise w.AuthorityRefusal("root_migration_inconsistent") from None
-        if observed == 27:
+        if observed == 29:
             w.require(migration is not None, "root_migration_required")
             source_digest = _digest(_SOURCE, source)
             # On exact pre-fence retry, preserve the original generation time.
@@ -133,7 +133,7 @@ def publish(fd: int, observed: int, migration: Path | None, commit_manifest) -> 
                         if _digest(_TARGET, previous) == stage["target_authority_digest"]:
                             target = previous
             _validate(target, target=True)
-            replacement = {"version": 1, "from_epoch": 27, "to_epoch": 28,
+            replacement = {"version": 1, "from_epoch": 29, "to_epoch": 30,
                            "source_authority_digest": source_digest,
                            "target_authority_digest": _digest(_TARGET, target), "target_authority": target}
             raw = w.canonical(replacement)
@@ -144,7 +144,7 @@ def publish(fd: int, observed: int, migration: Path | None, commit_manifest) -> 
                 else:
                     os.fsync(mesh)
             stage = replacement
-            commit_manifest(fd, 28)
+            commit_manifest(fd, 30)
         else:
             w.require(migration is None, "root_migration_input_unused")
             if stage is None:

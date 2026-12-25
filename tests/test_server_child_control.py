@@ -24,8 +24,7 @@ from zeta.agent import runner
 from zeta.agent.child_run_owner import ChildRunTransitionOwner
 from zeta.core import session_files
 from zeta.core.approval import ApprovalDecision, BashApprovalBatch
-from zeta.core.session_tree_budget import SessionTreeBudget
-from zeta.core.session_tree_budget.ledger import BudgetLimits
+from zeta.core.session_tree_budget import BudgetLimits, SessionTreeBudget
 from zeta.protocol.types import (
     MessageOrigin,
     StreamEvent,

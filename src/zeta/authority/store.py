@@ -148,7 +148,7 @@ def security_head(state: dict | None) -> SecurityHead:
 
 @contextmanager
 def locked(home: Path, epoch: int, *, pinned_fd: int | None = None, nonblocking=False):
-    """Acquire the epoch-26 status fence before any authority transaction."""
+    """Acquire the epoch-28 status fence before any authority transaction."""
     from ..mesh_status.store import authority_fence, enabled, receiver_held
 
     w.require(feature_enabled(epoch, StorageFeature.MESH_AUTHORITY), "feature_disabled")

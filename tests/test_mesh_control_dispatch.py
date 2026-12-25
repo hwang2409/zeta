@@ -41,7 +41,7 @@ def test_child_cancel_does_not_invent_operation_or_revision(extra):
 
 
 def test_custody_barrier_and_epoch_refusal(tmp_path):
-    advance(tmp_path, expected_epoch=0, target_epoch=29)
+    advance(tmp_path, expected_epoch=0, target_epoch=31)
     request = decode_control(wire.canonical(SPAWN))
     target = asdict(AuthorityTarget("receiver", PROJECT, SESSION))
     authority = {"capability": request.capability, "payload_digest": wire.sha(b"full carrier"),
@@ -53,15 +53,15 @@ def test_custody_barrier_and_epoch_refusal(tmp_path):
                      effect={"kind": "control", "id": body})
     authority["state"] = "accepted"
     state = {"replay": [authority]}
-    with (store.locked(tmp_path, 29) as transaction,
+    with (store.locked(tmp_path, 31) as transaction,
           pytest.raises(AuthorityRefusal, match="^feature_disabled$"),
           custody.ControlOwner(transaction).prepare(state, authority, target, request, accepted_at=NOW,
                                                     now=wire.timestamp(NOW))):
-        pytest.fail("epoch 29 accepted custody")
+        pytest.fail("epoch 31 accepted custody")
     path = tmp_path / "mesh" / custody.FILE
     assert not path.exists()
-    advance(tmp_path, expected_epoch=29, target_epoch=30)
-    with store.locked(tmp_path, 30) as transaction:
+    advance(tmp_path, expected_epoch=31, target_epoch=32)
+    with store.locked(tmp_path, 32) as transaction:
         owner = custody.ControlOwner(transaction)
         with owner.prepare(state, authority, target, request, accepted_at=NOW, now=wire.timestamp(NOW)) as publish:
             assert not path.exists()
@@ -73,7 +73,7 @@ def test_custody_barrier_and_epoch_refusal(tmp_path):
         assert path.read_bytes() == first
         wrong = dict(authority, payload_digest=wire.sha(b"different full carrier"))
         assert owner.prove([wrong])[0]["reason"] == "effect_digest_mismatch"
-    with pytest.raises(StorageFormatError), open_writer(tmp_path, capability=29):
+    with pytest.raises(StorageFormatError), open_writer(tmp_path, capability=31):
         pytest.fail("old writer opened dispatch home")
 
 
@@ -82,11 +82,11 @@ def test_launcher_storage_epoch_and_unsafe_lock(tmp_path):
 
     from zeta.orchestrator_launcher import storage
 
-    advance(tmp_path, expected_epoch=0, target_epoch=29)
+    advance(tmp_path, expected_epoch=0, target_epoch=31)
     with pytest.raises(AuthorityRefusal, match="^feature_disabled$"), storage.locked(tmp_path, "runner", create=True):
-        pytest.fail("epoch 29 opened launcher storage")
+        pytest.fail("epoch 31 opened launcher storage")
     assert not (tmp_path / "mesh" / storage.LOCK).exists()
-    advance(tmp_path, expected_epoch=29, target_epoch=30)
+    advance(tmp_path, expected_epoch=31, target_epoch=32)
     with storage.locked(tmp_path, "runner", create=True) as (publish, active, retired):
         assert not active["records"] and not retired["entries"]
         publish(storage.ACTIVE, active)
@@ -100,7 +100,7 @@ def test_launcher_storage_epoch_and_unsafe_lock(tmp_path):
     (tmp_path / "mesh" / storage.LOCK).chmod(0o644)
     with pytest.raises(AuthorityRefusal, match="^invalid_store$"), storage.locked(tmp_path, "runner", create=True):
         pytest.fail("launcher opened an unsafe lock")
-    with pytest.raises(StorageFormatError), open_writer(tmp_path, capability=29):
+    with pytest.raises(StorageFormatError), open_writer(tmp_path, capability=31):
         pytest.fail("old writer opened launcher home")
 
 
@@ -109,8 +109,8 @@ def test_control_projection_checks_epoch_on_the_home_it_reads(tmp_path, monkeypa
 
     home = tmp_path / "current"
     older = tmp_path / "older"
-    advance(home, expected_epoch=0, target_epoch=30)
-    advance(older, expected_epoch=0, target_epoch=29)
+    advance(home, expected_epoch=0, target_epoch=32)
+    advance(older, expected_epoch=0, target_epoch=31)
     private_dir = projection.private_dir
 
     def open_replaced_home(path, *, create):
@@ -137,7 +137,7 @@ def test_launcher_read_does_not_initialize_storage(tmp_path):
 def test_launcher_read_refuses_replacement_during_snapshot(tmp_path, monkeypatch, replaced):
     from zeta.orchestrator_launcher import storage
 
-    advance(tmp_path, expected_epoch=0, target_epoch=30)
+    advance(tmp_path, expected_epoch=0, target_epoch=32)
     with storage.locked(tmp_path, "runner", create=True) as (publish, active, _):
         publish(storage.ACTIVE, active)
     decode = wire.decode
@@ -162,7 +162,7 @@ def test_launcher_read_refuses_replacement_during_snapshot(tmp_path, monkeypatch
 def test_launcher_publish_requires_its_exact_live_owner_lock(tmp_path, replaced):
     from zeta.orchestrator_launcher import storage
 
-    advance(tmp_path, expected_epoch=0, target_epoch=30)
+    advance(tmp_path, expected_epoch=0, target_epoch=32)
     target = tmp_path / "mesh" / storage.ACTIVE
     with storage.locked(tmp_path, "runner", create=True) as (publish, active, _):
         if replaced:
@@ -179,9 +179,9 @@ def test_launcher_publish_requires_its_exact_live_owner_lock(tmp_path, replaced)
 
 
 def test_control_snapshot_refuses_replaced_lock(tmp_path, monkeypatch):
-    advance(tmp_path, expected_epoch=0, target_epoch=30)
+    advance(tmp_path, expected_epoch=0, target_epoch=32)
     read = store.read_mesh_json
-    with store.locked(tmp_path, 30) as transaction:
+    with store.locked(tmp_path, 32) as transaction:
         owner = custody.ControlOwner(transaction)
         with owner.locked(create=True):
             pass
@@ -208,7 +208,7 @@ def test_manual_relay_address_has_one_durable_session_owner(tmp_path):
     from zeta.core.session_files import SessionError
 
     home = tmp_path / ".zeta"
-    advance(home, expected_epoch=0, target_epoch=30)
+    advance(home, expected_epoch=0, target_epoch=32)
     with ExitStack() as stack:
         _, registry, project, _ = _projects(tmp_path)
         stack.callback(registry._storage_lease.close)
@@ -286,7 +286,7 @@ def test_initial_work_terminal_custody_requires_the_unique_exact_payload(tmp_pat
     from zeta.relay.authority import _CONTROL_ADAPTER, _payload, _RelayControlEffect
 
     home = tmp_path / ".zeta"
-    trust = make_trust(home, epoch=30)
+    trust = make_trust(home, epoch=32)
     policy_updates = {}
     if case.startswith("resident_"):
         from datetime import UTC, datetime
@@ -371,7 +371,7 @@ def test_initial_work_terminal_custody_requires_the_unique_exact_payload(tmp_pat
         if case == "wrong_home":
             # Reject a different home before attempting any inbox lookup.
             other_home = tmp_path / "other"
-            advance(other_home, expected_epoch=0, target_epoch=30)
+            advance(other_home, expected_epoch=0, target_epoch=32)
             other_registry = ProjectRegistry(other_home / "projects")
             try:
                 other_inbox = ProjectInbox(other_registry, sessions_root=other_home / "sessions")

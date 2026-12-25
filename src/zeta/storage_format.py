@@ -28,9 +28,9 @@ from .mesh_status.bootstrap import _initialize_fresh_mesh_status, _publish_forma
 from .mesh_status.formats import MESH_KEY_SETS
 from .session_incarnation import migrate_incarnations
 
-WRITER_EPOCH: Final = 33
-STATUS_FACTS_EPOCH: Final = 26
-RELAY_EFFECT_EPOCH: Final = 25
+WRITER_EPOCH: Final = 35
+STATUS_FACTS_EPOCH: Final = 28
+RELAY_EFFECT_EPOCH: Final = 27
 P06_FEATURE_EPOCH: Final = 6
 CHILD_QUESTION_STATES: Final = frozenset({"pending", "answered", "withdrawn"})
 
@@ -67,6 +67,7 @@ class StorageFeature(StrEnum):
     RELAY_ASSIGNMENT_SENDERS = "relay_assignment_senders"
     MCP_MEMORY_EXCLUSION = "mcp_memory_exclusion"
     IDEMPOTENT_CHILD_RUN_SPAWN = "idempotent_child_run_spawn"
+    SESSION_TREE_BUDGET_MUTATION = "session_tree_budget_mutation"
     MESH_AUTHORITY = "mesh_authority"
     ROOT_AUTHORIZATION = "root_authorization"
     RELAY_INBOX_EFFECT = "relay_inbox_effect"
@@ -109,17 +110,18 @@ FEATURE_EPOCHS: Final[dict[StorageFeature, int]] = {
     StorageFeature.RELAY_ASSIGNMENT_SENDERS: 21,
     StorageFeature.MCP_MEMORY_EXCLUSION: 21,
     StorageFeature.IDEMPOTENT_CHILD_RUN_SPAWN: 21,
-    StorageFeature.MESH_AUTHORITY: 22,
-    StorageFeature.ROOT_AUTHORIZATION: 28,
-    StorageFeature.RELAY_INBOX_EFFECT: 25,
-    StorageFeature.MESH_STATUS: 27,
-    StorageFeature.MESH_STATUS_RECEIVERS: 27,
-    StorageFeature.VERIFIED_ATTENTION_REPLY: 23,
-    StorageFeature.SESSION_TREE_BUDGET_RESIDENT_V1: 29,
-    StorageFeature.MESH_CONTROL_DISPATCH: 30,
-    StorageFeature.ORCHESTRATOR_LAUNCHER: 30,
-    StorageFeature.MESH_DEVICE_ISSUER: 32,  # mesh/issuer.json cache and device certificate issuance
-    StorageFeature.MESH_DEVICE_CONFIG: 33,  # mesh/device.json device identity and signer config
+    StorageFeature.SESSION_TREE_BUDGET_MUTATION: 23,
+    StorageFeature.SESSION_TREE_BUDGET_RESIDENT_V1: 22,
+    StorageFeature.MESH_AUTHORITY: 24,
+    StorageFeature.ROOT_AUTHORIZATION: 30,
+    StorageFeature.RELAY_INBOX_EFFECT: 27,
+    StorageFeature.MESH_STATUS: 29,
+    StorageFeature.MESH_STATUS_RECEIVERS: 29,
+    StorageFeature.VERIFIED_ATTENTION_REPLY: 25,
+    StorageFeature.MESH_CONTROL_DISPATCH: 32,
+    StorageFeature.ORCHESTRATOR_LAUNCHER: 32,
+    StorageFeature.MESH_DEVICE_ISSUER: 34,  # mesh/issuer.json cache and device certificate issuance
+    StorageFeature.MESH_DEVICE_CONFIG: 35,  # mesh/device.json device identity and signer config
     StorageFeature.DELIVERY_TOOL_POLICY_CHILD: 16,  # child resume lower bound and non-replayable approvals
     StorageFeature.CHILD_QUESTION_HOLD: 13,
     StorageFeature.PROVIDER_RECOVERY: 13,
@@ -272,6 +274,46 @@ ACCEPTED_KEY_SETS: Final[dict[str, frozenset[str]]] = {
     "zeta.session_tree_budget_windows_v1": frozenset({
         "version", "root_session_id", "config", "current_window_id", "windows",
         "in_flight_attempts", "outbox", "resident_reconciliation",
+    }),
+    "zeta.session_tree_budget_v4": frozenset({
+        "version", "root_session_id", "state", "configuration_revision",
+        "active_generation_id", "continuation_lineage_id",
+        "next_generation_id", "next_lineage_id",
+        "lineages", "generations", "last_mutation", "updated_at",
+    }),
+    "zeta.session_tree_budget_v4.last_mutation": frozenset({
+        "operation_digest", "request_identity_digest", "committed",
+    }),
+    "zeta.session_tree_budget_v4.committed": frozenset({
+        "session_id", "duplicate", "change_id", "configuration_revision",
+        "prior_state", "state", "generation_id",
+        "session_tree_budget", "session_tree_budget_window", "committed_at",
+    }),
+    "zeta.session_tree_budget_v4.lineage_cumulative": frozenset({
+        "id", "mode", "used", "updated_at",
+    }),
+    "zeta.session_tree_budget_v4.lineage_utc_day": frozenset({
+        "id", "mode", "current_window_id", "windows",
+    }),
+    "zeta.session_tree_budget_v4.generation": frozenset({
+        "id", "lineage_id", "status", "limits", "policy",
+        "admitted_turns", "in_flight_attempts", "outbox", "created_at",
+    }),
+    "zeta.session_tree_budget_v4.admitted_turn": frozenset({
+        "id", "generation_id", "lineage_id", "owner_incarnation",
+        "source_session_id", "source_kind", "created_at",
+    }),
+    "zeta.session_tree_budget_v4.marker": frozenset({
+        "id", "generation_id", "owner_incarnation",
+        "source_session_id", "source_kind", "created_at", "window_id",
+    }),
+    "zeta.session_tree_budget_window_event_v2": frozenset({
+        "generation_id", "transition", "event_id", "window_id", "session_tree_budget_window",
+        "metric", "threshold_percent", "source_session_id", "source_kind",
+        "previous_window_id", "skipped_windows",
+    }),
+    "zeta.session_tree_budget_set_operation_v1": frozenset({
+        "version", "operation_digest", "request_identity_digest", "state", "committed",
     }),
     "zeta.new_session_operation_v1": frozenset({
         "version", "operation_digest", "request_identity_digest", "initial_settings", "initial_settings_state",
