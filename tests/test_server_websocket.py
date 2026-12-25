@@ -1174,3 +1174,29 @@ async def test_websocket_status_names_the_running_slash_command(
         if observer is not None:
             observer[1].close()
         await close_serve(server, writer)
+
+
+@pytest.mark.asyncio
+async def test_mesh_watcher_failure_happens_before_any_listener_or_readiness(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]
+) -> None:
+    # ZETA-586: the watchers once started after "websocket ready", so a client that
+    # connected on readiness saw serve close when they failed (a home swapped for a symlink).
+    from zeta.server.handlers.resources import mesh_status
+
+    server = ZetaServer(home=tmp_path, socket_path=_socket_path(tmp_path), ws_port=0, provider="codex")
+    seen: dict[str, object] = {}
+
+    async def failing_watchers(started: ZetaServer) -> None:
+        seen["unix_socket"] = started.socket_path.exists()
+        seen["ws_discovery"] = started._websocket.path.exists()
+        seen["ready_line"] = "websocket ready" in capfd.readouterr().err
+        raise ValueError("watchers cannot start")
+
+    monkeypatch.setattr(mesh_status, "watch_mesh_events", failing_watchers)
+    try:
+        with pytest.raises(ValueError, match="watchers cannot start"):
+            await asyncio.wait_for(server.start(), TIMEOUT)
+        assert seen == {"unix_socket": False, "ws_discovery": False, "ready_line": False}
+    finally:
+        await asyncio.wait_for(server.close(), TIMEOUT)
