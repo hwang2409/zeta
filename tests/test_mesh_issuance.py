@@ -407,3 +407,44 @@ def test_issuer_cache_caps_prune_and_unsafe_mode_refused(tmp_path):
     issuer_path.symlink_to(target)
     with pytest.raises(AuthorityRefusal, match="^issuer_unavailable$"):
         iss.read_issuer(home)
+
+
+def test_prune_failure_after_activate_warns_not_errors(tmp_path, monkeypatch, caplog):
+    home, clock, policy, adapter, _ = _setup_authority(tmp_path)
+    write_source(home, SOURCE.encode())
+    rev_before = policy.inspect().state_revision
+
+    def fail_prune(*_args, **_kwargs):
+        raise AuthorityRefusal("issuer_unavailable")
+
+    # test-contract: seam injects post-commit issuer prune failure.
+    monkeypatch.setattr(iss, "prune_policies_to_head", fail_prune)
+    with caplog.at_level("WARNING"):
+        res = AutonomySource(policy, clock=clock, adapter_factory=lambda: adapter).activate(rev_before)
+    assert res.projection.policy_revision == 2
+    assert policy.inspect().policy_revision == 2
+    assert any("mesh_issuer_prune_failed" in rec.message for rec in caplog.records)
+
+
+def test_setup_root_re_reads_now_before_possession_tbs(tmp_path):
+    home = tmp_path / "authority"
+    advance(home, expected_epoch=0, target_epoch=33)
+    write_source(home, REV1_SOURCE.encode())
+    recovery = Ed25519PrivateKey.generate()
+    rec_file = tmp_path / "recovery.pub"
+    rec_file.write_text(b64(public(recovery)))
+    clock = make_trust(tmp_path / "clock-donor", epoch=33).clock
+    clock.now = NOW
+    policy = AuthorityPolicy(home, clock=clock)
+
+    class AdvancingAdapter(ThrowawaySEAdapter):
+        def sign(self, descriptor: dict, expected: r.RootProofExpectation) -> dict:
+            if expected.kind == "policy":
+                # Exceeds the 5-minute bootstrap possession window if setup_root reused the initial now.
+                clock.now = NOW + timedelta(minutes=6)
+            return super().sign(descriptor, expected)
+
+    adapter = AdvancingAdapter()
+    projection = setup_root(policy, rec_file, adapter_factory=lambda: adapter)
+    assert projection.policy_revision == 1
+    assert adapter.signs == ["policy", "bootstrap_possession"]

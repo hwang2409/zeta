@@ -8,8 +8,7 @@ import os
 import secrets
 from dataclasses import dataclass
 from pathlib import Path
-
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from typing import TYPE_CHECKING
 
 from .._unix_permissions import (
     PrivateDir,
@@ -28,6 +27,9 @@ from ..storage_format import (
     feature_enabled,
     verify,
 )
+
+if TYPE_CHECKING:
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 DEVICE_KEY_FILENAME = "mesh-device-key"
 DEVICE_CONFIG_FILENAME = "device.json"
@@ -52,12 +54,16 @@ def _b64(raw: bytes) -> str:
 
 
 def _seed_to_public(seed_b64: str) -> DevicePublicKey:
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
     seed = w.binary(seed_b64, 32)
     pub = Ed25519PrivateKey.from_private_bytes(seed).public_key().public_bytes_raw()
     return DevicePublicKey(public_key=_b64(pub), key_id=w.sha(pub))
 
 
 def _seed_to_private(seed_b64: str) -> Ed25519PrivateKey:
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
     return Ed25519PrivateKey.from_private_bytes(w.binary(seed_b64, 32))
 
 
