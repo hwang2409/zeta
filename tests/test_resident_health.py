@@ -486,6 +486,12 @@ async def test_resident_health_lifecycle_lease_stale_and_terminal_states(tmp_pat
         assert past_window.process["exit_code"] is None
 
         # Wrong PID identity while headless lease is held becomes stale.
+        # Stop both live writers first: the heartbeat (every 50 ms) and the
+        # execution supervisor poll (every 2 s) republish this file with the
+        # true pid and would replace the injected snapshot before the read.
+        await resident._stop_heartbeat()
+        await resident._execution.stop()
+        await resident.flush_health()
         wrong_pid_snap = validate_resident_health({
             **refreshed.to_dict(),
             "process": {**refreshed.process, "pid": os.getpid() + 9999},
