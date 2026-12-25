@@ -354,6 +354,7 @@ class AgentLoop(
         self._configure_context_services(telemetry, capture_recorder)
         self._viewed_delivery_binding: DeliveryPolicyBinding | None = None
         self.session_tree_budget_snapshot: BudgetSnapshot | BudgetWindowSnapshot | None = None
+        self._budget_config_revision: int = -1
         self._budget_home = budget_home
         self._budget_startup = asyncio.Lock() if budget_home is not None else None
         self.context_assembler.request_admission.source_session_id = self.conversation_id

@@ -50,6 +50,18 @@ class ErrorDescriptor(Enum):
         "external harness child refused: session tree usage budget is configured",
     )
     SESSION_TREE_BUDGET_ENABLE_BUSY = (-32004, "session_tree_budget_enable_busy", "session tree is not idle")
+    SESSION_TREE_BUDGET_NOT_CONFIGURED = (
+        -32005, "session_tree_budget_not_configured", "session tree budget is not configured",
+    )
+    SESSION_TREE_BUDGET_SET_OPERATION_CONFLICT = (
+        -32005, "session_tree_budget_set_operation_conflict", "session tree budget operation request differs",
+    )
+    SESSION_TREE_BUDGET_SET_OPERATION_LIMIT = (
+        -32005, "session_tree_budget_set_operation_limit", "session tree budget operation limit reached",
+    )
+    SESSION_TREE_BUDGET_STORAGE_ERROR = (
+        -32603, "session_tree_budget_storage_error", "session tree budget storage failure",
+    )
     NOTIFICATION_CONTEXT_INVALID = (-32602, "notification_context_invalid", "invalid notification context registration")
     NOTIFICATION_CONTEXT_TOO_LARGE = (-32602, "notification_context_too_large", "notification context is too large")
     NOTIFICATION_CONTEXT_WORK_NOT_FOUND = (-32012, "notification_context_work_not_found", "notification context work was not found")
@@ -333,6 +345,7 @@ class FeatureDescriptor(StrEnum):
     IDEMPOTENT_NEW_SESSION_V1 = "idempotent_new_session_v1"
     SESSION_TREE_BUDGET_V1 = "session_tree_budget_v1"
     SESSION_TREE_BUDGET_WINDOWS_V1 = "session_tree_budget_windows_v1", ("session_tree_budget_v1",)
+    SESSION_TREE_BUDGET_SET_V1 = "session_tree_budget_set_v1", ("session_tree_budget_v1",)
     NEW_SESSION_SETTINGS = "new_session_settings"
     USER_MESSAGE_EVENT = "user_message_event"
     USER_MESSAGE_DELIVERY_ID = "user_message_delivery_id"
@@ -435,6 +448,7 @@ STORAGE_GATED_FEATURES: Mapping[FeatureDescriptor, StorageFeature] = MappingProx
     ),
     FeatureDescriptor.IDEMPOTENT_NEW_SESSION_V1: StorageFeature.IDEMPOTENT_NEW_SESSION,
     FeatureDescriptor.SESSION_TREE_BUDGET_WINDOWS_V1: StorageFeature.SESSION_TREE_BUDGET_WINDOWS,
+    FeatureDescriptor.SESSION_TREE_BUDGET_SET_V1: StorageFeature.SESSION_TREE_BUDGET_MUTATION,
     FeatureDescriptor.TOOL_TIMING_V1: StorageFeature.TOOL_TIMING,
     FeatureDescriptor.RELAY_ASSIGNMENT_SENDERS_V1: StorageFeature.RELAY_ASSIGNMENT_SENDERS,
     FeatureDescriptor.IDEMPOTENT_CHILD_RUN_SPAWN_V1: StorageFeature.IDEMPOTENT_CHILD_RUN_SPAWN,
@@ -531,9 +545,20 @@ class EventDescriptor(StrEnum):
     )
     DELIVERY_TOOL_POLICY_CHANGED = "delivery_tool_policy_changed", _EventRoute(("delivery_tool_policy_v1",))
     SESSION_TREE_BUDGET_WINDOW_CHANGED = (
-        "session_tree_budget_window_changed", _EventRoute(("session_tree_budget_windows_v1",)),
+        "session_tree_budget_window_changed",
+        _EventRoute(
+            ("session_tree_budget_windows_v1",),
+            field_features={"generation_id": ("session_tree_budget_set_v1",)},
+        ),
     )
     SESSION_TREE_BUDGET_CHANGED = "session_tree_budget_changed", _EventRoute(("session_tree_budget_v1",))
+    SESSION_TREE_BUDGET_CONFIG_CHANGED = (
+        "session_tree_budget_config_changed",
+        _EventRoute(
+            ("session_tree_budget_set_v1",),
+            field_features={"session_tree_budget_window": ("session_tree_budget_windows_v1",)},
+        ),
+    )
     ERROR = "error"
     DELIVERY_STATUS = "delivery_status", _EventRoute(("session_history_fidelity", "delivery_id"))
     MEMORY_UPDATED = "memory_updated", _EventRoute(("memory_updated",))

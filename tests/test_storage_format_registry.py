@@ -35,10 +35,14 @@ from zeta.core.child_spawn_operation import (
 from zeta.core.hooks import _parse_hooks
 from zeta.core.session_operation import _canonical, _decode_operation
 from zeta.core.session_tree_budget import (
+    _V4Ledger,
     _window_event_id,
     _WindowLedger,
     parse_window_event,
+    validate_committed_result,
+    window_event_id_v2,
 )
+from zeta.core.session_tree_budget._receipts import parse_receipt
 from zeta.core.store import ConversationStore
 from zeta.core.store._approval_display import (
     validated_approval_display,
@@ -1638,6 +1642,318 @@ def test_strict_production_validators_are_bound_to_registry(
         ),
         ShapeCase("zeta.session_tree_budget_window_event_v1", parse_window_event,
                   window_event, frozenset(window_event)),
+        ShapeCase(
+            "zeta.session_tree_budget_window_event_v2",
+            parse_window_event,
+            {
+                **window_event,
+                "generation_id": 1,
+                "event_id": window_event_id_v2("root", 1, "2026-12-17", "renewal", window_event),
+            },
+            frozenset({*window_event, "generation_id"}),
+        ),
+        ShapeCase(
+            "zeta.session_tree_budget_v4",
+            lambda row: _V4Ledger.parse(row, "root"),
+            {
+                "version": 4,
+                "root_session_id": "root",
+                "state": "active",
+                "configuration_revision": 0,
+                "active_generation_id": 1,
+                "continuation_lineage_id": 1,
+                "next_generation_id": 2,
+                "next_lineage_id": 2,
+                "lineages": [
+                    {
+                        "id": 1,
+                        "mode": "cumulative",
+                        "used": {"requests": 0, "tokens": 0, "provider_turns": 0},
+                        "updated_at": timestamp,
+                    }
+                ],
+                "generations": [
+                    {
+                        "id": 1,
+                        "lineage_id": 1,
+                        "status": "active",
+                        "limits": {"requests": 1, "tokens": 1, "provider_turns": 1},
+                        "policy": None,
+                        "admitted_turns": [],
+                        "in_flight_attempts": [],
+                        "outbox": [],
+                        "created_at": timestamp,
+                    }
+                ],
+                "last_mutation": None,
+                "updated_at": timestamp,
+            },
+            frozenset({
+                "version", "root_session_id", "state", "configuration_revision",
+                "active_generation_id", "continuation_lineage_id",
+                "next_generation_id", "next_lineage_id",
+                "lineages", "generations", "last_mutation", "updated_at",
+            }),
+        ),
+        ShapeCase(
+            "zeta.session_tree_budget_v4.last_mutation",
+            lambda row: _V4Ledger.parse({
+                "version": 4,
+                "root_session_id": "root",
+                "state": "cleared",
+                "configuration_revision": 1,
+                "active_generation_id": None,
+                "continuation_lineage_id": None,
+                "next_generation_id": 2,
+                "next_lineage_id": 2,
+                "lineages": [],
+                "generations": [],
+                "last_mutation": row,
+                "updated_at": timestamp,
+            }, "root"),
+            {
+                "operation_digest": "a" * 64,
+                "request_identity_digest": "b" * 64,
+                "committed": {
+                    "session_id": "root",
+                    "duplicate": False,
+                    "change_id": "c" * 64,
+                    "configuration_revision": 1,
+                    "prior_state": "active",
+                    "state": "cleared",
+                    "generation_id": None,
+                    "session_tree_budget": None,
+                    "session_tree_budget_window": None,
+                    "committed_at": timestamp,
+                },
+            },
+            frozenset({"operation_digest", "request_identity_digest", "committed"}),
+        ),
+        ShapeCase(
+            "zeta.session_tree_budget_v4.committed",
+            lambda row: validate_committed_result(row, "root"),
+            {
+                "session_id": "root",
+                "duplicate": False,
+                "change_id": "c" * 64,
+                "configuration_revision": 1,
+                "prior_state": "active",
+                "state": "cleared",
+                "generation_id": None,
+                "session_tree_budget": None,
+                "session_tree_budget_window": None,
+                "committed_at": timestamp,
+            },
+            frozenset({
+                "session_id", "duplicate", "change_id", "configuration_revision",
+                "prior_state", "state", "generation_id",
+                "session_tree_budget", "session_tree_budget_window", "committed_at",
+            }),
+        ),
+        ShapeCase(
+            "zeta.session_tree_budget_v4.lineage_cumulative",
+            lambda row: _V4Ledger.parse({
+                "version": 4,
+                "root_session_id": "root",
+                "state": "cleared",
+                "configuration_revision": 0,
+                "active_generation_id": None,
+                "continuation_lineage_id": 1,
+                "next_generation_id": 2,
+                "next_lineage_id": 2,
+                "lineages": [row],
+                "generations": [],
+                "last_mutation": None,
+                "updated_at": timestamp,
+            }, "root"),
+            {
+                "id": 1,
+                "mode": "cumulative",
+                "used": {"requests": 0, "tokens": 0, "provider_turns": 0},
+                "updated_at": timestamp,
+            },
+            frozenset({"id", "mode", "used", "updated_at"}),
+        ),
+        ShapeCase(
+            "zeta.session_tree_budget_v4.lineage_utc_day",
+            lambda row: _V4Ledger.parse({
+                "version": 4,
+                "root_session_id": "root",
+                "state": "cleared",
+                "configuration_revision": 0,
+                "active_generation_id": None,
+                "continuation_lineage_id": 1,
+                "next_generation_id": 2,
+                "next_lineage_id": 2,
+                "lineages": [row],
+                "generations": [],
+                "last_mutation": None,
+                "updated_at": "2026-12-17T00:00:00.000000Z",
+            }, "root"),
+            {
+                "id": 1,
+                "mode": "utc_day",
+                "current_window_id": "2026-12-17",
+                "windows": {
+                    "2026-12-17": {
+                        "used": {"requests": 0, "tokens": 0, "provider_turns": 0},
+                        "updated_at": "2026-12-17T00:00:00.000000Z",
+                    }
+                },
+            },
+            frozenset({"id", "mode", "current_window_id", "windows"}),
+        ),
+        ShapeCase(
+            "zeta.session_tree_budget_v4.generation",
+            lambda row: _V4Ledger.parse({
+                "version": 4,
+                "root_session_id": "root",
+                "state": "active",
+                "configuration_revision": 0,
+                "active_generation_id": 1,
+                "continuation_lineage_id": 1,
+                "next_generation_id": 2,
+                "next_lineage_id": 2,
+                "lineages": [
+                    {
+                        "id": 1,
+                        "mode": "cumulative",
+                        "used": {"requests": 0, "tokens": 0, "provider_turns": 0},
+                        "updated_at": timestamp,
+                    }
+                ],
+                "generations": [row],
+                "last_mutation": None,
+                "updated_at": timestamp,
+            }, "root"),
+            {
+                "id": 1,
+                "lineage_id": 1,
+                "status": "active",
+                "limits": {"requests": 1, "tokens": 1, "provider_turns": 1},
+                "policy": None,
+                "admitted_turns": [],
+                "in_flight_attempts": [],
+                "outbox": [],
+                "created_at": timestamp,
+            },
+            frozenset({
+                "id", "lineage_id", "status", "limits", "policy",
+                "admitted_turns", "in_flight_attempts", "outbox", "created_at",
+            }),
+        ),
+        ShapeCase(
+            "zeta.session_tree_budget_v4.admitted_turn",
+            lambda row: _V4Ledger.parse({
+                "version": 4,
+                "root_session_id": "root",
+                "state": "active",
+                "configuration_revision": 0,
+                "active_generation_id": 1,
+                "continuation_lineage_id": 1,
+                "next_generation_id": 2,
+                "next_lineage_id": 2,
+                "lineages": [
+                    {
+                        "id": 1,
+                        "mode": "cumulative",
+                        "used": {"requests": 0, "tokens": 0, "provider_turns": 1},
+                        "updated_at": timestamp,
+                    }
+                ],
+                "generations": [
+                    {
+                        "id": 1,
+                        "lineage_id": 1,
+                        "status": "active",
+                        "limits": {"requests": 1, "tokens": 1, "provider_turns": 1},
+                        "policy": None,
+                        "admitted_turns": [row],
+                        "in_flight_attempts": [],
+                        "outbox": [],
+                        "created_at": timestamp,
+                    }
+                ],
+                "last_mutation": None,
+                "updated_at": timestamp,
+            }, "root"),
+            {
+                "id": "a" * 32,
+                "generation_id": 1,
+                "lineage_id": 1,
+                "owner_incarnation": "b" * 32,
+                "source_session_id": "root",
+                "source_kind": "foreground",
+                "created_at": timestamp,
+            },
+            frozenset({
+                "id", "generation_id", "lineage_id", "owner_incarnation",
+                "source_session_id", "source_kind", "created_at",
+            }),
+        ),
+        ShapeCase(
+            "zeta.session_tree_budget_v4.marker",
+            lambda row: _V4Ledger.parse({
+                "version": 4,
+                "root_session_id": "root",
+                "state": "active",
+                "configuration_revision": 0,
+                "active_generation_id": 1,
+                "continuation_lineage_id": 1,
+                "next_generation_id": 2,
+                "next_lineage_id": 2,
+                "lineages": [
+                    {
+                        "id": 1,
+                        "mode": "cumulative",
+                        "used": {"requests": 1, "tokens": 0, "provider_turns": 1},
+                        "updated_at": timestamp,
+                    }
+                ],
+                "generations": [
+                    {
+                        "id": 1,
+                        "lineage_id": 1,
+                        "status": "active",
+                        "limits": {"requests": 1, "tokens": 1, "provider_turns": 1},
+                        "policy": None,
+                        "admitted_turns": [],
+                        "in_flight_attempts": [row],
+                        "outbox": [],
+                        "created_at": timestamp,
+                    }
+                ],
+                "last_mutation": None,
+                "updated_at": timestamp,
+            }, "root"),
+            {
+                "id": "a" * 32,
+                "generation_id": 1,
+                "owner_incarnation": "b" * 32,
+                "source_session_id": "root",
+                "source_kind": "foreground",
+                "created_at": timestamp,
+                "window_id": None,
+            },
+            frozenset({
+                "id", "generation_id", "owner_incarnation",
+                "source_session_id", "source_kind", "created_at", "window_id",
+            }),
+        ),
+        ShapeCase(
+            "zeta.session_tree_budget_set_operation_v1",
+            lambda row: parse_receipt(row, "root", validate_committed_result),
+            {
+                "version": 1,
+                "operation_digest": "a" * 64,
+                "request_identity_digest": "b" * 64,
+                "state": "pending",
+                "committed": None,
+            },
+            frozenset({
+                "version", "operation_digest", "request_identity_digest", "state", "committed",
+            }),
+        ),
         ShapeCase("zeta.new_session_operation_v2", lambda row: _decode_operation(_canonical(row)),
                   operation_v2, frozenset(operation_v2)),
         ShapeCase("zeta.new_session_operation_initial_settings_v2",
@@ -1822,7 +2138,7 @@ def test_tool_result_meta_registry_shape_is_closed_and_epoch_gated() -> None:
         **same_epoch_predecessor,
         "writer_epoch": 20,
     }
-    assert current["writer_epoch"] == 22
+    assert current["writer_epoch"] == 23
     compare_registry_dumps(prior_epoch_predecessor, current)
 
 
@@ -1870,7 +2186,7 @@ def test_epoch_21_combined_registry_shapes_require_single_epoch_bump() -> None:
         ValueError, match="bump the epoch in src/zeta/storage_format.py"
     ):
         compare_registry_dumps(same_epoch_predecessor, current)
-    assert current["writer_epoch"] == 22
+    assert current["writer_epoch"] == 23
     compare_registry_dumps(
         {**same_epoch_predecessor, "writer_epoch": 20},
         current,

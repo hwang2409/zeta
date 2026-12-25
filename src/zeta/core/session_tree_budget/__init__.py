@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import fcntl
-import hashlib
 import json
 import os
 import re
@@ -12,13 +11,12 @@ import uuid
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager, nullcontext, suppress
 from dataclasses import asdict, dataclass, field
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal, Protocol, get_args
 
 from ...protocol.usage import PERSISTED_USAGE_KEYS, TOKEN_USAGE_KEYS
 from ...storage_format import (
-    ACCEPTED_KEY_SETS,
     StorageFeature,
     feature_enabled,
     open_writer,
@@ -32,6 +30,39 @@ from ..session_files import (
     session_directory,
 )
 from ..thread_call import run_must_complete_thread_call
+from ._legacy import (
+    _Bucket,
+    _crossed,
+    _Ledger,
+    _window_date,
+    _WindowLedger,
+)
+from ._legacy import (
+    _window_event_id as _window_event_id,
+)
+from ._legacy import (
+    parse_config_changed as parse_config_changed,
+)
+from ._legacy import (
+    parse_crossing as parse_crossing,
+)
+from ._legacy import (
+    parse_window_event as parse_window_event,
+)
+from ._mutation import apply_set_config
+from ._receipts import (
+    MAX_SESSION_TREE_BUDGET_OPERATION_BYTES as MAX_SESSION_TREE_BUDGET_OPERATION_BYTES,
+)
+from ._receipts import (
+    MAX_SESSION_TREE_BUDGET_OPERATIONS as MAX_SESSION_TREE_BUDGET_OPERATIONS,
+)
+from ._receipts import (
+    OPERATIONS_DIR as OPERATIONS_DIR,
+)
+from ._receipts import (
+    BudgetOperationIdentity,
+    run_receipt_barrier,
+)
 from ._resident import (
     RESIDENT_ASSIGNMENT_LIMIT,
     RESIDENT_TOKEN_LIMIT,
@@ -46,10 +77,6 @@ from ._resident import (
     apply_mark_replies_accepted,
     apply_mark_started,
     apply_stage_terminal_reply,
-    project_assignment_snapshot,
-    project_publication_bytes,
-    validate_assignment_ids,
-    validate_reconciliation_list,
 )
 from ._resident import (
     RESIDENT_RECONCILIATION_STATES as RESIDENT_RECONCILIATION_STATES,
@@ -71,6 +98,13 @@ from ._resident import (
 )
 from ._resident import (
     resident_reply_id as resident_reply_id,
+)
+from ._v4 import (
+    _V4Ledger,
+    validate_committed_result,
+)
+from ._v4 import (
+    window_event_id_v2 as window_event_id_v2,
 )
 
 _SIDECAR = "session_tree_budget.json"
@@ -117,17 +151,35 @@ class BudgetEnableBusy(BudgetError):
 class BudgetConflict(BudgetError):
     def __init__(
         self,
-        limits: BudgetLimits,
+        limits: BudgetLimits | None,
         policy: BudgetWindowPolicy | None = None,
         *,
         window_conflict: bool = False,
         assignment_limit: int | None = None,
     ) -> None:
-        super().__init__("session tree budget limits are immutable")
+        super().__init__(
+            "session tree budget is cleared" if limits is None else "session tree budget limits are immutable"
+        )
         self.limits = limits
         self.policy = policy
         self.assignment_limit = assignment_limit
         self.window_conflict = window_conflict or policy is not None or assignment_limit is not None
+
+
+class BudgetGenerationRetiredError(BudgetError):
+    """A turn admitted before migration outlived the generation that admitted it."""
+
+
+class BudgetNotConfiguredError(BudgetError):
+    code = "session_tree_budget_not_configured"
+
+
+class BudgetOperationConflictError(BudgetError):
+    code = "session_tree_budget_set_operation_conflict"
+
+
+class BudgetOperationLimitError(BudgetError):
+    code = "session_tree_budget_set_operation_limit"
 
 
 class BudgetRefusal(BudgetError):
@@ -258,6 +310,69 @@ def _validate_resident_config(
 
 
 @dataclass(frozen=True, slots=True)
+class BudgetConfig:
+    limits: BudgetLimits
+    window: BudgetWindowPolicy | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class BudgetRecovery:
+    state: Literal["absent", "active", "cleared"]
+    owner_required: bool
+    projection: BudgetSnapshot | BudgetWindowSnapshot | None
+    configuration_revision: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class BudgetMutationResult:
+    session_id: str
+    duplicate: bool
+    change_id: str
+    state: Literal["active", "cleared"]
+    configuration_revision: int
+    session_tree_budget: BudgetSnapshot | None
+    session_tree_budget_window: BudgetWindowSnapshot | None
+    committed: bool
+    _committed_wire: dict[str, Any] = field(repr=False)
+
+    @classmethod
+    def from_committed(
+        cls, committed_wire: Mapping[str, Any], *, duplicate: bool, committed: bool,
+    ) -> BudgetMutationResult:
+        cum = committed_wire["session_tree_budget"]
+        win = committed_wire["session_tree_budget_window"]
+        return cls(
+            session_id=committed_wire["session_id"],
+            duplicate=duplicate,
+            change_id=committed_wire["change_id"],
+            state=committed_wire["state"],
+            configuration_revision=committed_wire["configuration_revision"],
+            session_tree_budget=None if cum is None else BudgetSnapshot.from_wire(cum),
+            session_tree_budget_window=None if win is None else BudgetWindowSnapshot.from_wire(win),
+            committed=committed,
+            _committed_wire=dict(committed_wire),
+        )
+
+    def to_wire(self) -> dict[str, Any]:
+        return {
+            "session_id": self._committed_wire["session_id"],
+            "duplicate": self.duplicate,
+            "change_id": self._committed_wire["change_id"],
+            "state": self._committed_wire["state"],
+            "session_tree_budget": self._committed_wire["session_tree_budget"],
+            "session_tree_budget_window": self._committed_wire["session_tree_budget_window"],
+        }
+
+    def event_data(self) -> dict[str, Any]:
+        return {
+            "change_id": self._committed_wire["change_id"],
+            "state": self._committed_wire["state"],
+            "session_tree_budget": self._committed_wire["session_tree_budget"],
+            "session_tree_budget_window": self._committed_wire["session_tree_budget_window"],
+        }
+
+
+@dataclass(frozen=True, slots=True)
 class BudgetSource:
     session_id: str
     kind: BudgetPurpose
@@ -292,7 +407,7 @@ class BudgetSnapshot:
                 or not _count(row["warning_percent"], _WARNING_PERCENT, _WARNING_PERCENT)
                 or not _count(row["in_flight"], 0, _MAX_LIMIT)
                 or not all(_count(v, 1, _MAX_LIMIT) for v in limits.values())
-                or not all(_count(v, 0, limits[m] if m != "tokens" else _MAX_LIMIT * _MAX_ATTEMPT_TOKENS)
+                or not all(_count(v, 0, _MAX_LIMIT if m != "tokens" else _MAX_LIMIT * _MAX_ATTEMPT_TOKENS)
                            for m, v in used.items())
                 or row["in_flight"] > used["requests"]
                 or not all(_count(remaining[m], max(0, limits[m] - used[m]), max(0, limits[m] - used[m]))
@@ -358,7 +473,7 @@ class BudgetWindowSnapshot:
         if (not _matches(root, _ID) or not _timestamp(stamp) or not _count(in_flight, 0, _MAX_LIMIT)
                 or not all(_count(v, 1, _MAX_LIMIT) for v in limits.values())):
             raise _invalid()
-        _Bucket(used, stamp).validate(window, stamp[:10], limits, in_flight)
+        _Bucket(used, stamp).validate(window, stamp[:10], limits, in_flight, allow_over_limit=True)
         assignments: ResidentAssignmentSnapshot | None = None
         if "assignments" in value:
             try:
@@ -438,23 +553,14 @@ class BudgetCrossing:
     metric: BudgetMetric
     transition: CrossingKind
     source: BudgetSource
+    snapshot: BudgetSnapshot | None = None
 
 
 @dataclass(frozen=True, slots=True)
 class BudgetUpdate:
     snapshot: BudgetSnapshot | BudgetWindowSnapshot | None
     crossings: tuple[BudgetCrossing, ...] = ()
-
-
-def parse_crossing(value: object) -> tuple[BudgetCrossing, BudgetSnapshot]:
-    row = _object(value, "transition", "metric", "source_session_id", "source_kind", "session_tree_budget")
-    snapshot = BudgetSnapshot.from_wire(row["session_tree_budget"])
-    transition, metric = row["transition"], row["metric"]
-    if transition not in _CROSSINGS or metric not in _METRICS:
-        raise _invalid()
-    if metric not in _crossed(asdict(snapshot.used), asdict(snapshot.limits))[transition]:
-        raise _invalid()
-    return BudgetCrossing(metric, transition, BudgetSource(row["source_session_id"], row["source_kind"])), snapshot
+    configuration_revision: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -462,9 +568,26 @@ class TurnLease:
     _owner: SessionTreeBudget
     source: BudgetSource
     update: BudgetUpdate
+    turn_ref_id: str | None = None
+    generation_id: int | None = None
+    lineage_id: int | None = None
+
+    def __post_init__(self) -> None:
+        ids = (self.turn_ref_id, self.generation_id, self.lineage_id)
+        if all(item is None for item in ids):
+            return
+        if not (
+            _matches(self.turn_ref_id, _UUID)
+            and _count(self.generation_id, 1, _MAX_LIMIT)
+            and _count(self.lineage_id, 1, _MAX_LIMIT)
+        ):
+            raise _invalid()
 
     async def admit_attempt(self) -> AttemptLease:
         return await self._owner.admit_attempt(self)
+
+    async def retire(self) -> None:
+        await self._owner.retire_turn(self)
 
 
 @dataclass(frozen=True, slots=True)
@@ -473,6 +596,22 @@ class AttemptLease:
     _id: str | None
     source: BudgetSource
     update: BudgetUpdate
+    generation_id: int | None = None
+    lineage_id: int | None = None
+
+    def __post_init__(self) -> None:
+        if self._id is None:
+            if self.generation_id is not None or self.lineage_id is not None:
+                raise _invalid()
+            return
+        if not _matches(self._id, _UUID):
+            raise _invalid()
+        if (self.generation_id is None) != (self.lineage_id is None):
+            raise _invalid()
+        if self.generation_id is not None and not (
+            _count(self.generation_id, 1, _MAX_LIMIT) and _count(self.lineage_id, 1, _MAX_LIMIT)
+        ):
+            raise _invalid()
 
     async def settle(self, usage: Mapping[str, Any] | None) -> BudgetUpdate:
         return await self._owner.settle_attempt(self, usage)
@@ -512,93 +651,6 @@ def _timestamp(value: object) -> bool:
         return False
 
 
-def _crossed(used: dict, limits: dict) -> dict[str, list[BudgetMetric]]:
-    return {
-        "warning": [m for m in _METRICS if used[m] * 100 >= limits[m] * _WARNING_PERCENT],
-        "exhausted": [m for m in _METRICS if used[m] >= limits[m]],
-    }
-
-
-@dataclass(slots=True)
-class _Ledger:
-    root: str
-    limits: dict[str, int]
-    used: dict[str, int]
-    markers: list[dict[str, str]]
-    updated_at: str
-    dirty: bool = field(init=False, default=False)
-
-    @classmethod
-    def parse(cls, value: object, root: str) -> _Ledger:
-        data = _object(value, "version", "root_session_id", "limits", "used",
-                       "in_flight_attempts", "crossed", "updated_at")
-        updated_at = data["updated_at"]
-        if (not _count(data["version"], 1, 1) or data["root_session_id"] != root
-                or not _timestamp(updated_at)):
-            raise _invalid()
-        limits = _object(data["limits"], *_METRICS)
-        used = _object(data["used"], *_METRICS)
-        markers = data["in_flight_attempts"]
-        if (not all(_count(v, 1, _MAX_LIMIT) for v in limits.values())
-                or not _count(used["requests"], 0, limits["requests"])
-                or not _count(used["provider_turns"], 0, limits["provider_turns"])
-                or (used["requests"] and not used["provider_turns"])
-                or type(markers) is not list or len(markers) > used["requests"]
-                or not _count(used["tokens"], 0,
-                              (used["requests"] - len(markers)) * _MAX_ATTEMPT_TOKENS)
-                or data["crossed"] != _crossed(used, limits)):
-            raise _invalid()
-        slots, ids = set(), set()
-        for marker in markers:
-            item = _object(marker, "id", "owner_incarnation", "source_session_id",
-                           "source_kind", "created_at")
-            source = BudgetSource(item["source_session_id"], item["source_kind"])
-            if (not _matches(item["id"], _UUID) or not _matches(item["owner_incarnation"], _UUID)
-                    or not _timestamp(item["created_at"]) or item["created_at"] > updated_at
-                    or _attempt_slot(source.session_id, source.kind) in slots or item["id"] in ids):
-                raise _invalid()
-            slots.add(_attempt_slot(source.session_id, source.kind))
-            ids.add(item["id"])
-        return cls(root, limits, used, markers, updated_at)
-
-    def encode(self) -> bytes:
-        data = {
-            "version": 1, "root_session_id": self.root, "limits": self.limits,
-            "used": self.used, "in_flight_attempts": self.markers,
-            "crossed": _crossed(self.used, self.limits), "updated_at": self.updated_at,
-        }
-        return _ledger_bytes(data)
-
-    def encode_checked(self) -> tuple[bytes, int]:
-        raw = self.encode()
-        return raw, len(raw)
-
-    def tick(self, now: datetime) -> str:
-        self.dirty = True
-        self.updated_at = max(self.updated_at, _stamp(now))
-        return self.updated_at
-
-    def snapshot(self) -> BudgetSnapshot:
-        crossed = _crossed(self.used, self.limits)
-        exhausted = tuple(crossed["exhausted"])
-        return BudgetSnapshot(
-            self.root, "exhausted" if exhausted else "warning" if crossed["warning"] else "active",
-            _WARNING_PERCENT, BudgetCounters(**self.limits), BudgetCounters(**self.used),
-            BudgetCounters(**{m: max(0, self.limits[m] - self.used[m]) for m in _METRICS}),
-            exhausted, len(self.markers), self.updated_at,
-        )
-
-    def charge(self, metric: BudgetMetric, amount: int, source: BudgetSource) -> BudgetUpdate:
-        before = _crossed(self.used, self.limits)
-        self.used[metric] += amount
-        after = _crossed(self.used, self.limits)
-        return BudgetUpdate(self.snapshot(), tuple(
-            BudgetCrossing(m, kind, source)
-            for m in _METRICS for kind in _CROSSINGS
-            if m in after[kind] and m not in before[kind]
-        ))
-
-
 def _raw_ledger_bytes(data: dict, *, canonical: bool = False) -> bytes:
     return (json.dumps(data, separators=(",", ":"), sort_keys=canonical) + "\n").encode()
 
@@ -610,378 +662,20 @@ def _ledger_bytes(data: dict, *, canonical: bool = False) -> bytes:
     return encoded
 
 
-def _window_date(value: object) -> date:
-    if type(value) is str and len(value) == 10:
-        try:
-            day = date.fromisoformat(value)
-        except ValueError:
-            pass
-        else:
-            # Every admitted day must have a representable exclusive end.
-            if day != date.max and day.isoformat() == value:
-                return day
-    raise _invalid()
-
-
-def _window_event_id(root: str, window: str, transition: str, detail: dict) -> str:
-    identity = (root, window, transition, detail.get("metric"),
-                detail.get("threshold_percent"), detail.get("previous_window_id"))
-    return hashlib.sha256(b"zeta.session_tree_budget_windows_v1\0" + json.dumps(
-        identity, separators=(",", ":"),
-    ).encode()).hexdigest()
-
-
-_V2_KEYS = ACCEPTED_KEY_SETS["zeta.session_tree_budget_windows_v1"] - {"resident_reconciliation"}
-_V3_KEYS = ACCEPTED_KEY_SETS["zeta.session_tree_budget_windows_v1"]
-
-
-@dataclass(slots=True)
-class _Bucket:
-    used: dict[str, int]
-    updated_at: str
-    assignment_ids: list[str] | None = None
-
-    def validate(self, window: str, current: str, limits: dict, in_flight: int) -> None:
-        if (not _timestamp(self.updated_at) or not window <= self.updated_at[:10] <= current
-                or not _count(self.used["requests"], in_flight, limits["requests"])
-                or not _count(self.used["provider_turns"], 0, limits["provider_turns"])
-                or not _count(self.used["tokens"], 0,
-                              (self.used["requests"] - in_flight) * _MAX_ATTEMPT_TOKENS)):
-            raise _invalid()
-
-    def to_stored(self) -> dict[str, Any]:
-        row: dict[str, Any] = {"used": self.used, "updated_at": self.updated_at}
-        if self.assignment_ids is not None:
-            row["assignment_ids"] = self.assignment_ids
-        return row
-
-
-@dataclass(slots=True)
-class _WindowLedger:
-    root: str
-    limits: dict[str, int]
-    policy: BudgetWindowPolicy
-    current: str
-    windows: dict[str, _Bucket]
-    markers: list[dict[str, str]]
-    outbox: list[dict[str, Any]]
-    version: int = 2
-    assignment_limit: int | None = None
-    reconciliation: list[dict[str, Any]] = field(default_factory=list)
-    dirty: bool = field(init=False, default=False)
-    _observed_at: str = field(init=False, default="")
-
-    @classmethod
-    def initial(cls, root: str, limits: dict[str, int], policy: BudgetWindowPolicy,
-                now: datetime) -> _WindowLedger:
-        current = now.date().isoformat()
-        _window_date(current)
-        return cls(root, limits, policy, current,
-                   {current: _Bucket(dict.fromkeys(_METRICS, 0), _stamp(now))}, [], [])
-
-    @classmethod
-    def initial_resident(cls, root: str, now: datetime) -> _WindowLedger:
-        current = now.date().isoformat()
-        _window_date(current)
-        return cls(
-            root,
-            dict(_RESIDENT_LIMIT_DICT),
-            RESIDENT_WINDOW_POLICY,
-            current,
-            {current: _Bucket(dict.fromkeys(_METRICS, 0), _stamp(now), assignment_ids=[])},
-            [],
-            [],
-            version=3,
-            assignment_limit=RESIDENT_ASSIGNMENT_LIMIT,
-            reconciliation=[],
-        )
-
-    @classmethod
-    def parse(cls, value: object, root: str) -> _WindowLedger:
-        if type(value) is not dict:
-            raise _invalid()
-        version = value.get("version")
-        if _count(version, 2, 2):
-            data = _object(value, *_V2_KEYS)
-        elif _count(version, 3, 3):
-            data = _object(value, *_V3_KEYS)
-        else:
-            raise _invalid()
-        if data["root_session_id"] != root:
-            raise _invalid()
-        if version == 2:
-            config = _object(data["config"], "limits", "policy")
-            assignment_limit = None
-        else:
-            config = _object(data["config"], "limits", "policy", "assignment_limit")
-            assignment_limit = config["assignment_limit"]
-            if not _count(assignment_limit, RESIDENT_ASSIGNMENT_LIMIT, RESIDENT_ASSIGNMENT_LIMIT):
-                raise _invalid()
-        limits = _object(config["limits"], *_METRICS)
-        policy = BudgetWindowPolicy.from_mapping(config["policy"])
-        if version == 3 and (limits != _RESIDENT_LIMIT_DICT or policy != RESIDENT_WINDOW_POLICY):
-            raise _invalid()
-        current, windows, markers, outbox = (
-            data[k] for k in ("current_window_id", "windows", "in_flight_attempts", "outbox")
-        )
-        _window_date(current)
-        if (not all(_count(v, 1, _MAX_LIMIT) for v in limits.values())
-                or type(windows) is not dict or current not in windows
-                or type(markers) is not list or type(outbox) is not list):
-            raise _invalid()
-        buckets = {}
-        for window, bucket in windows.items():
-            _window_date(window)
-            if window > current:
-                raise _invalid()
-            if version == 3 and window == current:
-                row = _object(bucket, "used", "updated_at", "assignment_ids")
-                try:
-                    assignment_ids = validate_assignment_ids(row["assignment_ids"])
-                except ValueError:
-                    raise _invalid() from None
-                buckets[window] = _Bucket(
-                    _object(row["used"], *_METRICS), row["updated_at"], assignment_ids=list(assignment_ids),
-                )
-            else:
-                row = _object(bucket, "used", "updated_at")
-                buckets[window] = _Bucket(_object(row["used"], *_METRICS), row["updated_at"])
-        reconciliation: list[dict[str, Any]] = []
-        if version == 3:
-            try:
-                reconciliation = validate_reconciliation_list(
-                    data["resident_reconciliation"], current, _timestamp,
-                )
-            except ValueError:
-                raise _invalid() from None
-        ledger = cls(
-            root, limits, policy, current, buckets, markers, outbox,
-            version=version, assignment_limit=assignment_limit, reconciliation=reconciliation,
-        )
-        counts, latest_marker = ledger._validate_markers()
-        for window, bucket in buckets.items():
-            bucket.validate(window, current, limits, counts.get(window, 0))
-            if counts.get(window, 0) and bucket.updated_at < latest_marker[window]:
-                raise _invalid()
-        referenced = ledger._validate_outbox()
-        if buckets.keys() != {current, *counts, *referenced}:
-            raise _invalid()
-        if version == 3:
-            raw, projected = ledger.encode_checked()
-            if len(raw) > _MAX_BYTES or projected > _MAX_BYTES:
-                raise _invalid()
-        return ledger
-
-    def _validate_markers(self) -> tuple[dict[str, int], dict[str, str]]:
-        slots, ids = set(), set()
-        counts, latest = {}, {}
-        for marker in self.markers:
-            item = _object(marker, "id", "owner_incarnation", "source_session_id",
-                           "source_kind", "created_at", "window_id")
-            source = BudgetSource(item["source_session_id"], item["source_kind"])
-            window, created = item["window_id"], item["created_at"]
-            _window_date(window)
-            if (window not in self.windows or not _timestamp(created) or created[:10] != window
-                    or not _matches(item["id"], _UUID) or not _matches(item["owner_incarnation"], _UUID)
-                    or _attempt_slot(source.session_id, source.kind) in slots or item["id"] in ids):
-                raise _invalid()
-            slots.add(_attempt_slot(source.session_id, source.kind))
-            ids.add(item["id"])
-            counts[window] = counts.get(window, 0) + 1
-            latest[window] = max(latest.get(window, ""), created)
-        return counts, latest
-
-    def _validate_outbox(self) -> set[str]:
-        ids, renewals, referenced = set(), set(), set()
-        for event in self.outbox:
-            snapshot = parse_window_event(event)
-            window, event_id = snapshot.window_id, event["event_id"]
-            bucket = self.windows.get(window)
-            if (bucket is None or snapshot.root_session_id != self.root or snapshot.limits != BudgetCounters(**self.limits)
-                    or snapshot.warning_percents != self.policy.warning_percents or event_id in ids
-                    or not snapshot.updated_at <= bucket.updated_at
-                    or any(getattr(snapshot.used, m) > bucket.used[m] for m in _METRICS)):
-                raise _invalid()
-            if event["transition"] == "renewal":
-                if window in renewals:
-                    raise _invalid()
-                renewals.add(window)
-            ids.add(event_id)
-            referenced.add(window)
-        return referenced
-
-    def _payload(self) -> dict[str, Any]:
-        config: dict[str, Any] = {"limits": self.limits, "policy": self.policy.to_wire()}
-        if self.version == 3:
-            assert self.assignment_limit is not None
-            config["assignment_limit"] = self.assignment_limit
-        payload: dict[str, Any] = {
-            "version": self.version,
-            "root_session_id": self.root,
-            "config": config,
-            "current_window_id": self.current,
-            "windows": {k: v.to_stored() for k, v in self.windows.items()},
-            "in_flight_attempts": self.markers,
-            "outbox": self.outbox,
-        }
-        if self.version == 3:
-            payload["resident_reconciliation"] = self.reconciliation
-        return payload
-
-    def encode(self) -> bytes:
-        return _ledger_bytes(self._payload(), canonical=True)
-
-    def encode_checked(self, *, extra_reconciliation: int = 0) -> tuple[bytes, int]:
-        if self.version != 3:
-            raw = self.encode()
-            return raw, len(raw)
-        raw = _raw_ledger_bytes(self._payload(), canonical=True)
-        return raw, project_publication_bytes(
-            self, raw, extra_reconciliation, max_attempt_tokens=_MAX_ATTEMPT_TOKENS, invalid=_invalid,
-        )
-
-    def can_publish(self, *, extra_reconciliation: int) -> bool:
-        try:
-            raw, projected = self.encode_checked(extra_reconciliation=extra_reconciliation)
-        except BudgetError:
-            return False
-        return len(raw) <= _MAX_BYTES and projected <= _MAX_BYTES
-
-    def advance(self, now: datetime) -> None:
-        self._observed_at = _stamp(now)
-        day = now.date().isoformat()
-        if day <= self.current:
-            return
-        skipped = (_window_date(day) - _window_date(self.current)).days - 1
-        previous, self.current = self.current, day
-        if self.version == 3:
-            self.windows[previous].assignment_ids = None
-            self.windows[day] = _Bucket(dict.fromkeys(_METRICS, 0), self._observed_at, assignment_ids=[])
-        else:
-            self.windows[day] = _Bucket(dict.fromkeys(_METRICS, 0), self._observed_at)
-        self.dirty = True
-        self._emit("renewal", self.snapshot(), previous_window_id=previous, skipped_windows=skipped)
-
-    def prune(self) -> None:
-        keep = {self.current, *(m["window_id"] for m in self.markers),
-                *(e["window_id"] for e in self.outbox)}
-        self.windows = {key: self.windows[key] for key in keep}
-
-    @property
-    def used(self) -> dict[str, int]:
-        return self.windows[self.current].used
-
-    def tick(self, window: str) -> str:
-        self.dirty = True
-        bucket = self.windows[window]
-        bucket.updated_at = max(bucket.updated_at, self._observed_at)
-        return bucket.updated_at
-
-    def snapshot(self, window: str | None = None) -> BudgetWindowSnapshot:
-        window = window or self.current
-        bucket = self.windows[window]
-        assignments = project_assignment_snapshot(self) if self.version == 3 and window == self.current else None
-        return self._snapshot(
-            window,
-            bucket.used,
-            sum(m["window_id"] == window for m in self.markers),
-            bucket.updated_at,
-            assignments=assignments,
-        )
-
-    def _snapshot(
-        self,
-        window: str,
-        used: dict,
-        in_flight: int,
-        stamp: str,
-        *,
-        assignments: ResidentAssignmentSnapshot | None = None,
-    ) -> BudgetWindowSnapshot:
-        exhausted = tuple(m for m in _METRICS if used[m] >= self.limits[m])
-        percent = max(used[m] * 100 // self.limits[m] for m in _METRICS)
-        start, end = window, (_window_date(window) + _DAY).isoformat()
-        return BudgetWindowSnapshot(
-            self.root, "exhausted" if exhausted else "warning" if percent >= self.policy.warning_percents[0]
-            else "active", self.policy.kind, window, f"{start}T00:00:00Z", f"{end}T00:00:00Z",
-            self.policy.warning_percents, BudgetCounters(**self.limits), BudgetCounters(**used),
-            BudgetCounters(**{m: max(0, self.limits[m] - used[m]) for m in _METRICS}),
-            exhausted, in_flight, stamp,
-            next((p for p in self.policy.warning_percents if p > percent), None) if not exhausted else None,
-            assignments=assignments,
-        )
-
-    def _event_payload(self, transition: str, snapshot: BudgetWindowSnapshot, **detail: Any) -> dict[str, Any]:
-        return {
-            "transition": transition,
-            "event_id": _window_event_id(self.root, snapshot.window_id, transition, detail),
-            "window_id": snapshot.window_id,
-            "session_tree_budget_window": snapshot.to_wire(),
-            **detail,
-        }
-
-    def _emit(self, transition: str, snapshot: BudgetWindowSnapshot, **detail: Any) -> None:
-        self.outbox.append(self._event_payload(transition, snapshot, **detail))
-
-    def charge(self, metric: BudgetMetric, amount: int, source: BudgetSource,
-               window: str | None = None) -> BudgetUpdate:
-        window = window or self.current
-        self.tick(window)
-        used, limit = self.windows[window].used, self.limits[metric]
-        before = used[metric]
-        used[metric] += amount
-        snapshot = self.snapshot(window)
-        detail = {"metric": metric, "source_session_id": source.session_id, "source_kind": source.kind}
-        for threshold in self.policy.warning_percents:
-            if before * 100 < limit * threshold <= used[metric] * 100:
-                self._emit("warning", snapshot, threshold_percent=threshold, **detail)
-        if before < limit <= used[metric]:
-            self._emit("exhausted", snapshot, **detail)
-        return BudgetUpdate(self.snapshot() if window != self.current else snapshot)
-
-
 WINDOW_EVENT_ROW = "session_tree_budget_window_event"
 WINDOW_EVENT_KEY = "zeta.session_tree_budget_window_event_v1"
 
-
-def parse_window_event(value: object) -> BudgetWindowSnapshot:
-    if type(value) is not dict:
-        raise _invalid()
-    if value.keys() - ACCEPTED_KEY_SETS["zeta.session_tree_budget_window_event_v1"]:
-        raise _invalid()
-    transition = value.get("transition")
-    match transition:
-        case "renewal":
-            extra = ("previous_window_id", "skipped_windows")
-        case "warning":
-            extra = ("metric", "threshold_percent", "source_session_id", "source_kind")
-        case "exhausted":
-            extra = ("metric", "source_session_id", "source_kind")
-        case _:
-            raise _invalid()
-    row = _object(value, "transition", "event_id", "window_id", "session_tree_budget_window", *extra)
-    if type(row["session_tree_budget_window"]) is dict and "assignments" in row["session_tree_budget_window"]:
-        raise _invalid()
-    snapshot = BudgetWindowSnapshot.from_wire(row["session_tree_budget_window"])
-    window = snapshot.window_id
-    if row["window_id"] != window or row["event_id"] != _window_event_id(snapshot.root_session_id, window, transition, row):
-        raise _invalid()
-    if transition == "renewal":
-        skipped = (_window_date(window) - _window_date(row["previous_window_id"])).days - 1
-        if (not _count(row["skipped_windows"], 0, date.max.toordinal()) or row["skipped_windows"] != skipped
-                or snapshot.used != BudgetCounters(0, 0, 0) or snapshot.updated_at[:10] != window):
-            raise _invalid()
-    else:
-        BudgetSource(row["source_session_id"], row["source_kind"])
-        metric, threshold = row["metric"], row.get("threshold_percent", 100)
-        if (metric not in _METRICS or type(threshold) is not int
-                or (transition == "warning" and threshold not in snapshot.warning_percents)
-                or getattr(snapshot.used, metric) * 100 < getattr(snapshot.limits, metric) * threshold):
-            raise _invalid()
-    return snapshot
+_BudgetLedger = _Ledger | _WindowLedger | _V4Ledger
 
 
-_BudgetLedger = _Ledger | _WindowLedger
+@dataclass(slots=True)
+class _LedgerBox:
+    ledger: _BudgetLedger | None
+
+
+def _is_resident(ledger: _BudgetLedger | None) -> bool:
+    """A resident version-3 ledger is immutable and excluded from version-4 mutation."""
+    return isinstance(ledger, _WindowLedger) and ledger.version == 3
 
 
 def _observed_tokens(usage: Mapping[str, Any]) -> int:
@@ -1013,8 +707,25 @@ class SessionTreeBudget:
         self._incarnation = owner_incarnation
         self._clock = _SystemUtcClock() if clock is None else clock
         self.on_update: Callable[[BudgetUpdate], None] | None = None
+        self.on_reconcile: Callable[[BudgetRecovery], None] | None = None
         self.on_window_events: Callable[[tuple[dict[str, Any], ...]], Awaitable[None]] | None = None
         self._updates = asyncio.Lock()
+
+    @property
+    def root_session_id(self) -> str:
+        return self._root
+
+    def _after_pending_receipt_published(self) -> None:
+        """Test seam after publishing a pending operation receipt and before ledger commit."""
+
+    def _after_ledger_published(self) -> None:
+        """Test seam after publishing a v4 ledger commit and before receipt finalization."""
+
+    async def _before_set_config_worker(self) -> None:
+        """Test seam before launching the off-loop set_config worker."""
+
+    async def _after_set_config_worker(self) -> None:
+        """Test seam after the set_config worker finishes and before returning."""
 
     def _utc_now(self) -> datetime:
         now = self._clock.utc_now()
@@ -1034,6 +745,12 @@ class SessionTreeBudget:
             return None
         try:
             data = json.loads(raw.decode("utf-8"), object_pairs_hook=_pairs)
+            if type(data) is dict and _count(data.get("version"), 4, 4):
+                self._require_mutation(epoch)
+                ledger = _V4Ledger.parse(data, self._root)
+                if ledger.encode() != raw:
+                    raise _invalid()
+                return ledger
             if type(data) is dict and _count(data.get("version"), 2, 3):
                 self._require_windows(epoch)
                 if data["version"] == 3:
@@ -1052,6 +769,11 @@ class SessionTreeBudget:
     def _require_windows(epoch: int) -> None:
         if not feature_enabled(epoch, StorageFeature.SESSION_TREE_BUDGET_WINDOWS):
             raise BudgetError("session tree budget windows require an advanced storage epoch")
+
+    @staticmethod
+    def _require_mutation(epoch: int) -> None:
+        if not feature_enabled(epoch, StorageFeature.SESSION_TREE_BUDGET_MUTATION):
+            raise BudgetError("session tree budget mutation requires an advanced storage epoch")
 
     @staticmethod
     def _require_resident(epoch: int) -> None:
@@ -1090,13 +812,15 @@ class SessionTreeBudget:
             os.close(lock_fd)
 
     def _transact[T](
-        self, operation: Callable[[int, int, _BudgetLedger | None], T], *,
-        create: bool = False, allow_capacity_refusal: bool = False,
+        self, operation: Callable[[int, int, _LedgerBox], T], *,
+        create: bool = False, advance: bool = True, allow_capacity_refusal: bool = False,
         after_writer: Callable[[], AbstractContextManager[Any]] | None = None,
     ) -> T:
         try:
             with self._locked(create=create, after_writer=after_writer) as (epoch, fd, ledger):
-                return self._apply(epoch, fd, ledger, operation, allow_capacity_refusal=allow_capacity_refusal)
+                return self._apply(
+                    epoch, fd, ledger, operation, advance=advance, allow_capacity_refusal=allow_capacity_refusal,
+                )
         except BudgetError:
             raise
         except (OSError, SessionError) as exc:
@@ -1104,20 +828,27 @@ class SessionTreeBudget:
 
     def _apply[T](
         self, epoch: int, fd: int, ledger: _BudgetLedger | None,
-        operation: Callable[[int, int, _BudgetLedger | None], T], *,
+        operation: Callable[[int, int, _LedgerBox], T], *, advance: bool = True,
         allow_capacity_refusal: bool = False,
     ) -> T:
+        # Mandatory receipt recovery barrier before any accounting, cleanup, or mutation.
+        if isinstance(ledger, _V4Ledger) and ledger.last_mutation is not None:
+            try:
+                run_receipt_barrier(fd, ledger.last_mutation, self._root, validate_committed_result)
+            except (OSError, SessionError, ValueError, RecursionError) as exc:
+                raise BudgetError("session tree budget receipt barrier failed") from exc
+        box = _LedgerBox(ledger)
+        committed_snapshot = self._snapshot_for(ledger) if allow_capacity_refusal else None
         # The unlock is after publication. A rollover never gets a separate write
         # from the accounting/outbox mutation that first observed it.
-        committed_snapshot = ledger.snapshot() if (allow_capacity_refusal and ledger is not None) else None
-        if isinstance(ledger, _WindowLedger):
-            ledger.advance(self._utc_now())
+        if advance and isinstance(box.ledger, (_WindowLedger, _V4Ledger)):
+            box.ledger.advance(self._utc_now())
         try:
-            result = operation(epoch, fd, ledger)
+            result = operation(epoch, fd, box)
         except (BudgetRefusal, BudgetUsageError):
-            self._commit(fd, ledger)
+            self._commit(fd, box.ledger)
             raise
-        self._commit(fd, ledger, capacity_refusal_snapshot=committed_snapshot)
+        self._commit(fd, box.ledger, capacity_refusal_snapshot=committed_snapshot)
         return result
 
     def _commit(
@@ -1125,9 +856,13 @@ class SessionTreeBudget:
         capacity_refusal_snapshot: BudgetSnapshot | BudgetWindowSnapshot | None = None,
     ) -> None:
         if ledger is not None and ledger.dirty:
-            if isinstance(ledger, _WindowLedger):
+            if isinstance(ledger, _V4Ledger):
+                ledger.collect()
+                ledger.prune()
+            elif isinstance(ledger, _WindowLedger):
                 ledger.prune()
             self._publish(fd, ledger, capacity_refusal_snapshot=capacity_refusal_snapshot)
+            ledger.dirty = False
 
     @staticmethod
     def _publish(
@@ -1143,22 +878,46 @@ class SessionTreeBudget:
             raise BudgetError("session tree budget ledger exceeds reserved capacity")
         atomic_publish_file(fd, _SIDECAR, raw)
 
+    @staticmethod
+    def _outbox_for(ledger: _BudgetLedger | None) -> tuple[dict[str, Any], ...]:
+        if isinstance(ledger, _V4Ledger):
+            return ledger.all_outbox()
+        if isinstance(ledger, _WindowLedger):
+            return tuple(ledger.outbox)
+        return ()
+
+    @staticmethod
+    def _snapshot_for(ledger: _BudgetLedger | None) -> BudgetSnapshot | BudgetWindowSnapshot | None:
+        if ledger is None:
+            return None
+        if isinstance(ledger, _V4Ledger):
+            return ledger.active_snapshot()
+        return ledger.snapshot()
+
+    @staticmethod
+    def _recovery_for(ledger: _BudgetLedger | None) -> BudgetRecovery:
+        if ledger is None:
+            return BudgetRecovery("absent", False, None, 0)
+        if isinstance(ledger, _V4Ledger):
+            return BudgetRecovery(ledger.state, True, ledger.active_snapshot(), ledger.configuration_revision)
+        return BudgetRecovery("active", True, ledger.snapshot(), 0)
+
     async def _update[T](
-        self, operation: Callable[[int, int, _BudgetLedger | None], T],
+        self, operation: Callable[[int, int, _LedgerBox], T],
         projection: Callable[[T], BudgetUpdate], *,
         allow_capacity_refusal: bool = False,
         around_transact: Callable[[], AbstractContextManager[Any]] | None = None,
     ) -> T:
-        pending = ()
+        pending: tuple[dict[str, Any], ...] = ()
         result: list[T] = []
 
-        def capture(epoch: int, fd: int, ledger: _BudgetLedger | None) -> T:
+        def capture(epoch: int, fd: int, box: _LedgerBox) -> T:
             nonlocal pending
             try:
-                return operation(epoch, fd, ledger)
+                return operation(epoch, fd, box)
             finally:
-                if isinstance(ledger, _WindowLedger) and self.on_window_events is not None:
-                    pending = tuple(ledger.outbox)
+                if self.on_window_events is not None:
+                    pending = self._outbox_for(box.ledger)
 
         def transact() -> None:
             committed = self._transact(
@@ -1194,12 +953,17 @@ class SessionTreeBudget:
             raise _invalid()
         _validate_resident_config(limits, window_policy, assignment_limit)
 
-        def initialize(epoch: int, fd: int, ledger: _BudgetLedger | None):
+        def initialize(epoch: int, fd: int, box: _LedgerBox):
+            ledger = box.ledger
             if window_policy is not None:
                 self._require_windows(epoch)
             if assignment_limit is not None:
                 self._require_resident(epoch)
             if ledger is not None:
+                if isinstance(ledger, _V4Ledger) and ledger.state == "cleared":
+                    if limits is not None:
+                        raise BudgetConflict(None, None, window_conflict=True)
+                    return None
                 if (
                     assignment_limit is not None
                     and isinstance(ledger, _WindowLedger)
@@ -1216,21 +980,24 @@ class SessionTreeBudget:
                     ledger.windows[ledger.current].assignment_ids = []
                     ledger.reconciliation = []
                     ledger.dirty = True
-                else:
-                    compare_budget_config(
-                        ledger.snapshot(), limits, window_policy, assignment_limit=assignment_limit,
-                    )
+                elif limits is not None:
+                    # A version-4 generation ledger has no assignments, so a
+                    # resident request conflicts here and never upgrades it.
+                    snap = self._snapshot_for(ledger)
+                    assert snap is not None
+                    compare_budget_config(snap, limits, window_policy, assignment_limit=assignment_limit)
             elif limits is not None:
                 requested = asdict(limits._counters())
                 now = self._utc_now()
                 if assignment_limit is not None:
-                    ledger = _WindowLedger.initial_resident(self._root, now)
+                    box.ledger = _WindowLedger.initial_resident(self._root, now)
                 elif window_policy is not None:
-                    ledger = _WindowLedger.initial(self._root, requested, window_policy, now)
+                    box.ledger = _WindowLedger.initial(self._root, requested, window_policy, now)
                 else:
-                    ledger = _Ledger(self._root, requested, dict.fromkeys(_METRICS, 0), [], _stamp(now))
-                self._publish(fd, ledger)
-            return ledger.snapshot() if ledger is not None else None
+                    box.ledger = _Ledger(self._root, requested, dict.fromkeys(_METRICS, 0), [], _stamp(now))
+                box.ledger.dirty = True
+                self._commit(fd, box.ledger)
+            return self._snapshot_for(box.ledger)
 
         if pinned is not None:
             epoch, fd = pinned
@@ -1251,22 +1018,43 @@ class SessionTreeBudget:
     async def snapshot(self) -> BudgetSnapshot | BudgetWindowSnapshot | None:
         if self.on_window_events is None:
             return await run_must_complete_thread_call(lambda: self._transact(
-                lambda _, __, ledger: None if ledger is None else ledger.snapshot()
+                lambda _, __, box: self._snapshot_for(box.ledger)
             ))
-        return await self._update(lambda _, __, ledger: None if ledger is None else ledger.snapshot(), BudgetUpdate)
+        snap, _rev = await self._update(
+            lambda _, __, box: (
+                self._snapshot_for(box.ledger),
+                box.ledger.configuration_revision if isinstance(box.ledger, _V4Ledger) else None,
+            ),
+            lambda pair: BudgetUpdate(pair[0], configuration_revision=pair[1]),
+        )
+        return snap
+
+    async def durable_state(self) -> BudgetRecovery:
+        """Read authoritative durable absent/active/cleared state under the root lock."""
+        return await run_must_complete_thread_call(
+            lambda: self._transact(lambda _, __, box: self._recovery_for(box.ledger))
+        )
 
     async def _pending_window_events(self) -> tuple[dict[str, Any], ...]:
-        def pending(_epoch: int, _fd: int, ledger: _BudgetLedger | None):
-            return tuple(ledger.outbox) if isinstance(ledger, _WindowLedger) else ()
-
-        return await run_must_complete_thread_call(lambda: self._transact(pending))
+        return await run_must_complete_thread_call(
+            lambda: self._transact(lambda _, __, box: self._outbox_for(box.ledger))
+        )
 
     async def _ack_window_event(self, event_id: str) -> None:
         if not _matches(event_id, _EVENT_ID):
             raise _invalid()
 
-        def ack(_epoch: int, _fd: int, ledger: _BudgetLedger | None) -> None:
-            if isinstance(ledger, _WindowLedger):
+        def ack(_epoch: int, _fd: int, box: _LedgerBox) -> None:
+            ledger = box.ledger
+            if isinstance(ledger, _V4Ledger):
+                for gen in ledger.generations:
+                    for index, event in enumerate(gen.outbox):
+                        if event["event_id"] == event_id:
+                            del gen.outbox[index]
+                            ledger.dirty = True
+                            ledger.collect()
+                            return
+            elif isinstance(ledger, _WindowLedger):
                 for index, event in enumerate(ledger.outbox):
                     if event["event_id"] == event_id:
                         del ledger.outbox[index]
@@ -1275,7 +1063,7 @@ class SessionTreeBudget:
 
         await run_must_complete_thread_call(lambda: self._transact(ack))
 
-    def _charge(self, ledger: _BudgetLedger, metric: BudgetMetric, amount: int,
+    def _charge(self, ledger: _Ledger | _WindowLedger, metric: BudgetMetric, amount: int,
                 source: BudgetSource, *, window: str | None = None) -> BudgetUpdate:
         if isinstance(ledger, _WindowLedger):
             return ledger.charge(metric, amount, source, window)
@@ -1283,9 +1071,13 @@ class SessionTreeBudget:
         return ledger.charge(metric, amount, source)
 
     async def admit_turn(self, source: BudgetSource) -> TurnLease:
-        def admit(_epoch: int, _fd: int, ledger: _BudgetLedger | None) -> TurnLease:
+        def admit(_epoch: int, _fd: int, box: _LedgerBox) -> TurnLease:
+            ledger = box.ledger
             if ledger is None:
                 return TurnLease(self, source, BudgetUpdate(None))
+            if isinstance(ledger, _V4Ledger):
+                return ledger.admit_turn(self, source, self._utc_now())
+            assert isinstance(ledger, (_Ledger, _WindowLedger))
             self._check(ledger, "provider_turns")
             update = self._charge(ledger, "provider_turns", 1, source)
             return TurnLease(self, source, update)
@@ -1293,7 +1085,7 @@ class SessionTreeBudget:
         return await self._update(admit, lambda lease: lease.update, allow_capacity_refusal=True)
 
     @staticmethod
-    def _check(ledger: _BudgetLedger, metric: BudgetMetric) -> None:
+    def _check(ledger: _Ledger | _WindowLedger, metric: BudgetMetric) -> None:
         if any(ledger.used[m] >= ledger.limits[m] for m in ("tokens", metric)):
             raise BudgetRefusal("exhausted", ledger.snapshot())
 
@@ -1302,7 +1094,12 @@ class SessionTreeBudget:
             raise BudgetError("turn lease belongs to another budget owner")
         result = None
 
-        def admit(_epoch: int, _fd: int, ledger: _BudgetLedger | None) -> AttemptLease:
+        def admit(_epoch: int, _fd: int, box: _LedgerBox) -> AttemptLease:
+            ledger = box.ledger
+            if isinstance(ledger, _V4Ledger):
+                return ledger.admit_attempt(self, turn, self._utc_now())
+            if turn.turn_ref_id is not None:
+                raise BudgetError("v4 turn lease cannot target non-v4 ledger")
             if (ledger is None) != (turn.update.snapshot is None):
                 raise BudgetError("session tree budget changed after turn admission")
             if ledger is None:
@@ -1355,9 +1152,12 @@ class SessionTreeBudget:
             except BudgetUsageError as exc:
                 error = exc
 
-        def settle(_epoch: int, _fd: int, ledger: _BudgetLedger | None) -> BudgetUpdate:
+        def settle(_epoch: int, _fd: int, box: _LedgerBox) -> BudgetUpdate:
+            ledger = box.ledger
             if ledger is None:
                 raise BudgetError("session tree budget missing during settlement")
+            if isinstance(ledger, _V4Ledger):
+                return ledger.settle(lease, self._incarnation, tokens, error, self._utc_now())
             for index, marker in enumerate(ledger.markers):
                 if marker["id"] == lease._id and marker["owner_incarnation"] == self._incarnation:
                     del ledger.markers[index]
@@ -1370,25 +1170,117 @@ class SessionTreeBudget:
 
         return await self._update(settle, lambda update: update)
 
-    async def recover(self, execution: SessionExecutionLease) -> BudgetSnapshot | BudgetWindowSnapshot | None:
+    async def retire_turn(self, turn: TurnLease) -> None:
+        if turn._owner is not self:
+            raise BudgetError("turn lease belongs to another budget owner")
+        if turn.turn_ref_id is None:
+            if turn.generation_id is not None or turn.lineage_id is not None:
+                raise _invalid()
+            return
+
+        def retire(_epoch: int, _fd: int, box: _LedgerBox) -> None:
+            ledger = box.ledger
+            if not isinstance(ledger, _V4Ledger):
+                raise BudgetError("v4 turn lease retirement requires v4 ledger")
+            ledger.retire_turn(turn, self._incarnation, self._utc_now())
+
+        await run_must_complete_thread_call(lambda: self._transact(retire))
+
+    async def set_config(
+        self,
+        operation_id: str,
+        request: BudgetConfig | None,
+    ) -> BudgetMutationResult:
+        """Replace or clear this root's budget with durable idempotence and reconciliation."""
+        if request is not None and not isinstance(request, BudgetConfig):
+            raise _invalid()
+        try:
+            identity = BudgetOperationIdentity.from_request(self._root, operation_id, request)
+        except ValueError:
+            raise _invalid() from None
+
+        pending_outbox: tuple[dict[str, Any], ...] = ()
+
+        def mutate(epoch: int, fd: int, box: _LedgerBox) -> BudgetMutationResult:
+            nonlocal pending_outbox
+            result, pending_outbox = apply_set_config(self, epoch, fd, box, identity, request)
+            return result
+
+        worker: asyncio.Task[BudgetMutationResult] | None = None
+        outcome: BudgetMutationResult | None = None
+        canceled = False
+
+        async def reconcile() -> BudgetRecovery:
+            if worker is not None:
+                if not worker.done():
+                    settled = asyncio.Event()
+                    worker.add_done_callback(lambda _: settled.set())
+                    while not settled.is_set():
+                        with suppress(asyncio.CancelledError):
+                            await settled.wait()
+                if not worker.cancelled():
+                    worker.exception()
+            return await run_must_complete_thread_call(
+                lambda: self._transact(lambda _, __, box: self._recovery_for(box.ledger), advance=False)
+            )
+
+        try:
+            async with self._updates:
+                await self._before_set_config_worker()
+                worker = asyncio.create_task(
+                    run_must_complete_thread_call(lambda: self._transact(mutate, advance=False))
+                )
+                try:
+                    outcome = await asyncio.shield(worker)
+                except asyncio.CancelledError:
+                    canceled = True
+                if not canceled:
+                    await self._after_set_config_worker()
+        except asyncio.CancelledError:
+            canceled = True
+        finally:
+            reconcile_task = asyncio.create_task(reconcile())
+            while not reconcile_task.done():
+                try:
+                    await asyncio.shield(reconcile_task)
+                except asyncio.CancelledError:
+                    canceled = True
+            recovery = reconcile_task.result()
+            if self.on_reconcile is not None:
+                self.on_reconcile(recovery)
+
+        if canceled:
+            raise asyncio.CancelledError
+        if pending_outbox and self.on_window_events is not None:
+            with suppress(Exception):
+                await self.on_window_events(pending_outbox)
+        assert outcome is not None
+        return outcome
+
+    async def recover(self, execution: SessionExecutionLease) -> BudgetRecovery:
         """Recover under the exclusive root execution lease, before dispatch.
 
         Only the current root lease epoch can own live work. Children use that
         epoch, not their individual child-store epochs.
         """
-        def recover(_epoch: int, _fd: int, ledger: _BudgetLedger | None) -> BudgetSnapshot | BudgetWindowSnapshot | None:
+        def recover_tx(_epoch: int, _fd: int, box: _LedgerBox) -> BudgetRecovery:
             execution.assert_owned(self._incarnation)
-            if ledger is None:
-                return None
-            return self._retire(ledger, self._foreign_incarnations(ledger))
+            if box.ledger is None:
+                return BudgetRecovery("absent", False, None, 0)
+            self._retire(box.ledger, self._foreign_incarnations(box.ledger))
+            return self._recovery_for(box.ledger)
 
-        return await run_must_complete_thread_call(lambda: self._transact(recover))
+        return await run_must_complete_thread_call(lambda: self._transact(recover_tx))
 
     def _foreign_incarnations(self, ledger: _BudgetLedger) -> frozenset[str]:
+        if isinstance(ledger, _V4Ledger):
+            return ledger.foreign_incarnations(self._incarnation)
         return frozenset(m["owner_incarnation"] for m in ledger.markers
                          if m["owner_incarnation"] != self._incarnation)
 
-    def _retire(self, ledger: _BudgetLedger, dead: frozenset[str]) -> BudgetSnapshot | BudgetWindowSnapshot:
+    def _retire(self, ledger: _BudgetLedger, dead: frozenset[str]) -> BudgetSnapshot | BudgetWindowSnapshot | None:
+        if isinstance(ledger, _V4Ledger):
+            return ledger.retire_dead(dead, self._utc_now())
         live = [m for m in ledger.markers if m["owner_incarnation"] not in dead]
         if len(live) != len(ledger.markers):
             if isinstance(ledger, _WindowLedger):
@@ -1400,25 +1292,29 @@ class SessionTreeBudget:
         return ledger.snapshot()
 
     async def retire_stale(self, dead_incarnations: frozenset[str]) -> BudgetSnapshot | BudgetWindowSnapshot | None:
-        """Remove only markers proven dead by the caller's recovery authority."""
+        """Remove only markers and turn references proven dead by the caller's recovery authority."""
         if self._incarnation in dead_incarnations or not all(
             _matches(owner, _UUID) for owner in dead_incarnations
         ):
             raise BudgetError("invalid stale budget incarnation")
 
-        def retire(_epoch: int, _fd: int, ledger: _BudgetLedger | None) -> BudgetSnapshot | BudgetWindowSnapshot | None:
-            if ledger is None:
-                return None
-            return self._retire(ledger, dead_incarnations)
+        def retire(_epoch: int, _fd: int, box: _LedgerBox) -> tuple[BudgetSnapshot | BudgetWindowSnapshot | None, int | None]:
+            if box.ledger is None:
+                return None, None
+            rev = box.ledger.configuration_revision if isinstance(box.ledger, _V4Ledger) else None
+            return self._retire(box.ledger, dead_incarnations), rev
 
-        return await self._update(retire, BudgetUpdate)
+        snap, _rev = await self._update(
+            retire, lambda pair: BudgetUpdate(pair[0], configuration_revision=pair[1]),
+        )
+        return snap
 
     async def admit_assignments(
         self, ids: Sequence[str], *, refusal_envelopes: Mapping[str, RelayEnvelope] | None = None,
     ) -> AssignmentAdmissionBatch:
         return await self._update(
-            lambda _, __, ledger: apply_admit_assignments(
-                ledger, ids, refusal_envelopes, is_timestamp=_timestamp,
+            lambda _, __, box: apply_admit_assignments(
+                box.ledger, ids, refusal_envelopes, is_timestamp=_timestamp,
                 error_factory=BudgetError, item_cls=AssignmentAdmissionItem, batch_cls=AssignmentAdmissionBatch,
             ),
             lambda batch: BudgetUpdate(batch.window_snapshot),
@@ -1431,7 +1327,7 @@ class SessionTreeBudget:
         authority_guard: Callable[[], AbstractContextManager[Any]] | None = None,
     ) -> None:
         await self._update(
-            lambda _, __, ledger: apply_mark_started(ledger, ids, is_timestamp=_timestamp, error_factory=BudgetError),
+            lambda _, __, box: apply_mark_started(box.ledger, ids, is_timestamp=_timestamp, error_factory=BudgetError),
             BudgetUpdate,
             around_transact=authority_guard,
         )
@@ -1445,7 +1341,8 @@ class SessionTreeBudget:
         self, reason: ResidentReplyReason, envelopes: Mapping[str, RelayEnvelope],
     ) -> dict[str, ReplyIntent]:
         """Stage immutable terminal intents together, before any remote send."""
-        def stage(_epoch: int, _fd: int, ledger: _BudgetLedger | None):
+        def stage(_epoch: int, _fd: int, box: _LedgerBox):
+            ledger = box.ledger
             return {
                 aid: apply_stage_terminal_reply(
                     ledger, aid, reason, envelope, is_timestamp=_timestamp, error_factory=BudgetError,
@@ -1459,8 +1356,8 @@ class SessionTreeBudget:
     async def mark_replies_accepted(self, assignment_ids: Sequence[str]) -> None:
         """Publish one atomic acceptance for replies already proven delivered."""
         await self._update(
-            lambda _, __, ledger: apply_mark_replies_accepted(
-                ledger, assignment_ids, is_timestamp=_timestamp, error_factory=BudgetError,
+            lambda _, __, box: apply_mark_replies_accepted(
+                box.ledger, assignment_ids, is_timestamp=_timestamp, error_factory=BudgetError,
             ),
             BudgetUpdate,
         )
@@ -1471,13 +1368,14 @@ class SessionTreeBudget:
     async def finish_assignments(self, assignment_ids: Sequence[str]) -> None:
         """Retire a batch of assignments whose completion is already durable."""
         await self._update(
-            lambda _, __, ledger: apply_finish_assignments(ledger, assignment_ids, error_factory=BudgetError),
+            lambda _, __, box: apply_finish_assignments(box.ledger, assignment_ids, error_factory=BudgetError),
             BudgetUpdate,
         )
 
     async def open_resident(self, execution: SessionExecutionLease) -> BudgetWindowSnapshot:
         """Open and recover an existing exact version-3 resident budget without creating or upgrading."""
-        def _open(_epoch: int, _fd: int, ledger: _BudgetLedger | None) -> BudgetWindowSnapshot:
+        def _open(_epoch: int, _fd: int, box: _LedgerBox) -> BudgetWindowSnapshot:
+            ledger = box.ledger
             execution.assert_owned(self._incarnation)
             if (
                 ledger is None or not isinstance(ledger, _WindowLedger) or ledger.version != 3
@@ -1492,7 +1390,8 @@ class SessionTreeBudget:
         return await run_must_complete_thread_call(lambda: self._transact(_open))
 
     async def resident_reconciliation(self) -> tuple[ResidentReconciliation, ...]:
-        def read(_epoch: int, _fd: int, ledger: _BudgetLedger | None) -> tuple[ResidentReconciliation, ...]:
+        def read(_epoch: int, _fd: int, box: _LedgerBox) -> tuple[ResidentReconciliation, ...]:
+            ledger = box.ledger
             if not isinstance(ledger, _WindowLedger) or ledger.version != 3:
                 raise BudgetError("resident assignment budget is not configured")
             return tuple(ResidentReconciliation.from_stored(row) for row in ledger.reconciliation)

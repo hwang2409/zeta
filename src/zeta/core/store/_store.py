@@ -671,6 +671,10 @@ class ConversationStore(
     def _validate_row_write(self, entry_type: str, data: Mapping[str, Any]) -> None:
         if entry_type == WINDOW_EVENT_ROW:
             self._require_budget_window_epoch()
+            if "generation_id" in data and not feature_enabled(
+                self._storage_lease.observed_epoch, StorageFeature.SESSION_TREE_BUDGET_MUTATION,
+            ):
+                raise StorageFormatError("window budget v2 events require an advanced storage epoch")
         if entry_type == "notification_context_registered" and not feature_enabled(
             self._storage_lease.observed_epoch, StorageFeature.NOTIFICATION_CONTEXT
         ):

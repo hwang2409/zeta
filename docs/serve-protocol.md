@@ -614,6 +614,7 @@ ordinary request on the same connection runs (see "ordering and lifecycle rules"
 | `home_instruction_delete` | `1.0` | `home_instruction_v1` | `controller_write` | no |
 | `home_instruction_refresh` | `1.0` | `home_instruction_v1` | `controller_write` | no |
 | `session_history_read` | `1.0` | `session_history_read_v1` | `read` | no |
+| `session_tree_budget_set` | `1.2` | `session_tree_budget_set_v1` | `session_mutation` | no |
 | `project_memory_update` | `1.0` | `project_writes_v1` | `controller_write` | no |
 | `project_inbox_send` | `1.0` | `project_writes_v1` | `controller_write` | no |
 | `project_init` | `1.0` | `project_init_v1` | `controller_write` | no |
@@ -4607,6 +4608,10 @@ Error descriptors are:
 | `session_tree_budget_window_conflict` | `-32005` | `session_tree_budget_window_conflict` | session tree budget configuration is immutable |
 | `session_tree_budget_external_harness` | `-32004` | `session_tree_budget_external_harness` | external harness child refused: session tree usage budget is configured |
 | `session_tree_budget_enable_busy` | `-32004` | `session_tree_budget_enable_busy` | session tree is not idle |
+| `session_tree_budget_not_configured` | `-32005` | `session_tree_budget_not_configured` | session tree budget is not configured |
+| `session_tree_budget_set_operation_conflict` | `-32005` | `session_tree_budget_set_operation_conflict` | session tree budget operation request differs |
+| `session_tree_budget_set_operation_limit` | `-32005` | `session_tree_budget_set_operation_limit` | session tree budget operation limit reached |
+| `session_tree_budget_storage_error` | `-32603` | `session_tree_budget_storage_error` | session tree budget storage failure |
 | `notification_context_invalid` | `-32602` | `notification_context_invalid` | invalid notification context registration |
 | `notification_context_too_large` | `-32602` | `notification_context_too_large` | notification context is too large |
 | `notification_context_work_not_found` | `-32012` | `notification_context_work_not_found` | notification context work was not found |
@@ -4789,8 +4794,9 @@ Event routing is:
 | `notification_context_claimed` | `notification_context_v1` | `read` | session | no | none | `notification_context_terminal_association_v1` |
 | `notification_context_associated` | `notification_context_terminal_association_v1` | `read` | session | no | none | none |
 | `delivery_tool_policy_changed` | `delivery_tool_policy_v1` | `read` | session | no | none | none |
-| `session_tree_budget_window_changed` | `session_tree_budget_windows_v1` | `read` | session | no | none | none |
+| `session_tree_budget_window_changed` | `session_tree_budget_windows_v1` | `read` | session | no | `generation_id` needs `session_tree_budget_set_v1` | none |
 | `session_tree_budget_changed` | `session_tree_budget_v1` | `read` | session | no | none | none |
+| `session_tree_budget_config_changed` | `session_tree_budget_set_v1` | `read` | session | no | `session_tree_budget_window` needs `session_tree_budget_windows_v1` | none |
 | `error` | none | `read` | session | no | none | none |
 | `delivery_status` | `delivery_id`, `session_history_fidelity` | `read` | session | no | none | none |
 | `memory_updated` | `memory_updated` | `read` | session | no | none | none |
@@ -5675,6 +5681,7 @@ negotiate a feature sees the behavior from before the feature existed.
 | `idempotent_new_session_v1` | none | none | protocol 1.1 or later: recover the exact session created by `new_session(operation_id)` on an enabled home |
 | `session_tree_budget_v1` | none | none | Configure and observe an immutable root session-tree usage budget. |
 | `session_tree_budget_windows_v1` | `session_tree_budget_v1` | none | Configure UTC-day windows and observe committed budget changes (protocol 1.2). |
+| `session_tree_budget_set_v1` | `session_tree_budget_v1` | none | Replace or clear an existing root session-tree budget idempotently with `session_tree_budget_set` (protocol 1.2). |
 | `new_session_settings` | none | none | `new_session` accepts `approval_mode` (with `model`) as an initial setting |
 | `user_message_event` | none | none | `send`, `steer`, and `send_images` emit `user_message` |
 | `user_message_delivery_id` | none | none | with `user_message_event` and `delivery_id`, adds `delivery_id` to matching `user_message` events and `session_history` user rows |
@@ -5919,6 +5926,119 @@ limits or thresholds, or omission of a stored policy, conflict; an invalid
 kind or warning order is invalid before identity classification. Cumulative
 v1 ledger and operation bytes are unchanged and are not migrated.
 
+### Replacing or clearing a root session-tree budget (`session_tree_budget_set_v1`)
+
+Protocol 1.2 at storage epoch 23 or later negotiates `session_tree_budget_set_v1`
+only with `session_tree_budget_v1`. On a home below epoch 23, `hello` omits
+`session_tree_budget_set_v1`, lists it in `storage_upgrade.unavailable_features`,
+and calls to `session_tree_budget_set` fail with `-32601`.
+
+Only the owning controller attached to the exact root session may call
+`session_tree_budget_set` (`Access.SESSION_MUTATION`, `Resolve.OWNED`, exact
+32-lowercase-hex root ID match). Observers receive `-32008 observer_read_only`;
+participants, non-owners, children, or mismatched IDs receive the existing
+ownership or `session_mismatch` error.
+
+Request params (closed):
+
+```json
+{
+  "session_id": "0123456789abcdef0123456789abcdef",
+  "operation_id": "client-generated-opaque-id",
+  "budget": {
+    "limits": {
+      "request_limit": 1000,
+      "token_limit": 5000000,
+      "provider_turn_limit": 500
+    },
+    "window": null
+  }
+}
+```
+
+Pass `"budget": null` to clear, or a closed `{limits, window}` object to replace.
+A non-null `window` additionally requires negotiated
+`session_tree_budget_windows_v1`; otherwise the request fails with `-32602`
+without mutating state. `operation_id` must be strict UTF-8 of 1–128 bytes and
+is never returned, logged, or placed in an event.
+
+Result (closed):
+
+```json
+{
+  "session_id": "0123456789abcdef0123456789abcdef",
+  "duplicate": false,
+  "change_id": "64-lowercase-hex",
+  "state": "active",
+  "session_tree_budget": {"root_session_id": "..."},
+  "session_tree_budget_window": null
+}
+```
+
+State and transition semantics:
+
+- Absent root (no budget sidecar): fails with `-32005` (`data.code: "session_tree_budget_not_configured"`).
+- Resident root (version-3 `session_tree_budget.json` from `resident_health_v1`):
+  fails closed with `-32005` (`data.code: "session_tree_budget_conflict"`) and no
+  mutation; a resident configuration is immutable and never becomes version 4.
+- Budget creation still writes version 1 or 2 of `session_tree_budget.json`.
+  Only applying a `session_tree_budget_set` operation (including the retry that
+  resumes an interrupted one) migrates a version-1 or version-2 ledger to
+  version 4; recovery and admission never migrate.
+- Same-mode replacement (`cumulative -> cumulative`, `utc_day -> utc_day`):
+  creates a new immutable policy generation sharing the existing accounting
+  lineage (counters are preserved; lowering limits below current use is allowed
+  and exhausts the next new turn).
+- Cross-mode replacement (`cumulative -> utc_day`, `utc_day -> cumulative`):
+  creates a new zero-counter lineage and generation; prior generations settle
+  separately until drained.
+- Clear: sets `state: "cleared"` with no active generation while retaining
+  settlement-only generations and the prior active lineage for same-mode
+  continuation. Clear-to-cleared commits a new revision and event.
+- Reactivation after clear: same-mode replacement reuses the retained
+  continuation lineage; cross-mode starts a zero lineage. Resuming a cleared
+  root with omitted budget fields binds the owner with null projection; passing
+  non-null legacy budget fields on `resume` conflicts and never reactivates.
+  External-harness children are refused only while durable state is `active`.
+- Generation boundary: commits apply to the next `admit_turn`. Already-admitted
+  turns, their first/retry attempts, and settlement stay on their admission
+  generation until terminal completion retires their exact turn reference.
+
+Idempotence and receipts:
+
+- Each root retains at most 64 immutable operation receipts under
+  `session_tree_budget_operations/` (pending and complete both count; no
+  eviction).
+- Exact retries return the original committed projection with `duplicate: true`
+  even after later mutations or accounting. A retry that resumes a pre-ledger
+  pending receipt commits once, finalizes that same receipt without allocating a
+  new one, returns `duplicate: true`, and emits the operation's one change
+  event.
+- Reusing an `operation_id` with a different request fails with `-32005`
+  (`data.code: "session_tree_budget_set_operation_conflict"`).
+- A new `operation_id` at the 64-record cap fails with `-32005`
+  (`data.code: "session_tree_budget_set_operation_limit"`) with no mutation.
+- Corrupt, unsafe, oversized, or conflicting ledger/receipt state fails closed
+  with `-32603` (`data.code: "session_tree_budget_storage_error"`) without
+  disclosing paths or stored content.
+
+Events:
+
+- Each newly committed mutation emits one live `session_tree_budget_config_changed`
+  event (`session_tree_budget_set_v1`) with `data: {change_id, state,
+  session_tree_budget, session_tree_budget_window}`. The
+  `session_tree_budget_window` field is gated by
+  `session_tree_budget_windows_v1` and omitted for subscribers without that
+  feature. Retries of an already-committed operation emit no event.
+- On version 4 ledgers, window outbox events use
+  `zeta.session_tree_budget_window_event_v2` with `generation_id` (gated by
+  `session_tree_budget_set_v1` on live events and history reads).
+
+Rollout: deploy the epoch-23 binary, stop all zeta processes using the home, run
+`zeta storage-format advance --expected-epoch 21 --target-epoch 23` (or
+`--expected-epoch 22 --target-epoch 23` on an epoch-22 home), and restart.
+Old epoch-21 and epoch-22 binaries refuse an epoch-23 home.
+
 ### Resident assignment budgets and health (`resident_health_v1`)
 
 Protocol 1.2 at development writer epoch 22 (storage feature
@@ -5956,7 +6076,9 @@ it is never silently ignored. Provisioning atomically creates version 3 of
 `session_tree_budget.json` or upgrades a matching version-2 ledger while the
 top-level root is idle; a busy or non-root session returns
 `session_tree_budget_enable_busy` (`-32004`), and conflicting limits or policy
-return `session_tree_budget_window_conflict` (`-32005`). `slash_run` also
+return `session_tree_budget_window_conflict` (`-32005`). A root whose ledger is
+version 4 (from `session_tree_budget_set_v1`) also returns
+`session_tree_budget_window_conflict` (`-32005`) without mutation. `slash_run` also
 exposes `/resident-budget` (read-only), `/resident-budget enable` (idle
 controller write), and `/resident-health <full-session-id>` (read-only, runs
 while busy) when `resident_health_v1` is negotiated.

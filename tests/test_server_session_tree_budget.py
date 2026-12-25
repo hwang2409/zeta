@@ -394,7 +394,7 @@ RESIDENT_V2_WINDOW_WIRE = {"kind": "utc_day", "warning_percents": [80]}
 
 
 async def test_serve_resident_budget_negotiation_v2_upgrade_and_status_projection(tmp_path):
-    advance(tmp_path, expected_epoch=0, target_epoch=22)
+    advance(tmp_path, expected_epoch=0, target_epoch=23)
     server = _server(tmp_path)
     reader, writer = await _connect(server)
     try:
@@ -538,7 +538,7 @@ async def test_serve_resident_health_feature_epoch_and_protocol_gating(tmp_path,
 
 async def test_serve_resident_budget_operation_id_retry_and_conflict(tmp_path):
     """new_session with operation_id carries assignment_limit for idempotent retry and conflict detection."""
-    advance(tmp_path, expected_epoch=0, target_epoch=22)
+    advance(tmp_path, expected_epoch=0, target_epoch=23)
     op_resident = "op-resident-idempotent-1"
     op_v2 = "op-v2-idempotent-2"
     resident_params = {
@@ -570,9 +570,12 @@ async def test_serve_resident_budget_operation_id_retry_and_conflict(tmp_path):
     reader, writer = await _connect(server)
     try:
         features = await _hello(
-            reader, writer, [FEATURE, WINDOW_FEATURE, RESIDENT_FEATURE, "idempotent_new_session_v1"],
+            reader, writer,
+            [FEATURE, WINDOW_FEATURE, RESIDENT_FEATURE, "idempotent_new_session_v1", "session_tree_budget_set_v1"],
         )
-        assert set(features) >= {FEATURE, WINDOW_FEATURE, RESIDENT_FEATURE, "idempotent_new_session_v1"}
+        assert set(features) >= {
+            FEATURE, WINDOW_FEATURE, RESIDENT_FEATURE, "idempotent_new_session_v1", "session_tree_budget_set_v1",
+        }
 
         # Invalid assignment_limit with operation_id fails with -32602 before creating any session.
         for idx, bad_limit in enumerate((201, None), 2):
@@ -590,6 +593,15 @@ async def test_serve_resident_budget_operation_id_retry_and_conflict(tmp_path):
         assert created[WINDOW]["assignments"]["used"] == 0
         sidecar = tmp_path / "sessions" / sid / "session_tree_budget.json"
         assert json.loads(sidecar.read_bytes())["version"] == 3
+        resident_bytes = sidecar.read_bytes()
+
+        # A resident root refuses session_tree_budget_set and keeps its ledger and receipts unchanged.
+        set_err = (await _request(reader, writer, 9, "session_tree_budget_set", {
+            "session_id": sid, "operation_id": "op-set-resident", "budget": None,
+        }))[-1]["error"]
+        assert set_err["code"] == -32005 and set_err["data"]["code"] == "session_tree_budget_conflict"
+        assert sidecar.read_bytes() == resident_bytes
+        assert not (sidecar.parent / budget_module.OPERATIONS_DIR).exists()
 
         # Exact retry on the same server returns duplicate=True and the same session + assignments.
         retry = (await _request(reader, writer, 11, "new_session", resident_params))[-1]["result"]

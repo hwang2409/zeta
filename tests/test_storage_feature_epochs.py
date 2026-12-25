@@ -192,8 +192,9 @@ async def test_main_epoch_16_advances_all_final_shapes_to_17(tmp_path):
     # main's tool timing took port + 1; the telemetry port (port + 2) owns SESSION_INCARNATION only;
     # attention message replies took port + 3; shared epoch 21 (port + 4) owns
     # RELAY_ASSIGNMENT_SENDERS, MCP_MEMORY_EXCLUSION, and IDEMPOTENT_CHILD_RUN_SPAWN;
-    # development epoch 22 (port + 5) owns SESSION_TREE_BUDGET_RESIDENT_V1.
-    assert storage_format.writer_epoch() == port + 5
+    # epoch 22 (port + 5) owns SESSION_TREE_BUDGET_RESIDENT_V1; epoch 23 (port + 6) owns
+    # SESSION_TREE_BUDGET_MUTATION.
+    assert storage_format.writer_epoch() == port + 6
     feature = storage_format.StorageFeature
     shipped = {
         feature.SESSION_TREE_BUDGET,
@@ -219,6 +220,7 @@ async def test_main_epoch_16_advances_all_final_shapes_to_17(tmp_path):
         feature.MCP_MEMORY_EXCLUSION: port + 4,
         feature.IDEMPOTENT_CHILD_RUN_SPAWN: port + 4,
         feature.SESSION_TREE_BUDGET_RESIDENT_V1: port + 5,
+        feature.SESSION_TREE_BUDGET_MUTATION: port + 6,
     }
     limits, policy = BudgetLimits(5, 100, 5), BudgetWindowPolicy((70, 90))
     wire = {"session_tree_budget": asdict(limits), "session_tree_budget_window": policy.to_wire()}
@@ -453,7 +455,9 @@ def test_idempotent_child_run_spawn_fixed_at_shared_epoch_21() -> None:
         storage_format.StorageFeature.RELAY_ASSIGNMENT_SENDERS,
         storage_format.StorageFeature.MCP_MEMORY_EXCLUSION,
         feature,
-    } <= set(upgrade.features)
+        storage_format.StorageFeature.SESSION_TREE_BUDGET_MUTATION,
+        storage_format.StorageFeature.SESSION_TREE_BUDGET_RESIDENT_V1,
+    } == set(upgrade.features)
 
 
 def test_epoch21_combined_home_persists_both_features_and_epoch20_reader_and_writer_refuse(tmp_path: Path) -> None:

@@ -2458,6 +2458,21 @@ def test_scrollback_stream_events_render() -> None:
                 },
             },
         ),
+        StreamEventType.SESSION_TREE_BUDGET_CONFIG_CHANGED: StreamEvent(
+            StreamEventType.SESSION_TREE_BUDGET_CONFIG_CHANGED,
+            data={
+                "change_id": "a" * 64,
+                "state": "active",
+                "session_tree_budget": {
+                    "root_session_id": "root", "state": "warning", "warning_percent": 80,
+                    "limits": {"requests": 10, "tokens": 10, "provider_turns": 10},
+                    "used": {"requests": 1, "tokens": 8, "provider_turns": 1},
+                    "remaining": {"requests": 9, "tokens": 2, "provider_turns": 9},
+                    "in_flight": 0, "exhausted": [], "updated_at": "2026-12-14T00:00:00.000000Z",
+                },
+                "session_tree_budget_window": None,
+            },
+        ),
         StreamEventType.NOTIFICATION_CONTEXT_ASSOCIATED: StreamEvent(
             StreamEventType.NOTIFICATION_CONTEXT_ASSOCIATED,
             data={"items": [{
@@ -2515,6 +2530,8 @@ def test_scrollback_stream_events_render() -> None:
         assert "unavailable" not in text.lower(), kind
         if kind is StreamEventType.SESSION_TREE_BUDGET_WINDOW_CHANGED:
             assert f"root budget {window} warning: tokens reached 70% (8/10)" in text
+        if kind is StreamEventType.SESSION_TREE_BUDGET_CONFIG_CHANGED:
+            assert "root budget replaced: requests 1/10, tokens 8/10, provider turns 1/10" in text
 
 
 def test_render_event_compacts_tool_call_and_result() -> None:

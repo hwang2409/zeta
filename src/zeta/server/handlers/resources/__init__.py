@@ -18,6 +18,7 @@ from . import (
     project_writes,
     resident_health,
     session_read,
+    session_tree_budget,
     telemetry_evidence,
 )
 
@@ -32,6 +33,7 @@ FAMILIES = (
     library_writes,
     home_instruction,
     session_read,
+    session_tree_budget,
     project_writes,
     project_init,
     interaction,

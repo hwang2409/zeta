@@ -1090,6 +1090,7 @@ class StreamEventType(StrEnum):
     DELIVERY_TOOL_POLICY_CHANGED = "delivery_tool_policy_changed"
     SESSION_TREE_BUDGET_WINDOW_CHANGED = "session_tree_budget_window_changed"
     SESSION_TREE_BUDGET_CHANGED = "session_tree_budget_changed"
+    SESSION_TREE_BUDGET_CONFIG_CHANGED = "session_tree_budget_config_changed"
     ERROR = "error"
 
 

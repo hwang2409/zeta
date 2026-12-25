@@ -2110,6 +2110,11 @@
               "pattern": "^[0-9a-f]{64}$",
               "type": "string"
             },
+            "generation_id": {
+              "maximum": 9223372036854775807,
+              "minimum": 1,
+              "type": "integer"
+            },
             "metric": {
               "enum": [
                 "requests",
@@ -2166,6 +2171,11 @@
               "pattern": "^[0-9a-f]{64}$",
               "type": "string"
             },
+            "generation_id": {
+              "maximum": 9223372036854775807,
+              "minimum": 1,
+              "type": "integer"
+            },
             "metric": {
               "enum": [
                 "requests",
@@ -2215,6 +2225,11 @@
             "event_id": {
               "pattern": "^[0-9a-f]{64}$",
               "type": "string"
+            },
+            "generation_id": {
+              "maximum": 9223372036854775807,
+              "minimum": 1,
+              "type": "integer"
             },
             "previous_window_id": {
               "format": "date",
@@ -7160,10 +7175,7 @@
           }
         },
         "required": [
-          "code",
-          "provider_turn_limit",
-          "request_limit",
-          "token_limit"
+          "code"
         ],
         "type": "object"
       },
@@ -7202,6 +7214,74 @@
       "data_code": "session_tree_budget_external_harness",
       "meaning": "external harness child refused: session tree usage budget is configured"
     },
+    "session_tree_budget_not_configured": {
+      "code": -32005,
+      "data": {
+        "additionalProperties": false,
+        "properties": {
+          "code": {
+            "const": "session_tree_budget_not_configured"
+          }
+        },
+        "required": [
+          "code"
+        ],
+        "type": "object"
+      },
+      "data_code": "session_tree_budget_not_configured",
+      "meaning": "session tree budget is not configured"
+    },
+    "session_tree_budget_set_operation_conflict": {
+      "code": -32005,
+      "data": {
+        "additionalProperties": false,
+        "properties": {
+          "code": {
+            "const": "session_tree_budget_set_operation_conflict"
+          }
+        },
+        "required": [
+          "code"
+        ],
+        "type": "object"
+      },
+      "data_code": "session_tree_budget_set_operation_conflict",
+      "meaning": "session tree budget operation request differs"
+    },
+    "session_tree_budget_set_operation_limit": {
+      "code": -32005,
+      "data": {
+        "additionalProperties": false,
+        "properties": {
+          "code": {
+            "const": "session_tree_budget_set_operation_limit"
+          }
+        },
+        "required": [
+          "code"
+        ],
+        "type": "object"
+      },
+      "data_code": "session_tree_budget_set_operation_limit",
+      "meaning": "session tree budget operation limit reached"
+    },
+    "session_tree_budget_storage_error": {
+      "code": -32603,
+      "data": {
+        "additionalProperties": false,
+        "properties": {
+          "code": {
+            "const": "session_tree_budget_storage_error"
+          }
+        },
+        "required": [
+          "code"
+        ],
+        "type": "object"
+      },
+      "data_code": "session_tree_budget_storage_error",
+      "meaning": "session tree budget storage failure"
+    },
     "session_tree_budget_window_conflict": {
       "code": -32005,
       "data": {
@@ -7211,7 +7291,14 @@
             "const": "session_tree_budget_window_conflict"
           },
           "session_tree_budget": {
-            "$ref": "#/$defs/SessionTreeBudgetLimits"
+            "anyOf": [
+              {
+                "$ref": "#/$defs/SessionTreeBudgetLimits"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "session_tree_budget_window": {
             "anyOf": [
@@ -10010,13 +10097,88 @@
         "type": "object"
       }
     },
+    "session_tree_budget_config_changed": {
+      "access": "read",
+      "destination": "session",
+      "features": [
+        "session_tree_budget_set_v1"
+      ],
+      "field_features": {
+        "session_tree_budget_window": [
+          "session_tree_budget_windows_v1"
+        ]
+      },
+      "legacy_observers": false,
+      "params": {
+        "allOf": [
+          {
+            "$ref": "#/$defs/EventParams"
+          }
+        ],
+        "properties": {
+          "data": {
+            "additionalProperties": false,
+            "properties": {
+              "change_id": {
+                "pattern": "^[0-9a-f]{64}$",
+                "type": "string"
+              },
+              "session_tree_budget": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/SessionTreeBudget"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "session_tree_budget_window": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/SessionTreeBudgetWindow"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "state": {
+                "enum": [
+                  "active",
+                  "cleared"
+                ]
+              }
+            },
+            "required": [
+              "change_id",
+              "session_tree_budget",
+              "state"
+            ],
+            "type": "object"
+          },
+          "event": {
+            "const": "session_tree_budget_config_changed"
+          }
+        },
+        "required": [
+          "data",
+          "event"
+        ],
+        "type": "object"
+      }
+    },
     "session_tree_budget_window_changed": {
       "access": "read",
       "destination": "session",
       "features": [
         "session_tree_budget_windows_v1"
       ],
-      "field_features": {},
+      "field_features": {
+        "generation_id": [
+          "session_tree_budget_set_v1"
+        ]
+      },
       "legacy_observers": false,
       "params": {
         "allOf": [
@@ -11476,6 +11638,12 @@
     "session_retention": {
       "implies": [],
       "requires": []
+    },
+    "session_tree_budget_set_v1": {
+      "implies": [],
+      "requires": [
+        "session_tree_budget_v1"
+      ]
     },
     "session_tree_budget_v1": {
       "implies": [],
@@ -16897,6 +17065,113 @@
         "type": "object"
       },
       "since": "1.1"
+    },
+    "session_tree_budget_set": {
+      "access": "session_mutation",
+      "control_lane": false,
+      "feature": "session_tree_budget_set_v1",
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "budget": {
+            "anyOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "limits": {
+                    "$ref": "#/$defs/SessionTreeBudgetLimits"
+                  },
+                  "window": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/SessionTreeBudgetWindowPolicy"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  }
+                },
+                "required": [
+                  "limits",
+                  "window"
+                ],
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "operation_id": {
+            "maxLength": 128,
+            "minLength": 1,
+            "type": "string"
+          },
+          "session_id": {
+            "pattern": "^[0-9a-f]{32}$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "budget",
+          "operation_id",
+          "session_id"
+        ],
+        "type": "object"
+      },
+      "result": {
+        "additionalProperties": false,
+        "properties": {
+          "change_id": {
+            "pattern": "^[0-9a-f]{64}$",
+            "type": "string"
+          },
+          "duplicate": {
+            "type": "boolean"
+          },
+          "session_id": {
+            "pattern": "^[0-9a-f]{32}$",
+            "type": "string"
+          },
+          "session_tree_budget": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/SessionTreeBudget"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "session_tree_budget_window": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/SessionTreeBudgetWindow"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "state": {
+            "enum": [
+              "active",
+              "cleared"
+            ]
+          }
+        },
+        "required": [
+          "change_id",
+          "duplicate",
+          "session_id",
+          "session_tree_budget",
+          "session_tree_budget_window",
+          "state"
+        ],
+        "type": "object"
+      },
+      "since": "1.2"
     },
     "set_compaction": {
       "access": "session_mutation",

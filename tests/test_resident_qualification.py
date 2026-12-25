@@ -45,6 +45,7 @@ from tests.test_resident_execution import (
     _sent_replies,
 )
 from tests.test_resident_lifecycle import (
+    _BELOW_RESIDENT_EPOCH,
     _create_resident_fixture_async,
     _enroll_relay,
     _RelayWire,
@@ -621,11 +622,10 @@ async def test_qualification_real_command_lifecycle_exact_sender_zero_startup_tu
     #    writer lease from this process collides with `zeta storage-format advance`.
     setup_code = (
         "import json, sys; from pathlib import Path; "
-        "from tests.test_resident_lifecycle import _create_resident_fixture, _write_account; "
+        "from tests.test_resident_lifecycle import _BELOW_RESIDENT_EPOCH, _create_resident_fixture, _write_account; "
         "from tests.test_resident_execution import _ALLOW_INBOX_RELAY_TOML; "
-        "from zeta.storage_format import WRITER_EPOCH; "
         "home, _, sid, pid, addr = _create_resident_fixture("
-        "Path(sys.argv[1]), with_v3_budget=False, epoch=WRITER_EPOCH - 1, "
+        "Path(sys.argv[1]), with_v3_budget=False, epoch=_BELOW_RESIDENT_EPOCH, "
         "settings_toml=_ALLOW_INBOX_RELAY_TOML); "
         "_write_account(home); "
         "print(json.dumps([str(home), sid, pid, addr]))"
@@ -665,7 +665,7 @@ async def test_qualification_real_command_lifecycle_exact_sender_zero_startup_tu
     assert pre_adv.returncode == EXIT_STORAGE_EPOCH
     assert pre_adv.stdout == ""
     assert (
-        f"zeta storage-format advance --expected-epoch {WRITER_EPOCH - 1} "
+        f"zeta storage-format advance --expected-epoch {_BELOW_RESIDENT_EPOCH} "
         f"--target-epoch {WRITER_EPOCH}"
     ) in pre_adv.stderr
 
@@ -677,7 +677,7 @@ async def test_qualification_real_command_lifecycle_exact_sender_zero_startup_tu
             "storage-format",
             "advance",
             "--expected-epoch",
-            str(WRITER_EPOCH - 1),
+            str(_BELOW_RESIDENT_EPOCH),
             "--target-epoch",
             str(WRITER_EPOCH),
         ],
@@ -852,9 +852,9 @@ async def test_qualification_real_command_lifecycle_exact_sender_zero_startup_tu
         manifest_before = manifest_file.read_bytes()
         with pytest.raises(
             StorageFormatError,
-            match=f"stored format {WRITER_EPOCH} is newer than writer capability {WRITER_EPOCH - 1}",
+            match=f"stored format {WRITER_EPOCH} is newer than writer capability {_BELOW_RESIDENT_EPOCH}",
         ):
-            await asyncio.to_thread(open_writer, home, capability=WRITER_EPOCH - 1)
+            await asyncio.to_thread(open_writer, home, capability=_BELOW_RESIDENT_EPOCH)
         assert budget_file.read_bytes() == budget_before
         assert manifest_file.read_bytes() == manifest_before
 
@@ -862,10 +862,10 @@ async def test_qualification_real_command_lifecycle_exact_sender_zero_startup_tu
         await asyncio.to_thread(shutil.copytree, backup_home, restored_home)
 
         def _verify_restored_epoch21() -> int:
-            with open_writer(restored_home, capability=WRITER_EPOCH - 1) as lease:
+            with open_writer(restored_home, capability=_BELOW_RESIDENT_EPOCH) as lease:
                 return lease.observed_epoch
 
-        assert await asyncio.to_thread(_verify_restored_epoch21) == WRITER_EPOCH - 1
+        assert await asyncio.to_thread(_verify_restored_epoch21) == _BELOW_RESIDENT_EPOCH
     finally:
         if proc1 is not None:
             _close_proc(proc1)

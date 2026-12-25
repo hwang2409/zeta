@@ -14,10 +14,14 @@ from ...core.session_tree_budget import (
     RESIDENT_ASSIGNMENT_LIMIT,
     RESIDENT_LIMITS,
     RESIDENT_WINDOW_POLICY,
+    BudgetConfig,
     BudgetConflict,
     BudgetEnableBusy,
     BudgetError,
     BudgetLimits,
+    BudgetMutationResult,
+    BudgetNotConfiguredError,
+    BudgetRecovery,
     BudgetSnapshot,
     BudgetUpdate,
     BudgetWindowPolicy,
@@ -72,19 +76,20 @@ class SessionStartupMixin:
                     self.store.session_dir.parent.parent, self.store.session_id, execution.epoch,
                 )
                 if limits is not None:
-                    current = await candidate.snapshot()
+                    current = await candidate.durable_state()
+                    snapshot = current.projection
                     upgrading = (
-                        current is not None
+                        snapshot is not None
                         and assignment_limit is not None
-                        and isinstance(current, BudgetWindowSnapshot)
-                        and current.assignments is None
+                        and isinstance(snapshot, BudgetWindowSnapshot)
+                        and snapshot.assignments is None
                     )
-                    if current is not None:
+                    if snapshot is not None:
                         compare_budget_config(
-                            current, limits, window_policy,
+                            snapshot, limits, window_policy,
                             assignment_limit=assignment_limit, allow_resident_upgrade=upgrading,
                         )
-                    if (current is None or upgrading) and self._budget_tree_busy(busy):
+                    if (current.state == "absent" or upgrading) and self._budget_tree_busy(busy):
                         raise BudgetEnableBusy("session tree is not idle")
                     if upgrading:
                         await candidate.recover(execution)
@@ -95,34 +100,57 @@ class SessionStartupMixin:
                             limits, window_policy=window_policy, assignment_limit=assignment_limit,
                         )
                     finally:
-                        if (snapshot := await candidate.snapshot()) is not None:
-                            self._bind_budget(candidate, snapshot)
-                if (snapshot := await candidate.recover(execution)) is not None:
-                    self._bind_budget(candidate, snapshot)
+                        recovery = await candidate.durable_state()
+                        if recovery.owner_required:
+                            self._bind_budget(candidate, recovery)
+                recovery = await candidate.recover(execution)
+                if recovery.owner_required:
+                    self._bind_budget(candidate, recovery)
                 self._budget_home = None
             elif limits is not None:
-                current = await owner.snapshot()
+                current = await owner.durable_state()
+                snapshot = current.projection
                 upgrading = (
-                    current is not None
+                    snapshot is not None
                     and assignment_limit is not None
-                    and isinstance(current, BudgetWindowSnapshot)
-                    and current.assignments is None
+                    and isinstance(snapshot, BudgetWindowSnapshot)
+                    and snapshot.assignments is None
                 )
-                if current is not None:
+                if snapshot is not None:
                     compare_budget_config(
-                        current, limits, window_policy,
+                        snapshot, limits, window_policy,
                         assignment_limit=assignment_limit, allow_resident_upgrade=upgrading,
                     )
-                if (current is None or upgrading) and self._budget_tree_busy(busy):
+                if (current.state == "absent" or upgrading) and self._budget_tree_busy(busy):
                     raise BudgetEnableBusy("session tree is not idle")
-                snapshot = await owner.create(
+                await owner.create(
                     limits, window_policy=window_policy, assignment_limit=assignment_limit,
                 )
-                self._bind_budget(owner, snapshot)
+                self._bind_budget(owner, await owner.durable_state())
             owner = admission.tree_budget
         if limits is not None and owner is not None and owner.on_window_events is not None:
             await owner.snapshot()
         return owner
+
+    async def set_session_tree_budget(
+        self,
+        operation_id: str,
+        request: BudgetConfig | None,
+    ) -> BudgetMutationResult:
+        """Replace or clear this root's budget, reconcile resident state, and publish one event."""
+        owner = await self.prepare_session_tree_budget()
+        if owner is None:
+            raise BudgetNotConfiguredError("session tree budget is not configured")
+        result = await owner.set_config(operation_id, request)
+        if result.committed:
+            try:
+                self._publish_background_event(StreamEvent(
+                    StreamEventType.SESSION_TREE_BUDGET_CONFIG_CHANGED,
+                    data=result.event_data(),
+                ))
+            except Exception:
+                logger.warning("could not publish session tree budget config change event", exc_info=True)
+        return result
 
     async def slash_resident_budget(
         self, args: str, *, busy: Callable[[], bool] | None = None,
@@ -169,12 +197,19 @@ class SessionStartupMixin:
         assignments = snapshot.assignments if isinstance(snapshot, BudgetWindowSnapshot) else None
         return format_resident_assignment_status(assignments, header=True)
 
-    def _bind_budget(self, owner: SessionTreeBudget, snapshot: BudgetSnapshot | BudgetWindowSnapshot) -> None:
-        self.session_tree_budget_snapshot = snapshot
+    def _bind_budget(self, owner: SessionTreeBudget, recovery: BudgetRecovery) -> None:
+        self._reconcile_budget_state(recovery)
         owner.on_update = self._publish_budget_update
-        if self._activated and isinstance(snapshot, BudgetWindowSnapshot):
+        owner.on_reconcile = self._reconcile_budget_state
+        if self._activated:
             owner.on_window_events = self._drain_budget_window_events
         self.context_assembler.request_admission.tree_budget = owner
+
+    def _reconcile_budget_state(self, recovery: BudgetRecovery) -> None:
+        if recovery.configuration_revision < self._budget_config_revision:
+            return
+        self._budget_config_revision = recovery.configuration_revision
+        self.session_tree_budget_snapshot = recovery.projection
 
     async def _drain_budget_window_events(self, pending: tuple[dict, ...]) -> None:
         if not await self._deliver_budget_window_events(pending):
@@ -236,23 +271,28 @@ class SessionStartupMixin:
         await asyncio.sleep(delay)
 
     def _publish_budget_update(self, update: BudgetUpdate) -> None:
-        if update.snapshot is None:
+        if update.configuration_revision is not None and update.configuration_revision < self._budget_config_revision:
             return
-        self.session_tree_budget_snapshot = update.snapshot
-        if isinstance(update.snapshot, BudgetWindowSnapshot):
-            return
+        if update.snapshot is not None and (
+            update.configuration_revision is None or update.configuration_revision == self._budget_config_revision
+        ):
+            self.session_tree_budget_snapshot = update.snapshot
         for crossing in update.crossings:
+            crossing_snap = crossing.snapshot if crossing.snapshot is not None else update.snapshot
+            if not isinstance(crossing_snap, BudgetSnapshot):
+                continue
             self._publish_background_event(StreamEvent(
                 StreamEventType.SESSION_TREE_BUDGET_CHANGED,
                 data={
                     "transition": crossing.transition, "metric": crossing.metric,
                     "source_session_id": crossing.source.session_id, "source_kind": crossing.source.kind,
-                    "session_tree_budget": update.snapshot.to_wire(),
+                    "session_tree_budget": crossing_snap.to_wire(),
                 },
             ))
 
     async def check_external_child_budget(self) -> None:
-        if await self.prepare_session_tree_budget() is not None:
+        owner = await self.prepare_session_tree_budget()
+        if owner is not None and (await owner.durable_state()).state == "active":
             raise ExternalHarnessBudgetRefusal()
 
     async def activate(self) -> None:
@@ -264,7 +304,7 @@ class SessionStartupMixin:
             return
         self.store.bind_owner_thread()
         self._activated = True
-        if budget is not None and isinstance(self.session_tree_budget_snapshot, BudgetWindowSnapshot):
+        if budget is not None:
             budget.on_window_events = self._drain_budget_window_events
             await budget.snapshot()
         from ...attention_replies import AttentionReplies
