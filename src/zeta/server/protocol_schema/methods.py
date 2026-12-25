@@ -945,6 +945,24 @@ METHODS: dict[str, dict[str, dict[str, object]]] = {
         "params": _params({"session_id": _TEXT, "run_id": _TEXT}, {"reason": {"const": "user_cancelled"}}),
         "result": _data({"accepted": {"const": True}, "run_id": STRING, "state": STRING}),
     },
+    "session_tree_budget_set": {
+        "params": _params({
+            "session_id": {"type": "string", "pattern": "^[0-9a-f]{32}$"},
+            "operation_id": {"type": "string", "minLength": 1, "maxLength": 128},
+            "budget": _nullable(_params({
+                "limits": _ref("SessionTreeBudgetLimits"),
+                "window": _nullable(_ref("SessionTreeBudgetWindowPolicy")),
+            })),
+        }),
+        "result": _object({
+            "session_id": {"type": "string", "pattern": "^[0-9a-f]{32}$"},
+            "duplicate": BOOLEAN,
+            "change_id": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+            "state": _enum("active", "cleared"),
+            "session_tree_budget": _nullable(_ref("SessionTreeBudget")),
+            "session_tree_budget_window": _nullable(_ref("SessionTreeBudgetWindow")),
+        }, closed=True),
+    },
     "mcp_server_list": {
         "params": _params(optional={"scope": _enum("user", "project", "effective")}),
         "result": _revisioned(_MCP_SERVERS),

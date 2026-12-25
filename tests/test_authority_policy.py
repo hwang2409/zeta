@@ -125,7 +125,7 @@ class Trust:
                                  "policy_revision": 1, "payload_digest": wire.sha(payload), **updates}, key)
 
 
-def make_trust(home, *, epoch=22, sessions=None):
+def make_trust(home, *, epoch=24, sessions=None):
     if sessions is None:
         advance(home, expected_epoch=0, target_epoch=epoch)
     clock = Clock()
@@ -140,11 +140,11 @@ def test_authority_transaction_refuses_replaced_session_manager_home(tmp_path):
 
     home = tmp_path / "active"
     moved = tmp_path / "retired"
-    advance(home, expected_epoch=0, target_epoch=30)
+    advance(home, expected_epoch=0, target_epoch=32)
     sessions = SessionManager(home, project_registry_state=ProjectRegistryState(None))
     try:
         home.rename(moved)
-        advance(home, expected_epoch=0, target_epoch=30)
+        advance(home, expected_epoch=0, target_epoch=32)
         policy = AuthorityPolicy(home, sessions=sessions)
         # test-contract: seam enter the exact transaction shared by signed mutations.
         with pytest.raises(AuthorityRefusal, match="^state_unavailable$"), policy._transaction():
@@ -154,7 +154,7 @@ def test_authority_transaction_refuses_replaced_session_manager_home(tmp_path):
 
 
 @pytest.mark.platform
-@pytest.mark.parametrize("epoch", [20, 21, 22])
+@pytest.mark.parametrize("epoch", [20, 21, 24])
 def test_inspect_does_not_advance_a_home(tmp_path, epoch, monkeypatch, capsys):
     from zeta.cli.main import main
 
@@ -162,9 +162,9 @@ def test_inspect_does_not_advance_a_home(tmp_path, epoch, monkeypatch, capsys):
     monkeypatch.setenv("ZETA_HOME", str(tmp_path))
     manifest = tmp_path / "storage-format.json"
     raw = manifest.read_bytes()
-    assert main(["mesh", "inspect"]) == (0 if epoch == 22 else 2)
+    assert main(["mesh", "inspect"]) == (0 if epoch == 24 else 2)
     stream = capsys.readouterr()
-    assert "setup_required" in stream.out if epoch == 22 else "feature_disabled" in stream.err
+    assert "setup_required" in stream.out if epoch == 24 else "feature_disabled" in stream.err
     assert manifest.read_bytes() == raw
     assert not trust.record.exists()
 
@@ -348,7 +348,7 @@ def test_feature_relay_effect_migration(tmp_path, monkeypatch, case):
     from zeta import storage_format as storage
     from zeta.authority import store
 
-    trust = make_trust(tmp_path, epoch=24)
+    trust = make_trust(tmp_path, epoch=26)
     trust.bootstrap()
     for operation in ("ordinary-a", "ordinary-b"):
         envelope = trust.envelope("work.request", b"", operation=operation)
@@ -366,11 +366,11 @@ def test_feature_relay_effect_migration(tmp_path, monkeypatch, case):
         row["operation_id"] = "relay:" + "1" * 32
         receipt["operation_key_digest"] = store.operation_key(row)
     elif case == "new_manifest_old_row":
-        manifest.write_text('{"writer_epoch":25}\n')
+        manifest.write_text('{"writer_epoch":27}\n')
     trust.record.write_bytes(wire.canonical(state))
     before = (manifest.read_bytes(), trust.record.read_bytes())
     def migrate():
-        advance(tmp_path, expected_epoch=24, target_epoch=25)
+        advance(tmp_path, expected_epoch=26, target_epoch=27)
     if case not in {"complete", "manifest_cut"}:
         with pytest.raises(storage.StorageFormatError, match="cannot migrate relay authority effects"):
             migrate()
@@ -398,8 +398,8 @@ def test_feature_relay_effect_migration(tmp_path, monkeypatch, case):
     before = (manifest.read_bytes(), trust.record.read_bytes(), trust.record.stat().st_ino)
     migrate()
     assert (manifest.read_bytes(), trust.record.read_bytes(), trust.record.stat().st_ino) == before
-    with pytest.raises(storage.StorageFormatError, match="newer than writer capability 24"):
-        storage.verify(tmp_path, capability=24)
+    with pytest.raises(storage.StorageFormatError, match="newer than writer capability 26"):
+        storage.verify(tmp_path, capability=26)
 
 
 @pytest.mark.platform
@@ -408,7 +408,7 @@ def test_install_joined_pins_any_revision_and_idempotent(tmp_path):
 
     from tests.test_mesh_authority_upgrade import _root, prove
 
-    trust = make_trust(tmp_path / "device", epoch=32)
+    trust = make_trust(tmp_path / "device", epoch=34)
     key = ec.generate_private_key(ec.SECP256R1())
     descriptor = _root(key, "secure_enclave")
     recovery = root("recovery_root", trust.recovery)
@@ -480,7 +480,7 @@ def test_adopt_policy_jump_revocations_and_online_cert_install(tmp_path, monkeyp
     from tests.test_mesh_authority_upgrade import bootstrap_v2, prove
     from zeta.cli.main import main
 
-    trust = make_trust(tmp_path / "receiver", epoch=32)
+    trust = make_trust(tmp_path / "receiver", epoch=34)
     key = ec.generate_private_key(ec.SECP256R1())
     descriptor = bootstrap_v2(trust, key, kind="secure_enclave")
 

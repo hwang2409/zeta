@@ -58,13 +58,13 @@ STATUS_GRANT_REV2_SOURCE = (
 def _setup_authority_sync(tmp_path: Path, *, with_grant: bool = True):
     tmp_path.mkdir(parents=True, exist_ok=True)
     home = tmp_path / "authority"
-    advance(home, expected_epoch=0, target_epoch=33)
+    advance(home, expected_epoch=0, target_epoch=35)
     src = STATUS_GRANT_SOURCE if with_grant else SOURCE.replace("revision = 2", "revision = 1")
     write_source(home, src.encode())
     recovery = Ed25519PrivateKey.generate()
     rec_file = tmp_path / "recovery.pub"
     rec_file.write_text(b64(public(recovery)))
-    clock = make_trust(tmp_path / "clock-donor", epoch=33).clock
+    clock = make_trust(tmp_path / "clock-donor", epoch=35).clock
     clock.now = NOW
     policy = AuthorityPolicy(home, clock=clock)
     adapter = ThrowawaySEAdapter()
@@ -84,8 +84,8 @@ async def _setup_authority(tmp_path: Path, relay: FakeRelay, *, slug: str = "lap
 def _setup_device_home(tmp_path: Path, name: str = "device") -> tuple[Path, AuthorityPolicy]:
     tmp_path.mkdir(parents=True, exist_ok=True)
     home = tmp_path / name
-    advance(home, expected_epoch=0, target_epoch=33)
-    clock = make_trust(tmp_path / f"{name}-clock", epoch=33).clock
+    advance(home, expected_epoch=0, target_epoch=35)
+    clock = make_trust(tmp_path / f"{name}-clock", epoch=35).clock
     clock.now = NOW
     return home, AuthorityPolicy(home, clock=clock)
 
@@ -469,7 +469,7 @@ async def test_end_to_end_join_and_renew_m5_and_already_joined(tmp_path: Path) -
         "status_recipient": "front/zeta/door",
         "authority_address": "laptop/mesh/authority",
     }
-    _, signer = device_key.configured_device_signer(dev_home, 33)
+    _, signer = device_key.configured_device_signer(dev_home, 35)
     assert signer is not None and signer.key_id == join_res.subject_key_id and signer.healthy()
 
     # Plain join rerun sees valid device.json, so the CLI asks for NO invite.

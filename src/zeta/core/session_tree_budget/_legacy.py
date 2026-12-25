@@ -1,407 +1,54 @@
-"""Stored session-tree ledgers and their validated budget and event snapshots."""
+"""Legacy v1/v2 and resident v3 (optionally signed) session-tree budget ledgers and event parsers."""
 
 from __future__ import annotations
 
 import hashlib
 import json
-import re
 from dataclasses import asdict, dataclass, field, replace
 from datetime import date, datetime, timedelta
-from typing import Any, Literal, get_args
+from typing import Any, Literal
 
-from ...protocol.usage import TOKEN_USAGE_KEYS
 from ...storage_format import ACCEPTED_KEY_SETS
-from ..session_files import SessionError
+from ._receipts import is_hex64
 from ._resident import (
     RESIDENT_ASSIGNMENT_LIMIT,
-    RESIDENT_TOKEN_LIMIT,
-    AssignmentAdmissionStatus,
     ResidentAssignmentSnapshot,
-    ResidentReconciliation,
     project_assignment_snapshot,
     project_publication_bytes,
     validate_assignment_ids,
     validate_reconciliation_list,
 )
+from ._v4 import window_event_id_v2
 
-_MAX_BYTES = 1024 * 1024
-_MAX_LIMIT = 2**63 - 1
-# Usage components fit signed 64 bits, but their sum and the ledger need not.
-_MAX_ATTEMPT_TOKENS = len(TOKEN_USAGE_KEYS) * _MAX_LIMIT
-_WARNING_PERCENT = 80
-_ID = re.compile(r"[A-Za-z0-9_-]{1,128}")
-_SOURCE_ID = re.compile(r"[A-Za-z0-9_:-]{1,128}")
-_UUID = re.compile(r"[0-9a-f]{32}")
-_EVENT_ID = re.compile(r"[0-9a-f]{64}")
 _DAY = timedelta(days=1)
 
-BudgetMetric = Literal["requests", "tokens", "provider_turns"]
-BudgetPurpose = Literal["foreground", "background", "notification", "compaction", "memory"]
-BudgetState = Literal["active", "warning", "exhausted"]
-CrossingKind = Literal["warning", "exhausted"]
-_METRICS = get_args(BudgetMetric)
-_CROSSINGS = get_args(CrossingKind)
-# Kinds that run beside a session's agent loop. Each gets its own in-flight
-# slot; foreground, background, and notification turns share one.
-_BACKGROUND_SLOTS = frozenset({"compaction", "memory"})
 
+def _window_date(value: object) -> date:
+    from . import _invalid
 
-def _attempt_slot(session_id: str, kind: str) -> tuple[str, str]:
-    """The one-in-flight key: at most one unsettled attempt per session per slot."""
-    return session_id, kind if kind in _BACKGROUND_SLOTS else "foreground"
-
-
-class BudgetError(SessionError):
-    """The root ledger could not be safely used."""
-
-
-class BudgetConflict(BudgetError):
-    def __init__(
-        self,
-        limits: BudgetLimits,
-        policy: BudgetWindowPolicy | None = None,
-        *,
-        window_conflict: bool = False,
-        assignment_limit: int | None = None,
-    ) -> None:
-        super().__init__("session tree budget limits are immutable")
-        self.limits = limits
-        self.policy = policy
-        self.assignment_limit = assignment_limit
-        self.window_conflict = window_conflict or policy is not None or assignment_limit is not None
-
-
-def _count(value: object, minimum: int, maximum: int) -> bool:
-    return type(value) is int and minimum <= value <= maximum
-
-
-def _validate_window_policy(kind: object, values: object) -> None:
-    if (type(kind) is not str or kind != "utc_day"
-            or type(values) is not tuple or not 1 <= len(values) <= 8
-            or not all(_count(v, 1, 99) for v in values)
-            or any(values[i - 1] >= values[i] for i in range(1, len(values)))):
-        raise _invalid()
-
-
-def _window_policy_parts(value: object) -> tuple[str, tuple[int, ...]]:
-    row = _object(value, "kind", "warning_percents")
-    if type(row["warning_percents"]) is not list:
-        raise _invalid()
-    return row["kind"], tuple(row["warning_percents"])
-
-
-@dataclass(frozen=True, slots=True)
-class BudgetWindowPolicy:
-    warning_percents: tuple[int, ...]
-    kind: Literal["utc_day"] = "utc_day"
-
-    def __post_init__(self) -> None:
-        _validate_window_policy(self.kind, self.warning_percents)
-
-    @classmethod
-    def from_mapping(cls, value: object) -> BudgetWindowPolicy:
-        kind, percents = _window_policy_parts(value)
-        return cls(percents, kind)
-
-    def to_wire(self) -> dict[str, Any]:
-        return {"kind": self.kind, "warning_percents": list(self.warning_percents)}
-
-
-@dataclass(frozen=True, slots=True)
-class BudgetCounters:
-    requests: int
-    tokens: int
-    provider_turns: int
-
-
-@dataclass(frozen=True, slots=True)
-class BudgetLimits:
-    request_limit: int
-    token_limit: int
-    provider_turn_limit: int
-
-    def __post_init__(self) -> None:
-        if not all(_count(value, 1, _MAX_LIMIT) for value in asdict(self).values()):
-            raise BudgetError("invalid session tree budget limits")
-
-    @classmethod
-    def from_mapping(cls, value: object) -> BudgetLimits:
-        return cls(**_object(value, "request_limit", "token_limit", "provider_turn_limit"))
-
-    @classmethod
-    def from_counters(cls, counters: BudgetCounters) -> BudgetLimits:
-        return cls(counters.requests, counters.tokens, counters.provider_turns)
-
-    def _counters(self) -> BudgetCounters:
-        return BudgetCounters(self.request_limit, self.token_limit, self.provider_turn_limit)
-
-
-RESIDENT_LIMITS = BudgetLimits(_MAX_LIMIT, RESIDENT_TOKEN_LIMIT, _MAX_LIMIT)
-RESIDENT_WINDOW_POLICY = BudgetWindowPolicy((80,))
-_RESIDENT_LIMIT_DICT = asdict(RESIDENT_LIMITS._counters())
-
-
-def _validate_resident_config(
-    limits: BudgetLimits | None, window_policy: BudgetWindowPolicy | None, assignment_limit: int | None,
-) -> None:
-    if assignment_limit is not None and (
-        not _count(assignment_limit, RESIDENT_ASSIGNMENT_LIMIT, RESIDENT_ASSIGNMENT_LIMIT)
-        or limits != RESIDENT_LIMITS
-        or window_policy != RESIDENT_WINDOW_POLICY
-    ):
-        raise BudgetError("invalid resident session tree budget configuration")
-
-
-@dataclass(frozen=True, slots=True)
-class BudgetSource:
-    session_id: str
-    kind: BudgetPurpose
-
-    def __post_init__(self) -> None:
-        if (not _matches(self.session_id, _SOURCE_ID) or type(self.kind) is not str
-                or self.kind not in get_args(BudgetPurpose)):
-            raise BudgetError("invalid session tree budget source")
-
-
-@dataclass(frozen=True, slots=True)
-class BudgetSnapshot:
-    root_session_id: str
-    state: BudgetState
-    warning_percent: int
-    limits: BudgetCounters
-    used: BudgetCounters
-    remaining: BudgetCounters
-    exhausted: tuple[BudgetMetric, ...]
-    in_flight: int
-    updated_at: str
-
-    def to_wire(self) -> dict[str, Any]:
-        return {**asdict(self), "exhausted": list(self.exhausted)}
-
-    @classmethod
-    def from_wire(cls, value: object) -> BudgetSnapshot:
-        row = _object(value, "root_session_id", "state", "warning_percent", "limits", "used",
-                      "remaining", "exhausted", "in_flight", "updated_at")
-        limits, used, remaining = (_object(row[key], *_METRICS) for key in ("limits", "used", "remaining"))
-        if (not _matches(row["root_session_id"], _ID) or not _timestamp(row["updated_at"])
-                or not _count(row["warning_percent"], _WARNING_PERCENT, _WARNING_PERCENT)
-                or not _count(row["in_flight"], 0, _MAX_LIMIT)
-                or not all(_count(v, 1, _MAX_LIMIT) for v in limits.values())
-                or not all(_count(v, 0, limits[m] if m != "tokens" else _MAX_LIMIT * _MAX_ATTEMPT_TOKENS)
-                           for m, v in used.items())
-                or row["in_flight"] > used["requests"]
-                or not all(_count(remaining[m], max(0, limits[m] - used[m]), max(0, limits[m] - used[m]))
-                           for m in _METRICS)):
-            raise _invalid()
-        crossed = _crossed(used, limits)
-        exhausted = crossed["exhausted"]
-        state = "exhausted" if exhausted else "warning" if crossed["warning"] else "active"
-        if row["state"] != state or row["exhausted"] != exhausted:
-            raise _invalid()
-        return cls(row["root_session_id"], state, _WARNING_PERCENT, BudgetCounters(**limits),
-                   BudgetCounters(**used), BudgetCounters(**remaining), tuple(exhausted),
-                   row["in_flight"], row["updated_at"])
-
-    @property
-    def percent(self) -> int:
-        return max(getattr(self.used, metric) * 100 // getattr(self.limits, metric) for metric in _METRICS)
-
-
-@dataclass(frozen=True, slots=True)
-class BudgetWindowSnapshot:
-    root_session_id: str
-    state: BudgetState
-    kind: Literal["utc_day"]
-    window_id: str
-    starts_at: str
-    ends_at: str
-    warning_percents: tuple[int, ...]
-    limits: BudgetCounters
-    used: BudgetCounters
-    remaining: BudgetCounters
-    exhausted: tuple[BudgetMetric, ...]
-    in_flight: int
-    updated_at: str
-    next_warning_percent: int | None
-    assignments: ResidentAssignmentSnapshot | None = None
-
-    def to_wire(self, *, include_assignments: bool = False) -> dict[str, Any]:
-        wire = {
-            **asdict(self),
-            "exhausted": list(self.exhausted),
-            "warning_percents": list(self.warning_percents),
-        }
-        if include_assignments and self.assignments is not None:
-            wire["assignments"] = self.assignments.to_wire()
+    if type(value) is str and len(value) == 10:
+        try:
+            day = date.fromisoformat(value)
+        except ValueError:
+            pass
         else:
-            wire.pop("assignments", None)
-        return wire
-
-    @property
-    def percent(self) -> int:
-        return max(getattr(self.used, metric) * 100 // getattr(self.limits, metric) for metric in _METRICS)
-
-    @classmethod
-    def from_wire(cls, value: object) -> BudgetWindowSnapshot:
-        if type(value) is not dict:
-            raise _invalid()
-        root, window, stamp = (value.get(k) for k in ("root_session_id", "window_id", "updated_at"))
-        _window_date(window)
-        limits, used = (_object(value.get(k), *_METRICS) for k in ("limits", "used"))
-        in_flight = value.get("in_flight")
-        policy = BudgetWindowPolicy.from_mapping({k: value.get(k) for k in ("kind", "warning_percents")})
-        if (not _matches(root, _ID) or not _timestamp(stamp) or not _count(in_flight, 0, _MAX_LIMIT)
-                or not all(_count(v, 1, _MAX_LIMIT) for v in limits.values())):
-            raise _invalid()
-        _Bucket(used, stamp).validate(window, stamp[:10], limits, in_flight)
-        assignments: ResidentAssignmentSnapshot | None = None
-        if "assignments" in value:
-            try:
-                assignments = ResidentAssignmentSnapshot.from_wire(value["assignments"])
-            except ValueError:
-                raise _invalid() from None
-            if (
-                limits != _RESIDENT_LIMIT_DICT
-                or policy != RESIDENT_WINDOW_POLICY
-                or assignments.window_id != window
-            ):
-                raise _invalid()
-        snapshot = _WindowLedger(root, limits, policy, window, {}, [], [])._snapshot(
-            window, used, in_flight, stamp, assignments=assignments,
-        )
-        if _ledger_bytes(value, canonical=True) != _ledger_bytes(
-            snapshot.to_wire(include_assignments=assignments is not None), canonical=True
-        ):
-            raise _invalid()
-        return snapshot
+            # Every admitted day must have a representable exclusive end.
+            if day != date.max and day.isoformat() == value:
+                return day
+    raise _invalid()
 
 
-@dataclass(frozen=True, slots=True)
-class AssignmentAdmissionItem:
-    assignment_id: str
-    status: AssignmentAdmissionStatus
-    reconciliation: ResidentReconciliation | None = None
+def _window_event_id(root: str, window: str, transition: str, detail: dict) -> str:
+    identity = (root, window, transition, detail.get("metric"),
+                detail.get("threshold_percent"), detail.get("previous_window_id"))
+    return hashlib.sha256(b"zeta.session_tree_budget_windows_v1\0" + json.dumps(
+        identity, separators=(",", ":"),
+    ).encode()).hexdigest()
 
 
-@dataclass(frozen=True, slots=True)
-class AssignmentAdmissionBatch:
-    items: tuple[AssignmentAdmissionItem, ...]
-    assignments: ResidentAssignmentSnapshot
-    available_reconciliation: int
-    window_snapshot: BudgetWindowSnapshot
+def _crossed(used: dict, limits: dict) -> dict[str, list[Any]]:
+    from . import _METRICS, _WARNING_PERCENT
 
-
-def compare_budget_config(
-    snapshot: BudgetSnapshot | BudgetWindowSnapshot,
-    limits: BudgetLimits | None,
-    window_policy: BudgetWindowPolicy | None,
-    *,
-    assignment_limit: int | None = None,
-    allow_resident_upgrade: bool = False,
-) -> None:
-    current = BudgetLimits.from_counters(snapshot.limits)
-    policy = BudgetWindowPolicy(snapshot.warning_percents) if isinstance(snapshot, BudgetWindowSnapshot) else None
-    current_assignment_limit = (
-        snapshot.assignments.limit
-        if isinstance(snapshot, BudgetWindowSnapshot) and snapshot.assignments is not None
-        else None
-    )
-    if (
-        allow_resident_upgrade
-        and assignment_limit is not None
-        and current_assignment_limit is None
-        and limits == current
-        and window_policy == policy
-    ):
-        return
-    if limits != current or window_policy != policy or assignment_limit != current_assignment_limit:
-        raise BudgetConflict(
-            current,
-            policy,
-            window_conflict=(
-                window_policy is not None
-                or policy is not None
-                or assignment_limit is not None
-                or current_assignment_limit is not None
-            ),
-            assignment_limit=current_assignment_limit,
-        )
-
-
-@dataclass(frozen=True, slots=True)
-class CombinedBudgetSnapshot:
-    root_session_id: str
-    accounting_state: Literal["dual", "no_daily_counter", "no_total_counter", "unconfigured"]
-    total: BudgetSnapshot | None
-    utc_day: BudgetWindowSnapshot | None
-    in_flight: int
-    updated_at: str | None
-
-    def to_wire(self) -> dict[str, Any]:
-        return {**asdict(self),
-                "total": self.total.to_wire() if self.total else None,
-                "utc_day": self.utc_day.to_wire() if self.utc_day else None}
-
-
-@dataclass(frozen=True, slots=True)
-class BudgetCrossing:
-    metric: BudgetMetric
-    transition: CrossingKind
-    source: BudgetSource
-
-
-@dataclass(frozen=True, slots=True)
-class BudgetUpdate:
-    snapshot: BudgetSnapshot | BudgetWindowSnapshot | None
-    crossings: tuple[BudgetCrossing, ...] = ()
-
-
-def parse_crossing(value: object) -> tuple[BudgetCrossing, BudgetSnapshot]:
-    row = _object(value, "transition", "metric", "source_session_id", "source_kind", "session_tree_budget")
-    snapshot = BudgetSnapshot.from_wire(row["session_tree_budget"])
-    transition, metric = row["transition"], row["metric"]
-    if transition not in _CROSSINGS or metric not in _METRICS:
-        raise _invalid()
-    if metric not in _crossed(asdict(snapshot.used), asdict(snapshot.limits))[transition]:
-        raise _invalid()
-    return BudgetCrossing(metric, transition, BudgetSource(row["source_session_id"], row["source_kind"])), snapshot
-
-
-def _invalid() -> BudgetError:
-    return BudgetError("invalid session tree budget data")
-
-
-def _object(value: object, *keys: str) -> dict[str, Any]:
-    if type(value) is not dict or value.keys() != set(keys):
-        raise _invalid()
-    return value
-
-
-def _pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    result = dict(pairs)
-    if len(result) != len(pairs):
-        raise _invalid()
-    return result
-
-
-def _matches(value: object, pattern: re.Pattern[str]) -> bool:
-    return type(value) is str and pattern.fullmatch(value) is not None
-
-
-def _stamp(now: datetime) -> str:
-    return now.isoformat(timespec="microseconds").replace("+00:00", "Z")
-
-
-def _timestamp(value: object) -> bool:
-    if type(value) is not str or len(value) != 27 or not value.endswith("Z"):
-        return False
-    try:
-        return _stamp(datetime.fromisoformat(value)) == value
-    except ValueError:
-        return False
-
-
-def _crossed(used: dict, limits: dict) -> dict[str, list[BudgetMetric]]:
     return {
         "warning": [m for m in _METRICS if used[m] * 100 >= limits[m] * _WARNING_PERCENT],
         "exhausted": [m for m in _METRICS if used[m] >= limits[m]],
@@ -419,6 +66,20 @@ class _Ledger:
 
     @classmethod
     def parse(cls, value: object, root: str) -> _Ledger:
+        from . import (
+            _MAX_ATTEMPT_TOKENS,
+            _MAX_LIMIT,
+            _METRICS,
+            _UUID,
+            BudgetSource,
+            _attempt_slot,
+            _count,
+            _invalid,
+            _matches,
+            _object,
+            _timestamp,
+        )
+
         data = _object(value, "version", "root_session_id", "limits", "used",
                        "in_flight_attempts", "crossed", "updated_at")
         updated_at = data["updated_at"]
@@ -451,6 +112,8 @@ class _Ledger:
         return cls(root, limits, used, markers, updated_at)
 
     def encode(self) -> bytes:
+        from . import _ledger_bytes
+
         data = {
             "version": 1, "root_session_id": self.root, "limits": self.limits,
             "used": self.used, "in_flight_attempts": self.markers,
@@ -463,11 +126,15 @@ class _Ledger:
         return raw, len(raw)
 
     def tick(self, now: datetime) -> str:
+        from . import _stamp
+
         self.dirty = True
         self.updated_at = max(self.updated_at, _stamp(now))
         return self.updated_at
 
-    def snapshot(self) -> BudgetSnapshot:
+    def snapshot(self) -> Any:
+        from . import _METRICS, _WARNING_PERCENT, BudgetCounters, BudgetSnapshot
+
         crossed = _crossed(self.used, self.limits)
         exhausted = tuple(crossed["exhausted"])
         return BudgetSnapshot(
@@ -477,7 +144,9 @@ class _Ledger:
             exhausted, len(self.markers), self.updated_at,
         )
 
-    def charge(self, metric: BudgetMetric, amount: int, source: BudgetSource) -> BudgetUpdate:
+    def charge(self, metric: Any, amount: int, source: Any) -> Any:
+        from . import _CROSSINGS, _METRICS, BudgetCrossing, BudgetUpdate
+
         before = _crossed(self.used, self.limits)
         self.used[metric] += amount
         after = _crossed(self.used, self.limits)
@@ -486,38 +155,6 @@ class _Ledger:
             for m in _METRICS for kind in _CROSSINGS
             if m in after[kind] and m not in before[kind]
         ))
-
-
-def _raw_ledger_bytes(data: object, *, canonical: bool = False) -> bytes:
-    return (json.dumps(data, separators=(",", ":"), sort_keys=canonical) + "\n").encode()
-
-
-def _ledger_bytes(data: dict, *, canonical: bool = False) -> bytes:
-    encoded = _raw_ledger_bytes(data, canonical=canonical)
-    if len(encoded) > _MAX_BYTES:
-        raise BudgetError("session tree budget ledger exceeds size limit")
-    return encoded
-
-
-def _window_date(value: object) -> date:
-    if type(value) is str and len(value) == 10:
-        try:
-            day = date.fromisoformat(value)
-        except ValueError:
-            pass
-        else:
-            # Every admitted day must have a representable exclusive end.
-            if day != date.max and day.isoformat() == value:
-                return day
-    raise _invalid()
-
-
-def _window_event_id(root: str, window: str, transition: str, detail: dict) -> str:
-    identity = (root, window, transition, detail.get("metric"),
-                detail.get("threshold_percent"), detail.get("previous_window_id"))
-    return hashlib.sha256(b"zeta.session_tree_budget_windows_v1\0" + json.dumps(
-        identity, separators=(",", ":"),
-    ).encode()).hexdigest()
 
 
 _V2_KEYS = ACCEPTED_KEY_SETS["zeta.session_tree_budget_windows_v1"] - {"resident_reconciliation"}
@@ -534,10 +171,16 @@ class _Bucket:
     updated_at: str
     assignment_ids: list[str] | None = None
 
-    def validate(self, window: str, current: str, limits: dict, in_flight: int) -> None:
+    def validate(
+        self, window: str, current: str, limits: dict | None, in_flight: int, *, allow_over_limit: bool = False,
+    ) -> None:
+        from . import _MAX_ATTEMPT_TOKENS, _MAX_LIMIT, _count, _invalid, _timestamp
+
+        req_max = _MAX_LIMIT if allow_over_limit or limits is None else limits["requests"]
+        turn_max = _MAX_LIMIT if allow_over_limit or limits is None else limits["provider_turns"]
         if (not _timestamp(self.updated_at) or not window <= self.updated_at[:10] <= current
-                or not _count(self.used["requests"], in_flight, limits["requests"])
-                or not _count(self.used["provider_turns"], 0, limits["provider_turns"])
+                or not _count(self.used["requests"], in_flight, req_max)
+                or not _count(self.used["provider_turns"], 0, turn_max)
                 or not _count(self.used["tokens"], 0,
                               (self.used["requests"] - in_flight) * _MAX_ATTEMPT_TOKENS)):
             raise _invalid()
@@ -553,7 +196,7 @@ class _Bucket:
 class _WindowLedger:
     root: str
     limits: dict[str, int]
-    policy: BudgetWindowPolicy
+    policy: Any
     current: str
     windows: dict[str, _Bucket]
     markers: list[dict[str, str]]
@@ -568,8 +211,9 @@ class _WindowLedger:
     _observed_at: str = field(init=False, default="")
 
     @classmethod
-    def initial(cls, root: str, limits: dict[str, int], policy: BudgetWindowPolicy,
-                now: datetime) -> _WindowLedger:
+    def initial(cls, root: str, limits: dict[str, int], policy: Any, now: datetime) -> _WindowLedger:
+        from . import _METRICS, _stamp
+
         current = now.date().isoformat()
         _window_date(current)
         return cls(root, limits, policy, current,
@@ -577,6 +221,8 @@ class _WindowLedger:
 
     @classmethod
     def initial_resident(cls, root: str, now: datetime) -> _WindowLedger:
+        from . import _METRICS, _RESIDENT_LIMIT_DICT, RESIDENT_WINDOW_POLICY, _stamp
+
         current = now.date().isoformat()
         _window_date(current)
         return cls(
@@ -594,6 +240,19 @@ class _WindowLedger:
 
     @classmethod
     def parse(cls, value: object, root: str) -> _WindowLedger:
+        from . import (
+            _MAX_BYTES,
+            _MAX_LIMIT,
+            _METRICS,
+            _RESIDENT_LIMIT_DICT,
+            RESIDENT_WINDOW_POLICY,
+            BudgetWindowPolicy,
+            _count,
+            _invalid,
+            _object,
+            _timestamp,
+        )
+
         if type(value) is not dict:
             raise _invalid()
         version = value.get("version")
@@ -677,6 +336,15 @@ class _WindowLedger:
 
     @staticmethod
     def _signed_limits(value: object) -> dict:
+        from . import (
+            _MAX_LIMIT,
+            _METRICS,
+            BudgetWindowPolicy,
+            _count,
+            _invalid,
+            _object,
+        )
+
         config = _object(value, "total_limits", "utc_day_limits", "utc_day_policy")
         total, daily = (_object(config[key], *_METRICS) for key in ("total_limits", "utc_day_limits"))
         BudgetWindowPolicy.from_mapping(config["utc_day_policy"])
@@ -692,11 +360,24 @@ class _WindowLedger:
                 and (self.lifetime is None or not any(self.lifetime.used.values())))
 
     def enable_signed(self, config: dict) -> None:
+        from . import _METRICS
+
         self.signed_config = self._signed_limits(config)
         self.lifetime = _Ledger(self.root, config["total_limits"], dict.fromkeys(_METRICS, 0),
                                 self.markers, self.windows[self.current].updated_at)
 
     def _parse_signed(self, config: object, total: object, settlement: object) -> None:
+        from . import (
+            _MAX_ATTEMPT_TOKENS,
+            _METRICS,
+            _UUID,
+            _count,
+            _invalid,
+            _matches,
+            _object,
+            _timestamp,
+        )
+
         self.signed_config = self._signed_limits(config)
         stored = _object(total, "used", "crossed", "updated_at")
         lifetime = _Ledger.parse({
@@ -728,7 +409,9 @@ class _WindowLedger:
             raise _invalid()
         self.last_token_settlement = receipt
 
-    def signed_daily(self) -> BudgetWindowSnapshot:
+    def signed_daily(self) -> Any:
+        from . import BudgetWindowPolicy
+
         assert self.signed_config is not None
         view = replace(self, limits=self.signed_config["utc_day_limits"],
                        policy=BudgetWindowPolicy.from_mapping(self.signed_config["utc_day_policy"]))
@@ -736,7 +419,7 @@ class _WindowLedger:
         return view._snapshot(self.current, bucket.used,
                               sum(m["window_id"] == self.current for m in self.markers), bucket.updated_at)
 
-    def settle_marker(self, index: int, tokens: int, source: BudgetSource) -> BudgetUpdate:
+    def settle_marker(self, index: int, tokens: int, source: Any) -> Any:
         marker = self.markers.pop(index)
         window = marker["window_id"]
         update = self.charge("tokens", tokens, source, window)
@@ -750,6 +433,16 @@ class _WindowLedger:
         return update
 
     def _validate_markers(self) -> tuple[dict[str, int], dict[str, str]]:
+        from . import (
+            _UUID,
+            BudgetSource,
+            _attempt_slot,
+            _invalid,
+            _matches,
+            _object,
+            _timestamp,
+        )
+
         slots, ids = set(), set()
         counts, latest = {}, {}
         for marker in self.markers:
@@ -769,8 +462,12 @@ class _WindowLedger:
         return counts, latest
 
     def _validate_outbox(self) -> set[str]:
+        from . import _METRICS, BudgetCounters, _invalid
+
         ids, renewals, referenced = set(), set(), set()
         for event in self.outbox:
+            if type(event) is not dict or "generation_id" in event:
+                raise _invalid()
             snapshot = parse_window_event(event)
             window, event_id = snapshot.window_id, event["event_id"]
             bucket = self.windows.get(window)
@@ -811,9 +508,13 @@ class _WindowLedger:
         return payload
 
     def encode(self) -> bytes:
+        from . import _ledger_bytes
+
         return _ledger_bytes(self._payload(), canonical=True)
 
     def encode_checked(self, *, extra_reconciliation: int = 0) -> tuple[bytes, int]:
+        from . import _MAX_ATTEMPT_TOKENS, _MAX_LIMIT, _invalid, _raw_ledger_bytes
+
         if self.version != 3:
             raw = self.encode()
             return raw, len(raw)
@@ -836,6 +537,8 @@ class _WindowLedger:
         return raw, projected
 
     def can_publish(self, *, extra_reconciliation: int) -> bool:
+        from . import _MAX_BYTES, BudgetError
+
         try:
             raw, projected = self.encode_checked(extra_reconciliation=extra_reconciliation)
         except BudgetError:
@@ -843,6 +546,8 @@ class _WindowLedger:
         return len(raw) <= _MAX_BYTES and projected <= _MAX_BYTES
 
     def advance(self, now: datetime) -> None:
+        from . import _METRICS, _stamp
+
         self._observed_at = _stamp(now)
         day = now.date().isoformat()
         if day <= self.current:
@@ -878,7 +583,7 @@ class _WindowLedger:
             self.lifetime.updated_at = max(self.lifetime.updated_at, bucket.updated_at)
         return bucket.updated_at
 
-    def snapshot(self, window: str | None = None) -> BudgetWindowSnapshot:
+    def snapshot(self, window: str | None = None) -> Any:
         window = window or self.current
         bucket = self.windows[window]
         assignments = project_assignment_snapshot(self) if self.version == 3 and window == self.current else None
@@ -898,7 +603,9 @@ class _WindowLedger:
         stamp: str,
         *,
         assignments: ResidentAssignmentSnapshot | None = None,
-    ) -> BudgetWindowSnapshot:
+    ) -> Any:
+        from . import _METRICS, BudgetCounters, BudgetWindowSnapshot
+
         exhausted = tuple(m for m in _METRICS if used[m] >= self.limits[m])
         percent = max(used[m] * 100 // self.limits[m] for m in _METRICS)
         start, end = window, (_window_date(window) + _DAY).isoformat()
@@ -912,7 +619,7 @@ class _WindowLedger:
             assignments=assignments,
         )
 
-    def _event_payload(self, transition: str, snapshot: BudgetWindowSnapshot, **detail: Any) -> dict[str, Any]:
+    def _event_payload(self, transition: str, snapshot: Any, **detail: Any) -> dict[str, Any]:
         return {
             "transition": transition,
             "event_id": _window_event_id(self.root, snapshot.window_id, transition, detail),
@@ -921,11 +628,12 @@ class _WindowLedger:
             **detail,
         }
 
-    def _emit(self, transition: str, snapshot: BudgetWindowSnapshot, **detail: Any) -> None:
+    def _emit(self, transition: str, snapshot: Any, **detail: Any) -> None:
         self.outbox.append(self._event_payload(transition, snapshot, **detail))
 
-    def charge(self, metric: BudgetMetric, amount: int, source: BudgetSource,
-               window: str | None = None) -> BudgetUpdate:
+    def charge(self, metric: Any, amount: int, source: Any, window: str | None = None) -> Any:
+        from . import BudgetUpdate
+
         window = window or self.current
         self.tick(window)
         used, limit = self.windows[window].used, self.limits[metric]
@@ -943,14 +651,27 @@ class _WindowLedger:
         return BudgetUpdate(daily, crossings)
 
 
-WINDOW_EVENT_ROW = "session_tree_budget_window_event"
-WINDOW_EVENT_KEY = "zeta.session_tree_budget_window_event_v1"
+def parse_window_event(value: object) -> Any:
+    from . import (
+        _MAX_LIMIT,
+        _METRICS,
+        BudgetCounters,
+        BudgetSource,
+        BudgetWindowSnapshot,
+        _count,
+        _invalid,
+        _object,
+    )
 
-
-def parse_window_event(value: object) -> BudgetWindowSnapshot:
     if type(value) is not dict:
         raise _invalid()
-    if value.keys() - ACCEPTED_KEY_SETS["zeta.session_tree_budget_window_event_v1"]:
+    is_v2 = "generation_id" in value
+    allowed = (
+        ACCEPTED_KEY_SETS["zeta.session_tree_budget_window_event_v2"]
+        if is_v2
+        else ACCEPTED_KEY_SETS["zeta.session_tree_budget_window_event_v1"]
+    )
+    if value.keys() - allowed:
         raise _invalid()
     transition = value.get("transition")
     match transition:
@@ -962,12 +683,20 @@ def parse_window_event(value: object) -> BudgetWindowSnapshot:
             extra = ("metric", "source_session_id", "source_kind")
         case _:
             raise _invalid()
-    row = _object(value, "transition", "event_id", "window_id", "session_tree_budget_window", *extra)
+    base = ("generation_id",) if is_v2 else ()
+    row = _object(value, *base, "transition", "event_id", "window_id", "session_tree_budget_window", *extra)
     if type(row["session_tree_budget_window"]) is dict and "assignments" in row["session_tree_budget_window"]:
         raise _invalid()
     snapshot = BudgetWindowSnapshot.from_wire(row["session_tree_budget_window"])
     window = snapshot.window_id
-    if row["window_id"] != window or row["event_id"] != _window_event_id(snapshot.root_session_id, window, transition, row):
+    if is_v2:
+        gen_id = row["generation_id"]
+        if not _count(gen_id, 1, _MAX_LIMIT):
+            raise _invalid()
+        expected_id = window_event_id_v2(snapshot.root_session_id, gen_id, window, transition, row)
+    else:
+        expected_id = _window_event_id(snapshot.root_session_id, window, transition, row)
+    if row["window_id"] != window or row["event_id"] != expected_id:
         raise _invalid()
     if transition == "renewal":
         skipped = (_window_date(window) - _window_date(row["previous_window_id"])).days - 1
@@ -984,4 +713,41 @@ def parse_window_event(value: object) -> BudgetWindowSnapshot:
     return snapshot
 
 
-_BudgetLedger = _Ledger | _WindowLedger
+def parse_config_changed(value: object) -> tuple[Literal["active", "cleared"], Any]:
+    from . import BudgetSnapshot, BudgetWindowSnapshot, _invalid, _object
+
+    row = _object(value, "change_id", "state", "session_tree_budget", "session_tree_budget_window")
+    state = row["state"]
+    if not is_hex64(row["change_id"]) or state not in ("active", "cleared"):
+        raise _invalid()
+    cum, win = row["session_tree_budget"], row["session_tree_budget_window"]
+    if state == "cleared":
+        if cum is not None or win is not None:
+            raise _invalid()
+        return "cleared", None
+    if (cum is None) == (win is None):
+        raise _invalid()
+    if cum is not None:
+        return "active", BudgetSnapshot.from_wire(cum)
+    return "active", BudgetWindowSnapshot.from_wire(win)
+
+
+def parse_crossing(value: object) -> tuple[Any, Any]:
+    from . import (
+        _CROSSINGS,
+        _METRICS,
+        BudgetCrossing,
+        BudgetSnapshot,
+        BudgetSource,
+        _invalid,
+        _object,
+    )
+
+    row = _object(value, "transition", "metric", "source_session_id", "source_kind", "session_tree_budget")
+    snapshot = BudgetSnapshot.from_wire(row["session_tree_budget"])
+    transition, metric = row["transition"], row["metric"]
+    if transition not in _CROSSINGS or metric not in _METRICS:
+        raise _invalid()
+    if metric not in _crossed(asdict(snapshot.used), asdict(snapshot.limits))[transition]:
+        raise _invalid()
+    return BudgetCrossing(metric, transition, BudgetSource(row["source_session_id"], row["source_kind"])), snapshot

@@ -26,12 +26,13 @@ from zeta.storage_format import advance
     ("unix", "settings"), ("websocket", "settings"),
     ("unix", "parked"), ("unix", "replay-terminal"), ("unix", "legacy-precommit"),
     ("unix", "notification-context"), ("websocket", "notification-context"),
+    ("unix", "budget-config"), ("websocket", "budget-config"),
 ])
 @pytest.mark.asyncio
 async def test_event_routing_table(tmp_path: Path, transport: Transport, case: str, monkeypatch: pytest.MonkeyPatch) -> None:
-    assert len(EventDescriptor) == 62
+    assert len(EventDescriptor) == 63
     assert Counter(event.destination for event in EventDescriptor) == {
-        "session": 51, "connection": 2, "global": 9,
+        "session": 52, "connection": 2, "global": 9,
     }
     assert EventDescriptor.SESSION_TREE_BUDGET_WINDOW_CHANGED.features == {"session_tree_budget_windows_v1"}
     for event in (EventDescriptor.MESH_STATUS_CHANGED, EventDescriptor.MESH_STATUS_VERIFIED,
@@ -42,6 +43,8 @@ async def test_event_routing_table(tmp_path: Path, transport: Transport, case: s
         assert event.destination == "global" and event.features == {"mesh_authority_v1"}
     if case == "notification-context":
         await asyncio.to_thread(advance, tmp_path, expected_epoch=0, target_epoch=17)
+    elif case == "budget-config":
+        await asyncio.to_thread(advance, tmp_path, expected_epoch=0, target_epoch=23)
     server = replay_server(tmp_path, transport, _backend_factory)
     await server.start()
     clients = [await connect_replay(server, transport) for _ in range(2)]
@@ -91,7 +94,35 @@ async def test_event_routing_table(tmp_path: Path, transport: Transport, case: s
                 ]
                 assert received == [(name, session_id, {"items": [expected_item]})]
             return
-        if case in {"parked", "replay-terminal"}:
+        if case == "budget-config":
+            legacy = await connect_replay(server, transport)
+            clients.append(legacy)
+            budget = ("session_tree_budget_v1",)
+            feature = "session_tree_budget_set_v1"
+            descriptor = EventDescriptor.SESSION_TREE_BUDGET_CONFIG_CHANGED
+            assert descriptor.destination == "session"
+            assert descriptor.features == {feature}
+            for client, extra in ((first, (*budget, feature)), (second, (*budget, feature)), (legacy, budget)):
+                hello = await negotiate(client, observer=client is not first, extra=extra, protocol_version="1.2")
+                assert (feature in hello["result"]["capabilities"]["features"]) == (client is not legacy)
+            created = await first.request(2, "new_session", {
+                "session_tree_budget": {"request_limit": 10, "token_limit": 1000, "provider_turn_limit": 10},
+            })
+            session_id = created["result"]["session"]["session_id"]
+            for client in (second, legacy):
+                joined = await client.request(2, "session_history_and_subscribe", {"session_id": session_id})
+                assert "result" in joined, joined
+            changed = await first.request(3, "session_tree_budget_set", {
+                "session_id": session_id, "operation_id": "clear-budget", "budget": None,
+            })
+            assert changed["result"]["state"] == "cleared"
+            name = descriptor.value
+            for client in (first, second):
+                published = await client.event(name)
+                assert published["data"]["state"] == "cleared"
+                assert published["data"]["change_id"] == changed["result"]["change_id"]
+            expected = [[session_id], [session_id], []]
+        elif case in {"parked", "replay-terminal"}:
             for client in clients:
                 assert "result" in await negotiate(client, extra=("multi_controller", "session_park", "resume_attach"))
             created = await second.request(2, "new_session", {})

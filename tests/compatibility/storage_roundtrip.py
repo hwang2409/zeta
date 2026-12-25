@@ -301,8 +301,8 @@ def main() -> int:
     parser.add_argument("--skip", action="append", default=[])
     args = parser.parse_args()
     migration = args.exercise_root_migration
-    if migration is not None and (args.advance_from != 27 or args.initialize_epoch is not None):
-        parser.error("--exercise-root-migration requires --advance-from 27")
+    if migration is not None and (args.advance_from != 29 or args.initialize_epoch is not None):
+        parser.error("--exercise-root-migration requires --advance-from 29")
     if args.initialize_epoch is not None:
         advance(args.home, expected_epoch=0, target_epoch=args.initialize_epoch)
         return 0

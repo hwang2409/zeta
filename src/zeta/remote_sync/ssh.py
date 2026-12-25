@@ -28,7 +28,6 @@ from ..core.session_files import (
     quarantine_path,
     reservation_path,
 )
-from ..core.session_tree_budget import ledger as budget_ledger
 from ..locking import (
     _CREATE_RACE_RETRIES,
     RETENTION_HOME_ID,
@@ -130,7 +129,7 @@ def _require_remote_root_writer(home_fd):
                 except FileNotFoundError:
                     continue
                 _epoch_fail("root_migration_incomplete" if name != "authority.json"
-                            else "epoch-28 authority requires a zeta writer on the remote host")
+                            else "epoch-30 authority requires a zeta writer on the remote host")
         finally:
             os.close(mesh)
     except OSError:
@@ -456,24 +455,24 @@ _REMOTE_OPERATION = (
     ) + "}\n"
     + "".join(f"{name} = frozenset({sorted(getattr(session_operation, name))!r})\n"
               for name in ("_SETTINGS_KEYS", "_SETTINGS_V2", "_BUDGET_KEYS"))
-    + f"_MAX_LIMIT = {budget_ledger._MAX_LIMIT}\n"
+    + f"_MAX_LIMIT = {session_tree_budget._MAX_LIMIT}\n"
     f"RESIDENT_ASSIGNMENT_LIMIT = {session_tree_budget.RESIDENT_ASSIGNMENT_LIMIT}\n"
     + "\n".join(inspect.getsource(fn) for fn in (
-        SessionError, budget_ledger.BudgetError, budget_ledger._count,
-        budget_ledger._invalid, budget_ledger._object,
-        budget_ledger._window_policy_parts, budget_ledger._validate_window_policy,
+        SessionError, session_tree_budget.BudgetError, session_tree_budget._count,
+        session_tree_budget._invalid, session_tree_budget._object,
+        session_tree_budget._window_policy_parts, session_tree_budget._validate_window_policy,
     ))
     # Remote Python 3.8 supports dataclasses, but not their slots option.
     + "\n".join(inspect.getsource(cls).replace("@dataclass(frozen=True, slots=True)", "@dataclass(frozen=True)")
-                for cls in (budget_ledger.BudgetWindowPolicy, budget_ledger.BudgetCounters,
-                            budget_ledger.BudgetLimits))
+                for cls in (session_tree_budget.BudgetWindowPolicy, session_tree_budget.BudgetCounters,
+                            session_tree_budget.BudgetLimits))
     + "\n".join(inspect.getsource(fn) for fn in (
-        budget_ledger._validate_resident_config,
+        session_tree_budget._validate_resident_config,
         session_operation._canonical, session_operation._parse_operation_window,
         session_operation._decode_operation, session_operation._read_operation,
     ))
-    + f"\nRESIDENT_LIMITS = {budget_ledger.RESIDENT_LIMITS!r}\n"
-    f"RESIDENT_WINDOW_POLICY = {budget_ledger.RESIDENT_WINDOW_POLICY!r}\n"
+    + f"\nRESIDENT_LIMITS = {session_tree_budget.RESIDENT_LIMITS!r}\n"
+    f"RESIDENT_WINDOW_POLICY = {session_tree_budget.RESIDENT_WINDOW_POLICY!r}\n"
     + r'''
 def _check_operation(home, ident, fd, *, exporting=False):
     try:

@@ -54,7 +54,7 @@ from ..session_files import (
     session_directory,
     session_root,
 )
-from ..session_tree_budget.ledger import WINDOW_EVENT_ROW
+from ..session_tree_budget import WINDOW_EVENT_ROW
 from ..todo import TodoItem, parse_todo_items
 from ..transcript_recovery import (
     RepairResult,
@@ -675,6 +675,10 @@ class ConversationStore(
             raise StorageFormatError("wake occurrence requires an advanced storage epoch")
         if entry_type == WINDOW_EVENT_ROW:
             self._require_budget_window_epoch()
+            if "generation_id" in data and not feature_enabled(
+                self._storage_lease.observed_epoch, StorageFeature.SESSION_TREE_BUDGET_MUTATION,
+            ):
+                raise StorageFormatError("window budget v2 events require an advanced storage epoch")
         if entry_type == "notification_context_registered" and not feature_enabled(
             self._storage_lease.observed_epoch, StorageFeature.NOTIFICATION_CONTEXT
         ):

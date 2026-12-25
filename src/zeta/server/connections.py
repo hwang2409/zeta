@@ -410,8 +410,13 @@ class ConnectionRegistry(ReplayOutput):
             if feature in state.features:
                 shaped.update(overrides)
         for name, required in event.field_features.items():
-            if name in shaped and not required <= history_features(state.features):
-                shaped.pop(name)
+            if not required <= history_features(state.features):
+                if name in shaped:
+                    shaped.pop(name)
+                elif isinstance(shaped.get("data"), dict) and name in shaped["data"]:
+                    shaped["data"] = {
+                        key: value for key, value in shaped["data"].items() if key != name
+                    }
         return ConnectionRegistry._shape_event_fields(event, shaped, state.features)
 
     @staticmethod

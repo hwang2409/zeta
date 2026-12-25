@@ -38,7 +38,7 @@ class Cut(Exception):
 
 @pytest.fixture
 def mesh(tmp_path, request):
-    trust = make_trust(tmp_path / ".zeta", epoch=getattr(request, "param", 27))
+    trust = make_trust(tmp_path / ".zeta", epoch=getattr(request, "param", 29))
     scope = {"projects": ["*"], "machines": ["receiver"], "conditions": []}
     trust.bootstrap(grants=[dict(scope, capability=cap) for cap in ("attention.reply", "work.request")])
     registry = ProjectRegistry(trust.home / "projects")
@@ -282,7 +282,7 @@ async def test_approval_rechecks_narrowing_after_the_hook(mesh):
     assert "mesh authority narrowed" in result.result.content
 
 
-@pytest.mark.parametrize("mesh", [22], indirect=True)
+@pytest.mark.parametrize("mesh", [24], indirect=True)
 def test_epoch_22_preserves_mesh_without_verified_attention(mesh):
     env, trust, _, _ = mesh
     assert trust.policy.inspect().receiving == "ready"
@@ -300,6 +300,6 @@ def test_epoch_22_writer_refuses_the_cutover_home(mesh):
     candidate, inquiry = reply(env, trust, item, operation="cutover")
     assert AttentionReplies(env.home, env.sid("B")).record_message_reply(candidate, inquiry).status == "applied"
     before = env.record_bytes("B", item)
-    with pytest.raises(StorageFormatError), open_writer(env.home, capability=22):
-        pytest.fail("epoch-22 writer opened an epoch-23 home")
+    with pytest.raises(StorageFormatError), open_writer(env.home, capability=24):
+        pytest.fail("epoch-24 writer opened an epoch-25 home")
     assert env.record_bytes("B", item) == before

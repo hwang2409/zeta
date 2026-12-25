@@ -90,7 +90,7 @@ def observation_clock(monkeypatch):
 def pair(tmp_path, monkeypatch):
     from zeta.mesh_status import receiver as receiver_module
 
-    trust = make_trust(tmp_path / "test-home", epoch=27)
+    trust = make_trust(tmp_path / "test-home", epoch=29)
 
     class ReceiverClock:
         @staticmethod
@@ -105,9 +105,9 @@ def pair(tmp_path, monkeypatch):
     directory.mkdir(mode=0o700)
     fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
     try:
-        producer = MeshStatus(trust.home, 27, fd, device_id="receiver", certificate_id=certificate,
+        producer = MeshStatus(trust.home, 29, fd, device_id="receiver", certificate_id=certificate,
                               signer=MemorySigner(trust.subject), clock=trust.clock)
-        receiver = MeshStatusReceiver(trust.home, 27, clock=trust.clock)
+        receiver = MeshStatusReceiver(trust.home, 29, clock=trust.clock)
         yield trust, producer, receiver, directory
     finally:
         os.close(fd)
@@ -182,7 +182,7 @@ def test_status_requires_standing_grant_and_device_certificate(pair, policy_upda
     if certificate_updates:
         certificate = trust.install(status_certificate(trust, **certificate_updates))
         tbs["signer"]["certificate_id"] = certificate
-        producer = MeshStatus(trust.home, 27, producer.directory_fd, device_id="receiver", certificate_id=certificate,
+        producer = MeshStatus(trust.home, 29, producer.directory_fd, device_id="receiver", certificate_id=certificate,
                               signer=MemorySigner(trust.subject), clock=trust.clock)
     local_file = directory / store.LOCAL
     receiver_file = trust.home / "mesh" / store.RECEIVERS
@@ -313,7 +313,7 @@ def crash(event, body):
         os._exit(42)  # Durable replay state exists, but import never returns to its caller.
 
 subscribe(home, crash)
-MeshStatusReceiver(home, 27, clock=lambda: now).import_relay(
+MeshStatusReceiver(home, 29, clock=lambda: now).import_relay(
     authenticated_ingress(sender, "a" * 32, message_id(raw), now), raw)
 """
     crashed = subprocess.run([sys.executable, "-c", code, str(trust.home), w.ts(NOW), SENDER],
@@ -321,7 +321,7 @@ MeshStatusReceiver(home, 27, clock=lambda: now).import_relay(
     assert crashed.returncode == 42
     receiver_file = trust.home / "mesh" / store.RECEIVERS
     before = receiver_file.stat().st_ino, receiver_file.read_bytes()
-    restarted = MeshStatusReceiver(trust.home, 27, clock=trust.clock)
+    restarted = MeshStatusReceiver(trust.home, 29, clock=trust.clock)
     assert restarted.list_verified() == []
     seen = []
     close = subscribe(trust.home, lambda event, body: seen.append(event))
@@ -359,7 +359,7 @@ def test_import_serializes_with_authority_write(pair, monkeypatch):
             writer_contended.set()
         return real_flock(fd, operation)
 
-    receiver = MeshStatusReceiver(trust.home, 27, clock=import_clock)
+    receiver = MeshStatusReceiver(trust.home, 29, clock=import_clock)
     seen = []
     close = subscribe(trust.home, lambda event, body: seen.append((event, body)))
     monkeypatch.setattr(fcntl, "flock", observe_writer_flock)
@@ -444,20 +444,20 @@ def test_no_control_only_replaces_live_head_at_skew_boundary(pair):
 @pytest.mark.platform
 def test_epoch_and_persistent_fence(tmp_path):
     home = tmp_path / "test-home"
-    advance(home, expected_epoch=0, target_epoch=25)
+    advance(home, expected_epoch=0, target_epoch=27)
     assert not (home / "mesh" / store.FENCE).exists()
     with pytest.raises(AuthorityRefusal, match="feature_disabled"):
-        MeshStatusReceiver(home, 25).list_verified()
-    advance(home, expected_epoch=25, target_epoch=27)
+        MeshStatusReceiver(home, 27).list_verified()
+    advance(home, expected_epoch=27, target_epoch=29)
     fence = home / "mesh" / store.FENCE
     initial = fence.stat().st_ino
-    assert MeshStatusReceiver(home, 27).list_verified() == []
+    assert MeshStatusReceiver(home, 29).list_verified() == []
     assert fence.stat().st_ino == initial
     with pytest.raises(StorageFormatError):
-        verify(home, capability=25)
+        verify(home, capability=27)
     fence.chmod(0o644)
     with pytest.raises(AuthorityRefusal, match="invalid_status_fence"):
-        MeshStatusReceiver(home, 27).list_verified()
+        MeshStatusReceiver(home, 29).list_verified()
     assert fence.stat().st_ino == initial
 
 
@@ -579,7 +579,7 @@ async def test_loopback_relay_commits_before_ack_and_never_writes_inbox(tmp_path
     from zeta.project_registry import ProjectRegistry
 
     home = tmp_path / ".zeta"
-    trust = await asyncio.to_thread(make_trust, home, epoch=27)
+    trust = await asyncio.to_thread(make_trust, home, epoch=29)
     _, registry, _, project = await asyncio.to_thread(_projects, tmp_path)
     # Release the registry's writer lease for offline, public-only setup.
     await asyncio.to_thread(registry._storage_lease.close)
@@ -597,13 +597,13 @@ async def test_loopback_relay_commits_before_ack_and_never_writes_inbox(tmp_path
     h.wire.time = int((NOW - _NOW).total_seconds())
     await h.bridge.aclose()
     h.bridge = h.make_bridge(home, session=opened.metadata.session_id)
-    receiver = MeshStatusReceiver(home, 27, clock=trust.clock)
+    receiver = MeshStatusReceiver(home, 29, clock=trust.clock)
     monkeypatch.setattr(transport, "MeshStatusReceiver", lambda *_: receiver)
     try:
         await asyncio.to_thread(manager.set_relay_assignment_senders, opened.metadata, (h.address,))
         await _enroll(h, home)
         await asyncio.wait_for(h.join(), hang_guard(10))
-        producer = MeshStatus(home, 27, opened.store.directory_fd, device_id="receiver", certificate_id=certificate,
+        producer = MeshStatus(home, 29, opened.store.directory_fd, device_id="receiver", certificate_id=certificate,
                               signer=MemorySigner(trust.subject), clock=trust.clock)
         observed = facts() | {"project_id": project.project_id, "relay_address": h.address,
                               "session_id": opened.metadata.session_id}
@@ -807,7 +807,7 @@ def test_receiver_preserves_occurrence_continuity_without_projection(pair, confl
         assert deliver(receiver, first) == "verified"
     finally:
         close()
-    restarted = MeshStatusReceiver(trust.home, 27, clock=trust.clock)
+    restarted = MeshStatusReceiver(trust.home, 29, clock=trust.clock)
     assert restarted.list_verified() == []
     path = trust.home / "mesh" / store.RECEIVERS
     retained = path.read_bytes()
@@ -881,7 +881,7 @@ async def test_serve_status_publishes_with_device_config(tmp_path, monkeypatch):
     from zeta.project_registry import ProjectRegistry
     from zeta.server import ZetaServer
 
-    trust = make_trust(tmp_path / "device-home", epoch=33)
+    trust = make_trust(tmp_path / "device-home", epoch=35)
     op_key = ec.generate_private_key(ec.SECP256R1())
     descriptor = bootstrap_v2(trust, op_key, kind="secure_enclave")
     root = tmp_path / "workspace"

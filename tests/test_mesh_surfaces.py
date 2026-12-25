@@ -97,7 +97,7 @@ def test_active_delivery_cannot_be_forged_reused_or_inherited(tmp_path):
 
 @pytest.mark.asyncio
 async def test_negotiated_mesh_attest_without_active_session(tmp_path):
-    advance(tmp_path, expected_epoch=0, target_epoch=25)
+    advance(tmp_path, expected_epoch=0, target_epoch=27)
     server = ZetaServer(home=tmp_path, cwd=tmp_path, socket_path=short_socket_path(tmp_path))
     writer = None
     try:
@@ -185,8 +185,8 @@ async def test_negotiated_serve_signing_and_signed_cas(tmp_path):
 
 
 def test_cli_autonomy_artifact_activates_through_negotiated_serve(tmp_path, monkeypatch, capsys):
-    source = make_trust(tmp_path / "source", epoch=28)
-    receiver = make_trust(tmp_path / "receiver", epoch=28)
+    source = make_trust(tmp_path / "source", epoch=30)
+    receiver = make_trust(tmp_path / "receiver", epoch=30)
     receiver.recovery = source.recovery
     key = ec.generate_private_key(ec.SECP256R1())
     descriptor = bootstrap_v2(source, key, kind="secure_enclave")
@@ -253,7 +253,7 @@ def test_cli_autonomy_artifact_activates_through_negotiated_serve(tmp_path, monk
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("epoch", [20, 21, 22])
+@pytest.mark.parametrize("epoch", [20, 21, 24])
 async def test_mesh_wire_is_opt_in_and_epoch_gated(tmp_path, epoch):
     make_trust(tmp_path, epoch=epoch)
     commands_dir = tmp_path / "commands"
@@ -268,7 +268,7 @@ async def test_mesh_wire_is_opt_in_and_epoch_gated(tmp_path, epoch):
     try:
         await server.start()
         reader, writer = await asyncio.wait_for(asyncio.open_unix_connection(str(server.socket_path)), hang_guard(10))
-        hello = (await request(reader, writer, 1, "hello", {"protocol_version": "1.1", "features": [FEATURE] if epoch < 22 else []}))[-1]
+        hello = (await request(reader, writer, 1, "hello", {"protocol_version": "1.1", "features": [FEATURE] if epoch < 24 else []}))[-1]
         assert FEATURE not in hello["result"]["capabilities"]["features"]
         created = (await request(reader, writer, "new", "new_session", {"provider": "codex"}))[-1]["result"]
         session = {"session_id": created["session"]["session_id"]}
@@ -335,7 +335,7 @@ async def test_accepted_control_renders_actual_serve_and_tui(tmp_path, monkeypat
     from zeta.relay.authority import receive
 
     home = tmp_path / ".zeta"
-    trust = await asyncio.to_thread(make_trust, home, epoch=30)
+    trust = await asyncio.to_thread(make_trust, home, epoch=32)
     registry = await asyncio.to_thread(ProjectRegistry, home / "projects")
     workspace = tmp_path / "workspace"
     if action == "child.spawn":
@@ -441,7 +441,7 @@ async def test_mismatch_event_and_tui_render_only_aggregate(tmp_path, monkeypatc
     )
     from zeta.authority import AuthorityPolicy, store
 
-    trust = make_trust(tmp_path, epoch=29)
+    trust = make_trust(tmp_path, epoch=31)
     await asyncio.to_thread(bootstrap_signed, trust)
     server = ZetaServer(home=tmp_path, cwd=tmp_path, socket_path=short_socket_path(tmp_path))
     trust.policy = AuthorityPolicy(tmp_path, clock=trust.clock, sessions=server.manager)

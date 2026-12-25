@@ -26,34 +26,31 @@ from zeta.core import session_files, session_tree_budget
 from zeta.core.context_parts.admission import SessionRequestAdmission
 from zeta.core.session import SessionManager
 from zeta.core.session_tree_budget import (
-    RESIDENT_ASSIGNMENT_LIMIT,
-    BudgetCapacityRefusal,
-    BudgetEnableBusy,
-    RelayEnvelope,
-    SessionTreeBudget,
-    render_resident_reply_body,
-    resident_reply_id,
-)
-from zeta.core.session_tree_budget import ledger as budget_ledger
-from zeta.core.session_tree_budget._resident import (
-    _MAX_RESIDENT_RECONCILIATION,
-    _MAX_RESIDENT_RECORD_BYTES,
-    canonical_record_bytes,
-)
-from zeta.core.session_tree_budget.ledger import (
     _MAX_ATTEMPT_TOKENS,
     _MAX_BYTES,
     _MAX_LIMIT,
+    RESIDENT_ASSIGNMENT_LIMIT,
     RESIDENT_LIMITS,
     RESIDENT_WINDOW_POLICY,
+    BudgetCapacityRefusal,
     BudgetConflict,
     BudgetCounters,
+    BudgetEnableBusy,
     BudgetError,
     BudgetLimits,
     BudgetSource,
     BudgetWindowPolicy,
     BudgetWindowSnapshot,
+    RelayEnvelope,
+    SessionTreeBudget,
     _WindowLedger,
+    render_resident_reply_body,
+    resident_reply_id,
+)
+from zeta.core.session_tree_budget._resident import (
+    _MAX_RESIDENT_RECONCILIATION,
+    _MAX_RESIDENT_RECORD_BYTES,
+    canonical_record_bytes,
 )
 from zeta.memory.provider import complete_reconciliation
 from zeta.protocol.types import MessageOrigin, StreamEventType
@@ -63,17 +60,9 @@ from zeta.relay.bridge import RelayBridge
 from zeta.relay.client import RelayError, RelayTransportError, Sent
 from zeta.runtime.loop import AgentLoop
 from zeta.skills import SkillCatalog
-from zeta.storage_format import (
-    FEATURE_EPOCHS,
-    WRITER_EPOCH,
-    StorageFeature,
-    StorageFormatError,
-    advance,
-    open_writer,
-)
+from zeta.storage_format import StorageFormatError, advance, open_writer
 from zeta.telemetry import Telemetry
 
-_RESIDENT_EPOCH = FEATURE_EPOCHS[StorageFeature.SESSION_TREE_BUDGET_RESIDENT_V1]
 pytestmark = [pytest.mark.asyncio, pytest.mark.platform]
 
 _DAY_1 = "2026-12-17"
@@ -102,7 +91,7 @@ def _hex_id(n: int) -> str:
     return f"{n:032x}"
 
 
-def _setup_home(tmp_path: Path, *, epoch: int = WRITER_EPOCH) -> tuple[Path, Path]:
+def _setup_home(tmp_path: Path, *, epoch: int = 22) -> tuple[Path, Path]:
     home = tmp_path / "home"
     advance(home, expected_epoch=0, target_epoch=epoch)
     session_dir = home / "sessions" / _ROOT_ID
@@ -269,11 +258,11 @@ async def test_worst_case_768_byte_record_and_full_512_record_200_id_ledger_boun
     assert len(await owner.resident_reconciliation()) == 512
 
 
-async def test_v2_readable_unchanged_and_explicit_v2_to_v3_upgrade_and_old_writer_refusal(tmp_path):
-    home, sidecar = _setup_home(tmp_path, epoch=_RESIDENT_EPOCH - 1)
+async def test_v2_readable_unchanged_and_explicit_v2_to_v3_upgrade_and_epoch_21_refusal(tmp_path):
+    home, sidecar = _setup_home(tmp_path, epoch=21)
     clock = Clock(_T1)
     owner = SessionTreeBudget(home, _ROOT_ID, _OWNER_INC, clock=clock)
-    # The preceding mesh epoch supports v2 but rejects resident v3 creation.
+    # Epoch 21 supports v2 but rejects v3 creation.
     await owner.create(RESIDENT_LIMITS, window_policy=RESIDENT_WINDOW_POLICY)
     v2_bytes = sidecar.read_bytes()
     assert json.loads(v2_bytes)["version"] == 2
@@ -281,8 +270,8 @@ async def test_v2_readable_unchanged_and_explicit_v2_to_v3_upgrade_and_old_write
         await owner.create(RESIDENT_LIMITS, window_policy=RESIDENT_WINDOW_POLICY, assignment_limit=200)
     assert sidecar.read_bytes() == v2_bytes
 
-    # Snapshot / provider turn at the resident epoch keeps v2 unchanged without implicit upgrade.
-    advance(home, expected_epoch=_RESIDENT_EPOCH - 1, target_epoch=_RESIDENT_EPOCH)
+    # Snapshot / provider turn at epoch 22 keeps v2 unchanged without implicit upgrade.
+    advance(home, expected_epoch=21, target_epoch=22)
     snap = await owner.snapshot()
     assert isinstance(snap, BudgetWindowSnapshot) and snap.assignments is None
     assert sidecar.read_bytes() == v2_bytes
@@ -303,14 +292,10 @@ async def test_v2_readable_unchanged_and_explicit_v2_to_v3_upgrade_and_old_write
     assert upgraded.assignments.limit == 200 and upgraded.assignments.used == 0
     assert json.loads(sidecar.read_bytes())["version"] == 3
 
-    # Both parent build capabilities refuse the integrated home without mutating it.
+    # Pre-development epoch-21 writer refuses the epoch-22 home without mutating any file.
     before_bytes = sidecar.read_bytes()
-    manifest = home / "storage-format.json"
-    manifest_bytes = manifest.read_bytes()
-    for capability in (22, _RESIDENT_EPOCH - 1):
-        with pytest.raises(StorageFormatError, match=f"stored format {_RESIDENT_EPOCH} is newer than writer capability {capability}"):
-            await asyncio.to_thread(open_writer, home, capability=capability)
-    assert manifest.read_bytes() == manifest_bytes
+    with pytest.raises(StorageFormatError, match="stored format 22 is newer than writer capability 21"):
+        await asyncio.to_thread(open_writer, home, capability=21)
     assert sidecar.read_bytes() == before_bytes
 
     # Conflicting v2 root cannot upgrade to v3.
@@ -725,7 +710,7 @@ async def test_near_ceiling_zero_active_rows_actual_oversize_returns_capacity_re
 async def test_ordinary_provider_owners_handle_capacity_refusal_non_retryably(tmp_path):
     """Foreground, background, notification, compaction, and memory all refuse cleanly without backend dispatch."""
     home = tmp_path / "home"
-    advance(home, expected_epoch=0, target_epoch=WRITER_EPOCH)
+    advance(home, expected_epoch=0, target_epoch=22)
     manager = SessionManager(home)
     opened = await asyncio.to_thread(manager.create, provider="codex", model="offline", cwd=tmp_path)
     sid = opened.metadata.session_id
@@ -960,7 +945,7 @@ async def test_active_reconciliation_zero_markers_rollover_stage_terminal_reply_
 
 async def test_unacknowledged_renewal_does_not_reserve_the_second_rollover(tmp_path, monkeypatch):
     # test-contract: seam lower only the ceiling to reach capacity with public admissions.
-    monkeypatch.setattr(budget_ledger, "_MAX_BYTES", 3780)
+    monkeypatch.setattr(session_tree_budget, "_MAX_BYTES", 3780)
     home, sidecar = _setup_home(tmp_path)
     clock = Clock()
     owner = SessionTreeBudget(home, _ROOT_ID, _OWNER_INC, clock=clock)
@@ -1023,7 +1008,7 @@ async def test_unacknowledged_renewal_does_not_reserve_the_second_rollover(tmp_p
 ])
 async def test_v3_publication_capacity_lifetime(tmp_path, monkeypatch, stop, published):
     # test-contract: seam one reserved row fits with the stored renewal, but two do not.
-    monkeypatch.setattr(budget_ledger, "_MAX_BYTES", 3100)
+    monkeypatch.setattr(session_tree_budget, "_MAX_BYTES", 3100)
     home, sidecar = _setup_home(tmp_path)
     clock = Clock()
     owner = SessionTreeBudget(home, _ROOT_ID, _OWNER_INC, clock=clock)

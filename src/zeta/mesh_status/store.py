@@ -159,8 +159,8 @@ def initialize(home_fd: int, previous_epoch: int):
             if previous_epoch == STATUS_FACTS_EPOCH and w.decode(old).keys() == {
                 "version", "state", "rebuild_started_at", "authority_digest", "heads", "shells",
             }:
-                # Epoch 26 never observed source episodes. Do not carry its
-                # heads into epoch 27 as though they had an audit trail.
+                # Epoch 28 never observed source episodes. Do not carry its
+                # heads into epoch 29 as though they had an audit trail.
                 new = empty_receivers(current.digest, row["history_observed_since"])
                 write(mesh, RECEIVERS, new, MAX_RECEIVERS)
             else:

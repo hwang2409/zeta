@@ -25,12 +25,10 @@ from zeta.cli.main import main
 from zeta.core.session import SessionManager
 from zeta.core.session_tree_budget import (
     RESIDENT_ASSIGNMENT_LIMIT,
-    SessionTreeBudget,
-)
-from zeta.core.session_tree_budget._resident import RESIDENT_TOKEN_LIMIT
-from zeta.core.session_tree_budget.ledger import (
     RESIDENT_LIMITS,
+    RESIDENT_TOKEN_LIMIT,
     RESIDENT_WINDOW_POLICY,
+    SessionTreeBudget,
 )
 from zeta.project_registry import ProjectRegistry
 from zeta.relay.client import exchange_enrollment
@@ -57,13 +55,7 @@ from zeta.resident import (
 from zeta.resident import health as resident_health
 from zeta.runtime.loop import AgentLoop
 from zeta.skills import SkillCatalog
-from zeta.storage_format import (
-    FEATURE_EPOCHS,
-    WRITER_EPOCH,
-    StorageFeature,
-    advance,
-    open_writer,
-)
+from zeta.storage_format import WRITER_EPOCH, advance, open_writer
 from zeta.tui.app import TUIApp
 from zeta.tui.layout import viewed_session_status
 from zeta.tui.render import format_status
@@ -732,8 +724,8 @@ def _prepare_serve_home(root: Path, target_epoch: int) -> Path:
 async def test_serve_resident_health_negotiation_access_errors_and_slash_render(
     tmp_path: Path,
 ) -> None:
-    # 1. Resident-epoch home with a real resident health snapshot over a real Unix serve socket.
-    root = tmp_path / "resident-epoch"
+    # 1. Epoch-22 home with a real resident health snapshot over a real Unix serve socket.
+    root = tmp_path / "epoch22"
     home = await asyncio.to_thread(_prepare_serve_home, root, WRITER_EPOCH)
 
     sid = "5" * 32
@@ -854,13 +846,11 @@ async def test_serve_resident_health_negotiation_access_errors_and_slash_render(
         }
         await ctrl.close()
     finally:
-        await await_or_fail(contract.close(), what="close resident-epoch serve contract", timeout=hang_guard())
+        await await_or_fail(contract.close(), what="close epoch-22 serve contract", timeout=hang_guard())
 
-    # 2. Pre-resident mesh home must NOT negotiate resident_health_v1 and must reject resident_health with -32601.
+    # 2. Epoch-21 home must NOT negotiate resident_health_v1 and must reject resident_health with -32601.
     root21 = tmp_path / "epoch21"
-    await asyncio.to_thread(
-        _prepare_serve_home, root21, FEATURE_EPOCHS[StorageFeature.SESSION_TREE_BUDGET_RESIDENT_V1] - 1
-    )
+    await asyncio.to_thread(_prepare_serve_home, root21, 21)
     contract21 = await ServeContract.start(root21, "unix")
     try:
         c21 = await contract21.connect("controller")

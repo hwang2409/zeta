@@ -1,4 +1,4 @@
-"""The epoch-30 durable control owner; stores no relay or executable configuration."""
+"""The epoch-32 durable control owner; stores no relay or executable configuration."""
 
 from __future__ import annotations
 

@@ -181,17 +181,23 @@ async def test_main_epoch_16_advances_all_final_shapes_to_17(tmp_path):
     from zeta.core.session import SessionManager
     from zeta.core.session_operation import OPERATION_FILE, InitialSessionSettings
     from zeta.core.session_operation.transaction import PreparedInitialSession
-    from zeta.core.session_tree_budget import SessionTreeBudget
-    from zeta.core.session_tree_budget.ledger import BudgetLimits, BudgetWindowPolicy
+    from zeta.core.session_tree_budget import (
+        BudgetLimits,
+        BudgetWindowPolicy,
+        SessionTreeBudget,
+    )
     from zeta.core.store import ConversationStore
 
     predecessor, port = 16, 17
     # main's tool timing took port + 1; the telemetry port (port + 2) owns SESSION_INCARNATION only;
-    # Attention replies took port + 3; the serve train shares port + 4.
-    # The relay effect witness takes feature-only epoch 25.
-    # Signed status and its receiver store share feature-only epoch 27.
-    # The resident budget has its own development epoch 29; mesh device issuer takes 32, device config takes 33.
-    assert storage_format.writer_epoch() == 33
+    # attention message replies took port + 3; shared epoch 21 (port + 4) owns
+    # RELAY_ASSIGNMENT_SENDERS, MCP_MEMORY_EXCLUSION, and IDEMPOTENT_CHILD_RUN_SPAWN;
+    # epoch 22 (port + 5) owns SESSION_TREE_BUDGET_RESIDENT_V1; epoch 23 (port + 6) owns
+    # SESSION_TREE_BUDGET_MUTATION.
+    # The relay effect witness takes feature-only epoch 27.
+    # Signed status and its receiver store share feature-only epoch 29.
+    # Mesh device issuer takes 34, device config takes 35.
+    assert storage_format.writer_epoch() == 35
     feature = storage_format.StorageFeature
     shipped = {
         feature.SESSION_TREE_BUDGET,
@@ -216,17 +222,18 @@ async def test_main_epoch_16_advances_all_final_shapes_to_17(tmp_path):
         feature.RELAY_ASSIGNMENT_SENDERS: port + 4,
         feature.MCP_MEMORY_EXCLUSION: port + 4,
         feature.IDEMPOTENT_CHILD_RUN_SPAWN: port + 4,
-        feature.MESH_AUTHORITY: 22,
-        feature.VERIFIED_ATTENTION_REPLY: 23,
-        feature.RELAY_INBOX_EFFECT: 25,
-        feature.MESH_STATUS: 27,
-        feature.MESH_STATUS_RECEIVERS: 27,
-        feature.ROOT_AUTHORIZATION: 28,
-        feature.SESSION_TREE_BUDGET_RESIDENT_V1: 29,
-        feature.MESH_CONTROL_DISPATCH: 30,
-        feature.ORCHESTRATOR_LAUNCHER: 30,
-        feature.MESH_DEVICE_ISSUER: 32,
-        feature.MESH_DEVICE_CONFIG: 33,
+        feature.SESSION_TREE_BUDGET_RESIDENT_V1: port + 5,
+        feature.SESSION_TREE_BUDGET_MUTATION: port + 6,
+        feature.MESH_AUTHORITY: 24,
+        feature.VERIFIED_ATTENTION_REPLY: 25,
+        feature.RELAY_INBOX_EFFECT: 27,
+        feature.MESH_STATUS: 29,
+        feature.MESH_STATUS_RECEIVERS: 29,
+        feature.ROOT_AUTHORIZATION: 30,
+        feature.MESH_CONTROL_DISPATCH: 32,
+        feature.ORCHESTRATOR_LAUNCHER: 32,
+        feature.MESH_DEVICE_ISSUER: 34,
+        feature.MESH_DEVICE_CONFIG: 35,
     }
     limits, policy = BudgetLimits(5, 100, 5), BudgetWindowPolicy((70, 90))
     wire = {"session_tree_budget": asdict(limits), "session_tree_budget_window": policy.to_wire()}
@@ -461,13 +468,14 @@ def test_idempotent_child_run_spawn_fixed_at_shared_epoch_21() -> None:
         storage_format.StorageFeature.RELAY_ASSIGNMENT_SENDERS,
         storage_format.StorageFeature.MCP_MEMORY_EXCLUSION,
         feature,
+        storage_format.StorageFeature.SESSION_TREE_BUDGET_MUTATION,
+        storage_format.StorageFeature.SESSION_TREE_BUDGET_RESIDENT_V1,
         storage_format.StorageFeature.MESH_AUTHORITY,
         storage_format.StorageFeature.VERIFIED_ATTENTION_REPLY,
         storage_format.StorageFeature.RELAY_INBOX_EFFECT,
         storage_format.StorageFeature.MESH_STATUS,
         storage_format.StorageFeature.MESH_STATUS_RECEIVERS,
         storage_format.StorageFeature.ROOT_AUTHORIZATION,
-        storage_format.StorageFeature.SESSION_TREE_BUDGET_RESIDENT_V1,
         storage_format.StorageFeature.MESH_CONTROL_DISPATCH,
         storage_format.StorageFeature.ORCHESTRATOR_LAUNCHER,
         storage_format.StorageFeature.MESH_DEVICE_ISSUER,

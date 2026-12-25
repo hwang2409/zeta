@@ -24,16 +24,13 @@ from zeta.core.session_operation import InitialSessionSettings, OperationIdentit
 from zeta.core.session_operation import transaction as operation_module
 from zeta.core.session_operation.transaction import PreparedInitialSession
 from zeta.core.session_tree_budget import (
-    BudgetRefusal,
-    BudgetUsageError,
-    SessionTreeBudget,
-)
-from zeta.core.session_tree_budget import ledger as budget_ledger
-from zeta.core.session_tree_budget.ledger import (
     BudgetCounters,
     BudgetLimits,
+    BudgetRefusal,
     BudgetSource,
+    BudgetUsageError,
     BudgetWindowPolicy,
+    SessionTreeBudget,
 )
 
 PARAMS = {"session_tree_budget": {"request_limit": 20, "provider_turn_limit": 20, "token_limit": 100},
@@ -49,7 +46,7 @@ class SimulatedCrash(RuntimeError):
 
 @pytest.fixture
 def session_home(tmp_path):
-    trust = make_trust(tmp_path, epoch=29)
+    trust = make_trust(tmp_path, epoch=31)
     bootstrap_signed(trust)
     manager = SessionManager(tmp_path)
     trust.policy = AuthorityPolicy(tmp_path, sessions=manager, clock=trust.clock)
@@ -80,7 +77,7 @@ def bootstrap_signed(trust, *, device="receiver", project="example", child_spawn
 
 
 def provision_budget(home):
-    trust = make_trust(home, epoch=29)
+    trust = make_trust(home, epoch=31)
     bootstrap_signed(trust)
     manager = SessionManager(home)
     trust.policy = AuthorityPolicy(home, sessions=manager, clock=trust.clock)
@@ -421,14 +418,14 @@ def test_signed_retry_converts_only_exact_pristine_resident(session_home, monkey
     assert not sidecar.exists()
     before = trust.record.read_bytes()
     now = datetime.now(UTC)
-    daily = budget_ledger._WindowLedger.initial_resident(SESSION_ID, now)._payload()
+    daily = budget_module._WindowLedger.initial_resident(SESSION_ID, now)._payload()
     current = daily["current_window_id"]
     if initial == "spent":
         daily["windows"][current]["used"]["provider_turns"] = 1
     elif initial == "assigned":
         daily["windows"][current]["assignment_ids"] = ["a" * 32]
     elif initial == "v2":
-        daily = budget_ledger._WindowLedger.initial(
+        daily = budget_module._WindowLedger.initial(
             SESSION_ID, daily["config"]["limits"], BudgetWindowPolicy((80,)), now,
         )._payload()
     elif initial == "old-dual":
@@ -437,7 +434,7 @@ def test_signed_retry_converts_only_exact_pristine_resident(session_home, monkey
         daily["last_token_settlement"] = None
     elif initial == "malformed":
         daily["config"]["unknown"] = True
-    raw = budget_ledger._ledger_bytes(daily, canonical=True)
+    raw = budget_module._ledger_bytes(daily, canonical=True)
     sidecar.touch(mode=0o600)
     sidecar.write_bytes(raw)
     if initial != "pristine":
@@ -478,8 +475,8 @@ async def test_cross_day_settlement_retention_survives_atomic_publish_cut(sessio
     try:
         resident = await owner.open_resident(opened.store.execution_lease)
         assert resident.assignments.limit == budget_module.RESIDENT_ASSIGNMENT_LIMIT
-        assert resident.limits.tokens == budget_ledger.RESIDENT_LIMITS.token_limit
-        await owner.create(budget_ledger.RESIDENT_LIMITS, window_policy=budget_ledger.RESIDENT_WINDOW_POLICY,
+        assert resident.limits.tokens == budget_module.RESIDENT_LIMITS.token_limit
+        await owner.create(budget_module.RESIDENT_LIMITS, window_policy=budget_module.RESIDENT_WINDOW_POLICY,
                            assignment_limit=budget_module.RESIDENT_ASSIGNMENT_LIMIT)
     finally:
         await asyncio.to_thread(opened.store.close)
@@ -506,7 +503,7 @@ async def test_cross_day_settlement_retention_survives_atomic_publish_cut(sessio
     saved = json.loads(after)
     assert saved["last_token_settlement"] == {
         "attempt_id": marker["id"], "window_id": day, "observed_tokens": 3,
-        "daily_tokens_after": 3, "lifetime_tokens_after": 3, "settled_at": budget_ledger._stamp(clock.now),
+        "daily_tokens_after": 3, "lifetime_tokens_after": 3, "settled_at": budget_module._stamp(clock.now),
     }
     assert not saved["in_flight_attempts"]
     assert all(event["window_id"] != day for event in saved["outbox"])

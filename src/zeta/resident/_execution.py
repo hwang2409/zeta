@@ -17,12 +17,12 @@ from ..agent.pending_delivery import (
 from ..core.checkpoints import ConversationEntry
 from ..core.session import SessionError, SessionMetadata
 from ..core.session_tree_budget import (
+    BudgetError,
     RelayEnvelope,
     ReplyIntent,
     ResidentReconciliation,
     ResidentReplyReason,
 )
-from ..core.session_tree_budget.ledger import BudgetError
 from ..core.thread_call import run_must_complete_thread_call
 from ..project_errors import ProjectRegistryError
 from ..project_inbox import (
