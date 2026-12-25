@@ -3,10 +3,8 @@
 from __future__ import annotations
 
 import asyncio
-import os
 from concurrent.futures import Future
 from datetime import UTC, datetime
-from importlib.metadata import entry_points
 from threading import Event
 
 from ..attention_records import AttentionRecord, AttentionStore
@@ -16,34 +14,23 @@ from ..core.session_execution import session_owner
 from ..core.session_files import SessionError
 from ..core.session_tree_budget.ledger import BudgetError
 from ..core.thread_call import run_must_complete_thread_call
-from ..relay.address import valid_address
 from ..relay.bridge import RelayNotEnrolled
 from ..relay.client import RelayError, RelayProtocolError, RelayTransportError
+from .device_key import configured_device_signer
 from .producer import MeshStatus
 from .receiver import EVENT_CHANGED, MeshStatusReceiver, subscribe
 
 
 def _configured(home, epoch, fd):
-    # Only names and public identifiers are accepted. A trusted installed
-    # adapter signs externally; there is no key path or key-loading fallback.
-    name = os.getenv("ZETA_MESH_STATUS_SIGNER")
-    device = os.getenv("ZETA_MESH_STATUS_DEVICE")
-    certificate = os.getenv("ZETA_MESH_STATUS_CERTIFICATE")
-    recipient = os.getenv("ZETA_MESH_STATUS_RECIPIENT")
-    signer = None
-    if name and device and certificate:
-        try:
-            w.oid(name)
-            w.device(device)
-            w.digest(certificate)
-            matches = entry_points(group="zeta.mesh_status_signers", name=name)
-            if len(matches) == 1:
-                signer = next(iter(matches)).load()()
-        except Exception:  # noqa: BLE001 - an external adapter may fail during loading
-            signer = None
-    return MeshStatus(home, epoch, fd, device_id=device, certificate_id=certificate, signer=signer), (
-        recipient if recipient is not None and valid_address(recipient) else None
-    )
+    config, signer = configured_device_signer(home, epoch)
+    if config is None or signer is None:
+        return MeshStatus(home, epoch, fd, device_id=None, certificate_id=None, signer=None), None
+    return MeshStatus(
+        home, epoch, fd,
+        device_id=config["device_id"],
+        certificate_id=config["certificate_id"],
+        signer=signer,
+    ), config["status_recipient"]
 
 
 def _child_counts(directory, fd, session):

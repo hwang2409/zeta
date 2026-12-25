@@ -387,6 +387,63 @@ def _device_has_other_live_cert(
     return False
 
 
+def _find_resend(
+    policy: AuthorityPolicy,
+    *,
+    issuer: dict,
+    snapshot,
+    certs_by_id: dict[str, dict],
+    subject_key_id: str,
+    subject_public_key: str,
+    device_id: str,
+    project_id: str,
+    status_recipient: str | None,
+    now: datetime,
+) -> DeviceCertificateIssuance | None:
+    candidates = sorted(
+        issuer["issued"],
+        key=lambda item: (item["certificate"]["tbs"]["not_after"], item["issued_at"]),
+        reverse=True,
+    )
+    for item in candidates:
+        cert = item["certificate"]
+        tbs = cert["tbs"]
+        if not _matches_resend_shape(
+            tbs,
+            subject_key_id=subject_key_id,
+            subject_public_key=subject_public_key,
+            operator_key_id=snapshot.operator_key_id,
+            device_id=device_id,
+            project_id=project_id,
+            operator_bounds=snapshot.operator_bounds,
+            now=now,
+        ):
+            continue
+        cid = w.object_digest("certificate", tbs)
+        if ("certificate", cid) in snapshot.revocations:
+            raise w.AuthorityRefusal("key_revoked")
+        row = certs_by_id.get(cid)
+        if row is None:
+            # Write-ahead recovery: install the cached cert before resending.
+            policy.install_certificate(cert)
+            refreshed = policy.prepare_device_issuance()
+            w.require(not _subject_revoked(subject_key_id, refreshed.certificates, refreshed.revocations),
+                      "key_revoked")
+            row = next((r_row for r_row in refreshed.certificates if r_row["certificate_id"] == cid), None)
+            revocations = refreshed.revocations
+        else:
+            revocations = snapshot.revocations
+        if (
+            row is not None
+            and row["status"] == "active"
+            and not s.matched_revocations(row, revocations)
+        ):
+            if status_recipient is not None and issuer["status_recipient"] != status_recipient:
+                _update_status_recipient(policy.home, status_recipient, now=now)
+            return DeviceCertificateIssuance(certificate_id=cid, certificate=cert, resent=True)
+    return None
+
+
 def issue_device_certificate(
     policy: AuthorityPolicy,
     *,
@@ -415,47 +472,20 @@ def issue_device_certificate(
     certs_by_id = {row["certificate_id"]: row for row in snapshot.certificates}
 
     if not renew:
-        candidates = sorted(
-            issuer["issued"],
-            key=lambda item: (item["certificate"]["tbs"]["not_after"], item["issued_at"]),
-            reverse=True,
+        resent = _find_resend(
+            policy,
+            issuer=issuer,
+            snapshot=snapshot,
+            certs_by_id=certs_by_id,
+            subject_key_id=subject_key_id,
+            subject_public_key=subject_public_key,
+            device_id=device_id,
+            project_id=project_id,
+            status_recipient=status_recipient,
+            now=now,
         )
-        for item in candidates:
-            cert = item["certificate"]
-            tbs = cert["tbs"]
-            if not _matches_resend_shape(
-                tbs,
-                subject_key_id=subject_key_id,
-                subject_public_key=subject_public_key,
-                operator_key_id=snapshot.operator_key_id,
-                device_id=device_id,
-                project_id=project_id,
-                operator_bounds=snapshot.operator_bounds,
-                now=now,
-            ):
-                continue
-            cid = w.object_digest("certificate", tbs)
-            if ("certificate", cid) in snapshot.revocations:
-                raise w.AuthorityRefusal("key_revoked")
-            row = certs_by_id.get(cid)
-            if row is None:
-                # Write-ahead recovery: install the cached cert before resending.
-                policy.install_certificate(cert)
-                refreshed = policy.prepare_device_issuance()
-                w.require(not _subject_revoked(subject_key_id, refreshed.certificates, refreshed.revocations),
-                          "key_revoked")
-                row = next((r_row for r_row in refreshed.certificates if r_row["certificate_id"] == cid), None)
-                revocations = refreshed.revocations
-            else:
-                revocations = snapshot.revocations
-            if (
-                row is not None
-                and row["status"] == "active"
-                and not s.matched_revocations(row, revocations)
-            ):
-                if status_recipient is not None and issuer["status_recipient"] != status_recipient:
-                    _update_status_recipient(policy.home, status_recipient, now=now)
-                return DeviceCertificateIssuance(certificate_id=cid, certificate=cert, resent=True)
+        if resent is not None:
+            return resent
 
         w.require(
             not _device_has_other_live_cert(
@@ -537,13 +567,14 @@ def setup_root(
     rooted_policy = r.rooted_object("policy", w.decode(w.canonical({"tbs": policy_tbs, "root_proof": policy_proof})))
     w.require(len(w.canonical(rooted_policy)) <= MAX_POLICY_BYTES, "policy_too_large_for_relay")
 
+    possession_now = policy._now()
     possession_tbs = {
         "version": 2,
         "purpose": "initial_bootstrap",
         "operator_root_digest": operator_key_id,
         "recovery_root_key_id": recovery_key_id,
         "initial_policy_digest": w.object_digest("policy", policy_tbs),
-        "created_at": w.ts(now),
+        "created_at": w.ts(possession_now),
         "nonce": r.b64(secrets.token_bytes(32)),
     }
     possession_proof = adapter.sign(descriptor, r.expectation("bootstrap_possession", possession_tbs))

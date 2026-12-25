@@ -183,6 +183,8 @@ class FakeRelay:
             return _error(409, "join_limit")
         join = _Join(secrets.token_hex(16), machine, address, session, secrets.token_urlsafe(32), self.clock() + 90)
         join.authority = self.authority and AUTHORITY_CAPABILITY in data.get("capabilities", [])
+        # Like the relay, a new recipient key starts at the newest cursor: earlier messages are not its backlog.
+        join.issued = self._acked.setdefault(join.key, self._cursor)
         self._joins[join.bearer] = join
         return httpx.Response(201, json={
             **({"capabilities": [AUTHORITY_CAPABILITY] if join.authority else []} if self.authority else {}),
