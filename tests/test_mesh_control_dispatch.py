@@ -266,7 +266,7 @@ def test_remaining_control_actions_screen_every_free_form_field(action, path):
     "retained_body", "wrong_digest", "unknown_field", "noncanonical", "wrong_home",
     "interrupted_before_commit", "interrupted_after_commit", "expired_competing", "expired_retry_mismatch",
     "expired_wrong_identity", "expired_two_pending", "launcher_cas", "resident_handoff", "resident_stop", "resident_tmux", "resident_worktree",
-    "resident_dead_child", "resident_slow_start",
+    "resident_stop_mid_pass", "resident_dead_child", "resident_slow_start",
 ))
 def test_initial_work_terminal_custody_requires_the_unique_exact_payload(tmp_path, monkeypatch, case):
     from dataclasses import replace
@@ -327,7 +327,7 @@ def test_initial_work_terminal_custody_requires_the_unique_exact_payload(tmp_pat
             "launcher_id": "resident", "profile_id": "general", "model": None,
             "workspace": ({"kind": "worktree", "name": "launch", "base": "main", "branch": "launch"}
                           if case == "resident_worktree" else {"kind": "project_root"}),
-            "notify_on_complete": False, "initial_work": None if case == "resident_stop" else {"kind": "change_request", "title": title, "body": body},
+            "notify_on_complete": False, "initial_work": None if case.startswith("resident_stop") else {"kind": "change_request", "title": title, "body": body},
         }))
         address = f"receiver/{project.project_id}/mesh-node"
         row = {"from": address, "from_session_id": target.session_id, "to": address,
@@ -722,6 +722,37 @@ def _assert_resident_handoff(trust, manager, command, node, inbox, relay_row, si
         wrapper.write_text("#!/bin/sh\n" + script)
         wrapper.chmod(0o700)
         executable = wrapper
+    barrier = trust.home.parent / "pass-barrier"
+    if launch == "resident_stop_mid_pass":
+        # test-contract: seam hold one resident poll pass until the next stop request reaches the endpoint.
+        barrier.mkdir()
+        (barrier / "sitecustomize.py").write_text(f"""\
+import asyncio, threading
+from pathlib import Path
+from zeta.orchestrator_launcher import process_control
+from zeta.resident._execution import ResidentExecutionOwner
+
+barrier, connected = Path({str(barrier)!r}), threading.Event()
+run_pass, peer_pid = ResidentExecutionOwner._run_pass, process_control._peer_pid
+
+async def held_pass(self):
+    if (barrier / "hold").exists():
+        connected.clear()
+        (barrier / "entered").touch()
+        await asyncio.to_thread(connected.wait, 30)
+        (barrier / "hold").unlink()
+    return await run_pass(self)
+
+def peer(sock):
+    connected.set()
+    return peer_pid(sock)
+
+ResidentExecutionOwner._run_pass, process_control._peer_pid = held_pass, peer
+""")
+        wrapper = trust.home.parent / "zeta-launch-wrapper"
+        wrapper.write_text(f'#!/bin/sh\nexec env PYTHONPATH="{barrier}" "{executable}" "$@"\n')
+        wrapper.chmod(0o700)
+        executable = wrapper
     cfg = CONFIG.replace(b'device_id = "dev"', b'device_id = "receiver"')
     cfg = (cfg.replace(b'launchers.dev', b'launchers.resident').replace(b'planner', b'general')
           .replace(CONFIG_PROJECT.encode(), node.project_id.encode())
@@ -823,6 +854,13 @@ def _assert_resident_handoff(trust, manager, command, node, inbox, relay_row, si
             endpoint = stop_path(trust.home, reservation.operation_digest, proof.execution_epoch)
             assert request_stop(endpoint, proof, "sha256:" + "0" * 64) != "signalled"
             assert reservation.snapshot()["lifecycle"]["state"] == State.READY
+            if launch == "resident_stop_mid_pass":
+                (barrier / "hold").touch()
+                deadline = monotonic() + 10
+                while not (barrier / "entered").exists():
+                    if monotonic() > deadline:
+                        pytest.fail("resident did not start a poll pass")
+                    sleep(0.05)
             assert reservation.stop_resident(accepted.receipt_id).state in {State.STOPPING, State.STOPPED}
             deadline = monotonic() + 10
             while monotonic() < deadline:
