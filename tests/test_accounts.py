@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import base64
 import fcntl
 import hashlib
 import inspect
@@ -39,6 +38,9 @@ from tests.support.account_processes import (
     crash_logout,
     hold_account_credential_lock,
     hold_provider_login_lock,
+    holder_refreshed_token,
+    jwt_token,
+    refresh_for_turn_holder,
 )
 from tests.support.credentials import named_account_credentials
 from tests.support.fake_backend import FakeBackend, ScriptedTurn
@@ -278,10 +280,17 @@ def test_waiter_outlives_refresh_bound_and_reuses_refreshed_tokens(
     )
     holder.start()
     try:
-        assert refresh_started.wait(timeout=20), "holder did not enter token refresh"
+        wait_ready(
+            refresh_started,
+            what="holder did not enter token refresh",
+            timeout=hang_guard(20),
+            process=holder,
+        )
         waiter.start()
-        # Spawn startup gets the holder's budget; only the post-startup behavior is bounded short.
-        assert waiter_started.wait(timeout=20), "waiter did not start"
+        # Spawn startup gets a hang guard; only the post-startup behavior is bounded short.
+        wait_ready(
+            waiter_started, what="waiter did not start", timeout=hang_guard(20), process=waiter
+        )
         crossed = old_bound_crossed.wait(timeout=5)
         release.set()
         holder.join(timeout=10)
@@ -415,45 +424,6 @@ def _run_contended_codex_turn(
         )
 
     asyncio.run(run())
-
-
-def _holder_refreshed_token() -> str:
-    return _jwt_token(
-        {
-            "exp": 4_000_000_000,
-            "https://api.openai.com/auth": {"chatgpt_account_id": "holder"},
-        }
-    )
-
-
-def _refresh_for_turn_holder(
-    home: str,
-    started: multiprocessing.synchronize.Event,
-    release: multiprocessing.synchronize.Event,
-    done: multiprocessing.synchronize.Event,
-    result: multiprocessing.queues.Queue,
-) -> None:
-    # production refresh bound; the turn's virtual clock decides when this refresh ends
-    credential = named_account_credentials(home, "codex", "work")
-
-    async def refresh(*_args: object) -> OAuthTokens:
-        started.set()
-        if not await asyncio.to_thread(release.wait, 60):
-            raise TimeoutError("holder refresh was not released")
-        return OAuthTokens(_holder_refreshed_token(), "holder-refresh", 4_000_000_000)
-
-    credential.refresh = refresh  # type: ignore[method-assign]
-
-    async def access() -> str:
-        async with httpx.AsyncClient() as client:
-            return await credential.access_token(client)
-
-    try:
-        result.put(("ok", asyncio.run(access())))
-    except Exception as exc:  # noqa: BLE001 - return child failure to the parent
-        result.put(("error", type(exc).__name__, str(exc)))
-    finally:
-        done.set()
 
 
 def _run_virtual_clock_codex_turn(
@@ -600,7 +570,7 @@ def test_codex_turn_retries_real_account_lock_contention(tmp_path: Path) -> None
     account = AccountId("codex", "work")
     named_account_credentials(tmp_path, account.provider, account.name).save(
         OAuthTokens(
-            _jwt_token(
+            jwt_token(
                 {
                     "exp": 4_000_000_000,
                     "https://api.openai.com/auth": {
@@ -686,8 +656,8 @@ def test_turn_behind_production_refresh_holder_shows_lock_notice(
     holder_result = context.Queue()
     turn_result = context.Queue()
     holder = context.Process(
-        target=_refresh_for_turn_holder,
-        args=(str(tmp_path), started, release, done, holder_result),
+        target=refresh_for_turn_holder,
+        args=(str(tmp_path), started, release, done, holder_result, hang_guard(60)),
     )
     turn = context.Process(
         target=_run_virtual_clock_codex_turn,
@@ -703,10 +673,17 @@ def test_turn_behind_production_refresh_holder_shows_lock_notice(
     )
     holder.start()
     try:
-        assert started.wait(timeout=20), "holder did not enter token refresh"
+        wait_ready(
+            started,
+            what="holder did not enter token refresh",
+            timeout=hang_guard(20),
+            process=holder,
+        )
         before = (lock_path.stat(), lock_path.read_bytes())
         turn.start()
-        first = turn_result.get(timeout=60)
+        first = wait_ready(
+            turn_result, what="turn sent no first result", timeout=hang_guard(60), process=turn
+        )
         assert first[0] == "retry", "the turn waited out the holder with no lock notice"
         assert first[1]["kind"] == "account_lock_wait"
         turn_wait = oauth_module.ACCOUNT_LOCK_TURN_WAIT_SECONDS
@@ -731,15 +708,18 @@ def test_turn_behind_production_refresh_holder_shows_lock_notice(
             os.close(probe)
         checked.set()
         retries = [first]
-        while (message := turn_result.get(timeout=60))[0] == "retry":
+        while (
+            message := wait_ready(
+                turn_result, what="turn sent no result", timeout=hang_guard(60), process=turn
+            )
+        )[0] == "retry":
             retries.append(message)
         _, event_types, error_codes, card_at, bearers = message
-        turn.join(timeout=20)
-        assert turn.exitcode == 0
+        assert join_spawned(turn, what="lock-notice turn", timeout=hang_guard(20)) == 0
         if holder_finishes:
             assert error_codes == []
             assert event_types[-4:] == ["message_update", "message_end", "turn_end", "agent_end"]
-            assert bearers == [f"Bearer {_holder_refreshed_token()}"]
+            assert bearers == [f"Bearer {holder_refreshed_token()}"]
             assert card_at < MAX_ACCOUNT_LOCK_RETRY_SECONDS
         else:
             assert error_codes == ["account_lock_timeout"]
@@ -749,13 +729,12 @@ def test_turn_behind_production_refresh_holder_shows_lock_notice(
             assert len(retries) < MAX_ACCOUNT_LOCK_ATTEMPTS
             assert holder.is_alive() and not done.is_set()
             release.set()
-        holder.join(timeout=20)
-        assert holder.exitcode == 0
-        assert holder_result.get(timeout=1) == ("ok", _holder_refreshed_token())
+        assert join_spawned(holder, what="refresh holder", timeout=hang_guard(20)) == 0
+        assert holder_result.get(timeout=hang_guard(10)) == ("ok", holder_refreshed_token())
         stored = json.loads(
             named_account_credentials(tmp_path, "codex", "work").path.read_text()
         )
-        assert stored["access_token"] == _holder_refreshed_token()
+        assert stored["access_token"] == holder_refreshed_token()
     finally:
         release.set()
         checked.set()
@@ -1030,13 +1009,6 @@ async def test_blocking_account_lock_on_loop_thread_raises(tmp_path: Path) -> No
 
 def tokens() -> OAuthTokens:
     return OAuthTokens(_SENTINEL, "refresh-secret", 9_999_999_999.0)
-
-
-def _jwt_token(claims: dict[str, object]) -> str:
-    def segment(value: dict[str, object]) -> str:
-        return base64.urlsafe_b64encode(json.dumps(value).encode()).decode().rstrip("=")
-
-    return ".".join((segment({"alg": "none"}), segment(claims), "signature"))
 
 
 def test_no_writable_credential_store_outside_account_credentials() -> None:
@@ -3670,7 +3642,7 @@ def test_missing_credentials_are_derived_availability_not_migration_failure(
 
 
 def test_codex_email_from_access_token_profile_claim(tmp_path: Path) -> None:
-    access_token = _jwt_token(
+    access_token = jwt_token(
         {"https://api.openai.com/profile": {"email": "henry@example.com"}}
     )
     credential = named_account_credentials(tmp_path, "codex")
@@ -3701,7 +3673,7 @@ def test_list_shows_email_metadata_when_present_offline(tmp_path: Path) -> None:
             "access_token": "access",
             "refresh_token": "refresh",
             "expires_at": 9_999_999_999,
-            "id_token": _jwt_token({"email": "codex@example.com"}),
+            "id_token": jwt_token({"email": "codex@example.com"}),
         },
         error_type=RuntimeError,
     )

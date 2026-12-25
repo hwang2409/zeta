@@ -863,145 +863,105 @@ def _parse_error_status(
     return 2
 
 
-def _final_pr_line_match(finding: Item, item: Item, final_lines: list[Item]) -> bool:
-    if finding.value != item.value or finding.fingerprint != item.fingerprint:
-        return False
-    candidates = [
-        candidate for candidate in final_lines
-        if candidate.kind == "pr-line"
-        and candidate.value == finding.value
-        and candidate.fingerprint == finding.fingerprint
-    ]
-    locations = []
-    for candidate in candidates:
-        location = (candidate.path, candidate.owner)
-        if location not in locations:
-            locations.append(location)
-    return len(locations) == 1
+class _FinalMatcher:
+    """Finds where the final tree moved or restored a finding, from indexes built once."""
 
+    def __init__(
+        self,
+        final_items: dict[tuple[str, str, str, str, str], Item],
+        final_lines: list[Item],
+    ) -> None:
+        self._items = final_items
+        self._positions = {key: index for index, key in enumerate(final_items)}
+        # Final-line indexes this pass consumed; they also hide final items at the same position.
+        self._consumed: set[int] = set()
+        self._definitions: dict[tuple[str, str, str], list[Item]] = {}
+        self._assignments: dict[tuple[str, str], list[Item]] = {}
+        self._class_paths: dict[str, list[str]] = {}
+        self._elements: dict[tuple[str, str], list[Item]] = {}
+        element_paths: set[tuple[str, str]] = set()
+        for item in final_items.values():
+            self._definitions.setdefault((item.kind, item.name, item.fingerprint), []).append(item)
+            if item.kind == "class":
+                self._class_paths.setdefault(item.name, []).append(item.path)
+            if item.kind in {"assignment", "constant"} and not item.owner:
+                self._assignments.setdefault((item.name, item.fingerprint), []).append(item)
+            if item.kind == "collection element":
+                self._elements.setdefault((item.name, item.value), []).append(item)
+                element_paths.add((item.name, item.path))
+        self._collection_paths: dict[str, list[str]] = {}
+        for item in final_items.values():
+            if item.kind in {"assignment", "constant"} and (item.name, item.path) in element_paths:
+                self._collection_paths.setdefault(item.name, []).append(item.path)
+        # Index lists run from last to first, so the first free index is at the end.
+        self._line_keys: dict[tuple[str, str, str, str, str], list[int]] = {}
+        self._line_values: dict[tuple[str, str], list[int]] = {}
+        self._line_locations: dict[tuple[str, str], set[tuple[str, str]]] = {}
+        for index in range(len(final_lines) - 1, -1, -1):
+            line = final_lines[index]
+            self._line_keys.setdefault(item_key(line), []).append(index)
+            if line.kind == "pr-line":
+                self._line_values.setdefault((line.value, line.fingerprint), []).append(index)
+                self._line_locations.setdefault(
+                    (line.value, line.fingerprint), set()
+                ).add((line.path, line.owner))
+        self._lines = final_lines
 
-def _final_match(
-    finding: Item,
-    item: Item,
-    final_items: dict[tuple[str, str, str, str, str], Item],
-    final_lines: list[Item] = (),
-) -> bool:
-    if same_item(finding, item):
-        return True
-    if finding.kind != item.kind:
-        return False
-    if finding.kind == "pr-line":
-        return _final_pr_line_match(finding, item, final_lines)
-    if finding.path == item.path:
-        return False
-    if finding.kind in {"def", "async def"} and "." in finding.name:
-        return _unique_class_member_match(finding, item, final_items)
-    if finding.kind in {"def", "async def", "class"}:
-        return _unique_definition_match(finding, item, final_items)
-    if finding.kind in {"assignment", "constant"}:
-        return (_unique_class_member_match(finding, item, final_items)
-                if "." in finding.name else _unique_assignment_match(finding, item, final_items))
-    return finding.kind == "collection element" and _unique_collection_match(
-        finding, item, final_items
-    )
+    def match(self, finding: Item) -> Item | None:
+        if finding.kind == "pr-line":
+            return self._line_match(finding)
+        candidates = [
+            item for item in self._moved_candidates(finding)
+            if item.kind == finding.kind and item.path != finding.path
+        ]
+        if (same := self._items.get(item_key(finding))) is not None:
+            candidates.append(same)
+        free = [
+            (position, item) for item in candidates
+            if (position := self._positions[item_key(item)]) not in self._consumed
+        ]
+        return min(free, key=lambda entry: entry[0])[1] if free else None
 
+    def _moved_candidates(self, finding: Item) -> list[Item]:
+        if finding.kind in {"def", "async def", "assignment", "constant"} and "." in finding.name:
+            classes = self._class_paths.get(finding.name.rsplit(".", 1)[0], [])
+            return [
+                item
+                for item in self._definitions.get(
+                    (finding.kind, finding.name, finding.fingerprint), []
+                )
+                if len(classes) == 1 and item.path == classes[0]
+            ]
+        if finding.kind in {"def", "async def", "class"}:
+            items = self._definitions.get((finding.kind, finding.name, finding.fingerprint), [])
+            return items if len(items) == 1 else []
+        if finding.kind in {"assignment", "constant"}:
+            items = self._assignments.get((finding.name, finding.fingerprint), [])
+            return items if not finding.owner and len(items) == 1 else []
+        if finding.kind == "collection element":
+            paths = self._collection_paths.get(finding.name, [])
+            return [
+                item
+                for item in self._elements.get((finding.name, finding.value), [])
+                if len(paths) == 1 and item.path == paths[0]
+            ]
+        return []
 
-def _unique_definition_match(
-    finding: Item, item: Item, final_items: dict[tuple[str, str, str, str, str], Item]
-) -> bool:
-    if finding.name != item.name or finding.fingerprint != item.fingerprint:
-        return False
-    return (
-        sum(
-            other.kind == finding.kind
-            and other.name == finding.name
-            and other.fingerprint == finding.fingerprint
-            for other in final_items.values()
-        )
-        == 1
-    )
+    def _line_match(self, finding: Item) -> Item | None:
+        indexes = [self._first_free(self._line_keys.get(item_key(finding), []))]
+        value = (finding.value, finding.fingerprint)
+        if len(self._line_locations.get(value, ())) == 1:
+            indexes.append(self._first_free(self._line_values[value]))
+        free = [index for index in indexes if index is not None]
+        if not free:
+            return None
+        self._consumed.add(min(free))
+        return self._lines[min(free)]
 
-
-def _unique_class_member_match(
-    finding: Item, item: Item, final_items: dict[tuple[str, str, str, str, str], Item]
-) -> bool:
-    owner = finding.name.rsplit(".", 1)[0]
-    classes = [
-        candidate
-        for candidate in final_items.values()
-        if candidate.kind == "class" and candidate.name == owner
-    ]
-    if len(classes) != 1 or classes[0].path != item.path:
-        return False
-    return (
-        finding.name == item.name
-        and finding.fingerprint == item.fingerprint
-        and item.path == classes[0].path
-    )
-
-
-def _unique_assignment_match(
-    finding: Item, item: Item, final_items: dict[tuple[str, str, str, str, str], Item]
-) -> bool:
-    if finding.owner or item.owner or finding.name != item.name:
-        return False
-    if finding.fingerprint != item.fingerprint:
-        return False
-    return (
-        sum(
-            other.kind in {"assignment", "constant"}
-            and not other.owner
-            and other.name == finding.name
-            and other.fingerprint == finding.fingerprint
-            for other in final_items.values()
-        )
-        == 1
-    )
-
-
-def _unique_collection_match(
-    finding: Item, item: Item, final_items: dict[tuple[str, str, str, str, str], Item]
-) -> bool:
-    if finding.name != item.name or finding.value != item.value:
-        return False
-    collections = [
-        candidate
-        for candidate in final_items.values()
-        if candidate.kind in {"assignment", "constant"}
-        and candidate.name == finding.name
-        and any(
-            element.kind == "collection element"
-            and element.name == candidate.name
-            and element.path == candidate.path
-            for element in final_items.values()
-        )
-    ]
-    return (
-        len(collections) == 1
-        and item.path == collections[0].path
-        and any(
-            candidate.kind == "collection element"
-            and candidate.name == finding.name
-            and candidate.value == finding.value
-            and candidate.path == item.path
-            for candidate in final_items.values()
-        )
-    )
-
-
-def _find_final_match(
-    finding: Item,
-    final_items: dict[tuple[str, str, str, str], Item],
-    final_lines: list[Item],
-    consumed_lines: set[int],
-) -> Item | None:
-    candidates = final_lines if finding.kind == "pr-line" else list(final_items.values())
-    for index, item in enumerate(candidates):
-        if index not in consumed_lines and _final_match(finding, item, final_items, final_lines):
-            if finding.kind == "pr-line":
-                consumed_lines.add(index)
-            return item
-    return None
+    def _first_free(self, indexes: list[int]) -> int | None:
+        while indexes and indexes[-1] in self._consumed:
+            indexes.pop()
+        return indexes[-1] if indexes else None
 
 
 def _report_final_moves(
@@ -1010,9 +970,9 @@ def _report_final_moves(
     final_lines: list[Item],
 ) -> list[Item]:
     remaining: list[Item] = []
-    consumed_lines: set[int] = set()
+    matcher = _FinalMatcher(final_items, final_lines)
     for finding in findings:
-        match = _find_final_match(finding, final_items, final_lines, consumed_lines)
+        match = matcher.match(finding)
         if match is None:
             remaining.append(finding)
         else:
