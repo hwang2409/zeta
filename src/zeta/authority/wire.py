@@ -22,15 +22,16 @@ _CAPS = {"certificate": 32 << 10, "policy": 1 << 20, "recovery": 8 << 10, "envel
 PRINCIPALS = frozenset({"operator", "front_door", "trusted_agent", "device"})
 AUTHORITIES = frozenset({"operator", "operator_originated", "agent_delegated", "trusted_agent"})
 SOURCES = frozenset({"root_one_shot", "imessage", "web", "front_door_agent", "mesh_agent", "mesh_device"})
+DEVICE_JOIN = frozenset({"device.join.authorize", "device.rotate.authorize", "device.join.result.present"})
 ROOT_ONLY = frozenset({"deploy.production", "data.delete", "storage.advance", "credential.grant",
-                       "spend.raise", "feature.first_port", "repo.force_push"})
+                       "spend.raise", "feature.first_port", "repo.force_push"}) | DEVICE_JOIN
 ASSIGNMENTS = frozenset({"work.request", "session.create", "child.spawn"})
 PROJECT_WORK = frozenset({"work.request", "repo.merge", "feature.first_port", "deploy.production",
                           "data.delete", "spend.raise"})
 CAPABILITIES = PROJECT_WORK | {
     "repo.force_push", "session.create", "child.spawn", "attention.reply",
     "storage.advance", "credential.grant", "status.publish", "peer.request",
-}
+} | DEVICE_JOIN
 MERGE_FACTS = frozenset({"fresh_review", "required_ci_green", "protected_branch", "no_force", "merge_gate"})
 DEFAULTS = ("new_sessions", "cross_project_requests", "production_writes", "destructive_actions",
             "stored_format_advance", "force_push")
@@ -222,7 +223,7 @@ def target(row: object, capability: str) -> None:
     exact(row, "device_id project_id session_id attention_id")
     device(row["device_id"])
     p, s, a = (row[key] for key in ("project_id", "session_id", "attention_id"))
-    if capability in {"storage.advance", "credential.grant", "status.publish"}:
+    if capability in {"storage.advance", "credential.grant", "status.publish"} | DEVICE_JOIN:
         require(p is None and s is None and a is None)
         return
     project(p)
@@ -252,7 +253,7 @@ def _certificate(row: dict) -> None:
     require(row["not_after"] is not None)
     interval(row["not_before"], row["not_after"])
     caps = CAPABILITIES if kind != "device" else {"status.publish", "peer.request"}
-    sequence(row["capability_ceiling"], lambda value: enum(value, caps), 14, minimum=1)
+    sequence(row["capability_ceiling"], lambda value: enum(value, caps), 17, minimum=1)
     authorities, sources = row["authority_ceiling"], row["source_ceiling"]
     if kind == "front_door":
         sequence(authorities, lambda value: enum(value, {"operator_originated", "agent_delegated"}), 2, minimum=1)
@@ -286,7 +287,7 @@ def envelope_tbs(row: dict) -> None:
     capability = enum(row["capability"], CAPABILITIES)
     if capability in PROJECT_WORK or capability == "child.spawn":
         require(principal != "device")
-    elif capability in {"repo.force_push", "storage.advance", "credential.grant"}:
+    elif capability in {"repo.force_push", "storage.advance", "credential.grant"} | DEVICE_JOIN:
         require(principal == "operator")
     elif capability in {"session.create", "attention.reply"}:
         require(principal in {"operator", "front_door"})
@@ -317,7 +318,7 @@ def _grant(row: dict) -> None:
 
 def _tap(row: dict) -> None:
     exact(row, "capabilities projects machines conditions")
-    sequence(row["capabilities"], lambda value: enum(value, CAPABILITIES), 14, minimum=1)
+    sequence(row["capabilities"], lambda value: enum(value, CAPABILITIES), 17, minimum=1)
     _selectors(row["projects"], project)
     _selectors(row["machines"], device)
     _conditions(row["conditions"], row["capabilities"])

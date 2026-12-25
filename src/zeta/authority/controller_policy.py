@@ -9,7 +9,7 @@ import threading
 from pathlib import Path
 
 from .._unix_permissions import Absent, open_directory, open_file, private_dir, publish
-from ..storage_format import ROOT_AUTHORIZATION_EPOCH, offline_home
+from ..storage_format import StorageFeature, feature_enabled, offline_home
 from . import wire as w
 
 _FILENAME = "controller-policy.json"
@@ -107,7 +107,7 @@ class ControllerPolicy:
 def offline_command(home: Path, action: str, *, credential_name=None, public_key_file=None,
                     expected_generation=None) -> dict:
     with offline_home(home) as (epoch, fd):
-        w.require(epoch == ROOT_AUTHORIZATION_EPOCH, "feature_disabled")
+        w.require(feature_enabled(epoch, StorageFeature.ROOT_AUTHORIZATION), "feature_disabled")
         if action == "list":
             try:
                 with _mesh(fd) as mesh:

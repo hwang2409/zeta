@@ -298,7 +298,8 @@ class AuthorityPolicy:
         self._startup_proved = False  # protected by the authority lock
         from .root_effects import PRODUCTION_OWNERS, RootEffectCoordinator
 
-        self._root_effects = RootEffectCoordinator(self._transaction, self._now, _root_owners or PRODUCTION_OWNERS)
+        self._root_effects = RootEffectCoordinator(self._transaction, self._now, _root_owners or PRODUCTION_OWNERS,
+                                                   home=self.home)
         if sessions is not None:
             w.require(sessions.home.absolute() == self.home)
 
