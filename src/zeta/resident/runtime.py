@@ -36,6 +36,7 @@ from ..core.session_tree_budget import (
     RESIDENT_ASSIGNMENT_LIMIT,
     RESIDENT_TOKEN_LIMIT,
     BudgetError,
+    BudgetRecovery,
     BudgetUpdate,
     BudgetWindowSnapshot,
     ResidentBudgetMissingError,
@@ -615,7 +616,8 @@ class ResidentSession:
         self._bind_budget_callbacks()
 
     def _bind_budget_callbacks(self) -> None:
-        self._loop._bind_budget(self._budget, self._budget_snapshot)
+        # A resident root is a version-3 ledger: always active, never mutated by set (revision 0).
+        self._loop._bind_budget(self._budget, BudgetRecovery("active", True, self._budget_snapshot))
         self._loop._budget_home = None
         original_update = self._budget.on_update
 
