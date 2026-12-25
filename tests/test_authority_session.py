@@ -59,7 +59,7 @@ def session_home(tmp_path):
 def bootstrap_signed(trust, *, device="receiver", project="example", child_spawn=False, **policy_updates):
     from cryptography.hazmat.primitives.asymmetric import ec
 
-    from tests.test_mesh_authority_upgrade import bootstrap_v2, prove
+    from tests.test_mesh_root_bootstrap import bootstrap_v2, prove
 
     key = ec.generate_private_key(ec.SECP256R1())
     scope = {"projects": [project], "machines": [device], "conditions": []}

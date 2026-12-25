@@ -244,7 +244,7 @@ _PERMANENT_REFUSALS = frozenset({
     "invalid_schema", "invalid_signature", "outside_validity", "secret_detected", "policy_denied",
     "invalid_delivery", "invalid_identity", "untrusted_issuer", "certificate_revoked", "revoked",
     "no_applicable_certificate", "object_expired", "object_too_large", "wrong_object_kind",
-    "expired_delivery", "invalid_payload", "reserved_operation", "root_one_shot",
+    "expired_delivery", "invalid_payload", "reserved_operation",
 })
 
 

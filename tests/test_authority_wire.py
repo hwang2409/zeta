@@ -47,3 +47,32 @@ def test_remote_skew_includes_start_but_excludes_end_boundary():
     wire.valid_at((now - 2 * allowance, now - allowance + tick), now)
     with pytest.raises(wire.AuthorityRefusal, match="^outside_validity$"):
         wire.valid_at((now - 2 * allowance, now - allowance), now)
+
+
+@pytest.mark.parametrize("updates", [
+    {"principal": "operator", "capability": "repo.force_push",
+     "target": {"device_id": "receiver", "project_id": "example", "session_id": None, "attention_id": None}},
+    {"principal": "operator", "capability": "storage.advance",
+     "target": {"device_id": "receiver", "project_id": None, "session_id": None, "attention_id": None}},
+    {"principal": "operator", "capability": "credential.grant",
+     "target": {"device_id": "receiver", "project_id": None, "session_id": None, "attention_id": None}},
+    {"principal": "operator", "capability": "session.create",
+     "target": {"device_id": "receiver", "project_id": "example", "session_id": None, "attention_id": None}},
+    {"principal": "operator", "capability": "attention.reply",
+     "target": {"device_id": "receiver", "project_id": "example", "session_id": None, "attention_id": "0" * 32}},
+])
+def test_envelope_tbs_rejects_removed_operator_oneshot_paths(updates):
+    digest = wire.sha(b"payload")
+    row = {
+        "version": 1, "operation_id": "op-1",
+        "issued_at": "2026-01-01T00:00:00.000000Z", "expires_at": "2026-01-01T00:01:00.000000Z",
+        "issuer_key_id": digest, "certificate_id": digest,
+        "principal": "front_door", "authority": "agent_delegated",
+        "source": {"class": "front_door_agent", "event_id": "event"},
+        "capability": "work.request",
+        "target": {"device_id": "receiver", "project_id": "example", "session_id": None, "attention_id": None},
+        "policy_id": "local-policy", "policy_revision": 1, "payload_digest": digest,
+        **updates,
+    }
+    with pytest.raises(wire.AuthorityRefusal, match="^invalid_schema$"):
+        wire.envelope_tbs(row)

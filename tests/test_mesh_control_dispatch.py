@@ -284,12 +284,12 @@ def test_initial_work_terminal_custody_requires_the_unique_exact_payload(tmp_pat
     if case.startswith("resident_"):
         from datetime import UTC, datetime
 
-        from tests import test_authority_policy, test_mesh_authority_upgrade
+        from tests import test_authority_policy, test_mesh_root_bootstrap
 
         # test-contract: generate policy and certificate fixture dates at subprocess wall time.
         trust.clock.now = datetime.now(UTC)
         monkeypatch.setattr(test_authority_policy, "NOW", trust.clock.now)
-        monkeypatch.setattr(test_mesh_authority_upgrade, "NOW", trust.clock.now)
+        monkeypatch.setattr(test_mesh_root_bootstrap, "NOW", trust.clock.now)
         policy_updates["budgets"] = test_authority_policy.policy_tbs()["budgets"] | {"max_daily_assignments": 4}
     if case.startswith("resident_"):
         registry = ProjectRegistry(home / "projects")

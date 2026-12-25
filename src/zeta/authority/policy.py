@@ -962,9 +962,7 @@ class AuthorityPolicy:
                           or snapshot.utc_day.used.tokens >= min(snapshot.utc_day.limits.tokens, policy["budgets"]["max_daily_observed_tokens"])):
                         decision = "deny", "budget_exhausted"
                 if (cap == "attention.reply" and decision[0] == "permit"
-                        and (env["principal"], env["authority"]) not in {
-                            ("front_door", "operator_originated"), ("operator", "operator"),
-                        }):
+                        and (env["principal"], env["authority"]) != ("front_door", "operator_originated")):
                     decision = "deny", "policy_denied"
                 reservation = ({"kind": "admission", "id": s.operation_key(env)}
                                if decision[0] == "permit" and effect is None else None)

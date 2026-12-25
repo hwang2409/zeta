@@ -875,7 +875,7 @@ async def test_serve_status_publishes_with_device_config(tmp_path, monkeypatch):
     from cryptography.hazmat.primitives.asymmetric import ec
 
     from tests.support.fake_backend import FakeBackend
-    from tests.test_mesh_authority_upgrade import bootstrap_v2, prove
+    from tests.test_mesh_root_bootstrap import bootstrap_v2, prove
     from tests.test_server import _connect, _request, _socket_path, close_serve
     from zeta.mesh_status import device_key, runtime
     from zeta.project_registry import ProjectRegistry

@@ -14,7 +14,7 @@ from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
 from tests.test_authority_policy import NOW, b64, key_id, make_trust, public
 from tests.test_autonomy_source import SOURCE, write_source
-from tests.test_mesh_authority_upgrade import prove
+from tests.test_mesh_root_bootstrap import prove
 from tests.test_mesh_root_proof import _proof
 from zeta.authority import (
     AuthorityPolicy,

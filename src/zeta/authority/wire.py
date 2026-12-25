@@ -21,7 +21,7 @@ _CAPS = {"certificate": 32 << 10, "policy": 1 << 20, "envelope": 8 << 10}
 
 PRINCIPALS = frozenset({"operator", "front_door", "trusted_agent", "device"})
 AUTHORITIES = frozenset({"operator", "operator_originated", "agent_delegated", "trusted_agent"})
-SOURCES = frozenset({"root_one_shot", "imessage", "web", "front_door_agent", "mesh_agent", "mesh_device"})
+SOURCES = frozenset({"imessage", "web", "front_door_agent", "mesh_agent", "mesh_device"})
 ROOT_ONLY = frozenset({"deploy.production", "data.delete", "storage.advance", "credential.grant",
                        "spend.raise", "feature.first_port", "repo.force_push"})
 ASSIGNMENTS = frozenset({"work.request", "session.create", "child.spawn"})
@@ -286,12 +286,10 @@ def envelope_tbs(row: dict) -> None:
     capability = enum(row["capability"], CAPABILITIES)
     if capability in PROJECT_WORK or capability == "child.spawn":
         require(principal != "device")
-    elif capability in {"repo.force_push", "storage.advance", "credential.grant"}:
-        require(principal == "operator")
     elif capability in {"session.create", "attention.reply"}:
-        require(principal in {"operator", "front_door"})
+        require(principal == "front_door")
     else:
-        require(principal in {"trusted_agent", "device"})
+        require(capability in {"status.publish", "peer.request"} and principal in {"trusted_agent", "device"})
     target(row["target"], capability)
 
 
