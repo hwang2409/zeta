@@ -90,7 +90,7 @@ def observation_clock(monkeypatch):
 def pair(tmp_path, monkeypatch):
     from zeta.mesh_status import receiver as receiver_module
 
-    trust = make_trust(tmp_path / "test-home", epoch=29)
+    trust = make_trust(tmp_path / "test-home")
 
     class ReceiverClock:
         @staticmethod
@@ -137,7 +137,7 @@ def test_publish_retry_rotate_revoke_and_receiver_metadata(pair):
             key.encode() for key in w.decode(durable)["heads"][0])
         with pytest.raises(AuthorityRefusal, match="invalidated_status"):
             deliver(receiver, first)
-        policy = sign("policy", trust.successor(grants=[]), trust.operator)
+        policy = trust.root_signed("policy", trust.successor(grants=[]))
         trust.policy.activate_policy(policy, trust.policy.inspect().state_revision)
         assert receiver.list_verified() == []
         assert receiver.list_verified() == []
@@ -177,7 +177,7 @@ def test_status_requires_standing_grant_and_device_certificate(pair, policy_upda
     tbs = baseline["tbs"]
     if policy_updates:
         policy = trust.successor(**policy_updates)
-        trust.policy.activate_policy(sign("policy", policy, trust.operator), trust.policy.inspect().state_revision)
+        trust.policy.activate_policy(trust.root_signed("policy", policy), trust.policy.inspect().state_revision)
         tbs["observed"]["policy"].update(revision=policy["revision"], hash=w.object_digest("policy", policy))
     if certificate_updates:
         certificate = trust.install(status_certificate(trust, **certificate_updates))
@@ -338,7 +338,7 @@ MeshStatusReceiver(home, 29, clock=lambda: now).import_relay(
 def test_import_serializes_with_authority_write(pair, monkeypatch):
     trust, producer, _, _ = pair
     signed = producer.publish(DECLARED, 0, facts=facts())
-    policy = sign("policy", trust.successor(grants=[]), trust.operator)
+    policy = trust.root_signed("policy", trust.successor(grants=[]))
     revision = trust.policy.inspect().state_revision
     fence = (trust.home / "mesh" / store.FENCE).stat()
     importing, resume_import, writer_contended = Event(), Event(), Event()
@@ -444,20 +444,20 @@ def test_no_control_only_replaces_live_head_at_skew_boundary(pair):
 @pytest.mark.platform
 def test_epoch_and_persistent_fence(tmp_path):
     home = tmp_path / "test-home"
-    advance(home, expected_epoch=0, target_epoch=27)
+    advance(home, expected_epoch=0, target_epoch=23)
     assert not (home / "mesh" / store.FENCE).exists()
     with pytest.raises(AuthorityRefusal, match="feature_disabled"):
-        MeshStatusReceiver(home, 27).list_verified()
-    advance(home, expected_epoch=27, target_epoch=29)
+        MeshStatusReceiver(home, 23).list_verified()
+    advance(home, expected_epoch=23, target_epoch=24)
     fence = home / "mesh" / store.FENCE
     initial = fence.stat().st_ino
-    assert MeshStatusReceiver(home, 29).list_verified() == []
+    assert MeshStatusReceiver(home, 24).list_verified() == []
     assert fence.stat().st_ino == initial
     with pytest.raises(StorageFormatError):
-        verify(home, capability=27)
+        verify(home, capability=23)
     fence.chmod(0o644)
     with pytest.raises(AuthorityRefusal, match="invalid_status_fence"):
-        MeshStatusReceiver(home, 29).list_verified()
+        MeshStatusReceiver(home, 24).list_verified()
     assert fence.stat().st_ino == initial
 
 
@@ -540,7 +540,7 @@ async def test_real_serve_socket_negotiates_status_and_removes_invalidated_view(
         assert owner is not None
         # test-contract: seam exercise the session StatusOwner reconcile before the policy commit.
         await await_or_fail(owner._reconcile(), what="status owner reconcile")
-        policy = sign("policy", trust.successor(grants=[], issued_at=w.ts(trust.clock.now)), trust.operator)
+        policy = trust.root_signed("policy", trust.successor(grants=[], issued_at=w.ts(trust.clock.now)))
         await asyncio.to_thread(lambda: trust.policy.activate_policy(policy, trust.policy.inspect().state_revision))
         event = await _event(reader, "mesh_status_invalidated")
         assert event["data"]["reason"] == "authority_changed"
@@ -579,7 +579,7 @@ async def test_loopback_relay_commits_before_ack_and_never_writes_inbox(tmp_path
     from zeta.project_registry import ProjectRegistry
 
     home = tmp_path / ".zeta"
-    trust = await asyncio.to_thread(make_trust, home, epoch=29)
+    trust = await asyncio.to_thread(make_trust, home)
     _, registry, _, project = await asyncio.to_thread(_projects, tmp_path)
     # Release the registry's writer lease for offline, public-only setup.
     await asyncio.to_thread(registry._storage_lease.close)
@@ -669,7 +669,7 @@ home, now = sys.argv[1:]
 authority = AuthorityPolicy(Path(home), clock=lambda: wire.timestamp(now))
 authority.activate_policy(sys.stdin.buffer.read(), authority.inspect().state_revision)
 '''
-        policy = sign("policy", trust.successor(grants=[]), trust.operator)
+        policy = trust.root_signed("policy", trust.successor(grants=[]))
         subprocess.run([sys.executable, "-c", code, str(trust.home), w.ts(NOW)], input=w.canonical(policy),
                        timeout=hang_guard(10), check=True)
         assert receiver.get_verified("receiver") is None
@@ -757,12 +757,12 @@ def test_same_identity_certificate_rotation_reuses_shell_and_revocation_frees_it
     assert shell["first_verified_at"] == w.ts(NOW)
     assert shell["last_verified_at"] == w.ts(trust.clock.now)
     old_revocation = {"kind": "certificate", "id": old, "effective_at": w.ts(trust.clock.now)}
-    successor = sign("policy", trust.successor(grants=[GRANT], revocations=[old_revocation], issued_at=w.ts(trust.clock.now)), trust.operator)
+    successor = trust.root_signed("policy", trust.successor(grants=[GRANT], revocations=[old_revocation], issued_at=w.ts(trust.clock.now)))
     trust.policy.activate_policy(successor, trust.policy.inspect().state_revision)
     assert len(w.decode(path.read_bytes())["shells"]) == 1
     current_revocation = old_revocation | {"id": producer.certificate_id}
     revocations = sorted([old_revocation, current_revocation], key=lambda row: row["id"])
-    successor = sign("policy", trust.successor(grants=[GRANT], revocations=revocations, issued_at=w.ts(trust.clock.now)), trust.operator)
+    successor = trust.root_signed("policy", trust.successor(grants=[GRANT], revocations=revocations, issued_at=w.ts(trust.clock.now)))
     trust.policy.activate_policy(successor, trust.policy.inspect().state_revision)
     state = w.decode(path.read_bytes())
     assert state["heads"] == state["shells"] == []
@@ -836,11 +836,11 @@ def test_publication_uses_pending_tap_receipts_only(pair):
     trust, producer, _, _ = pair
     certificate = trust.install(trust.certificate(target_ceiling={"device_ids": ["receiver"], "project_ids": [PROJECT]}))
     tap = {"capabilities": ["repo.merge"], "projects": [PROJECT], "machines": ["receiver"], "conditions": sorted(w.MERGE_FACTS)}
-    policy = sign("policy", trust.successor(grants=[GRANT], require_tap=[tap]), trust.operator)
+    policy = trust.root_signed("policy", trust.successor(grants=[GRANT], require_tap=[tap]))
     trust.policy.activate_policy(policy, trust.policy.inspect().state_revision)
     payload = b'{"force":false}'
     target = AuthorityTarget("receiver", PROJECT, facts()["session_id"])
-    envelope = trust.envelope("repo.merge", payload, one_shot=False, certificate_id=certificate,
+    envelope = trust.envelope("repo.merge", payload, certificate_id=certificate,
                               operation="pending-tap", policy_revision=2, target=asdict(target))
     decision = trust.policy.admit(envelope, payload, target, AdmissionFacts(merge_facts=w.MERGE_FACTS))
     assert decision.result == "tap_required"
@@ -860,7 +860,7 @@ def _serve_status_certificate(trust, root):
     finally:
         registry._storage_lease.close()
     grant = GRANT | {"projects": [project.project_id]}
-    successor = sign("policy", trust.successor(grants=[grant]), trust.operator)
+    successor = trust.root_signed("policy", trust.successor(grants=[grant]))
     trust.policy.activate_policy(successor, trust.policy.inspect().state_revision)
     return trust.install(status_certificate(trust, target_ceiling={"device_ids": ["receiver"],
                                                                   "project_ids": [project.project_id]}))
@@ -881,7 +881,7 @@ async def test_serve_status_publishes_with_device_config(tmp_path, monkeypatch):
     from zeta.project_registry import ProjectRegistry
     from zeta.server import ZetaServer
 
-    trust = make_trust(tmp_path / "device-home", epoch=35)
+    trust = make_trust(tmp_path / "device-home")
     op_key = ec.generate_private_key(ec.SECP256R1())
     descriptor = bootstrap_v2(trust, op_key, kind="secure_enclave")
     root = tmp_path / "workspace"

@@ -20,8 +20,6 @@ from tests.test_authority_policy import (
     TARGET,
     key_id,
     make_trust,
-    recovery_bundle,
-    sign,
 )
 from tests.test_autonomy_source import (
     MemoryRootAdapter,
@@ -97,7 +95,7 @@ def test_active_delivery_cannot_be_forged_reused_or_inherited(tmp_path):
 
 @pytest.mark.asyncio
 async def test_negotiated_mesh_attest_without_active_session(tmp_path):
-    advance(tmp_path, expected_epoch=0, target_epoch=27)
+    advance(tmp_path, expected_epoch=0, target_epoch=24)
     server = ZetaServer(home=tmp_path, cwd=tmp_path, socket_path=short_socket_path(tmp_path))
     writer = None
     try:
@@ -169,24 +167,20 @@ async def test_negotiated_serve_signing_and_signed_cas(tmp_path):
         slash = (await call("slash_run", {"text": "/mesh status", "session_id": session_id}))["result"]
         assert "receiving=ready signing=unhealthy" in slash["text"]
         control = (await call("slash_run", {"text": "/mesh control", "session_id": session_id}))["result"]
-        assert control["text"] == "mesh control: not enabled"
+        assert control["text"] == "mesh control: none"
         commands = (await call("slash_list", {"session_id": session_id}))["result"]["commands"]
         assert "mesh" in {command["name"] for command in commands}
-        policy = sign("policy", trust.successor(), trust.operator)
+        policy = trust.root_signed("policy", trust.successor())
         assert (await call("mesh_activate_policy", {"policy": policy, "expected_state_revision": 1}))["error"]["data"]["reason"] == "state_revision_conflict"
         updated = (await call("mesh_activate_policy", {"policy": policy, "expected_state_revision": status["state_revision"]}))["result"]
         assert updated["policy_revision"] == 2
-        receipt = (await call("mesh_recover", {"recovery": recovery_bundle(trust), "expected_state_revision": updated["state_revision"]}))["result"]
-        assert receipt["effect"]["kind"] == "recovery"
-        restored = (await call("mesh_inspect"))["result"]
-        assert (restored["receiving"], restored["signing"]) == ("policy_required", "policy_required")
     finally:
         await close_serve(server, writer)
 
 
 def test_cli_autonomy_artifact_activates_through_negotiated_serve(tmp_path, monkeypatch, capsys):
-    source = make_trust(tmp_path / "source", epoch=30)
-    receiver = make_trust(tmp_path / "receiver", epoch=30)
+    source = make_trust(tmp_path / "source")
+    receiver = make_trust(tmp_path / "receiver")
     receiver.recovery = source.recovery
     key = ec.generate_private_key(ec.SECP256R1())
     descriptor = bootstrap_v2(source, key, kind="secure_enclave")
@@ -245,8 +239,7 @@ def test_cli_autonomy_artifact_activates_through_negotiated_serve(tmp_path, monk
     assert receiver.policy.prepare_policy_activation() == source.policy.prepare_policy_activation()
     assert source.policy.inspect().policy_revision == 2
     for home, cert_id in zip((source, receiver), cert_ids, strict=True):
-        envelope = home.envelope("work.request", b"work", one_shot=False,
-                                 certificate_id=cert_id, policy_revision=2)
+        envelope = home.envelope("work.request", b"work", certificate_id=cert_id, policy_revision=2)
         admission = home.policy.admit(envelope, b"work", TARGET, AdmissionFacts())
         assert (admission.result, admission.reason, admission.policy_revision) == (
             "tap_required", "policy_requires_tap", 2)
@@ -315,7 +308,7 @@ async def test_cli_tui_and_child_status_render_public_projection(tmp_path, monke
         assert "mesh: receiving=ready signing=not_applicable" in output.getvalue()
         assert "parent mesh: signing=not_configured" in output.getvalue()
         app._handle_slash_output(await app._slash_commands.dispatch_async(app, "/mesh control"))
-        assert "parent mesh control: not enabled" in output.getvalue()
+        assert "parent mesh control: none" in output.getvalue()
 
 
 @pytest.mark.asyncio
@@ -335,7 +328,7 @@ async def test_accepted_control_renders_actual_serve_and_tui(tmp_path, monkeypat
     from zeta.relay.authority import receive
 
     home = tmp_path / ".zeta"
-    trust = await asyncio.to_thread(make_trust, home, epoch=32)
+    trust = await asyncio.to_thread(make_trust, home)
     registry = await asyncio.to_thread(ProjectRegistry, home / "projects")
     workspace = tmp_path / "workspace"
     if action == "child.spawn":
@@ -366,7 +359,7 @@ async def test_accepted_control_renders_actual_serve_and_tui(tmp_path, monkeypat
     trust.policy = AuthorityPolicy(home, sessions=server.manager, clock=trust.clock)
     target = AuthorityTarget("runner", project.project_id)
     envelope = trust.envelope("session.create", PAYLOAD, operation="surface-target", target=asdict(target),
-                              one_shot=False, certificate_id=trust.session_certificate)
+                              certificate_id=trust.session_certificate)
     facts = AdmissionFacts(session=SessionPreparation(lambda _: replace(prepare(workspace), project_id=project.project_id)))
     writer = None
     try:
@@ -391,7 +384,7 @@ async def test_accepted_control_renders_actual_serve_and_tui(tmp_path, monkeypat
         carrier = trust.envelope("child.spawn" if action == "child.spawn" else "work.request",
                                  payload, operation="relay:" + mid,
                                  target=asdict(replace(target, session_id=session_id)),
-                                 one_shot=False, certificate_id=trust.session_certificate)
+                                 certificate_id=trust.session_certificate)
         inbox = ProjectInbox(server.manager.project_registry, sessions_root=home / "sessions")
         row = {**fields, "id": mid, "created_at": wire.ts(NOW), "expires_at": wire.ts(NOW + timedelta(days=1))}
         assert not await asyncio.to_thread(receive, inbox, row, wire.canonical(carrier).decode(), address=address,
@@ -441,7 +434,7 @@ async def test_mismatch_event_and_tui_render_only_aggregate(tmp_path, monkeypatc
     )
     from zeta.authority import AuthorityPolicy, store
 
-    trust = make_trust(tmp_path, epoch=31)
+    trust = make_trust(tmp_path)
     await asyncio.to_thread(bootstrap_signed, trust)
     server = ZetaServer(home=tmp_path, cwd=tmp_path, socket_path=short_socket_path(tmp_path))
     trust.policy = AuthorityPolicy(tmp_path, clock=trust.clock, sessions=server.manager)

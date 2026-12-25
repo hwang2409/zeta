@@ -756,7 +756,7 @@ async def test_signed_relay_recovers_exact_effect(tmp_path, monkeypatch, caplog,
     from zeta.resident._execution import _scan_new_trusted_assignments_sync
 
     home = tmp_path / ".zeta"
-    trust = await asyncio.to_thread(make_trust, home, epoch=31)
+    trust = await asyncio.to_thread(make_trust, home)
     _, registry, _, project = await asyncio.to_thread(_projects, tmp_path)
     registry._storage_lease.close()
     await asyncio.to_thread(bootstrap_signed, trust, device="runner", project=project.project_id)
@@ -768,7 +768,7 @@ async def test_signed_relay_recovers_exact_effect(tmp_path, monkeypatch, caplog,
     monkeypatch.setattr(AuthorityPolicy, "_now", lambda _: NOW)
     target = AuthorityTarget("runner", h.project)
     creation = trust.envelope("session.create", PAYLOAD, operation="relay-target", target=asdict(target),
-                              one_shot=False, certificate_id=trust.session_certificate)
+                              certificate_id=trust.session_certificate)
     facts = AdmissionFacts(session=SessionPreparation(lambda _: replace(prepare(home), project_id=h.project)))
     try:
         admitted = await asyncio.to_thread(trust.policy.admit, creation, PAYLOAD, target, facts)
@@ -790,12 +790,12 @@ async def test_signed_relay_recovers_exact_effect(tmp_path, monkeypatch, caplog,
         target = replace(target, session_id=session)
         source = {"authority": "operator_originated", "source": {"class": "imessage", "event_id": "event"}}
         envelope = trust.envelope("work.request", payload, operation="relay:" + mid, target=asdict(target),
-                                  one_shot=False, certificate_id=trust.session_certificate,
+                                  certificate_id=trust.session_certificate,
                                   **(source if cut == "operator_originated" else {}))
         if cut == "expired_signature":
             envelope = trust.envelope(
                 "work.request", payload, operation="relay:" + mid, target=asdict(target),
-                one_shot=False, certificate_id=trust.session_certificate,
+                certificate_id=trust.session_certificate,
                 issued_at=wire.ts(NOW - timedelta(minutes=4)), expires_at=wire.ts(NOW - timedelta(minutes=3)),
             )
         elif cut == "bad_signature":
@@ -926,7 +926,7 @@ async def test_control_ack_has_exact_durable_custody(tmp_path, monkeypatch, oper
     from zeta.relay.authority import receive
 
     home = tmp_path / ".zeta"
-    trust = await asyncio.to_thread(make_trust, home, epoch=32)
+    trust = await asyncio.to_thread(make_trust, home)
     _, registry, _, project = await asyncio.to_thread(_projects, tmp_path)
     registry._storage_lease.close()
     await asyncio.to_thread(bootstrap_signed, trust, device="runner", project=project.project_id)
@@ -939,7 +939,7 @@ async def test_control_ack_has_exact_durable_custody(tmp_path, monkeypatch, oper
     monkeypatch.setattr(AuthorityPolicy, "_now", lambda _: current)
     target = AuthorityTarget("runner", h.project)
     creation = trust.envelope("session.create", PAYLOAD, operation="control-target", target=asdict(target),
-                              one_shot=False, certificate_id=trust.session_certificate)
+                              certificate_id=trust.session_certificate)
     facts = AdmissionFacts(session=SessionPreparation(lambda _: replace(prepare(home), project_id=h.project)))
     try:
         admitted = await asyncio.to_thread(trust.policy.admit, creation, PAYLOAD, target, facts)
@@ -963,7 +963,7 @@ async def test_control_ack_has_exact_durable_custody(tmp_path, monkeypatch, oper
         source = {"authority": "operator_originated", "source": {"class": "imessage", "event_id": "event"}}
         envelope = trust.envelope(
             "work.request", payload, operation="relay:" + mid, target=asdict(replace(target, session_id=session)),
-            one_shot=False, certificate_id=trust.session_certificate, **(source if operator_originated else {}),
+            certificate_id=trust.session_certificate, **(source if operator_originated else {}),
         )
         observed = []
 
@@ -999,8 +999,7 @@ async def test_control_ack_has_exact_durable_custody(tmp_path, monkeypatch, oper
             stop_payload.update(relay_message_id=launcher_id, title="zeta orchestrator request v1", body=stop)
             stop_envelope = trust.envelope(
                 "work.request", wire.canonical(stop_payload), operation="relay:" + launcher_id,
-                target=asdict(replace(target, session_id=session)), one_shot=False,
-                certificate_id=trust.session_certificate,
+                target=asdict(replace(target, session_id=session)), certificate_id=trust.session_certificate,
             )
             stop_row = {k: v for k, v in stop_payload.items() if k not in {"version", "relay_message_id"}}
             stop_row.update(id=launcher_id, created_at=wire.ts(NOW), expires_at=wire.ts(NOW.replace(day=NOW.day + 1)))
@@ -1045,8 +1044,7 @@ async def test_control_ack_has_exact_durable_custody(tmp_path, monkeypatch, oper
                 second_payload = wire.canonical(dict(wire.decode(payload), relay_message_id=second_id))
                 second_envelope = trust.envelope(
                     "work.request", second_payload, operation="relay:" + second_id,
-                    target=asdict(replace(target, session_id=session)), one_shot=False,
-                    certificate_id=trust.session_certificate,
+                    target=asdict(replace(target, session_id=session)), certificate_id=trust.session_certificate,
                 )
                 authority_before = trust.record.read_bytes()
                 await asyncio.to_thread(receive, h.bridge._inbox, second, wire.canonical(second_envelope).decode(),
@@ -1116,7 +1114,7 @@ async def test_refused_control_rows_are_acked_and_do_not_block_signed_work(tmp_p
     from zeta.orchestrator_launcher.custody import FILE
 
     home = tmp_path / ".zeta"
-    trust = await asyncio.to_thread(make_trust, home, epoch=32)
+    trust = await asyncio.to_thread(make_trust, home)
     _, registry, _, project = await asyncio.to_thread(_projects, tmp_path)
     registry._storage_lease.close()
     await asyncio.to_thread(bootstrap_signed, trust, device="runner", project=project.project_id)
@@ -1128,7 +1126,7 @@ async def test_refused_control_rows_are_acked_and_do_not_block_signed_work(tmp_p
     monkeypatch.setattr(AuthorityPolicy, "_now", lambda _: NOW)
     target = AuthorityTarget("runner", h.project)
     creation = trust.envelope("session.create", PAYLOAD, operation="refusal-target", target=asdict(target),
-                              one_shot=False, certificate_id=trust.session_certificate)
+                              certificate_id=trust.session_certificate)
     facts = AdmissionFacts(session=SessionPreparation(lambda _: replace(prepare(home), project_id=h.project)))
     try:
         admitted = await asyncio.to_thread(trust.policy.admit, creation, PAYLOAD, target, facts)
@@ -1149,7 +1147,7 @@ async def test_refused_control_rows_are_acked_and_do_not_block_signed_work(tmp_p
                                       "from_session_id": session, "to_session_id": session, "kind": "change_request",
                                       "title": title, "body": body, "in_reply_to": None})
             envelope = trust.envelope("work.request", payload, operation="relay:" + mid, target=asdict(target),
-                                      one_shot=False, certificate_id=trust.session_certificate)
+                                      certificate_id=trust.session_certificate)
             if corrupt:
                 sig = envelope["signature"]
                 envelope["signature"] = ("B" if sig[0] == "A" else "A") + sig[1:]

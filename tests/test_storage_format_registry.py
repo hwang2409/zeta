@@ -2280,9 +2280,3 @@ def test_epoch_21_combined_registry_shapes_require_single_epoch_bump() -> None:
         {**same_epoch_predecessor, "writer_epoch": 20},
         current,
     )
-
-    # The feature parent already writes epoch 25 without the serve shapes.
-    mesh_parent = {**same_epoch_predecessor, "writer_epoch": 25}
-    combined = storage_format.registry_dump()
-    compare_registry_dumps(mesh_parent, combined)
-    assert combined["writer_epoch"] == 35

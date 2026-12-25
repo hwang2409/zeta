@@ -113,7 +113,6 @@ class ControlOwner:
 
     @contextmanager
     def locked(self, *, create=False):
-        wire.require(enabled(self._transaction.epoch), "feature_disabled")
         with self._transaction._mesh(create) as directory:
             flags = os.O_RDWR | os.O_CREAT if create else os.O_RDONLY
             fd = open_session_file(directory, LOCK, flags)

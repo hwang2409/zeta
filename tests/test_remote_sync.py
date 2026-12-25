@@ -4185,7 +4185,7 @@ def test_transfer_serializes_ordinary_install_with_authority(tmp_path, monkeypat
             before = None
         if route == "push-ssh":
             # The standalone SSH writer refuses signed-root homes before taking a snapshot.
-            expected_error = ("epoch-30 authority requires a zeta writer" if fault in reserved_faults
+            expected_error = ("mesh authority requires a zeta writer" if fault in reserved_faults
                               else "SSH import unavailable on a configured mesh home")
         else:
             expected_error = "operation_reserved" if fault in reserved_faults else "unsafe or unavailable"
@@ -4249,8 +4249,7 @@ def test_transfer_serializes_ordinary_install_with_authority(tmp_path, monkeypat
 
 
 @pytest.mark.platform
-@pytest.mark.parametrize("artifact", ["authority-upgrade.v1.json", "authority.json"])
-def test_remote_standalone_writer_cannot_bypass_epoch28_authority_gate(tmp_path, artifact):
+def test_remote_standalone_writer_cannot_bypass_the_mesh_authority_gate(tmp_path):
     from tests.support.owned import hang_guard
 
     home = tmp_path / "home"
@@ -4258,9 +4257,10 @@ def test_remote_standalone_writer_cannot_bypass_epoch28_authority_gate(tmp_path,
         pass
     mesh = home / "mesh"
     mesh.mkdir(mode=0o700, exist_ok=True)
-    (mesh / artifact).write_bytes(b"{}")
+    (mesh / "authority.json").write_bytes(b"{}")
     result = subprocess.run([sys.executable, "-c", ssh_module._REMOTE_WRITER_EPOCH
                              + "\n_writer_epoch(Path(sys.argv[1]))", str(home)],
                             check=False, capture_output=True, timeout=hang_guard(10))
     assert result.returncode == 53, result.stderr
-    assert (mesh / artifact).read_bytes() == b"{}"
+    assert b"mesh authority requires a zeta writer" in result.stderr
+    assert (mesh / "authority.json").read_bytes() == b"{}"

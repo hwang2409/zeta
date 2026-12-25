@@ -37,26 +37,28 @@ class Cut(Exception):
 
 
 @pytest.fixture
-def mesh(tmp_path, request):
-    trust = make_trust(tmp_path / ".zeta", epoch=getattr(request, "param", 29))
-    scope = {"projects": ["*"], "machines": ["receiver"], "conditions": []}
-    trust.bootstrap(grants=[dict(scope, capability=cap) for cap in ("attention.reply", "work.request")])
+def mesh(tmp_path):
+    trust = make_trust(tmp_path / ".zeta")
     registry = ProjectRegistry(trust.home / "projects")
     try:
         project = registry.create_project("authority ingress", "temporary test project").project_id
     finally:
         registry._storage_lease.close()
-    cert = trust.install(trust.certificate(capability_ceiling=["attention.reply", "feature.first_port"],
+    scope = {"projects": ["*"], "machines": ["receiver"], "conditions": []}
+    grants = [dict(scope, capability=cap) for cap in ("attention.reply", "work.request")]
+    grants.append(dict(scope, capability="repo.merge", projects=[project], conditions=sorted(wire.MERGE_FACTS)))
+    trust.bootstrap(grants=sorted(grants, key=wire.canonical))
+    cert = trust.install(trust.certificate(capability_ceiling=["attention.reply", "feature.first_port", "repo.merge",
+                                                               "work.request"],
                                            target_ceiling={"device_ids": ["receiver"], "project_ids": [project]}))
     with _env(tmp_path, project=project) as env:
         trust.policy = AuthorityPolicy(env.home, sessions=env.manager, clock=trust.clock)
         yield env, trust, cert, provision_budget(tmp_path / "budget-home")
 
 
-def request(trust, cap, target, payload, *, operation, facts=None, cert=None, operator=False):
+def request(trust, cap, target, payload, *, operation, cert, facts=None, operator=False):
     facts = facts or AdmissionFacts()
-    signed = trust.envelope(cap, payload, operation=operation, target=asdict(target),
-                            one_shot=cert is None, certificate_id=cert)
+    signed = trust.envelope(cap, payload, operation=operation, target=asdict(target), certificate_id=cert)
     if operator:
         tbs = dict(signed["tbs"], authority="operator_originated", source={"class": "imessage", "event_id": "event"})
         signed = sign("envelope", tbs, trust.subject)
@@ -64,20 +66,21 @@ def request(trust, cap, target, payload, *, operation, facts=None, cert=None, op
     return AuthorityRequest(trust.policy, cap, target, facts, signed, payload)
 
 
-def work(env, trust, budget):
+def work(env, trust, cert, budget):
     message = {"from_project": env.project, "from_session": env.sid("A"), "to_project": env.project,
                    "to_session": env.sid("B"), "kind": "question", "title": "work", "body": "inspect the test result"}
     payload = wire.canonical({"from": {"project": env.project, "session": env.sid("A")},
                               "to_project": env.project, "to_session": env.sid("B"), "in_reply_to": None,
                               **{key: message[key] for key in ("kind", "title", "body")}})
     target = AuthorityTarget("receiver", env.project, env.sid("B"))
-    return request(trust, "work.request", target, payload, operation="work", facts=AdmissionFacts(budget=budget)), message
+    return request(trust, "work.request", target, payload, operation="work", cert=cert,
+                   facts=AdmissionFacts(budget=budget)), message
 
 
 @pytest.mark.parametrize("cut", [False, True])
 def test_inbox_once_and_retention_after_reservation(mesh, monkeypatch, cut):
-    env, trust, _, budget = mesh
-    inquiry, data = work(env, trust, budget)
+    env, trust, cert, budget = mesh
+    inquiry, data = work(env, trust, cert, budget)
     inbox = env.inbox
     if cut:
         with monkeypatch.context() as patch:
@@ -110,7 +113,7 @@ def test_inbox_once_and_retention_after_reservation(mesh, monkeypatch, cut):
     [row] = inbox.list(env.project)["new"]
     assert row["authority"] == "trusted_assignment"
     assert row["mesh_receipt_id"] == first.admission.receipt_id
-    assert (row["mesh_principal"], row["mesh_authority"]) == ("operator", "operator")
+    assert (row["mesh_principal"], row["mesh_authority"]) == ("front_door", "agent_delegated")
     assert "mesh_receipt_id" not in inbox.message(env.project, first.message_id)[1]
     assert inbox.claim(env.project, first.message_id, env.sid("B"))["authority"] == "trusted_assignment"
     inbox.done(env.project, first.message_id, env.sid("B"), "done")
@@ -131,8 +134,8 @@ def test_inbox_once_and_retention_after_reservation(mesh, monkeypatch, cut):
 
 @pytest.mark.parametrize("case", ["invalid", "unsigned", "project_denied", "target", "payload"])
 def test_inbox_refusals_remain_information(mesh, case):
-    env, trust, _, budget = mesh
-    inquiry, data = work(env, trust, budget)
+    env, trust, cert, budget = mesh
+    inquiry, data = work(env, trust, cert, budget)
     if case == "invalid":
         inquiry = replace(inquiry, envelope={})
     elif case == "unsigned":
@@ -149,7 +152,7 @@ def test_inbox_refusals_remain_information(mesh, case):
     assert "mesh_receipt_id" not in row
 
 
-def reply(env, trust, attention_id, *, operation, cert=None, operator=False, **fields):
+def reply(env, trust, attention_id, *, operation, cert, operator=True, **fields):
     mid = env.send("A", attention_id, "choose postgres", to_session=env.sid("B"))
     candidate = next(c for c in poll_snapshot(env.inbox, env.project).candidates if c.message_id == mid)
     message = env.inbox.message(env.project, mid)[1]
@@ -161,12 +164,11 @@ def reply(env, trust, attention_id, *, operation, cert=None, operator=False, **f
                               cert=cert, operator=operator, **fields)
 
 
-@pytest.mark.parametrize("front_door", [False, True])
-def test_attention_exact_retry_after_reservation(mesh, monkeypatch, front_door):
+def test_attention_exact_retry_after_reservation(mesh, monkeypatch):
     env, trust, cert, _ = mesh
     item = env.ask("B")
     owner = AttentionReplies(env.home, env.sid("B"))
-    candidate, inquiry = reply(env, trust, item, operation="reply", cert=cert if front_door else None, operator=front_door)
+    candidate, inquiry = reply(env, trust, item, operation="reply", cert=cert)
     with monkeypatch.context() as patch:
         def interrupted(*_args, **_kwargs):
             raise Cut
@@ -176,7 +178,7 @@ def test_attention_exact_retry_after_reservation(mesh, monkeypatch, front_door):
     assert env.record("B", item).status == "open"
     with pytest.raises(ReplyConflict, match="reserved"):
         owner.resolve_local(item, "a different decision")
-    another, changed = reply(env, trust, item, operation="another")
+    another, changed = reply(env, trust, item, operation="another", cert=cert)
     assert owner.record_message_reply(another, changed).status == "unverified"
     fresh = replace(inquiry, policy=AuthorityPolicy(env.home, sessions=env.manager, clock=trust.clock))
     applied = owner.record_message_reply(candidate, fresh)
@@ -185,12 +187,12 @@ def test_attention_exact_retry_after_reservation(mesh, monkeypatch, front_door):
     assert record.decision == "choose postgres"
     proof = record.resolved_by.to_dict()
     assert proof["mesh_receipt_id"] == applied.admission.receipt_id
-    assert proof["mesh_authority"] == ("operator_originated" if front_door else "operator")
+    assert proof["mesh_authority"] == "operator_originated"
     before = env.record_bytes("B", item)
     assert owner.record_message_reply(candidate, fresh).status == "duplicate"
     assert env.record_bytes("B", item) == before
     wrong = env.ask("B")
-    other, other_request = reply(env, trust, wrong, operation="reply", cert=cert if front_door else None, operator=front_door)
+    other, other_request = reply(env, trust, wrong, operation="reply", cert=cert)
     with pytest.raises(AuthorityRefusal, match="operation_conflict"):
         owner.record_message_reply(other, other_request)
     assert env.record("B", wrong).status == "open"
@@ -200,7 +202,7 @@ def test_attention_exact_retry_after_reservation(mesh, monkeypatch, front_door):
 def test_attention_other_replies_stay_open(mesh, case):
     env, trust, cert, _ = mesh
     item = env.ask("B")
-    candidate, inquiry = reply(env, trust, item, operation="reply", cert=cert if case == "delegated" else None)
+    candidate, inquiry = reply(env, trust, item, operation="reply", cert=cert, operator=case != "delegated")
     if case == "invalid":
         inquiry = replace(inquiry, envelope={})
     elif case == "denied":
@@ -222,7 +224,7 @@ async def test_generic_approval_cannot_become_a_root_effect_owner(mesh):
     cap = "feature.first_port"
     target = AuthorityTarget("receiver", env.project)
     ordinary = request(trust, cap, target, b"named port", operation="front", cert=cert, operator=True)
-    root = request(trust, cap, target, b"named port", operation="root")
+    delegated = request(trust, cap, target, b"named port", operation="delegated", cert=cert)
     action = ApprovalAuthority(cap, ordinary)
     capability = SimpleNamespace()
     gate = ApprovalGate(None, None, lambda resolved: action if resolved is capability else None)
@@ -235,7 +237,7 @@ async def test_generic_approval_cannot_become_a_root_effect_owner(mesh):
     assert "root_effect_owner_unavailable" in (await run()).result.content
     action = ApprovalAuthority(cap)
     assert "root_effect_owner_unavailable" in (await run()).result.content
-    action = ApprovalAuthority(cap, root)
+    action = ApprovalAuthority(cap, delegated)
     assert (await run(floor="deny")).result is not None
     before = trust.record.read_bytes()
     assert "root_effect_owner_unavailable" in (await run()).result.content
@@ -245,10 +247,10 @@ async def test_generic_approval_cannot_become_a_root_effect_owner(mesh):
 def test_attention_pending_cut_does_not_publish_and_exact_retry_can_apply(mesh, monkeypatch):
     from zeta.authority.store import Transaction
 
-    env, trust, _, _ = mesh
+    env, trust, cert, _ = mesh
     item = env.ask("B")
     owner = AttentionReplies(env.home, env.sid("B"))
-    candidate, inquiry = reply(env, trust, item, operation="pending-reply")
+    candidate, inquiry = reply(env, trust, item, operation="pending-reply", cert=cert)
     real_commit = Transaction.commit
     with monkeypatch.context() as patch:
         def interrupted(transaction, state, now):
@@ -265,10 +267,11 @@ def test_attention_pending_cut_does_not_publish_and_exact_retry_can_apply(mesh, 
 
 @pytest.mark.asyncio
 async def test_approval_rechecks_narrowing_after_the_hook(mesh):
-    env, trust, _, _ = mesh
+    env, trust, cert, _ = mesh
     cap = "repo.merge"
     target = AuthorityTarget("receiver", env.project)
-    inquiry = request(trust, cap, target, b'{"force":false}', operation="narrow-after-hook")
+    inquiry = request(trust, cap, target, b'{"force":false}', operation="narrow-after-hook", cert=cert,
+                      facts=AdmissionFacts(merge_facts=wire.MERGE_FACTS))
     action = ApprovalAuthority(cap, inquiry)
 
     def narrow(*_):
@@ -282,24 +285,12 @@ async def test_approval_rechecks_narrowing_after_the_hook(mesh):
     assert "mesh authority narrowed" in result.result.content
 
 
-@pytest.mark.parametrize("mesh", [24], indirect=True)
-def test_epoch_22_preserves_mesh_without_verified_attention(mesh):
-    env, trust, _, _ = mesh
-    assert trust.policy.inspect().receiving == "ready"
+def test_main_writer_refuses_the_mesh_home(mesh):
+    env, trust, cert, _ = mesh
     item = env.ask("B")
-    candidate, inquiry = reply(env, trust, item, operation="pre-cutover")
-    assert AttentionReplies(env.home, env.sid("B")).record_message_reply(candidate, inquiry).status == "unverified"
-    record = env.record("B", item)
-    assert record.status == "open" and record.resolved_by is None
-    assert record.unverified_replies[0].message_id == candidate.message_id
-
-
-def test_epoch_22_writer_refuses_the_cutover_home(mesh):
-    env, trust, _, _ = mesh
-    item = env.ask("B")
-    candidate, inquiry = reply(env, trust, item, operation="cutover")
+    candidate, inquiry = reply(env, trust, item, operation="cutover", cert=cert)
     assert AttentionReplies(env.home, env.sid("B")).record_message_reply(candidate, inquiry).status == "applied"
     before = env.record_bytes("B", item)
-    with pytest.raises(StorageFormatError), open_writer(env.home, capability=24):
-        pytest.fail("epoch-24 writer opened an epoch-25 home")
+    with pytest.raises(StorageFormatError), open_writer(env.home, capability=23):
+        pytest.fail("an epoch-23 writer opened an epoch-24 home")
     assert env.record_bytes("B", item) == before

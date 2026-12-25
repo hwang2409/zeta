@@ -1,7 +1,7 @@
-"""Exercise the offline commit fence using real temp-home files and test keys."""
+"""Rooted authority bootstrap, certificates, policy and offline recovery with test keys."""
 
 import hashlib
-from datetime import UTC, datetime, timedelta
+from datetime import timedelta
 
 import pytest
 from cryptography.hazmat.primitives import hashes
@@ -9,8 +9,7 @@ from cryptography.hazmat.primitives.asymmetric import ec
 
 from tests.test_authority_policy import NOW, make_trust, policy_tbs, root
 from tests.test_mesh_root_proof import _assertion, _proof, _root
-from zeta import storage_format as fmt
-from zeta.authority import AuthorityPolicy, TrustedRootPins, store, upgrade
+from zeta.authority import AuthorityPolicy, TrustedRootPins, store
 from zeta.authority import root_authorization as r
 from zeta.authority import wire as w
 
@@ -26,9 +25,9 @@ def prove(key, descriptor, kind, tbs, *, counter=0):
     return {**proof, "signature": r.b64(key.sign(message, ec.ECDSA(hashes.SHA256())))}
 
 
-def recovery_input(trust, *, now, reason="rotation"):
+def recovery_input(trust, *, now, reason="rotation", key=None):
     state = trust.stored()
-    key = ec.generate_private_key(ec.SECP256R1())
+    key = key or ec.generate_private_key(ec.SECP256R1())
     descriptor = _root(key, "secure_enclave")
     tbs = {"version": 2, "recovery_id": "rotation-test", "issued_at": w.ts(now - timedelta(seconds=5)),
            "expires_at": w.ts(now + timedelta(minutes=4)), "reason": reason,
@@ -38,72 +37,6 @@ def recovery_input(trust, *, now, reason="rotation"):
     signature = trust.recovery.sign(b"zeta.mesh.recovery.v2\0" + w.canonical(tbs))
     possession = prove(key, descriptor, "bootstrap_possession", r.replacement_possession(tbs))
     return {"tbs": tbs, "signature": r.b64(signature), "replacement_root_possession": possession}, key
-
-
-@pytest.mark.platform
-@pytest.mark.parametrize("cut", ["before_fence", "after_fence", "after_target"])
-def test_offline_upgrade_recovers_exact_durable_midpoint(tmp_path, monkeypatch, cut):
-    trust = make_trust(tmp_path / "authority", epoch=29)
-    trust.bootstrap()
-    trust.install()
-    source = trust.record.read_bytes()
-    now = max(datetime.now(UTC), NOW + timedelta(seconds=10))
-
-    class Clock:
-        @staticmethod
-        def now(_tz):
-            return now
-
-    monkeypatch.setattr(upgrade, "datetime", Clock)
-    migration = tmp_path / "migration.json"
-    bundle, _ = recovery_input(trust, now=now)
-    migration.write_bytes(w.canonical(bundle))
-    stage = trust.record.with_name(upgrade.STAGE)
-    real_manifest, real_publish = fmt._publish_manifest, upgrade.atomic_publish_file
-
-    def manifest(fd, epoch):
-        assert stage.is_file()
-        assert trust.record.read_bytes() == source
-        if cut == "before_fence":
-            raise OSError("cut before manifest publication")
-        real_manifest(fd, epoch)
-        if cut == "after_fence":
-            raise OSError("cut after manifest publication")
-
-    def publish(fd, name, raw):
-        real_publish(fd, name, raw)
-        if cut == "after_target" and name == "authority.json":
-            raise OSError("cut after authority publication")
-
-    with monkeypatch.context() as patch:
-        # test-contract: durability observe refusal before any offline retry or mutation.
-        patch.setattr(fmt, "_publish_manifest", manifest)
-        patch.setattr(upgrade, "atomic_publish_file", publish)
-        with pytest.raises(fmt.StorageFormatError, match="^root_migration_incomplete$"):
-            fmt.advance(trust.home, expected_epoch=29, target_epoch=30, root_migration=migration)
-    staged = w.decode(stage.read_bytes())
-    assert stage.stat().st_mode & 0o777 == 0o600
-    target = w.canonical(staged["target_authority"])
-    assert bundle["signature"].encode() not in target
-    assert bundle["replacement_root_possession"]["signature"].encode() not in target
-    if cut == "before_fence":
-        assert trust.record.read_bytes() == source
-        with fmt.open_writer(trust.home, capability=29) as lease:
-            assert lease.observed_epoch == 29
-        fmt.advance(trust.home, expected_epoch=29, target_epoch=30, root_migration=migration)
-    else:
-        with pytest.raises(fmt.StorageFormatError, match="^root_migration_incomplete$"):
-            fmt.open_writer(trust.home)
-        with pytest.raises(fmt.StorageFormatError, match="newer than writer capability"):
-            fmt.open_writer(trust.home, capability=29)
-        migration.unlink()
-        fmt.advance(trust.home, expected_epoch=29, target_epoch=30)
-    assert not stage.exists()
-    assert trust.record.read_bytes() == target
-    with fmt.open_writer(trust.home) as lease:
-        assert lease.observed_epoch == 30
-    fmt.advance(trust.home, expected_epoch=29, target_epoch=30)
-    assert trust.record.read_bytes() == target
 
 
 def bootstrap_v2(trust, key, *, kind="webauthn", **policy_updates):
@@ -127,8 +60,8 @@ def bootstrap_v2(trust, key, *, kind="webauthn", **policy_updates):
 
 
 @pytest.mark.platform
-def test_epoch28_bootstrap_policy_certificate_and_recovery_use_root_proofs(tmp_path):
-    trust = make_trust(tmp_path / "authority", epoch=30)
+def test_bootstrap_policy_certificate_and_recovery_use_root_proofs(tmp_path):
+    trust = make_trust(tmp_path / "authority")
     key = ec.generate_private_key(ec.SECP256R1())
     descriptor = bootstrap_v2(trust, key)
     certificate = trust.certificate(issuer_root_key_id=descriptor["root_key_id"])["tbs"]
@@ -151,68 +84,3 @@ def test_epoch28_bootstrap_policy_certificate_and_recovery_use_root_proofs(tmp_p
     assert state["active_policy"] is None
     assert state["certificates"][0]["status"] == "retired"
     assert store.active_root(state, "operator_root")["descriptor"] == bundle["tbs"]["replacement_operator_root"]
-
-
-@pytest.mark.platform
-@pytest.mark.parametrize("damage", ["mode", "digest", "source", "unknown-field"])
-def test_epoch28_refuses_damaged_stage_without_mutation(tmp_path, monkeypatch, damage):
-    trust = make_trust(tmp_path / "authority", epoch=29)
-    trust.bootstrap()
-    now = max(datetime.now(UTC), NOW + timedelta(seconds=10))
-    source_clock = type("FixedClock", (), {"now": staticmethod(lambda _tz: now)})
-    monkeypatch.setattr(upgrade, "datetime", source_clock)
-    bundle, _ = recovery_input(trust, now=now)
-    migration = tmp_path / "migration.json"
-    migration.write_bytes(w.canonical(bundle))
-    real_manifest = fmt._publish_manifest
-
-    def fenced(fd, epoch):
-        real_manifest(fd, epoch)
-        raise OSError("after fence")
-
-    with monkeypatch.context() as patch:
-        # test-contract: durability observe refusal before any offline retry or mutation.
-        patch.setattr(fmt, "_publish_manifest", fenced)
-        with pytest.raises(fmt.StorageFormatError, match="^root_migration_incomplete$"):
-            fmt.advance(trust.home, expected_epoch=29, target_epoch=30, root_migration=migration)
-    stage = trust.record.with_name(upgrade.STAGE)
-    parsed = w.decode(stage.read_bytes())
-    if damage == "mode":
-        stage.chmod(0o644)
-    elif damage == "digest":
-        parsed["target_authority_digest"] = w.sha(b"different stage")
-    elif damage == "source":
-        parsed["source_authority_digest"] = w.sha(b"different source")
-    else:
-        parsed["unexpected"] = None
-    stage.write_bytes(w.canonical(parsed))
-    before = trust.record.read_bytes(), stage.read_bytes()
-    with pytest.raises(fmt.StorageFormatError, match="^root_migration_incomplete$"):
-        fmt.open_writer(trust.home)
-    with pytest.raises(fmt.StorageFormatError, match="^root_migration_inconsistent$"):
-        fmt.advance(trust.home, expected_epoch=29, target_epoch=30)
-    assert (trust.record.read_bytes(), stage.read_bytes()) == before
-
-
-@pytest.mark.platform
-def test_compatibility_roundtrip_uses_throwaway_root_migration(tmp_path, monkeypatch):
-    import sys
-
-    from tests.compatibility.storage_roundtrip import main
-
-    home = tmp_path / "home"
-    fmt.advance(home, expected_epoch=0, target_epoch=29)
-    migration = tmp_path / "temporary-proof.json"
-    monkeypatch.setattr(sys, "argv", ["storage_roundtrip", "--home", str(home), "--stage", "candidate",
-                                     "--advance-from", "29", "--exercise-root-migration", str(migration),
-                                     "--skip", "session transcript and metadata", "--skip", "project memory and inbox",
-                                     "--skip", "accounts metadata", "--skip", "mcp token store"])
-    assert main() == 0
-    assert fmt.verify(home).writer_epoch == fmt.writer_epoch()
-    with fmt.open_writer(home) as lease:
-        assert lease.observed_epoch == fmt.writer_epoch()
-    state = w.decode((home / "mesh" / "authority.json").read_bytes())
-    assert state["version"] == 2 and state["root_authorizations"] == []
-    assert not migration.exists()
-    with pytest.raises(fmt.StorageFormatError, match="newer than writer capability"):
-        fmt.open_writer(home, capability=29)

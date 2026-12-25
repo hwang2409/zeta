@@ -24,7 +24,7 @@ _MAX_BYTES = 64 << 20
 CAPACITY = {"roots": 1024, "certificates": 4096, "replay": 50_000, "receipts": 50_000}
 REASONS = {
     "permit": {"policy_grant", "offline_recovery"},
-    "tap_required": {"policy_requires_tap", "one_way_root_required"},
+    "tap_required": {"policy_requires_tap"},
     "deny": {"policy_denied", "assignment_limit", "budget_exhausted", "budget_counter_unavailable", "effect_not_started"},
 }
 LEASE = timedelta(minutes=10)
@@ -141,7 +141,7 @@ def security_head(state: dict | None) -> SecurityHead:
 @contextmanager
 def locked(home: Path, epoch: int, *, pinned_fd: int | None = None, nonblocking=False):
     """Acquire the mesh status fence before any authority transaction."""
-    from ..mesh_status.store import authority_fence, enabled, receiver_held
+    from ..mesh_status.store import authority_fence, receiver_held
 
     w.require(feature_enabled(epoch, StorageFeature.MESH_AUTHORITY), "feature_disabled")
     w.require(not authority_held() and not receiver_held(), "authority_lock_order")
@@ -157,7 +157,7 @@ def locked(home: Path, epoch: int, *, pinned_fd: int | None = None, nonblocking=
             with _locked_fd(pinned_fd, epoch, nonblocking) as store:
                 yield store
         finally:
-            if enabled(epoch) and store is not None and store.changed_head is not None:
+            if store is not None and store.changed_head is not None:
                 from ..mesh_status.receiver import reconcile_authority_commit
 
                 reconcile_authority_commit(home, *store.changed_head)

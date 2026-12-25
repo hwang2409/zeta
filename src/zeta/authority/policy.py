@@ -75,7 +75,6 @@ class AdmissionFacts:
     source_project: str | None = None
     authenticated_delivery: tuple[str, str] | None = None
     merge_facts: frozenset[str] = frozenset()
-    resolved_force_push: tuple[str, str, str] | None = None
     budget: SessionTreeBudget | None = None
     session: SessionPreparation | None = None
 
@@ -178,8 +177,6 @@ def _decision(envelope: dict, policy: dict, facts: AdmissionFacts) -> tuple[str,
     capability, target = envelope["capability"], envelope["target"]
     if facts.denied:
         return "deny", "policy_denied"
-    if capability in w.ROOT_ONLY:
-        return "tap_required", "one_way_root_required"
     if any(capability in row["capabilities"] and _matches(row, target, facts) for row in policy["require_tap"]):
         return "tap_required", "policy_requires_tap"
     if any(row["capability"] == capability and _matches(row, target, facts) for row in policy["grants"]):
@@ -833,17 +830,10 @@ class AuthorityPolicy:
         self._remote_root(root, now)
 
     @staticmethod
-    def _verify_payload(capability: str, payload: bytes, facts: AdmissionFacts) -> None:
+    def _verify_payload(capability: str, payload: bytes) -> None:
         if capability == "repo.merge":
             row = w.decode(payload)
             w.require(type(row) is dict and row.get("force") is False, "invalid_payload")
-        if capability == "repo.force_push":
-            row = w.exact(w.decode(payload), "ref expected_old new")
-            ref = w.pattern(row["ref"], r"refs/[A-Za-z0-9_./-]+")
-            w.require(not any(part.startswith(".") or part.endswith((".lock", ".")) or not part for part in ref.split("/"))
-                      and ".." not in ref, "invalid_payload")
-            oids = tuple(w.pattern(row[key], r"(?:[0-9a-f]{40}|[0-9a-f]{64})") for key in ("expected_old", "new"))
-            w.require(facts.resolved_force_push == (ref, *oids), "invalid_payload")
 
     def _reconcile_expired(self, store, state, now, *, offline=False, requested=None, relay_retry=None):
         from ..relay.authority import prove_effects
@@ -916,7 +906,7 @@ class AuthorityPolicy:
                       "capability_mismatch")
         w.require(type(payload) is bytes and w.sha(payload) == env["payload_digest"], "payload_mismatch")
         w.require(asdict(target) == env["target"], "target_mismatch")
-        self._verify_payload(cap, payload, facts)
+        self._verify_payload(cap, payload)
         with self._transaction() as store:
             w.require(env["principal"] != "operator", "invalid_identity")
             state, now = self._existing(store), self._now()

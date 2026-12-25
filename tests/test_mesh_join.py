@@ -58,13 +58,13 @@ STATUS_GRANT_REV2_SOURCE = (
 def _setup_authority_sync(tmp_path: Path, *, with_grant: bool = True):
     tmp_path.mkdir(parents=True, exist_ok=True)
     home = tmp_path / "authority"
-    advance(home, expected_epoch=0, target_epoch=35)
+    advance(home, expected_epoch=0, target_epoch=24)
     src = STATUS_GRANT_SOURCE if with_grant else SOURCE.replace("revision = 2", "revision = 1")
     write_source(home, src.encode())
     recovery = Ed25519PrivateKey.generate()
     rec_file = tmp_path / "recovery.pub"
     rec_file.write_text(b64(public(recovery)))
-    clock = make_trust(tmp_path / "clock-donor", epoch=35).clock
+    clock = make_trust(tmp_path / "clock-donor").clock
     clock.now = NOW
     policy = AuthorityPolicy(home, clock=clock)
     adapter = ThrowawaySEAdapter()
@@ -84,8 +84,8 @@ async def _setup_authority(tmp_path: Path, relay: FakeRelay, *, slug: str = "lap
 def _setup_device_home(tmp_path: Path, name: str = "device") -> tuple[Path, AuthorityPolicy]:
     tmp_path.mkdir(parents=True, exist_ok=True)
     home = tmp_path / name
-    advance(home, expected_epoch=0, target_epoch=35)
-    clock = make_trust(tmp_path / f"{name}-clock", epoch=35).clock
+    advance(home, expected_epoch=0, target_epoch=24)
+    clock = make_trust(tmp_path / f"{name}-clock").clock
     clock.now = NOW
     return home, AuthorityPolicy(home, clock=clock)
 

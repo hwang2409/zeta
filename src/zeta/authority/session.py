@@ -178,7 +178,6 @@ def _provision(policy, transaction, state, row, attempt, prepared, config):
 
 
 def claim(policy, transaction, state, env, payload, preparation, binding, decision, now, active):
-    w.require(feature_enabled(transaction.epoch, StorageFeature.SESSION_TREE_BUDGET_RESIDENT_V1), "feature_disabled")
     prepared = _prepare(env, payload, preparation)
     artifact, pending = prepared[1:]
     config = _config(artifact, active)

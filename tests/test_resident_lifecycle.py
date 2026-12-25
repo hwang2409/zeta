@@ -391,8 +391,7 @@ async def test_manual_resident_with_empty_senders_and_authority_admits_signed_wo
         settings = InitialSessionSettings("claude", "claude-sonnet-4-6", str(repo), "ask",
                                           BudgetLimits.from_mapping(PARAMS["session_tree_budget"]),
                                           BudgetWindowPolicy((80,)))
-        creation = trust.envelope("session.create", PAYLOAD, operation="resident-target", one_shot=False,
-                                  target=asdict(AuthorityTarget("node-a", pid)),
+        creation = trust.envelope("session.create", PAYLOAD, operation="resident-target", target=asdict(AuthorityTarget("node-a", pid)),
                                   certificate_id=trust.session_certificate)
         facts = AdmissionFacts(session=SessionPreparation(lambda _: PreparedInitialSession(settings, project_id=pid)))
         admitted = await asyncio.to_thread(trust.policy.admit, creation, PAYLOAD, AuthorityTarget("node-a", pid), facts)
@@ -422,8 +421,7 @@ async def test_manual_resident_with_empty_senders_and_authority_admits_signed_wo
                                   **{k: signed_row[k] for k in ("from", "from_session_id", "to", "to_session_id",
                                                                 "kind", "title", "body", "in_reply_to")}})
         envelope = trust.envelope("work.request", payload, operation="relay:" + signed_id,
-                                  target=asdict(AuthorityTarget("node-a", pid, sid)), one_shot=False,
-                                  certificate_id=trust.session_certificate)
+                                  target=asdict(AuthorityTarget("node-a", pid, sid)), certificate_id=trust.session_certificate)
         for item, carrier in ((signed_row, wire.canonical(envelope).decode()), (row(unsigned_id), None)):
             await asyncio.to_thread(receive, inbox, item, carrier, address=address, device="node-a",
                                     project=pid, session=sid, expired=False)
