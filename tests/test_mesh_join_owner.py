@@ -470,6 +470,25 @@ def test_revocation_of_a_certificate_matches_its_whole_lineage(mesh):
         store.lineage({cert["certificate_id"]: loop}, loop)
 
 
+def test_epoch_30_reader_refuses_a_joined_authority_file_and_the_owner_is_disabled(mesh, tmp_path):
+    authorization = mesh.bound()
+    cid, binding = mesh.authorized(authorization)
+    mesh.coordinator.transition(join.JOIN, cid, binding)
+    joined = mesh.trust.stored()
+    # The epoch-30 validator never accepts root-effect provenance as a root proof.
+    with pytest.raises(w.AuthorityRefusal):
+        store.validate(joined, witnessed=True, status_facts=True, rooted=True, control=True, device_join=False)
+    store.validate(joined, witnessed=True, status_facts=True, rooted=True, control=True, device_join=True)
+    old = make_trust(tmp_path / "old", epoch=30)
+    bootstrap_v2(old, ec.generate_private_key(ec.SECP256R1()))
+    before = old.record.read_bytes()
+    owner = DeviceJoinOwner.production(old.home)
+    for call in (lambda: owner.bind_authorization(authorization, mesh.certificate_tbs()), lambda: owner.recover(cid)):
+        with pytest.raises(w.AuthorityRefusal, match="^feature_disabled$"):
+            call()
+    assert old.record.read_bytes() == before and not (old.home / "mesh" / jr.FILE).exists()
+
+
 def test_production_registry_resolves_the_join_owner(tmp_path):
     registration = effects.PRODUCTION_OWNERS._entry(join.JOIN, "device_join_activation")
     assert isinstance(registration.reopen(tmp_path), DeviceJoinOwner)
