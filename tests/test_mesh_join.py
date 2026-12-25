@@ -168,7 +168,8 @@ async def pairing_confirm_scenario(tmp_path: Path) -> None:
         await await_or_fail(invite_ready.wait(), what="invite emitted")
         await run_join(dev_policy, invite=invite_box[0], emit_pairing_code=lambda _: None, transport=relay.transport)
 
-    await asyncio.gather(
+    # Ends only by the parent's Ctrl-C; the guard bounds a child the parent failed to stop.
+    await await_or_fail(asyncio.gather(
         run_invite(
             auth_policy,
             device_id="mini",
@@ -181,7 +182,7 @@ async def pairing_confirm_scenario(tmp_path: Path) -> None:
             transport=relay.transport,
         ),
         device(),
-    )
+    ), timeout=60, what="pairing confirm scenario")
 
 
 def _run_pty_case(
@@ -219,7 +220,7 @@ def _run_pty_case(
             os.write(master_fd, b"partial-secret")
             os.kill(proc.pid, signal.SIGINT)
 
-        deadline = time.monotonic() + hang_guard(5)
+        deadline = time.monotonic() + hang_guard()
         while proc.poll() is None and time.monotonic() < deadline:
             master_output.extend(_read_available(master_fd, timeout=0.05))
         rc = proc.poll()
