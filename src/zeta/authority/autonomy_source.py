@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import tomllib
 from collections.abc import Callable
@@ -134,5 +135,10 @@ class AutonomySource:
                 cache_policy_candidate(self._policy.home, rooted, keep_digest=preparation.policy_digest, now=now)
         projection = self._policy.activate_policy(rooted, preparation.expected_state_revision)
         if cache_issuer:
-            prune_policies_to_head(self._policy.home, head_digest=w.object_digest("policy", tbs), now=now)
+            try:
+                prune_policies_to_head(self._policy.home, head_digest=w.object_digest("policy", tbs), now=now)
+            except w.AuthorityRefusal as exc:
+                logging.getLogger(__name__).warning("mesh_issuer_prune_failed: %s", exc.code)
+            except OSError:
+                logging.getLogger(__name__).warning("mesh_issuer_prune_failed")
         return PolicyActivationResult(policy=rooted, projection=projection)

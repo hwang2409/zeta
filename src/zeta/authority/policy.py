@@ -60,11 +60,15 @@ class DeviceIssuanceSnapshot:
     operator_root: dict
     operator_key_id: str
     operator_bounds: tuple[datetime, datetime | None]
+    recovery_root: dict
+    recovery_key_id: str
     root_key_ids: frozenset[str]
     revocations: dict[tuple[str, str], str]
     certificates: tuple[dict, ...]
+    policy_id: str
     policy_head_digest: str
     policy_revision: int
+    active_policy: dict
     epoch: int
 
 
@@ -596,21 +600,28 @@ class AuthorityPolicy:
             w.require(feature_enabled(store.epoch, StorageFeature.MESH_DEVICE_ISSUER), "feature_disabled")
             state, now = self._existing(store), self._now()
             self._reconcile_expired(store, state, now)
-            self._active(state)
+            active = self._active(state)
             operator = s.active_root(state, "operator_root")
+            recovery = s.active_root(state, "recovery_root")
             bounds = self._remote_root(operator, now)
+            self._remote_root(recovery, now)
             w.require("descriptor" in operator, "root_authorization_required")
             w.require(operator["descriptor"]["kind"] == "secure_enclave", "unsupported_root_kind")
             head = state["policy_head"]
+            recovery_public = {k: recovery[k] for k in ("role", "key_id", "public_key", "not_before", "not_after")}
             return DeviceIssuanceSnapshot(
                 operator_root=r.descriptor(w.decode(w.canonical(operator["descriptor"]))),
                 operator_key_id=operator["key_id"],
                 operator_bounds=bounds,
+                recovery_root=recovery_public,
+                recovery_key_id=recovery["key_id"],
                 root_key_ids=frozenset(row["key_id"] for row in state["roots"]),
                 revocations=s.revocation_map(head["revocations"]),
                 certificates=tuple(w.decode(w.canonical(row)) for row in state["certificates"]),
+                policy_id=active["policy_id"],
                 policy_head_digest=head["policy_digest"],
                 policy_revision=head["revision"],
+                active_policy=w.decode(w.canonical(active)),
                 epoch=store.epoch,
             )
 

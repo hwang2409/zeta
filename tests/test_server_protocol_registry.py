@@ -2018,11 +2018,11 @@ def test_idempotent_child_run_spawn_feature_requires_control_and_is_epoch_21_gat
     assert storage_upgrade_signal(upgrade_21)["unavailable_features"] == ["mesh_authority_v1", "mesh_status_v1", "resident_health_v1", "serve_controller_auth_v1"]
     upgrade_23 = storage_upgrade(23)
     assert upgrade_23 is not None
-    assert upgrade_23.target_epoch == 32
+    assert upgrade_23.target_epoch == 33
     assert set(upgrade_23.features) == {
         StorageFeature.ROOT_AUTHORIZATION, StorageFeature.RELAY_INBOX_EFFECT, StorageFeature.MESH_STATUS, StorageFeature.MESH_STATUS_RECEIVERS,
         StorageFeature.SESSION_TREE_BUDGET_RESIDENT_V1, StorageFeature.MESH_CONTROL_DISPATCH, StorageFeature.ORCHESTRATOR_LAUNCHER,
-        StorageFeature.MESH_DEVICE_ISSUER,
+        StorageFeature.MESH_DEVICE_ISSUER, StorageFeature.MESH_DEVICE_CONFIG,
     }
     assert storage_upgrade_signal(upgrade_23)["unavailable_features"] == ["mesh_status_v1", "resident_health_v1", "serve_controller_auth_v1"]
     upgrade_25 = storage_upgrade(25)
@@ -2030,7 +2030,7 @@ def test_idempotent_child_run_spawn_feature_requires_control_and_is_epoch_21_gat
     assert set(upgrade_25.features) == {
         StorageFeature.ROOT_AUTHORIZATION, StorageFeature.MESH_STATUS, StorageFeature.MESH_STATUS_RECEIVERS,
         StorageFeature.SESSION_TREE_BUDGET_RESIDENT_V1, StorageFeature.MESH_CONTROL_DISPATCH, StorageFeature.ORCHESTRATOR_LAUNCHER,
-        StorageFeature.MESH_DEVICE_ISSUER,
+        StorageFeature.MESH_DEVICE_ISSUER, StorageFeature.MESH_DEVICE_CONFIG,
     }
     assert storage_upgrade_signal(upgrade_25)["unavailable_features"] == ["mesh_status_v1", "resident_health_v1", "serve_controller_auth_v1"]
     upgrade_27 = storage_upgrade(27)
@@ -2042,11 +2042,16 @@ def test_idempotent_child_run_spawn_feature_requires_control_and_is_epoch_21_gat
     upgrade_29 = storage_upgrade(29)
     assert upgrade_29 is not None
     assert set(upgrade_29.features) == {
-        StorageFeature.MESH_CONTROL_DISPATCH, StorageFeature.ORCHESTRATOR_LAUNCHER, StorageFeature.MESH_DEVICE_ISSUER,
+        StorageFeature.MESH_CONTROL_DISPATCH, StorageFeature.ORCHESTRATOR_LAUNCHER,
+        StorageFeature.MESH_DEVICE_ISSUER, StorageFeature.MESH_DEVICE_CONFIG,
     }
     assert storage_upgrade_signal(upgrade_29)["unavailable_features"] == []
     upgrade_30 = storage_upgrade(30)
     assert upgrade_30 is not None
-    assert set(upgrade_30.features) == {StorageFeature.MESH_DEVICE_ISSUER}
+    assert set(upgrade_30.features) == {StorageFeature.MESH_DEVICE_ISSUER, StorageFeature.MESH_DEVICE_CONFIG}
     assert storage_upgrade_signal(upgrade_30)["unavailable_features"] == []
-    assert storage_upgrade(32) is None
+    upgrade_32 = storage_upgrade(32)
+    assert upgrade_32 is not None
+    assert set(upgrade_32.features) == {StorageFeature.MESH_DEVICE_CONFIG}
+    assert storage_upgrade_signal(upgrade_32)["unavailable_features"] == []
+    assert storage_upgrade(33) is None

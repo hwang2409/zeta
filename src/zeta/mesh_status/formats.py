@@ -11,6 +11,9 @@ MESH_KEY_SETS: dict[str, frozenset[str]] = {
     }),
     "zeta.mesh_control_dispatch_v1": frozenset({"key", "version", "action", "capability",
         "canonical_request", "created_at", "expires_at"}),
+    "zeta.mesh_device.v1": frozenset({
+        "version", "device_id", "project_id", "certificate_id", "status_recipient", "authority_address",
+    }),
     "zeta.mesh_issuer.v1": frozenset({"version", "status_recipient", "policies", "issued"}),
     "zeta.mesh_issuer.issued.v1": frozenset({"certificate", "issued_at"}),
     "zeta.mesh_status.v1": frozenset({"tbs", "signature"}),

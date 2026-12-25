@@ -649,6 +649,7 @@ def test_strict_production_validators_are_bound_to_registry(
     window_event["event_id"] = _window_event_id("root", "2026-12-17", "renewal", window_event)
     from tests.test_mesh_status import sample
     from zeta.authority import issuance, root_effects, wire
+    from zeta.mesh_status import device_key
     from zeta.mesh_status import schema as status_schema
     from zeta.mesh_status.occurrence import validate_retry_state_metadata
     from zeta.mesh_status.receiver import decode_receivers
@@ -697,9 +698,19 @@ def test_strict_production_validators_are_bound_to_registry(
         "issued": [issuer_entry],
     }
 
+    device_payload = {
+        "version": 1,
+        "device_id": "device-1",
+        "project_id": "example",
+        "certificate_id": wire.sha(b"cert"),
+        "status_recipient": "mini/example/front-door",
+        "authority_address": "laptop/mesh/authority",
+    }
+
     cases = [
         ShapeCase(root_shape, lambda payload: root_effects.validate_rows([payload], {root_id}),
                   root_row, frozenset(root_row)),
+        ShapeCase("zeta.mesh_device.v1", device_key.validate_device_config, device_payload, frozenset(device_payload)),
         ShapeCase("zeta.mesh_issuer.v1", issuance.validate_issuer, issuer_payload, frozenset(issuer_payload)),
         ShapeCase("zeta.mesh_issuer.issued.v1", issuance.validate_issued_entry, issuer_entry, frozenset(issuer_entry)),
         ShapeCase(
@@ -1958,4 +1969,4 @@ def test_epoch_21_combined_registry_shapes_require_single_epoch_bump() -> None:
     mesh_parent = {**same_epoch_predecessor, "writer_epoch": 23}
     combined = storage_format.registry_dump()
     compare_registry_dumps(mesh_parent, combined)
-    assert combined["writer_epoch"] == 32
+    assert combined["writer_epoch"] == 33

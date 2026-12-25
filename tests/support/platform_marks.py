@@ -92,6 +92,7 @@ _MODULES = {
     "zeta.authority.store": FILE_LOCKS,
     "zeta.authority.controller_policy": FILE_LOCKS,
     "zeta.authority.issuance": FILE_LOCKS,
+    "zeta.mesh_status.device_key": FILE_LOCKS,
     "zeta.mesh_status.store": FILE_LOCKS,
     "zeta.relay.authority": FILE_LOCKS,
     "zeta.relay.allocation": FILE_LOCKS,
