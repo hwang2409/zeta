@@ -53,11 +53,13 @@ fi
 if dscl . -read /Groups/com.apple.access_ssh >/dev/null 2>&1; then
   dseditgroup -o edit -a $user -t user com.apple.access_ssh
 else
-  echo "note: Remote Login allows all users; $user needs no ssh group"
+  echo "note: no com.apple.access_ssh group (Remote Login off or open to all users); not created"
 fi
 
 # Stop the runners first: no job (which runs as $user) may change $home while root writes in it.
 for n in 1 2; do launchctl bootout system/dev.zeta.ghrunner.$n 2>/dev/null || true; done
+# A job process can outlive its daemon (setsid, nohup, an ssh session): end every $user process.
+pkill -9 -u $user 2>/dev/null || true
 # $home belongs to $user, so root must not follow a link a job left there.
 for path in $home $home/.ssh $home/.ssh/authorized_keys; do
   [ ! -L "$path" ] || { echo "refusing: $path is a symlink" >&2; exit 1; }
@@ -66,7 +68,7 @@ install -d -m 700 -o $user -g $user $home $home/.ssh
 keyfile=$(mktemp /tmp/zeta-ghrunner-key.XXXXXX)
 printf '%s\n' "no-port-forwarding,no-agent-forwarding,no-X11-forwarding $pubkey" > "$keyfile"
 # install replaces the target file; it does not write through it.
-install -m 600 -o $user -g $user "$keyfile" $home/.ssh/authorized_keys
+install -S -m 600 -o $user -g $user "$keyfile" $home/.ssh/authorized_keys
 rm -f "$keyfile"
 
 install -d -m 755 -o root -g wheel $hook_dir
@@ -114,8 +116,6 @@ for n in 1 2; do
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
   <key>ThrottleInterval</key><integer>30</integer>
-  <key>StandardOutPath</key><string>$dir/launchd.log</string>
-  <key>StandardErrorPath</key><string>$dir/launchd.log</string>
 </dict>
 </plist>
 EOF
