@@ -1453,7 +1453,8 @@ async def test_distribute_uncached_policy_sends_certificates_and_cli_refusal_war
         assert result.policy_sent is False, "an uncached head policy was reported as sent"
 
         real_distribute = cli_mesh.run_distribute
-        warning = "policy over 60 KiB not distributed; send it with mesh_activate_policy on each home"
+        warning = ("head policy not cached (over 60 KiB or activated outside zeta mesh autonomy activate); "
+                   "send it with mesh_activate_policy on each home")
         for distributed, warned in ((result, True), (dataclasses.replace(result, policy_sent=True), False)):
             async def fake_distribute(policy, *, held_lock, distributed=distributed):
                 return distributed

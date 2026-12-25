@@ -70,6 +70,7 @@ def test_launchd_plist_text_quoting_mode_and_equal_unit_noop(tmp_path: Path) -> 
     supervisor.start(unit, replaced=True)
     assert runner.commands[-1] == ("launchctl", "bootstrap", f"gui/{os.getuid()}", str(unit.path))
     assert supervisor.loaded(unit)
+    assert supervisor.stop_command(unit) == f"launchctl bootout gui/{os.getuid()}/{label}"
 
     # Equal content: no write and no restart.
     before = unit.path.stat().st_ino
@@ -102,6 +103,7 @@ def test_systemd_unit_text_quoting_and_mode(tmp_path: Path) -> None:
         "Restart=on-failure\n\n[Install]\nWantedBy=default.target\n"
     )
     assert supervisor.available()  # "degraded" still runs user units
+    assert supervisor.stop_command(unit) == f"systemctl --user stop {unit.name}"
     assert supervisor.install(unit) is True and _mode(unit.path) == 0o600
     supervisor.start(unit, replaced=True)
     assert runner.commands[-3:] == [

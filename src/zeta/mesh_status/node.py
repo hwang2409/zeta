@@ -17,6 +17,7 @@ from pathlib import Path
 
 from ..authority import wire as w
 from ..authority.join import JoinResult
+from ..config.settings import SettingsError
 from ..core.session import (
     SessionManager,
     account_home,
@@ -44,7 +45,7 @@ from ..resident import (
     read_resident_health,
 )
 from .receiver import EVENT_CHANGED, subscribe
-from .supervisor import Supervisor, SupervisorError
+from .supervisor import Supervisor, SupervisorError, Unit
 
 CANARY_SECONDS = 60.0
 HEALTH_SECONDS = 60.0
@@ -78,12 +79,13 @@ class NodeRefused(Exception):
         self.code, self.detail = code, detail
 
 
-def _refused(code: str, node: _Node) -> NodeRefused:
+def _refused(code: str, node: _Node, unit: Unit, supervisor: Supervisor) -> NodeRefused:
     detail = {
         "node_session_conflict": (f"session {node.session_id} does not have relay address {node.relay_address} "
                                   f"and senders [{', '.join(node.senders)}]; join never edits them"),
         "relay_address_conflict": f"another session on this home holds {node.relay_address}",
-        "node_session_busy": f"another process has session {node.session_id} open; stop it, then rerun zeta mesh join",
+        "node_session_busy": (f"another process has session {node.session_id} open; stop it (a supervised node: "
+                              f"{supervisor.stop_command(unit)}, unit {unit.path}), then rerun zeta mesh join"),
     }[code]
     return NodeRefused(code, detail)
 
@@ -140,11 +142,15 @@ def _preflight_home(home: Path, node: _Node, supervisor: Supervisor, executable:
             f"register project {node.project_id} on this device with a canonical integration root "
             "(zeta project create <name> --scope local --canonical-integration-root <dir>); "
             "the invite --project must name that project id"))
-    if supervisor.background_blocked(root):
+    blocked = next((path for path in (root, home) if supervisor.background_blocked(path)), None)
+    if blocked is not None:
         raise NodeSetupRequired("tcc", (
-            f"move {root} out of ~/Desktop, ~/Documents, ~/Downloads and /Volumes "
+            f"move {blocked} out of ~/Desktop, ~/Documents, ~/Downloads and /Volumes "
             f"(or grant {executable} Full Disk Access in System Settings), then rerun zeta mesh join"))
-    ready = check(LaunchInput(home=home, account_home=account_home(home), cwd=root, user_home=login_home()))
+    try:
+        ready = check(LaunchInput(home=home, account_home=account_home(home), cwd=root, user_home=login_home()))
+    except SettingsError as exc:
+        raise NodeSetupRequired("launcher_config", f"{exc}; fix settings.toml, then rerun zeta mesh join") from None
     if isinstance(ready, NeedsSetup):
         if ready.reason in ("home_unsafe", "settings_malformed", "settings_unsafe"):
             raise NodeSetupRequired("launcher_config", _setup_action(ready))
@@ -210,15 +216,21 @@ def _session_setup(exc: ResidentStartupError) -> Exception:
 async def _first_status(owner) -> str | None:
     """A new node session has no local status, and the heartbeat only refreshes one: publish it.
 
+    A rerun's stored status that was not delivered is sent again now, not at the next heartbeat.
     Returns the refusal code when the status cannot be signed (the owner swallows heartbeat refusals).
     """
     if owner is None:
         return "setup_required"
     try:
-        if (await owner.request("get", {}))["status"] is None:
+        local = await owner.request("get", {})
+        if local["status"] is None:
             await owner.request("publish", {"lanes": [], "blockers": [], "recent_merges": [], "expected_revision": 0})
+        elif local["delivery"] != "sent":
+            owner.changed()
     except w.AuthorityRefusal as exc:
         return exc.code
+    except OSError as exc:
+        return f"local status unreadable: {exc.strerror or type(exc).__name__}"
     return None
 
 
@@ -303,7 +315,7 @@ async def run_node(
     except w.AuthorityRefusal as exc:
         if exc.code not in ("node_session_conflict", "relay_address_conflict", "node_session_busy"):
             raise
-        raise _refused(exc.code, node) from None
+        raise _refused(exc.code, node, unit, supervisor) from None
 
 
 async def _run(home, join, node, prepared, unit, supervisor, emit, relay_transport, canary_seconds, health_seconds):
