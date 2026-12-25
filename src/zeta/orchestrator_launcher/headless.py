@@ -78,6 +78,16 @@ def start_resident(reservation: SpawnReservation, config: NodeConfig) -> Process
             lease.close()
 
 
+def _reap_start_failure(process, stderr_file, exc):
+    try:
+        exit_code = process.wait(_HANDOFF_REAP_SECONDS)
+    except subprocess.TimeoutExpired:
+        raise exc from None
+    stderr_file.seek(0, os.SEEK_END)
+    stderr_file.seek(max(0, stderr_file.tell() - _STDERR_TAIL))
+    raise ResidentStartFailed(exit_code, stderr_file.read().decode(errors="replace")) from exc
+
+
 def _start(reservation, executable, cwd, session, project, ticket, lease):
     parent, inherited = socket.socketpair()
     # Anonymous: start-up diagnostics only, never a stored artifact. The child drops it at handoff.
@@ -93,7 +103,9 @@ def _start(reservation, executable, cwd, session, project, ticket, lease):
         inherited.close()
         try:
             observed = identity(process.pid)
-            if observed is None or observed.zombie or observed.parent != os.getpid():
+            if observed is None or observed.zombie:
+                _reap_start_failure(process, stderr_file, OSError("launcher could not prove the child process"))
+            if observed.parent != os.getpid():
                 raise OSError("launcher could not prove the child process")
             proof = ProcessProof(process.pid, ":".join(map(str, observed.birth)), lease.epoch, ticket.generation)
             try:
@@ -102,13 +114,7 @@ def _start(reservation, executable, cwd, session, project, ticket, lease):
                       birth=observed.birth, commit=lambda _: reservation.commit(ticket, proof), inherited=True)
             except OSError as exc:
                 # A dead child closes its socket end, so its exit is already final or imminent.
-                try:
-                    exit_code = process.wait(_HANDOFF_REAP_SECONDS)
-                except subprocess.TimeoutExpired:
-                    raise exc from None
-                stderr_file.seek(0, os.SEEK_END)
-                stderr_file.seek(max(0, stderr_file.tell() - _STDERR_TAIL))
-                raise ResidentStartFailed(exit_code, stderr_file.read().decode(errors="replace")) from exc
+                _reap_start_failure(process, stderr_file, exc)
             return proof
         finally:
             # Keep no second state owner; only reap the OS child if this parent survives.

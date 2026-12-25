@@ -10,7 +10,7 @@ from threading import Event, current_thread
 
 import pytest
 
-from tests.support.owned import hang_guard
+from tests.support.owned import await_or_fail, hang_guard
 from tests.test_authority_policy import NOW, key_id, make_trust, sign
 from zeta.authority import AuthorityRefusal
 from zeta.authority import wire as w
@@ -87,8 +87,18 @@ def observation_clock(monkeypatch):
 
 
 @pytest.fixture
-def pair(tmp_path):
+def pair(tmp_path, monkeypatch):
+    from zeta.mesh_status import receiver as receiver_module
+
     trust = make_trust(tmp_path / "test-home", epoch=27)
+
+    class ReceiverClock:
+        @staticmethod
+        def now(_timezone):
+            return trust.clock()
+
+    # test-contract: seam keep every MeshStatusReceiver in this test home on the fixture clock.
+    monkeypatch.setattr(receiver_module, "datetime", ReceiverClock)
     trust.bootstrap(grants=[GRANT])
     certificate = trust.install(status_certificate(trust))
     directory = trust.home / "test-session"
@@ -481,18 +491,13 @@ def test_real_tui_render_labels_parent_and_invalidation():
 
 @pytest.mark.asyncio
 @pytest.mark.platform
-async def test_real_serve_socket_negotiates_status_and_removes_invalidated_view(pair, monkeypatch):
+async def test_real_serve_socket_negotiates_status_and_removes_invalidated_view(pair):
     import asyncio
 
     from tests.test_server import _connect, _event, _request, _socket_path, close_serve
     from zeta.server import ZetaServer
 
     trust, producer, receiver, _ = pair
-    from functools import partial
-
-    from zeta.server.handlers.resources import mesh_status as status_resource
-
-    monkeypatch.setattr(status_resource, "MeshStatusReceiver", partial(MeshStatusReceiver, clock=trust.clock))
     server = ZetaServer(home=trust.home, socket_path=_socket_path(trust.home), provider="codex")
     reader, writer = await _connect(server)
     other_writer = None
@@ -531,6 +536,10 @@ async def test_real_serve_socket_negotiates_status_and_removes_invalidated_view(
         old_status_frames = await _request(other_reader, other_writer, 2, "status", {})
         assert "mesh_status" not in old_status_frames[-1]["result"]
         assert all(frame.get("params", {}).get("event") != "mesh_status_verified" for frame in old_status_frames)
+        owner = server.controllers.attached().runtime.loop.mesh_status_owner
+        assert owner is not None
+        # test-contract: seam exercise the session StatusOwner reconcile before the policy commit.
+        await await_or_fail(owner._reconcile(), what="status owner reconcile")
         policy = sign("policy", trust.successor(grants=[], issued_at=w.ts(trust.clock.now)), trust.operator)
         await asyncio.to_thread(lambda: trust.policy.activate_policy(policy, trust.policy.inspect().state_revision))
         event = await _event(reader, "mesh_status_invalidated")

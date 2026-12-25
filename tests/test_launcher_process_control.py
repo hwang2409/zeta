@@ -290,3 +290,68 @@ def test_handoff_to_a_live_silent_child_fails_typed_without_signalling_it(tmp_pa
             lease.close()
     finally:
         os.close(directory)
+
+
+@pytest.mark.platform
+@pytest.mark.parametrize("mode", ("zombie", "dead", "wrong_parent", "live_unidentified"))
+def test_headless_start_reaps_exited_child_at_identity_check_and_refuses_live_unproved(tmp_path, monkeypatch, mode):
+    import signal
+    from types import SimpleNamespace
+
+    from zeta.orchestrator_launcher import headless
+    from zeta.orchestrator_launcher.adapter import StartTicket
+    from zeta.orchestrator_launcher.headless import ResidentStartFailed
+    from zeta.tools._shared._external_identity import Identity
+
+    wrapper = tmp_path / "resident-wrapper"
+    exits = mode in {"zombie", "dead"}
+    script = 'echo "resident start failed" >&2\nexit 7\n' if exits else 'exec /bin/sleep 60\n'
+    wrapper.write_text("#!/bin/sh\n" + script)
+    wrapper.chmod(0o700)
+    spawned = []
+
+    def fake_identity(pid):
+        spawned.append(pid)
+        if mode == "zombie":
+            return Identity(pid, pid, pid, (1,), os.getpid(), True)
+        if mode == "wrong_parent":
+            return Identity(pid, pid, pid, (1,), 1, False)
+        return None
+
+    # test-contract: seam report a deterministic identity outcome immediately after Popen.
+    monkeypatch.setattr(headless, "identity", fake_identity)
+    if mode == "live_unidentified":
+        # test-contract: seam bound the reap wait when proving an unidentified live child is refused.
+        monkeypatch.setattr(headless, "_HANDOFF_REAP_SECONDS", 0.05)
+
+    directory = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        lease = SessionExecutionLease.acquire(directory, session_id="test", owner=OwnerHint("headless"))
+        try:
+            reservation = SimpleNamespace(home=tmp_path, device="receiver",
+                                          commit=lambda *_: pytest.fail("must not commit"))
+            ticket = StartTicket("sha256:" + "1" * 64, 1)
+            failure = None
+            try:
+                # test-contract: seam exercise headless._start directly to test its identity-check failure path.
+                headless._start(reservation, wrapper, tmp_path, "0" * 32, "p_" + "a" * 32, ticket, lease)
+            except Exception as exc:  # noqa: BLE001 - asserted below
+                failure = exc
+            if exits:
+                assert isinstance(failure, ResidentStartFailed) and failure.exit_code == 7, \
+                    f"launcher did not report the child exit: {failure!r}"
+                assert "resident start failed" in failure.stderr_tail
+                assert isinstance(failure.__cause__, OSError)
+            else:
+                assert isinstance(failure, OSError) and not isinstance(failure, ResidentStartFailed), \
+                    f"an unproved live child must be strictly refused, got {failure!r}"
+                assert "launcher could not prove the child process" in str(failure)
+        finally:
+            for pid in spawned:
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            lease.close()
+    finally:
+        os.close(directory)
