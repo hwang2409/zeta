@@ -93,6 +93,8 @@ EXIT_SIGINT = 130
 
 # Validation runs off the event loop, so a loaded machine gets more time than the interactive 2 s budget.
 RESIDENT_GIT_DISCOVERY_TIMEOUT = 30.0
+# Below the stop requester's two-second reply deadline, leaving time to commit the stop.
+_STOP_IDLE_WAIT_SECONDS = 1.0
 
 _SESSION_ID_RE = re.compile(r"[0-9a-f]{32}\Z")
 _ACTIVE_TURN_ABORT_WAIT_SECONDS = 5.0
@@ -1153,11 +1155,22 @@ class ResidentSession:
         reservation = SpawnReservation(self._home, handoff.device, handoff.operation_digest)
         path = await asyncio.to_thread(stop_path, self._home, handoff.operation_digest, lease.epoch, create=True)
 
+        def busy():
+            return bool(self._admission_closed or self._shutdown_event.is_set() or self._loop.has_running_work
+                        or self._notification_task is not None or self._loop._inbox_delivery_in_flight
+                        or self._loop.store.pending_approval_page_now(limit=1).items)
+
         async def accept(receipt_id):
-            if (self._admission_closed or self._shutdown_event.is_set()
-                    or not self._execution.idle_event.is_set() or self._loop.has_running_work
-                    or self._notification_task is not None or self._loop._inbox_delivery_in_flight
-                    or self._loop.store.pending_approval_page_now(limit=1).items):
+            # A routine poll pass is not work: wait for its boundary instead of refusing.
+            idle = self._execution.idle_event
+            if busy():
+                return False
+            with suppress(TimeoutError):
+                async with asyncio.timeout(_STOP_IDLE_WAIT_SECONDS):
+                    while not idle.is_set():
+                        await idle.wait()
+            # Check and close admission in one step, so no pass starts between them.
+            if busy() or not idle.is_set():
                 return False
             self._admission_closed = True
             cancellation = DeferredCancellation()
