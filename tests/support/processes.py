@@ -307,23 +307,41 @@ def wait_ready(
     *,
     what: str,
     timeout: float = SPAWN_DEADLINE_SECONDS,
+    process: Process | None = None,
 ) -> object:
     """Wait for a spawned child's ready signal; on timeout, fail with the phase.
 
     A Queue item is returned. A Connection is only polled: the caller receives.
+    With `process`, fail at once with its exit code when it exits unready.
     """
-    if isinstance(source, Queue):
-        try:
-            return source.get(timeout=timeout)
-        except queue.Empty:
-            ready = False
-    elif isinstance(source, Connection):
-        ready = source.poll(timeout)
-    else:
-        ready = source.wait(timeout)
-    if not ready:
-        raise AssertionError(f"{what}: spawned child not ready after {timeout}s")
-    return None
+
+    def ready_within(seconds: float) -> tuple[bool, object]:
+        if isinstance(source, Queue):
+            try:
+                return True, source.get(timeout=seconds)
+            except queue.Empty:
+                return False, None
+        if isinstance(source, Connection):
+            return source.poll(seconds), None
+        return source.wait(seconds), None
+
+    deadline = time.monotonic() + timeout
+    while True:
+        remaining = max(0.0, deadline - time.monotonic())
+        step = remaining if process is None else min(remaining, 0.1)
+        ready, item = ready_within(step)
+        if ready:
+            return item
+        if process is not None and not process.is_alive():
+            # the signal can still be in flight from a child that sent it and exited
+            ready, item = ready_within(0.1)
+            if ready:
+                return item
+            raise AssertionError(
+                f"{what}: spawned child exited with code {process.exitcode} before ready"
+            )
+        if remaining <= step:
+            raise AssertionError(f"{what}: spawned child not ready after {timeout}s")
 
 
 async def readline_ready(
