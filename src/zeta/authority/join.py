@@ -270,16 +270,15 @@ class _RelaySession:
                 raise w.AuthorityRefusal("relay_join_failed") from None
             attempt += 1
 
-    async def send(self, message_id: str, to: str, title: str, body: str) -> None:
-        """Send one info message; a 401 rejoins and the retry uses the new join."""
+    async def try_send(self, message_id: str, to: str, title: str, body: str) -> bool:
+        """One info send (a 401 rejoins first): True when the relay stored it, False when it is worth a retry."""
         from ..relay.client import RelayError, RelayProtocolError, RelayTransportError
 
-        attempt = 0
         while True:
             self.time_left()
             try:
                 await self.client.send(self.join, message_id, to, "info", title, body)
-                return
+                return True
             except RelayError as exc:
                 if exc.status == 409 and exc.code == "id_conflict":
                     raise w.AuthorityRefusal("relay_id_conflict") from None
@@ -292,6 +291,12 @@ class _RelaySession:
                 pass
             except RelayProtocolError:
                 raise w.AuthorityRefusal("relay_send_failed") from None
+            return False
+
+    async def send(self, message_id: str, to: str, title: str, body: str) -> None:
+        """Send one info message; retry with backoff until it is stored or time runs out."""
+        attempt = 0
+        while not await self.try_send(message_id, to, title, body):
             await self._pause(attempt)
             attempt += 1
 
@@ -374,7 +379,7 @@ class _RelaySession:
             await self._leave_quietly()
 
 
-def _check_invite_preconditions(
+def check_invite_preconditions(
     policy: AuthorityPolicy,
     *,
     device_id: str,
@@ -409,12 +414,17 @@ def _check_invite_preconditions(
     resolved_recipient = status_recipient if status_recipient is not None else issuer["status_recipient"]
     w.require(resolved_recipient is not None, "status_recipient_required")
 
+    return snapshot, pinned_policy, resolved_recipient, relay_credential(policy.home)
+
+
+def relay_credential(home: Path) -> Credential:
+    """This home's relay credential, or the refusal that tells the operator to enroll it."""
     try:
-        cred = load_credential(policy.home)
+        cred = load_credential(home)
     except CredentialError:
         raise w.AuthorityRefusal("relay_credential_unavailable") from None
     w.require(cred is not None, "relay_not_enrolled")
-    return snapshot, pinned_policy, resolved_recipient, cred
+    return cred
 
 
 def _valid_csr(message: Message, *, invite: dict, secret_key: bytes, expected_sender: str) -> dict | None:
@@ -472,7 +482,7 @@ async def run_invite(
     """
     with use_or_acquire_join_lock(policy.home, held_lock):
         snapshot, pinned_policy, resolved_recipient, cred = await asyncio.to_thread(
-            _check_invite_preconditions,
+            check_invite_preconditions,
             policy, device_id=device_id, project_id=project_id, status_recipient=status_recipient,
         )
         if relay_token is not None:

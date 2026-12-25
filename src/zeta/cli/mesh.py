@@ -22,8 +22,9 @@ from ..authority import (
 )
 from ..authority.autonomy_source import SOURCE_PATH
 from ..authority.controller_policy import PolicyUnavailable, offline_command
-from ..authority.join import STATUS_GRANT_HINT
-from ..storage_format import StorageFormatError
+from ..authority.distribution import DistributeResult, run_distribute
+from ..authority.join import STATUS_GRANT_HINT, check_invite_preconditions
+from ..storage_format import StorageFeature, StorageFormatError, feature_enabled, verify
 from ._hidden_input import read_hidden_input
 
 _MAX_ANSWER_BYTES = 64
@@ -68,6 +69,7 @@ def add_mesh_parser(commands):
     invite.add_argument("--device", required=True, help="device id (also the device relay slug)")
     invite.add_argument("--project", required=True, help="project id for this device")
     invite.add_argument("--status-recipient", default=None, help="status recipient relay address (<machine>/<project>/<name>)")
+    actions.add_parser("distribute", help="send issued device certificates and the current policy over the relay")
     join = actions.add_parser("join", help="join this device to a mesh using a pasted invite")
     join.add_argument("--renew", action="store_true", help="rotate device key and request a renewed certificate")
 
@@ -109,6 +111,9 @@ async def _read_answer() -> str:
 
 def _invite(args, policy: AuthorityPolicy, home: Path) -> int:
     with join_lock(home) as lock:
+        # Refuse a home that cannot invite before the operator types a secret.
+        check_invite_preconditions(policy, device_id=args.device, project_id=args.project,
+                                   status_recipient=args.status_recipient)
         # Secrets are read before the event loop: a reader thread would ignore Ctrl-C and leave echo off.
         token = read_hidden_input("relay enrollment token (press enter to skip if device is already enrolled): ")
         invite_result = asyncio.run(run_invite(
@@ -121,14 +126,32 @@ def _invite(args, policy: AuthorityPolicy, home: Path) -> int:
             confirm=_confirm_pairing,
             held_lock=lock,
         ))
-    print("certificate sent", flush=True)
+        print("certificate sent", flush=True)
+        _report_distribution(asyncio.run(run_distribute(policy, held_lock=lock)))
     print(
         f"next (on status recipient {invite_result.status_recipient}, a non-launcher session): "
         f"add {invite_result.authority_address} and {invite_result.node_address} "
-        "to relay_assignment_senders (keep existing members in the full list)",
+        "to relay_assignment_senders (keep existing members in the full list), "
+        f"then run `zeta mesh distribute` here: until {invite_result.authority_address} is listed, "
+        "the recipient drops authority objects",
         flush=True,
     )
     return 0
+
+
+def _activate(args, policy: AuthorityPolicy, home: Path) -> int:
+    with join_lock(home) as lock:
+        result = AutonomySource(policy).activate(args.expected_state_revision, held_lock=lock)
+        print(json.dumps(asdict(result), sort_keys=True), flush=True)
+        if feature_enabled(verify(home).writer_epoch, StorageFeature.MESH_DEVICE_ISSUER):
+            _report_distribution(asyncio.run(run_distribute(policy, held_lock=lock)))
+    return 0
+
+
+def _report_distribution(result: DistributeResult) -> None:
+    if result.sent or result.pending:
+        pending = f"; pending (rerun `zeta mesh distribute`): {', '.join(result.pending)}" if result.pending else ""
+        _emit_warning(f"distributed {result.sent} authority object(s){pending}")
 
 
 def _join(args, policy: AuthorityPolicy, home: Path) -> int:
@@ -171,8 +194,10 @@ def run_mesh(args, home: Path) -> int:
         elif args.mesh_action == "inspect":
             result = asdict(policy.inspect())
         elif args.mesh_action == "autonomy":
+            return _activate(args, policy, home)
+        elif args.mesh_action == "distribute":
             with join_lock(home) as lock:
-                result = asdict(AutonomySource(policy).activate(args.expected_state_revision, held_lock=lock))
+                result = asdict(asyncio.run(run_distribute(policy, held_lock=lock)))
         elif args.mesh_action == "status-receivers":
             from ..mesh_status.receiver import MeshStatusReceiver
             from ..storage_format import offline_home

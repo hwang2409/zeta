@@ -1190,3 +1190,237 @@ async def test_refused_control_rows_are_acked_and_do_not_block_signed_work(tmp_p
         await h.bridge.aclose()
         await asyncio.to_thread(manager._storage_lease.close)
         await asyncio.to_thread(registry._storage_lease.close)
+
+
+async def _authority_receiver(tmp_path, monkeypatch, *, allowed):
+    """A Secure Enclave authority home and a receiver home that trusts the same roots, on one fake relay."""
+    from tests.test_authority_policy import NOW
+    from tests.test_mesh_join import _setup_authority_sync
+    from zeta.authority import AuthorityPolicy, JoinPins, wire
+    from zeta.authority.issuance import read_issuer
+    from zeta.core.session import SessionManager
+
+    # test-contract: seam hold authority time fixed for throwaway signed objects
+    monkeypatch.setattr(AuthorityPolicy, "_now", lambda _: NOW)
+    auth_home, clock, authority, adapter = await asyncio.to_thread(_setup_authority_sync, tmp_path / "authority")
+    home, registry, _, project = await asyncio.to_thread(_projects, tmp_path)
+    h = _Harness(home, registry, project.project_id)
+    snap = await asyncio.to_thread(authority.prepare_device_issuance)
+    rooted = (await asyncio.to_thread(read_issuer, auth_home))["policies"][snap.policy_head_digest]
+    roots = wire.canonical({"operator_root": snap.operator_root, "recovery_root": snap.recovery_root})
+    pins = JoinPins(snap.operator_key_id, snap.recovery_key_id, snap.policy_id, snap.policy_revision,
+                    snap.policy_head_digest)
+    await asyncio.to_thread(AuthorityPolicy(home).install_joined, roots, rooted, pins)
+    manager = await asyncio.to_thread(SessionManager, home)
+    opened = await asyncio.to_thread(manager.create, provider="codex", model="offline", cwd=tmp_path,
+                                     project_id=project.project_id)
+    session = opened.metadata.session_id
+    try:
+        if allowed:
+            await asyncio.to_thread(manager.set_relay_assignment_senders, opened.metadata, ("laptop/mesh/authority",))
+    finally:
+        await asyncio.to_thread(opened.store.close)
+    h.bridge = h.make_bridge(home, session=session)
+    await _enroll(h, home)
+    fake = h.wire.fake
+    credential = await exchange_enrollment(ORIGIN, "laptop", fake.issue_token(), transport=fake.transport)
+    await asyncio.to_thread(save_credential, auth_home, credential)
+    await h.join()
+    return h, manager, session, authority, adapter, clock, rooted
+
+
+def _issue(authority, adapter, device, recipient):
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    from tests.test_authority_policy import b64, public
+    from zeta.authority import issue_device_certificate
+
+    return issue_device_certificate(
+        authority, device_id=device, project_id="zeta", subject_public_key=b64(public(Ed25519PrivateKey.generate())),
+        status_recipient=recipient, adapter_factory=lambda: adapter,
+    )
+
+
+def _receiver_certificates(home):
+    from zeta.authority import AuthorityPolicy
+
+    snapshot = AuthorityPolicy(home).prepare_device_issuance()
+    return {row["certificate_id"]: row["status"] for row in snapshot.certificates}, snapshot.policy_revision
+
+
+async def _distribute(h, authority):
+    from zeta.authority.distribution import run_distribute
+
+    return await await_or_fail(
+        run_distribute(authority, transport=h.wire, timeout=0.5, retry_delays=(0.01,)), what="distribute run")
+
+
+async def _acks(h, count):
+    return [await h.wire.next("ack") for _ in range(count)]
+
+
+def _drain_sends(h):
+    sent = []
+    while not h.wire.events["send"].empty():
+        sent.append(h.wire.events["send"].get_nowait())
+    return sent
+
+
+@pytest.mark.asyncio
+async def test_distribute_rerun_after_a_terminal_reject_gets_new_ids_and_retries_in_a_run_reuse_them(
+    tmp_path, monkeypatch,
+):
+    h, manager, session, authority, adapter, _, _ = await _authority_receiver(tmp_path, monkeypatch, allowed=False)
+    try:
+        issued = await asyncio.to_thread(_issue, authority, adapter, "mini", h.address)
+        first = await _distribute(h, authority)
+        # The receiver does not list the authority sender yet: both rows are dropped and acked.
+        assert first.sent == 2 and first.pending == ("mini/zeta/node",)
+        await _acks(h, 2)
+        assert (await asyncio.to_thread(_receiver_certificates, h.home))[0] == {}
+        first_ids = {row["to"]: row["id"] for row in _drain_sends(h)}
+
+        opened = await asyncio.to_thread(manager.open, session)
+        try:
+            await asyncio.to_thread(manager.set_relay_assignment_senders, opened.metadata, ("laptop/mesh/authority",))
+        finally:
+            await asyncio.to_thread(opened.store.close)
+
+        lost = []
+
+        async def lose_response(request):
+            # The relay stores the row, but the authority never sees the answer and retries.
+            if json.loads(request.content)["to"] != h.address or lost:
+                h.wire.faults["send"].append(lose_response)
+                return await h.wire.fake.handle(request)
+            lost.append(await h.wire.fake.handle(request))
+            raise httpx.ReadError("send response lost")
+
+        h.wire.faults["send"].append(lose_response)
+        second = await _distribute(h, authority)
+        h.wire.faults["send"].clear()
+        assert second.sent == 2 and lost
+        await _acks(h, 2)
+        certificates, _ = await asyncio.to_thread(_receiver_certificates, h.home)
+        assert certificates == {issued.certificate_id: "active"}
+        sends = _drain_sends(h)
+        by_target = defaultdict(set)
+        for row in sends:
+            by_target[(row["to"], row["body"])].add(row["id"])
+        assert len([row for row in sends if row["to"] == h.address]) == 3, "the lost answer was retried once"
+        assert all(len(ids) == 1 for ids in by_target.values()), "a retry in one run changed the message id"
+        assert not {row["id"] for row in sends} & set(first_ids.values()), "a rerun reused a message id"
+        assert h.wire.calls["ack"] == 4, "the relay delivered a retried row twice"
+    finally:
+        await h.bridge.aclose()
+        await asyncio.to_thread(manager._storage_lease.close)
+        await asyncio.to_thread(h.inbox.registry._storage_lease.close)
+
+
+@pytest.mark.asyncio
+async def test_authority_object_refusals_are_acked_and_a_policy_jump_applies_revocations(tmp_path, monkeypatch):
+    import secrets
+
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    from tests.test_authority_policy import b64, public
+    from tests.test_autonomy_source import write_source
+    from tests.test_mesh_join import STATUS_GRANT_REV2_SOURCE, _setup_authority_sync
+    from zeta.authority import AutonomySource, wire
+    from zeta.authority import root_authorization as r
+    from zeta.authority.distribution import TITLE, encode_object
+    from zeta.authority.join_wire import authority_relay_session_id
+    from zeta.relay.client import RelayClient
+    from zeta.relay.credential import load_credential
+
+    h, manager, _, authority, adapter, clock, rev1 = await _authority_receiver(tmp_path, monkeypatch, allowed=True)
+    try:
+        kept = await asyncio.to_thread(_issue, authority, adapter, "mini", h.address)
+        revoked = await asyncio.to_thread(_issue, authority, adapter, "pad", h.address)
+        assert (await _distribute(h, authority)).sent == 3
+        await _acks(h, 3)
+        assert (await asyncio.to_thread(_receiver_certificates, h.home)) == (
+            {kept.certificate_id: "active", revoked.certificate_id: "active"}, 1)
+
+        subject = revoked.certificate["tbs"]["subject_key_id"]
+        row = f'[{{kind = "subject_key", id = "{subject}", effective_at = "{wire.ts(clock.now)}"}}]'
+        jump = STATUS_GRANT_REV2_SOURCE.replace("revision = 2", "revision = 3").replace(
+            "revocations = []", f"revocations = {row}")
+
+        def activate_twice():
+            source = AutonomySource(authority, clock=clock, adapter_factory=lambda: adapter)
+            for text in (STATUS_GRANT_REV2_SOURCE, jump):
+                write_source(authority.home, text.encode())
+                source.activate(authority.inspect().state_revision)
+
+        await asyncio.to_thread(activate_twice)
+        # Revision 3 skips revision 2 on the receiver; the revoked certificate is not sent again.
+        assert (await _distribute(h, authority)).sent == 2
+        await _acks(h, 2)
+        assert (await asyncio.to_thread(_receiver_certificates, h.home)) == (
+            {kept.certificate_id: "active", revoked.certificate_id: "revoked"}, 3)
+
+        other_home, _, other, other_adapter = await asyncio.to_thread(_setup_authority_sync, tmp_path / "other")
+        foreign = await asyncio.to_thread(_issue, other, other_adapter, "mini", h.address)
+        stranger = await asyncio.to_thread(_issue, authority, adapter, "stranger", h.address)
+        snap = await asyncio.to_thread(authority.prepare_device_issuance)
+        agent_tbs = {**kept.certificate["tbs"], "kind": "trusted_agent", "principal": "trusted_agent",
+                     "source_ceiling": ["mesh_agent"], "capability_ceiling": ["work.request"]}
+        agent_tbs["subject_public_key"] = b64(public(Ed25519PrivateKey.generate()))
+        agent_tbs["subject_key_id"] = wire.sha(wire.binary(agent_tbs["subject_public_key"], 32))
+        r.validate_tbs("certificate", agent_tbs)
+        agent = {"tbs": agent_tbs, "root_proof": adapter.sign(snap.operator_root, r.expectation("certificate", agent_tbs))}
+        fake = h.wire.fake
+        other_credential = await exchange_enrollment(ORIGIN, "other", fake.issue_token(), transport=fake.transport)
+        rows = [
+            ("laptop", foreign.certificate, "certificate"),   # another root
+            ("laptop", agent, "certificate"),                 # not a device certificate
+            ("laptop", revoked.certificate, "certificate"),   # revoked subject
+            ("laptop", rev1, "policy"),                       # older policy revision
+            ("other", stranger.certificate, "certificate"),   # sender not listed
+        ]
+        credentials = {"laptop": await asyncio.to_thread(load_credential, authority.home), "other": other_credential}
+        for slug, rooted, kind in rows:
+            async with RelayClient(credentials[slug], transport=h.wire) as client:
+                join = await client.join("mesh", authority_relay_session_id(snap.operator_key_id), "authority")
+                await client.send(join, secrets.token_hex(16), h.address, "info", TITLE, encode_object(kind, rooted))
+                await client.leave(join)
+        await _acks(h, len(rows))
+        assert (await asyncio.to_thread(_receiver_certificates, h.home)) == (
+            {kept.certificate_id: "active", revoked.certificate_id: "revoked"}, 3)
+        assert other_home.exists()
+    finally:
+        await h.bridge.aclose()
+        await asyncio.to_thread(manager._storage_lease.close)
+        await asyncio.to_thread(h.inbox.registry._storage_lease.close)
+
+
+@pytest.mark.asyncio
+async def test_authority_object_local_lock_failure_leaves_the_cursor_unacked(tmp_path, monkeypatch):
+    import errno
+    from pathlib import Path
+
+    from zeta.authority import store
+
+    h, manager, _, authority, adapter, _, _ = await _authority_receiver(tmp_path, monkeypatch, allowed=True)
+    try:
+        issued = await asyncio.to_thread(_issue, authority, adapter, "mini", h.address)
+        real, failed = store.locked, []
+
+        def busy_once(home, *args, **kwargs):
+            if Path(home) == h.home.absolute() and not failed:
+                failed.append(home)
+                raise BlockingIOError(errno.EAGAIN, "authority lock busy")
+            return real(home, *args, **kwargs)
+
+        monkeypatch.setattr(store, "locked", busy_once)
+        assert (await _distribute(h, authority)).sent == 2
+        gate = await h.clock.pending(1)
+        assert failed and h.wire.calls["ack"] == 0, "a local lock failure acked the row"
+        gate.set()
+        assert await _acks(h, 2) == [{"cursor": 1}, {"cursor": 2}]
+        assert (await asyncio.to_thread(_receiver_certificates, h.home))[0] == {issued.certificate_id: "active"}
+    finally:
+        await h.bridge.aclose()
+        await asyncio.to_thread(manager._storage_lease.close)
+        await asyncio.to_thread(h.inbox.registry._storage_lease.close)

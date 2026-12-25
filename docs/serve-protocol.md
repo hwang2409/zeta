@@ -4643,19 +4643,103 @@ flowchart LR
   status separates `root_authorization` from `parent_root_authorization`. an
   unavailable projection contains only `availability` and `code`; discard old rows.
 
-### distribute an autonomy policy (`mesh_authority_v1` feature)
+### distribute authority objects (`mesh_authority_v1` feature)
 
-```text
-$ZETA_HOME/mesh/autonomy.toml → local activation → result.policy → mesh_activate_policy on another home
+```mermaid
+flowchart LR
+    A["authority home<br/>mesh/issuer.json"] -- "device certificates + policy" --> F["status recipient session"]
+    A -- "policy" --> N["each device node session<br/>device/project/node"]
+    F --> G{"sender listed in relay_assignment_senders<br/>and same operator root?"}
+    N --> G
+    G -- "yes" --> I["install device certificate or adopt a newer policy, ack"]
+    G -- "no, or refused" --> D["drop, ack"]
+    G -- "local lock failure" --> R["leave the cursor unacked, retry"]
 ```
 
-Run `zeta mesh autonomy activate --expected-state-revision N` locally with the enrolled
-Secure Enclave operator root. The fixed source must be an owner-only, single-link,
-regular file with mode `0600` in the private `mesh` directory. There is no
-home-root fallback. The CLI emits `policy` (`{tbs, root_proof}`) and
-`projection`. Send only `policy` as the `policy` parameter of the existing
-`mesh_activate_policy` method, with `expected_state_revision` from the receiving
-home's `mesh_inspect`. Runtime admission reads the committed authority state, not TOML.
+Run `zeta mesh distribute` on the authority home (the home where `zeta mesh setup-root`
+ran). It sends each unexpired, unrevoked issued device certificate to the stored status
+recipient, and the current rooted policy to the recipient and to every issued device's
+`<device>/<project>/node` session, as `info` rows titled `zeta.mesh.authority-object.v1`
+from `<root-slug>/mesh/authority`. `zeta mesh invite` runs it after `certificate sent`, and
+`zeta mesh autonomy activate --expected-state-revision N` runs it after the commit. Each run
+uses new message ids, so a rerun queues new copies; retries inside one run reuse their ids.
+Targets still offline after 2 minutes print as `pending`: rerun `zeta mesh distribute`.
+
+A receiving session accepts only `device` certificates and only policies with a higher
+revision under the operator root it already trusts. A policy can skip revisions; its
+revocations apply to the stored certificates. Effects show in `mesh_inspect` and as the
+existing `authority_changed` status notices. There is no new event.
+
+Fallback for a policy over 60 KiB: send the `policy` that `autonomy activate` prints as the
+`policy` parameter of `mesh_activate_policy` on each home, with `expected_state_revision`
+from that home's `mesh_inspect`.
+
+### join a device
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant O as operator
+    participant A as authority home (root)
+    participant R as relay
+    participant D as new device home
+    participant F as status recipient
+    O->>A: zeta mesh invite --device D --project P [--status-recipient F]
+    A-->>O: invite (hidden secret, root pins, policy pin)
+    O->>D: zeta mesh join, paste invite at the hidden prompt (ssh is fine)
+    D->>R: certificate request (MAC under the invite secret)
+    R->>A: certificate request
+    D-->>O: pairing code
+    O->>A: same code? y, then Touch ID
+    A->>R: policy + device certificate for D
+    R->>D: install roots, policy, certificate
+    A-->>O: certificate sent, sender step
+    O->>F: add root-slug/mesh/authority and D/P/node to the senders
+    O->>A: zeta mesh distribute
+    A->>R: certificate + policy
+    R->>F: install
+```
+
+Setup. The root machine is chosen at setup time: it is the home where `setup-root` runs.
+It can be a laptop that the operator carries; other homes then join headless over ssh.
+
+1. root home: `zeta relay enroll --server <relay> --machine <root-slug>`.
+2. root home: put the grant `{capability = "status.publish", projects = ["*"], machines = ["*"], conditions = []}`
+   in `mesh/autonomy.toml` (revision 1), then
+   `zeta mesh setup-root --recovery-public-key recovery.pub`. Keep the recovery private key offline.
+3. root home: `zeta mesh invite --device <slug> --project <P> --status-recipient <F address>`.
+   The flag is required on the first invite. Press enter at the token prompt when the device
+   already has a relay credential.
+4. device (for example `ssh mini`): `zeta mesh join`, paste the invite, read the pairing code.
+5. root home: compare the code, answer `y`, approve Touch ID. It prints `certificate sent`.
+6. status recipient F (a session that is not a launcher session): add `<root-slug>/mesh/authority`
+   and `<slug>/<P>/node` to `relay_assignment_senders`. The set replaces the list, so keep the
+   current members.
+7. root home: always run `zeta mesh distribute` after step 6. Before step 6, F drops and acks
+   the copies that `invite` sent, so F has the certificate only after this rerun.
+
+Limits with a laptop root:
+
+| limit | effect |
+|---|---|
+| each signature is one Touch ID prompt on the root machine | each join, 30-day renew, policy activation, and one-way tap needs the operator at the logged-in laptop |
+| `invite` over ssh into the root machine | expected to fail with `interaction_not_allowed` |
+| front-door certificate window is 24 h | a front door needs a root act every day |
+| the root expires after at most 366 days | it must be replaced before then |
+| laptop closed or offline | nothing new is approved; current certificates and policy keep working until they expire |
+| laptop lost | replace the root with `zeta mesh recover` and the offline recovery key |
+
+Revoke a device by its subject key, then activate (one tap) so `distribute` pushes the policy:
+
+```toml
+revocations = [{kind = "subject_key", id = "<subject_key_id>", effective_at = "<UTC timestamp>"}]
+```
+
+A new row takes the activation time. Revoke the device's relay machine on `/relay` by hand.
+
+Live-use gate: this flow runs only on the agent-mesh feature branch with temporary homes.
+The port to main and each `zeta storage-format advance` of a real home are one-way doors
+(older binaries refuse the advanced home) and need the operator's go.
 
 ### mesh status (`mesh_status_v1` feature)
 
