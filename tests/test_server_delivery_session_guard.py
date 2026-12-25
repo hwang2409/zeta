@@ -157,7 +157,9 @@ async def test_mismatched_session_id_delivers_nothing_before_delivery_id_lookup(
         expected = "queued" if method == "steer" else "delivered"
         assert status["result"]["status"] == expected
 
-        # a retry of the delivered id aimed at another session is still rejected
+        # a retry of the delivered id aimed at another session is still rejected;
+        # the turn writes its own start rows after the reply, so snapshot once it runs
+        await await_or_fail(backend.started.wait(), what="turn start")
         rows_after_match = [entry.id for entry in resident_entries(store)]
         before, retried = await _call(
             reader, writer, 8, method, _params(method, "other-session", "g1")

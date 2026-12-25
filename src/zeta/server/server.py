@@ -471,16 +471,28 @@ class ZetaServer:
         )
         if (await self.refresh_home_settings())["settings_malformed"]:
             raise SessionError("settings.toml is malformed")
+        from .handlers.resources.mesh_status import watch_mesh_events
+
+        # Start the mesh watchers before any listener accepts or readiness is printed: a client
+        # that connects on readiness must never see this step fail and close the server.
+        self._stop_mesh_events = await watch_mesh_events(self)
         if self.port is None:
-            if self._prebound_socket is not None:
-                self._server = await asyncio.start_unix_server(
-                    self._accept, sock=self._prebound_socket, limit=MAX_FRAME_BYTES + 1
-                )
-            else:
-                self._unix_listener = await _UnixSocketListener.start(
-                    self.socket_path, self._accept
-                )
-                self._server = self._unix_listener.server
+            try:
+                if self._prebound_socket is not None:
+                    self._server = await asyncio.start_unix_server(
+                        self._accept, sock=self._prebound_socket, limit=MAX_FRAME_BYTES + 1
+                    )
+                else:
+                    self._unix_listener = await _UnixSocketListener.start(
+                        self.socket_path, self._accept
+                    )
+                    self._server = self._unix_listener.server
+            except BaseException:
+                # a refused unix listener leaves nothing running: stop the watchers this start began
+                stop, self._stop_mesh_events = self._stop_mesh_events, None
+                if stop is not None:
+                    await stop()
+                raise
         else:
             try:
                 self._server = await asyncio.start_server(
@@ -499,9 +511,6 @@ class ZetaServer:
             except BaseException:
                 await self.close()
                 raise
-        from .handlers.resources.mesh_status import watch_mesh_events
-
-        self._stop_mesh_events = await watch_mesh_events(self)
         self._idle_drain = asyncio.create_task(_drain_released_leases())
         if self._foreground_event_publisher is not None:
             self._foreground_subscription = self._foreground_event_publisher.subscribe()
