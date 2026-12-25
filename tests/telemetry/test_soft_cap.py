@@ -827,7 +827,11 @@ def test_pinned_reader_warning_exceeding_allowance_and_recovery(tmp_path: Path, 
                 timeout=10,
                 message="pinned reader did not publish pinned_reader warning",
             )
-            warned = writer.capacity.snapshot()
+            # Each timer tick retries reclaim: begin_reclaim publishes RECLAIMING until the busy
+            # checkpoint stalls it again, so read the state between retries under the step lock.
+            # test-contract: seam the writer exposes no public between-reclaim-steps hook.
+            with writer._step_lock:
+                warned = writer.capacity.snapshot()
             assert warned.capacity_state == CapacityState.RECLAIM_STALLED
             assert warned.warning_since_ns is not None
             refused = recorder.begin_final_body(
@@ -846,7 +850,9 @@ def test_pinned_reader_warning_exceeding_allowance_and_recovery(tmp_path: Path, 
                 os.write(fd2, b"P" * (overshoot_ceiling - cap + 131_072))
             finally:
                 os.close(fd2)
-            over = writer.capacity.sample("timer")
+            # test-contract: seam sample between reclaim retries, as above.
+            with writer._step_lock:
+                over = writer.capacity.sample("timer")
             assert over.peak_bytes is not None and over.peak_bytes > overshoot_ceiling
             assert over.capacity_warning == CapacityWarning.PINNED_READER
             assert over.capacity_state == CapacityState.RECLAIM_STALLED
