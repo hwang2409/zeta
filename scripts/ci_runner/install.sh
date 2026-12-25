@@ -8,7 +8,8 @@
 # password, hidden), two runner folders in its home, the root-owned job hook, and one
 # LaunchDaemon per runner that starts as soon as the runner is registered. It does not register
 # the runners: registration needs a token, and the registering machine does it over ssh as
-# ghrunner (see register below). Rerunning it is safe.
+# ghrunner (see register below). Rerunning it is safe; it stops both runners first, which ends
+# any job they are running.
 #
 # Register (from the machine with gh admin access; the token goes only to config.sh):
 #   for n in 1 2; do gh api -X POST repos/hwang2409/zeta/actions/runners/registration-token --jq .token |
@@ -47,12 +48,26 @@ if ! dscl . -read /Users/$user >/dev/null 2>&1; then
   dscl . -create /Users/$user Password '*'
   dscl . -create /Users/$user IsHidden 1
 fi
-dseditgroup -o edit -a $user -t user com.apple.access_ssh
+# The group exists only while Remote Login allows "only these users"; with "all users" any user may
+# ssh in. Never create it: that would lock everyone else out of ssh.
+if dscl . -read /Groups/com.apple.access_ssh >/dev/null 2>&1; then
+  dseditgroup -o edit -a $user -t user com.apple.access_ssh
+else
+  echo "note: Remote Login allows all users; $user needs no ssh group"
+fi
 
+# Stop the runners first: no job (which runs as $user) may change $home while root writes in it.
+for n in 1 2; do launchctl bootout system/dev.zeta.ghrunner.$n 2>/dev/null || true; done
+# $home belongs to $user, so root must not follow a link a job left there.
+for path in $home $home/.ssh $home/.ssh/authorized_keys; do
+  [ ! -L "$path" ] || { echo "refusing: $path is a symlink" >&2; exit 1; }
+done
 install -d -m 700 -o $user -g $user $home $home/.ssh
-printf '%s\n' "no-port-forwarding,no-agent-forwarding,no-X11-forwarding $pubkey" > $home/.ssh/authorized_keys
-chown $user:$user $home/.ssh/authorized_keys
-chmod 600 $home/.ssh/authorized_keys
+keyfile=$(mktemp /tmp/zeta-ghrunner-key.XXXXXX)
+printf '%s\n' "no-port-forwarding,no-agent-forwarding,no-X11-forwarding $pubkey" > "$keyfile"
+# install replaces the target file; it does not write through it.
+install -m 600 -o $user -g $user "$keyfile" $home/.ssh/authorized_keys
+rm -f "$keyfile"
 
 install -d -m 755 -o root -g wheel $hook_dir
 install -m 755 -o root -g wheel "$here/job_started.sh" $hook_dir/job_started.sh
@@ -106,7 +121,6 @@ for n in 1 2; do
 EOF
   chown root:wheel "$plist"
   chmod 644 "$plist"
-  launchctl bootout system/$label 2>/dev/null || true
   launchctl bootstrap system "$plist"
 done
 

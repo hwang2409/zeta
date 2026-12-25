@@ -32,6 +32,9 @@ can change `runs-on`. The runner's job-started hook (`scripts/ci_runner/job_star
 on the runner Mac) fails every job before its first step unless it is a push to main or a
 `pull_request` whose head repository is this one, in one of the two macOS workflows. Fork PR
 workflows also need a maintainer's approval (fork PR approval policy: all external contributors).
+The hook does not guard against same-repo code: `ghrunner` owns the runner folder, so a same-repo
+job can change the runner for later jobs. Only branches of this repository (write access) are
+trusted.
 
 GitHub has no fallback from an offline self-hosted runner: a job waits in the queue until the
 runner comes back (at most 24 hours). Turn the runner on with
