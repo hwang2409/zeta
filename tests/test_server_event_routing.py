@@ -38,7 +38,7 @@ async def test_event_routing_table(tmp_path: Path, transport: Transport, case: s
     if case == "notification-context":
         await asyncio.to_thread(advance, tmp_path, expected_epoch=0, target_epoch=17)
     elif case == "budget-config":
-        await asyncio.to_thread(advance, tmp_path, expected_epoch=0, target_epoch=22)
+        await asyncio.to_thread(advance, tmp_path, expected_epoch=0, target_epoch=23)
     server = replay_server(tmp_path, transport, _backend_factory)
     await server.start()
     clients = [await connect_replay(server, transport) for _ in range(2)]

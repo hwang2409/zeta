@@ -171,13 +171,13 @@ async def test_v1_and_v2_stay_legacy_until_set_then_migrate_losslessly(tmp_path:
     v1_bytes = (root1 / "session_tree_budget.json").read_bytes()
     assert json.loads(v1_bytes)["version"] == 1
 
-    advance(h1, expected_epoch=16, target_epoch=22)
+    advance(h1, expected_epoch=16, target_epoch=23)
 
     def _check_writer_cap() -> None:
-        with open_writer(h1, capability=22):
+        with open_writer(h1, capability=23):
             pass
         with pytest.raises(StorageFormatError):
-            open_writer(h1, capability=21)
+            open_writer(h1, capability=22)
 
     await asyncio.to_thread(_check_writer_cap)
 
@@ -209,7 +209,7 @@ async def test_v1_and_v2_stay_legacy_until_set_then_migrate_losslessly(tmp_path:
     assert v2_data["version"] == 2 and len(v2_data["outbox"]) == 1
     assert "generation_id" not in v2_data["outbox"][0]
 
-    advance(h2, expected_epoch=17, target_epoch=22)
+    advance(h2, expected_epoch=17, target_epoch=23)
     post2 = SessionTreeBudget(h2, _ROOT_ID, _OWNER, clock=clock)
     turn_after = await post2.admit_turn(_ROOT_SRC)
     assert turn_after.turn_ref_id is None
@@ -737,9 +737,9 @@ async def test_serve_negotiation_ownership_events_tui_and_whole_root_retention(
 ) -> None:
     caplog.set_level(logging.DEBUG)
 
-    # 1) Below epoch 22: hello omits session_tree_budget_set_v1, reports target 22, method returns -32601
-    old_home = tmp_path / "epoch21"
-    advance(old_home, expected_epoch=0, target_epoch=21)
+    # 1) Below epoch 23: hello omits session_tree_budget_set_v1, reports target 23, method returns -32601
+    old_home = tmp_path / "epoch22"
+    advance(old_home, expected_epoch=0, target_epoch=22)
     old_server = ZetaServer(
         home=old_home, port=0, provider="codex", backend_factory=lambda *_: (FakeBackend([]), "offline"),
     )
@@ -747,7 +747,7 @@ async def test_serve_negotiation_ownership_events_tui_and_whole_root_retention(
     try:
         hello_old = (await _hello(reader, writer, [FEATURE, WINDOW_FEATURE, SET_FEATURE]))["result"]
         assert SET_FEATURE not in hello_old["capabilities"]["features"]
-        assert hello_old["storage_upgrade"]["target_epoch"] == 22
+        assert hello_old["storage_upgrade"]["target_epoch"] == 23
         assert SET_FEATURE in hello_old["storage_upgrade"]["unavailable_features"]
         unneg = (await _request(reader, writer, 2, "session_tree_budget_set", {
             "session_id": _ROOT_ID, "operation_id": "x", "budget": None,
@@ -758,16 +758,16 @@ async def test_serve_negotiation_ownership_events_tui_and_whole_root_retention(
         await writer.wait_closed()
         await old_server.close()
 
-    # 2) Full epoch 22 serve E2E: negotiation, ownership, event field-gating, TUI render & status, resume cleared
-    home = tmp_path / "epoch22"
-    advance(home, expected_epoch=0, target_epoch=22)
+    # 2) Full epoch 23 serve E2E: negotiation, ownership, event field-gating, TUI render & status, resume cleared
+    home = tmp_path / "epoch23"
+    advance(home, expected_epoch=0, target_epoch=23)
     server = ZetaServer(
         home=home, port=0, provider="codex", backend_factory=lambda *_: (FakeBackend([]), "offline"),
     )
     owner_r, owner_w = await _connect(server)
     obs_nowin_r = obs_nowin_w = None
     try:
-        # Protocol 1.1 omits session_tree_budget_set_v1 on an epoch 22 home
+        # Protocol 1.1 omits session_tree_budget_set_v1 on an epoch 23 home
         p11_r, p11_w = await open_serve_tcp(server)
         try:
             h_p11 = (await _hello(
@@ -1035,7 +1035,7 @@ async def test_root_retention_removes_operation_directory_with_root(tmp_path: Pa
     from zeta.session_retention import RetentionPlanner, retention_authority
 
     home = tmp_path / "retention-home"
-    advance(home, expected_epoch=0, target_epoch=22)
+    advance(home, expected_epoch=0, target_epoch=23)
     def _seed_root() -> tuple[str, str]:
         manager = SessionManager(home)
         try:
@@ -1081,7 +1081,7 @@ async def test_root_retention_removes_operation_directory_with_root(tmp_path: Pa
 
 async def test_window_event_generation_id_is_field_gated_live_and_in_history(tmp_path: Path) -> None:
     home = tmp_path / "win-gate"
-    advance(home, expected_epoch=0, target_epoch=22)
+    advance(home, expected_epoch=0, target_epoch=23)
     server = ZetaServer(
         home=home, port=0, provider="codex", backend_factory=lambda *_: (FakeBackend([]), "offline"),
     )

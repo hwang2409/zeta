@@ -394,7 +394,7 @@ RESIDENT_V2_WINDOW_WIRE = {"kind": "utc_day", "warning_percents": [80]}
 
 
 async def test_serve_resident_budget_negotiation_v2_upgrade_and_status_projection(tmp_path):
-    advance(tmp_path, expected_epoch=0, target_epoch=22)
+    advance(tmp_path, expected_epoch=0, target_epoch=23)
     server = _server(tmp_path)
     reader, writer = await _connect(server)
     try:
@@ -538,7 +538,7 @@ async def test_serve_resident_health_feature_epoch_and_protocol_gating(tmp_path,
 
 async def test_serve_resident_budget_operation_id_retry_and_conflict(tmp_path):
     """new_session with operation_id carries assignment_limit for idempotent retry and conflict detection."""
-    advance(tmp_path, expected_epoch=0, target_epoch=22)
+    advance(tmp_path, expected_epoch=0, target_epoch=23)
     op_resident = "op-resident-idempotent-1"
     op_v2 = "op-v2-idempotent-2"
     resident_params = {

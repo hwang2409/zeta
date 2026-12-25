@@ -1950,4 +1950,7 @@ def test_idempotent_child_run_spawn_feature_requires_control_and_is_epoch_21_gat
         "session_tree_budget_set_v1",
         "resident_health_v1",
     }
-    assert storage_upgrade(22) is None
+    upgrade_22 = storage_upgrade(22)
+    assert upgrade_22 is not None
+    assert storage_upgrade_signal(upgrade_22)["unavailable_features"] == ["session_tree_budget_set_v1"]
+    assert storage_upgrade(23) is None

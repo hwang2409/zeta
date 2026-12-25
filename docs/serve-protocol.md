@@ -5928,8 +5928,8 @@ v1 ledger and operation bytes are unchanged and are not migrated.
 
 ### Replacing or clearing a root session-tree budget (`session_tree_budget_set_v1`)
 
-Protocol 1.2 at storage epoch 22 or later negotiates `session_tree_budget_set_v1`
-only with `session_tree_budget_v1`. On a home below epoch 22, `hello` omits
+Protocol 1.2 at storage epoch 23 or later negotiates `session_tree_budget_set_v1`
+only with `session_tree_budget_v1`. On a home below epoch 23, `hello` omits
 `session_tree_budget_set_v1`, lists it in `storage_upgrade.unavailable_features`,
 and calls to `session_tree_budget_set` fail with `-32601`.
 
@@ -6034,9 +6034,10 @@ Events:
   `zeta.session_tree_budget_window_event_v2` with `generation_id` (gated by
   `session_tree_budget_set_v1` on live events and history reads).
 
-Rollout: deploy the epoch-22 binary, stop all zeta processes using the home, run
-`zeta storage-format advance --expected-epoch 21 --target-epoch 22`, and restart.
-Old epoch-21 binaries refuse an epoch-22 home.
+Rollout: deploy the epoch-23 binary, stop all zeta processes using the home, run
+`zeta storage-format advance --expected-epoch 21 --target-epoch 23` (or
+`--expected-epoch 22 --target-epoch 23` on an epoch-22 home), and restart.
+Old epoch-21 and epoch-22 binaries refuse an epoch-23 home.
 
 ### Resident assignment budgets and health (`resident_health_v1`)
 
