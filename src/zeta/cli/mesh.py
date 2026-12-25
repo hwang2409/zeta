@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import sys
 from dataclasses import asdict
 from pathlib import Path
@@ -13,6 +14,7 @@ from ..authority import (
     AuthorityRefusal,
     AutonomySource,
     TrustedRootPins,
+    already_joined,
     join_lock,
     run_invite,
     run_join,
@@ -23,6 +25,8 @@ from ..authority.controller_policy import PolicyUnavailable, offline_command
 from ..authority.join import STATUS_GRANT_HINT
 from ..storage_format import StorageFormatError
 from ._hidden_input import read_hidden_input
+
+_MAX_ANSWER_BYTES = 64
 
 
 def add_mesh_parser(commands):
@@ -76,11 +80,77 @@ def _public_file(path: Path, limit: int) -> bytes:
     return data
 
 
-def _confirm_pairing(prompt: str) -> bool:
+async def _confirm_pairing(prompt: str) -> bool:
     sys.stderr.write(prompt)
     sys.stderr.flush()
-    answer = sys.stdin.readline().strip().lower()
-    return answer in {"y", "yes"}
+    answer = await _read_answer() if sys.stdin.isatty() else await asyncio.to_thread(sys.stdin.readline)
+    return answer.strip().lower() in {"y", "yes"}
+
+
+async def _read_answer() -> str:
+    """Read one short terminal line on the event loop, so one Ctrl-C cancels the wait (a thread read would not)."""
+    loop = asyncio.get_running_loop()
+    fd = sys.stdin.fileno()
+    readable = asyncio.Event()
+    data = bytearray()
+    loop.add_reader(fd, readable.set)
+    try:
+        while b"\n" not in data and len(data) < _MAX_ANSWER_BYTES:
+            readable.clear()
+            await readable.wait()
+            chunk = os.read(fd, _MAX_ANSWER_BYTES)
+            if not chunk:
+                break
+            data += chunk
+    finally:
+        loop.remove_reader(fd)
+    return data.split(b"\n", 1)[0].decode("utf-8", "replace")
+
+
+def _invite(args, policy: AuthorityPolicy, home: Path) -> int:
+    with join_lock(home) as lock:
+        # Secrets are read before the event loop: a reader thread would ignore Ctrl-C and leave echo off.
+        token = read_hidden_input("relay enrollment token (press enter to skip if device is already enrolled): ")
+        invite_result = asyncio.run(run_invite(
+            policy,
+            device_id=args.device,
+            project_id=args.project,
+            status_recipient=args.status_recipient,
+            relay_token=token.strip() or None,
+            emit_invite=_emit_line,
+            confirm=_confirm_pairing,
+            held_lock=lock,
+        ))
+    print("certificate sent", flush=True)
+    print(
+        f"next (on status recipient {invite_result.status_recipient}, a non-launcher session): "
+        f"add {invite_result.authority_address} and {invite_result.node_address} "
+        "to relay_assignment_senders (keep existing members in the full list)",
+        flush=True,
+    )
+    return 0
+
+
+def _join(args, policy: AuthorityPolicy, home: Path) -> int:
+    with join_lock(home) as lock:
+        join_result = None if args.renew else already_joined(policy, held_lock=lock)
+        if join_result is None:
+            invite = read_hidden_input("paste invite: ")
+            join_result = asyncio.run(run_join(
+                policy,
+                invite=invite,
+                renew=args.renew,
+                emit_pairing_code=lambda code: _emit_line(f"pairing code: {code}"),
+                emit_warning=_emit_warning,
+                held_lock=lock,
+            ))
+    status = "already joined" if join_result.already_joined else "joined"
+    print(
+        f"{status} {join_result.device_id} ({join_result.project_id}); "
+        f"certificate valid until {join_result.not_after}",
+        flush=True,
+    )
+    return 0
 
 
 def _emit_line(text: str) -> None:
@@ -119,44 +189,9 @@ def run_mesh(args, home: Path) -> int:
             with policy._offline_setup() as auth:
                 result = asdict(policy.recover_offline(_public_file(args.file, 32 << 10), auth))
         elif args.mesh_action == "invite":
-            with join_lock(home) as lock:
-                invite_result = asyncio.run(run_invite(
-                    policy,
-                    device_id=args.device,
-                    project_id=args.project,
-                    status_recipient=args.status_recipient,
-                    read_relay_token=lambda: read_hidden_input(
-                        "relay enrollment token (press enter to skip if device is already enrolled): ",
-                    ),
-                    emit_invite=_emit_line,
-                    confirm=_confirm_pairing,
-                    held_lock=lock,
-                ))
-            print("certificate sent", flush=True)
-            print(
-                f"next (on status recipient {invite_result.status_recipient}, a non-launcher session): "
-                f"add {invite_result.authority_address} and {invite_result.node_address} "
-                "to relay_assignment_senders (keep existing members in the full list)",
-                flush=True,
-            )
-            return 0
+            return _invite(args, policy, home)
         elif args.mesh_action == "join":
-            with join_lock(home) as lock:
-                join_result = asyncio.run(run_join(
-                    policy,
-                    renew=args.renew,
-                    read_invite=lambda: read_hidden_input("paste invite: "),
-                    emit_pairing_code=lambda code: _emit_line(f"pairing code: {code}"),
-                    emit_warning=_emit_warning,
-                    held_lock=lock,
-                ))
-            status = "already joined" if join_result.already_joined else "joined"
-            print(
-                f"{status} {join_result.device_id} ({join_result.project_id}); "
-                f"certificate valid until {join_result.not_after}",
-                flush=True,
-            )
-            return 0
+            return _join(args, policy, home)
         else:
             result = {"certificate_id": policy.install_certificate(_public_file(args.file, 64 << 10))}
     except AuthorityRefusal as exc:

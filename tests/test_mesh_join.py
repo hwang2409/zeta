@@ -10,6 +10,8 @@ import select
 import signal
 import subprocess
 import sys
+import time
+from collections.abc import Awaitable, Callable
 from datetime import timedelta
 from pathlib import Path
 
@@ -26,6 +28,7 @@ from zeta.authority import (
     AuthorityPolicy,
     AuthorityRefusal,
     AutonomySource,
+    already_joined,
     join_lock,
     run_invite,
     run_join,
@@ -37,7 +40,6 @@ from zeta.authority import join_wire as jw
 from zeta.authority import root_authorization as r
 from zeta.authority import wire as w
 from zeta.cli import mesh as mesh_cli
-from zeta.cli.main import main
 from zeta.mesh_status import device_key
 from zeta.relay.client import RelayClient, exchange_enrollment
 from zeta.relay.credential import Credential, save_credential
@@ -92,6 +94,13 @@ async def _fast_sleep(_seconds: float) -> None:
     await asyncio.sleep(0)
 
 
+def _confirm_when(check: Callable[[str], bool]) -> Callable[[str], Awaitable[bool]]:
+    async def confirm(prompt: str) -> bool:
+        return await asyncio.to_thread(check, prompt)
+
+    return confirm
+
+
 def _read_available(fd: int, timeout: float = 0.2) -> bytes:
     chunks = bytearray()
     while True:
@@ -110,78 +119,113 @@ def _read_available(fd: int, timeout: float = 0.2) -> bytes:
 
 
 _PTY_CHILD_SCRIPT = r"""
-import json, os, sys, termios
+import asyncio, json, sys, termios
+from pathlib import Path
 from zeta.authority import AuthorityRefusal
-from zeta.cli._hidden_input import read_hidden_input
 
-case = sys.argv[1]
-result_path = sys.argv[2]
-expected_len = int(sys.argv[3])
+case, result_path = sys.argv[1], sys.argv[2]
+
+
+def run():
+    if case == "cli_join":
+        # The real CLI path: `zeta mesh join` with no device.json prompts for the invite.
+        from zeta.cli.main import main
+        return main(["mesh", "join"])
+    if case == "cli_confirm":
+        # The real authority protocol awaiting the CLI's pairing confirm, as `zeta mesh invite` runs it.
+        from tests.test_mesh_join import pairing_confirm_scenario
+        return asyncio.run(pairing_confirm_scenario(Path(sys.argv[3])))
+    from zeta.cli._hidden_input import read_hidden_input
+    return read_hidden_input("PROMPT> ")
+
+
 stdin_fd = sys.stdin.fileno()
 before = termios.tcgetattr(stdin_fd)
 status = "ok"
 value = ""
 try:
-    value = read_hidden_input("PROMPT> ")
+    returned = run()
+    value = returned if isinstance(returned, str) else ""
 except AuthorityRefusal as exc:
     status = f"refusal:{exc.code}"
 except KeyboardInterrupt:
     status = "sigint"
 after = termios.tcgetattr(stdin_fd)
 with open(result_path, "w", encoding="utf-8") as out:
-    json.dump({
-        "status": status,
-        "length": len(value),
-        "prefix": value[:14] if case == "long" else "",
-        "all_a": value[14:] == ("A" * (expected_len - 14)) if case == "long" else None,
-        "attrs_equal": before == after,
-    }, out)
+    json.dump({"status": status, "length": len(value), "value": value, "attrs_equal": before == after}, out)
 """
 
 
-def _run_pty_case(tmp_path: Path, case: str, payload: bytes = b"") -> tuple[int, bytes, bytes]:
-    result_path = tmp_path / f"pty-{case}.json"
+async def pairing_confirm_scenario(tmp_path: Path) -> None:
+    """Invite and device on one fake relay; the authority waits on `zeta mesh invite`'s confirm prompt."""
+    relay = FakeRelay()
+    _, _, auth_policy, adapter, _ = await _setup_authority(tmp_path, relay)
+    _, dev_policy = _setup_device_home(tmp_path)
+    invite_box: list[str] = []
+    invite_ready = asyncio.Event()
+
+    async def device() -> None:
+        await await_or_fail(invite_ready.wait(), what="invite emitted")
+        await run_join(dev_policy, invite=invite_box[0], emit_pairing_code=lambda _: None, transport=relay.transport)
+
+    await asyncio.gather(
+        run_invite(
+            auth_policy,
+            device_id="mini",
+            project_id="zeta",
+            status_recipient="front/zeta/door",
+            relay_token=relay.issue_token(),
+            emit_invite=lambda text: (invite_box.append(text), invite_ready.set()),
+            confirm=mesh_cli._confirm_pairing,
+            adapter_factory=lambda: adapter,
+            transport=relay.transport,
+        ),
+        device(),
+    )
+
+
+def _run_pty_case(
+    tmp_path: Path, case: str, action: str, payload: bytes = b"", *, prompt: bytes = b"PROMPT> ",
+) -> tuple[int, bytes, dict]:
+    result_path = tmp_path / f"pty-{case}-{action}.json"
     master_fd, slave_fd = pty.openpty()
     proc = subprocess.Popen(
-        [sys.executable, "-c", _PTY_CHILD_SCRIPT, case, str(result_path), str(len(payload))],
+        [sys.executable, "-c", _PTY_CHILD_SCRIPT, case, str(result_path), str(tmp_path / f"{case}-homes")],
         stdin=slave_fd,
         stdout=slave_fd,
         stderr=slave_fd,
         close_fds=True,
         start_new_session=True,
+        cwd=Path(__file__).resolve().parents[1],
+        env={**os.environ, "ZETA_HOME": str(tmp_path / "device")},
     )
     os.close(slave_fd)
     master_output = bytearray()
     try:
-        # Wait until child prints PROMPT> (which happens AFTER tcsetattr disables ICANON & ECHO).
-        deadline_rounds = 100
-        while b"PROMPT> " not in master_output and deadline_rounds > 0:
-            rlist, _, _ = select.select([master_fd], [], [], 0.05)
-            if rlist:
-                try:
-                    chunk = os.read(master_fd, 4096)
-                except OSError:
-                    break
-                if not chunk:
-                    break
-                master_output.extend(chunk)
-            deadline_rounds -= 1
-        assert b"PROMPT> " in master_output, f"child did not prompt; got {master_output!r}"
+        # The prompt is written after the reader set its terminal mode.
+        deadline = time.monotonic() + hang_guard()
+        while prompt not in master_output and proc.poll() is None and time.monotonic() < deadline:
+            master_output.extend(_read_available(master_fd, timeout=0.05))
+        assert prompt in master_output, f"child did not prompt; got {master_output!r}"
 
-        if case == "long":
+        if action == "submit":
             for i in range(0, len(payload), 256):
                 os.write(master_fd, payload[i:i + 256])
             os.write(master_fd, b"\r")
-        elif case == "too_large":
+        elif action == "overflow":
             for i in range(0, len(payload), 256):
                 os.write(master_fd, payload[i:i + 256])
-        elif case == "sigint":
+        elif action == "sigint":
             os.write(master_fd, b"partial-secret")
             os.kill(proc.pid, signal.SIGINT)
 
-        master_output.extend(_read_available(master_fd, timeout=0.3))
-        rc = proc.wait(timeout=hang_guard())
-        return rc, bytes(master_output), result_path.read_bytes()
+        deadline = time.monotonic() + hang_guard(5)
+        while proc.poll() is None and time.monotonic() < deadline:
+            master_output.extend(_read_available(master_fd, timeout=0.05))
+        rc = proc.poll()
+        assert rc is not None, f"{case}: the prompt did not end after one {action}; got {master_output!r}"
+        master_output.extend(_read_available(master_fd, timeout=0.05))
+        return rc, bytes(master_output), json.loads(result_path.read_bytes())
     finally:
         os.close(master_fd)
         if proc.poll() is None:
@@ -194,29 +238,34 @@ def test_hidden_input_pty_long_paste_no_echo_cap_and_sigint(tmp_path: Path) -> N
     # 1150-byte invite past Darwin PC_MAX_CANON (1024), pasted in 256-byte chunks, ending in \r.
     invite_bytes = b"zeta-invite-1." + (b"A" * (1150 - len("zeta-invite-1.")))
     assert len(invite_bytes) == 1150
-    exit_code, master_out, child_raw = _run_pty_case(tmp_path, "long", invite_bytes)
+    exit_code, master_out, child = _run_pty_case(tmp_path, "reader", "submit", invite_bytes)
     assert exit_code == 0
-    child = json.loads(child_raw)
-    assert child == {"status": "ok", "length": 1150, "prefix": "zeta-invite-1.", "all_a": True, "attrs_equal": True}
+    assert child == {"status": "ok", "length": 1150, "value": invite_bytes.decode(), "attrs_equal": True}
     # No invite byte echoed back on the master.
     assert b"zeta-invite-1." not in master_out
     assert b"AAAA" not in master_out
 
     # 2049 bytes gives invite_too_large and restores termios attrs.
-    exit_code, master_out, child_raw = _run_pty_case(tmp_path, "too_large", b"B" * 2049)
+    exit_code, master_out, child = _run_pty_case(tmp_path, "reader", "overflow", b"B" * 2049)
     assert exit_code == 0
-    child = json.loads(child_raw)
     assert child["status"] == "refusal:invite_too_large"
     assert child["attrs_equal"] is True
     assert b"BBBB" not in master_out
 
-    # SIGINT during the read restores termios attrs.
-    exit_code, master_out, child_raw = _run_pty_case(tmp_path, "sigint")
-    assert exit_code == 0
-    child = json.loads(child_raw)
+
+@pytest.mark.platform
+def test_one_ctrl_c_ends_join_and_invite_prompts_with_terminal_restored(tmp_path: Path) -> None:
+    # `zeta mesh join`: one Ctrl-C during the hidden invite prompt exits and restores echo and canonical mode.
+    _setup_device_home(tmp_path)
+    _, master_out, child = _run_pty_case(tmp_path, "cli_join", "sigint", prompt=b"paste invite: ")
     assert child["status"] == "sigint"
     assert child["attrs_equal"] is True
     assert b"partial-secret" not in master_out
+
+    # `zeta mesh invite`: one Ctrl-C at the pairing confirm, while the relay wait runs, exits.
+    _, _, child = _run_pty_case(tmp_path, "cli_confirm", "sigint", prompt=b"[y/N] ")
+    assert child["status"] == "sigint"
+    assert child["attrs_equal"] is True
 
 
 def test_invite_codec_refuses_extra_keys_size_and_prefix() -> None:
@@ -293,7 +342,7 @@ def test_join_lock_blocks_concurrent_invite_join_and_activate_without_reentry_fl
                 project_id="zeta",
                 status_recipient="front/zeta/door",
                 emit_invite=lambda _: None,
-                confirm=lambda _: True,
+                confirm=_confirm_when(lambda _: True),
                 adapter_factory=lambda: adapter,
                 transport=relay.transport,
             ))
@@ -312,7 +361,7 @@ def test_join_lock_blocks_concurrent_invite_join_and_activate_without_reentry_fl
     with join_lock(dev_home), pytest.raises(AuthorityRefusal, match="^join_in_progress$"):
         asyncio.run(run_join(
             dev_policy,
-            read_invite=lambda: "",
+            invite="",
             emit_pairing_code=lambda _: None,
             transport=relay.transport,
         ))
@@ -324,31 +373,31 @@ async def test_invite_preconditions_grant_and_issuer_head_match_m6(tmp_path: Pat
     # Missing status.publish grant -> status_grant_missing.
     _, _, no_grant_policy, adapter, _ = await _setup_authority(tmp_path / "ng", relay, slug="ng-auth", with_grant=False)
     with pytest.raises(AuthorityRefusal, match="^status_grant_missing$"):
-        await run_invite(
-            no_grant_policy,
-            device_id="mini",
-            project_id="zeta",
-            status_recipient="front/zeta/door",
-            emit_invite=lambda _: None,
-            confirm=lambda _: True,
-            adapter_factory=lambda: adapter,
-            transport=relay.transport,
-        )
+        await await_or_fail(run_invite(
+                no_grant_policy,
+                device_id="mini",
+                project_id="zeta",
+                status_recipient="front/zeta/door",
+                emit_invite=lambda _: None,
+                confirm=_confirm_when(lambda _: True),
+                adapter_factory=lambda: adapter,
+                transport=relay.transport,
+        ), what="run invite")
 
     # Review note m6: cached issuer.json policy digest != policy_head -> issuer_unavailable.
     auth_home, _, policy, adapter2, _ = await _setup_authority(tmp_path / "m6", relay, slug="m6-auth", with_grant=True)
     iss.prune_policies_to_head(auth_home, head_digest=w.sha(b"stale"), now=NOW)
     with pytest.raises(AuthorityRefusal, match="^issuer_unavailable$"):
-        await run_invite(
-            policy,
-            device_id="mini",
-            project_id="zeta",
-            status_recipient="front/zeta/door",
-            emit_invite=lambda _: None,
-            confirm=lambda _: True,
-            adapter_factory=lambda: adapter2,
-            transport=relay.transport,
-        )
+        await await_or_fail(run_invite(
+                policy,
+                device_id="mini",
+                project_id="zeta",
+                status_recipient="front/zeta/door",
+                emit_invite=lambda _: None,
+                confirm=_confirm_when(lambda _: True),
+                adapter_factory=lambda: adapter2,
+                transport=relay.transport,
+        ), what="run invite")
 
 
 @pytest.mark.asyncio
@@ -375,7 +424,7 @@ async def test_end_to_end_join_and_renew_m5_and_already_joined(tmp_path: Path) -
         await await_or_fail(invite_ready.wait(), what="invite emitted")
         return await run_join(
             dev_policy,
-            read_invite=lambda: invite_box[0],
+            invite=invite_box[0],
             emit_pairing_code=device_codes.append,
             transport=relay.transport,
             retry_delays=(0.005,),
@@ -389,9 +438,9 @@ async def test_end_to_end_join_and_renew_m5_and_already_joined(tmp_path: Path) -
                 device_id="mini",
                 project_id="zeta",
                 status_recipient="front/zeta/door",
-                read_relay_token=lambda: token,
+                relay_token=token,
                 emit_invite=emit_invite,
-                confirm=confirm,
+                confirm=_confirm_when(confirm),
                 adapter_factory=lambda: adapter,
                 transport=relay.transport,
                 retry_delays=(0.005,),
@@ -422,13 +471,9 @@ async def test_end_to_end_join_and_renew_m5_and_already_joined(tmp_path: Path) -
     _, signer = device_key.configured_device_signer(dev_home, 33)
     assert signer is not None and signer.key_id == join_res.subject_key_id and signer.healthy()
 
-    # Plain join rerun sees valid device.json and asks for NO invite.
-    rerun = await run_join(
-        dev_policy,
-        read_invite=lambda: pytest.fail("must not ask for invite when already joined"),
-        emit_pairing_code=lambda _: pytest.fail("must not emit pairing code"),
-        transport=relay.transport,
-    )
+    # Plain join rerun sees valid device.json, so the CLI asks for NO invite.
+    rerun = await asyncio.to_thread(already_joined, dev_policy)
+    assert rerun is not None
     assert rerun.already_joined is True
     assert rerun.certificate_id == join_res.certificate_id
 
@@ -454,7 +499,7 @@ async def test_end_to_end_join_and_renew_m5_and_already_joined(tmp_path: Path) -
         return await run_join(
             dev_policy,
             renew=True,
-            read_invite=lambda: invite2_box[0],
+            invite=invite2_box[0],
             emit_pairing_code=codes2.append,
             transport=spy_transport,
             retry_delays=(0.005,),
@@ -467,9 +512,8 @@ async def test_end_to_end_join_and_renew_m5_and_already_joined(tmp_path: Path) -
                 auth_policy,
                 device_id="mini",
                 project_id="zeta",
-                read_relay_token=lambda: "",  # stored status_recipient reused, no token needed
                 emit_invite=lambda text: (invite2_box.append(text), invite2_ready.set()),
-                confirm=lambda p: codes2[0] in p,
+                confirm=_confirm_when(lambda p: codes2[0] in p),
                 adapter_factory=lambda: adapter,
                 transport=spy_transport,
                 retry_delays=(0.005,),
@@ -515,14 +559,14 @@ async def test_head_moved_before_send_gives_policy_changed(tmp_path: Path) -> No
     async def device_task():
         await await_or_fail(invite_ready.wait(), what="policy_changed invite")
         with pytest.raises(AuthorityRefusal, match="^policy_changed$"):
-            await run_join(
-                dev_policy,
-                read_invite=lambda: invite_box[0],
-                emit_pairing_code=lambda _: None,
-                transport=relay.transport,
-                retry_delays=(0.005,),
-                sleep=_fast_sleep,
-            )
+            await await_or_fail(run_join(
+                    dev_policy,
+                    invite=invite_box[0],
+                    emit_pairing_code=lambda _: None,
+                    transport=relay.transport,
+                    retry_delays=(0.005,),
+                    sleep=_fast_sleep,
+            ), what="run join")
 
     with pytest.raises(AuthorityRefusal, match="^policy_changed$"):
         await await_or_fail(
@@ -532,9 +576,9 @@ async def test_head_moved_before_send_gives_policy_changed(tmp_path: Path) -> No
                     device_id="mini",
                     project_id="zeta",
                     status_recipient="front/zeta/door",
-                    read_relay_token=lambda: token,
+                    relay_token=token,
                     emit_invite=lambda t: (invite_box.append(t), invite_ready.set()),
-                    confirm=confirm_and_move_head,
+                    confirm=_confirm_when(confirm_and_move_head),
                     adapter_factory=lambda: adapter,
                     transport=relay.transport,
                     retry_delays=(0.005,),
@@ -577,15 +621,15 @@ async def test_stale_message_not_acked_past_replies_and_device_restart_mid_wait(
     async def crashing_device():
         await await_or_fail(invite_ready.wait(), what="crashing device invite")
         with pytest.raises(SimulatedCrash):
-            await run_join(
-                dev_policy,
-                read_invite=lambda: invite_box[0],
-                emit_pairing_code=lambda _: None,
-                transport=relay.transport,
-                retry_delays=(0.005,),
-                sleep=_fast_sleep,
-                before_install=lambda: (_ for _ in ()).throw(SimulatedCrash("crash before install/ack")),
-            )
+            await await_or_fail(run_join(
+                    dev_policy,
+                    invite=invite_box[0],
+                    emit_pairing_code=lambda _: None,
+                    transport=relay.transport,
+                    retry_delays=(0.005,),
+                    sleep=_fast_sleep,
+                    before_install=lambda: (_ for _ in ()).throw(SimulatedCrash("crash before install/ack")),
+            ), what="run join")
 
     inv_res, _ = await await_or_fail(
         asyncio.gather(
@@ -595,7 +639,7 @@ async def test_stale_message_not_acked_past_replies_and_device_restart_mid_wait(
                 project_id="zeta",
                 status_recipient="front/zeta/door",
                 emit_invite=lambda t: (invite_box.append(t), invite_ready.set()),
-                confirm=lambda _: True,
+                confirm=_confirm_when(lambda _: True),
                 adapter_factory=lambda: adapter,
                 transport=relay.transport,
                 retry_delays=(0.005,),
@@ -611,14 +655,14 @@ async def test_stale_message_not_acked_past_replies_and_device_restart_mid_wait(
     assert not any(v > 0 for k, v in relay._acked.items() if k[1] == "mini/zeta/join")
 
     # Device restarts with the SAME invite, rejoins the SAME deterministic cursor, and completes!
-    recovered = await run_join(
-        dev_policy,
-        read_invite=lambda: invite_box[0],
-        emit_pairing_code=lambda _: None,
-        transport=relay.transport,
-        retry_delays=(0.005,),
-        sleep=_fast_sleep,
-    )
+    recovered = await await_or_fail(run_join(
+            dev_policy,
+            invite=invite_box[0],
+            emit_pairing_code=lambda _: None,
+            transport=relay.transport,
+            retry_delays=(0.005,),
+            sleep=_fast_sleep,
+    ), what="run join")
     assert recovered.certificate_id == inv_res.certificate_id
     assert device_key.read_device_config(dev_home) is not None
     # Cumulative ack now covers the stale message and both replies.
@@ -685,7 +729,7 @@ async def test_csr_mac_and_sender_mismatch_ignored_until_valid_csr(tmp_path: Pat
         # 3) Real device joins and succeeds.
         return await run_join(
             dev_policy,
-            read_invite=lambda: invite_box[0],
+            invite=invite_box[0],
             emit_pairing_code=lambda _: None,
             transport=relay.transport,
             retry_delays=(0.005,),
@@ -700,7 +744,7 @@ async def test_csr_mac_and_sender_mismatch_ignored_until_valid_csr(tmp_path: Pat
                 project_id="zeta",
                 status_recipient="front/zeta/door",
                 emit_invite=lambda t: (invite_box.append(t), invite_ready.set()),
-                confirm=lambda p: (seen_prompts.append(p), True)[1],
+                confirm=_confirm_when(lambda p: (seen_prompts.append(p), True)[1]),
                 adapter_factory=lambda: adapter,
                 transport=relay.transport,
                 retry_delays=(0.005,),
@@ -764,18 +808,19 @@ async def test_reply_with_old_policy_pin_mismatch_refused(tmp_path: Path) -> Non
         aj = await ac.join("mesh", jw.authority_relay_session_id(snap2.operator_key_id), "authority")
         old_policy_body = jw.encode_policy_reply(secret, invite_id=invite_id, rooted_policy=rev1_policy)
         await ac.send(aj, jw.policy_message_id(invite_id, rev1_digest), "mini/zeta/join", "info", jw.TITLE_POLICY, old_policy_body)
-        await ac.leave(aj)
         await dc.leave(dj)
 
-    with pytest.raises(AuthorityRefusal, match="^pin_mismatch$"):
-        await run_join(
-            dev_policy,
-            read_invite=lambda: invite_str,
-            emit_pairing_code=lambda _: None,
-            transport=relay.transport,
-            retry_delays=(0.005,),
-            sleep=_fast_sleep,
-        )
+        # The authority stays joined, so the device's CSR is accepted and the device reads the old reply.
+        with pytest.raises(AuthorityRefusal, match="^pin_mismatch$"):
+            await await_or_fail(run_join(
+                dev_policy,
+                invite=invite_str,
+                emit_pairing_code=lambda _: None,
+                transport=relay.transport,
+                retry_delays=(0.005,),
+                sleep=_fast_sleep,
+            ), what="run join")
+        await ac.leave(aj)
     assert device_key.read_device_config(dev_home) is None
 
 
@@ -810,7 +855,7 @@ async def test_authority_retries_recipient_not_joined(tmp_path: Path) -> None:
         await await_or_fail(invite_ready.wait(), what="retry invite")
         return await run_join(
             dev_policy,
-            read_invite=lambda: invite_box[0],
+            invite=invite_box[0],
             emit_pairing_code=lambda _: None,
             transport=flaky_transport,
             retry_delays=(0.005,),
@@ -825,7 +870,7 @@ async def test_authority_retries_recipient_not_joined(tmp_path: Path) -> None:
                 project_id="zeta",
                 status_recipient="front/zeta/door",
                 emit_invite=lambda t: (invite_box.append(t), invite_ready.set()),
-                confirm=lambda _: True,
+                confirm=_confirm_when(lambda _: True),
                 adapter_factory=lambda: adapter,
                 transport=flaky_transport,
                 retry_delays=(0.005,),
@@ -838,6 +883,66 @@ async def test_authority_retries_recipient_not_joined(tmp_path: Path) -> None:
     assert send_not_joined_count == 2
     assert join_res.certificate_id == inv_res.certificate_id
     assert dev_sid == jw.device_relay_session_id(join_res.subject_key_id)
+
+
+@pytest.mark.asyncio
+async def test_device_csr_send_401_rejoins_and_retries_with_the_new_join(tmp_path: Path) -> None:
+    relay = FakeRelay()
+    _, _, auth_policy, adapter, _ = await _setup_authority(tmp_path, relay)
+    _, dev_policy = _setup_device_home(tmp_path)
+    token = relay.issue_token()
+    invite_ready = asyncio.Event()
+    invite_box: list[str] = []
+    csr_bearers: list[str] = []
+    device_joins = 0
+    real_handle = relay.handle
+
+    async def expiring_handle(request: httpx.Request) -> httpx.Response:
+        nonlocal device_joins
+        if request.method == "POST" and request.url.path == "/relay/api/join":
+            device_joins += json.loads(request.content).get("name") == "join"
+        is_send = request.method == "POST" and request.url.path == "/relay/api/send"
+        if is_send and json.loads(request.content).get("title") == jw.TITLE_CSR:
+            csr_bearers.append(request.headers["Authorization"])
+            if len(csr_bearers) == 1:
+                return httpx.Response(401, json={"code": "unauthorized"})
+        return await real_handle(request)
+
+    transport = httpx.MockTransport(expiring_handle)
+
+    async def device_task():
+        await await_or_fail(invite_ready.wait(), what="401 invite")
+        return await run_join(
+            dev_policy,
+            invite=invite_box[0],
+            emit_pairing_code=lambda _: None,
+            transport=transport,
+            retry_delays=(0.005,),
+            sleep=_fast_sleep,
+        )
+
+    inv_res, join_res = await await_or_fail(
+        asyncio.gather(
+            run_invite(
+                auth_policy,
+                device_id="mini",
+                project_id="zeta",
+                status_recipient="front/zeta/door",
+                relay_token=token,
+                emit_invite=lambda t: (invite_box.append(t), invite_ready.set()),
+                confirm=_confirm_when(lambda _: True),
+                adapter_factory=lambda: adapter,
+                transport=transport,
+                retry_delays=(0.005,),
+                sleep=_fast_sleep,
+            ),
+            device_task(),
+        ),
+        what="CSR send after a 401",
+    )
+    assert join_res.certificate_id == inv_res.certificate_id
+    assert device_joins == 2
+    assert len(csr_bearers) == 2 and csr_bearers[0] != csr_bearers[1]
 
 
 @pytest.mark.asyncio
@@ -857,7 +962,7 @@ async def test_existing_credential_skips_enroll_leaves_token_unused_and_refuses_
         await await_or_fail(invite_ready.wait(), what="existing credential invite")
         return await run_join(
             dev_policy,
-            read_invite=lambda: invite_box[0],
+            invite=invite_box[0],
             emit_pairing_code=lambda _: None,
             transport=relay.transport,
             retry_delays=(0.005,),
@@ -871,9 +976,9 @@ async def test_existing_credential_skips_enroll_leaves_token_unused_and_refuses_
                 device_id="mini",
                 project_id="zeta",
                 status_recipient="front/zeta/door",
-                read_relay_token=lambda: unused_token,
+                relay_token=unused_token,
                 emit_invite=lambda t: (invite_box.append(t), invite_ready.set()),
-                confirm=lambda _: True,
+                confirm=_confirm_when(lambda _: True),
                 adapter_factory=lambda: adapter,
                 transport=relay.transport,
                 retry_delays=(0.005,),
@@ -890,23 +995,23 @@ async def test_existing_credential_skips_enroll_leaves_token_unused_and_refuses_
     wrong_slug_home, wrong_slug_policy = _setup_device_home(tmp_path, "wrong-slug")
     save_credential(wrong_slug_home, Credential(ORIGIN, "a" * 32, "other-slug", "b" * 32))
     with pytest.raises(AuthorityRefusal, match="^relay_credential_mismatch$"):
-        await run_join(
-            wrong_slug_policy,
-            read_invite=lambda: invite_box[0],
-            emit_pairing_code=lambda _: None,
-            transport=relay.transport,
-        )
+        await await_or_fail(run_join(
+                wrong_slug_policy,
+                invite=invite_box[0],
+                emit_pairing_code=lambda _: None,
+                transport=relay.transport,
+        ), what="run join")
 
     # Origin mismatch refused.
     wrong_origin_home, wrong_origin_policy = _setup_device_home(tmp_path, "wrong-origin")
     save_credential(wrong_origin_home, Credential("https://other.example.test", "a" * 32, "mini", "b" * 32))
     with pytest.raises(AuthorityRefusal, match="^relay_credential_mismatch$"):
-        await run_join(
-            wrong_origin_policy,
-            read_invite=lambda: invite_box[0],
-            emit_pairing_code=lambda _: None,
-            transport=relay.transport,
-        )
+        await await_or_fail(run_join(
+                wrong_origin_policy,
+                invite=invite_box[0],
+                emit_pairing_code=lambda _: None,
+                transport=relay.transport,
+        ), what="run join")
 
 
 @pytest.mark.asyncio
@@ -939,40 +1044,11 @@ async def test_enroll_401_prints_stolen_invite_warning(tmp_path: Path) -> None:
 
     warnings: list[str] = []
     with pytest.raises(AuthorityRefusal, match="^invite_already_used$"):
-        await run_join(
-            dev_policy,
-            read_invite=lambda: invite_str,
-            emit_pairing_code=lambda _: None,
-            emit_warning=warnings.append,
-            transport=relay.transport,
-        )
+        await await_or_fail(run_join(
+                dev_policy,
+                invite=invite_str,
+                emit_pairing_code=lambda _: None,
+                emit_warning=warnings.append,
+                transport=relay.transport,
+        ), what="run join")
     assert warnings == [j.STOLEN_INVITE_WARNING]
-
-
-def test_cli_invite_and_join_wiring_and_no_secret_flags(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys) -> None:
-    auth_home, _, _, _ = _setup_authority_sync(tmp_path)
-    monkeypatch.setenv("ZETA_HOME", str(auth_home))
-    # test-contract: seam injects stub InviteResult to verify CLI output, lock, and exit code.
-    stub_result = j.InviteResult(
-        invite_id="a" * 32,
-        device_id="mini",
-        project_id="zeta",
-        certificate_id=w.sha(b"c"),
-        subject_key_id=w.sha(b"k"),
-        status_recipient="front/zeta/door",
-        authority_address="laptop/mesh/authority",
-        node_address="mini/zeta/node",
-        not_after=w.ts(NOW + timedelta(days=30)),
-        resent=False,
-    )
-
-    async def fake_run_invite(*_args, held_lock=None, **_kwargs):
-        assert held_lock is not None and held_lock.matches(auth_home)
-        return stub_result
-
-    monkeypatch.setattr(mesh_cli, "run_invite", fake_run_invite)
-    assert main(["mesh", "invite", "--device", "mini", "--project", "zeta", "--status-recipient", "front/zeta/door"]) == 0
-    out = capsys.readouterr().out
-    assert "certificate sent" in out
-    assert "laptop/mesh/authority" in out
-    assert "mini/zeta/node" in out

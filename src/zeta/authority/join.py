@@ -9,8 +9,8 @@ import hmac
 import os
 import secrets
 import time
-from collections.abc import Awaitable, Callable, Iterator
-from contextlib import contextmanager, suppress
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
+from contextlib import asynccontextmanager, contextmanager, suppress
 from dataclasses import dataclass
 from datetime import timedelta
 from pathlib import Path
@@ -75,7 +75,7 @@ from .policy import AdmissionFacts, AuthorityPolicy, JoinPins, _decision
 if TYPE_CHECKING:
     import httpx
 
-    from ..relay.client import Join, RelayClient
+    from ..relay.client import Join, Message, RelayClient
 
 INVITE_TTL = timedelta(minutes=10)
 
@@ -125,6 +125,8 @@ def join_lock(home: Path) -> Iterator[JoinLock]:
     lock_fd = -1
     try:
         with directory:
+            # mesh/ is epoch-gated state: a home without a manifest refuses here and gains no mesh/join.lock.
+            verify(home)
             home_info = os.fstat(directory.fd)
             try:
                 os.mkdir("mesh", 0o700, dir_fd=directory.fd)
@@ -178,7 +180,6 @@ def use_or_acquire_join_lock(home: Path, held: JoinLock | None = None) -> Iterat
         yield lock
 
 
-
 @dataclass(frozen=True, slots=True)
 class InviteResult:
     invite_id: str
@@ -210,116 +211,167 @@ def _backoff(attempt: int, retry_delays: tuple[float, ...]) -> float:
     return retry_delays[min(attempt, len(retry_delays) - 1)]
 
 
-async def _join_with_retry(
-    client: RelayClient,
-    project_id: str,
-    session_id: str,
-    name: str,
-    *,
-    remaining_fn: Callable[[], float],
-    address_busy_timeout: float,
-    retry_delays: tuple[float, ...],
-    sleep: Callable[[float], Awaitable[None]],
-    timeout_code: str,
-) -> Join:
-    from ..relay.client import RelayError, RelayProtocolError, RelayTransportError
+def _decoded(decode: Callable[[str], dict], raw: str) -> dict | None:
+    try:
+        return decode(raw)
+    except w.AuthorityRefusal:
+        return None
 
-    attempt = 0
-    busy_started: float | None = None
-    while True:
-        rem = remaining_fn()
+
+@dataclass(slots=True)
+class _RelaySession:
+    """One relay address joined until `remaining()` runs out; `join` is always the current join."""
+
+    client: RelayClient
+    project_id: str
+    session_id: str
+    name: str
+    remaining: Callable[[], float]
+    timeout_code: str
+    address_busy_timeout: float
+    retry_delays: tuple[float, ...]
+    sleep: Callable[[float], Awaitable[None]]
+    join: Join | None = None
+
+    def time_left(self) -> float:
+        rem = self.remaining()
         if rem <= 0:
-            raise w.AuthorityRefusal(timeout_code)
-        try:
-            return await client.join(project_id, session_id, name)
-        except RelayError as exc:
-            if exc.status == 409 and exc.code == "address_in_use":
-                now_mono = time.monotonic()
-                if busy_started is None:
-                    busy_started = now_mono
-                busy_rem = address_busy_timeout - (now_mono - busy_started)
-                if busy_rem <= 0:
-                    raise w.AuthorityRefusal("relay_address_busy") from None
-                delay = min(_backoff(attempt, retry_delays), rem, busy_rem)
-                attempt += 1
-                await sleep(delay)
-                continue
-            if exc.status >= 500:
-                delay = min(_backoff(attempt, retry_delays), rem)
-                attempt += 1
-                await sleep(delay)
-                continue
-            raise w.AuthorityRefusal("relay_join_failed") from None
-        except RelayTransportError:
-            delay = min(_backoff(attempt, retry_delays), rem)
+            raise w.AuthorityRefusal(self.timeout_code)
+        return rem
+
+    async def _pause(self, attempt: int, limit: float | None = None) -> None:
+        delay = min(_backoff(attempt, self.retry_delays), self.time_left())
+        await self.sleep(delay if limit is None else min(delay, limit))
+
+    async def connect(self) -> None:
+        from ..relay.client import RelayError, RelayProtocolError, RelayTransportError
+
+        attempt = 0
+        busy_started: float | None = None
+        while True:
+            self.time_left()
+            try:
+                self.join = await self.client.join(self.project_id, self.session_id, self.name)
+                return
+            except RelayError as exc:
+                if exc.status == 409 and exc.code == "address_in_use":
+                    busy_started = time.monotonic() if busy_started is None else busy_started
+                    busy_left = self.address_busy_timeout - (time.monotonic() - busy_started)
+                    if busy_left <= 0:
+                        raise w.AuthorityRefusal("relay_address_busy") from None
+                    await self._pause(attempt, busy_left)
+                elif exc.status >= 500:
+                    await self._pause(attempt)
+                else:
+                    raise w.AuthorityRefusal("relay_join_failed") from None
+            except RelayTransportError:
+                await self._pause(attempt)
+            except RelayProtocolError:
+                raise w.AuthorityRefusal("relay_join_failed") from None
             attempt += 1
-            await sleep(delay)
-        except RelayProtocolError:
-            raise w.AuthorityRefusal("relay_join_failed") from None
 
+    async def send(self, message_id: str, to: str, title: str, body: str) -> None:
+        """Send one info message; a 401 rejoins and the retry uses the new join."""
+        from ..relay.client import RelayError, RelayProtocolError, RelayTransportError
 
-async def _send_with_retry(
-    client: RelayClient,
-    join: Join,
-    *,
-    message_id: str,
-    to: str,
-    title: str,
-    body: str,
-    remaining_fn: Callable[[], float],
-    retry_delays: tuple[float, ...],
-    sleep: Callable[[float], Awaitable[None]],
-    timeout_code: str,
-) -> None:
-    from ..relay.client import RelayError, RelayProtocolError, RelayTransportError
-
-    attempt = 0
-    while True:
-        rem = remaining_fn()
-        if rem <= 0:
-            raise w.AuthorityRefusal(timeout_code)
-        try:
-            await client.send(join, message_id, to, "info", title, body)
-            return
-        except RelayError as exc:
-            if exc.status == 409 and exc.code == "id_conflict":
-                raise w.AuthorityRefusal("relay_id_conflict") from None
-            if (exc.status == 409 and exc.code == "recipient_not_joined") or exc.status >= 500:
-                delay = min(_backoff(attempt, retry_delays), rem)
-                attempt += 1
-                await sleep(delay)
-                continue
-            raise w.AuthorityRefusal("relay_send_failed") from None
-        except RelayTransportError:
-            delay = min(_backoff(attempt, retry_delays), rem)
+        attempt = 0
+        while True:
+            self.time_left()
+            try:
+                await self.client.send(self.join, message_id, to, "info", title, body)
+                return
+            except RelayError as exc:
+                if exc.status == 409 and exc.code == "id_conflict":
+                    raise w.AuthorityRefusal("relay_id_conflict") from None
+                if exc.status == 401:
+                    await self.connect()
+                    continue
+                if not (exc.status >= 500 or (exc.status == 409 and exc.code == "recipient_not_joined")):
+                    raise w.AuthorityRefusal("relay_send_failed") from None
+            except RelayTransportError:
+                pass
+            except RelayProtocolError:
+                raise w.AuthorityRefusal("relay_send_failed") from None
+            await self._pause(attempt)
             attempt += 1
-            await sleep(delay)
-        except RelayProtocolError:
-            raise w.AuthorityRefusal("relay_send_failed") from None
 
+    async def stream_until[T](
+        self, handle: Callable[[int, Message], T | None], *, on_open: Callable[[], None] | None = None,
+    ) -> T:
+        """Stream this join's messages until `handle` returns a value; reconnect and rejoin as needed."""
+        from ..relay.client import RelayError, RelayProtocolError, RelayTransportError
 
-async def _renew_loop(
-    client: RelayClient,
-    join_holder: list[Join],
-    *,
-    interval: float,
-    sleep: Callable[[float], Awaitable[None]],
-) -> None:
-    from ..relay.client import RelayError, RelayProtocolError, RelayTransportError
+        attempt = 0
+        while True:
+            self.time_left()
+            try:
+                result = await self._read_stream(handle, on_open)
+            except RelayError as exc:
+                if exc.status == 401:
+                    await self.connect()
+                    continue
+                if exc.status < 500:
+                    raise w.AuthorityRefusal("relay_stream_failed") from None
+            except (RelayTransportError, RelayProtocolError):
+                pass
+            else:
+                if result is not None:
+                    return result
+            await self._pause(attempt)
+            attempt += 1
 
-    while True:
-        await sleep(interval)
+    async def _read_stream[T](
+        self, handle: Callable[[int, Message], T | None], on_open: Callable[[], None] | None,
+    ) -> T | None:
+        messages = self.client.stream(self.join, on_open=on_open).__aiter__()
+        try:
+            while True:
+                try:
+                    cursor, message = await asyncio.wait_for(messages.__anext__(), timeout=self.time_left())
+                except StopAsyncIteration:
+                    return None
+                except TimeoutError:
+                    raise w.AuthorityRefusal(self.timeout_code) from None
+                result = handle(cursor, message)
+                if result is not None:
+                    return result
+        finally:
+            with suppress(Exception):
+                await messages.aclose()
+
+    async def ack_quietly(self, cursor: int) -> None:
+        """Ack after the work is done: a relay error leaves the cursor unacked for a later rerun."""
+        from ..relay.client import RelayError, RelayProtocolError, RelayTransportError
+
         with suppress(RelayError, RelayTransportError, RelayProtocolError):
-            await client.renew(join_holder[0])
+            await self.client.ack(self.join, cursor)
 
+    async def _renew_forever(self, interval: float) -> None:
+        from ..relay.client import RelayError, RelayProtocolError, RelayTransportError
 
-async def _leave_quietly(client: RelayClient, join: Join | None) -> None:
-    from ..relay.client import RelayError, RelayProtocolError, RelayTransportError
+        while True:
+            await self.sleep(interval)
+            with suppress(RelayError, RelayTransportError, RelayProtocolError):
+                await self.client.renew(self.join)
 
-    if join is None:
-        return
-    with suppress(RelayError, RelayTransportError, RelayProtocolError):
-        await client.leave(join)
+    async def _leave_quietly(self) -> None:
+        from ..relay.client import RelayError, RelayProtocolError, RelayTransportError
+
+        with suppress(RelayError, RelayTransportError, RelayProtocolError):
+            await self.client.leave(self.join)
+
+    @asynccontextmanager
+    async def joined(self, renew_interval: float) -> AsyncIterator[_RelaySession]:
+        """Join, renew the lease in the background, and leave on exit."""
+        await self.connect()
+        renew_task = asyncio.create_task(self._renew_forever(renew_interval))
+        try:
+            yield self
+        finally:
+            renew_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await renew_task
+            await self._leave_quietly()
 
 
 def _check_invite_preconditions(
@@ -365,90 +417,35 @@ def _check_invite_preconditions(
     return snapshot, pinned_policy, resolved_recipient, cred
 
 
-async def _wait_for_valid_csr(
-    client: RelayClient,
-    join_holder: list[Join],
-    *,
-    authority_session_id: str,
-    invite: dict,
-    secret_key: bytes,
-    expected_sender: str,
-    remaining_fn: Callable[[], float],
-    address_busy_timeout: float,
-    retry_delays: tuple[float, ...],
-    sleep: Callable[[float], Awaitable[None]],
-    on_stream_open: Callable[[], None] | None = None,
-) -> tuple[int, dict]:
-    from ..relay.client import RelayError, RelayProtocolError, RelayTransportError
+def _valid_csr(message: Message, *, invite: dict, secret_key: bytes, expected_sender: str) -> dict | None:
+    if message.kind != "info" or message.title != TITLE_CSR or message.from_address != expected_sender:
+        return None
+    csr = _decoded(decode_csr, message.body)
+    if csr is None or (csr["invite_id"], csr["device_id"], csr["project_id"]) != (
+        invite["invite_id"], invite["device_id"], invite["project_id"],
+    ):
+        return None
+    expected_mac = compute_csr_mac(
+        secret_key,
+        invite_id=csr["invite_id"],
+        device_id=csr["device_id"],
+        project_id=csr["project_id"],
+        device_public_key=csr["device_public_key"],
+        sender_address=expected_sender,
+        renew=csr["renew"],
+    )
+    return csr if hmac.compare_digest(csr["mac"], expected_mac) else None
 
-    attempt = 0
-    while True:
-        rem = remaining_fn()
-        if rem <= 0:
-            raise w.AuthorityRefusal("expired")
-        try:
-            stream = client.stream(join_holder[0], on_open=on_stream_open)
-            ait = stream.__aiter__()
-            try:
-                while True:
-                    rem = remaining_fn()
-                    if rem <= 0:
-                        raise w.AuthorityRefusal("expired")
-                    try:
-                        cursor, message = await asyncio.wait_for(ait.__anext__(), timeout=rem)
-                    except StopAsyncIteration:
-                        break
-                    except TimeoutError:
-                        raise w.AuthorityRefusal("expired") from None
-                    if remaining_fn() <= 0:
-                        raise w.AuthorityRefusal("expired")
-                    if message.kind != "info" or message.title != TITLE_CSR or message.from_address != expected_sender:
-                        continue
-                    try:
-                        csr = decode_csr(message.body)
-                    except w.AuthorityRefusal:
-                        continue
-                    if (
-                        csr["invite_id"] != invite["invite_id"]
-                        or csr["device_id"] != invite["device_id"]
-                        or csr["project_id"] != invite["project_id"]
-                    ):
-                        continue
-                    expected_mac = compute_csr_mac(
-                        secret_key,
-                        invite_id=csr["invite_id"],
-                        device_id=csr["device_id"],
-                        project_id=csr["project_id"],
-                        device_public_key=csr["device_public_key"],
-                        sender_address=expected_sender,
-                        renew=csr["renew"],
-                    )
-                    if not hmac.compare_digest(csr["mac"], expected_mac):
-                        continue
-                    return cursor, csr
-            finally:
-                with suppress(Exception):
-                    await ait.aclose()
-        except RelayError as exc:
-            if exc.status == 401:
-                join_holder[0] = await _join_with_retry(
-                    client, "mesh", authority_session_id, "authority",
-                    remaining_fn=remaining_fn,
-                    address_busy_timeout=address_busy_timeout,
-                    retry_delays=retry_delays,
-                    sleep=sleep,
-                    timeout_code="expired",
-                )
-                continue
-            if exc.status < 500:
-                raise w.AuthorityRefusal("relay_stream_failed") from None
-        except (RelayTransportError, RelayProtocolError):
-            pass
-        rem = remaining_fn()
-        if rem <= 0:
-            raise w.AuthorityRefusal("expired")
-        await sleep(min(_backoff(attempt, retry_delays), rem))
-        attempt += 1
+
+async def _refuse(
+    relay: _RelaySession, *, secret_key: bytes, invite_id: str, reason: str, to: str, csr_cursor: int,
+) -> w.AuthorityRefusal:
+    """Best-effort signed refusal to the device, then ack the CSR; returns the refusal to raise."""
+    refusal_body = encode_refusal_reply(secret_key, invite_id=invite_id, reason=reason)
+    with suppress(w.AuthorityRefusal):
+        await relay.send(refusal_message_id(invite_id), to, TITLE_REFUSAL, refusal_body)
+    await relay.ack_quietly(csr_cursor)
+    return w.AuthorityRefusal(reason)
 
 
 async def run_invite(
@@ -457,9 +454,9 @@ async def run_invite(
     device_id: str,
     project_id: str,
     status_recipient: str | None = None,
-    read_relay_token: Callable[[], str] = lambda: "",
+    relay_token: str | None = None,
     emit_invite: Callable[[str], None],
-    confirm: Callable[[str], bool],
+    confirm: Callable[[str], Awaitable[bool]],
     adapter_factory: Callable[[], _RootSigner] = _secure_enclave_adapter,
     transport: httpx.AsyncBaseTransport | None = None,
     held_lock: JoinLock | None = None,
@@ -469,18 +466,17 @@ async def run_invite(
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     on_stream_open: Callable[[], None] | None = None,
 ) -> InviteResult:
-    """Authority side of relay-only device join (ends at certificate sent)."""
+    """Authority side of relay-only device join (ends at certificate sent).
+
+    The caller reads `relay_token` (None: the device is already enrolled) before the event loop starts.
+    """
     with use_or_acquire_join_lock(policy.home, held_lock):
         snapshot, pinned_policy, resolved_recipient, cred = await asyncio.to_thread(
             _check_invite_preconditions,
             policy, device_id=device_id, project_id=project_id, status_recipient=status_recipient,
         )
-
-        raw_token = (await asyncio.to_thread(read_relay_token)).strip()
-        relay_token: str | None = None
-        if raw_token:
-            w.require(RELAY_TOKEN_RE.fullmatch(raw_token) is not None, "invalid_schema")
-            relay_token = raw_token
+        if relay_token is not None:
+            w.require(type(relay_token) is str and RELAY_TOKEN_RE.fullmatch(relay_token) is not None, "invalid_schema")
 
         now = policy._now()
         expires_at = now + INVITE_TTL
@@ -505,11 +501,9 @@ async def run_invite(
             "policy_revision": snapshot.policy_revision,
             "policy_digest": snapshot.policy_head_digest,
         }
-        invite_str = encode_invite(invite)
-        emit_invite(invite_str)
+        emit_invite(encode_invite(invite))
 
         expected_sender = f"{device_id}/{project_id}/join"
-        authority_session_id = authority_relay_session_id(snapshot.operator_key_id)
 
         def remaining() -> float:
             return (expires_at - policy._now()).total_seconds()
@@ -517,30 +511,24 @@ async def run_invite(
         from ..relay.client import RelayClient
 
         async with RelayClient(cred, transport=transport) as client:
-            join = await _join_with_retry(
-                client, "mesh", authority_session_id, "authority",
-                remaining_fn=remaining,
-                address_busy_timeout=address_busy_timeout,
-                retry_delays=retry_delays,
-                sleep=sleep,
-                timeout_code="expired",
+            session = _RelaySession(
+                client, "mesh", authority_relay_session_id(snapshot.operator_key_id), "authority",
+                remaining, "expired", address_busy_timeout, retry_delays, sleep,
             )
-            join_holder = [join]
-            renew_task = asyncio.create_task(_renew_loop(client, join_holder, interval=renew_interval, sleep=sleep))
-            try:
-                csr_cursor, csr = await _wait_for_valid_csr(
-                    client,
-                    join_holder,
-                    authority_session_id=authority_session_id,
-                    invite=invite,
-                    secret_key=secret_key,
-                    expected_sender=expected_sender,
-                    remaining_fn=remaining,
-                    address_busy_timeout=address_busy_timeout,
-                    retry_delays=retry_delays,
-                    sleep=sleep,
-                    on_stream_open=on_stream_open,
-                )
+            async with session.joined(renew_interval) as relay:
+
+                def accept_csr(cursor: int, message: Message) -> tuple[int, dict] | None:
+                    relay.time_left()
+                    csr = _valid_csr(message, invite=invite, secret_key=secret_key, expected_sender=expected_sender)
+                    return None if csr is None else (cursor, csr)
+
+                csr_cursor, csr = await relay.stream_until(accept_csr, on_open=on_stream_open)
+
+                async def refuse(reason: str) -> w.AuthorityRefusal:
+                    return await _refuse(
+                        relay, secret_key=secret_key, invite_id=invite_id, reason=reason,
+                        to=expected_sender, csr_cursor=csr_cursor,
+                    )
 
                 code = compute_pairing_code(
                     secret_key,
@@ -553,14 +541,8 @@ async def run_invite(
                     f"device {device_id} at {expected_sender} shows {code}? "
                     "approve only if the device shows the same code [y/N] "
                 )
-                approved = await asyncio.to_thread(confirm, prompt)
-                if not approved:
-                    await _send_refusal_and_ack(
-                        client, join_holder[0], secret_key=secret_key, invite_id=invite_id,
-                        reason="operator_declined", to=expected_sender, csr_cursor=csr_cursor,
-                        remaining_fn=remaining, retry_delays=retry_delays, sleep=sleep,
-                    )
-                    raise w.AuthorityRefusal("operator_declined")
+                if not await confirm(prompt):
+                    raise await refuse("operator_declined")
 
                 try:
                     issuance = await asyncio.to_thread(
@@ -574,35 +556,17 @@ async def run_invite(
                         adapter_factory=adapter_factory,
                     )
                 except w.AuthorityRefusal as exc:
-                    refusal_reason = "key_revoked" if exc.code == "key_revoked" else "rule_refused"
-                    await _send_refusal_and_ack(
-                        client, join_holder[0], secret_key=secret_key, invite_id=invite_id,
-                        reason=refusal_reason, to=expected_sender, csr_cursor=csr_cursor,
-                        remaining_fn=remaining, retry_delays=retry_delays, sleep=sleep,
-                    )
+                    await refuse("key_revoked" if exc.code == "key_revoked" else "rule_refused")
                     raise
 
                 # Fail-safe head == pin check before sending replies (section 4.3).
                 post_snapshot = await asyncio.to_thread(policy.prepare_device_issuance)
                 if post_snapshot.policy_head_digest != invite["policy_digest"]:
-                    await _send_refusal_and_ack(
-                        client, join_holder[0], secret_key=secret_key, invite_id=invite_id,
-                        reason="policy_changed", to=expected_sender, csr_cursor=csr_cursor,
-                        remaining_fn=remaining, retry_delays=retry_delays, sleep=sleep,
-                    )
-                    raise w.AuthorityRefusal("policy_changed")
+                    raise await refuse("policy_changed")
 
-                policy_body = encode_policy_reply(secret_key, invite_id=invite_id, rooted_policy=pinned_policy)
-                await _send_with_retry(
-                    client, join_holder[0],
-                    message_id=policy_message_id(invite_id, invite["policy_digest"]),
-                    to=expected_sender,
-                    title=TITLE_POLICY,
-                    body=policy_body,
-                    remaining_fn=remaining,
-                    retry_delays=retry_delays,
-                    sleep=sleep,
-                    timeout_code="expired",
+                await relay.send(
+                    policy_message_id(invite_id, invite["policy_digest"]), expected_sender, TITLE_POLICY,
+                    encode_policy_reply(secret_key, invite_id=invite_id, rooted_policy=pinned_policy),
                 )
                 cert_body = encode_certificate_reply(
                     secret_key,
@@ -612,18 +576,11 @@ async def run_invite(
                     certificate=issuance.certificate,
                     status_recipient=resolved_recipient,
                 )
-                await _send_with_retry(
-                    client, join_holder[0],
-                    message_id=certificate_message_id(invite_id, issuance.certificate_id),
-                    to=expected_sender,
-                    title=TITLE_CERTIFICATE,
-                    body=cert_body,
-                    remaining_fn=remaining,
-                    retry_delays=retry_delays,
-                    sleep=sleep,
-                    timeout_code="expired",
+                await relay.send(
+                    certificate_message_id(invite_id, issuance.certificate_id), expected_sender,
+                    TITLE_CERTIFICATE, cert_body,
                 )
-                await client.ack(join_holder[0], csr_cursor)
+                await relay.ack_quietly(csr_cursor)
                 return InviteResult(
                     invite_id=invite_id,
                     device_id=device_id,
@@ -636,43 +593,18 @@ async def run_invite(
                     not_after=issuance.certificate["tbs"]["not_after"],
                     resent=issuance.resent,
                 )
-            finally:
-                renew_task.cancel()
-                with suppress(asyncio.CancelledError):
-                    await renew_task
-                await _leave_quietly(client, join_holder[0])
 
 
-async def _send_refusal_and_ack(
-    client: RelayClient,
-    join: Join,
-    *,
-    secret_key: bytes,
-    invite_id: str,
-    reason: str,
-    to: str,
-    csr_cursor: int,
-    remaining_fn: Callable[[], float],
-    retry_delays: tuple[float, ...],
-    sleep: Callable[[float], Awaitable[None]],
-) -> None:
-    from ..relay.client import RelayError, RelayProtocolError, RelayTransportError
+def _device_config_epoch(home: Path) -> int:
+    epoch = verify(home).writer_epoch
+    w.require(feature_enabled(epoch, StorageFeature.MESH_DEVICE_CONFIG), "feature_disabled")
+    return epoch
 
-    refusal_body = encode_refusal_reply(secret_key, invite_id=invite_id, reason=reason)
-    with suppress(w.AuthorityRefusal):
-        await _send_with_retry(
-            client, join,
-            message_id=refusal_message_id(invite_id),
-            to=to,
-            title=TITLE_REFUSAL,
-            body=refusal_body,
-            remaining_fn=remaining_fn,
-            retry_delays=retry_delays,
-            sleep=sleep,
-            timeout_code="expired",
-        )
-    with suppress(RelayError, RelayTransportError, RelayProtocolError):
-        await client.ack(join, csr_cursor)
+
+def already_joined(policy: AuthorityPolicy, *, held_lock: JoinLock | None = None) -> JoinResult | None:
+    """The current join when mesh/device.json names an active, valid certificate; None: `run_join` needs an invite."""
+    with use_or_acquire_join_lock(policy.home, held_lock):
+        return _already_joined_result(policy, _device_config_epoch(policy.home))
 
 
 def _already_joined_result(policy: AuthorityPolicy, epoch: int) -> JoinResult | None:
@@ -704,7 +636,6 @@ def _already_joined_result(policy: AuthorityPolicy, epoch: int) -> JoinResult | 
         )
     except (OSError, w.AuthorityRefusal):
         return None
-
 
 async def _ensure_device_relay_credential(
     home: Path,
@@ -789,187 +720,68 @@ def _validate_certificate_reply(invite: dict, body: dict, *, subject_key_id: str
         "certificate_binding",
     )
 
+_REPLY_CODECS: dict[str, tuple[Callable[[str], dict], Callable[[bytes, dict], str]]] = {
+    TITLE_REFUSAL: (decode_refusal_reply, compute_refusal_mac),
+    TITLE_POLICY: (decode_policy_reply, compute_reply_mac),
+    TITLE_CERTIFICATE: (decode_certificate_reply, compute_reply_mac),
+}
 
-def _process_join_message(
-    message,
-    cursor: int,
-    *,
-    invite: dict,
-    secret_key: bytes,
-    subject_key_id: str,
-    subject_public_key: str,
-) -> tuple[str, dict | str, int] | None:
-    if message.kind != "info" or message.from_address != invite["authority_address"]:
+
+def _authentic_reply(message: Message, *, invite: dict, secret_key: bytes) -> dict | None:
+    """The decoded reply when it is from the authority, for this invite, and its MAC verifies."""
+    codec = _REPLY_CODECS.get(message.title)
+    if codec is None or message.kind != "info" or message.from_address != invite["authority_address"]:
         return None
-    if message.title == TITLE_REFUSAL:
-        try:
-            body = decode_refusal_reply(message.body)
-        except w.AuthorityRefusal:
-            return None
-        if body["invite_id"] != invite["invite_id"]:
-            return None
-        expected = compute_refusal_mac(secret_key, {k: v for k, v in body.items() if k != "mac"})
-        if not hmac.compare_digest(body["mac"], expected):
-            return None
-        return ("refusal", body["reason"], cursor)
-    if message.title == TITLE_POLICY:
-        try:
-            body = decode_policy_reply(message.body)
-        except w.AuthorityRefusal:
-            return None
-        if body["invite_id"] != invite["invite_id"]:
-            return None
-        expected = compute_reply_mac(secret_key, {k: v for k, v in body.items() if k != "mac"})
-        if not hmac.compare_digest(body["mac"], expected):
-            return None
-        _validate_policy_pin(invite, body["policy"])
-        return ("policy", body["policy"], cursor)
-    if message.title == TITLE_CERTIFICATE:
-        try:
-            body = decode_certificate_reply(message.body)
-        except w.AuthorityRefusal:
-            return None
-        if body["invite_id"] != invite["invite_id"]:
-            return None
-        expected = compute_reply_mac(secret_key, {k: v for k, v in body.items() if k != "mac"})
-        if not hmac.compare_digest(body["mac"], expected):
-            return None
-        _validate_certificate_reply(
-            invite, body, subject_key_id=subject_key_id, subject_public_key=subject_public_key,
-        )
-        return ("certificate", body, cursor)
-    return None
+    decode, compute_mac = codec
+    body = _decoded(decode, message.body)
+    if body is None or body["invite_id"] != invite["invite_id"]:
+        return None
+    expected = compute_mac(secret_key, {k: v for k, v in body.items() if k != "mac"})
+    return body if hmac.compare_digest(body["mac"], expected) else None
 
 
 async def _wait_for_join_replies(
-    client: RelayClient,
-    join_holder: list[Join],
+    relay: _RelaySession,
     *,
     invite: dict,
     secret_key: bytes,
-    device_session_id: str,
     subject_key_id: str,
     subject_public_key: str,
-    remaining_fn: Callable[[], float],
-    address_busy_timeout: float,
-    retry_delays: tuple[float, ...],
-    sleep: Callable[[float], Awaitable[None]],
-    send_csr: Callable[[], Awaitable[None]],
 ) -> tuple[dict, dict, int]:
-    from ..relay.client import RelayError, RelayProtocolError, RelayTransportError
+    """Policy reply, certificate reply, and the highest cursor of the two; a refusal is acked and raised."""
+    replies: dict[str, dict] = {}
+    highest = 0
 
-    got_policy: dict | None = None
-    got_cert: dict | None = None
-    max_cursor = 0
-    attempt = 0
-    sender_task: asyncio.Task[None] | None = asyncio.create_task(send_csr())
+    def take(cursor: int, message: Message) -> tuple[str | None, int] | None:
+        nonlocal highest
+        body = _authentic_reply(message, invite=invite, secret_key=secret_key)
+        if body is None:
+            return None
+        if message.title == TITLE_REFUSAL:
+            return body["reason"], cursor
+        if message.title == TITLE_POLICY:
+            _validate_policy_pin(invite, body["policy"])
+            replies["policy"] = body["policy"]
+        else:
+            _validate_certificate_reply(
+                invite, body, subject_key_id=subject_key_id, subject_public_key=subject_public_key,
+            )
+            replies["certificate"] = body
+        highest = max(highest, cursor)
+        return (None, highest) if len(replies) == 2 else None
 
-    try:
-        while True:
-            rem = remaining_fn()
-            if rem <= 0:
-                raise w.AuthorityRefusal("join_timeout")
-            try:
-                stream = client.stream(join_holder[0])
-                ait = stream.__aiter__()
-                try:
-                    while True:
-                        rem = remaining_fn()
-                        if rem <= 0:
-                            raise w.AuthorityRefusal("join_timeout")
-                        next_task = asyncio.create_task(ait.__anext__())
-                        try:
-                            waiters: set[asyncio.Task] = {next_task}
-                            if sender_task is not None and not sender_task.done():
-                                waiters.add(sender_task)
-                            done, _ = await asyncio.wait(waiters, timeout=rem, return_when=asyncio.FIRST_COMPLETED)
-                            if not done:
-                                raise w.AuthorityRefusal("join_timeout")
-                            if sender_task is not None and sender_task in done:
-                                sender_task.result()
-                                sender_task = None
-                                if next_task not in done:
-                                    try:
-                                        cursor, message = await asyncio.wait_for(next_task, timeout=max(remaining_fn(), 0.0))
-                                    except StopAsyncIteration:
-                                        break
-                                    except TimeoutError:
-                                        raise w.AuthorityRefusal("join_timeout") from None
-                                else:
-                                    try:
-                                        cursor, message = next_task.result()
-                                    except StopAsyncIteration:
-                                        break
-                            else:
-                                try:
-                                    cursor, message = next_task.result()
-                                except StopAsyncIteration:
-                                    break
-                        finally:
-                            if not next_task.done():
-                                next_task.cancel()
-                                with suppress(asyncio.CancelledError, StopAsyncIteration):
-                                    await next_task
-
-                        processed = _process_join_message(
-                            message, cursor,
-                            invite=invite,
-                            secret_key=secret_key,
-                            subject_key_id=subject_key_id,
-                            subject_public_key=subject_public_key,
-                        )
-                        if processed is None:
-                            continue
-                        kind, payload, msg_cursor = processed
-                        if kind == "refusal":
-                            with suppress(RelayError, RelayTransportError, RelayProtocolError):
-                                await client.ack(join_holder[0], msg_cursor)
-                            raise w.AuthorityRefusal(payload)
-                        if kind == "policy":
-                            got_policy = payload
-                            max_cursor = max(max_cursor, msg_cursor)
-                        elif kind == "certificate":
-                            got_cert = payload
-                            max_cursor = max(max_cursor, msg_cursor)
-                        if got_policy is not None and got_cert is not None:
-                            return got_policy, got_cert, max_cursor
-                finally:
-                    with suppress(Exception):
-                        await ait.aclose()
-            except w.AuthorityRefusal:
-                raise
-            except RelayError as exc:
-                if exc.status == 401:
-                    join_holder[0] = await _join_with_retry(
-                        client, invite["project_id"], device_session_id, "join",
-                        remaining_fn=remaining_fn,
-                        address_busy_timeout=address_busy_timeout,
-                        retry_delays=retry_delays,
-                        sleep=sleep,
-                        timeout_code="join_timeout",
-                    )
-                    continue
-                if exc.status < 500:
-                    raise w.AuthorityRefusal("relay_stream_failed") from None
-            except (RelayTransportError, RelayProtocolError):
-                pass
-            rem = remaining_fn()
-            if rem <= 0:
-                raise w.AuthorityRefusal("join_timeout")
-            await sleep(min(_backoff(attempt, retry_delays), rem))
-            attempt += 1
-    finally:
-        if sender_task is not None and not sender_task.done():
-            sender_task.cancel()
-            with suppress(asyncio.CancelledError):
-                await sender_task
+    refusal, cursor = await relay.stream_until(take)
+    if refusal is not None:
+        await relay.ack_quietly(cursor)
+        raise w.AuthorityRefusal(refusal)
+    return replies["policy"], replies["certificate"], cursor
 
 
 async def run_join(
     policy: AuthorityPolicy,
     *,
+    invite: str,
     renew: bool = False,
-    read_invite: Callable[[], str],
     emit_pairing_code: Callable[[str], None],
     emit_warning: Callable[[str], None] = lambda _msg: None,
     transport: httpx.AsyncBaseTransport | None = None,
@@ -981,106 +793,70 @@ async def run_join(
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     before_install: Callable[[], None] | None = None,
 ) -> JoinResult:
-    """Device side of relay-only device join (ends after trust install, device.json, and ack)."""
+    """Device side of relay-only device join (ends after trust install, device.json, and ack).
+
+    The caller checks `already_joined` and reads the pasted `invite` before the event loop starts.
+    """
     with use_or_acquire_join_lock(policy.home, held_lock):
-        observed_epoch = (await asyncio.to_thread(verify, policy.home)).writer_epoch
-        w.require(feature_enabled(observed_epoch, StorageFeature.MESH_DEVICE_CONFIG), "feature_disabled")
-
-        if not renew:
-            existing_result = await asyncio.to_thread(_already_joined_result, policy, observed_epoch)
-            if existing_result is not None:
-                return existing_result
-
-        invite_raw = (await asyncio.to_thread(read_invite)).strip()
-        invite = decode_invite(invite_raw)
-        secret_key = w.binary(invite["secret"], 32)
+        await asyncio.to_thread(_device_config_epoch, policy.home)
+        decoded = decode_invite(invite.strip())
+        secret_key = w.binary(decoded["secret"], 32)
 
         cred, enrolled = await _ensure_device_relay_credential(
-            policy.home, invite, transport=transport, emit_warning=emit_warning,
+            policy.home, decoded, transport=transport, emit_warning=emit_warning,
         )
-        pub = await asyncio.to_thread(ensure_device_key, policy.home, invite["device_id"], renew=renew)
-        # Review note m5: under --renew, derive device relay session from the CSR's key id (pending).
-        device_session_id = device_relay_session_id(pub.key_id)
-        sender_address = f"{invite['device_id']}/{invite['project_id']}/join"
-
+        pub = await asyncio.to_thread(ensure_device_key, policy.home, decoded["device_id"], renew=renew)
+        sender_address = f"{decoded['device_id']}/{decoded['project_id']}/join"
         deadline = time.monotonic() + device_timeout
-
-        def remaining() -> float:
-            return deadline - time.monotonic()
 
         from ..relay.client import RelayClient
 
         async with RelayClient(cred, transport=transport) as client:
-            join = await _join_with_retry(
-                client, invite["project_id"], device_session_id, "join",
-                remaining_fn=remaining,
-                address_busy_timeout=address_busy_timeout,
-                retry_delays=retry_delays,
-                sleep=sleep,
-                timeout_code="join_timeout",
+            # Review note m5: under --renew, derive device relay session from the CSR's key id (pending).
+            session = _RelaySession(
+                client, decoded["project_id"], device_relay_session_id(pub.key_id), "join",
+                lambda: deadline - time.monotonic(), "join_timeout", address_busy_timeout, retry_delays, sleep,
             )
-            join_holder = [join]
-            renew_task = asyncio.create_task(_renew_loop(client, join_holder, interval=renew_interval, sleep=sleep))
-            try:
-                code = compute_pairing_code(
+            async with session.joined(renew_interval) as relay:
+                # Section 2.1: print pairing code BEFORE sending the CSR.
+                emit_pairing_code(compute_pairing_code(
                     secret_key,
-                    invite_id=invite["invite_id"],
-                    device_id=invite["device_id"],
+                    invite_id=decoded["invite_id"],
+                    device_id=decoded["device_id"],
                     device_public_key=pub.public_key,
                     sender_address=sender_address,
-                )
-                # Section 2.1: print pairing code BEFORE sending the CSR.
-                emit_pairing_code(code)
-
+                ))
                 csr_body = encode_csr(
                     secret_key,
-                    invite_id=invite["invite_id"],
-                    device_id=invite["device_id"],
-                    project_id=invite["project_id"],
+                    invite_id=decoded["invite_id"],
+                    device_id=decoded["device_id"],
+                    project_id=decoded["project_id"],
                     device_public_key=pub.public_key,
                     sender_address=sender_address,
                     renew=renew,
                 )
-                csr_id = csr_message_id(invite["invite_id"], pub.key_id)
-
-                async def _send_csr() -> None:
-                    await _send_with_retry(
-                        client, join_holder[0],
-                        message_id=csr_id,
-                        to=invite["authority_address"],
-                        title=TITLE_CSR,
-                        body=csr_body,
-                        remaining_fn=remaining,
-                        retry_delays=retry_delays,
-                        sleep=sleep,
-                        timeout_code="join_timeout",
-                    )
-
+                # The replies queue on this join's cursor, so the CSR is sent to completion before streaming.
+                await relay.send(
+                    csr_message_id(decoded["invite_id"], pub.key_id), decoded["authority_address"], TITLE_CSR, csr_body,
+                )
                 got_policy, got_cert, ack_cursor = await _wait_for_join_replies(
-                    client,
-                    join_holder,
-                    invite=invite,
+                    relay,
+                    invite=decoded,
                     secret_key=secret_key,
-                    device_session_id=device_session_id,
                     subject_key_id=pub.key_id,
                     subject_public_key=pub.public_key,
-                    remaining_fn=remaining,
-                    address_busy_timeout=address_busy_timeout,
-                    retry_delays=retry_delays,
-                    sleep=sleep,
-                    send_csr=_send_csr,
                 )
 
                 if before_install is not None:
                     before_install()
 
-                await asyncio.to_thread(verify_device_key_present, policy.home, invite["device_id"], pub.key_id)
+                await asyncio.to_thread(verify_device_key_present, policy.home, decoded["device_id"], pub.key_id)
                 pins = JoinPins(
-                    operator_key_id=invite["operator_root_key_id"],
-                    recovery_key_id=invite["recovery_root_key_id"],
-                    policy_id=invite["policy_id"],
-                    policy_revision=invite["policy_revision"],
-                    policy_digest=invite["policy_digest"],
+                    operator_key_id=decoded["operator_root_key_id"],
+                    recovery_key_id=decoded["recovery_root_key_id"],
+                    policy_id=decoded["policy_id"],
+                    policy_revision=decoded["policy_revision"],
+                    policy_digest=decoded["policy_digest"],
                 )
                 await asyncio.to_thread(
                     policy.install_joined,
@@ -1091,29 +867,24 @@ async def run_join(
                 cert_id = await asyncio.to_thread(policy.install_certificate, got_cert["certificate"])
                 device_config = {
                     "version": 1,
-                    "device_id": invite["device_id"],
-                    "project_id": invite["project_id"],
+                    "device_id": decoded["device_id"],
+                    "project_id": decoded["project_id"],
                     "certificate_id": cert_id,
                     "status_recipient": got_cert["status_recipient"],
-                    "authority_address": invite["authority_address"],
+                    "authority_address": decoded["authority_address"],
                 }
                 await asyncio.to_thread(write_device_config, policy.home, device_config)
                 if renew:
-                    await asyncio.to_thread(commit_pending_key, policy.home, invite["device_id"], pub.key_id)
-                await client.ack(join_holder[0], ack_cursor)
+                    await asyncio.to_thread(commit_pending_key, policy.home, decoded["device_id"], pub.key_id)
+                await relay.ack_quietly(ack_cursor)
                 return JoinResult(
-                    device_id=invite["device_id"],
-                    project_id=invite["project_id"],
+                    device_id=decoded["device_id"],
+                    project_id=decoded["project_id"],
                     certificate_id=cert_id,
                     subject_key_id=pub.key_id,
                     status_recipient=got_cert["status_recipient"],
-                    authority_address=invite["authority_address"],
+                    authority_address=decoded["authority_address"],
                     not_after=got_cert["certificate"]["tbs"]["not_after"],
                     already_joined=False,
                     enrolled_relay=enrolled,
                 )
-            finally:
-                renew_task.cancel()
-                with suppress(asyncio.CancelledError):
-                    await renew_task
-                await _leave_quietly(client, join_holder[0])

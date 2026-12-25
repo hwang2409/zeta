@@ -2,7 +2,15 @@
 
 from .autonomy_source import AutonomySource, PolicyActivationResult
 from .issuance import DeviceCertificateIssuance, issue_device_certificate, setup_root
-from .join import InviteResult, JoinLock, JoinResult, join_lock, run_invite, run_join
+from .join import (
+           InviteResult,
+           JoinLock,
+           JoinResult,
+           already_joined,
+           join_lock,
+           run_invite,
+           run_join,
+)
 from .policy import (
            Admission,
            AdmissionFacts,
@@ -34,6 +42,7 @@ __all__ = [
            "PolicyActivationPreparation",
            "PolicyActivationResult",
            "TrustedRootPins",
+           "already_joined",
            "issue_device_certificate",
            "join_lock",
            "run_invite",
