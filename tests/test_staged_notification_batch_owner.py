@@ -14,9 +14,10 @@ from zeta.agent._delivery_notifications import _select_notification_delivery
 from zeta.agent.pending_delivery import NotificationInput, StepDeliveryFlow
 from zeta.core.checkpoints import ConversationEntry
 from zeta.core.checkpoints.mutation import ConversationGenerationConflict
+from zeta.core.context import ContextAssembler
 from zeta.core.store import ConversationStore
 from zeta.core.store._step_delivery import StagedDelivery
-from zeta.protocol.types import Message, TextContent
+from zeta.protocol.types import MESSAGE_ORIGIN_METADATA, Message, MessageOrigin, MessageRole, TextContent
 
 CASES = (
     ("partial-overlap", None, None, 0),
@@ -482,5 +483,44 @@ async def test_restart_reconciles_only_unambiguous_terminal_first_prefix(tmp_pat
             await store.recover_wake_occurrences()
             assert store.last_turn_end().data == {"turn_id": turn_id, "reason": reason}
             assert store.wake_terminal() == terminal | {"request_source": "web", "notify_on_complete": True}
+    finally:
+        await asyncio.to_thread(store.close)
+
+
+@pytest.mark.asyncio
+async def test_wake_retry_state_rows_never_reach_model_context(tmp_path):
+    from zeta.mesh_status.occurrence import TurnBinding
+
+    open_store = partial(ConversationStore, tmp_path, session_id="staged")
+    turn_id = "a" * 32
+    store = await asyncio.to_thread(open_store)
+    try:
+        store.append_message(Message(MessageRole.USER, [TextContent("before")],
+                                     metadata={MESSAGE_ORIGIN_METADATA: MessageOrigin.USER.value}))
+        notice = await _publish(store, "context")
+        await store.begin_wake_occurrence(TurnBinding(turn_id, None))
+        assert (await _stage(store, occurrence_turn_id=turn_id)).notification_ids == (notice.id,)
+        await store.update_wake_notifications([notice.id], "runnable", expected={"reserved"})
+        assert len((await store.acknowledge_staged_delivery(None, (notice.id,))).notifications) == 1
+        store.append_message(Message(MessageRole.ASSISTANT, [TextContent("after")]))
+    finally:
+        await asyncio.to_thread(store.close)
+
+    store = await asyncio.to_thread(open_store)
+    try:
+        rows = [Message.from_dict(entry.data["message"])
+                for entry in map(store.entry, store.branch_refs()) if entry.type == "message"]
+        (state_row,) = [m for m in rows if m.metadata.get("zeta.step_delivery") == {"wake_retry": [
+            {"origin_turn_id": turn_id, "notification_id": notice.id, "retry_state": "runnable"},
+        ]}]
+        (delivery,) = [m for m in rows if "notification_ids" in m.metadata.get("zeta.step_delivery", {})]
+        # The skip rule is "step-delivery identity is only wake_retry"; a delivery that also carries it stays.
+        assert _receipt_ids(delivery) == (notice.id,) and "wake_retry" in delivery.metadata["zeta.step_delivery"]
+        context = await ContextAssembler(store, token_budget=12_000).assemble_context()
+        assert state_row not in context.messages, "a retry-state-only row is bookkeeping, not model input"
+        assert context.messages == [m for m in rows if m is not state_row], (
+            "every other message, including the delivery that also carries wake_retry, stays unchanged and in order"
+        )
+        assert [_text(m) for m in context.messages] == ["before", _text(delivery), "after"]
     finally:
         await asyncio.to_thread(store.close)
