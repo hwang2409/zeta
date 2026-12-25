@@ -33,6 +33,8 @@ from zeta.authority import (
 )
 from zeta.authority import issuance as iss
 from zeta.authority import join as j
+from zeta.authority import join_wire as jw
+from zeta.authority import root_authorization as r
 from zeta.authority import wire as w
 from zeta.cli import mesh as mesh_cli
 from zeta.cli.main import main
@@ -234,39 +236,39 @@ def test_invite_codec_refuses_extra_keys_size_and_prefix() -> None:
         "policy_revision": 1,
         "policy_digest": w.sha(b"pol"),
     }
-    encoded = j.encode_invite(payload)
-    assert j.decode_invite(encoded) == payload
+    encoded = jw.encode_invite(payload)
+    assert jw.decode_invite(encoded) == payload
 
     # Wrong prefix.
     with pytest.raises(AuthorityRefusal, match="^invalid_schema$"):
-        j.decode_invite("zeta-invite-2." + encoded.removeprefix(j.INVITE_PREFIX))
+        jw.decode_invite("zeta-invite-2." + encoded.removeprefix(jw.INVITE_PREFIX))
 
     # Over 2048 bytes.
     with pytest.raises(AuthorityRefusal, match="^invite_too_large$"):
-        j.decode_invite(j.INVITE_PREFIX + "A" * 2040)
+        jw.decode_invite(jw.INVITE_PREFIX + "A" * 2040)
 
     # Extra key.
-    extra = j.INVITE_PREFIX + b64(w.canonical({**payload, "extra": 1}))
+    extra = jw.INVITE_PREFIX + b64(w.canonical({**payload, "extra": 1}))
     with pytest.raises(AuthorityRefusal, match="^invalid_schema$"):
-        j.decode_invite(extra)
+        jw.decode_invite(extra)
 
     # Non-canonical JSON (spaces).
-    non_canonical = j.INVITE_PREFIX + b64(json.dumps(payload, sort_keys=True).encode("utf-8"))
+    non_canonical = jw.INVITE_PREFIX + b64(json.dumps(payload, sort_keys=True).encode("utf-8"))
     with pytest.raises(AuthorityRefusal, match="^invalid_schema$"):
-        j.decode_invite(non_canonical)
+        jw.decode_invite(non_canonical)
 
 
 def test_pairing_code_deterministic_and_differs_per_key() -> None:
     secret = b"s" * 32
     pub1 = b64(public(Ed25519PrivateKey.generate()))
     pub2 = b64(public(Ed25519PrivateKey.generate()))
-    code1 = j.compute_pairing_code(
+    code1 = jw.compute_pairing_code(
         secret, invite_id="a" * 32, device_id="mini", device_public_key=pub1, sender_address="mini/zeta/join",
     )
-    code1_again = j.compute_pairing_code(
+    code1_again = jw.compute_pairing_code(
         secret, invite_id="a" * 32, device_id="mini", device_public_key=pub1, sender_address="mini/zeta/join",
     )
-    code2 = j.compute_pairing_code(
+    code2 = jw.compute_pairing_code(
         secret, invite_id="a" * 32, device_id="mini", device_public_key=pub2, sender_address="mini/zeta/join",
     )
     assert code1 == code1_again
@@ -481,7 +483,7 @@ async def test_end_to_end_join_and_renew_m5_and_already_joined(tmp_path: Path) -
     assert join2.subject_key_id != join_res.subject_key_id
     assert join2.enrolled_relay is False
     # Review note m5: session id came from the CSR's key id (the pending key).
-    assert seen_join_sessions == [j.device_relay_session_id(join2.subject_key_id)]
+    assert seen_join_sessions == [jw.device_relay_session_id(join2.subject_key_id)]
     assert inv2.status_recipient == "front/zeta/door"
     stored_key = json.loads(device_key.device_key_path(dev_home).read_bytes())
     assert stored_key["pending"] is None
@@ -506,7 +508,7 @@ async def test_head_moved_before_send_gives_policy_changed(tmp_path: Path) -> No
             "previous_policy_digest": prep.policy_digest,
             "issued_at": w.ts(clock()),
         }
-        proof = adapter.sign(prep.operator_root, j.r.expectation("policy", tbs))
+        proof = adapter.sign(prep.operator_root, r.expectation("policy", tbs))
         auth_policy.activate_policy({"tbs": tbs, "root_proof": proof}, prep.expected_state_revision)
         return True
 
@@ -554,15 +556,15 @@ async def test_stale_message_not_acked_past_replies_and_device_restart_mid_wait(
     dev_cred = await exchange_enrollment(ORIGIN, "mini", relay.issue_token(), transport=relay.transport)
     save_credential(dev_home, dev_cred)
     pub = device_key.ensure_device_key(dev_home, "mini")
-    dev_sid = j.device_relay_session_id(pub.key_id)
+    dev_sid = jw.device_relay_session_id(pub.key_id)
 
     async with RelayClient(dev_cred, transport=relay.transport) as dc, RelayClient(auth_cred, transport=relay.transport) as ac:
         dj = await dc.join("zeta", dev_sid, "join")
         op_key_id = (await asyncio.to_thread(auth_policy.prepare_device_issuance)).operator_key_id
-        aj = await ac.join("mesh", j.authority_relay_session_id(op_key_id), "authority")
+        aj = await ac.join("mesh", jw.authority_relay_session_id(op_key_id), "authority")
         # Queue a stale message (unknown invite_id) on the device cursor.
-        stale_body = j.encode_refusal_reply(b"x" * 32, invite_id="0" * 32, reason="expired")
-        await ac.send(aj, "1" * 32, "mini/zeta/join", "info", j.TITLE_REFUSAL, stale_body)
+        stale_body = jw.encode_refusal_reply(b"x" * 32, invite_id="0" * 32, reason="expired")
+        await ac.send(aj, "1" * 32, "mini/zeta/join", "info", jw.TITLE_REFUSAL, stale_body)
         await ac.leave(aj)
         await dc.leave(dj)
 
@@ -642,14 +644,14 @@ async def test_csr_mac_and_sender_mismatch_ignored_until_valid_csr(tmp_path: Pat
     async def send_bad_then_good():
         await await_or_fail(invite_ready.wait(), what="bad-csr invite")
         await await_or_fail(stream_open.wait(), what="authority stream open")
-        invite = j.decode_invite(invite_box[0])
+        invite = jw.decode_invite(invite_box[0])
         secret_key = w.binary(invite["secret"], 32)
         rogue_pub = b64(public(Ed25519PrivateKey.generate()))
 
         # 1) Wrong sender address (rogue/zeta/join) even with valid MAC for mini/zeta/join -> ignored.
         async with RelayClient(rogue_cred, transport=relay.transport) as rc:
             rj = await rc.join("zeta", "a" * 32, "join")
-            bad_sender_csr = j.encode_csr(
+            bad_sender_csr = jw.encode_csr(
                 secret_key,
                 invite_id=invite["invite_id"],
                 device_id="mini",
@@ -658,13 +660,13 @@ async def test_csr_mac_and_sender_mismatch_ignored_until_valid_csr(tmp_path: Pat
                 sender_address="mini/zeta/join",
                 renew=False,
             )
-            await rc.send(rj, "b" * 32, invite["authority_address"], "info", j.TITLE_CSR, bad_sender_csr)
+            await rc.send(rj, "b" * 32, invite["authority_address"], "info", jw.TITLE_CSR, bad_sender_csr)
             await rc.leave(rj)
 
         # 2) Right sender (mini/zeta/join) with wrong MAC (different K) -> ignored.
         async with RelayClient(dev_cred, transport=relay.transport) as dc:
             dj = await dc.join("zeta", "c" * 32, "join")
-            bad_mac_csr = j.encode_csr(
+            bad_mac_csr = jw.encode_csr(
                 b"z" * 32,
                 invite_id=invite["invite_id"],
                 device_id="mini",
@@ -673,7 +675,7 @@ async def test_csr_mac_and_sender_mismatch_ignored_until_valid_csr(tmp_path: Pat
                 sender_address="mini/zeta/join",
                 renew=False,
             )
-            await dc.send(dj, "d" * 32, invite["authority_address"], "info", j.TITLE_CSR, bad_mac_csr)
+            await dc.send(dj, "d" * 32, invite["authority_address"], "info", jw.TITLE_CSR, bad_mac_csr)
             await dc.leave(dj)
 
         for _ in range(5):
@@ -734,7 +736,7 @@ async def test_reply_with_old_policy_pin_mismatch_refused(tmp_path: Path) -> Non
 
     secret = b"k" * 32
     invite_id = "f" * 32
-    invite_str = j.encode_invite({
+    invite_str = jw.encode_invite({
         "v": 1,
         "invite_id": invite_id,
         "secret": b64(secret),
@@ -754,14 +756,14 @@ async def test_reply_with_old_policy_pin_mismatch_refused(tmp_path: Path) -> Non
     dev_cred = await exchange_enrollment(ORIGIN, "mini", relay.issue_token(), transport=relay.transport)
     save_credential(dev_home, dev_cred)
     pub = device_key.ensure_device_key(dev_home, "mini")
-    dev_sid = j.device_relay_session_id(pub.key_id)
+    dev_sid = jw.device_relay_session_id(pub.key_id)
 
     # Queue old rev-1 policy on the device cursor (even with a valid MAC).
     async with RelayClient(dev_cred, transport=relay.transport) as dc, RelayClient(auth_cred, transport=relay.transport) as ac:
         dj = await dc.join("zeta", dev_sid, "join")
-        aj = await ac.join("mesh", j.authority_relay_session_id(snap2.operator_key_id), "authority")
-        old_policy_body = j.encode_policy_reply(secret, invite_id=invite_id, rooted_policy=rev1_policy)
-        await ac.send(aj, j.policy_message_id(invite_id, rev1_digest), "mini/zeta/join", "info", j.TITLE_POLICY, old_policy_body)
+        aj = await ac.join("mesh", jw.authority_relay_session_id(snap2.operator_key_id), "authority")
+        old_policy_body = jw.encode_policy_reply(secret, invite_id=invite_id, rooted_policy=rev1_policy)
+        await ac.send(aj, jw.policy_message_id(invite_id, rev1_digest), "mini/zeta/join", "info", jw.TITLE_POLICY, old_policy_body)
         await ac.leave(aj)
         await dc.leave(dj)
 
@@ -786,7 +788,7 @@ async def test_authority_retries_recipient_not_joined(tmp_path: Path) -> None:
     dev_cred = await exchange_enrollment(ORIGIN, "mini", relay.issue_token(), transport=relay.transport)
     save_credential(dev_home, dev_cred)
     pub = device_key.ensure_device_key(dev_home, "mini")
-    dev_sid = j.device_relay_session_id(pub.key_id)
+    dev_sid = jw.device_relay_session_id(pub.key_id)
 
     invite_ready = asyncio.Event()
     invite_box: list[str] = []
@@ -797,7 +799,7 @@ async def test_authority_retries_recipient_not_joined(tmp_path: Path) -> None:
         nonlocal send_not_joined_count
         if request.method == "POST" and request.url.path == "/relay/api/send":
             body = json.loads(request.content)
-            if body.get("title") == j.TITLE_POLICY and send_not_joined_count < 2:
+            if body.get("title") == jw.TITLE_POLICY and send_not_joined_count < 2:
                 send_not_joined_count += 1
                 return httpx.Response(409, json={"code": "recipient_not_joined"})
         return await real_handle(request)
@@ -835,7 +837,7 @@ async def test_authority_retries_recipient_not_joined(tmp_path: Path) -> None:
     )
     assert send_not_joined_count == 2
     assert join_res.certificate_id == inv_res.certificate_id
-    assert dev_sid == j.device_relay_session_id(join_res.subject_key_id)
+    assert dev_sid == jw.device_relay_session_id(join_res.subject_key_id)
 
 
 @pytest.mark.asyncio
@@ -918,7 +920,7 @@ async def test_enroll_401_prints_stolen_invite_warning(tmp_path: Path) -> None:
     stolen_token = relay.issue_token()
     await exchange_enrollment(ORIGIN, "thief-machine", stolen_token, transport=relay.transport)
 
-    invite_str = j.encode_invite({
+    invite_str = jw.encode_invite({
         "v": 1,
         "invite_id": "e" * 32,
         "secret": b64(b"k" * 32),
