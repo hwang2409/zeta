@@ -1424,3 +1424,122 @@ async def test_authority_object_local_lock_failure_leaves_the_cursor_unacked(tmp
         await h.bridge.aclose()
         await asyncio.to_thread(manager._storage_lease.close)
         await asyncio.to_thread(h.inbox.registry._storage_lease.close)
+
+
+@pytest.mark.asyncio
+async def test_distribute_uncached_policy_sends_certificates_and_cli_refusal_warns_with_exit_zero(
+    tmp_path, monkeypatch, capsys,
+):
+    import argparse
+    import dataclasses
+
+    from tests.test_autonomy_source import write_source
+    from tests.test_mesh_join import STATUS_GRANT_REV2_SOURCE, _setup_authority_sync
+    from zeta.authority import AutonomySource
+    from zeta.authority.issuance import prune_policies_to_head
+    from zeta.cli import mesh as cli_mesh
+
+    h, manager, _, authority, adapter, clock, _ = await _authority_receiver(tmp_path, monkeypatch, allowed=True)
+    try:
+        issued = await asyncio.to_thread(_issue, authority, adapter, "mini", h.address)
+        # Drop the cached head policy (the state left by activating a policy over 60 KiB).
+        await asyncio.to_thread(
+            prune_policies_to_head, authority.home, head_digest="sha256:" + "0" * 64, now=clock.now,
+        )
+        result = await _distribute(h, authority)
+        assert result.sent == 1 and result.pending == ()
+        await _acks(h, 1)
+        assert (await asyncio.to_thread(_receiver_certificates, h.home))[0] == {issued.certificate_id: "active"}
+        assert result.policy_sent is False, "an uncached head policy was reported as sent"
+
+        real_distribute = cli_mesh.run_distribute
+        warning = "policy over 60 KiB not distributed; send it with mesh_activate_policy on each home"
+        for distributed, warned in ((result, True), (dataclasses.replace(result, policy_sent=True), False)):
+            async def fake_distribute(policy, *, held_lock, distributed=distributed):
+                return distributed
+
+            monkeypatch.setattr(cli_mesh, "run_distribute", fake_distribute)
+            rc = await asyncio.to_thread(cli_mesh.run_mesh, argparse.Namespace(mesh_action="distribute"), authority.home)
+            captured = capsys.readouterr()
+            assert rc == 0
+            assert json.loads(captured.out)["policy_sent"] is not warned
+            assert (warning in captured.err) is warned, captured.err
+        monkeypatch.setattr(cli_mesh, "run_distribute", real_distribute)
+
+        no_relay_home, no_relay_clock, no_relay_auth, no_relay_adapter = await asyncio.to_thread(
+            _setup_authority_sync, tmp_path / "no-relay",
+        )
+        await asyncio.to_thread(_issue, no_relay_auth, no_relay_adapter, "mini", h.address)
+        await asyncio.to_thread(write_source, no_relay_home, STATUS_GRANT_REV2_SOURCE.encode())
+        monkeypatch.setattr(
+            cli_mesh, "AutonomySource",
+            lambda policy: AutonomySource(policy, clock=no_relay_clock, adapter_factory=lambda: no_relay_adapter),
+        )
+        rev = (await asyncio.to_thread(no_relay_auth.inspect)).state_revision
+        args = argparse.Namespace(mesh_action="autonomy", autonomy_action="activate", expected_state_revision=rev)
+        rc = await asyncio.to_thread(cli_mesh.run_mesh, args, no_relay_home)
+        captured = capsys.readouterr()
+        assert rc == 0
+        assert json.loads(captured.out)["projection"]["policy_revision"] == 2
+        assert "relay_not_enrolled" in captured.err
+        assert "run `zeta mesh distribute` later" in captured.err
+    finally:
+        await h.bridge.aclose()
+        await asyncio.to_thread(manager._storage_lease.close)
+        await asyncio.to_thread(h.inbox.registry._storage_lease.close)
+
+
+@pytest.mark.asyncio
+async def test_distribute_skips_just_invited_and_revoked_node_targets(tmp_path, monkeypatch):
+    from tests.test_autonomy_source import write_source
+    from tests.test_mesh_join import STATUS_GRANT_REV2_SOURCE
+    from zeta.authority import AutonomySource, wire
+    from zeta.authority.distribution import run_distribute
+
+    h, manager, _, authority, adapter, clock, _ = await _authority_receiver(tmp_path, monkeypatch, allowed=True)
+    try:
+        kept = await asyncio.to_thread(_issue, authority, adapter, "mini", h.address)
+        revoked = await asyncio.to_thread(_issue, authority, adapter, "pad", h.address)
+        fresh = await asyncio.to_thread(_issue, authority, adapter, "fresh", h.address)
+
+        subject = revoked.certificate["tbs"]["subject_key_id"]
+        row = f'[{{kind = "subject_key", id = "{subject}", effective_at = "{wire.ts(clock.now)}"}}]'
+        rev2 = STATUS_GRANT_REV2_SOURCE.replace("revocations = []", f"revocations = {row}")
+
+        def activate(text):
+            source = AutonomySource(authority, clock=clock, adapter_factory=lambda: adapter)
+            write_source(authority.home, text.encode())
+            source.activate(authority.inspect().state_revision)
+
+        await asyncio.to_thread(activate, rev2)
+        first = await await_or_fail(
+            run_distribute(authority, skip_node="fresh/zeta/node", transport=h.wire, timeout=0.5, retry_delays=(0.01,)),
+            what="distribute skipping just-invited and revoked nodes",
+        )
+        assert first.sent == 3 and first.pending == ("mini/zeta/node",)
+        await _acks(h, 3)
+        targets = {row["to"] for row in _drain_sends(h)}
+        assert "pad/zeta/node" not in targets and "fresh/zeta/node" not in targets
+        assert (await asyncio.to_thread(_receiver_certificates, h.home))[0] == {
+            kept.certificate_id: "active", fresh.certificate_id: "active",
+        }
+
+        kept_subject = kept.certificate["tbs"]["subject_key_id"]
+        both = (
+            f'[{{kind = "subject_key", id = "{subject}", effective_at = "{wire.ts(clock.now)}"}}, '
+            f'{{kind = "subject_key", id = "{kept_subject}", effective_at = "{wire.ts(clock.now)}"}}]'
+        )
+        rev3 = STATUS_GRANT_REV2_SOURCE.replace("revision = 2", "revision = 3").replace(
+            "revocations = []", f"revocations = {both}",
+        )
+        await asyncio.to_thread(activate, rev3)
+        second = await await_or_fail(
+            run_distribute(authority, skip_node="fresh/zeta/node", transport=h.wire, timeout=30.0, retry_delays=(0.01,)),
+            what="distribute finishes immediately with no live node targets",
+        )
+        assert second.sent == 2 and second.pending == ()
+        await _acks(h, 2)
+    finally:
+        await h.bridge.aclose()
+        await asyncio.to_thread(manager._storage_lease.close)
+        await asyncio.to_thread(h.inbox.registry._storage_lease.close)
