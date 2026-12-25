@@ -88,12 +88,12 @@ class Trust:
         return json.loads(self.record.read_bytes())
 
     def root_signed(self, kind, tbs):
-        from tests.test_mesh_authority_upgrade import prove
+        from tests.test_mesh_root_bootstrap import prove
 
         return {"tbs": tbs, "root_proof": prove(self.operator, self.descriptor, kind, tbs)}
 
     def bundle(self, **updates):
-        from tests.test_mesh_authority_upgrade import prove
+        from tests.test_mesh_root_bootstrap import prove
 
         descriptor, recovery, tbs = self.descriptor, root("recovery_root", self.recovery), policy_tbs(**updates)
         possession = {"version": 2, "purpose": "initial_bootstrap", "operator_root_digest": descriptor["root_key_id"],
@@ -240,7 +240,7 @@ def test_revocation_and_recovery_preserve_the_head_and_retire_certificates(tmp_p
                                          state["state_revision"])
     assert trust.record.read_bytes() == raw
 
-    from tests.test_mesh_authority_upgrade import prove, recovery_input
+    from tests.test_mesh_root_bootstrap import prove, recovery_input
 
     conflict, _ = recovery_input(trust, now=NOW, key=trust.operator)
     with trust.policy._offline_setup() as auth, pytest.raises(AuthorityRefusal, match="^role_key_conflict$"):
@@ -296,7 +296,7 @@ def test_envelope_has_inclusive_start_and_exclusive_end_at_skew_boundary(tmp_pat
 def test_closed_signed_shapes_refuse_before_authority_mutates(tmp_path):
     trust = make_trust(tmp_path)
     trust.bootstrap()
-    from tests.test_mesh_authority_upgrade import recovery_input
+    from tests.test_mesh_root_bootstrap import recovery_input
 
     def offline_recover(bundle):
         with trust.policy._offline_setup() as auth:
@@ -341,7 +341,7 @@ def test_policy_decision_precedence(tmp_path):
     budget = provision_budget(tmp_path / "budget-home")
     facts = AdmissionFacts(merge_facts=wire.MERGE_FACTS, source_project='other', budget=budget)
     merge = b'{"force":false}'
-    operator = {'principal': 'operator', 'authority': 'operator', 'source': {'class': 'root_one_shot', 'event_id': 'event'}}
+    operator = {'principal': 'operator', 'authority': 'operator'}
     cases = (
         ('work.request', b'', facts, {}, 'policy_requires_tap'),
         ('work.request', b'', facts, operator, 'invalid_identity'),
@@ -372,7 +372,7 @@ def test_policy_decision_precedence(tmp_path):
 def test_install_joined_pins_any_revision_and_idempotent(tmp_path):
     from cryptography.hazmat.primitives.asymmetric import ec
 
-    from tests.test_mesh_authority_upgrade import _root, prove
+    from tests.test_mesh_root_bootstrap import _root, prove
 
     trust = make_trust(tmp_path / "device")
     key = ec.generate_private_key(ec.SECP256R1())
@@ -443,7 +443,7 @@ def test_install_joined_pins_any_revision_and_idempotent(tmp_path):
 def test_adopt_policy_jump_revocations_and_online_cert_install(tmp_path, monkeypatch, capsys):
     from cryptography.hazmat.primitives.asymmetric import ec
 
-    from tests.test_mesh_authority_upgrade import bootstrap_v2, prove
+    from tests.test_mesh_root_bootstrap import bootstrap_v2, prove
     from zeta.cli.main import main
 
     trust = make_trust(tmp_path / "receiver")

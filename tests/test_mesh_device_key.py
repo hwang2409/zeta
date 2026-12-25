@@ -12,7 +12,7 @@ import pytest
 from cryptography.hazmat.primitives.asymmetric import ec
 
 from tests.test_authority_policy import NOW, make_trust
-from tests.test_mesh_authority_upgrade import bootstrap_v2, prove
+from tests.test_mesh_root_bootstrap import bootstrap_v2, prove
 from tests.test_mesh_status import GRANT, PROJECT, status_certificate
 from zeta.authority import AuthorityRefusal
 from zeta.authority import wire as w

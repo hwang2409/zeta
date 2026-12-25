@@ -26,7 +26,7 @@ from tests.test_autonomy_source import (
     install_certificate,
     write_source,
 )
-from tests.test_mesh_authority_upgrade import bootstrap_v2
+from tests.test_mesh_root_bootstrap import bootstrap_v2
 from zeta.authority import AdmissionFacts, AuthorityRefusal, AutonomySource, wire
 from zeta.authority.signer import ActiveDelivery, AuthoritySigner
 from zeta.cli import mesh as mesh_cli

@@ -8,7 +8,7 @@ import pytest
 from cryptography.hazmat.primitives.asymmetric import ec
 
 from tests.test_authority_policy import make_trust
-from tests.test_mesh_authority_upgrade import bootstrap_v2, prove
+from tests.test_mesh_root_bootstrap import bootstrap_v2, prove
 from zeta.authority import AuthorityPolicy, store
 from zeta.authority import root_effects as effects
 from zeta.authority import wire as w

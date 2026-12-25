@@ -12,7 +12,7 @@ from tests.support.owned import await_or_fail
 from tests.support.serve_contract import ServeClient
 from tests.support.sockets import short_socket_path
 from tests.test_authority_policy import make_trust
-from tests.test_mesh_authority_upgrade import bootstrap_v2, prove
+from tests.test_mesh_root_bootstrap import bootstrap_v2, prove
 from tests.test_mesh_root_effects import (
     CAP,
     FACTS,
