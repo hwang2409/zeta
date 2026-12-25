@@ -49,7 +49,7 @@ def _signature(key, challenge, features):
 async def test_controller_requires_bound_proof_and_live_policy(mesh, tmp_path, monkeypatch, transport, local):
     trust, root_key, root, domain = mesh
     if local:
-        trust = make_trust(tmp_path / "enclave-home", epoch=28)
+        trust = make_trust(tmp_path / "enclave-home", epoch=31)
         root = bootstrap_v2(trust, root_key, kind="secure_enclave")
     home = trust.home
     key = Ed25519PrivateKey.generate()
