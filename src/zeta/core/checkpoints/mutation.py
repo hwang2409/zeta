@@ -76,6 +76,8 @@ class AppendConversationRows[ResultT]:
     rows: tuple[ConversationRow, ...]
     dedupe_key: ConversationDedupeKey | None = None
     result: ResultT | None = None
+    # A plain append depends on no prior row; it lands after whatever the log lock sees.
+    accept_external_generation: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -437,7 +439,7 @@ def _execute_append[ResultT](
         )
         if duplicate is not None:
             return duplicate
-        if expected_generation != generation_before:
+        if not command.accept_external_generation and expected_generation != generation_before:
             raise ConversationGenerationConflict(expected_generation, generation_before)
         entries = _build_append_entries(store, command.rows, deterministic_ids)
         encoded_lines = [store._encoded_entry_line(entry) for entry in entries]

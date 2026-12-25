@@ -117,6 +117,40 @@ def test_history_index_tracks_durable_rows_and_reopens(tmp_path: Path) -> None:
         reopened.close()
 
 
+@pytest.mark.parametrize("append", ["append_message", "append_many"])
+def test_plain_append_lands_while_the_durable_writer_appends_before_every_lock(
+    tmp_path: Path, append: str,
+) -> None:
+    # ZETA-586: a resident append read its generation before the log lock; a durable-writer row
+    # in that window made each attempt conflict, and 3 conflicts failed a background spawn.
+    store = ConversationStore(tmp_path, session_id="external-appends")
+    writer = store._new_persistent_durable_writer()
+    real_lock = store._append_lock
+    external: list[str] = []
+
+    def lock_after_external_append(*args, **kwargs):
+        if len(external) < 5:
+            external.append(f"external {len(external)}")
+            writer.append_message(message(MessageRole.USER, external[-1]))
+        return real_lock(*args, **kwargs)
+
+    try:
+        store._append_lock = lock_after_external_append
+        if append == "append_message":
+            store.append_message(message(MessageRole.USER, "resident"))
+        else:
+            store.append_many([("message", {"message": message(MessageRole.USER, "resident").to_dict()})])
+        del store._append_lock
+        texts = [entry.data["message"]["content"][0]["text"] for entry in resident_entries(store)]
+        assert texts == [*external, "resident"]
+        assert len(external) == 1
+    finally:
+        writer.close()
+        store.close()
+    with ConversationStore(tmp_path, session_id="external-appends") as reopened:
+        assert [entry.data["message"]["content"][0]["text"] for entry in resident_entries(reopened)] == texts
+
+
 @pytest.mark.parametrize("legacy_mode", [False, True], ids=["new", "reopen"])
 def test_history_index_file_is_private(tmp_path: Path, legacy_mode: bool) -> None:
     previous_umask = os.umask(0o022)
