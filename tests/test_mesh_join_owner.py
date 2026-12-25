@@ -548,3 +548,14 @@ def test_join_capabilities_take_only_the_device_target(capability):
     for key in ("project_id", "session_id", "attention_id"):
         with pytest.raises(w.AuthorityRefusal):
             w.target({**target, key: "project-1"}, capability)
+
+
+def test_join_facts_take_one_to_32_manifest_projects(mesh):
+    facts = mesh.authorization()["confirmation_facts"]
+    for count, accepted in ((0, False), (1, True), (32, True), (33, False)):
+        changed = {**facts, "manifest_project_ids": [f"project-{index:02d}" for index in range(count)]}
+        if accepted:
+            effects.confirmation_facts(join.JOIN, changed)
+        else:
+            with pytest.raises(w.AuthorityRefusal):
+                effects.confirmation_facts(join.JOIN, changed)

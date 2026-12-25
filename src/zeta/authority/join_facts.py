@@ -58,7 +58,7 @@ def _join(value: dict) -> None:
                minimum=1)
     w.oid(value["policy_id"])
     w.integer(value["policy_revision"], 1)
-    w.sequence(value["manifest_project_ids"], w.project, 64)
+    w.sequence(value["manifest_project_ids"], w.project, 32, minimum=1)
     w.sequence(value["manifest_launcher_ids"], w.oid, 64)
     w.sequence(value["manifest_profile_ids"], w.oid, 64)
     w.pattern(value["relay_origin"], r"https://[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?(?::[0-9]{1,5})?")
