@@ -14,6 +14,7 @@ import pytest
 from scripts.check_merge_resolution import (
     Item,
     _item_in,
+    _report_final_moves,
     _source_parser,
     item_key,
     parse_revisions,
@@ -64,6 +65,41 @@ def test_item_in_uses_keyed_lookup_without_iterating_values():
 
     assert _item_in(items, item)
     assert items.values_calls == 0
+
+
+def test_final_moves_index_final_tree_once_for_all_findings(capsys):
+    count = 200
+    class ValuesCountingDict(dict):
+        values_calls = 0
+
+        def values(self):
+            self.values_calls += 1
+            return super().values()
+
+    class IterCountingList(list):
+        iter_calls = 0
+
+        def __iter__(self):
+            self.iter_calls += 1
+            return super().__iter__()
+
+    findings, final_items, final_lines = [], ValuesCountingDict(), IterCountingList()
+    for n in range(count):
+        lost = Item("src/a.py", "def", f"f{n}", n, fingerprint=f"body{n}")
+        findings.append(lost)
+        moved = Item("src/b.py", "def", f"f{n}", n, fingerprint=f"body{n}")
+        final_items[item_key(moved)] = moved
+        findings.append(Item("src/a.py", "pr-line", f"f@{n}", n, f"emit({n})", "f", "fp"))
+        final_lines.append(Item("src/c.py", "pr-line", f"g@{n}", n, f"emit({n})", "g", "fp"))
+    findings.append(Item("src/a.py", "def", "gone", 0, fingerprint="body"))
+
+    remaining = _report_final_moves(findings, final_items, final_lines)
+
+    assert remaining == findings[-1:]
+    assert capsys.readouterr().out.count("moved/restored later") == 2 * count
+    # Indexes are built once, so the final tree is not scanned again per finding or candidate.
+    assert final_items.values_calls <= 2
+    assert final_lines.iter_calls <= 1
 
 
 @pytest.mark.parametrize(
