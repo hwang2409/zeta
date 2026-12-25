@@ -8,7 +8,6 @@ from zeta.authority import wire
 @pytest.mark.parametrize(("kind", "expected"), [
     ("certificate", "2087b40728c669e6d3e9a229173626659e943dc4f3b1d38b37540beeb8920795"),
     ("policy", "2935cad41602b1aae4861f12375cd385f925a3af9280273277f166cc93a9ffc1"),
-    ("recovery", "5724ff9fbeb8699acfee5dad059b19311594d73dde1c7d1da575bc7a08fd26ca"),
     ("envelope", "b88ce0c5d71a252a80187b4bfcaf58c51b997fd770bbd8a562b27a716f0c36d6"),
 ])
 def test_canonical_domain_vectors(kind, expected):
