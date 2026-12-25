@@ -87,7 +87,7 @@ def decode_object(body: bytes) -> tuple[str, dict]:
     return kind, rooted
 
 
-def _messages(issuer: dict, rooted_policy: dict, policy_digest: str, revocations: dict, run_nonce: bytes,
+def _messages(issuer: dict, rooted_policy: dict | None, policy_digest: str, revocations: dict, run_nonce: bytes,
               now: datetime) -> list[_Outgoing]:
     recipient = issuer["status_recipient"]
     certificates, nodes = [], set()
@@ -101,9 +101,11 @@ def _messages(issuer: dict, rooted_policy: dict, policy_digest: str, revocations
         if not s.matched_revocations({"certificate_id": cid, "tbs": tbs}, revocations):
             certificates.append((cid, item["certificate"]))
     # The policy goes first: a receiver applies its revocations before it sees the certificates.
-    policy_body = encode_object("policy", rooted_policy)
-    outgoing = [_Outgoing(object_message_id(run_nonce, policy_digest, to), to, policy_body)
-                for to in sorted(nodes | ({recipient} if recipient is not None else set()))]
+    outgoing: list[_Outgoing] = []
+    if rooted_policy is not None:
+        policy_body = encode_object("policy", rooted_policy)
+        outgoing = [_Outgoing(object_message_id(run_nonce, policy_digest, to), to, policy_body)
+                    for to in sorted(nodes | ({recipient} if recipient is not None else set()))]
     if recipient is not None:
         outgoing += [_Outgoing(object_message_id(run_nonce, cid, recipient), recipient,
                                encode_object("certificate", cert)) for cid, cert in certificates]
@@ -116,9 +118,10 @@ def _prepare(policy: AuthorityPolicy, run_nonce: bytes) -> tuple[list[_Outgoing]
         return [], None, None
     snapshot = policy.prepare_device_issuance()
     rooted_policy = issuer["policies"].get(snapshot.policy_head_digest)
-    w.require(rooted_policy is not None, "issuer_unavailable")
     messages = _messages(issuer, rooted_policy, snapshot.policy_head_digest, snapshot.revocations, run_nonce,
                          policy._now())
+    if not messages:
+        return [], None, None
     return messages, snapshot.operator_key_id, relay_credential(policy.home)
 
 

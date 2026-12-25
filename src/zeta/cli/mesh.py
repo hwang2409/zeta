@@ -22,8 +22,8 @@ from ..authority import (
 )
 from ..authority.autonomy_source import SOURCE_PATH
 from ..authority.controller_policy import PolicyUnavailable, offline_command
-from ..authority.distribution import DistributeResult, run_distribute
-from ..authority.join import STATUS_GRANT_HINT, check_invite_preconditions
+from ..authority.distribution import run_distribute
+from ..authority.join import STATUS_GRANT_HINT, JoinLock, check_invite_preconditions
 from ..storage_format import StorageFeature, StorageFormatError, feature_enabled, verify
 from ._hidden_input import read_hidden_input
 
@@ -127,7 +127,7 @@ def _invite(args, policy: AuthorityPolicy, home: Path) -> int:
             held_lock=lock,
         ))
         print("certificate sent", flush=True)
-        _report_distribution(asyncio.run(run_distribute(policy, held_lock=lock)))
+        _report_distribution(policy, held_lock=lock)
     print(
         f"next (on status recipient {invite_result.status_recipient}, a non-launcher session): "
         f"add {invite_result.authority_address} and {invite_result.node_address} "
@@ -144,11 +144,16 @@ def _activate(args, policy: AuthorityPolicy, home: Path) -> int:
         result = AutonomySource(policy).activate(args.expected_state_revision, held_lock=lock)
         print(json.dumps(asdict(result), sort_keys=True), flush=True)
         if feature_enabled(verify(home).writer_epoch, StorageFeature.MESH_DEVICE_ISSUER):
-            _report_distribution(asyncio.run(run_distribute(policy, held_lock=lock)))
+            _report_distribution(policy, held_lock=lock)
     return 0
 
 
-def _report_distribution(result: DistributeResult) -> None:
+def _report_distribution(policy: AuthorityPolicy, *, held_lock: JoinLock) -> None:
+    try:
+        result = asyncio.run(run_distribute(policy, held_lock=held_lock))
+    except AuthorityRefusal as exc:
+        _emit_warning(f"distribute refused ({exc.code}); run `zeta mesh distribute` later")
+        return
     if result.sent or result.pending:
         pending = f"; pending (rerun `zeta mesh distribute`): {', '.join(result.pending)}" if result.pending else ""
         _emit_warning(f"distributed {result.sent} authority object(s){pending}")

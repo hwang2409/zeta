@@ -1424,3 +1424,50 @@ async def test_authority_object_local_lock_failure_leaves_the_cursor_unacked(tmp
         await h.bridge.aclose()
         await asyncio.to_thread(manager._storage_lease.close)
         await asyncio.to_thread(h.inbox.registry._storage_lease.close)
+
+
+@pytest.mark.asyncio
+async def test_distribute_uncached_policy_sends_certificates_and_cli_refusal_warns_with_exit_zero(
+    tmp_path, monkeypatch, capsys,
+):
+    import argparse
+
+    from tests.test_autonomy_source import write_source
+    from tests.test_mesh_join import STATUS_GRANT_REV2_SOURCE, _setup_authority_sync
+    from zeta.authority import AutonomySource
+    from zeta.authority.issuance import prune_policies_to_head
+    from zeta.cli import mesh as cli_mesh
+
+    h, manager, _, authority, adapter, clock, _ = await _authority_receiver(tmp_path, monkeypatch, allowed=True)
+    try:
+        issued = await asyncio.to_thread(_issue, authority, adapter, "mini", h.address)
+        # Drop the cached head policy (the state left by activating a policy over 60 KiB).
+        await asyncio.to_thread(
+            prune_policies_to_head, authority.home, head_digest="sha256:" + "0" * 64, now=clock.now,
+        )
+        result = await _distribute(h, authority)
+        assert result.sent == 1 and result.pending == ()
+        await _acks(h, 1)
+        assert (await asyncio.to_thread(_receiver_certificates, h.home))[0] == {issued.certificate_id: "active"}
+
+        no_relay_home, no_relay_clock, no_relay_auth, no_relay_adapter = await asyncio.to_thread(
+            _setup_authority_sync, tmp_path / "no-relay",
+        )
+        await asyncio.to_thread(_issue, no_relay_auth, no_relay_adapter, "mini", h.address)
+        await asyncio.to_thread(write_source, no_relay_home, STATUS_GRANT_REV2_SOURCE.encode())
+        monkeypatch.setattr(
+            cli_mesh, "AutonomySource",
+            lambda policy: AutonomySource(policy, clock=no_relay_clock, adapter_factory=lambda: no_relay_adapter),
+        )
+        rev = (await asyncio.to_thread(no_relay_auth.inspect)).state_revision
+        args = argparse.Namespace(mesh_action="autonomy", autonomy_action="activate", expected_state_revision=rev)
+        rc = await asyncio.to_thread(cli_mesh.run_mesh, args, no_relay_home)
+        captured = capsys.readouterr()
+        assert rc == 0
+        assert json.loads(captured.out)["projection"]["policy_revision"] == 2
+        assert "relay_not_enrolled" in captured.err
+        assert "run `zeta mesh distribute` later" in captured.err
+    finally:
+        await h.bridge.aclose()
+        await asyncio.to_thread(manager._storage_lease.close)
+        await asyncio.to_thread(h.inbox.registry._storage_lease.close)
