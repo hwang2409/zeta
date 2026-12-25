@@ -127,7 +127,7 @@ def _invite(args, policy: AuthorityPolicy, home: Path) -> int:
             held_lock=lock,
         ))
         print("certificate sent", flush=True)
-        _report_distribution(policy, held_lock=lock)
+        _report_distribution(policy, held_lock=lock, skip_node=invite_result.node_address)
     print(
         f"next (on status recipient {invite_result.status_recipient}, a non-launcher session): "
         f"add {invite_result.authority_address} and {invite_result.node_address} "
@@ -148,9 +148,9 @@ def _activate(args, policy: AuthorityPolicy, home: Path) -> int:
     return 0
 
 
-def _report_distribution(policy: AuthorityPolicy, *, held_lock: JoinLock) -> None:
+def _report_distribution(policy: AuthorityPolicy, *, held_lock: JoinLock, skip_node: str | None = None) -> None:
     try:
-        result = asyncio.run(run_distribute(policy, held_lock=held_lock))
+        result = asyncio.run(run_distribute(policy, held_lock=held_lock, skip_node=skip_node))
     except AuthorityRefusal as exc:
         _emit_warning(f"distribute refused ({exc.code}); run `zeta mesh distribute` later")
         return

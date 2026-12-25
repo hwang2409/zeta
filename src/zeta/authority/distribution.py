@@ -88,18 +88,21 @@ def decode_object(body: bytes) -> tuple[str, dict]:
 
 
 def _messages(issuer: dict, rooted_policy: dict | None, policy_digest: str, revocations: dict, run_nonce: bytes,
-              now: datetime) -> list[_Outgoing]:
+              now: datetime, *, skip_node: str | None = None) -> list[_Outgoing]:
     recipient = issuer["status_recipient"]
     certificates, nodes = [], set()
     for item in issuer["issued"]:
         tbs = item["certificate"]["tbs"]
         if w.timestamp(tbs["not_after"]) <= now:
             continue
-        target = tbs["target_ceiling"]
-        nodes.add(f"{target['device_ids'][0]}/{target['project_ids'][0]}/node")
         cid = w.object_digest("certificate", tbs)
-        if not s.matched_revocations({"certificate_id": cid, "tbs": tbs}, revocations):
-            certificates.append((cid, item["certificate"]))
+        if s.matched_revocations({"certificate_id": cid, "tbs": tbs}, revocations):
+            continue
+        certificates.append((cid, item["certificate"]))
+        target = tbs["target_ceiling"]
+        node = f"{target['device_ids'][0]}/{target['project_ids'][0]}/node"
+        if node != skip_node:
+            nodes.add(node)
     # The policy goes first: a receiver applies its revocations before it sees the certificates.
     outgoing: list[_Outgoing] = []
     if rooted_policy is not None:
@@ -112,14 +115,19 @@ def _messages(issuer: dict, rooted_policy: dict | None, policy_digest: str, revo
     return outgoing
 
 
-def _prepare(policy: AuthorityPolicy, run_nonce: bytes) -> tuple[list[_Outgoing], str | None, Credential | None]:
+def _prepare(
+    policy: AuthorityPolicy,
+    run_nonce: bytes,
+    *,
+    skip_node: str | None = None,
+) -> tuple[list[_Outgoing], str | None, Credential | None]:
     issuer = read_issuer(policy.home)
     if issuer["status_recipient"] is None and not issuer["issued"]:
         return [], None, None
     snapshot = policy.prepare_device_issuance()
     rooted_policy = issuer["policies"].get(snapshot.policy_head_digest)
     messages = _messages(issuer, rooted_policy, snapshot.policy_head_digest, snapshot.revocations, run_nonce,
-                         policy._now())
+                         policy._now(), skip_node=skip_node)
     if not messages:
         return [], None, None
     return messages, snapshot.operator_key_id, relay_credential(policy.home)
@@ -129,6 +137,7 @@ async def run_distribute(
     policy: AuthorityPolicy,
     *,
     held_lock: JoinLock | None = None,
+    skip_node: str | None = None,
     transport: httpx.AsyncBaseTransport | None = None,
     timeout: float = DEFAULT_DISTRIBUTE_TIMEOUT,
     retry_delays: tuple[float, ...] = DEFAULT_RETRY_DELAYS,
@@ -138,7 +147,9 @@ async def run_distribute(
 ) -> DistributeResult:
     """Send the authority objects once per run; targets still offline after `timeout` come back as pending."""
     with use_or_acquire_join_lock(policy.home, held_lock):
-        messages, operator_key_id, credential = await asyncio.to_thread(_prepare, policy, secrets.token_bytes(16))
+        messages, operator_key_id, credential = await asyncio.to_thread(
+            _prepare, policy, secrets.token_bytes(16), skip_node=skip_node,
+        )
         if not messages:
             return DistributeResult(0, ())
         from ..relay.client import RelayClient

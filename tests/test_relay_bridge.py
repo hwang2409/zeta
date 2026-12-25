@@ -1471,3 +1471,59 @@ async def test_distribute_uncached_policy_sends_certificates_and_cli_refusal_war
         await h.bridge.aclose()
         await asyncio.to_thread(manager._storage_lease.close)
         await asyncio.to_thread(h.inbox.registry._storage_lease.close)
+
+
+@pytest.mark.asyncio
+async def test_distribute_skips_just_invited_and_revoked_node_targets(tmp_path, monkeypatch):
+    from tests.test_autonomy_source import write_source
+    from tests.test_mesh_join import STATUS_GRANT_REV2_SOURCE
+    from zeta.authority import AutonomySource, wire
+    from zeta.authority.distribution import run_distribute
+
+    h, manager, _, authority, adapter, clock, _ = await _authority_receiver(tmp_path, monkeypatch, allowed=True)
+    try:
+        kept = await asyncio.to_thread(_issue, authority, adapter, "mini", h.address)
+        revoked = await asyncio.to_thread(_issue, authority, adapter, "pad", h.address)
+        fresh = await asyncio.to_thread(_issue, authority, adapter, "fresh", h.address)
+
+        subject = revoked.certificate["tbs"]["subject_key_id"]
+        row = f'[{{kind = "subject_key", id = "{subject}", effective_at = "{wire.ts(clock.now)}"}}]'
+        rev2 = STATUS_GRANT_REV2_SOURCE.replace("revocations = []", f"revocations = {row}")
+
+        def activate(text):
+            source = AutonomySource(authority, clock=clock, adapter_factory=lambda: adapter)
+            write_source(authority.home, text.encode())
+            source.activate(authority.inspect().state_revision)
+
+        await asyncio.to_thread(activate, rev2)
+        first = await await_or_fail(
+            run_distribute(authority, skip_node="fresh/zeta/node", transport=h.wire, timeout=0.5, retry_delays=(0.01,)),
+            what="distribute skipping just-invited and revoked nodes",
+        )
+        assert first.sent == 3 and first.pending == ("mini/zeta/node",)
+        await _acks(h, 3)
+        targets = {row["to"] for row in _drain_sends(h)}
+        assert "pad/zeta/node" not in targets and "fresh/zeta/node" not in targets
+        assert (await asyncio.to_thread(_receiver_certificates, h.home))[0] == {
+            kept.certificate_id: "active", fresh.certificate_id: "active",
+        }
+
+        kept_subject = kept.certificate["tbs"]["subject_key_id"]
+        both = (
+            f'[{{kind = "subject_key", id = "{subject}", effective_at = "{wire.ts(clock.now)}"}}, '
+            f'{{kind = "subject_key", id = "{kept_subject}", effective_at = "{wire.ts(clock.now)}"}}]'
+        )
+        rev3 = STATUS_GRANT_REV2_SOURCE.replace("revision = 2", "revision = 3").replace(
+            "revocations = []", f"revocations = {both}",
+        )
+        await asyncio.to_thread(activate, rev3)
+        second = await await_or_fail(
+            run_distribute(authority, skip_node="fresh/zeta/node", transport=h.wire, timeout=30.0, retry_delays=(0.01,)),
+            what="distribute finishes immediately with no live node targets",
+        )
+        assert second.sent == 2 and second.pending == ()
+        await _acks(h, 2)
+    finally:
+        await h.bridge.aclose()
+        await asyncio.to_thread(manager._storage_lease.close)
+        await asyncio.to_thread(h.inbox.registry._storage_lease.close)
