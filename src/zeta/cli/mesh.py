@@ -162,7 +162,8 @@ def _report_distribution(policy: AuthorityPolicy, *, held_lock: JoinLock, skip_n
 
 def _warn_policy_not_sent(result: DistributeResult) -> None:
     if not result.policy_sent:
-        _emit_warning("policy over 60 KiB not distributed; send it with mesh_activate_policy on each home")
+        _emit_warning("head policy not cached (over 60 KiB or activated outside zeta mesh autonomy activate); "
+                      "send it with mesh_activate_policy on each home")
 
 
 def _join(args, policy: AuthorityPolicy, home: Path) -> int:
