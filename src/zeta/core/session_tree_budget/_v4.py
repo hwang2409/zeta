@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import uuid
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
@@ -11,6 +12,14 @@ from typing import Any, Literal
 
 from ...storage_format import ACCEPTED_KEY_SETS
 from ._receipts import derive_change_id, is_hex64
+
+# from_legacy stores the migrated v1/v2 budget as generation 1 on lineage 1.
+LEGACY_GENERATION_ID = 1
+
+
+def _owned(row: Mapping[str, Any], incarnation: str, source: Any) -> bool:
+    return (row["owner_incarnation"], row["source_session_id"], row["source_kind"]) == (
+        incarnation, source.session_id, source.kind)
 
 
 def window_event_id_v2(
@@ -726,6 +735,151 @@ class _V4Ledger:
         for gen in self.generations:
             markers.extend(gen.in_flight_attempts)
         return markers
+
+    # Per-operation accounting. Leases issued before from_legacy carry no IDs:
+    # their markers moved into LEGACY_GENERATION_ID, and their turns have no
+    # stored reference, so they stay on that generation while it exists.
+
+    def admit_turn(self, owner: Any, source: Any, now: datetime) -> Any:
+        from . import BudgetRefusal, BudgetUpdate, TurnLease
+
+        if self.state == "cleared":
+            return TurnLease(owner, source, BudgetUpdate(None, configuration_revision=self.configuration_revision))
+        gen = self.active_generation()
+        assert gen is not None
+        used = self.used_for(gen)
+        if any(used[m] >= gen.limits[m] for m in ("tokens", "provider_turns")):
+            raise BudgetRefusal("exhausted", self.generation_snapshot(gen))
+        update = self.charge(gen, "provider_turns", 1, source, now)
+        ref_id = uuid.uuid4().hex
+        gen.admitted_turns.append({
+            "id": ref_id, "generation_id": gen.id, "lineage_id": gen.lineage_id,
+            "owner_incarnation": owner._incarnation, "source_session_id": source.session_id,
+            "source_kind": source.kind, "created_at": self.updated_at,
+        })
+        gen.admitted_turns.sort(key=lambda item: item["id"])
+        return TurnLease(owner, source, update, turn_ref_id=ref_id, generation_id=gen.id, lineage_id=gen.lineage_id)
+
+    def _turn_generation(self, turn: Any, incarnation: str) -> _V4Generation | None:
+        """The generation that admitted ``turn``; None for a disabled lease."""
+        from . import BudgetError, BudgetGenerationRetiredError
+
+        if turn.turn_ref_id is None:
+            if turn.update.snapshot is None:
+                return None
+            gen = self.generation(LEGACY_GENERATION_ID)
+            if gen is None:
+                raise BudgetGenerationRetiredError("legacy turn admission generation was retired")
+            return gen
+        gen = self.generation(turn.generation_id)
+        if gen is None or gen.lineage_id != turn.lineage_id:
+            raise BudgetError("admitted turn generation missing or mismatched")
+        ref = next((item for item in gen.admitted_turns if item["id"] == turn.turn_ref_id), None)
+        if ref is None or not _owned(ref, incarnation, turn.source) or (
+            ref["generation_id"], ref["lineage_id"]) != (turn.generation_id, turn.lineage_id):
+            raise BudgetError("admitted turn reference missing or mismatched")
+        return gen
+
+    def admit_attempt(self, owner: Any, turn: Any, now: datetime) -> Any:
+        from . import AttemptLease, BudgetRefusal, BudgetUpdate, _attempt_slot
+
+        gen = self._turn_generation(turn, owner._incarnation)
+        if gen is None:
+            return AttemptLease(owner, None, turn.source, BudgetUpdate(None, configuration_revision=self.configuration_revision))
+        used = self.used_for(gen)
+        if any(used[m] >= gen.limits[m] for m in ("tokens", "requests")):
+            raise BudgetRefusal("exhausted", self.generation_snapshot(gen))
+        slot = _attempt_slot(turn.source.session_id, turn.source.kind)
+        if any(_attempt_slot(m["source_session_id"], m["source_kind"]) == slot for m in self.all_markers()):
+            raise BudgetRefusal("in_flight", self.generation_snapshot(gen))
+        lin = self.lineage(gen.lineage_id)
+        assert lin is not None
+        window_id = None if lin.mode == "cumulative" else lin.current_window_id
+        attempt_id = uuid.uuid4().hex
+        gen.in_flight_attempts.append({
+            "id": attempt_id, "generation_id": gen.id, "owner_incarnation": owner._incarnation,
+            "source_session_id": turn.source.session_id, "source_kind": turn.source.kind,
+            "created_at": self.tick(lin.id, now, window=window_id), "window_id": window_id,
+        })
+        gen.in_flight_attempts.sort(key=lambda item: item["id"])
+        update = self.charge(gen, "requests", 1, turn.source, now, window=window_id)
+        return AttemptLease(owner, attempt_id, turn.source, update, generation_id=gen.id, lineage_id=gen.lineage_id)
+
+    def settle(self, lease: Any, incarnation: str, tokens: int, error: Exception | None, now: datetime) -> Any:
+        """Charge and remove the lease's marker; a lease without IDs predates migration."""
+        from . import BudgetError, BudgetUpdate
+
+        if lease.generation_id is None:
+            gen = next((g for g in self.generations if any(m["id"] == lease._id for m in g.in_flight_attempts)), None)
+        else:
+            gen = self.generation(lease.generation_id)
+            if gen is None or gen.lineage_id != lease.lineage_id:
+                raise BudgetError("attempt lease generation mismatch")
+        for index, marker in enumerate(gen.in_flight_attempts if gen is not None else ()):
+            if marker["id"] == lease._id:
+                assert gen is not None
+                if not _owned(marker, incarnation, lease.source) or (
+                        lease.generation_id is not None and marker["generation_id"] != lease.generation_id):
+                    raise BudgetError("attempt lease marker mismatch")
+                del gen.in_flight_attempts[index]
+                update = self.charge(gen, "tokens", tokens, lease.source, now, window=marker["window_id"])
+                self.collect()
+                if error is not None:
+                    raise error
+                return update
+        if any(m["id"] == lease._id for m in self.all_markers()):
+            raise BudgetError("attempt lease marker belongs to another generation")
+        return BudgetUpdate(self.active_snapshot(), configuration_revision=self.configuration_revision)
+
+    def retire_turn(self, turn: Any, incarnation: str, now: datetime) -> None:
+        from . import BudgetError, _stamp
+
+        gen = self.generation(turn.generation_id)
+        if gen is None or gen.lineage_id != turn.lineage_id:
+            raise BudgetError("turn lease generation mismatch")
+        for index, ref in enumerate(gen.admitted_turns):
+            if ref["id"] == turn.turn_ref_id:
+                if not _owned(ref, incarnation, turn.source) or (
+                        ref["generation_id"], ref["lineage_id"]) != (turn.generation_id, turn.lineage_id):
+                    raise BudgetError("turn lease reference mismatch")
+                del gen.admitted_turns[index]
+                self.updated_at = max(self.updated_at, _stamp(now))
+                self.dirty = True
+                self.collect()
+                return
+        raise BudgetError("turn lease reference not found")
+
+    def foreign_incarnations(self, incarnation: str) -> frozenset[str]:
+        return frozenset(
+            item["owner_incarnation"]
+            for gen in self.generations
+            for item in (*gen.in_flight_attempts, *gen.admitted_turns)
+            if item["owner_incarnation"] != incarnation
+        )
+
+    def retire_dead(self, dead: frozenset[str], now: datetime) -> Any:
+        from . import _stamp
+
+        changed = False
+        for gen in self.generations:
+            live_turns = [t for t in gen.admitted_turns if t["owner_incarnation"] not in dead]
+            live_markers = [m for m in gen.in_flight_attempts if m["owner_incarnation"] not in dead]
+            removed_markers = [m for m in gen.in_flight_attempts if m["owner_incarnation"] in dead]
+            if len(live_turns) != len(gen.admitted_turns) or removed_markers:
+                changed = True
+                lin = self.lineage(gen.lineage_id)
+                if lin is not None and lin.mode == "utc_day":
+                    for window in {m["window_id"] for m in removed_markers if m["window_id"] is not None}:
+                        self.tick(lin.id, now, window=window)
+                elif lin is not None and removed_markers:
+                    self.tick(lin.id, now)
+                gen.admitted_turns = live_turns
+                gen.in_flight_attempts = live_markers
+        if changed:
+            self.updated_at = max(self.updated_at, _stamp(now))
+            self.dirty = True
+            self.collect()
+        return self.active_snapshot()
 
     def collect(self) -> None:
         kept_gens = [

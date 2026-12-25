@@ -275,6 +275,66 @@ async def test_interrupted_set_on_v2_root_applies_once_on_exact_retry(tmp_path: 
     }
 
 
+def _lineage_used(data: dict) -> dict:
+    lineage = data["lineages"][0]
+    return lineage["used"] if lineage["mode"] == "cumulative" else lineage["windows"][lineage["current_window_id"]]["used"]
+
+
+@pytest.mark.parametrize("policy", [None, POLICY], ids=["v1", "v2"])
+@pytest.mark.parametrize("resume", [False, True], ids=["direct_set", "resumed_pending_set"])
+async def test_leases_issued_before_migration_settle_once_on_the_migrated_generation(
+    tmp_path: Path, policy: BudgetWindowPolicy | None, resume: bool,
+) -> None:
+    root_dir = _prepare_root(tmp_path)
+    owner = SessionTreeBudget(tmp_path, _ROOT_ID, _OWNER, clock=_Clock())
+    await owner.create(LIMITS, window_policy=policy)
+    assert _read_ledger(root_dir)["version"] == (1 if policy is None else 2)
+    turn = await owner.admit_turn(_ROOT_SRC)
+    attempt = await turn.admit_attempt()
+    # A child in another process owns its own budget object for the same root and lease epoch.
+    child_owner = SessionTreeBudget(tmp_path, _ROOT_ID, _OWNER, clock=_Clock())
+    child_src = BudgetSource("child-session", "foreground")
+    child_attempt = await (await child_owner.admit_turn(child_src)).admit_attempt()
+    assert attempt.generation_id is None and child_attempt.generation_id is None
+
+    request = BudgetConfig(BudgetLimits(20, 2000, 20), policy)
+    if resume:
+        owner._after_pending_receipt_published = lambda: (_ for _ in ()).throw(RuntimeError("crash"))  # type: ignore[method-assign]
+        with pytest.raises(RuntimeError):
+            await owner.set_config("op-migrate", request)
+        assert _read_ledger(root_dir)["version"] == (1 if policy is None else 2)
+        owner._after_pending_receipt_published = lambda: None  # type: ignore[method-assign]
+    result = await owner.set_config("op-migrate", request)
+    assert result.committed is True and result.duplicate is resume
+    assert _read_ledger(root_dir)["version"] == 4
+
+    await attempt.settle(_USAGE)
+    # The child's marker keeps the migrated generation alive, so a retry in the legacy turn stays on it.
+    retry = await turn.admit_attempt()
+    assert retry._id is not None and retry.generation_id == 1
+    await retry.settle(_USAGE)
+    await child_attempt.settle(_USAGE)
+    # The migrated generation is now retired; a legacy turn cannot get a free lease.
+    with pytest.raises(BudgetError) as retired:
+        await turn.admit_attempt()
+    assert type(retired.value) is budget_module.BudgetGenerationRetiredError
+    await turn.retire()
+
+    data = _read_ledger(root_dir)
+    assert [gen["id"] for gen in data["generations"]] == [2]
+    assert all(gen["in_flight_attempts"] == [] for gen in data["generations"])
+    assert _lineage_used(data) == {"requests": 3, "tokens": 150, "provider_turns": 2}
+
+    next_turn = await owner.admit_turn(_ROOT_SRC)
+    next_attempt = await next_turn.admit_attempt()
+    assert next_attempt.generation_id == 2
+    await next_attempt.settle(_USAGE)
+    await next_turn.retire()
+    data = _read_ledger(root_dir)
+    assert all(gen["in_flight_attempts"] == [] for gen in data["generations"])
+    assert _lineage_used(data) == {"requests": 4, "tokens": 200, "provider_turns": 3}
+
+
 async def test_all_transition_rules_clear_reactivation_and_lowered_limits(tmp_path: Path) -> None:
     root_dir = _prepare_root(tmp_path)
     clock = _Clock(datetime(2026, 12, 23, 10, 0, tzinfo=UTC))

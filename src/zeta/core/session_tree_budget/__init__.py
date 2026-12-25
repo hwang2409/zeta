@@ -49,21 +49,19 @@ from ._legacy import (
 from ._legacy import (
     parse_window_event as parse_window_event,
 )
+from ._mutation import apply_set_config
 from ._receipts import (
     MAX_SESSION_TREE_BUDGET_OPERATION_BYTES as MAX_SESSION_TREE_BUDGET_OPERATION_BYTES,
 )
 from ._receipts import (
-    MAX_SESSION_TREE_BUDGET_OPERATIONS,
-    BudgetOperationIdentity,
-    complete_receipt,
-    count_and_validate_operations,
-    pending_receipt,
-    publish_and_verify_receipt,
-    read_receipt_if_present,
-    run_receipt_barrier,
+    MAX_SESSION_TREE_BUDGET_OPERATIONS as MAX_SESSION_TREE_BUDGET_OPERATIONS,
 )
 from ._receipts import (
     OPERATIONS_DIR as OPERATIONS_DIR,
+)
+from ._receipts import (
+    BudgetOperationIdentity,
+    run_receipt_barrier,
 )
 from ._resident import (
     RESIDENT_ASSIGNMENT_LIMIT,
@@ -166,6 +164,10 @@ class BudgetConflict(BudgetError):
         self.policy = policy
         self.assignment_limit = assignment_limit
         self.window_conflict = window_conflict or policy is not None or assignment_limit is not None
+
+
+class BudgetGenerationRetiredError(BudgetError):
+    """A turn admitted before migration outlived the generation that admitted it."""
 
 
 class BudgetNotConfiguredError(BudgetError):
@@ -1073,34 +1075,8 @@ class SessionTreeBudget:
             ledger = box.ledger
             if ledger is None:
                 return TurnLease(self, source, BudgetUpdate(None))
-            if isinstance(v4 := ledger, _V4Ledger):
-                if v4.state == "cleared":
-                    return TurnLease(
-                        self, source,
-                        BudgetUpdate(None, configuration_revision=v4.configuration_revision),
-                    )
-                gen = v4.active_generation()
-                assert gen is not None
-                used = v4.used_for(gen)
-                if any(used[m] >= gen.limits[m] for m in ("tokens", "provider_turns")):
-                    raise BudgetRefusal("exhausted", v4.generation_snapshot(gen))
-                now = self._utc_now()
-                update = v4.charge(gen, "provider_turns", 1, source, now)
-                ref_id = uuid.uuid4().hex
-                gen.admitted_turns.append({
-                    "id": ref_id,
-                    "generation_id": gen.id,
-                    "lineage_id": gen.lineage_id,
-                    "owner_incarnation": self._incarnation,
-                    "source_session_id": source.session_id,
-                    "source_kind": source.kind,
-                    "created_at": v4.updated_at,
-                })
-                gen.admitted_turns.sort(key=lambda item: item["id"])
-                return TurnLease(
-                    self, source, update,
-                    turn_ref_id=ref_id, generation_id=gen.id, lineage_id=gen.lineage_id,
-                )
+            if isinstance(ledger, _V4Ledger):
+                return ledger.admit_turn(self, source, self._utc_now())
             assert isinstance(ledger, (_Ledger, _WindowLedger))
             self._check(ledger, "provider_turns")
             update = self._charge(ledger, "provider_turns", 1, source)
@@ -1121,53 +1097,7 @@ class SessionTreeBudget:
         def admit(_epoch: int, _fd: int, box: _LedgerBox) -> AttemptLease:
             ledger = box.ledger
             if isinstance(ledger, _V4Ledger):
-                if turn.turn_ref_id is None:
-                    # Disabled/cleared lease: all three IDs are guaranteed null by TurnLease.__post_init__.
-                    return AttemptLease(
-                        self, None, turn.source,
-                        BudgetUpdate(None, configuration_revision=ledger.configuration_revision),
-                    )
-                assert turn.generation_id is not None and turn.lineage_id is not None
-                gen = ledger.generation(turn.generation_id)
-                if gen is None or gen.lineage_id != turn.lineage_id:
-                    raise BudgetError("admitted turn generation missing or mismatched")
-                ref = next((item for item in gen.admitted_turns if item["id"] == turn.turn_ref_id), None)
-                if (
-                    ref is None
-                    or ref["generation_id"] != turn.generation_id
-                    or ref["lineage_id"] != turn.lineage_id
-                    or ref["owner_incarnation"] != self._incarnation
-                    or ref["source_session_id"] != turn.source.session_id
-                    or ref["source_kind"] != turn.source.kind
-                ):
-                    raise BudgetError("admitted turn reference missing or mismatched")
-                used = ledger.used_for(gen)
-                if any(used[m] >= gen.limits[m] for m in ("tokens", "requests")):
-                    raise BudgetRefusal("exhausted", ledger.generation_snapshot(gen))
-                slot = _attempt_slot(turn.source.session_id, turn.source.kind)
-                if any(_attempt_slot(m["source_session_id"], m["source_kind"]) == slot for m in ledger.all_markers()):
-                    raise BudgetRefusal("in_flight", ledger.generation_snapshot(gen))
-                now = self._utc_now()
-                lin = ledger.lineage(gen.lineage_id)
-                assert lin is not None
-                window_id = None if lin.mode == "cumulative" else lin.current_window_id
-                stamp = ledger.tick(lin.id, now, window=window_id)
-                attempt_id = uuid.uuid4().hex
-                gen.in_flight_attempts.append({
-                    "id": attempt_id,
-                    "generation_id": gen.id,
-                    "owner_incarnation": self._incarnation,
-                    "source_session_id": turn.source.session_id,
-                    "source_kind": turn.source.kind,
-                    "created_at": stamp,
-                    "window_id": window_id,
-                })
-                gen.in_flight_attempts.sort(key=lambda item: item["id"])
-                update = ledger.charge(gen, "requests", 1, turn.source, now, window=window_id)
-                return AttemptLease(
-                    self, attempt_id, turn.source, update,
-                    generation_id=gen.id, lineage_id=gen.lineage_id,
-                )
+                return ledger.admit_attempt(self, turn, self._utc_now())
             if turn.turn_ref_id is not None:
                 raise BudgetError("v4 turn lease cannot target non-v4 ledger")
             if (ledger is None) != (turn.update.snapshot is None):
@@ -1227,38 +1157,7 @@ class SessionTreeBudget:
             if ledger is None:
                 raise BudgetError("session tree budget missing during settlement")
             if isinstance(ledger, _V4Ledger):
-                if lease.generation_id is None or lease.lineage_id is None:
-                    raise BudgetError("attempt lease missing generation for v4 ledger")
-                gen = ledger.generation(lease.generation_id)
-                if gen is None or gen.lineage_id != lease.lineage_id:
-                    raise BudgetError("attempt lease generation mismatch")
-                for index, marker in enumerate(gen.in_flight_attempts):
-                    if marker["id"] == lease._id:
-                        if (
-                            marker["owner_incarnation"] != self._incarnation
-                            or marker["generation_id"] != lease.generation_id
-                            or marker["source_session_id"] != lease.source.session_id
-                            or marker["source_kind"] != lease.source.kind
-                        ):
-                            raise BudgetError("attempt lease marker mismatch")
-                        del gen.in_flight_attempts[index]
-                        update = ledger.charge(
-                            gen, "tokens", tokens, lease.source, self._utc_now(),
-                            window=marker["window_id"],
-                        )
-                        ledger.collect()
-                        if error is not None:
-                            raise error
-                        return update
-                if any(
-                    m["id"] == lease._id
-                    for other in ledger.generations
-                    for m in other.in_flight_attempts
-                ):
-                    raise BudgetError("attempt lease marker belongs to another generation")
-                return BudgetUpdate(
-                    ledger.active_snapshot(), configuration_revision=ledger.configuration_revision,
-                )
+                return ledger.settle(lease, self._incarnation, tokens, error, self._utc_now())
             for index, marker in enumerate(ledger.markers):
                 if marker["id"] == lease._id and marker["owner_incarnation"] == self._incarnation:
                     del ledger.markers[index]
@@ -1283,26 +1182,7 @@ class SessionTreeBudget:
             ledger = box.ledger
             if not isinstance(ledger, _V4Ledger):
                 raise BudgetError("v4 turn lease retirement requires v4 ledger")
-            assert turn.generation_id is not None and turn.lineage_id is not None
-            gen = ledger.generation(turn.generation_id)
-            if gen is None or gen.lineage_id != turn.lineage_id:
-                raise BudgetError("turn lease generation mismatch")
-            for index, ref in enumerate(gen.admitted_turns):
-                if ref["id"] == turn.turn_ref_id:
-                    if (
-                        ref["generation_id"] != turn.generation_id
-                        or ref["lineage_id"] != turn.lineage_id
-                        or ref["owner_incarnation"] != self._incarnation
-                        or ref["source_session_id"] != turn.source.session_id
-                        or ref["source_kind"] != turn.source.kind
-                    ):
-                        raise BudgetError("turn lease reference mismatch")
-                    del gen.admitted_turns[index]
-                    ledger.updated_at = max(ledger.updated_at, _stamp(self._utc_now()))
-                    ledger.dirty = True
-                    ledger.collect()
-                    return
-            raise BudgetError("turn lease reference not found")
+            ledger.retire_turn(turn, self._incarnation, self._utc_now())
 
         await run_must_complete_thread_call(lambda: self._transact(retire))
 
@@ -1323,91 +1203,8 @@ class SessionTreeBudget:
 
         def mutate(epoch: int, fd: int, box: _LedgerBox) -> BudgetMutationResult:
             nonlocal pending_outbox
-            self._require_mutation(epoch)
-            if box.ledger is None:
-                raise BudgetNotConfiguredError("session tree budget is not configured")
-            if _is_resident(box.ledger):
-                raise BudgetConflict(BudgetLimits.from_counters(box.ledger.snapshot().limits))
-            ledger = (
-                box.ledger
-                if isinstance(box.ledger, _V4Ledger)
-                else _V4Ledger.from_legacy(box.ledger, self._utc_now())
-            )
-            try:
-                existing = read_receipt_if_present(
-                    fd, identity.operation_digest, self._root, validate_committed_result,
-                )
-            except (OSError, SessionError, ValueError, RecursionError) as exc:
-                raise BudgetError("invalid session tree budget operation receipt") from exc
-
-            if existing is not None:
-                receipt, _raw = existing
-                if receipt["request_identity_digest"] != identity.request_identity_digest:
-                    raise BudgetOperationConflictError("session tree budget operation request differs")
-                if receipt["state"] == "complete":
-                    return BudgetMutationResult.from_committed(
-                        receipt["committed"], duplicate=True, committed=False,
-                    )
-                if (
-                    ledger.last_mutation is not None
-                    and ledger.last_mutation["operation_digest"] == identity.operation_digest
-                ):
-                    raise BudgetError("pending receipt conflicts with committed ledger marker")
-                committed = ledger.apply_config(
-                    request, identity.operation_digest, identity.request_identity_digest, self._utc_now(),
-                )
-                ledger.encode()  # enforce 1 MiB cap before publication
-                self._publish(fd, ledger)
-                ledger.dirty = False
-                box.ledger = ledger
-                pending_outbox = self._outbox_for(ledger)
-                self._after_ledger_published()
-                try:
-                    publish_and_verify_receipt(
-                        fd,
-                        complete_receipt(identity.operation_digest, identity.request_identity_digest, committed),
-                        self._root,
-                        validate_committed_result,
-                        create_dir=False,
-                    )
-                except (OSError, SessionError, ValueError, RecursionError) as exc:
-                    raise BudgetError("failed to finalize session tree budget operation receipt") from exc
-                return BudgetMutationResult.from_committed(committed, duplicate=True, committed=True)
-
-            try:
-                count = count_and_validate_operations(fd, self._root, validate_committed_result)
-            except (OSError, SessionError, ValueError, RecursionError) as exc:
-                raise BudgetError("invalid session tree budget operations directory") from exc
-            if count >= MAX_SESSION_TREE_BUDGET_OPERATIONS:
-                raise BudgetOperationLimitError("session tree budget operation limit reached")
-
-            committed = ledger.apply_config(
-                request, identity.operation_digest, identity.request_identity_digest, self._utc_now(),
-            )
-            ledger.encode()  # enforce 1 MiB cap before writing any receipt
-            try:
-                publish_and_verify_receipt(
-                    fd, pending_receipt(identity), self._root, validate_committed_result, create_dir=True,
-                )
-            except (OSError, SessionError, ValueError, RecursionError) as exc:
-                raise BudgetError("failed to publish session tree budget pending receipt") from exc
-            self._after_pending_receipt_published()
-            self._publish(fd, ledger)
-            ledger.dirty = False
-            box.ledger = ledger
-            pending_outbox = self._outbox_for(ledger)
-            self._after_ledger_published()
-            try:
-                publish_and_verify_receipt(
-                    fd,
-                    complete_receipt(identity.operation_digest, identity.request_identity_digest, committed),
-                    self._root,
-                    validate_committed_result,
-                    create_dir=False,
-                )
-            except (OSError, SessionError, ValueError, RecursionError) as exc:
-                raise BudgetError("failed to finalize session tree budget operation receipt") from exc
-            return BudgetMutationResult.from_committed(committed, duplicate=False, committed=True)
+            result, pending_outbox = apply_set_config(self, epoch, fd, box, identity, request)
+            return result
 
         worker: asyncio.Task[BudgetMutationResult] | None = None
         outcome: BudgetMutationResult | None = None
@@ -1477,38 +1274,13 @@ class SessionTreeBudget:
 
     def _foreign_incarnations(self, ledger: _BudgetLedger) -> frozenset[str]:
         if isinstance(ledger, _V4Ledger):
-            owners = {
-                item["owner_incarnation"]
-                for gen in ledger.generations
-                for item in (*gen.in_flight_attempts, *gen.admitted_turns)
-            }
-            return frozenset(owner for owner in owners if owner != self._incarnation)
+            return ledger.foreign_incarnations(self._incarnation)
         return frozenset(m["owner_incarnation"] for m in ledger.markers
                          if m["owner_incarnation"] != self._incarnation)
 
     def _retire(self, ledger: _BudgetLedger, dead: frozenset[str]) -> BudgetSnapshot | BudgetWindowSnapshot | None:
         if isinstance(ledger, _V4Ledger):
-            now = self._utc_now()
-            changed = False
-            for gen in ledger.generations:
-                live_turns = [t for t in gen.admitted_turns if t["owner_incarnation"] not in dead]
-                live_markers = [m for m in gen.in_flight_attempts if m["owner_incarnation"] not in dead]
-                removed_markers = [m for m in gen.in_flight_attempts if m["owner_incarnation"] in dead]
-                if len(live_turns) != len(gen.admitted_turns) or removed_markers:
-                    changed = True
-                    lin = ledger.lineage(gen.lineage_id)
-                    if lin is not None and lin.mode == "utc_day":
-                        for window in {m["window_id"] for m in removed_markers if m["window_id"] is not None}:
-                            ledger.tick(lin.id, now, window=window)
-                    elif lin is not None and removed_markers:
-                        ledger.tick(lin.id, now)
-                    gen.admitted_turns = live_turns
-                    gen.in_flight_attempts = live_markers
-            if changed:
-                ledger.updated_at = max(ledger.updated_at, _stamp(now))
-                ledger.dirty = True
-                ledger.collect()
-            return ledger.active_snapshot()
+            return ledger.retire_dead(dead, self._utc_now())
         live = [m for m in ledger.markers if m["owner_incarnation"] not in dead]
         if len(live) != len(ledger.markers):
             if isinstance(ledger, _WindowLedger):
