@@ -13,6 +13,7 @@ from zeta.authority import (
     AuthorityPolicy,
     AuthorityRefusal,
     AuthorityTarget,
+    JoinPins,
     TrustedRootPins,
     wire,
 )
@@ -106,9 +107,7 @@ class Trust:
         }, self.operator)
 
     def install(self, cert=None):
-        revision = self.policy.inspect().state_revision
-        with self.policy._offline_setup() as auth:
-            return self.policy.install_certificate(cert or self.certificate(), revision, auth)
+        return self.policy.install_certificate(cert or self.certificate())
 
     def successor(self, **updates):
         head = self.stored()["policy_head"]
@@ -401,3 +400,159 @@ def test_feature_relay_effect_migration(tmp_path, monkeypatch, case):
     assert (manifest.read_bytes(), trust.record.read_bytes(), trust.record.stat().st_ino) == before
     with pytest.raises(storage.StorageFormatError, match="newer than writer capability 24"):
         storage.verify(tmp_path, capability=24)
+
+
+@pytest.mark.platform
+def test_install_joined_pins_any_revision_and_idempotent(tmp_path):
+    from cryptography.hazmat.primitives.asymmetric import ec
+
+    from tests.test_mesh_authority_upgrade import _root, prove
+
+    trust = make_trust(tmp_path / "device", epoch=32)
+    key = ec.generate_private_key(ec.SECP256R1())
+    descriptor = _root(key, "secure_enclave")
+    recovery = root("recovery_root", trust.recovery)
+    roots = {"operator_root": descriptor, "recovery_root": recovery}
+    other_subject = wire.sha(b"revoked-other-device")
+    rev3_tbs = policy_tbs(
+        revision=3,
+        previous_policy_digest=wire.sha(b"rev2"),
+        revocations=[{"kind": "subject_key", "id": other_subject, "effective_at": wire.ts(NOW)}],
+    )
+    rev3 = {"tbs": rev3_tbs, "root_proof": prove(key, descriptor, "policy", rev3_tbs)}
+    rev3_digest = wire.object_digest("policy", rev3_tbs)
+    pins = JoinPins(
+        operator_key_id=descriptor["root_key_id"],
+        recovery_key_id=recovery["key_id"],
+        policy_id=rev3_tbs["policy_id"],
+        policy_revision=3,
+        policy_digest=rev3_digest,
+    )
+
+    bad_root_pins = JoinPins(
+        operator_key_id=wire.sha(b"other-operator"),
+        recovery_key_id=recovery["key_id"],
+        policy_id=rev3_tbs["policy_id"],
+        policy_revision=3,
+        policy_digest=rev3_digest,
+    )
+    with pytest.raises(AuthorityRefusal, match="^pin_mismatch$"):
+        trust.policy.install_joined(roots, rev3, bad_root_pins)
+    assert not trust.record.exists()
+
+    bad_digest_pins = JoinPins(
+        operator_key_id=descriptor["root_key_id"],
+        recovery_key_id=recovery["key_id"],
+        policy_id=rev3_tbs["policy_id"],
+        policy_revision=3,
+        policy_digest=wire.sha(b"wrong-policy-digest"),
+    )
+    with pytest.raises(AuthorityRefusal, match="^pin_mismatch$"):
+        trust.policy.install_joined(roots, rev3, bad_digest_pins)
+    assert not trust.record.exists()
+
+    projection = trust.policy.install_joined(roots, rev3, pins)
+    assert (projection.policy_revision, projection.operator_key_id, projection.recovery_key_id) == (
+        3, descriptor["root_key_id"], recovery["key_id"],
+    )
+    raw = trust.record.read_bytes()
+    assert trust.policy.install_joined(roots, rev3, pins) == projection
+    assert trust.record.read_bytes() == raw
+
+    other_key = ec.generate_private_key(ec.SECP256R1())
+    other_desc = _root(other_key, "secure_enclave")
+    other_policy = {"tbs": rev3_tbs, "root_proof": prove(other_key, other_desc, "policy", rev3_tbs)}
+    other_pins = JoinPins(
+        operator_key_id=other_desc["root_key_id"],
+        recovery_key_id=recovery["key_id"],
+        policy_id=rev3_tbs["policy_id"],
+        policy_revision=3,
+        policy_digest=rev3_digest,
+    )
+    with pytest.raises(AuthorityRefusal, match="^already_initialized$"):
+        trust.policy.install_joined({"operator_root": other_desc, "recovery_root": recovery}, other_policy, other_pins)
+
+
+@pytest.mark.platform
+def test_adopt_policy_jump_revocations_and_online_cert_install(tmp_path, monkeypatch, capsys):
+    from cryptography.hazmat.primitives.asymmetric import ec
+
+    from tests.test_mesh_authority_upgrade import bootstrap_v2, prove
+    from zeta.cli.main import main
+
+    trust = make_trust(tmp_path / "receiver", epoch=32)
+    key = ec.generate_private_key(ec.SECP256R1())
+    descriptor = bootstrap_v2(trust, key, kind="secure_enclave")
+
+    cert_tbs = trust.certificate(
+        kind="device",
+        principal="device",
+        authority_ceiling=["trusted_agent"],
+        source_ceiling=["mesh_device"],
+        capability_ceiling=["status.publish"],
+        issuer_root_key_id=descriptor["root_key_id"],
+    )["tbs"]
+    rooted_cert = {"tbs": cert_tbs, "root_proof": prove(key, descriptor, "certificate", cert_tbs)}
+    cert_file = tmp_path / "device.cert.json"
+    cert_file.write_bytes(wire.canonical(rooted_cert))
+    monkeypatch.setenv("ZETA_HOME", str(trust.home))
+    # test-contract: seam bind CLI clock to the fixture clock without touching live homes.
+    monkeypatch.setattr("zeta.authority.policy.AuthorityPolicy._now", lambda _: trust.clock.now)
+    assert main(["mesh", "certificate", "install", str(cert_file)]) == 0
+    cid = json.loads(capsys.readouterr().out)["certificate_id"]
+    raw_after_install = trust.record.read_bytes()
+    assert trust.policy.install_certificate(rooted_cert) == cid
+    assert trust.record.read_bytes() == raw_after_install
+
+    # Equal-revision fork refused.
+    fork_tbs = policy_tbs(revision=1, defaults={**dict.fromkeys(wire.DEFAULTS, False), "new_sessions": True})
+    fork = {"tbs": fork_tbs, "root_proof": prove(key, descriptor, "policy", fork_tbs)}
+    with pytest.raises(AuthorityRefusal, match="^policy_chain_conflict$"):
+        trust.policy.adopt_policy(fork)
+
+    # Jump rev 1 -> rev 4, carrying both a foreign revocation and a revocation of our installed key.
+    foreign_key = wire.sha(b"foreign-revoked-device")
+    rev_rows = sorted(
+        [
+            {"kind": "subject_key", "id": foreign_key, "effective_at": wire.ts(NOW - timedelta(seconds=10))},
+            {"kind": "subject_key", "id": key_id(trust.subject), "effective_at": wire.ts(NOW)},
+        ],
+        key=lambda row: (row["kind"], row["id"]),
+    )
+    rev4_tbs = policy_tbs(
+        revision=4,
+        previous_policy_digest=wire.sha(b"rev3"),
+        revocations=rev_rows,
+    )
+    rev4 = {"tbs": rev4_tbs, "root_proof": prove(key, descriptor, "policy", rev4_tbs)}
+    adopted = trust.policy.adopt_policy(rev4)
+    assert (adopted.policy_revision, adopted.active_certificates) == (4, 0)
+    assert trust.stored()["certificates"][0]["status"] == "revoked"
+
+    # Re-adopting equal digest is a no-op.
+    raw_rev4 = trust.record.read_bytes()
+    assert trust.policy.adopt_policy(rev4) == adopted
+    assert trust.record.read_bytes() == raw_rev4
+
+    # Online install_certificate refuses a revoked subject key.
+    new_cert_tbs = {**cert_tbs, "not_after": wire.ts(NOW + timedelta(hours=2))}
+    new_cert = {"tbs": new_cert_tbs, "root_proof": prove(key, descriptor, "certificate", new_cert_tbs)}
+    with pytest.raises(AuthorityRefusal, match="^certificate_revoked$"):
+        trust.policy.install_certificate(new_cert)
+
+    # Rollback (rev 3 < rev 4) refused.
+    rev3_tbs = policy_tbs(revision=3, previous_policy_digest=wire.sha(b"rev2"), revocations=rev_rows)
+    rev3 = {"tbs": rev3_tbs, "root_proof": prove(key, descriptor, "policy", rev3_tbs)}
+    with pytest.raises(AuthorityRefusal, match="^policy_chain_conflict$"):
+        trust.policy.adopt_policy(rev3)
+
+    # Non-monotone revocations (dropped row or altered effective_at) refused.
+    for bad_rows in (
+        [rev_rows[0]],
+        [{**rev_rows[0], "effective_at": wire.ts(NOW + timedelta(seconds=1))}, rev_rows[1]],
+    ):
+        rev5_tbs = policy_tbs(revision=5, previous_policy_digest=wire.sha(b"rev4"), revocations=bad_rows)
+        rev5 = {"tbs": rev5_tbs, "root_proof": prove(key, descriptor, "policy", rev5_tbs)}
+        with pytest.raises(AuthorityRefusal, match="^revocation_not_monotonic$"):
+            trust.policy.adopt_policy(rev5)
+    assert trust.record.read_bytes() == raw_rev4

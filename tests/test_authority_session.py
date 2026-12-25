@@ -73,11 +73,9 @@ def bootstrap_signed(trust, *, device="receiver", project="example", child_spawn
     tbs = trust.certificate(issuer_root_key_id=descriptor["root_key_id"],
                             **({"capability_ceiling": list(capabilities)} if child_spawn else {}),
                             target_ceiling={"device_ids": [device], "project_ids": [project]})["tbs"]
-    revision = trust.policy.inspect().state_revision
-    with trust.policy._offline_setup() as auth:
-        trust.session_certificate = trust.policy.install_certificate(
-            {"tbs": tbs, "root_proof": prove(key, descriptor, "certificate", tbs)}, revision, auth,
-        )
+    trust.session_certificate = trust.policy.install_certificate(
+        {"tbs": tbs, "root_proof": prove(key, descriptor, "certificate", tbs)},
+    )
     trust.root_sign = lambda tbs: {"tbs": tbs, "root_proof": prove(key, descriptor, "policy", tbs)}
 
 

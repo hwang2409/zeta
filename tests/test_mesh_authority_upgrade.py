@@ -132,13 +132,11 @@ def test_epoch28_bootstrap_policy_certificate_and_recovery_use_root_proofs(tmp_p
     key = ec.generate_private_key(ec.SECP256R1())
     descriptor = bootstrap_v2(trust, key)
     certificate = trust.certificate(issuer_root_key_id=descriptor["root_key_id"])["tbs"]
-    current = trust.stored()["state_revision"]
-    with trust.policy._offline_setup() as auth:
-        stale = {"tbs": certificate, "root_proof": prove(key, descriptor, "certificate", certificate, counter=2)}
-        with pytest.raises(w.AuthorityRefusal, match="^counter_replay$"):
-            trust.policy.install_certificate(stale, current, auth)
-        valid = {"tbs": certificate, "root_proof": prove(key, descriptor, "certificate", certificate, counter=3)}
-        trust.policy.install_certificate(valid, current, auth)
+    stale = {"tbs": certificate, "root_proof": prove(key, descriptor, "certificate", certificate, counter=2)}
+    with pytest.raises(w.AuthorityRefusal, match="^counter_replay$"):
+        trust.policy.install_certificate(stale)
+    valid = {"tbs": certificate, "root_proof": prove(key, descriptor, "certificate", certificate, counter=3)}
+    trust.policy.install_certificate(valid)
     assert valid["root_proof"]["authenticator_data"].encode() not in trust.record.read_bytes()
     tbs = trust.successor()
     fresh = {"tbs": tbs, "root_proof": prove(key, descriptor, "policy", tbs, counter=0)}

@@ -124,7 +124,7 @@ async def test_negotiated_mesh_attest_without_active_session(tmp_path):
 async def test_negotiated_serve_signing_and_signed_cas(tmp_path):
     trust = make_trust(tmp_path)
     trust.bootstrap()
-    trust.install()
+    await asyncio.to_thread(trust.install)
     backend = FakeBackend([])
     server = ZetaServer(home=tmp_path, cwd=tmp_path, socket_path=short_socket_path(tmp_path),
                         provider="codex", backend_factory=lambda *_: (backend, "offline"))
@@ -292,7 +292,7 @@ async def test_cli_tui_and_child_status_render_public_projection(tmp_path, monke
 
     trust = make_trust(tmp_path)
     trust.bootstrap()
-    trust.install()
+    await asyncio.to_thread(trust.install)
     monkeypatch.setenv("ZETA_HOME", str(tmp_path))
     # test-contract: seam bind the CLI to the fixture clock without using a live home.
     monkeypatch.setattr("zeta.authority.policy.AuthorityPolicy._now", lambda _: trust.clock.now)
@@ -442,7 +442,7 @@ async def test_mismatch_event_and_tui_render_only_aggregate(tmp_path, monkeypatc
     from zeta.authority import AuthorityPolicy, store
 
     trust = make_trust(tmp_path, epoch=29)
-    bootstrap_signed(trust)
+    await asyncio.to_thread(bootstrap_signed, trust)
     server = ZetaServer(home=tmp_path, cwd=tmp_path, socket_path=short_socket_path(tmp_path))
     trust.policy = AuthorityPolicy(tmp_path, clock=trust.clock, sessions=server.manager)
     server.authority_signer = AuthoritySigner(trust.policy, "front-door")
