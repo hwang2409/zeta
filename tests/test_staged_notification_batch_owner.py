@@ -17,7 +17,13 @@ from zeta.core.checkpoints.mutation import ConversationGenerationConflict
 from zeta.core.context import ContextAssembler
 from zeta.core.store import ConversationStore
 from zeta.core.store._step_delivery import StagedDelivery
-from zeta.protocol.types import MESSAGE_ORIGIN_METADATA, Message, MessageOrigin, MessageRole, TextContent
+from zeta.protocol.types import (
+    MESSAGE_ORIGIN_METADATA,
+    Message,
+    MessageOrigin,
+    MessageRole,
+    TextContent,
+)
 
 CASES = (
     ("partial-overlap", None, None, 0),
