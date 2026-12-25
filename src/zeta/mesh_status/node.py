@@ -12,7 +12,7 @@ import os
 import sys
 from collections.abc import Callable
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 
 from ..authority import wire as w
@@ -47,6 +47,11 @@ CANARY_SECONDS = 60.0
 HEALTH_SECONDS = 60.0
 _HEALTH_POLL_SECONDS = 0.5
 SETUP_REASONS = ("project_registration", "provider_login", "tcc", "launcher_config", "supervisor_permission")
+# The operation identity carries the resident budget, so a retry with other limits conflicts.
+_NODE_PARAMS = {
+    "session_tree_budget": asdict(RESIDENT_LIMITS),
+    "session_tree_budget_window": {**RESIDENT_WINDOW_POLICY.to_wire(), "assignment_limit": RESIDENT_ASSIGNMENT_LIMIT},
+}
 CANARY_HINT = (
     "likely causes: the active policy has no status.publish grant for this device, "
     "the device certificate is not installed or valid here, or mesh/device.json is missing or invalid"
@@ -93,7 +98,7 @@ def _node(join: JoinResult) -> _Node:
     # The device id, not the key id: a renewed key keeps the same node session and unit.
     operation_id = w.sha(b"zeta.mesh.node-session-op.v1\0" + join.device_id.encode() + join.project_id.encode())[7:39]
     return _Node(
-        session_id=OperationIdentity.from_wire(operation_id, {}).session_id,
+        session_id=OperationIdentity.from_wire(operation_id, _NODE_PARAMS).session_id,
         project_id=join.project_id,
         relay_address=f"{join.device_id}/{join.project_id}/node",
         senders=(join.authority_address,),
@@ -183,7 +188,7 @@ def _bind(manager: SessionManager, opened, node: _Node) -> None:
 async def _node_session(home: Path, node: _Node, prepared: PreparedInitialSession) -> None:
     manager = await asyncio.to_thread(SessionManager, home, owner_surface="headless")
     try:
-        operation = await manager.create_or_recover_operation(node.operation_id, {}, prepare=lambda: prepared)
+        operation = await manager.create_or_recover_operation(node.operation_id, _NODE_PARAMS, prepare=lambda: prepared)
         try:
             await asyncio.to_thread(_bind, manager, operation.opened, node)
         finally:
@@ -199,7 +204,23 @@ def _session_setup(exc: ResidentStartupError) -> Exception:
     return NodeSetupRequired(reason, f"{exc}; fix it, then rerun zeta mesh join")
 
 
-async def _canary(home: Path, node: _Node, *, seconds: float, relay_transport: object | None) -> str:
+async def _first_status(owner) -> str | None:
+    """A new node session has no local status, and the heartbeat only refreshes one: publish it.
+
+    Returns the refusal code when the status cannot be signed (the owner swallows heartbeat refusals).
+    """
+    if owner is None:
+        return "setup_required"
+    try:
+        if (await owner.request("get", {}))["status"] is None:
+            await owner.request("publish", {"lanes": [], "blockers": [], "recent_merges": [], "expected_revision": 0})
+    except w.AuthorityRefusal as exc:
+        return exc.code
+    return None
+
+
+async def _canary(home: Path, node: _Node, *, seconds: float,
+                  relay_transport: object | None) -> tuple[str, str | None]:
     """Run the node resident in-process until its first `sent` status, or `seconds` pass.
 
     The first publish is `pending` and an early send can fail before the relay joins,
@@ -208,6 +229,7 @@ async def _canary(home: Path, node: _Node, *, seconds: float, relay_transport: o
     event_loop = asyncio.get_running_loop()
     sent = asyncio.Event()
     last: list[str] = []
+    refusal = None
 
     def record(delivery: str) -> None:
         last.append(delivery)
@@ -228,14 +250,16 @@ async def _canary(home: Path, node: _Node, *, seconds: float, relay_transport: o
         try:
             with suppress(TimeoutError):
                 async with asyncio.timeout(seconds):
-                    await sent.wait()
+                    refusal = await _first_status(resident.loop.mesh_status_owner)
+                    if refusal is None:
+                        await sent.wait()
         finally:
             await resident.close("canary")
     finally:
         unsubscribe()
     if sent.is_set():
-        return "sent"
-    return next((result for result in reversed(last) if result in ("failed", "not_joined")), "failed")
+        return "sent", None
+    return next((result for result in reversed(last) if result in ("failed", "not_joined")), "failed"), refusal
 
 
 def _live(home: Path, session_id: str) -> str | None:
@@ -295,7 +319,10 @@ async def _run(home, join, node, prepared, unit, supervisor, emit, relay_transpo
     else:
         await _node_session(home, node, prepared)
         emit(f"node session {node.session_id} at {node.relay_address}")
-        result = await _canary(home, node, seconds=canary_seconds, relay_transport=relay_transport)
+        result, refusal = await _canary(home, node, seconds=canary_seconds, relay_transport=relay_transport)
+        if refusal is not None:
+            emit(f"canary failed: the node could not sign a status ({refusal}); {CANARY_HINT}")
+            return 1
         if result != "sent":
             emit(f"canary {result}: no status reached the relay in {canary_seconds:g} s; {CANARY_HINT}")
             return 1
