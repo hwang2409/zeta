@@ -282,10 +282,8 @@ class ProjectRequests:
         limit = self._integer(
             params, "limit", DEFAULT_PAGE_LIMIT, minimum=1, maximum=MAX_PAGE_LIMIT
         )
-        state = self.inbox.read(project.project_id)
-        projected = [
-            self.inbox.decorate(item) for item in state[status]
-        ]
+        state = self.inbox.read(project.project_id, project_authority=True)
+        projected = state[status]
         messages = [self._bounded_message(fits, item) for item in projected]
         projected_by_id = {item["id"]: item for item in projected}
         invalid = [item for item in state["invalid"] if item["status"] == status]

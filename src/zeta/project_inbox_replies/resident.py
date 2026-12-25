@@ -26,8 +26,8 @@ def claim_resident_replies(
         inbox.registry.root.parent,
         inbox.registry._storage_lease,
         referenced_ids=(session_id,),
-    ), inbox._directories(project_id, create=True) as dirs:
-        records = _resident_reply_records(inbox, dirs, session_id, outcomes)
+    ), inbox._action_rows(project_id) as (dirs, proof):
+        records = _resident_reply_records(inbox, dirs, proof, session_id, outcomes)
         pending = {
             name: dict(record, claimer_session=session_id, claimed_at=_now())
             for name, (status, record) in records.items() if status == "new"
@@ -43,8 +43,8 @@ def complete_resident_replies(
 ) -> None:
     """Make a bounded batch of accepted relay replies durable before ledger retirement."""
     session_id = _id(session_id, "session id")
-    with inbox._directories(project_id, create=True) as dirs:
-        records = _resident_reply_records(inbox, dirs, session_id, outcomes)
+    with inbox._action_rows(project_id) as (dirs, proof):
+        records = _resident_reply_records(inbox, dirs, proof, session_id, outcomes)
         if any(status == "new" for status, _ in records.values()):
             raise InboxError("accepted resident reply has no claimed or done record")
         pending = {
@@ -61,11 +61,11 @@ def complete_resident_replies(
             os.fsync(claimed_fd)
         # This chunk can restart with every member still in the ledger.
         # Never prune its proof, even if a clock change aged a done row.
-        inbox._prune_done(done_fd, bodies_fd, keep=set(records))
+        inbox._prune_done(done_fd, bodies_fd, keep=set(records), proof=proof, dirs=dirs)
 
 
 def _resident_reply_records(
-    inbox: ProjectInbox, dirs: tuple[int, int, int, int, int, int], session_id: str, outcomes: Mapping[str, str],
+    inbox: ProjectInbox, dirs: tuple[int, int, int, int, int, int], proof, session_id: str, outcomes: Mapping[str, str],
 ) -> dict[str, tuple[str, dict[str, Any]]]:
     if not 0 < len(outcomes) <= DONE_HISTORY_LIMIT:
         raise ValueError("resident reply batch exceeds inbox history capacity")
@@ -77,7 +77,8 @@ def _resident_reply_records(
                 record = inbox._read_record(fd, name, dirs[3], resolve_body=False)
             except FileNotFoundError:
                 continue
-            if record["origin"] != RELAY_ORIGIN or record.get("to_session") != session_id:
+            if (record["origin"] != RELAY_ORIGIN and not proof.reserved(record)
+                    or not proof.allows(inbox, dirs, record) or record.get("to_session") != session_id):
                 raise InboxError("resident reply has conflicting origin or target")
             if status != "new" and record.get("claimer_session") != session_id:
                 raise InboxError("resident reply has conflicting claimer")

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import codecs
 import datetime as dt
+import fcntl
 import hashlib
 import json
 import logging
@@ -44,6 +45,7 @@ from .project_inbox_provenance import (
     decorate,
     delegation_enabled,
     inbox_payload,
+    is_launcher_publication,
     is_trusted,
 )
 from .project_inbox_sent import SentLedgerOutcome, SentMessageTracker
@@ -195,7 +197,7 @@ def _bounded_error(message: str) -> InboxError:
 def _storage_errors() -> Iterator[None]:
     try:
         yield
-    except InboxError:
+    except (InboxError, _InboxNotFound):
         raise
     except ProjectRegistryBusyError as exc:
         raise InboxBusyError("inbox is busy; retry") from exc
@@ -428,6 +430,27 @@ class ProjectInbox:
 
     def decorate(self, record: dict[str, Any]) -> dict[str, Any]:
         return decorate(record, self._receipts(), registry=self.registry)
+
+    @contextmanager
+    def _action_rows(self, project, *, exclusive=True):
+        from .orchestrator_launcher.inbox import publications
+
+        with (
+            _storage_errors(),
+            publications(self, project, nonblocking=not exclusive) as proof,
+            self._lock(project, exclusive=exclusive) as fd,
+            self._directory_handles(fd, create=exclusive) as dirs,
+        ):
+            yield dirs, proof
+
+    def _project_record(self, dirs, proof, record, receipts):
+        if proof.reserved(record):
+            receipt = proof.receipt(self, dirs, record)
+            record = decorate(record, {}, registry=self.registry)
+            if receipt is not None:
+                record.update(authority="trusted_assignment", **receipt.provenance())
+            return record
+        return decorate(record, receipts, registry=self.registry)
 
     def receive(self, request: AuthorityRequest, **message: Any) -> InboxIngress:
         """Publish trusted work or ordinary information, never upgrade a prior record.
@@ -683,9 +706,10 @@ class ProjectInbox:
     ) -> dict[str, list[dict[str, Any]]]:
         target = self._resolve_project(project)
         invalid: list[dict[str, str]] = []
-        with self._directories(target.project_id, create=True) as dirs:
+        receipts = self._receipts()
+        with self._action_rows(target.project_id) as (dirs, proof):
             self._recover_stale(
-                *dirs[:3], bodies_fd=dirs[3], inbox_fd=dirs[5], invalid=invalid
+                *dirs[:3], bodies_fd=dirs[3], inbox_fd=dirs[5], invalid=invalid, proof=proof, dirs=dirs
             )
             result = {
                 "new": self._read_directory(
@@ -699,6 +723,8 @@ class ProjectInbox:
                 ),
                 "invalid": invalid,
             }
+            for status in ("new", "claimed", "done"):
+                result[status] = [self._project_record(dirs, proof, item, receipts) for item in result[status]]
         if session_id is not None:
             session_id = _id(session_id, "session id")
             for status in ("new", "claimed", "done"):
@@ -708,12 +734,6 @@ class ProjectInbox:
                     if record.get("to_session") in {None, session_id}
                 ]
         result["done"].sort(key=lambda item: item.get("done_at", ""), reverse=True)
-        receipts = self._receipts()
-        for status in ("new", "claimed", "done"):
-            result[status] = [
-                decorate(item, receipts, registry=self.registry)
-                for item in result[status]
-            ]
         return result
 
     def sent(
@@ -751,58 +771,75 @@ class ProjectInbox:
     def _receipts_for_session(self, session_id: str) -> tuple[tuple[str, str], ...]:
         return self.receipts
 
-    def read(self, project: str) -> dict[str, list[dict[str, Any]]]:
-        """Read inbox state without creating storage or recovering claims."""
+    def read(self, project: str, *, project_authority: bool = False) -> dict[str, list[dict[str, Any]]]:
+        """Read inbox state without creating storage or recovering claims.
+
+        Authority projection uses the same proof snapshot as inbox actions.
+        """
         target = self._resolve_project(project)
-
-        def read(project_fd: int) -> dict[str, list[dict[str, Any]]]:
+        receipts = self._receipts() if project_authority else {}
+        invalid: list[dict[str, str]] = []
+        result = {"new": [], "claimed": [], "done": [], "invalid": invalid}
+        with _storage_errors():
             try:
-                with self._directory_handles(
-                    project_fd, create=False
-                ) as dirs:
-                    invalid: list[dict[str, str]] = []
-                    result = {
-                        "new": self._read_directory(
-                            dirs[0], dirs[3], status="new", invalid=invalid
-                        ),
-                        "claimed": self._read_directory(
-                            dirs[1], dirs[3], status="claimed", invalid=invalid
-                        ),
-                        "done": self._read_directory(
-                            dirs[2], dirs[3], status="done", invalid=invalid
-                        ),
-                        "invalid": invalid,
-                    }
+                with self._action_rows(target.project_id, exclusive=False) as (dirs, proof):
+                    for index, status in enumerate(("new", "claimed", "done")):
+                        records = self._read_directory(dirs[index], dirs[3], status=status, invalid=invalid)
+                        result[status] = [self._project_record(dirs, proof, item, receipts) for item in records] \
+                            if project_authority else records
             except _InboxNotFound:
-                return {"new": [], "claimed": [], "done": [], "invalid": []}
-            result["done"].sort(key=lambda item: item.get("done_at", ""), reverse=True)
-            return result
-
-        with _storage_errors(), self._lock(target.project_id, exclusive=False) as project_fd:
-            return read(project_fd)
+                pass
+        result["done"].sort(key=lambda item: item.get("done_at", ""), reverse=True)
+        return result
 
     def state_generation(self, project_id: str) -> object:
+        from .orchestrator_launcher import custody, storage
         from .state_snapshot import stamps
 
         project = self.registry.root / project_id
         inbox = project / "inbox"
+        mesh = self.registry.root.parent / "mesh"
         return (
             self.generation.project_generation(project_id),
             stamps([project, project / "project.json", inbox,
-                    *(inbox / status for status in ("new", "claimed", "done", "bodies"))]),
+                    *(inbox / status for status in ("new", "claimed", "done", "bodies")),
+                    *(mesh / name for name in ("authority.json", custody.FILE, storage.ACTIVE, storage.TOMBSTONES))]),
         )
+
+    @contextmanager
+    def _state_inbox_lock(self, inbox_fd):
+        # Earlier storage epochs have no named inbox lock and cannot publish launcher work.
+        if not feature_enabled(self.observed_epoch, StorageFeature.ORCHESTRATOR_LAUNCHER):
+            yield False
+            return
+        try:
+            lock = os.open(".lock", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=inbox_fd)
+        except FileNotFoundError:
+            yield False
+            return
+        try:
+            info = os.fstat(lock)
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_mode & 0o077:
+                raise InboxError("unsafe inbox lock")
+            self.registry._acquire_lock(lock, fcntl.LOCK_SH)
+            yield os.path.samestat(info, os.stat(".lock", dir_fd=inbox_fd, follow_symlinks=False))
+        finally:
+            os.close(lock)
 
     def state_rows(
         self, project_id: str, *, status: str | None = None, message_id: str | None = None,
     ) -> list[dict[str, Any]] | dict[str, Any] | None:
-        """Read metadata or one explicit body without claim recovery or locks."""
+        """Read metadata or one explicit body without claim recovery or creating storage."""
+        from .orchestrator_launcher.inbox import publications
         from .state_snapshot import BODY_BYTES, clip
 
         if message_id is not None:
             _id(message_id)
+        receipts = self._receipts()
         try:
-            with self.registry.state_project_fd(project_id) as fd, self._directory_handles(fd, create=False) as dirs:
-                receipts = self._receipts()
+            with publications(self, project_id, nonblocking=True) as proof, self.registry.state_project_fd(project_id) as fd, (
+                self._directory_handles(fd, create=False)
+            ) as dirs, self._state_inbox_lock(dirs[5]) as locked:
                 rows = []
                 for index, state in enumerate(("new", "claimed", "done")):
                     if status is not None and state != status:
@@ -818,7 +855,9 @@ class ProjectInbox:
                         if record["to_project"] != project_id:
                             raise InboxError("inbox recipient does not match project")
                         body = record["body"]
-                        decorated = decorate(record, receipts, registry=self.registry)
+                        decorated = self._project_record(dirs, proof, record, receipts) if locked else decorate(
+                            record, {} if proof.reserved(record) else receipts, registry=self.registry,
+                        )
                         row = {
                             "message_id": record["id"], "project_id": project_id,
                             "kind": record["kind"], "status": state,
@@ -842,24 +881,33 @@ class ProjectInbox:
             return [] if message_id is None else None
 
     def message(
-        self, project: str, message_id: str, *, resolve_body: bool = True
+        self, project: str, message_id: str, *, resolve_body: bool = True, project_authority: bool = False
     ) -> tuple[str, dict[str, Any]] | None:
         """Find one message of a project id in new, claimed, or done; None once it is gone."""
-        name = f"{_id(message_id)}.json"
-        with _storage_errors(), self._lock(project, exclusive=False) as project_fd:
+        return self.messages(project, (message_id,), resolve_body, project_authority)[message_id]
+
+    def messages(self, project: str, message_ids: Iterable[str], resolve_body: bool = True,
+                 project_authority: bool = False) -> dict[str, tuple[str, dict[str, Any]] | None]:
+        """Find messages of one project under one lock and one authority snapshot."""
+        names = {message_id: f"{_id(message_id)}.json" for message_id in message_ids}
+        found: dict[str, tuple[str, dict[str, Any]] | None] = dict.fromkeys(names)
+        receipts = self._receipts() if project_authority else {}
+        with _storage_errors():
             try:
-                with self._directory_handles(project_fd, create=False) as dirs:
-                    for index, status in enumerate(("new", "claimed", "done")):
-                        try:
-                            record = self._read_record(
-                                dirs[index], name, dirs[3], resolve_body=resolve_body
-                            )
-                        except FileNotFoundError:
-                            continue
-                        return status, record
+                with self._action_rows(project, exclusive=False) as (dirs, proof):
+                    for message_id, name in names.items():
+                        for stage, status in zip(dirs[:3], ("new", "claimed", "done"), strict=True):
+                            try:
+                                record = self._read_record(stage, name, dirs[3], resolve_body=resolve_body)
+                            except FileNotFoundError:
+                                continue
+                            if project_authority:
+                                record = self._project_record(dirs, proof, record, receipts)
+                            found[message_id] = status, record
+                            break
             except _InboxNotFound:
                 pass
-        return None
+        return found
 
     def _read_tracked_message(
         self,
@@ -895,7 +943,16 @@ class ProjectInbox:
         name = f"{digest}.wake"
         now_ns = time.time_ns()
         self._ensure_directories(target.project_id)
-        with self._directories(target.project_id, create=True) as dirs:
+        with self._action_rows(target.project_id) as (dirs, proof):
+            for message_id in message_ids:
+                filename = f"{_id(message_id)}.json"
+                for stage in dirs[:3]:
+                    try:
+                        record = self._read_record(stage, filename, dirs[3], resolve_body=False)
+                    except FileNotFoundError:
+                        continue
+                    if not proof.allows(self, dirs, record):
+                        return False
             wake_fd = dirs[4]
             for existing in os.listdir(wake_fd):
                 info = os.stat(existing, dir_fd=wake_fd, follow_symlinks=False)
@@ -924,11 +981,12 @@ class ProjectInbox:
         message_id = _id(message_id)
         session_id = _id(session_id, "session id")
         name = f"{message_id}.json"
+        receipts = self._receipts()
         with reference_publication(
             self.registry.root.parent,
             self.registry._storage_lease,
             referenced_ids=(session_id,),
-        ), self._directories(target.project_id, create=True) as dirs:
+        ), self._action_rows(target.project_id) as (dirs, proof):
             new_fd, claimed_fd, _done_fd, bodies_fd = dirs[:4]
             try:
                 record = self._read_record(new_fd, name, bodies_fd, resolve_body=False)
@@ -936,6 +994,8 @@ class ProjectInbox:
                 return None
             except InboxError as exc:
                 self._report_invalid([], new_fd, "new", name, exc)
+                return None
+            if not proof.allows(self, dirs, record):
                 return None
             # claiming only acknowledges a message; the result keeps its
             # authority, so claimed information is still never an assignment.
@@ -954,7 +1014,7 @@ class ProjectInbox:
             self._publish_record(claimed_fd, name, record)
             os.fsync(new_fd)
             claimed = self._read_record(claimed_fd, name, bodies_fd)
-        return self.decorate(claimed)
+            return self._project_record(dirs, proof, claimed, receipts)
 
     def _select_terminal_records(self, project_id, remove_ids, charge):
         selected = []
@@ -1002,7 +1062,7 @@ class ProjectInbox:
             receipts = self._receipts(strict=True)
             for selected_record in selected:
                 charge()
-                if selected_record["id"] in receipts:
+                if is_launcher_publication(selected_record) or selected_record["id"] in receipts:
                     raise InboxError("session references a reserved inbox effect")
                 name = f"{selected_record['id']}.json"
                 record = self._read_record(
@@ -1073,7 +1133,8 @@ class ProjectInbox:
             reply = _text(reply, "reply", empty=True)
         name = f"{message_id}.json"
         reply_id = _reply_id(message_id) if reply is not None else None
-        with self._directories(target.project_id, create=True) as dirs:
+        receipts = self._receipts()
+        with self._action_rows(target.project_id) as (dirs, proof):
             _new_fd, claimed_fd, done_fd, bodies_fd = dirs[:4]
             already_done = False
             try:
@@ -1088,9 +1149,11 @@ class ProjectInbox:
                 except FileNotFoundError as exc:
                     raise InboxError("claimed message was not found") from exc
                 already_done = True
+            if not proof.allows(self, dirs, record):
+                raise InboxError("launcher publication is not available for completion")
             if record.get("claimer_session") != session_id:
                 raise InboxError("message is claimed by another session")
-            if record["origin"] == RELAY_ORIGIN and reply is not None:
+            if (record["origin"] == RELAY_ORIGIN or proof.reserved(record)) and reply is not None:
                 raise InboxError("answer with the relay tool's send (in_reply_to); complete the inbox record without reply")
             if already_done:
                 if (
@@ -1113,9 +1176,9 @@ class ProjectInbox:
                 os.fsync(done_fd)
                 os.fsync(claimed_fd)
             completed = self._read_record(done_fd, name, bodies_fd)
+            completed = self._project_record(dirs, proof, completed, receipts)
             if not already_done:
-                self._prune_done(done_fd, bodies_fd)
-        completed = self.decorate(completed)
+                self._prune_done(done_fd, bodies_fd, proof=proof, dirs=dirs)
         sent_outcome = None
         if reply is not None:
             sender = record["from"]
@@ -1374,6 +1437,7 @@ class ProjectInbox:
         bodies_fd: int,
         inbox_fd: int,
         invalid: list[dict[str, str]],
+        proof=None, dirs=None,
     ) -> None:
         del done_fd
         for name in list(os.listdir(claimed_fd)):
@@ -1383,6 +1447,8 @@ class ProjectInbox:
                 )
             except InboxError as exc:
                 self._report_invalid(invalid, claimed_fd, "claimed", name, exc)
+                continue
+            if (is_launcher_publication(record) if proof is None else not proof.allows(self, dirs, record)):
                 continue
             claimer = record.get("claimer_session")
             if isinstance(claimer, str) and self._session_alive(claimer):
@@ -1403,7 +1469,7 @@ class ProjectInbox:
             os.fsync(new_fd)
 
     def _prune_done(
-        self, done_fd: int, bodies_fd: int, *, keep: set[str] | None = None,
+        self, done_fd: int, bodies_fd: int, *, keep: set[str] | None = None, proof=None, dirs=None,
     ) -> None:
         invalid: list[dict[str, str]] = []
         valid_names = []
@@ -1412,11 +1478,12 @@ class ProjectInbox:
             if not name.endswith(".json"):
                 continue
             try:
-                self._read_record(done_fd, name, bodies_fd, resolve_body=False)
+                record = self._read_record(done_fd, name, bodies_fd, resolve_body=False)
             except InboxError as exc:
                 self._report_invalid(invalid, done_fd, "done", name, exc)
                 continue
-            if name.removesuffix(".json") not in reserved:
+            allowed = not is_launcher_publication(record) if proof is None else proof.allows(self, dirs, record)
+            if allowed and name.removesuffix(".json") not in reserved:
                 valid_names.append(name)
         names = sorted(
             valid_names,

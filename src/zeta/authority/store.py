@@ -42,7 +42,11 @@ _LOCKS = threading.local()
 
 def relay_id(row: dict) -> str | None:
     operation = row["operation_id"]
-    if row["capability"] == "work.request" and re.fullmatch(r"relay:[0-9a-f]{32}", operation):
+    capability = row["capability"]
+    relay_capability = capability == "work.request" or (
+        capability == "child.spawn" and ("state" not in row or row.get("effect_digest") is not None)
+    )
+    if relay_capability and re.fullmatch(r"relay:[0-9a-f]{32}", operation):
         return operation[6:]
     return None
 
@@ -216,6 +220,30 @@ class AuthorityState(dict):
         self.index = ReplayIndex(self["replay"])
 
 
+def read_mesh_json(directory: int, name: str, limit: int) -> dict | None:
+    """Read a bounded canonical owner file through the caller's pinned directory."""
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=directory)
+    except FileNotFoundError:
+        return None
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        _qualify(info, directory=False)
+        w.require(info.st_size <= limit, "invalid_store")
+        data = stream.read(limit + 1)
+        w.require(len(data) == info.st_size, "invalid_store")
+        value = w.decode(data)
+        w.require(w.canonical(value) == data, "invalid_store")
+        try:
+            current = os.stat(name, dir_fd=directory, follow_symlinks=False)
+        except FileNotFoundError:
+            raise w.AuthorityRefusal("invalid_store") from None
+        _qualify(current, directory=False)
+        w.require(os.path.samestat(info, current) and (info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+                  == (current.st_size, current.st_mtime_ns, current.st_ctime_ns), "invalid_store")
+        return value
+
+
 class Transaction:
     def __init__(self, fd: int, epoch: int):
         self.fd = fd
@@ -242,18 +270,9 @@ class Transaction:
     def read_json(self, name: str, limit: int) -> dict | None:
         try:
             with self._mesh(False) as dfd:
-                fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=dfd)
-                with os.fdopen(fd, "rb") as stream:
-                    info = os.fstat(stream.fileno())
-                    _qualify(info, directory=False)
-                    w.require(info.st_size <= limit, "invalid_store")
-                    data = stream.read(limit + 1)
+                return read_mesh_json(dfd, name, limit)
         except FileNotFoundError:
             return None
-        w.require(len(data) <= limit, "invalid_store")
-        value = w.decode(data)
-        w.require(w.canonical(value) == data, "invalid_store")
-        return value
 
     def stage_present(self) -> bool:
         from .upgrade import STAGE
@@ -278,7 +297,8 @@ class Transaction:
                 w.require(len(presence) <= 1 and (not witnessed or presence != {False}))
                 witnessed = presence == {True}
             join_errors = set() if witnessed and not migrating else None
-            validate(state, witnessed=witnessed, relay_join_errors=join_errors, status_facts=self.epoch >= STATUS_FACTS_EPOCH, rooted=rooted)
+            validate(state, witnessed=witnessed, relay_join_errors=join_errors, status_facts=self.epoch >= STATUS_FACTS_EPOCH, rooted=rooted,
+                     control=feature_enabled(self.epoch, StorageFeature.MESH_CONTROL_DISPATCH))
             if migrating and self.epoch < RELAY_EFFECT_EPOCH:
                 w.require(all(relay_id(row) is None for row in state["replay"]))
             if feature_enabled(self.epoch, StorageFeature.MESH_STATUS_RECEIVERS):
@@ -302,7 +322,8 @@ class Transaction:
 
     def _publish(self, state, *, witnessed):
         validate(state, witnessed=witnessed, status_facts=self.epoch >= STATUS_FACTS_EPOCH,
-                 rooted=self.epoch >= ROOT_AUTHORIZATION_EPOCH)
+                 rooted=self.epoch >= ROOT_AUTHORIZATION_EPOCH,
+                 control=feature_enabled(self.epoch, StorageFeature.MESH_CONTROL_DISPATCH))
         raw = w.canonical(state)
         w.require(len(raw) <= _MAX_BYTES, "authority_capacity")
         with self._mesh(True) as dfd:
@@ -427,7 +448,7 @@ def validate_revocation_targets(state: dict, rows: dict) -> None:
               "invalid_revocation_target")
 
 
-def validate(state: dict, *, witnessed: bool, relay_join_errors=None, status_facts=False, rooted=False) -> None:
+def validate(state: dict, *, witnessed: bool, relay_join_errors=None, status_facts=False, rooted=False, control=False) -> None:
     w.exact(dict(state), "version state_revision updated_at roots certificates policy_head active_policy replay receipts"
             + (" root_authorizations" if rooted else ""))
     w.require(w.integer(state["version"]) == (2 if rooted else 1))
@@ -521,7 +542,7 @@ def validate(state: dict, *, witnessed: bool, relay_join_errors=None, status_fac
             else:
                 w.require(status == "expired" and cert["status_at"] == tbs["not_after"])
     validate_revocation_targets(state, revoked)
-    _validate_replay(state, witnessed=witnessed, relay_join_errors=relay_join_errors, status_facts=status_facts)
+    _validate_replay(state, witnessed=witnessed, relay_join_errors=relay_join_errors, status_facts=status_facts, control=control)
 
 
 def validate_proof_receipt(kind, tbs, receipt, root):
@@ -539,7 +560,7 @@ def validate_proof_receipt(kind, tbs, receipt, root):
         w.require(receipt["counter"] is receipt["condition"] is None)
 
 
-def _validate_replay(state: dict, *, witnessed: bool, relay_join_errors, status_facts) -> None:
+def _validate_replay(state: dict, *, witnessed: bool, relay_join_errors, status_facts, control) -> None:
     receipts = defaultdict(list)
     relay_rows = defaultdict(list)
     for row in state["receipts"]:
@@ -574,6 +595,7 @@ def _validate_replay(state: dict, *, witnessed: bool, relay_join_errors, status_
             w.require(row["session_operation_digest"] is None and row["preparation_digest"] is None)
         mid = relay_id(row) if witnessed else None
         if mid is not None:
+            w.require(cap != "child.spawn" or control)
             relay_rows[mid].append(row)
             w.pattern(row["effect_digest"], r"[0-9a-f]{64}")
         else:
@@ -599,7 +621,16 @@ def _validate_replay(state: dict, *, witnessed: bool, relay_join_errors, status_
                       and result == "permit" and cap != "root.recover")
         elif status == "accepted":
             effect = w.exact(row["effect"], "kind id")
-            w.enum(effect["kind"], {"inbox", "attention", "admission", "recovery"} if cap != "root.recover" else {"recovery"})
+            if mid is not None and control and effect["kind"] == "control":
+                w.require(cap in {"work.request", "child.spawn"})
+                w.pattern(effect["id"], r"[0-9a-f]{64}")
+                if joined:
+                    w.require((matches[0]["principal"], matches[0]["authority"]) == ("front_door", "agent_delegated"))
+            elif mid is not None:
+                w.require(cap == "work.request" and effect == {"kind": "inbox", "id": mid})
+            else:
+                w.enum(effect["kind"], {"inbox", "attention", "admission", "recovery"}
+                       if cap != "root.recover" else {"recovery"})
             w.oid(effect["id"])
             w.require(w.timestamp(row["accepted_at"]) >= claimed and row["attempt_deadline"] is row["denied_at"] is None
                       and result == "permit")
@@ -613,8 +644,9 @@ def _validate_replay(state: dict, *, witnessed: bool, relay_join_errors, status_
                     if any(receipt["operation_key_digest"] not in relay_join_errors for receipt in rows)}
     w.require(not receipts)
     for mid, rows in relay_rows.items():
-        ambiguous = len(rows) != 1 or any(row["state"] == "accepted" and row["effect"] != {"kind": "inbox", "id": mid}
-                                         for row in rows)
+        # Each accepted effect shape is already checked above. Only duplicate
+        # relay ids can make an otherwise valid join ambiguous at this point.
+        ambiguous = len(rows) != 1
         if ambiguous:
             w.require(relay_join_errors is not None and any(row["state"] == "accepted" for row in rows))
             relay_join_errors.update(operation_key(row) for row in rows if row["state"] == "accepted")

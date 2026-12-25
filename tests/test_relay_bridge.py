@@ -13,7 +13,7 @@ import pytest
 import pytest_asyncio
 
 from tests.support.fake_relay import ORIGIN, FakeRelay
-from tests.support.owned import await_or_fail
+from tests.support.owned import await_or_fail, hang_guard
 from tests.test_project_inbox import _projects
 from zeta.project_inbox import InboxError, ProjectInbox
 from zeta.relay.bridge import (
@@ -111,11 +111,12 @@ class _Harness:
         self.address = f"runner/{project}/receiver"
         self.bridge = self.make_bridge(home)
 
-    def make_bridge(self, home, session=_SESSION):
+    def make_bridge(self, home, session=_SESSION, *, recover_control=None):
         return RelayBridge(
             home, self.inbox, project_id=self.project, session_id=session,
             notify=lambda: self.owner_loop.call_soon_threadsafe(self.wakes.put_nowait, True),
             notice=self.notices.append, now=lambda: _NOW + timedelta(seconds=self.wire.time) + self.clock_offset, sleep=self.clock.sleep, transport=self.wire, start_task=self.start_task,
+            recover_control=recover_control,
         )
 
     def start_task(self, coroutine):
@@ -610,6 +611,65 @@ async def test_restore_retries_with_one_owner(harness):
 
 
 @pytest.mark.asyncio
+async def test_restore_recovers_control_while_relay_is_unavailable(harness):
+    h = harness
+    recovered = asyncio.Event()
+
+    async def recover_control():
+        recovered.set()
+
+    async def unavailable(_):
+        return httpx.Response(503, json={"error": "busy"})
+
+    await h.bridge.aclose()
+    h.bridge = h.make_bridge(h.home, recover_control=recover_control)
+    h.wire.faults["join"].append(unavailable)
+    await await_or_fail(h.bridge.restore(h.address), what="restore while relay is unavailable")
+    await await_or_fail(recovered.wait(), what="recover local custody without a relay join")
+    assert h.wire.calls["join"] == 1
+    assert h.wire.calls["stream"] == 0
+
+
+@pytest.mark.asyncio
+async def test_accepted_controls_recover_without_a_saved_address(harness):
+    h = harness
+    recovered = asyncio.Event()
+
+    async def recover_control():
+        recovered.set()
+
+    await h.bridge.aclose()
+    h.bridge = h.make_bridge(h.home, recover_control=recover_control)
+    h.bridge.start_control_recovery()
+    h.bridge.start_control_recovery()
+    await await_or_fail(recovered.wait(), what="recover local custody without an address")
+    assert h.bridge.status()["address"] is None
+    assert len(h.tasks) == 1
+    assert h.wire.calls["join"] == 0
+
+
+@pytest.mark.asyncio
+async def test_control_recovery_survives_an_unexpected_failure(harness):
+    h = harness
+    failed, retried = asyncio.Event(), asyncio.Event()
+
+    async def recover_control():
+        if not failed.is_set():
+            failed.set()
+            raise RuntimeError("injected recovery failure")
+        retried.set()
+
+    await h.bridge.aclose()
+    h.bridge = h.make_bridge(h.home, recover_control=recover_control)
+    h.bridge.start_control_recovery()
+    [task] = h.tasks
+    await await_or_fail(failed.wait(), what="first control recovery pass")
+    h.bridge._control_wake.set()
+    await await_or_fail(retried.wait(), what="retry control recovery after a failed pass")
+    assert not task.done()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("action", ["join", "leave"])
 async def test_cancelled_relay_action_drains_intent_save(harness, action):
     h = harness
@@ -676,7 +736,9 @@ async def test_unverifiable_carrier_is_durable_information(harness):
 
 @pytest.mark.platform
 @pytest.mark.asyncio
-@pytest.mark.parametrize("cut", ["pending", "accepted", "before_ack", "target", "payload", "effect", "unreadable", "ambiguous", "receipt"])
+@pytest.mark.parametrize("cut", ["pending", "accepted", "before_ack", "target", "payload", "effect", "unreadable", "ambiguous", "receipt", "operator_originated",
+    "empty_senders", "bad_signature", "expired_signature", "unsigned_unlisted",
+])
 async def test_signed_relay_recovers_exact_effect(tmp_path, monkeypatch, caplog, cut):
     from dataclasses import asdict, replace
 
@@ -711,11 +773,12 @@ async def test_signed_relay_recovers_exact_effect(tmp_path, monkeypatch, caplog,
     try:
         admitted = await asyncio.to_thread(trust.policy.admit, creation, PAYLOAD, target, facts)
         session = admitted.effect["id"]
-        opened = await asyncio.to_thread(manager.open, session)
-        try:
-            await asyncio.to_thread(manager.set_relay_assignment_senders, opened.metadata, (h.address,))
-        finally:
-            await asyncio.to_thread(opened.store.close)
+        if cut not in {"empty_senders", "unsigned_unlisted"}:
+            opened = await asyncio.to_thread(manager.open, session)
+            try:
+                await asyncio.to_thread(manager.set_relay_assignment_senders, opened.metadata, (h.address,))
+            finally:
+                await asyncio.to_thread(opened.store.close)
         h.bridge = h.make_bridge(home, session=session)
         h.wire.fake.authority = True
         await _enroll(h, home)
@@ -725,8 +788,19 @@ async def test_signed_relay_recovers_exact_effect(tmp_path, monkeypatch, caplog,
                                   "from_session_id": session, "to_session_id": session, "kind": "change_request",
                                   "title": "relay work", "body": "throwaway message", "in_reply_to": None})
         target = replace(target, session_id=session)
+        source = {"authority": "operator_originated", "source": {"class": "imessage", "event_id": "event"}}
         envelope = trust.envelope("work.request", payload, operation="relay:" + mid, target=asdict(target),
-                                  one_shot=False, certificate_id=trust.session_certificate)
+                                  one_shot=False, certificate_id=trust.session_certificate,
+                                  **(source if cut == "operator_originated" else {}))
+        if cut == "expired_signature":
+            envelope = trust.envelope(
+                "work.request", payload, operation="relay:" + mid, target=asdict(target),
+                one_shot=False, certificate_id=trust.session_certificate,
+                issued_at=wire.ts(NOW - timedelta(minutes=4)), expires_at=wire.ts(NOW - timedelta(minutes=3)),
+            )
+        elif cut == "bad_signature":
+            sig = envelope["signature"]
+            envelope["signature"] = ("B" if sig[0] == "A" else "A") + sig[1:]
         carrier = json.dumps(envelope, indent=1)
         with pytest.raises(AuthorityRefusal, match="reserved_operation"):
             await asyncio.to_thread(trust.policy.admit, envelope, payload, target, AdmissionFacts())
@@ -762,15 +836,23 @@ async def test_signed_relay_recovers_exact_effect(tmp_path, monkeypatch, caplog,
                 patch.setattr(h.inbox, "_publish_record", fail)
             elif cut in {"before_ack", "effect", "unreadable", "ambiguous", "receipt"}:
                 h.wire.faults["ack"].append(fail_ack)
+            carried = cut != "unsigned_unlisted"
             sent = await h.bridge.send(actual_address, "change_request", title, "throwaway message",
-                                       message_id=mid, authority_envelope=carrier)
-            assert sent["authority_carried"] is True
-            assert (await h.wire.next("send"))["authority_envelope"] == carrier
-            if cut in {"target", "payload"}:
+                                       message_id=mid, authority_envelope=carrier if carried else None)
+            assert bool(sent.get("authority_carried")) is carried
+            assert (await h.wire.next("send")).get("authority_envelope") == (carrier if carried else None)
+            if cut in {"target", "payload", "operator_originated", "bad_signature", "expired_signature", "unsigned_unlisted"}:
                 await h.wire.next("ack")
                 [information] = (await asyncio.to_thread(h.inbox.list, h.project))["new"]
                 assert information["authority"] == "information"
                 assert len(trust.stored()["receipts"]) == 1
+                return
+            if cut == "empty_senders":
+                await h.wire.next("ack")
+                [work] = (await asyncio.to_thread(h.inbox.list, h.project))["new"]
+                assert work["authority"] == "trusted_assignment"
+                candidates = await asyncio.to_thread(_scan_new_trusted_assignments_sync, h.inbox, h.project, session)
+                assert [candidate.message_id for candidate in candidates] == [mid]
                 return
             await h.clock.pending(1)
             assert h.wire.calls["ack"] == (1 if cut in {"before_ack", "effect", "unreadable", "ambiguous", "receipt"} else 0)
@@ -821,6 +903,289 @@ async def test_signed_relay_recovers_exact_effect(tmp_path, monkeypatch, caplog,
         assert "to" not in record and "authority_envelope" not in record
         assert len(trust.stored()["receipts"]) == 2 and h.wakes.qsize() == 1
         assert carrier not in caplog.text and "throwaway message" not in caplog.text
+    finally:
+        await h.bridge.aclose()
+        await asyncio.to_thread(manager._storage_lease.close)
+        await asyncio.to_thread(registry._storage_lease.close)
+
+
+@pytest.mark.platform
+@pytest.mark.parametrize("operator_originated", [False, True])
+async def test_control_ack_has_exact_durable_custody(tmp_path, monkeypatch, operator_originated):
+    from dataclasses import asdict, replace
+    from types import SimpleNamespace
+
+    from tests.test_authority_policy import NOW, make_trust
+    from tests.test_authority_session import PAYLOAD, bootstrap_signed, prepare
+    from zeta.authority import AdmissionFacts, AuthorityPolicy, AuthorityTarget, wire
+    from zeta.authority.session import SessionPreparation
+    from zeta.core.session import SessionManager
+    from zeta.orchestrator_launcher.custody import FILE
+    from zeta.orchestrator_launcher.projection import render_control
+    from zeta.orchestrator_launcher.recovery import recover
+    from zeta.relay.authority import receive
+
+    home = tmp_path / ".zeta"
+    trust = await asyncio.to_thread(make_trust, home, epoch=30)
+    _, registry, _, project = await asyncio.to_thread(_projects, tmp_path)
+    registry._storage_lease.close()
+    await asyncio.to_thread(bootstrap_signed, trust, device="runner", project=project.project_id)
+    registry = await asyncio.to_thread(type(registry), home / "projects")
+    h = _Harness(home, registry, project.project_id)
+    manager = await asyncio.to_thread(SessionManager, home)
+    trust.policy = AuthorityPolicy(home, sessions=manager, clock=trust.clock)
+    current = NOW
+    # test-contract: seam share one clock across authority, recovery, and projection
+    monkeypatch.setattr(AuthorityPolicy, "_now", lambda _: current)
+    target = AuthorityTarget("runner", h.project)
+    creation = trust.envelope("session.create", PAYLOAD, operation="control-target", target=asdict(target),
+                              one_shot=False, certificate_id=trust.session_certificate)
+    facts = AdmissionFacts(session=SessionPreparation(lambda _: replace(prepare(home), project_id=h.project)))
+    try:
+        admitted = await asyncio.to_thread(trust.policy.admit, creation, PAYLOAD, target, facts)
+        session = admitted.effect["id"]
+        opened = await asyncio.to_thread(manager.open, session)
+        try:
+            await asyncio.to_thread(manager.set_relay_assignment_senders, opened.metadata, (h.address,))
+        finally:
+            await asyncio.to_thread(opened.store.close)
+        h.bridge = h.make_bridge(home, session=session)
+        h.wire.fake.authority = True
+        await _enroll(h, home)
+        await h.join()
+        mid = "4" * 32
+        body = wire.canonical({"version": 1, "action": "child.cancel", "parent_session_id": session,
+                               "run_id": session + ":1", "reason": "user_cancelled"}).decode()
+        title = "cancel request"
+        payload = wire.canonical({"version": 1, "relay_message_id": mid, "from": h.address, "to": h.address,
+                                  "from_session_id": session, "to_session_id": session, "kind": "change_request",
+                                  "title": title, "body": body, "in_reply_to": None})
+        source = {"authority": "operator_originated", "source": {"class": "imessage", "event_id": "event"}}
+        envelope = trust.envelope(
+            "work.request", payload, operation="relay:" + mid, target=asdict(replace(target, session_id=session)),
+            one_shot=False, certificate_id=trust.session_certificate, **(source if operator_originated else {}),
+        )
+        observed = []
+
+        async def capture_ack(request):
+            path = home / "mesh" / FILE
+            observed.append(json.loads(path.read_bytes()) if path.is_file() else None)
+            return await h.wire.fake.handle(request)
+
+        h.wire.faults["ack"].append(capture_ack)
+        await h.bridge.send(h.address, "change_request", title, body, message_id=mid,
+                            authority_envelope=wire.canonical(envelope).decode())
+        await h.wire.next("ack")
+        projection = await asyncio.to_thread(render_control, home, session)
+        assert not (await h.records())
+        if operator_originated:
+            assert observed == [None]
+            assert projection == "mesh control: none"
+            assert len(trust.stored()["replay"]) == 1
+        else:
+            [owner] = observed
+            [entry] = owner["rows"].values()
+            assert entry["dispatch"]["canonical_request"] == body
+            [row] = [row for row in trust.stored()["replay"] if row["operation_id"] == "relay:" + mid]
+            assert row["state"] == "accepted" and row["effect"]["kind"] == "control"
+            assert entry["join"]["receipt_id"] == row["receipt_id"]
+            assert projection == "mesh control:\n  child.cancel: accepted, delivery pending"
+            # A launcher without a downstream owner must not acquire custody.
+            launcher_id = "5" * 32
+            stop = wire.canonical({"version": 1, "action": "stop", "operation_id": "stop-test",
+                                   "spawn_operation_id": "spawn-test", "project_id": h.project,
+                                   "expected_revision": 1, "reason": "policy_requested"}).decode()
+            stop_payload = wire.decode(payload)
+            stop_payload.update(relay_message_id=launcher_id, title="zeta orchestrator request v1", body=stop)
+            stop_envelope = trust.envelope(
+                "work.request", wire.canonical(stop_payload), operation="relay:" + launcher_id,
+                target=asdict(replace(target, session_id=session)), one_shot=False,
+                certificate_id=trust.session_certificate,
+            )
+            stop_row = {k: v for k, v in stop_payload.items() if k not in {"version", "relay_message_id"}}
+            stop_row.update(id=launcher_id, created_at=wire.ts(NOW), expires_at=wire.ts(NOW.replace(day=NOW.day + 1)))
+            before = trust.stored()
+            with pytest.raises(wire.AuthorityRefusal, match="launcher_unavailable"):
+                await asyncio.to_thread(receive, h.bridge._inbox, stop_row, wire.canonical(stop_envelope).decode(),
+                                        address=h.address, device="runner", project=h.project, session=session,
+                                        expired=False)
+            assert trust.stored() == before
+            assert json.loads((home / "mesh" / FILE).read_bytes()) == owner
+            changed = {key: value for key, value in wire.decode(payload).items()
+                       if key not in {"version", "relay_message_id"}}
+            changed.update(id=mid, created_at=wire.ts(NOW), expires_at=wire.ts(NOW.replace(day=NOW.day + 1)))
+            with pytest.raises(wire.AuthorityRefusal, match="effect_conflict"):
+                await asyncio.to_thread(receive, h.bridge._inbox, changed, None, address=h.address,
+                                        device="runner", project=h.project, session=session, expired=False)
+
+            # The transport is gone. Recovery still goes through the real
+            # cancellation owner and proves the exact parent's missing run.
+            await h.bridge.aclose()
+            reopened = await asyncio.to_thread(manager.open, session)
+            try:
+                loop = SimpleNamespace(store=reopened.store, agent_depth=0,
+                                       tool_registry=SimpleNamespace(project_id="wrong-project"))
+                await recover(home, loop)
+                path = home / "mesh" / FILE
+                assert json.loads(path.read_bytes()) == owner
+                loop.tool_registry.project_id = h.project
+                await recover(home, loop)
+                after = json.loads(path.read_bytes())
+                [result] = after["rows"].values()
+                assert (result["custody"], result["state"]) == ("handed_off", "child_run_not_found")
+                assert "dispatch" not in result
+                snapshot = path.read_bytes()
+                await recover(home, loop)
+                assert path.read_bytes() == snapshot
+
+                # Losing a different accepted row quarantines the owner before
+                # recovery can dispatch otherwise valid work.
+                second_id = "6" * 32
+                second = dict(changed, id=second_id)
+                second_payload = wire.canonical(dict(wire.decode(payload), relay_message_id=second_id))
+                second_envelope = trust.envelope(
+                    "work.request", second_payload, operation="relay:" + second_id,
+                    target=asdict(replace(target, session_id=session)), one_shot=False,
+                    certificate_id=trust.session_certificate,
+                )
+                authority_before = trust.record.read_bytes()
+                await asyncio.to_thread(receive, h.bridge._inbox, second, wire.canonical(second_envelope).decode(),
+                                        address=h.address, device="runner", project=h.project, session=session,
+                                        expired=False)
+                complete = path.read_bytes()
+                authority_after = trust.record.read_bytes()
+                try:
+                    # The other custody row is unbacked. Even exact redelivery
+                    # of a healthy row cannot acknowledge this inconsistent store.
+                    trust.record.write_bytes(authority_before)
+                    with pytest.raises(wire.AuthorityRefusal, match="effect_conflict"):
+                        await asyncio.to_thread(receive, h.bridge._inbox, changed, wire.canonical(envelope).decode(),
+                                                address=h.address, device="runner", project=h.project,
+                                                session=session, expired=False)
+                    assert path.read_bytes() == complete
+                finally:
+                    trust.record.write_bytes(authority_after)
+                damaged = wire.decode(complete)
+                del damaged["rows"][row["receipt_id"]]
+                damaged_bytes = wire.canonical(damaged)
+                path.write_bytes(damaged_bytes)
+                await recover(home, loop)
+                assert path.read_bytes() == damaged_bytes
+                path.write_bytes(complete)
+
+                # If the effect never made it to disk, exact redelivery may
+                # repair the receipt join but must not resurrect expired bytes.
+                missing = wire.decode(complete)
+                [second_receipt] = set(missing["rows"]) - {row["receipt_id"]}
+                del missing["rows"][second_receipt]
+                path.write_bytes(wire.canonical(missing))
+                current = NOW + timedelta(days=7)
+                await asyncio.to_thread(receive, h.bridge._inbox, second, wire.canonical(second_envelope).decode(),
+                                        address=h.address, device="runner", project=h.project, session=session,
+                                        expired=True)
+                expired_entry = wire.decode(path.read_bytes())["rows"][second_receipt]
+                assert expired_entry["custody"] == "expired"
+                assert expired_entry["state"] == "state_unavailable"
+                assert "dispatch" not in expired_entry
+                snapshot = path.read_bytes()
+                await recover(home, loop)
+                assert path.read_bytes() == snapshot
+
+                altered = trust.stored()
+                [receipt] = [item for item in altered["receipts"] if item["receipt_id"] == row["receipt_id"]]
+                receipt["authority"] = "operator_originated"
+                trust.record.write_bytes(wire.canonical(altered))
+                assert await asyncio.to_thread(render_control, home, session) == "mesh control: state_unavailable"
+            finally:
+                await asyncio.to_thread(reopened.store.close)
+    finally:
+        await h.bridge.aclose()
+        manager._storage_lease.close()
+        registry._storage_lease.close()
+
+
+@pytest.mark.platform
+async def test_refused_control_rows_are_acked_and_do_not_block_signed_work(tmp_path, monkeypatch):
+    from dataclasses import asdict, replace
+
+    from tests.test_authority_policy import NOW, make_trust
+    from tests.test_authority_session import PAYLOAD, bootstrap_signed, prepare
+    from zeta.authority import AdmissionFacts, AuthorityPolicy, AuthorityTarget, wire
+    from zeta.authority.session import SessionPreparation
+    from zeta.core.session import SessionManager
+    from zeta.orchestrator_launcher.custody import FILE
+
+    home = tmp_path / ".zeta"
+    trust = await asyncio.to_thread(make_trust, home, epoch=30)
+    _, registry, _, project = await asyncio.to_thread(_projects, tmp_path)
+    registry._storage_lease.close()
+    await asyncio.to_thread(bootstrap_signed, trust, device="runner", project=project.project_id)
+    registry = await asyncio.to_thread(type(registry), home / "projects")
+    h = _Harness(home, registry, project.project_id)
+    manager = await asyncio.to_thread(SessionManager, home)
+    trust.policy = AuthorityPolicy(home, sessions=manager, clock=trust.clock)
+    # test-contract: seam hold authority time fixed for throwaway signed objects
+    monkeypatch.setattr(AuthorityPolicy, "_now", lambda _: NOW)
+    target = AuthorityTarget("runner", h.project)
+    creation = trust.envelope("session.create", PAYLOAD, operation="refusal-target", target=asdict(target),
+                              one_shot=False, certificate_id=trust.session_certificate)
+    facts = AdmissionFacts(session=SessionPreparation(lambda _: replace(prepare(home), project_id=h.project)))
+    try:
+        admitted = await asyncio.to_thread(trust.policy.admit, creation, PAYLOAD, target, facts)
+        session = admitted.effect["id"]
+        target = replace(target, session_id=session)
+        opened = await asyncio.to_thread(manager.open, session)
+        try:
+            await asyncio.to_thread(manager.set_relay_assignment_senders, opened.metadata, (h.address,))
+        finally:
+            await asyncio.to_thread(opened.store.close)
+        h.bridge = h.make_bridge(home, session=session)
+        h.wire.fake.authority = True
+        await _enroll(h, home)
+        await h.join()
+
+        def carrier(mid, title, body, *, corrupt=False):
+            payload = wire.canonical({"version": 1, "relay_message_id": mid, "from": h.address, "to": h.address,
+                                      "from_session_id": session, "to_session_id": session, "kind": "change_request",
+                                      "title": title, "body": body, "in_reply_to": None})
+            envelope = trust.envelope("work.request", payload, operation="relay:" + mid, target=asdict(target),
+                                      one_shot=False, certificate_id=trust.session_certificate)
+            if corrupt:
+                sig = envelope["signature"]
+                envelope["signature"] = ("B" if sig[0] == "A" else "A") + sig[1:]
+            return wire.canonical(envelope).decode()
+
+        malformed, forged, work = "1" * 32, "2" * 32, "3" * 32
+        cancel = wire.canonical({"version": 1, "action": "child.cancel", "parent_session_id": session,
+                                 "run_id": session + ":1", "reason": "user_cancelled"}).decode()
+        h.wire.fake.pause_streams()
+        await h.bridge.send(h.address, "info", "zeta orchestrator request v1", "not a control body",
+                            message_id=malformed)
+        await h.bridge.send(h.address, "change_request", "cancel request", cancel, message_id=forged,
+                            authority_envelope=carrier(forged, "cancel request", cancel, corrupt=True))
+        await h.bridge.send(h.address, "change_request", "relay work", "throwaway message", message_id=work,
+                            authority_envelope=carrier(work, "relay work", "throwaway message"))
+        # The malformed row comes from a sender outside the assignment list.
+        h.wire.fake._messages[malformed].data["from"] = f"runner/{h.project}/stranger"
+        h.wire.fake.resume_streams()
+
+        async def acked():
+            for _ in range(3):
+                await h.wire.next("ack")
+
+        waits = [asyncio.create_task(acked()), asyncio.create_task(h.clock.pending(1))]
+        try:
+            await asyncio.wait(waits, timeout=hang_guard(), return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for task in waits:
+                task.cancel()
+            await await_or_fail(asyncio.gather(*waits, return_exceptions=True), what="settle intake waits")
+        assert h.wire.calls["ack"] == 3, "a refused control row blocked relay intake"
+        rows = {row["id"]: row["authority"] for row in (await asyncio.to_thread(h.inbox.list, h.project))["new"]}
+        assert rows == {malformed: "information", work: "trusted_assignment"}
+        assert [row["operation_id"] for row in trust.stored()["replay"] if row["operation_id"].startswith("relay:")] == [
+            "relay:" + work]
+        assert not (home / "mesh" / FILE).exists()
     finally:
         await h.bridge.aclose()
         await asyncio.to_thread(manager._storage_lease.close)

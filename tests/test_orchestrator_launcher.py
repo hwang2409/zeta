@@ -169,6 +169,12 @@ def test_local_policy_can_only_narrow_models_tools_budget_and_approval(tmp_path)
             parse_node_config(CONFIG + invalid, device_id="dev")
 
 
+def test_local_config_caps_active_processes():
+    assert parse_node_config(CONFIG.replace(b"launches = 1", b"launches = 32"), device_id="dev").max_active_launches == 32
+    with pytest.raises(PolicyRefusal, match="^launcher_unavailable$"):
+        parse_node_config(CONFIG.replace(b"launches = 1", b"launches = 33"), device_id="dev")
+
+
 @pytest.mark.platform
 def test_local_config_read_refuses_bad_modes_links_fifo_and_absence(tmp_path):
     mesh = tmp_path / "mesh"
@@ -201,19 +207,23 @@ def test_local_config_read_refuses_bad_modes_links_fifo_and_absence(tmp_path):
         os.close(root)
 
 
-def test_policy_does_not_grant_without_exact_permit_principal_target_and_action():
+@pytest.mark.parametrize("action", ["spawn", "stop", "restart"])
+def test_launcher_actions_share_exact_work_request_grant(action):
     target = AuthorityTarget("dev", PROJECT, "a" * 32)
-    admission = Admission("permit", "policy_allowed", "r", "front_door", "operator", 1, {}, "peer")
+    admission = Admission("permit", "policy_allowed", "r", "front_door", "agent_delegated", 1, {}, "peer")
+    request = spawn() if action == "spawn" else control(action, 1)
     args = {"admission": admission, "capability": "work.request", "signed_target": target,
-                "local_target": target, "allowed_actions": frozenset({"spawn"})}
-    require_launch_grant(spawn(), **args)
+            "local_target": target}
+    require_launch_grant(request, **args)
     for variant in (
         {"admission": replace(admission, principal="device")}, {"admission": replace(admission, result="deny")},
+        {"admission": replace(admission, authority="operator_originated")},
+        {"admission": replace(admission, authority="operator")},
         {"signed_target": replace(target, device_id="work")}, {"signed_target": replace(target, session_id="b" * 32)},
-        {"capability": "peer.request"}, {"allowed_actions": frozenset({"stop"})},
+        {"capability": "peer.request"},
     ):
         with pytest.raises(PolicyRefusal, match="policy_refused"):
-            require_launch_grant(spawn(), **(args | variant))
+            require_launch_grant(request, **(args | variant))
 
 
 def process_ready(*, initial_work):
@@ -240,7 +250,7 @@ def test_publication_gate_goes_from_reservation_to_committed_before_ready():
 
 def test_retire_keeps_prior_readiness_separate_from_unpublished_work():
     row = process_ready(initial_work=True)
-    terminal = row.advance(row.revision, State.FAILED, failure=Failure.PROCESS_EXITED)
+    terminal = row.advance(row.revision, State.CRASHED, failure=Failure.PROCESS_EXITED)
     with pytest.raises(TransitionRefused, match="state_unavailable"):
         terminal.retire(terminal.revision, process_and_lease_absent=True, initial_work_absent=False)
     retiring, outcome = terminal.retire(terminal.revision, process_and_lease_absent=True, initial_work_absent=True)
@@ -280,3 +290,45 @@ def test_control_replay_preserves_exact_result_and_refuses_changed_receipt_or_re
             replay.exact_result(changed)
     with pytest.raises(ValueError, match="invalid control result"):
         ControlResult("stop", 7, 1, "ready")
+
+
+@pytest.mark.platform
+def test_durable_spawn_start_fences_retries_and_caps(tmp_path):
+    from zeta.authority import AuthorityRefusal
+    from zeta.orchestrator_launcher.adapter import StartTicket, TmuxProcessProof
+    from zeta.orchestrator_launcher.reservation import SpawnReservation
+    from zeta.storage_format import advance
+
+    advance(tmp_path, expected_epoch=0, target_epoch=30)
+    config = parse_node_config(CONFIG, device_id="dev")
+    join = ReceiptJoin("sha256:" + "a" * 64, "a" * 64, "sha256:" + "b" * 64,
+                       "c" * 64, "d" * 32, "e" * 64)
+    spawn = decode_request(canonical(SPAWN))
+    target = {"slug": "dev", "node_session": "f" * 32}
+    owner = SpawnReservation.reserve(tmp_path, config, spawn, join, **target)
+    expected = OperationIdentity.from_wire(spawn.operation_id, {})
+    assert owner.snapshot()["session_id"] == expected.session_id
+    assert owner.snapshot()["relay_address"] == f"dev/{PROJECT}/{expected.session_id}"
+    with pytest.raises(TransitionRefused, match="^operation_conflict$"):
+        changed = decode_request(canonical(SPAWN | {"notify_on_complete": True}))
+        SpawnReservation.reserve(tmp_path, config, changed, join, **target)
+    owner.advance(1, State.SESSION_READY)
+    start = owner.advance(2, State.STARTING, max_active=config.max_active_launches)
+    with pytest.raises(TransitionRefused, match="^revision_conflict$"):
+        owner.advance(2, State.STARTING, max_active=config.max_active_launches)
+    second = decode_request(canonical(SPAWN | {"operation_id": "second"}))
+    other_join = replace(join, receipt_id="sha256:" + "1" * 64, operation_key_digest="1" * 64,
+                         carrier_id="2" * 32)
+    other = SpawnReservation.reserve(tmp_path, config, second, other_join, **target)
+    other.advance(1, State.SESSION_READY)
+    with pytest.raises(AuthorityRefusal, match="^launcher_unavailable$"):
+        other.advance(2, State.STARTING, max_active=config.max_active_launches)
+    assert other.snapshot()["lifecycle"]["state"] == "session_ready"
+    proof = TmuxProcessProof(123, "42:23", "a" * 32, start.generation, "@1")
+    ticket = StartTicket(spawn.identity.operation_digest, start.generation)
+    owner.commit(ticket, proof)
+    reopened = SpawnReservation.reserve(tmp_path, config, spawn, join, **target)
+    with pytest.raises(AuthorityRefusal, match="^effect_conflict$"):
+        reopened.commit(ticket, proof)
+    assert reopened.snapshot()["process"]["execution_epoch"] == proof.execution_epoch
+    assert reopened.advance(start.revision + 1, State.PROCESS_READY).was_ready

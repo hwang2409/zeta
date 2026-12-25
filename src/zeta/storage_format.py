@@ -25,9 +25,10 @@ from typing import Any, Final, Self
 from ._unix_permissions import Absent, private_dir
 from .locking import format_lock, open_created, shape_lock
 from .mesh_status.bootstrap import _initialize_fresh_mesh_status, _publish_format_file
+from .mesh_status.formats import MESH_KEY_SETS
 from .session_incarnation import migrate_incarnations
 
-WRITER_EPOCH: Final = 29
+WRITER_EPOCH: Final = 30
 STATUS_FACTS_EPOCH: Final = 26
 RELAY_EFFECT_EPOCH: Final = 25
 P06_FEATURE_EPOCH: Final = 6
@@ -73,6 +74,8 @@ class StorageFeature(StrEnum):
     MESH_STATUS_RECEIVERS = "mesh_status_receivers"
     VERIFIED_ATTENTION_REPLY = "verified_attention_reply"
     SESSION_TREE_BUDGET_RESIDENT_V1 = "session_tree_budget_resident_v1"
+    MESH_CONTROL_DISPATCH = "mesh_control_dispatch"
+    ORCHESTRATOR_LAUNCHER = "orchestrator_launcher"
     GOOGLE_ACCOUNT = "google_account"  # stored google entries stay readable; no writer
 
 
@@ -111,6 +114,8 @@ FEATURE_EPOCHS: Final[dict[StorageFeature, int]] = {
     StorageFeature.MESH_STATUS_RECEIVERS: 27,
     StorageFeature.VERIFIED_ATTENTION_REPLY: 23,
     StorageFeature.SESSION_TREE_BUDGET_RESIDENT_V1: 29,
+    StorageFeature.MESH_CONTROL_DISPATCH: 30,
+    StorageFeature.ORCHESTRATOR_LAUNCHER: 30,
     StorageFeature.DELIVERY_TOOL_POLICY_CHILD: 16,  # child resume lower bound and non-replayable approvals
     StorageFeature.CHILD_QUESTION_HOLD: 13,
     StorageFeature.PROVIDER_RECOVERY: 13,
@@ -218,17 +223,8 @@ GATED_HOME_PATHS: Final[tuple[tuple[str, str], ...]] = (
 # Persisted mappings that reject unknown keys.  Names are wire-shape names, not
 # Python type names, so a conditional variant can be compared independently.
 ACCEPTED_KEY_SETS: Final[dict[str, frozenset[str]]] = {
-    "mesh.root_authorization.v1": frozenset({
-        "version", "challenge_id", "challenge_revision", "challenge_tbs", "handoff_secret_digest",
-        "root_proof_digest", "verification_kind", "authenticator_counter", "state", "receipt_id",
-        "authorized_at", "consumed_at", "canceled_at", "invalidated_at", "effect_result_digest",
-    }),
+    **MESH_KEY_SETS,
     "wake_retry_message_metadata": frozenset({"zeta.step_delivery"}),
-    "zeta.mesh_status.v1": frozenset({"tbs", "signature"}),
-    "zeta.mesh_status_receivers.v1": frozenset({"version", "state", "rebuild_started_at",
-                                               "authority_digest", "heads", "shells", "authority_generation",
-                                               "authority_changed_at", "current_episodes", "tombstones",
-                                               "history_observed_since", "history_days"}),
     "acp_config": frozenset({"agents"}),
     "acp_agent_config": frozenset({"command", "args", "enabled"}),
     # Retired: stored google entries stay readable; no writer.

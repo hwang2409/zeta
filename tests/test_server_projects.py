@@ -792,9 +792,9 @@ async def test_project_requests_run_registry_reads_off_event_loop(
         calls.append(("memory", threading.get_ident()))
         return original_memory_log(self, project_id, **kwargs)
 
-    def read(self: ProjectInbox, project_id: str):
+    def read(self: ProjectInbox, project_id: str, **kwargs):
         calls.append(("inbox", threading.get_ident()))
-        return original_read(self, project_id)
+        return original_read(self, project_id, **kwargs)
 
     monkeypatch.setattr(ProjectRegistry, "list_projects", list_projects)
     monkeypatch.setattr(ProjectRegistry, "memory_log", memory_log)

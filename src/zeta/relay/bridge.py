@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections.abc import Awaitable, Callable, Coroutine
 from contextlib import aclosing, suppress
 from dataclasses import dataclass, replace
@@ -24,6 +25,8 @@ from .client import (
     RelayTransportError,
 )
 from .credential import CredentialError, load_credential
+
+_LOG = logging.getLogger(__name__)
 
 _RELAY_ERRORS = (RelayError, RelayProtocolError, RelayTransportError)
 _RECONNECT_ERRORS = (*_RELAY_ERRORS, InboxError)
@@ -129,6 +132,7 @@ class RelayBridge:
         now: Callable[[], datetime] = lambda: datetime.now(UTC),
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
         on_state_change: Callable[[], None] | None = None,
+        recover_control: Callable[[], Awaitable[None]] | None = None,
     ) -> None:
         self._home = home
         self._inbox = inbox
@@ -142,6 +146,9 @@ class RelayBridge:
         self._now = now
         self._sleep = sleep
         self._on_state_change = on_state_change
+        self._recover_control = recover_control
+        self._control_wake = asyncio.Event()
+        self._control_task: asyncio.Task[None] | None = None
         self._lifecycle = asyncio.Lock()
         self._auth = asyncio.Lock()
         self._stop = asyncio.Event()
@@ -269,6 +276,12 @@ class RelayBridge:
         self._renew_error = None
         self._backoff = 1
         self._name = name
+        self.start_control_recovery()
+
+    def start_control_recovery(self) -> None:
+        """Start the local custody owner independently of a relay address or join."""
+        if self._state != "closed" and self._recover_control is not None and self._control_task is None:
+            self._control_task = self._start_task(self._recover_controls())
 
     def _install_join(self, join: Join) -> None:
         self._join = join
@@ -317,7 +330,14 @@ class RelayBridge:
     async def aclose(self) -> None:
         async with self._lifecycle:
             try:
-                await self._stop_owner()
+                try:
+                    await self._stop_owner()
+                finally:
+                    if self._control_task is not None:
+                        self._control_task.cancel()
+                        await _drain(self._control_task)
+                        if not self._control_task.cancelled():
+                            self._control_task.result()
             finally:
                 self._state, self._last_error = "closed", None
                 self._renew_error = None
@@ -447,6 +467,20 @@ class RelayBridge:
             cleanup = asyncio.create_task(self._shutdown((*children, *self._requests)))
             await _drain(cleanup)
             cleanup.result()
+
+    async def _recover_controls(self) -> None:
+        assert self._recover_control is not None
+        while True:
+            self._control_wake.clear()
+            try:
+                await self._recover_control()
+            except Exception:  # noqa: BLE001 - one failed pass must not end recovery for the session
+                _LOG.exception("mesh control recovery failed; retrying on the next wake")
+            try:
+                async with asyncio.timeout(5):
+                    await self._control_wake.wait()
+            except TimeoutError:
+                pass
 
     async def _shutdown(self, tasks: tuple[asyncio.Task[Any], ...]) -> None:
         for task in tasks:
@@ -582,6 +616,7 @@ class RelayBridge:
         if self._degraded_cursor is not None and cursor >= self._degraded_cursor:
             self._degraded_cursor = None
         self._backoff = 1
+        self._control_wake.set()
         self._mark_live()
 
     async def _recover_stream(self, failed: Join, replacement: Join | None) -> Join | None:
@@ -651,6 +686,7 @@ class RelayBridge:
                     self._inbox, _inbox_message(message), message.authority_envelope, address=join.address,
                     device=self._device, project=self._project_id, session=self._session_id,
                     expired=message.expires_at <= self._now(),
+                    launcher=self._recover_control is not None and self._save_address is not None,
                 )
             except (AuthorityRefusal, OSError):
                 raise InboxError("cannot prove relay authority effect") from None

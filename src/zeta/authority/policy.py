@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from collections.abc import Callable
 from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
 from dataclasses import asdict, dataclass, field, replace
@@ -10,6 +11,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Protocol
 
+from .._unix_permissions import Absent, private_dir
 from ..storage_format import (
     RELAY_EFFECT_EPOCH,
     ROOT_AUTHORIZATION_EPOCH,
@@ -318,7 +320,12 @@ class AuthorityPolicy:
                 manager = SessionManager(self.home, project_registry_state=ProjectRegistryState(None),
                                          _storage_lease=lease)
                 stack.callback(manager._storage_lease.close)
-            transaction = stack.enter_context(s.locked(self.home, manager.observed_storage_epoch))
+            fd = manager._storage_lease.directory_fd
+            directory = private_dir(self.home, create=False)
+            w.require(not isinstance(directory, Absent), "state_unavailable")
+            current = stack.enter_context(directory)
+            w.require(os.path.samestat(os.fstat(fd), os.fstat(current.fd)), "state_unavailable")
+            transaction = stack.enter_context(s.locked(self.home, manager.observed_storage_epoch, pinned_fd=fd))
             transaction.manager = manager
             yield transaction
 
@@ -853,7 +860,8 @@ class AuthorityPolicy:
     def admit(self, envelope, payload: bytes, target: AuthorityTarget, facts: AdmissionFacts,
               *, capability: str | None = None, effect: AdmissionEffect | None = None,
               execution_recheck: bool = False) -> Admission:
-        from ..relay.authority import is_relay_effect
+        from ..orchestrator_launcher.custody import enabled as control_enabled
+        from ..relay.authority import is_relay_control_effect, is_relay_effect
         from . import session
 
         signed = w.signed("envelope", envelope)
@@ -862,12 +870,18 @@ class AuthorityPolicy:
         w.require(cap not in w.ROOT_ONLY or verify(self.home).writer_epoch < ROOT_AUTHORIZATION_EPOCH,
                   "root_effect_owner_unavailable")
         mid = s.relay_id(env)
-        relay = is_relay_effect(effect)
+        control = is_relay_control_effect(effect)
+        relay = is_relay_effect(effect) or control
         w.require((mid is not None) == relay, "reserved_operation")
         if relay:
             w.require(effect.record["id"] == mid and not execution_recheck, "target_mismatch")
+            # A relay carrier does not prove active operator delivery, even
+            # when the envelope itself was signed by a trusted front door.
+            w.require((env["principal"], env["authority"]) == ("front_door", "agent_delegated"), "invalid_delivery")
         w.require(capability is None or capability == cap, "capability_mismatch")
-        if effect is not None:
+        if control:
+            effect.require_binding(capability=cap, target=target, payload=payload)
+        elif effect is not None:
             w.require((cap, effect.kind) in {("work.request", "inbox"), ("attention.reply", "attention")},
                       "capability_mismatch")
         w.require(type(payload) is bytes and w.sha(payload) == env["payload_digest"], "payload_mismatch")
@@ -880,6 +894,7 @@ class AuthorityPolicy:
             state, now = self._existing(store), self._now()
             row = _lookup(state, env["issuer_key_id"], env["operation_id"])
             w.require(not relay or store.epoch >= RELAY_EFFECT_EPOCH, "feature_disabled")
+            w.require(not control or control_enabled(store.epoch), "feature_disabled")
             if relay:
                 w.require(state.index.relay.get(mid) is row, "operation_conflict")
             binding = {"capability": cap, "target_digest": w.object_digest("target", env["target"]),
@@ -952,6 +967,17 @@ class AuthorityPolicy:
         reservation = {"kind": owner.kind, "id": owner.effect_id(row["receipt_id"])}
         if row["state"] == "accepted":
             w.require(row["effect"] == reservation, "operation_conflict")
+        if owner.kind == "control":
+            now = self._now()
+            if row["state"] == "pending":
+                w.require(now < w.timestamp(row["attempt_deadline"]), "claim_expired")
+            accepted_at = row["accepted_at"] or w.ts(now)
+            with owner.prepare_control(store, state, row, accepted_at=accepted_at, now=now) as publish:
+                if row["state"] == "pending":
+                    _terminalize(state, row, now, reservation)
+                    store.commit(state, accepted_at)
+                publish()
+            return replace(admission, effect=reservation)
         if row.get("effect_digest") and row["state"] == "pending" and not duplicate:
             store.commit(state, row["claimed_at"])
         with owner.prepare(admission) as finalize:

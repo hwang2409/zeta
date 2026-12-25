@@ -19,7 +19,6 @@ from ..core.session_tree_budget.ledger import BudgetError, BudgetLimits
 from ..models.catalog import PROVIDERS
 from ..project_schema import validate_project_id
 from .request import (
-    Action,
     Control,
     RegisteredSubdir,
     Spawn,
@@ -121,17 +120,17 @@ class NodeConfig:
 def require_launch_grant(
     request: Spawn | Control, *, admission: Admission, capability: str,
     signed_target: AuthorityTarget, local_target: AuthorityTarget,
-    allowed_actions: frozenset[Action],
 ) -> None:
     """Narrow an exact upstream permit, never turn an admission into receipt proof.
 
-    Caller must hold/prove the finalized outer receipt/effect and derive the action
-    set from active signed and local constraints. Not a verifier or dispatch seam.
+    Caller must prove the finalized outer receipt and effect. All closed launcher
+    actions use the same grant; action-specific checks belong to their owners.
     """
     if (admission.result != "permit" or admission.principal != "front_door"
+            or admission.authority != "agent_delegated"
             or capability != "work.request" or signed_target != local_target
             or local_target.session_id is None or local_target.attention_id is not None
-            or local_target.project_id != request.project_id or request.action not in allowed_actions):
+            or local_target.project_id != request.project_id):
         raise PolicyRefusal("policy_refused")
 
 
@@ -192,7 +191,7 @@ def parse_node_config(data: bytes, *, device_id: str) -> NodeConfig:
         wire.require(type(row["version"]) is int and row["version"] == 1)
         wire.require(wire.device(row["device_id"]) == device_id)
         active = wire.integer(row["max_active_launches"], 1)
-        wire.require(active <= 256)
+        wire.require(active <= 32)
         launchers = _section(row["launchers"], 32, _launcher)
         profiles = _section(row["profiles"], 64, _profile)
         wire.require(all(set(item.profiles) <= profiles.keys() for item in launchers.values()))

@@ -2018,17 +2018,17 @@ def test_idempotent_child_run_spawn_feature_requires_control_and_is_epoch_21_gat
     assert storage_upgrade_signal(upgrade_21)["unavailable_features"] == ["mesh_authority_v1", "mesh_status_v1", "resident_health_v1", "serve_controller_auth_v1"]
     upgrade_23 = storage_upgrade(23)
     assert upgrade_23 is not None
-    assert upgrade_23.target_epoch == 29
+    assert upgrade_23.target_epoch == 30
     assert set(upgrade_23.features) == {
         StorageFeature.ROOT_AUTHORIZATION, StorageFeature.RELAY_INBOX_EFFECT, StorageFeature.MESH_STATUS, StorageFeature.MESH_STATUS_RECEIVERS,
-        StorageFeature.SESSION_TREE_BUDGET_RESIDENT_V1,
+        StorageFeature.SESSION_TREE_BUDGET_RESIDENT_V1, StorageFeature.MESH_CONTROL_DISPATCH, StorageFeature.ORCHESTRATOR_LAUNCHER,
     }
     assert storage_upgrade_signal(upgrade_23)["unavailable_features"] == ["mesh_status_v1", "resident_health_v1", "serve_controller_auth_v1"]
     upgrade_25 = storage_upgrade(25)
     assert upgrade_25 is not None
     assert set(upgrade_25.features) == {
         StorageFeature.ROOT_AUTHORIZATION, StorageFeature.MESH_STATUS, StorageFeature.MESH_STATUS_RECEIVERS,
-        StorageFeature.SESSION_TREE_BUDGET_RESIDENT_V1,
+        StorageFeature.SESSION_TREE_BUDGET_RESIDENT_V1, StorageFeature.MESH_CONTROL_DISPATCH, StorageFeature.ORCHESTRATOR_LAUNCHER,
     }
     assert storage_upgrade_signal(upgrade_25)["unavailable_features"] == ["mesh_status_v1", "resident_health_v1", "serve_controller_auth_v1"]
     upgrade_27 = storage_upgrade(27)
@@ -2037,4 +2037,8 @@ def test_idempotent_child_run_spawn_feature_requires_control_and_is_epoch_21_gat
     upgrade_28 = storage_upgrade(28)
     assert upgrade_28 is not None
     assert storage_upgrade_signal(upgrade_28)["unavailable_features"] == ["resident_health_v1"]
-    assert storage_upgrade(29) is None
+    upgrade_29 = storage_upgrade(29)
+    assert upgrade_29 is not None
+    assert set(upgrade_29.features) == {StorageFeature.MESH_CONTROL_DISPATCH, StorageFeature.ORCHESTRATOR_LAUNCHER}
+    assert storage_upgrade_signal(upgrade_29)["unavailable_features"] == []
+    assert storage_upgrade(30) is None

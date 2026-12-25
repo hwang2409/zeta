@@ -73,6 +73,7 @@ class _OwnedLease:
     pid: int
     refs: int
     state: Literal["owned", "recovery", "releasing"]
+    adopted_surface: OwnerSurface | None = None
     mutation_lock: threading.RLock = field(default_factory=threading.RLock)
     active_runtimes: int = 0
     relay_owner: object | None = None
@@ -212,6 +213,9 @@ class SessionExecutionLease:
             if local is not None:
                 if local.state not in {"owned", "recovery"} or require_unowned:
                     raise SessionOwnedError(session_id)
+                if local.adopted_surface is not None and owner != OwnerHint(local.adopted_surface, local.pid):
+                    raise SessionOwnedError(session_id, owner_surface=local.adopted_surface,
+                                            owner_pid=local.pid, owner_epoch=local.epoch)
                 local.refs += 1
                 return cls(local, local.epoch)
             fd = open_session_file(
@@ -264,6 +268,85 @@ class SessionExecutionLease:
             )
             _REGISTRY[identity] = owned
             return cls(owned, epoch)
+
+    def handoff(self, directory_fd: int, owner: OwnerHint, commit, send) -> None:
+        """Reserve an unused lease, commit its proof, then transfer the description.
+
+        Once reserved, the handoff consumes this lease even if commit or send
+        fails. Closing our descriptor must not unlock a child's transferred copy.
+        """
+        directory = os.fstat(directory_fd)
+        with _REGISTRY_LOCK:
+            owned = self._owned
+            if (owned.identity != (directory.st_dev, directory.st_ino)
+                    or self._closed or owned.epoch != self.epoch or _REGISTRY.get(owned.identity) is not owned
+                    or owned.refs != 1 or owned.active_runtimes or owned.relay_owner is not None
+                    or owned.state != "owned" or owner.surface not in {"headless", "tui"}
+                    or owner.pid <= 0 or owner.pid == os.getpid()):
+                raise StaleSessionOwnerError("session execution capability cannot be transferred")
+            fd = owned.fd
+
+            def prove_current_file():
+                try:
+                    current = os.stat(RUNTIME_LEASE_NAME, dir_fd=directory_fd, follow_symlinks=False)
+                    held = os.fstat(fd)
+                except OSError:
+                    raise StaleSessionOwnerError("session execution capability cannot be proved") from None
+                if not os.path.samestat(held, current) or held.st_nlink != 1:
+                    raise StaleSessionOwnerError("session execution capability was replaced")
+
+            prove_current_file()
+            self._closed = True
+            owned.refs = 0
+            owned.state = "releasing"
+        try:
+            commit(self.epoch)
+            prove_current_file()
+            _publish_owner(fd, owner, self.epoch)
+            os.fsync(fd)
+            prove_current_file()
+            send(fd)
+        finally:
+            # A failed send can be ambiguous. Never unlock or reuse a
+            # description a child might already hold.
+            with _REGISTRY_LOCK:
+                owned.fd = -1
+                del _REGISTRY[owned.identity]
+                os.close(fd)
+
+    @classmethod
+    def adopt_handoff(cls, directory_fd: int, fd: int, epoch: str, owner: OwnerHint) -> SessionExecutionLease:
+        """Accept a received FD on success; the caller closes it on failure."""
+        if owner.pid != os.getpid() or owner.surface not in {"headless", "tui"}:
+            raise StaleSessionOwnerError("invalid session handoff owner")
+        os.set_inheritable(fd, False)
+        info = os.fstat(directory_fd)
+        identity = info.st_dev, info.st_ino
+        with _REGISTRY_LOCK:
+            if identity in _REGISTRY:
+                raise StaleSessionOwnerError("session execution capability already exists")
+            probe = open_session_file(directory_fd, RUNTIME_LEASE_NAME, os.O_RDWR)
+            try:
+                if not os.path.samestat(os.fstat(fd), os.fstat(probe)):
+                    raise StaleSessionOwnerError("session execution capability has wrong inode")
+                try:
+                    fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    pass
+                else:
+                    raise StaleSessionOwnerError("session execution capability was not held")
+                # This succeeds only on the exact description holding the lock.
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                if _read_owner_hint(fd) != (owner.surface, owner.pid, epoch):
+                    raise StaleSessionOwnerError("session execution capability has wrong owner")
+                if not os.path.samestat(os.fstat(probe), os.stat(RUNTIME_LEASE_NAME, dir_fd=directory_fd,
+                                                               follow_symlinks=False)):
+                    raise StaleSessionOwnerError("session execution capability was replaced")
+                owned = _OwnedLease(fd, identity, epoch, owner.pid, 1, "owned", adopted_surface=owner.surface)
+                _REGISTRY[identity] = owned
+                return cls(owned, epoch)
+            finally:
+                os.close(probe)
 
     @classmethod
     def retain_resident(cls, directory_fd: int) -> SessionExecutionLease | None:
@@ -331,6 +414,16 @@ class SessionExecutionLease:
                 or _REGISTRY.get(owned.identity) is not owned
             ):
                 raise StaleSessionOwnerError("session execution capability is stale")
+
+    def assert_adopted(self, directory_fd: int, surface: OwnerSurface) -> None:
+        """Prove this live capability was transferred for the pinned session."""
+        self.assert_owned()
+        directory = os.fstat(directory_fd)
+        with _REGISTRY_LOCK:
+            owned = self._owned
+            if (self._closed or owned.state != "owned" or owned.pid != os.getpid()
+                    or owned.adopted_surface != surface or owned.identity != (directory.st_dev, directory.st_ino)):
+                raise StaleSessionOwnerError("session execution capability was not adopted for this session")
 
     @contextmanager
     def serialize_mutation(self) -> Iterator[None]:

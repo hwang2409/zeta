@@ -7,7 +7,7 @@ import os
 import re
 import signal
 from collections.abc import Callable
-from contextlib import suppress
+from contextlib import AsyncExitStack, nullcontext, suppress
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -15,6 +15,7 @@ from typing import Any, Literal
 
 from ..accounts.home import AccountHomes
 from ..attention_forks import read_attention_fork
+from ..authority import AuthorityPolicy, AuthorityRefusal
 from ..config.settings import ResolvedConfig, SettingsError, load_settings
 from ..config.settings import resolve as resolve_settings
 from ..config.tool_policy import ToolPolicy
@@ -45,16 +46,23 @@ from ..core.session_tree_budget.ledger import (
     BudgetWindowSnapshot,
 )
 from ..core.store import TranscriptLoadError
+from ..orchestrator_launcher.bootstrap import ReservedHandoff
+from ..orchestrator_launcher.process_control import stop_endpoint, stop_path
+from ..orchestrator_launcher.reservation import SpawnReservation
+from ..orchestrator_launcher.state import TransitionRefused
 from ..project_errors import ProjectNotFoundError, ProjectRegistryError
 from ..project_registry import Project
 from ..project_schema import PROJECT_ID_PATTERN
 from ..providers.factory import build_backend as build_network_backend
 from ..relay.address import canonical_relay_assignment_senders, valid_address
 from ..relay.message import address_project
+from ..runtime.cleanup import DeferredCancellation
 from ..runtime.composition import BackendBuilder, RuntimeComposition, compose_runtime
 from ..runtime.loop import AgentLoop
+from ..runtime.offload import join_offload
 from ..runtime.prompt_resume import resume_prompt
 from ..storage_format import (
+    RELAY_EFFECT_EPOCH,
     StorageFeature,
     StorageFormatError,
     feature_enabled,
@@ -249,6 +257,7 @@ def _validate_resident_target(
     home: Path,
     session_id: str,
     project_id: str,
+    handoff: ReservedHandoff | None = None,
 ) -> _ValidatedResidentTarget:
     """Acquire leases and validate exact session/project/relay/policy structure off-loop."""
     if not home.is_dir() or not (home / "sessions").is_dir():
@@ -281,7 +290,12 @@ def _validate_resident_target(
             raise ResidentStartupError(detail, exit_code=EXIT_STORAGE_EPOCH)
 
         try:
-            opened = manager.open(session_id)
+            adoption = (nullcontext() if handoff is None else
+                        handoff.receive(home, session_id, project_id, "headless"))
+            with adoption as lease:
+                opened = manager.open(session_id)
+                if lease is not None:
+                    opened.store.execution_lease.assert_owned(lease.epoch)
         except SessionOwnedError as exc:
             raise ResidentStartupError(str(exc), exit_code=EXIT_SESSION_OWNED) from exc
         except SessionNotFoundError as exc:
@@ -388,9 +402,16 @@ def _validate_resident_target(
                 f"invalid relay assignment sender policy: {exc}",
                 exit_code=EXIT_POLICY_INVALID,
             ) from exc
-        if not senders:
+        if not senders and (manager.observed_storage_epoch < RELAY_EFFECT_EPOCH
+                            or AuthorityPolicy(home).inspect().receiving != "ready"):
             raise ResidentStartupError(
                 f"session {session_id} has no authorized relay assignment senders configured",
+                exit_code=EXIT_POLICY_INVALID,
+            )
+
+        if senders and handoff is not None:
+            raise ResidentStartupError(
+                "launcher resident has standing relay assignment senders",
                 exit_code=EXIT_POLICY_INVALID,
             )
 
@@ -583,6 +604,7 @@ class ResidentSession:
         on_health_change: Callable[[ResidentHealth], None] | None = None,
         heartbeat_interval: float = RESIDENT_HEALTH_HEARTBEAT_SECONDS,
     ) -> None:
+        self._launch_endpoints = AsyncExitStack()
         self._home = home
         self._session_id = session_id
         self._project_id = project_id
@@ -653,6 +675,7 @@ class ResidentSession:
         clock: UtcWindowClock | None = None,
         on_health_change: Callable[[ResidentHealth], None] | None = None,
         heartbeat_interval: float = RESIDENT_HEALTH_HEARTBEAT_SECONDS,
+        _launcher_handoff: ReservedHandoff | None = None,
     ) -> ResidentSession:
         started_at = _utc_iso()
         resolved_home = Path(home).expanduser().absolute()
@@ -668,12 +691,16 @@ class ResidentSession:
             )
 
         # Stage A: acquire leases and validate exact session/project/relay/policy off-loop.
-        target = await asyncio.to_thread(
+        target, cancelled = await join_offload(
             _validate_resident_target,
             resolved_home,
             session_id,
             project_id,
+            _launcher_handoff,
         )
+        if cancelled is not None:
+            await cls._release_validated_target(target)
+            raise cancelled
 
         # Stage B: open (never create or upgrade) exact version-3 resident budget before composition.
         budget = SessionTreeBudget(
@@ -730,7 +757,7 @@ class ResidentSession:
 
         # Stage C: lazy, credential-independent runtime composition off-loop.
         try:
-            composed = await asyncio.to_thread(
+            composed, cancelled = await join_offload(
                 _compose_resident_runtime,
                 target,
                 backend_builder=backend_builder or build_network_backend,
@@ -756,6 +783,8 @@ class ResidentSession:
         resident._loop._relay_state_callback = resident._on_relay_state_change
         resident._loop._resident_inbox_wake = resident._execution.wake
         try:
+            if cancelled is not None:
+                raise cancelled
             await resident._publish_health_now()
             with resident._health_publisher.defer():
                 await resident._loop.activate()
@@ -764,6 +793,18 @@ class ResidentSession:
                 resident._starting = False
                 resident._process_state = resident._compute_live_process_state()
                 await resident._publish_health_now()
+                if _launcher_handoff is not None:
+                    await resident._serve_launcher_stop(_launcher_handoff)
+                    await DeferredCancellation().finish(asyncio.to_thread(
+                        _launcher_handoff.mark_resident_ready, resolved_home, session_id, project_id,
+                        target.opened.store.execution_lease,
+                    ))
+                    reservation = SpawnReservation(resolved_home, _launcher_handoff.device, _launcher_handoff.operation_digest)
+                    await DeferredCancellation().finish(asyncio.to_thread(
+                        reservation.finish_resident_start, AuthorityPolicy(resolved_home, sessions=resident._manager),
+                        inbox=resident._execution._inbox(), generation=_launcher_handoff.generation,
+                        lease=target.opened.store.execution_lease,
+                    ))
         except BudgetError as exc:
             await resident.close(
                 "budget_unreadable",
@@ -788,6 +829,9 @@ class ResidentSession:
                 reason="project_inbox_error",
                 health=resident.health(),
             ) from exc
+        except asyncio.CancelledError:
+            await DeferredCancellation().finish(resident.close("interrupted", exit_code=EXIT_SIGINT))
+            raise
         except BaseException as exc:
             if isinstance(exc, (KeyboardInterrupt, SystemExit)):
                 await resident.close("interrupted", exit_code=EXIT_SIGINT)
@@ -809,9 +853,14 @@ class ResidentSession:
 
     @staticmethod
     async def _release_validated_target(target: _ValidatedResidentTarget) -> None:
-        with suppress(Exception):
-            await asyncio.to_thread(target.opened.store.close)
-        await asyncio.to_thread(_release_manager_leases, target.manager)
+        def close():
+            with suppress(Exception):
+                target.opened.store.close()
+            _release_manager_leases(target.manager)
+
+        _, cancelled = await join_offload(close)
+        if cancelled is not None:
+            raise cancelled
 
     @property
     def session_id(self) -> str:
@@ -1100,6 +1149,39 @@ class ResidentSession:
         self._budget_snapshot = snapshot
         return snapshot
 
+    async def _serve_launcher_stop(self, handoff: ReservedHandoff) -> None:
+        lease = self._composition.opened.store.execution_lease
+        reservation = SpawnReservation(self._home, handoff.device, handoff.operation_digest)
+        path = await asyncio.to_thread(stop_path, self._home, handoff.operation_digest, lease.epoch, create=True)
+
+        async def accept(receipt_id):
+            if (self._admission_closed or self._shutdown_event.is_set()
+                    or not self._execution.idle_event.is_set() or self._loop.has_running_work
+                    or self._notification_task is not None or self._loop._inbox_delivery_in_flight
+                    or self._loop.store.pending_approval_page_now(limit=1).items):
+                return False
+            self._admission_closed = True
+            cancellation = DeferredCancellation()
+            try:
+                await cancellation.finish(asyncio.to_thread(
+                    reservation.accept_resident_stop, receipt_id, epoch=lease.epoch,
+                    generation=handoff.generation, now=datetime.now(UTC),
+                ))
+            except (AuthorityRefusal, TransitionRefused, OSError, SessionError, StorageFormatError):
+                if cancellation.cancelled:
+                    raise asyncio.CancelledError
+                if not self._shutdown_latched:
+                    self._admission_closed = False
+                return False
+            self.request_shutdown("launcher_stop")
+            if cancellation.cancelled:
+                raise asyncio.CancelledError
+            return True
+
+        await self._launch_endpoints.enter_async_context(stop_endpoint(
+            path, lease=lease, generation=handoff.generation, accept=accept,
+        ))
+
     def _install_signal_handlers(
         self, event_loop: asyncio.AbstractEventLoop
     ) -> tuple[int, ...]:
@@ -1198,6 +1280,8 @@ class ResidentSession:
         self._process_state = "stopping"
         self._inbox_turn_state = "stopping"
         self._publish_health()
+
+        await self._launch_endpoints.aclose()
 
         # 2. Detach resident inbox scheduling and abort any running turn via existing seam.
         self._detach_inbox_scheduling()

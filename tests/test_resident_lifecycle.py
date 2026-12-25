@@ -63,7 +63,14 @@ from zeta.resident import (
     ResidentStartupError,
 )
 from zeta.runtime._async_close import CloseOutcome
-from zeta.storage_format import WRITER_EPOCH, open_writer
+from zeta.storage_format import (
+    FEATURE_EPOCHS,
+    WRITER_EPOCH,
+    StorageFeature,
+    open_writer,
+)
+
+_PRE_RESIDENT_EPOCH = FEATURE_EPOCHS[StorageFeature.SESSION_TREE_BUDGET_RESIDENT_V1] - 1
 
 _FAKE_RELAY_EPOCH = datetime(2026, 1, 1, tzinfo=UTC)
 
@@ -169,6 +176,68 @@ async def _create_resident_fixture_async(
     tmp_path: Path, **kwargs: Any
 ) -> tuple[Path, Path, str, str, str]:
     return await asyncio.to_thread(_create_resident_fixture, tmp_path, **kwargs)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stage", ("validation", "composition"))
+async def test_cancel_during_target_open_releases_execution_owner(tmp_path, monkeypatch, stage):
+    from zeta.resident import runtime
+
+    home, _, session_id, project_id, _ = await _create_resident_fixture_async(tmp_path)
+    function = "_validate_resident_target" if stage == "validation" else "_compose_resident_runtime"
+    original = getattr(runtime, function)
+    loop = asyncio.get_running_loop()
+    entered, finished = asyncio.Event(), asyncio.Event()
+    allow_return = threading.Event()
+    targets = []
+    compositions = []
+
+    def pause(*args, **kwargs):
+        result = original(*args, **kwargs)
+        targets.append(result if stage == "validation" else args[0])
+        if stage == "composition":
+            compositions.append(result)
+        try:
+            loop.call_soon_threadsafe(entered.set)
+            if not allow_return.wait(hang_guard()):
+                raise AssertionError("test did not release the startup worker")
+            return result
+        finally:
+            loop.call_soon_threadsafe(finished.set)
+
+    # test-contract: seam park a real startup worker while it holds session resources.
+    monkeypatch.setattr(runtime, function, pause)
+    opening = asyncio.create_task(ResidentSession.open(home, session_id, project_id))
+    try:
+        await await_or_fail(entered.wait(), what="hold the execution lease")
+        opening.cancel()
+        frame = loop.create_future()
+        loop.call_soon(frame.set_result, None)
+        await await_or_fail(frame, what="deliver cancellation to resident open")
+        assert not opening.done(), "resident open detached a worker that still owns the execution lease"
+        allow_return.set()
+        with pytest.raises(asyncio.CancelledError):
+            await await_or_fail(opening, what="release target and propagate cancellation")
+        for composed in compositions:
+            assert composed.composition.loop._closed, "cancelled composition stranded a live runtime"
+        fd = os.open(home / "sessions" / session_id, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            assert execution_owner_state(fd) is None
+        finally:
+            os.close(fd)
+    finally:
+        allow_return.set()
+        await await_or_fail(finished.wait(), what="join startup worker")
+        await await_or_fail(asyncio.gather(opening, return_exceptions=True), what="join resident open")
+        for composed in compositions:
+            if not composed.composition.loop._closed:
+                from zeta.runtime.cleanup import close_session
+
+                await close_session(composed.composition.loop)
+                await composed.account_homes.close()
+        for target in targets:
+            await asyncio.to_thread(target.opened.store.close)
+            await asyncio.to_thread(runtime._release_manager_leases, target.manager)
 
 
 def _write_account(home: Path, provider: str = "anthropic", label: str = "primary") -> AccountId:
@@ -291,6 +360,84 @@ def test_cli_does_not_read_stdin_or_write_stdout(
     assert not home.exists()
 
 
+@pytest.mark.platform
+@pytest.mark.asyncio
+async def test_manual_resident_with_empty_senders_and_authority_admits_signed_work_only(tmp_path, monkeypatch):
+    from dataclasses import asdict
+
+    from tests.test_authority_policy import NOW, make_trust
+    from tests.test_authority_session import PARAMS, PAYLOAD, bootstrap_signed
+    from zeta.authority import AdmissionFacts, AuthorityPolicy, AuthorityTarget, wire
+    from zeta.authority.session import SessionPreparation
+    from zeta.core.session_operation import InitialSessionSettings
+    from zeta.core.session_operation.transaction import PreparedInitialSession
+    from zeta.core.session_tree_budget.ledger import BudgetLimits
+    from zeta.relay.authority import receive
+    from zeta.resident import runtime
+    from zeta.resident._execution import _scan_new_trusted_assignments_sync
+
+    # A signed front door creates the session; the operator then starts it by hand
+    # with no standing senders. The no-authority refusal is case 67 below.
+    home, repo = tmp_path / "home", tmp_path / "repo"
+    repo.mkdir()
+    trust = await asyncio.to_thread(make_trust, home, epoch=WRITER_EPOCH)
+    registry = await asyncio.to_thread(ProjectRegistry, home / "projects")
+    pid = (await asyncio.to_thread(registry.create_project, "demo", "local", repo)).project_id
+    registry._storage_lease.close()
+    await asyncio.to_thread(bootstrap_signed, trust, device="node-a", project=pid)
+    # test-contract: seam hold authority time fixed for throwaway signed objects
+    monkeypatch.setattr(AuthorityPolicy, "_now", lambda _: NOW)
+    manager = await asyncio.to_thread(SessionManager, home, owner_surface="headless")
+    try:
+        trust.policy = AuthorityPolicy(home, sessions=manager, clock=trust.clock)
+        settings = InitialSessionSettings("claude", "claude-sonnet-4-6", str(repo), "ask",
+                                          BudgetLimits.from_mapping(PARAMS["session_tree_budget"]),
+                                          BudgetWindowPolicy((80,)))
+        creation = trust.envelope("session.create", PAYLOAD, operation="resident-target", one_shot=False,
+                                  target=asdict(AuthorityTarget("node-a", pid)),
+                                  certificate_id=trust.session_certificate)
+        facts = AdmissionFacts(session=SessionPreparation(lambda _: PreparedInitialSession(settings, project_id=pid)))
+        admitted = await asyncio.to_thread(trust.policy.admit, creation, PAYLOAD, AuthorityTarget("node-a", pid), facts)
+        sid = admitted.effect["id"]
+        address = f"node-a/{pid}/resident"
+        opened = await asyncio.to_thread(manager.open, sid)
+        try:
+            await asyncio.to_thread(manager.set_relay_address, opened.metadata, address)
+        finally:
+            await asyncio.to_thread(opened.store.close)
+    finally:
+        await asyncio.to_thread(runtime._release_manager_leases, manager)
+    target = await asyncio.to_thread(runtime._validate_resident_target, home, sid, pid)
+    try:
+        inbox = ProjectInbox(target.manager.project_registry, sessions_root=home / "sessions")
+        sender = f"ctrl/{pid}/front"
+        signed_id, unsigned_id = "1" * 32, "2" * 32
+
+        def row(mid):
+            return {"from": sender, "from_session_id": "c" * 32, "to": address, "to_session_id": sid,
+                    "kind": "change_request", "title": "relay work", "body": "throwaway message",
+                    "in_reply_to": None, "id": mid, "created_at": wire.ts(NOW),
+                    "expires_at": wire.ts(NOW + timedelta(days=1))}
+
+        signed_row = row(signed_id)
+        payload = wire.canonical({"version": 1, "relay_message_id": signed_id,
+                                  **{k: signed_row[k] for k in ("from", "from_session_id", "to", "to_session_id",
+                                                                "kind", "title", "body", "in_reply_to")}})
+        envelope = trust.envelope("work.request", payload, operation="relay:" + signed_id,
+                                  target=asdict(AuthorityTarget("node-a", pid, sid)), one_shot=False,
+                                  certificate_id=trust.session_certificate)
+        for item, carrier in ((signed_row, wire.canonical(envelope).decode()), (row(unsigned_id), None)):
+            await asyncio.to_thread(receive, inbox, item, carrier, address=address, device="node-a",
+                                    project=pid, session=sid, expired=False)
+        candidates = await asyncio.to_thread(_scan_new_trusted_assignments_sync, inbox, pid, sid)
+        assert [candidate.message_id for candidate in candidates] == [signed_id]
+        listed = {item["id"]: item["authority"] for item in (await asyncio.to_thread(inbox.list, pid))["new"]}
+        assert listed == {signed_id: "trusted_assignment", unsigned_id: "information"}
+    finally:
+        await asyncio.to_thread(target.opened.store.close)
+        await asyncio.to_thread(runtime._release_manager_leases, target.manager)
+
+
 @pytest.mark.asyncio
 async def test_validation_exit_codes_session_project_relay_policy_epoch(tmp_path: Path) -> None:
     # 65: malformed session id (prefix, child, traversal) & missing home
@@ -366,7 +513,7 @@ async def test_validation_exit_codes_session_project_relay_policy_epoch(tmp_path
         reg._storage_lease.close()
         mgr = SessionManager(home_cwd, owner_surface="headless")
         bad_opened = mgr.create(provider="claude", model="claude-sonnet-4-6", cwd=outside, project_id=pid_cwd)
-        mgr.set_relay_address(bad_opened.metadata, f"node-a/{pid_cwd}/resident")
+        mgr.set_relay_address(bad_opened.metadata, f"node-a/{pid_cwd}/outside")
         mgr.set_relay_assignment_senders(bad_opened.metadata, ("ctrl/p_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/lead",))
         bad_sid = bad_opened.metadata.session_id
         bad_opened.store.close()
@@ -407,14 +554,14 @@ async def test_validation_exit_codes_session_project_relay_policy_epoch(tmp_path
 
     # 69: home writer epoch below the resident development epoch (with explicit advance command)
     home6, _, sid6, pid6, _ = await _create_resident_fixture_async(
-        tmp_path / "case6", with_v3_budget=False, epoch=WRITER_EPOCH - 1
+        tmp_path / "case6", with_v3_budget=False, epoch=_PRE_RESIDENT_EPOCH
     )
     with pytest.raises(ResidentStartupError) as exc:
         await ResidentSession.open(home6, sid6, pid6)
     assert exc.value.exit_code == EXIT_STORAGE_EPOCH
-    assert f"zeta storage-format advance --expected-epoch {WRITER_EPOCH - 1} --target-epoch {WRITER_EPOCH}" in str(exc.value)
+    assert f"zeta storage-format advance --expected-epoch {_PRE_RESIDENT_EPOCH} --target-epoch {WRITER_EPOCH}" in str(exc.value)
     # Home manifest was not mutated.
-    assert json.loads((home6 / "storage-format.json").read_text(encoding="utf-8"))["writer_epoch"] == WRITER_EPOCH - 1
+    assert json.loads((home6 / "storage-format.json").read_text(encoding="utf-8"))["writer_epoch"] == _PRE_RESIDENT_EPOCH
 
 
 class _SlowGitClock:
@@ -1377,9 +1524,9 @@ def test_subprocess_epoch_gate_and_advance_instruction(tmp_path: Path) -> None:
     setup_code = (
         "import json, sys; from pathlib import Path; "
         "from tests.test_resident_lifecycle import _create_resident_fixture; "
-        "from zeta.storage_format import WRITER_EPOCH; "
+        "from tests.test_resident_lifecycle import _PRE_RESIDENT_EPOCH; "
         "home, _, sid, pid, _ = _create_resident_fixture("
-        "Path(sys.argv[1]), with_v3_budget=False, epoch=WRITER_EPOCH - 1); "
+        "Path(sys.argv[1]), with_v3_budget=False, epoch=_PRE_RESIDENT_EPOCH); "
         "print(json.dumps([str(home), sid, pid]))"
     )
     setup_env = {**os.environ, "ZETA_HOME": str(tmp_path / "home"), "ZETA_TEST_LIVE_HOME": "1"}
@@ -1412,7 +1559,7 @@ def test_subprocess_epoch_gate_and_advance_instruction(tmp_path: Path) -> None:
     assert res.returncode == EXIT_STORAGE_EPOCH
     assert res.stdout == ""
     assert (
-        f"zeta storage-format advance --expected-epoch {WRITER_EPOCH - 1} "
+        f"zeta storage-format advance --expected-epoch {_PRE_RESIDENT_EPOCH} "
         f"--target-epoch {WRITER_EPOCH}"
     ) in res.stderr
 
@@ -1423,7 +1570,7 @@ def test_subprocess_epoch_gate_and_advance_instruction(tmp_path: Path) -> None:
             "storage-format",
             "advance",
             "--expected-epoch",
-            str(WRITER_EPOCH - 1),
+            str(_PRE_RESIDENT_EPOCH),
             "--target-epoch",
             str(WRITER_EPOCH),
         ],

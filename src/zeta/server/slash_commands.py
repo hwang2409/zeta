@@ -573,6 +573,17 @@ class ServerSlashSession:
             raise ProtocolError(ErrorDescriptor.NO_ACTIVE_SESSION, "no active session")
         return await self._runtime.loop.slash_resident_budget(args)
 
+    async def slash_mesh_control(self) -> str:
+        from ..orchestrator_launcher.projection import render_control
+
+        runtime = self._runtime
+        if runtime.opened is None:
+            return "mesh control: no active session"
+        metadata = runtime.opened.metadata
+        return await asyncio.to_thread(render_control, runtime.home,
+                                       metadata.parent_session_id or metadata.session_id,
+                                       parent_view=metadata.parent_session_id is not None)
+
     async def slash_resident_health(self, args: str) -> str:
         return await asyncio.to_thread(run_resident_health_slash, self._runtime.home, args)
 

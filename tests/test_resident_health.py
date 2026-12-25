@@ -57,7 +57,13 @@ from zeta.resident import (
 from zeta.resident import health as resident_health
 from zeta.runtime.loop import AgentLoop
 from zeta.skills import SkillCatalog
-from zeta.storage_format import WRITER_EPOCH, advance, open_writer
+from zeta.storage_format import (
+    FEATURE_EPOCHS,
+    WRITER_EPOCH,
+    StorageFeature,
+    advance,
+    open_writer,
+)
 from zeta.tui.app import TUIApp
 from zeta.tui.layout import viewed_session_status
 from zeta.tui.render import format_status
@@ -470,32 +476,35 @@ async def test_resident_health_lifecycle_lease_stale_and_terminal_states(tmp_pat
 
         # Heartbeat refreshes process.updated_at off-loop while alive.
         await await_or_fail(heartbeat_seen.wait(), what="resident health heartbeat refresh")
-        await resident.flush_health()
-        refreshed = await asyncio.to_thread(read_resident_health, home, sid)
-        assert refreshed.process["state"] == "ready"
-        assert refreshed.process["updated_at"] > initial_updated_at[0]
+        with pytest.MonkeyPatch.context() as frozen:
+            # The live heartbeat must not replace the snapshots read or forged below.
+            frozen.setattr(resident_health, "write_resident_health", lambda _home, _health: None)
+            await resident.flush_health()
+            refreshed = await asyncio.to_thread(read_resident_health, home, sid)
+            assert refreshed.process["state"] == "ready"
+            assert refreshed.process["updated_at"] > initial_updated_at[0]
 
-        # Freshness boundary: >60s past updated_at becomes stale even while lease is held.
-        updated_dt = datetime.fromisoformat(refreshed.process["updated_at"])
-        still_fresh = await asyncio.to_thread(
-            read_resident_health, home, sid, now=updated_dt + timedelta(seconds=30)
-        )
-        assert still_fresh.process["state"] == "ready"
-        past_window = await asyncio.to_thread(
-            read_resident_health, home, sid, now=updated_dt + timedelta(seconds=61)
-        )
-        assert past_window.process["state"] == "stale"
-        assert past_window.process["exit_code"] is None
+            # Freshness boundary: >60s past updated_at becomes stale even while lease is held.
+            updated_dt = datetime.fromisoformat(refreshed.process["updated_at"])
+            still_fresh = await asyncio.to_thread(
+                read_resident_health, home, sid, now=updated_dt + timedelta(seconds=30)
+            )
+            assert still_fresh.process["state"] == "ready"
+            past_window = await asyncio.to_thread(
+                read_resident_health, home, sid, now=updated_dt + timedelta(seconds=61)
+            )
+            assert past_window.process["state"] == "stale"
+            assert past_window.process["exit_code"] is None
 
-        # Wrong PID identity while headless lease is held becomes stale.
-        wrong_pid_snap = validate_resident_health({
-            **refreshed.to_dict(),
-            "process": {**refreshed.process, "pid": os.getpid() + 9999},
-        })
-        await asyncio.to_thread(write_resident_health, home, wrong_pid_snap)
-        wrong_pid_read = await asyncio.to_thread(read_resident_health, home, sid)
-        assert wrong_pid_read.process["state"] == "stale"
-        assert wrong_pid_read.process["exit_code"] is None
+            # Wrong PID identity while headless lease is held becomes stale.
+            wrong_pid_snap = validate_resident_health({
+                **refreshed.to_dict(),
+                "process": {**refreshed.process, "pid": os.getpid() + 9999},
+            })
+            await asyncio.to_thread(write_resident_health, home, wrong_pid_snap)
+            wrong_pid_read = await asyncio.to_thread(read_resident_health, home, sid)
+            assert wrong_pid_read.process["state"] == "stale"
+            assert wrong_pid_read.process["exit_code"] is None
     finally:
         await resident.close("sigterm", exit_code=EXIT_OK)
 
@@ -849,7 +858,9 @@ async def test_serve_resident_health_negotiation_access_errors_and_slash_render(
 
     # 2. Pre-resident mesh home must NOT negotiate resident_health_v1 and must reject resident_health with -32601.
     root21 = tmp_path / "epoch21"
-    await asyncio.to_thread(_prepare_serve_home, root21, WRITER_EPOCH - 1)
+    await asyncio.to_thread(
+        _prepare_serve_home, root21, FEATURE_EPOCHS[StorageFeature.SESSION_TREE_BUDGET_RESIDENT_V1] - 1
+    )
     contract21 = await ServeContract.start(root21, "unix")
     try:
         c21 = await contract21.connect("controller")

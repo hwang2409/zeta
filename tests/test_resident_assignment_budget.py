@@ -63,9 +63,17 @@ from zeta.relay.bridge import RelayBridge
 from zeta.relay.client import RelayError, RelayTransportError, Sent
 from zeta.runtime.loop import AgentLoop
 from zeta.skills import SkillCatalog
-from zeta.storage_format import WRITER_EPOCH, StorageFormatError, advance, open_writer
+from zeta.storage_format import (
+    FEATURE_EPOCHS,
+    WRITER_EPOCH,
+    StorageFeature,
+    StorageFormatError,
+    advance,
+    open_writer,
+)
 from zeta.telemetry import Telemetry
 
+_RESIDENT_EPOCH = FEATURE_EPOCHS[StorageFeature.SESSION_TREE_BUDGET_RESIDENT_V1]
 pytestmark = [pytest.mark.asyncio, pytest.mark.platform]
 
 _DAY_1 = "2026-12-17"
@@ -262,7 +270,7 @@ async def test_worst_case_768_byte_record_and_full_512_record_200_id_ledger_boun
 
 
 async def test_v2_readable_unchanged_and_explicit_v2_to_v3_upgrade_and_old_writer_refusal(tmp_path):
-    home, sidecar = _setup_home(tmp_path, epoch=WRITER_EPOCH - 1)
+    home, sidecar = _setup_home(tmp_path, epoch=_RESIDENT_EPOCH - 1)
     clock = Clock(_T1)
     owner = SessionTreeBudget(home, _ROOT_ID, _OWNER_INC, clock=clock)
     # The preceding mesh epoch supports v2 but rejects resident v3 creation.
@@ -274,7 +282,7 @@ async def test_v2_readable_unchanged_and_explicit_v2_to_v3_upgrade_and_old_write
     assert sidecar.read_bytes() == v2_bytes
 
     # Snapshot / provider turn at the resident epoch keeps v2 unchanged without implicit upgrade.
-    advance(home, expected_epoch=WRITER_EPOCH - 1, target_epoch=WRITER_EPOCH)
+    advance(home, expected_epoch=_RESIDENT_EPOCH - 1, target_epoch=_RESIDENT_EPOCH)
     snap = await owner.snapshot()
     assert isinstance(snap, BudgetWindowSnapshot) and snap.assignments is None
     assert sidecar.read_bytes() == v2_bytes
@@ -299,8 +307,8 @@ async def test_v2_readable_unchanged_and_explicit_v2_to_v3_upgrade_and_old_write
     before_bytes = sidecar.read_bytes()
     manifest = home / "storage-format.json"
     manifest_bytes = manifest.read_bytes()
-    for capability in (22, WRITER_EPOCH - 1):
-        with pytest.raises(StorageFormatError, match=f"stored format {WRITER_EPOCH} is newer than writer capability {capability}"):
+    for capability in (22, _RESIDENT_EPOCH - 1):
+        with pytest.raises(StorageFormatError, match=f"stored format {_RESIDENT_EPOCH} is newer than writer capability {capability}"):
             await asyncio.to_thread(open_writer, home, capability=capability)
     assert manifest.read_bytes() == manifest_bytes
     assert sidecar.read_bytes() == before_bytes

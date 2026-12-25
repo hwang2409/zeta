@@ -645,6 +645,8 @@ class SlashSession(Protocol):
 
     def mesh_status_input(self) -> Callable[[], AuthorityProjection] | None: ...
 
+    async def slash_mesh_control(self) -> str: ...
+
     def slash_status_input(self, args: str) -> tuple[bool, SlashStatusSnapshot]: ...
 
     def open_status_card(self, status: SlashStatus) -> None: ...
@@ -936,8 +938,10 @@ def _read_mesh_status(read: Callable[[], AuthorityProjection]) -> AuthorityProje
 
 
 async def _run_mesh_status(session: SlashSession, args: str) -> str:
+    if args.strip() == "control":
+        return await session.slash_mesh_control()
     if args.strip() != "status":
-        return "usage: /mesh status"
+        return "usage: /mesh [status|control]"
     read = session.mesh_status_input()
     projection = await session.slash_lock.offload(lambda: _read_mesh_status(read)) if read is not None else None
     return "\n".join(_mesh_lines(projection)) if projection is not None else "mesh: unavailable"

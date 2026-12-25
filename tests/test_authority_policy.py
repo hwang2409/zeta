@@ -135,6 +135,26 @@ def make_trust(home, *, epoch=22, sessions=None):
 
 
 @pytest.mark.platform
+def test_authority_transaction_refuses_replaced_session_manager_home(tmp_path):
+    from zeta.core.session import SessionManager
+    from zeta.runtime.project_registry_state import ProjectRegistryState
+
+    home = tmp_path / "active"
+    moved = tmp_path / "retired"
+    advance(home, expected_epoch=0, target_epoch=30)
+    sessions = SessionManager(home, project_registry_state=ProjectRegistryState(None))
+    try:
+        home.rename(moved)
+        advance(home, expected_epoch=0, target_epoch=30)
+        policy = AuthorityPolicy(home, sessions=sessions)
+        # test-contract: seam enter the exact transaction shared by signed mutations.
+        with pytest.raises(AuthorityRefusal, match="^state_unavailable$"), policy._transaction():
+            pytest.fail("authority entered a replacement home with the old session manager")
+    finally:
+        sessions._storage_lease.close()
+
+
+@pytest.mark.platform
 @pytest.mark.parametrize("epoch", [20, 21, 22])
 def test_inspect_does_not_advance_a_home(tmp_path, epoch, monkeypatch, capsys):
     from zeta.cli.main import main

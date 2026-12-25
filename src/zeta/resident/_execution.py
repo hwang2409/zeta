@@ -31,7 +31,7 @@ from ..project_inbox import (
     InboxError,
     ProjectInbox,
 )
-from ..project_inbox_provenance import decorate, is_trusted
+from ..project_inbox_provenance import is_launcher_publication, is_trusted
 from ..project_inbox_replies.resident import (
     claim_resident_replies,
     complete_resident_replies,
@@ -95,6 +95,7 @@ class _TrustedCandidate:
     sender_session: str
     created_at: str
     created_ns: int
+    launcher_work: bool = False
 
     def refusal_envelope(self, reason: ResidentReplyReason) -> RelayEnvelope:
         return RelayEnvelope(
@@ -125,6 +126,10 @@ class _InboxRecordState:
             with suppress(Exception):
                 return timestamp_ns(created)
         return 0
+
+    @property
+    def launcher_work(self) -> bool:
+        return is_launcher_publication(self.record)
 
     def envelope(self, assignment_id: str, reason: ResidentReplyReason) -> RelayEnvelope:
         return RelayEnvelope(
@@ -240,12 +245,11 @@ def _verify_relay_trust_locked(
     ids: Sequence[str],
     relay_senders_enabled: bool,
 ) -> tuple[str, ...]:
-    """Revalidate exact zeta-559 relay sender trust under a held session metadata lock."""
+    """Recheck the target and delegated provenance at the resident start barrier."""
     if not relay_senders_enabled:
         return tuple(ids)
     if metadata.project_id != project_id or metadata.parent_session_id is not None:
         return tuple(ids)
-    allowed_senders = metadata.relay_assignment_senders
     revoked: list[str] = []
     for aid in ids:
         record = states_by_id[aid].record
@@ -253,11 +257,11 @@ def _verify_relay_trust_locked(
         sender_address = sender.get("project") if isinstance(sender, dict) else None
         trusted = (
             states_by_id[aid].trusted
-            and record.get("origin") == RELAY_ORIGIN
+            and _resident_provenance(record)
             and record.get("to_project") == project_id
             and record.get("to_session") == session_id
             and type(sender_address) is str
-            and sender_address in allowed_senders
+            and record.get("mesh_authority") == "agent_delegated"
         )
         if not trusted:
             revoked.append(aid)
@@ -323,6 +327,12 @@ def _classify_turn_result(
     return _TurnClassification("failed", error_code or "runtime_error", "outcome_unknown")
 
 
+def _resident_provenance(record):
+    return record.get("origin") == RELAY_ORIGIN or (
+        is_launcher_publication(record) and record.get("mesh_authority") == "agent_delegated"
+    )
+
+
 def _scan_new_trusted_assignments_sync(
     inbox: ProjectInbox,
     project_id: str,
@@ -332,21 +342,18 @@ def _scan_new_trusted_assignments_sync(
     target = inbox._resolve_project(project_id)
     inbox._ensure_directories(target.project_id)
     invalid: list[dict[str, str]] = []
-    with inbox._directories(target.project_id, create=True) as dirs:
+    receipts = inbox._receipts()
+    with inbox._action_rows(target.project_id) as (dirs, proof):
         inbox._recover_stale(
-            *dirs[:3], bodies_fd=dirs[3], inbox_fd=dirs[5], invalid=invalid
+            *dirs[:3], bodies_fd=dirs[3], inbox_fd=dirs[5], invalid=invalid, proof=proof, dirs=dirs
         )
         records = inbox._read_directory(
             dirs[0], dirs[3], status="new", invalid=invalid, resolve_body=True
         )
-    # Read authority receipts after releasing the inbox lock.
-    receipts = inbox._receipts()
+        records = [inbox._project_record(dirs, proof, record, receipts) for record in records]
     candidates: list[_TrustedCandidate] = []
-    for record in records:
-        if record.get("origin") != RELAY_ORIGIN or record.get("to_session") != session_id:
-            continue
-        decorated = decorate(record, receipts, registry=inbox.registry)
-        if decorated.get("origin") != RELAY_ORIGIN or not is_trusted(decorated):
+    for decorated in records:
+        if not _resident_provenance(decorated) or decorated.get("to_session") != session_id or not is_trusted(decorated):
             continue
         sender = decorated["from"]
         created_at = str(decorated["created_at"])
@@ -357,6 +364,7 @@ def _scan_new_trusted_assignments_sync(
                 sender_session=str(sender["session"]),
                 created_at=created_at,
                 created_ns=timestamp_ns(created_at),
+                launcher_work=is_launcher_publication(decorated),
             )
         )
     candidates.sort(key=lambda item: (item.created_ns, item.message_id))
@@ -370,25 +378,39 @@ def _inspect_inbox_record_sync(
     *,
     recover_stale: bool = False,
 ) -> _InboxRecordState | None:
+    return _inspect_inbox_records_sync(inbox, project_id, (assignment_id,), recover_stale=recover_stale)[
+        assignment_id
+    ]
+
+
+def _inspect_inbox_records_sync(
+    inbox: ProjectInbox,
+    project_id: str,
+    assignment_ids: Sequence[str],
+    *,
+    recover_stale: bool = False,
+) -> dict[str, _InboxRecordState | None]:
+    """Inspect many records under one inbox lock and one launcher authority snapshot."""
     if recover_stale:
         target = inbox._resolve_project(project_id)
         inbox._ensure_directories(target.project_id)
         invalid: list[dict[str, str]] = []
-        with inbox._directories(target.project_id, create=True) as dirs:
+        with inbox._action_rows(target.project_id) as (dirs, proof):
             inbox._recover_stale(
-                *dirs[:3], bodies_fd=dirs[3], inbox_fd=dirs[5], invalid=invalid
+                *dirs[:3], bodies_fd=dirs[3], inbox_fd=dirs[5], invalid=invalid, proof=proof, dirs=dirs
             )
-    found = inbox.message(project_id, assignment_id)
-    if found is None:
-        return None
-    status, record = found
-    decorated = inbox.decorate(record)
-    trusted = decorated.get("origin") == RELAY_ORIGIN and is_trusted(decorated)
-    return _InboxRecordState(
-        status=status,  # type: ignore[arg-type]
-        record=decorated,
-        trusted=trusted,
-    )
+    states: dict[str, _InboxRecordState | None] = {}
+    for assignment_id, found in inbox.messages(project_id, assignment_ids, project_authority=True).items():
+        if found is None:
+            states[assignment_id] = None
+            continue
+        status, decorated = found
+        states[assignment_id] = _InboxRecordState(
+            status=status,  # type: ignore[arg-type]
+            record=decorated,
+            trusted=_resident_provenance(decorated) and is_trusted(decorated),
+        )
+    return states
 
 
 class ResidentExecutionOwner:
@@ -469,6 +491,10 @@ class ResidentExecutionOwner:
             for rec, state in ordered[offset : offset + _TERMINAL_BATCH_SIZE]:
                 aid = rec.assignment_id
                 if rec.state == "started":
+                    if state is not None and state.launcher_work:
+                        if await self._complete_launcher_work(rec.assignment_id, "outcome_unknown"):
+                            finished.append(rec.assignment_id)
+                        continue
                     envelope = self._started_terminal_envelope(aid, state, None, "outcome_unknown")
                     if envelope is None:
                         finished.append(aid)
@@ -488,13 +514,14 @@ class ResidentExecutionOwner:
     ) -> list[tuple[ResidentReconciliation, _InboxRecordState | None]]:
         inbox = self._inbox()
         inspected: list[tuple[int, str, ResidentReconciliation, _InboxRecordState | None]] = []
+        states = await asyncio.to_thread(
+            _inspect_inbox_records_sync,
+            inbox,
+            self._session.project_id,
+            [rec.assignment_id for rec in records],
+        )
         for rec in records:
-            state = await asyncio.to_thread(
-                _inspect_inbox_record_sync,
-                inbox,
-                self._session.project_id,
-                rec.assignment_id,
-            )
+            state = states[rec.assignment_id]
             order_ns = self._reconciliation_order_ns(rec, state)
             inspected.append((order_ns, rec.assignment_id, rec, state))
         inspected.sort(key=lambda item: (item[0], item[1]))
@@ -774,12 +801,45 @@ class ResidentExecutionOwner:
         ids = [item.message_id for item in filtered]
         refusal_envelopes = {
             item.message_id: item.refusal_envelope("assignment_limit")
-            for item in filtered
+            for item in filtered if not item.launcher_work
         }
         batch = await self._session.budget.admit_assignments(
             ids, refusal_envelopes=refusal_envelopes
         )
-        return any(item.status in {"admitted", "limit_refused"} for item in batch.items)
+        progressed = False
+        for item in batch.items:
+            if item.status == "limit_refused" and item.assignment_id not in refusal_envelopes:
+                progressed |= await self._complete_launcher_work(item.assignment_id, "assignment_limit")
+            else:
+                progressed |= item.status in {"admitted", "limit_refused"}
+        return progressed
+
+    async def _complete_launcher_work(self, aid: str, outcome: str) -> bool:
+        if self._stopping():
+            return False
+        inbox = self._inbox()
+        session = self._session
+        outcomes = {aid: outcome}
+
+        def complete():
+            claim_resident_replies(inbox, session.project_id, session.session_id, outcomes)
+            complete_resident_replies(inbox, session.project_id, session.session_id, outcomes)
+
+        try:
+            await run_must_complete_thread_call(complete)
+        except InboxBusyError:
+            self._mark_inbox_degraded()
+            return False
+        return True
+
+    async def _refuse_reserved(self, aid, state, reason):
+        if state.launcher_work:
+            if await self._complete_launcher_work(aid, reason):
+                await self._mark_started((aid,))
+                await self._finish_and_ack((aid,))
+            return
+        await self._publish_and_reconcile_terminal({aid: state.envelope(aid, reason)}, reason)
+
 
     async def _process_reserved(
         self,
@@ -835,17 +895,13 @@ class ResidentExecutionOwner:
         # Pre-barrier token exhaustion check (never crosses `started`, zero provider calls).
         snapshot = await self._session.verify_budget_integrity()
         if snapshot.used.tokens >= snapshot.limits.tokens:
-            await self._publish_and_reconcile_terminal(
-                {aid: state.envelope(aid, "token_limit")}, "token_limit"
-            )
+            await self._refuse_reserved(aid, state, "token_limit")
             return "progressed", None
 
         # Pre-barrier lazy off-loop provider/credential resolution (never crosses `started`).
         resolution = await self._session.backend_owner.prepare_for_turn()
         if not resolution.ready:
-            await self._publish_and_reconcile_terminal(
-                {aid: state.envelope(aid, "provider_unavailable")}, "provider_unavailable"
-            )
+            await self._refuse_reserved(aid, state, "provider_unavailable")
             return "progressed", None
 
         return "run", state
@@ -968,10 +1024,9 @@ class ResidentExecutionOwner:
         blocked: set[str] = set()
         revoked: set[str] = set()
 
+        inspected = await asyncio.to_thread(_inspect_inbox_records_sync, inbox, self._session.project_id, pending_ids)
         for mid in pending_ids:
-            state = await asyncio.to_thread(
-                _inspect_inbox_record_sync, inbox, self._session.project_id, mid
-            )
+            state = inspected[mid]
             if mid not in reserved_ids:
                 done_by_us = (
                     mid in completed_ids
@@ -1209,10 +1264,14 @@ class ResidentExecutionOwner:
                 return
             work: dict[str, ReplyIntent | RelayEnvelope] = {}
             finished: list[str] = []
-            for aid in turn_ids[offset : offset + _TERMINAL_BATCH_SIZE]:
-                state = await asyncio.to_thread(
-                    _inspect_inbox_record_sync, inbox, self._session.project_id, aid
-                )
+            batch = turn_ids[offset : offset + _TERMINAL_BATCH_SIZE]
+            states = await asyncio.to_thread(_inspect_inbox_records_sync, inbox, self._session.project_id, batch)
+            for aid in batch:
+                state = states[aid]
+                if state is not None and state.launcher_work:
+                    if await self._complete_launcher_work(aid, fallback_reason):
+                        finished.append(aid)
+                    continue
                 envelope = self._started_terminal_envelope(aid, state, states_by_id.get(aid), fallback_reason)
                 if envelope is None:
                     finished.append(aid)

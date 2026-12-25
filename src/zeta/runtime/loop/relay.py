@@ -126,11 +126,16 @@ class RelayMixin:
             await self.mesh_status_owner.start()
         if not self._durable_relay or self._relay_session is None:
             return
-        _, metadata = self._relay_session
-        if self.tool_registry.project_registry is None:
+        manager, metadata = self._relay_session
+        if self.tool_registry.project_registry is None or metadata.project_id is None or self.agent_depth:
             return
-        if metadata.relay_address is not None and self._claim_relay():
-            await self.relay_bridge.restore(metadata.relay_address)
+        controls = feature_enabled(manager.observed_storage_epoch, StorageFeature.MESH_CONTROL_DISPATCH)
+        if (controls or metadata.relay_address is not None) and self._claim_relay():
+            bridge = self.relay_bridge
+            if controls:
+                bridge.start_control_recovery()
+            if metadata.relay_address is not None:
+                await bridge.restore(metadata.relay_address)
 
     def _claim_relay(self) -> bool:
         if not self._relay_claimed:
@@ -164,6 +169,9 @@ class RelayMixin:
                 if self._relay_transport is not None
                 else {}
             )
+            from ...orchestrator_launcher.custody import enabled as control_enabled
+            from ...orchestrator_launcher.recovery import recover
+
             self._relay_bridge = RelayBridge(
                 home, ProjectInbox(projects, sessions_root=home / "sessions"),
                 project_id=project_id, session_id=self.store.session_id,
@@ -171,6 +179,7 @@ class RelayMixin:
                 save_address=self._save_relay_address if self._durable_relay else None,
                 start_task=self._create_task,
                 on_state_change=self._relay_state_callback,
+                recover_control=(lambda: recover(home, self)) if control_enabled(projects.observed_storage_epoch) else None,
                 **extra,  # type: ignore[arg-type]
             )
         return self._relay_bridge

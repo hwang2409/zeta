@@ -50,6 +50,9 @@ def add_resident_parser(commands: argparse._SubParsersAction) -> None:
         metavar="PROJECT_ID",
         help="exact registered project ID owning the session",
     )
+    handoff = run_parser.add_mutually_exclusive_group()
+    handoff.add_argument("--launcher-handoff", help=argparse.SUPPRESS)
+    handoff.add_argument("--launcher-pane-handoff", help=argparse.SUPPRESS)
     run_parser.set_defaults(resident_handler=run_resident_cli)
 
     health_parser = subcommands.add_parser(
@@ -85,8 +88,10 @@ def run_resident_cli(args: argparse.Namespace) -> int:
         return _EXIT_USAGE
 
     import asyncio
+    from contextlib import ExitStack
 
     from ..core.session import env_home
+    from ..orchestrator_launcher.bootstrap import inherited_handoff, pane_handoff
     from ..resident import (
         EXIT_SIGINT,
         EXIT_STORAGE_EPOCH,
@@ -97,11 +102,17 @@ def run_resident_cli(args: argparse.Namespace) -> int:
     from ..storage_format import StorageFormatError
 
     async def _run_resident_async() -> int:
-        session = await ResidentSession.open(
-            env_home(),
-            session_id=args.session,
-            project_id=args.project,
-        )
+        with ExitStack() as stack:
+            handoff = (None if args.launcher_handoff is None else
+                       stack.enter_context(inherited_handoff(args.launcher_handoff)))
+            if args.launcher_pane_handoff is not None:
+                handoff = stack.enter_context(pane_handoff(args.launcher_pane_handoff))
+            session = await ResidentSession.open(
+                env_home(),
+                session_id=args.session,
+                project_id=args.project,
+                _launcher_handoff=handoff,
+            )
         outcome = await session.run()
         if outcome.reason is not None:
             print(f"zeta resident run: {outcome.reason}", file=sys.stderr)
