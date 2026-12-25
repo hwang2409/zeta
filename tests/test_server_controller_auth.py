@@ -213,7 +213,7 @@ async def test_negotiated_root_events_are_live_and_reconcile_from_status(mesh, t
                         provider="codex", backend_factory=_backend_factory)
     owner = TestDeployOperation(domain)
     server.authority_policy = AuthorityPolicy(trust.home, clock=trust.clock, _root_owners=root_effects.RootEffectRegistry({
-        CAP: root_effects.Registration(INTENT["effect_kind"], lambda: owner),
+        CAP: root_effects.Registration(INTENT["effect_kind"], lambda _home: owner, root_effects.four_field_target),
     }))
     coordinator = server.authority_policy._root_effects
     prefix = "root_authorization_"
