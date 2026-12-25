@@ -96,6 +96,7 @@ _MODULES = {
     "zeta.authority.join": FILE_LOCKS,
     "zeta.mesh_status.device_key": FILE_LOCKS,
     "zeta.mesh_status.store": FILE_LOCKS,
+    "zeta.mesh_status.supervisor": PROCESSES,
     "zeta.relay.authority": FILE_LOCKS,
     "zeta.relay.allocation": FILE_LOCKS,
     "zeta.project_inbox": FILE_LOCKS,

@@ -166,6 +166,9 @@ def _warn_policy_not_sent(result: DistributeResult) -> None:
 
 
 def _join(args, policy: AuthorityPolicy, home: Path) -> int:
+    # The node steps import the resident runtime; keep it out of every other mesh command.
+    from ..mesh_status.node import NodeRefused, NodeSetupRequired, run_node
+
     with join_lock(home) as lock:
         join_result = None if args.renew else already_joined(policy, held_lock=lock)
         if join_result is None:
@@ -178,13 +181,20 @@ def _join(args, policy: AuthorityPolicy, home: Path) -> int:
                 emit_warning=_emit_warning,
                 held_lock=lock,
             ))
-    status = "already joined" if join_result.already_joined else "joined"
-    print(
-        f"{status} {join_result.device_id} ({join_result.project_id}); "
-        f"certificate valid until {join_result.not_after}",
-        flush=True,
-    )
-    return 0
+        status = "already joined" if join_result.already_joined else "joined"
+        print(
+            f"{status} {join_result.device_id} ({join_result.project_id}); "
+            f"certificate valid until {join_result.not_after}",
+            flush=True,
+        )
+        try:
+            return asyncio.run(run_node(home, join_result, emit=_emit_line))
+        except NodeSetupRequired as exc:
+            print(f"zeta mesh: setup_required {exc.reason}: {exc.action}", file=sys.stderr, flush=True)
+            return 2
+        except NodeRefused as exc:
+            print(f"zeta mesh: {exc.code}: {exc.detail}", file=sys.stderr, flush=True)
+            return 2
 
 
 def _emit_line(text: str) -> None:
