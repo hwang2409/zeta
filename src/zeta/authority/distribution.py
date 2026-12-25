@@ -170,7 +170,7 @@ async def run_distribute(
                                 pending.remove(item)
                         if not pending:
                             break
-                        await relay._pause(attempt)
+                        await relay.pause(attempt)
                         attempt += 1
             except w.AuthorityRefusal as exc:
                 if exc.code != _TIMEOUT:
