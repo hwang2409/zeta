@@ -16,6 +16,7 @@ from . import (
     process_status,
     project_init,
     project_writes,
+    resident_health,
     session_read,
     session_tree_budget,
     telemetry_evidence,
@@ -40,4 +41,5 @@ FAMILIES = (
     login_callback,
     notification_context,
     telemetry_evidence,
+    resident_health,
 )

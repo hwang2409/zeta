@@ -65,6 +65,7 @@ class StorageFeature(StrEnum):
     MCP_MEMORY_EXCLUSION = "mcp_memory_exclusion"
     IDEMPOTENT_CHILD_RUN_SPAWN = "idempotent_child_run_spawn"
     SESSION_TREE_BUDGET_MUTATION = "session_tree_budget_mutation"
+    SESSION_TREE_BUDGET_RESIDENT_V1 = "session_tree_budget_resident_v1"
     GOOGLE_ACCOUNT = "google_account"  # stored google entries stay readable; no writer
 
 
@@ -97,6 +98,7 @@ FEATURE_EPOCHS: Final[dict[StorageFeature, int]] = {
     StorageFeature.MCP_MEMORY_EXCLUSION: 21,
     StorageFeature.IDEMPOTENT_CHILD_RUN_SPAWN: 21,
     StorageFeature.SESSION_TREE_BUDGET_MUTATION: 22,
+    StorageFeature.SESSION_TREE_BUDGET_RESIDENT_V1: 22,
     StorageFeature.DELIVERY_TOOL_POLICY_CHILD: 16,  # child resume lower bound and non-replayable approvals
     StorageFeature.CHILD_QUESTION_HOLD: 13,
     StorageFeature.PROVIDER_RECOVERY: 13,
@@ -238,37 +240,37 @@ ACCEPTED_KEY_SETS: Final[dict[str, frozenset[str]]] = {
     }),
     "zeta.session_tree_budget_windows_v1": frozenset({
         "version", "root_session_id", "config", "current_window_id", "windows",
-        "in_flight_attempts", "outbox",
+        "in_flight_attempts", "outbox", "resident_reconciliation",
     }),
-    "zeta.session_tree_budget_v3": frozenset({
+    "zeta.session_tree_budget_v4": frozenset({
         "version", "root_session_id", "state", "configuration_revision",
         "active_generation_id", "continuation_lineage_id",
         "next_generation_id", "next_lineage_id",
         "lineages", "generations", "last_mutation", "updated_at",
     }),
-    "zeta.session_tree_budget_v3.last_mutation": frozenset({
+    "zeta.session_tree_budget_v4.last_mutation": frozenset({
         "operation_digest", "request_identity_digest", "committed",
     }),
-    "zeta.session_tree_budget_v3.committed": frozenset({
+    "zeta.session_tree_budget_v4.committed": frozenset({
         "session_id", "duplicate", "change_id", "configuration_revision",
         "prior_state", "state", "generation_id",
         "session_tree_budget", "session_tree_budget_window", "committed_at",
     }),
-    "zeta.session_tree_budget_v3.lineage_cumulative": frozenset({
+    "zeta.session_tree_budget_v4.lineage_cumulative": frozenset({
         "id", "mode", "used", "updated_at",
     }),
-    "zeta.session_tree_budget_v3.lineage_utc_day": frozenset({
+    "zeta.session_tree_budget_v4.lineage_utc_day": frozenset({
         "id", "mode", "current_window_id", "windows",
     }),
-    "zeta.session_tree_budget_v3.generation": frozenset({
+    "zeta.session_tree_budget_v4.generation": frozenset({
         "id", "lineage_id", "status", "limits", "policy",
         "admitted_turns", "in_flight_attempts", "outbox", "created_at",
     }),
-    "zeta.session_tree_budget_v3.admitted_turn": frozenset({
+    "zeta.session_tree_budget_v4.admitted_turn": frozenset({
         "id", "generation_id", "lineage_id", "owner_incarnation",
         "source_session_id", "source_kind", "created_at",
     }),
-    "zeta.session_tree_budget_v3.marker": frozenset({
+    "zeta.session_tree_budget_v4.marker": frozenset({
         "id", "generation_id", "owner_incarnation",
         "source_session_id", "source_kind", "created_at", "window_id",
     }),

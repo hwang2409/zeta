@@ -44,6 +44,16 @@ type _Outcome = str | ModelInputEnvelope | SlashPromptError | None
 type _Route = tuple[str | None, Callable[[SlashLock], Awaitable[_Outcome]]]
 
 
+def delegate(method: str, *, strip: bool = False) -> SlashHandler:
+    """Await one session method; TUI methods are sync, serve methods async."""
+
+    async def handler(session: SlashSession, args: str) -> _Outcome:
+        result = getattr(session, method)(args.strip() if strip else args)
+        return await result if inspect.isawaitable(result) else result
+
+    return handler
+
+
 async def _resolved(value: _Outcome) -> _Outcome:
     return value
 

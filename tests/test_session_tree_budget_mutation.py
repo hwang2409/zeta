@@ -40,7 +40,7 @@ from zeta.core.session_tree_budget import (
     BudgetWindowPolicy,
     SessionTreeBudget,
     TurnLease,
-    _V3Ledger,
+    _V4Ledger,
     parse_window_event,
 )
 from zeta.core.session_tree_budget._receipts import encode_receipt, pending_receipt
@@ -109,32 +109,33 @@ async def _hello(reader, writer, features: list[str], *, version: str = "1.2", r
     return (await _request(reader, writer, 1, "hello", params))[-1]
 
 
-async def test_v3_closed_parsing_and_fail_closed_validation(tmp_path: Path) -> None:
+async def test_v4_closed_parsing_and_fail_closed_validation(tmp_path: Path) -> None:
     root_dir = _prepare_root(tmp_path)
     clock = _Clock()
     owner = SessionTreeBudget(tmp_path, _ROOT_ID, _OWNER, clock=clock)
     await owner.create(LIMITS)
+    await owner.set_config("op-v4", BudgetConfig(LIMITS, None))
     raw = (root_dir / "session_tree_budget.json").read_bytes()
     valid = json.loads(raw.decode("utf-8"))
-    assert valid["version"] == 3
-    assert valid["configuration_revision"] == 0
-    assert valid["last_mutation"] is None
+    assert valid["version"] == 4
+    assert valid["configuration_revision"] == 1
+    assert valid["last_mutation"] is not None
 
     # Unknown / missing top-level field
     with pytest.raises(BudgetError):
-        _V3Ledger.parse({**valid, "extra": 1}, _ROOT_ID)
+        _V4Ledger.parse({**valid, "extra": 1}, _ROOT_ID)
     with pytest.raises(BudgetError):
-        _V3Ledger.parse({k: v for k, v in valid.items() if k != "updated_at"}, _ROOT_ID)
+        _V4Ledger.parse({k: v for k, v in valid.items() if k != "updated_at"}, _ROOT_ID)
     # Wrong active generation reference
     with pytest.raises(BudgetError):
-        _V3Ledger.parse({**valid, "active_generation_id": 99}, _ROOT_ID)
+        _V4Ledger.parse({**valid, "active_generation_id": 99}, _ROOT_ID)
     # Wrong outbox policy (outbox row on cumulative generation)
     bad_gen = {**valid["generations"][0], "outbox": [{"transition": "renewal"}]}
     with pytest.raises(BudgetError):
-        _V3Ledger.parse({**valid, "generations": [bad_gen]}, _ROOT_ID)
+        _V4Ledger.parse({**valid, "generations": [bad_gen]}, _ROOT_ID)
     # Duplicate generation ID
     with pytest.raises(BudgetError):
-        _V3Ledger.parse({**valid, "generations": [valid["generations"][0], valid["generations"][0]]}, _ROOT_ID)
+        _V4Ledger.parse({**valid, "generations": [valid["generations"][0], valid["generations"][0]]}, _ROOT_ID)
 
     # Non-canonical JSON on disk fails closed
     (root_dir / "session_tree_budget.json").write_bytes(json.dumps(valid, indent=2).encode("utf-8"))
@@ -149,7 +150,7 @@ async def test_v3_closed_parsing_and_fail_closed_validation(tmp_path: Path) -> N
     # Restore valid ledger and test oversized receipt fails closed
     (root_dir / "session_tree_budget.json").write_bytes(raw)
     ops_dir = root_dir / OPERATIONS_DIR
-    ops_dir.mkdir(mode=0o700)
+    ops_dir.mkdir(mode=0o700, exist_ok=True)
     ident = BudgetOperationIdentity.from_request(_ROOT_ID, "oversized-op", None)
     (ops_dir / ident.filename).write_bytes(b"x" * (MAX_SESSION_TREE_BUDGET_OPERATION_BYTES + 1))
     os.chmod(ops_dir / ident.filename, 0o600)
@@ -157,9 +158,9 @@ async def test_v3_closed_parsing_and_fail_closed_validation(tmp_path: Path) -> N
         await owner.set_config("oversized-op", None)
 
 
-async def test_v1_and_v2_lossless_migration_during_recover_and_defense_in_depth(tmp_path: Path) -> None:
+async def test_v1_and_v2_stay_legacy_until_set_then_migrate_losslessly(tmp_path: Path) -> None:
     clock = _Clock(datetime(2026, 12, 23, 23, 59, tzinfo=UTC))
-    # Case 1: v1 cumulative ledger migrated by recover() after epoch advance 16 -> 22
+    # Case 1: a v1 cumulative ledger survives recover() after epoch advance 16 -> 22; set migrates it.
     h1 = tmp_path / "v1"
     root1 = _prepare_root(h1, epoch=16)
     pre1 = SessionTreeBudget(h1, _ROOT_ID, _OWNER, clock=clock)
@@ -167,7 +168,8 @@ async def test_v1_and_v2_lossless_migration_during_recover_and_defense_in_depth(
     t1 = await pre1.admit_turn(_ROOT_SRC)
     a1 = await t1.admit_attempt()
     await a1.settle(_USAGE)
-    assert _read_ledger(root1)["version"] == 1
+    v1_bytes = (root1 / "session_tree_budget.json").read_bytes()
+    assert json.loads(v1_bytes)["version"] == 1
 
     advance(h1, expected_epoch=16, target_epoch=22)
 
@@ -186,13 +188,16 @@ async def test_v1_and_v2_lossless_migration_during_recover_and_defense_in_depth(
         assert rec1.state == "active" and rec1.owner_required and rec1.configuration_revision == 0
         assert isinstance(rec1.projection, BudgetSnapshot)
         assert rec1.projection.used == BudgetCounters(1, 50, 1)
+        assert (root1 / "session_tree_budget.json").read_bytes() == v1_bytes
+        result1 = await post1.set_config("op-v1", BudgetConfig(BudgetLimits(20, 2000, 20), None))
+        assert result1.committed is True and result1.configuration_revision == 1
         data1 = _read_ledger(root1)
-        assert data1["version"] == 3 and data1["configuration_revision"] == 0 and data1["last_mutation"] is None
-        assert data1["generations"][0]["admitted_turns"] == []
+        assert data1["version"] == 4 and data1["configuration_revision"] == 1
+        assert data1["lineages"][0]["used"] == {"requests": 1, "tokens": 50, "provider_turns": 1}
     finally:
         await asyncio.to_thread(store1.close)
 
-    # Case 2: v2 window ledger with pending outbox migrated by defense-in-depth admit_turn after 17 -> 22
+    # Case 2: a v2 window ledger with a pending outbox stays v2 through admit_turn; set migrates it.
     h2 = tmp_path / "v2"
     root2 = _prepare_root(h2, epoch=17)
     pre2 = SessionTreeBudget(h2, _ROOT_ID, _OWNER, clock=clock)
@@ -207,15 +212,67 @@ async def test_v1_and_v2_lossless_migration_during_recover_and_defense_in_depth(
     advance(h2, expected_epoch=17, target_epoch=22)
     post2 = SessionTreeBudget(h2, _ROOT_ID, _OWNER, clock=clock)
     turn_after = await post2.admit_turn(_ROOT_SRC)
+    assert turn_after.turn_ref_id is None
+    await turn_after.retire()
+    assert _read_ledger(root2)["version"] == 2
+    result2 = await post2.set_config("op-v2", BudgetConfig(BudgetLimits(5, 100, 5), POLICY))
+    assert result2.committed is True and result2.configuration_revision == 1
+    data2 = _read_ledger(root2)
+    assert data2["version"] == 4 and data2["configuration_revision"] == 1
+    migrated = next(gen for gen in data2["generations"] if gen["id"] == 1)
+    outbox_row = migrated["outbox"][0]
+    assert outbox_row["generation_id"] == 1
+    assert parse_window_event(outbox_row).window_id == "2026-12-23"
+
+
+async def test_interrupted_set_on_v2_root_applies_once_on_exact_retry(tmp_path: Path) -> None:
+    root_dir = _prepare_root(tmp_path)
+    clock = _Clock()
+    owner = SessionTreeBudget(tmp_path, _ROOT_ID, _OWNER, clock=clock)
+    await owner.create(LIMITS, window_policy=POLICY)
+    assert _read_ledger(root_dir)["version"] == 2
+    request = BudgetConfig(BudgetLimits(20, 2000, 20), POLICY)
+
+    class _PreLedgerCrash(RuntimeError):
+        pass
+
+    owner._after_pending_receipt_published = lambda: (_ for _ in ()).throw(_PreLedgerCrash("boom"))  # type: ignore[method-assign]
+    with pytest.raises(_PreLedgerCrash):
+        await owner.set_config("op-v2-crash", request)
+    ident = BudgetOperationIdentity.from_request(_ROOT_ID, "op-v2-crash", request)
+    receipt = root_dir / OPERATIONS_DIR / ident.filename
+    assert json.loads(receipt.read_text())["state"] == "pending"
+    assert _read_ledger(root_dir)["version"] == 2
+
+    # Recovery and accounting before the retry keep the root at v2 and the receipt pending.
+    store = await asyncio.to_thread(ConversationStore, tmp_path / "sessions", session_id=_ROOT_ID)
     try:
-        assert turn_after.turn_ref_id is not None and turn_after.generation_id == 1 and turn_after.lineage_id == 1
-        data2 = _read_ledger(root2)
-        assert data2["version"] == 3 and data2["configuration_revision"] == 0
-        outbox_row = data2["generations"][0]["outbox"][0]
-        assert outbox_row["generation_id"] == 1
-        assert parse_window_event(outbox_row).window_id == "2026-12-23"
+        restarted = SessionTreeBudget(tmp_path, _ROOT_ID, store.execution_lease.epoch, clock=clock)
+        recovery = await restarted.recover(store.execution_lease)
+        assert recovery.state == "active" and recovery.configuration_revision == 0
+        turn = await restarted.admit_turn(_ROOT_SRC)
+        attempt = await turn.admit_attempt()
+        await attempt.settle(_USAGE)
+        await turn.retire()
+        assert _read_ledger(root_dir)["version"] == 2
+        assert json.loads(receipt.read_text())["state"] == "pending"
+
+        resumed = await restarted.set_config("op-v2-crash", request)
+        assert resumed.duplicate is True and resumed.committed is True and resumed.configuration_revision == 1
+        again = await restarted.set_config("op-v2-crash", request)
+        assert again.duplicate is True and again.committed is False
+        assert again.to_wire() == resumed.to_wire()
     finally:
-        await turn_after.retire()
+        await asyncio.to_thread(store.close)
+
+    data = _read_ledger(root_dir)
+    assert data["version"] == 4 and data["configuration_revision"] == 1
+    assert [path.name for path in (root_dir / OPERATIONS_DIR).iterdir()] == [ident.filename]
+    assert json.loads(receipt.read_text())["state"] == "complete"
+    lineage = data["lineages"][0]
+    assert lineage["windows"][lineage["current_window_id"]]["used"] == {
+        "requests": 1, "tokens": 50, "provider_turns": 1,
+    }
 
 
 async def test_all_transition_rules_clear_reactivation_and_lowered_limits(tmp_path: Path) -> None:
@@ -291,50 +348,52 @@ async def test_generation_lifetime_exact_turn_ref_retry_retirement_and_disabled_
     root_dir = _prepare_root(tmp_path)
     owner = SessionTreeBudget(tmp_path, _ROOT_ID, _OWNER, clock=_Clock())
     await owner.create(BudgetLimits(5, 500, 5))
+    # The first set migrates the v1 root to v4; its generation G2 shares lineage 1.
+    await owner.set_config("op-v4", BudgetConfig(BudgetLimits(5, 500, 5), None))
 
-    # Admit budgeted turn on G1
+    # Admit budgeted turn on G2
     turn = await owner.admit_turn(_ROOT_SRC)
-    assert turn.turn_ref_id is not None and turn.generation_id == 1 and turn.lineage_id == 1
+    assert turn.turn_ref_id is not None and turn.generation_id == 2 and turn.lineage_id == 1
     stored_before = _read_ledger(root_dir)
     assert len(stored_before["generations"][0]["admitted_turns"]) == 1
     assert stored_before["generations"][0]["admitted_turns"][0]["id"] == turn.turn_ref_id
 
-    # Replace with much lower limits AND then clear; G1 stays addressable via exact turn_ref_id!
+    # Replace with much lower limits AND then clear; G2 stays addressable via exact turn_ref_id!
     await owner.set_config("op-lower", BudgetConfig(BudgetLimits(1, 1, 1), None))
     await owner.set_config("op-clear", None)
     data = _read_ledger(root_dir)
     assert data["state"] == "cleared"
-    assert [g["id"] for g in data["generations"]] == [1]
+    assert [g["id"] for g in data["generations"]] == [2]
     assert data["generations"][0]["status"] == "settlement_only"
 
     # Wrong turn_ref_id / generation_id / lineage_id / source cannot select or retire the record
     for bad_turn in (
-        TurnLease(owner, _ROOT_SRC, turn.update, "f" * 32, 1, 1),
-        TurnLease(owner, _ROOT_SRC, turn.update, turn.turn_ref_id, 2, 1),
-        TurnLease(owner, _ROOT_SRC, turn.update, turn.turn_ref_id, 1, 2),
-        TurnLease(owner, BudgetSource("other", "foreground"), turn.update, turn.turn_ref_id, 1, 1),
+        TurnLease(owner, _ROOT_SRC, turn.update, "f" * 32, 2, 1),
+        TurnLease(owner, _ROOT_SRC, turn.update, turn.turn_ref_id, 3, 1),
+        TurnLease(owner, _ROOT_SRC, turn.update, turn.turn_ref_id, 2, 2),
+        TurnLease(owner, BudgetSource("other", "foreground"), turn.update, turn.turn_ref_id, 2, 1),
     ):
         with pytest.raises(BudgetError):
             await bad_turn.admit_attempt()
         with pytest.raises(BudgetError):
             await bad_turn.retire()
 
-    # First attempt and retry both use exact lease R on G1's original limits (5/500/5), unaffected by clear!
+    # First attempt and retry both use exact lease R on G2's original limits (5/500/5), unaffected by clear!
     first = await turn.admit_attempt()
-    assert first.generation_id == 1 and first.lineage_id == 1
+    assert first.generation_id == 2 and first.lineage_id == 1
     # Mismatched generation on settle is refused
     with pytest.raises(BudgetError):
-        await AttemptLease(owner, first._id, _ROOT_SRC, first.update, 2, 1).settle(_USAGE)
+        await AttemptLease(owner, first._id, _ROOT_SRC, first.update, 3, 1).settle(_USAGE)
     await first.settle(_USAGE)
-    # G1 still retained because R is not retired yet!
-    assert [g["id"] for g in _read_ledger(root_dir)["generations"]] == [1]
+    # G2 still retained because R is not retired yet!
+    assert [g["id"] for g in _read_ledger(root_dir)["generations"]] == [2]
 
     retry = await turn.admit_attempt()
-    assert retry.generation_id == 1 and retry.lineage_id == 1
+    assert retry.generation_id == 2 and retry.lineage_id == 1
     await retry.settle(_USAGE)
-    assert [g["id"] for g in _read_ledger(root_dir)["generations"]] == [1]
+    assert [g["id"] for g in _read_ledger(root_dir)["generations"]] == [2]
 
-    # Terminal retirement of exact R collects G1!
+    # Terminal retirement of exact R collects G2!
     await turn.retire()
     assert _read_ledger(root_dir)["generations"] == []
 
@@ -419,7 +478,7 @@ async def test_pending_receipt_pre_and_post_ledger_crashes_and_64_record_cap(tmp
     owner._after_pending_receipt_published = lambda: (_ for _ in ()).throw(_PreLedgerCrash("boom"))  # type: ignore[method-assign]
     with pytest.raises(_PreLedgerCrash):
         await owner.set_config("op-pre-crash", BudgetConfig(BudgetLimits(20, 2000, 20), None))
-    assert _read_ledger(root_dir)["configuration_revision"] == 0
+    assert _read_ledger(root_dir)["version"] == 1
     ident_pre = BudgetOperationIdentity.from_request(
         _ROOT_ID, "op-pre-crash", BudgetConfig(BudgetLimits(20, 2000, 20), None),
     )
@@ -429,7 +488,7 @@ async def test_pending_receipt_pre_and_post_ledger_crashes_and_64_record_cap(tmp
     owner2 = SessionTreeBudget(tmp_path, _ROOT_ID, _OWNER, clock=_Clock())
     with pytest.raises(BudgetOperationConflictError):
         await owner2.set_config("op-pre-crash", None)
-    assert _read_ledger(root_dir)["configuration_revision"] == 0
+    assert _read_ledger(root_dir)["version"] == 1
 
     # Exact retry resumes same pending receipt, commits once, finalizes it, returns duplicate=True, committed=True
     resumed = await owner2.set_config("op-pre-crash", BudgetConfig(BudgetLimits(20, 2000, 20), None))
@@ -984,7 +1043,10 @@ async def test_window_event_generation_id_is_field_gated_live_and_in_history(tmp
         sid = created["session"]["session_id"]
         await _request(win_only_r, win_only_w, 2, "session_history_and_subscribe", {"session_id": sid})
 
-        owner = await server.controllers.resident(sid).runtime.loop.prepare_session_tree_budget()
+        loop = server.controllers.resident(sid).runtime.loop
+        # The first set migrates the v2 root to v4; its generation is G2.
+        await loop.set_session_tree_budget("op-v4", BudgetConfig(BudgetLimits(5, 100, 5), POLICY))
+        owner = await loop.prepare_session_tree_budget()
         t = await owner.admit_turn(BudgetSource(sid, "foreground"))
         a = await t.admit_attempt()
         await a.settle({"input_tokens": 80, "output_tokens": 0})
@@ -992,7 +1054,7 @@ async def test_window_event_generation_id_is_field_gated_live_and_in_history(tmp
 
         ev_owner = await await_or_fail(_event(owner_r, "session_tree_budget_window_changed"), what="owner win event")
         ev_obs = await await_or_fail(_event(win_only_r, "session_tree_budget_window_changed"), what="obs win event")
-        assert ev_owner["data"]["generation_id"] == 1
+        assert ev_owner["data"]["generation_id"] == 2
         assert "generation_id" not in ev_obs["data"]
 
         h_owner = (await _request(owner_r, owner_w, 3, "session_history", {"session_id": sid}))[-1]["result"]["messages"]
@@ -1000,7 +1062,7 @@ async def test_window_event_generation_id_is_field_gated_live_and_in_history(tmp
         owner_rows = [r for r in h_owner if r.get("event") == "session_tree_budget_window_changed"]
         obs_rows = [r for r in h_obs if r.get("event") == "session_tree_budget_window_changed"]
         assert len(owner_rows) == len(obs_rows) == 1
-        assert owner_rows[0]["data"]["generation_id"] == 1
+        assert owner_rows[0]["data"]["generation_id"] == 2
         assert "generation_id" not in obs_rows[0]["data"]
     finally:
         win_only_w.close()
@@ -1010,3 +1072,81 @@ async def test_window_event_generation_id_is_field_gated_live_and_in_history(tmp
         await server.close()
 
 
+
+
+_RESIDENT = {
+    "limits": budget_module.RESIDENT_LIMITS,
+    "window_policy": budget_module.RESIDENT_WINDOW_POLICY,
+    "assignment_limit": budget_module.RESIDENT_ASSIGNMENT_LIMIT,
+}
+
+
+def _operation_files(root_dir: Path) -> list[str]:
+    operations = root_dir / OPERATIONS_DIR
+    return sorted(path.name for path in operations.iterdir()) if operations.exists() else []
+
+
+@pytest.mark.parametrize(
+    "request_config",
+    [
+        None,
+        BudgetConfig(LIMITS, None),
+        BudgetConfig(LIMITS, POLICY),
+        BudgetConfig(budget_module.RESIDENT_LIMITS, budget_module.RESIDENT_WINDOW_POLICY),
+    ],
+    ids=["clear", "replace_cumulative", "replace_utc_day", "replace_with_resident_config"],
+)
+async def test_set_config_on_resident_v3_root_conflicts_without_mutation(
+    tmp_path: Path, request_config: BudgetConfig | None,
+) -> None:
+    root_dir = _prepare_root(tmp_path)
+    owner = SessionTreeBudget(tmp_path, _ROOT_ID, _OWNER, clock=_Clock())
+    await owner.create(_RESIDENT["limits"], window_policy=_RESIDENT["window_policy"],
+                       assignment_limit=_RESIDENT["assignment_limit"])
+    sidecar = root_dir / "session_tree_budget.json"
+    before = sidecar.read_bytes()
+    assert json.loads(before)["version"] == 3
+
+    with pytest.raises(BudgetConflict):
+        await owner.set_config("op-resident", request_config)
+
+    assert sidecar.read_bytes() == before
+    assert _operation_files(root_dir) == []
+
+
+async def _v4_cumulative(owner: SessionTreeBudget) -> None:
+    await owner.create(LIMITS)
+    await owner.set_config("op-v4", BudgetConfig(LIMITS, None))
+
+
+async def _v4_utc_day_with_resident_limits(owner: SessionTreeBudget) -> None:
+    await owner.create(_RESIDENT["limits"], window_policy=_RESIDENT["window_policy"])
+    await owner.set_config("op-v4", BudgetConfig(_RESIDENT["limits"], _RESIDENT["window_policy"]))
+
+
+async def _v4_cleared(owner: SessionTreeBudget) -> None:
+    await owner.create(LIMITS)
+    await owner.set_config("op-clear", None)
+
+
+@pytest.mark.parametrize(
+    "make_v4",
+    [_v4_cumulative, _v4_utc_day_with_resident_limits, _v4_cleared],
+    ids=["active_cumulative", "active_utc_day_resident_limits", "cleared"],
+)
+async def test_resident_provisioning_on_v4_root_conflicts_without_mutation(tmp_path: Path, make_v4) -> None:
+    root_dir = _prepare_root(tmp_path)
+    owner = SessionTreeBudget(tmp_path, _ROOT_ID, _OWNER, clock=_Clock())
+    await make_v4(owner)
+    sidecar = root_dir / "session_tree_budget.json"
+    before = sidecar.read_bytes()
+    assert json.loads(before)["version"] == 4
+    operations = _operation_files(root_dir)
+
+    with pytest.raises(BudgetConflict) as conflict:
+        await owner.create(_RESIDENT["limits"], window_policy=_RESIDENT["window_policy"],
+                           assignment_limit=_RESIDENT["assignment_limit"])
+
+    assert conflict.value.window_conflict is True
+    assert sidecar.read_bytes() == before
+    assert _operation_files(root_dir) == operations

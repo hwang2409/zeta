@@ -4,6 +4,7 @@ import asyncio
 import json
 import subprocess
 import sys
+from collections.abc import Callable
 from datetime import date
 from io import StringIO
 from pathlib import Path
@@ -28,6 +29,7 @@ from tests.test_server import _connect, _frames_until_event, _request
 from tests.test_steering import SteerToolBackend
 from zeta.agent.pending_delivery import FollowUpQueued, send_to_run
 from zeta.core.commands.slash_registry import SlashLock
+from zeta.core.session import env_home
 from zeta.core.slash import create_slash_registry
 from zeta.core.store import ConversationStore
 from zeta.mcp import MCPPrompt, MCPPromptArgument
@@ -669,7 +671,16 @@ def test_headless_entry_persists_user_origin(
         provider="codex",
         model="offline",
     )
-    monkeypatch.setattr("zeta.tui.app.create_app", lambda _args: app)
+    def fake_create_app(
+        _args: object,
+        *,
+        before_writers: Callable[[Path], None] | None = None,
+    ) -> TUIApp:
+        if before_writers is not None:
+            before_writers(env_home())
+        return app
+
+    monkeypatch.setattr("zeta.tui.app.create_app", fake_create_app)
     monkeypatch.setattr(sys, "stdout", StringIO())
     monkeypatch.setattr(sys, "stderr", StringIO())
 

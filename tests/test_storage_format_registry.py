@@ -35,7 +35,7 @@ from zeta.core.child_spawn_operation import (
 from zeta.core.hooks import _parse_hooks
 from zeta.core.session_operation import _canonical, _decode_operation
 from zeta.core.session_tree_budget import (
-    _V3Ledger,
+    _V4Ledger,
     _window_event_id,
     _WindowLedger,
     parse_window_event,
@@ -1653,10 +1653,10 @@ def test_strict_production_validators_are_bound_to_registry(
             frozenset({*window_event, "generation_id"}),
         ),
         ShapeCase(
-            "zeta.session_tree_budget_v3",
-            lambda row: _V3Ledger.parse(row, "root"),
+            "zeta.session_tree_budget_v4",
+            lambda row: _V4Ledger.parse(row, "root"),
             {
-                "version": 3,
+                "version": 4,
                 "root_session_id": "root",
                 "state": "active",
                 "configuration_revision": 0,
@@ -1696,9 +1696,9 @@ def test_strict_production_validators_are_bound_to_registry(
             }),
         ),
         ShapeCase(
-            "zeta.session_tree_budget_v3.last_mutation",
-            lambda row: _V3Ledger.parse({
-                "version": 3,
+            "zeta.session_tree_budget_v4.last_mutation",
+            lambda row: _V4Ledger.parse({
+                "version": 4,
                 "root_session_id": "root",
                 "state": "cleared",
                 "configuration_revision": 1,
@@ -1730,7 +1730,7 @@ def test_strict_production_validators_are_bound_to_registry(
             frozenset({"operation_digest", "request_identity_digest", "committed"}),
         ),
         ShapeCase(
-            "zeta.session_tree_budget_v3.committed",
+            "zeta.session_tree_budget_v4.committed",
             lambda row: validate_committed_result(row, "root"),
             {
                 "session_id": "root",
@@ -1751,9 +1751,9 @@ def test_strict_production_validators_are_bound_to_registry(
             }),
         ),
         ShapeCase(
-            "zeta.session_tree_budget_v3.lineage_cumulative",
-            lambda row: _V3Ledger.parse({
-                "version": 3,
+            "zeta.session_tree_budget_v4.lineage_cumulative",
+            lambda row: _V4Ledger.parse({
+                "version": 4,
                 "root_session_id": "root",
                 "state": "cleared",
                 "configuration_revision": 0,
@@ -1775,9 +1775,9 @@ def test_strict_production_validators_are_bound_to_registry(
             frozenset({"id", "mode", "used", "updated_at"}),
         ),
         ShapeCase(
-            "zeta.session_tree_budget_v3.lineage_utc_day",
-            lambda row: _V3Ledger.parse({
-                "version": 3,
+            "zeta.session_tree_budget_v4.lineage_utc_day",
+            lambda row: _V4Ledger.parse({
+                "version": 4,
                 "root_session_id": "root",
                 "state": "cleared",
                 "configuration_revision": 0,
@@ -1804,9 +1804,9 @@ def test_strict_production_validators_are_bound_to_registry(
             frozenset({"id", "mode", "current_window_id", "windows"}),
         ),
         ShapeCase(
-            "zeta.session_tree_budget_v3.generation",
-            lambda row: _V3Ledger.parse({
-                "version": 3,
+            "zeta.session_tree_budget_v4.generation",
+            lambda row: _V4Ledger.parse({
+                "version": 4,
                 "root_session_id": "root",
                 "state": "active",
                 "configuration_revision": 0,
@@ -1843,9 +1843,9 @@ def test_strict_production_validators_are_bound_to_registry(
             }),
         ),
         ShapeCase(
-            "zeta.session_tree_budget_v3.admitted_turn",
-            lambda row: _V3Ledger.parse({
-                "version": 3,
+            "zeta.session_tree_budget_v4.admitted_turn",
+            lambda row: _V4Ledger.parse({
+                "version": 4,
                 "root_session_id": "root",
                 "state": "active",
                 "configuration_revision": 0,
@@ -1892,9 +1892,9 @@ def test_strict_production_validators_are_bound_to_registry(
             }),
         ),
         ShapeCase(
-            "zeta.session_tree_budget_v3.marker",
-            lambda row: _V3Ledger.parse({
-                "version": 3,
+            "zeta.session_tree_budget_v4.marker",
+            lambda row: _V4Ledger.parse({
+                "version": 4,
                 "root_session_id": "root",
                 "state": "active",
                 "configuration_revision": 0,
@@ -2138,7 +2138,7 @@ def test_tool_result_meta_registry_shape_is_closed_and_epoch_gated() -> None:
         **same_epoch_predecessor,
         "writer_epoch": 20,
     }
-    assert current["writer_epoch"] >= 21
+    assert current["writer_epoch"] == 22
     compare_registry_dumps(prior_epoch_predecessor, current)
 
 
@@ -2186,7 +2186,7 @@ def test_epoch_21_combined_registry_shapes_require_single_epoch_bump() -> None:
         ValueError, match="bump the epoch in src/zeta/storage_format.py"
     ):
         compare_registry_dumps(same_epoch_predecessor, current)
-    assert current["writer_epoch"] >= 21
+    assert current["writer_epoch"] == 22
     compare_registry_dumps(
         {**same_epoch_predecessor, "writer_epoch": 20},
         current,

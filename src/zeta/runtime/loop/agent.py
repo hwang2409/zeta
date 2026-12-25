@@ -30,7 +30,9 @@ from ...agent.notifications import AgentNotificationMixin, _NotificationHold
 from ...agent.pending_delivery import (
     SHUTDOWN_DELIVERY_TIMEOUT_SECONDS,
     NotificationInput,
+    PreparedRequest,
     ProducerResult,
+    StepDeliveryFlow,
     delivery_disposition,
 )
 from ...agent.plan_mode import (
@@ -49,6 +51,7 @@ from ...core.delivery_tool_policy import DeliveryPolicyBinding
 from ...core.hooks import HookManager
 from ...core.session_links import ChildLineagePublisher
 from ...core.session_tree_budget import (
+    BudgetCapacityRefusal,
     BudgetRefusal,
     BudgetSnapshot,
     BudgetWindowSnapshot,
@@ -785,6 +788,7 @@ class AgentLoop(
         host_instruction: str = "",
         allow_assistant_reset: bool = True,
         task_deadline: float | None = None,
+        before_dispatch: Callable[[PreparedRequest, StepDeliveryFlow], Awaitable[bool]] | None = None,
     ) -> AsyncIterator[StreamEvent]:
         await self.prepare_session_tree_budget()
         self._reset_turn_annotations()
@@ -992,6 +996,13 @@ class AgentLoop(
                     await watchdog.close()
                     if self._abort_admitted:
                         return
+                    if before_dispatch is not None:
+                        if not await before_dispatch(prepared_delivery, step_delivery):
+                            step_delivery.release_active()
+                            yield StreamEvent(StreamEventType.AGENT_END)
+                            return
+                        if self._abort_admitted:
+                            return
                     # one span per logical call: provider retries inside the run are events on it
                     inference.start(self.telemetry.inference_span(
                         getattr(self.backend, "model", ""),
@@ -1177,7 +1188,7 @@ class AgentLoop(
                 continue
             if provider_error is not None:
                 source = provider_error_source or provider_error
-                if isinstance(source, BudgetRefusal):
+                if isinstance(source, (BudgetRefusal, BudgetCapacityRefusal)):
                     self._dispatch_progress.reset()
                     self._persist_partial_with_cancelled_tools(
                         partial_blocks, assistant_message, failure=provider_error,

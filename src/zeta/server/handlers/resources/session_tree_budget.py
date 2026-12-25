@@ -7,6 +7,7 @@ from typing import Any
 
 from ....core.session_tree_budget import (
     BudgetConfig,
+    BudgetConflict,
     BudgetError,
     BudgetLimits,
     BudgetNotConfiguredError,
@@ -72,6 +73,8 @@ async def _execute_set_budget(
         raise closed_error(ErrorDescriptor.SESSION_TREE_BUDGET_SET_OPERATION_CONFLICT) from None
     except BudgetOperationLimitError:
         raise closed_error(ErrorDescriptor.SESSION_TREE_BUDGET_SET_OPERATION_LIMIT) from None
+    except BudgetConflict:
+        raise closed_error(ErrorDescriptor.SESSION_TREE_BUDGET_CONFLICT) from None
     except BudgetError:
         raise closed_error(ErrorDescriptor.SESSION_TREE_BUDGET_STORAGE_ERROR) from None
     return result.to_wire()

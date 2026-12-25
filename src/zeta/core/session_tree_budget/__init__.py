@@ -8,8 +8,8 @@ import json
 import os
 import re
 import uuid
-from collections.abc import Awaitable, Callable, Mapping
-from contextlib import contextmanager, suppress
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from contextlib import AbstractContextManager, contextmanager, nullcontext, suppress
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -65,11 +65,47 @@ from ._receipts import (
 from ._receipts import (
     OPERATIONS_DIR as OPERATIONS_DIR,
 )
-from ._v3 import (
-    _V3Ledger,
+from ._resident import (
+    RESIDENT_ASSIGNMENT_LIMIT,
+    RESIDENT_TOKEN_LIMIT,
+    AssignmentAdmissionStatus,
+    RelayEnvelope,
+    ReplyIntent,
+    ResidentAssignmentSnapshot,
+    ResidentReconciliation,
+    ResidentReplyReason,
+    apply_admit_assignments,
+    apply_finish_assignments,
+    apply_mark_replies_accepted,
+    apply_mark_started,
+    apply_stage_terminal_reply,
+)
+from ._resident import (
+    RESIDENT_RECONCILIATION_STATES as RESIDENT_RECONCILIATION_STATES,
+)
+from ._resident import (
+    RESIDENT_REPLY_REASONS as RESIDENT_REPLY_REASONS,
+)
+from ._resident import (
+    ResidentReconciliationState as ResidentReconciliationState,
+)
+from ._resident import (
+    format_budget_status_lines as format_budget_status_lines,
+)
+from ._resident import (
+    format_resident_assignment_status as format_resident_assignment_status,
+)
+from ._resident import (
+    render_resident_reply_body as render_resident_reply_body,
+)
+from ._resident import (
+    resident_reply_id as resident_reply_id,
+)
+from ._v4 import (
+    _V4Ledger,
     validate_committed_result,
 )
-from ._v3 import (
+from ._v4 import (
     window_event_id_v2 as window_event_id_v2,
 )
 
@@ -106,6 +142,10 @@ class BudgetError(SessionError):
     """The root ledger could not be safely used."""
 
 
+class ResidentBudgetMissingError(BudgetError):
+    """Resident version-3 budget is absent or not resident-configured."""
+
+
 class BudgetEnableBusy(BudgetError):
     """The existing tree cannot safely begin accounting at zero."""
 
@@ -117,13 +157,15 @@ class BudgetConflict(BudgetError):
         policy: BudgetWindowPolicy | None = None,
         *,
         window_conflict: bool = False,
+        assignment_limit: int | None = None,
     ) -> None:
         super().__init__(
             "session tree budget is cleared" if limits is None else "session tree budget limits are immutable"
         )
         self.limits = limits
         self.policy = policy
-        self.window_conflict = window_conflict or policy is not None
+        self.assignment_limit = assignment_limit
+        self.window_conflict = window_conflict or policy is not None or assignment_limit is not None
 
 
 class BudgetNotConfiguredError(BudgetError):
@@ -150,6 +192,17 @@ class BudgetRefusal(BudgetError):
         )
         self.provider_error = False
         self.reason = reason
+        self.snapshot = snapshot
+
+
+class BudgetCapacityRefusal(BudgetError):
+    """Typed pre-dispatch refusal when version-3 active-row or settlement reservation blocks publication."""
+
+    def __init__(self, snapshot: BudgetSnapshot | BudgetWindowSnapshot) -> None:
+        super().__init__("session tree budget capacity reserved")
+        self.code = "session_tree_budget_capacity_reserved"
+        self.reason = "resident_reservation"
+        self.provider_error = False
         self.snapshot = snapshot
 
 
@@ -236,6 +289,22 @@ class BudgetLimits:
 
     def _counters(self) -> BudgetCounters:
         return BudgetCounters(self.request_limit, self.token_limit, self.provider_turn_limit)
+
+
+RESIDENT_LIMITS = BudgetLimits(_MAX_LIMIT, RESIDENT_TOKEN_LIMIT, _MAX_LIMIT)
+RESIDENT_WINDOW_POLICY = BudgetWindowPolicy((80,))
+_RESIDENT_LIMIT_DICT = asdict(RESIDENT_LIMITS._counters())
+
+
+def _validate_resident_config(
+    limits: BudgetLimits | None, window_policy: BudgetWindowPolicy | None, assignment_limit: int | None,
+) -> None:
+    if assignment_limit is not None and (
+        not _count(assignment_limit, RESIDENT_ASSIGNMENT_LIMIT, RESIDENT_ASSIGNMENT_LIMIT)
+        or limits != RESIDENT_LIMITS
+        or window_policy != RESIDENT_WINDOW_POLICY
+    ):
+        raise BudgetError("invalid resident session tree budget configuration")
 
 
 @dataclass(frozen=True, slots=True)
@@ -372,11 +441,19 @@ class BudgetWindowSnapshot:
     in_flight: int
     updated_at: str
     next_warning_percent: int | None
+    assignments: ResidentAssignmentSnapshot | None = None
 
-    def to_wire(self) -> dict[str, Any]:
-        return {**asdict(self), "exhausted": list(self.exhausted),
-                "warning_percents": list(self.warning_percents)}
-
+    def to_wire(self, *, include_assignments: bool = False) -> dict[str, Any]:
+        wire = {
+            **asdict(self),
+            "exhausted": list(self.exhausted),
+            "warning_percents": list(self.warning_percents),
+        }
+        if include_assignments and self.assignments is not None:
+            wire["assignments"] = self.assignments.to_wire()
+        else:
+            wire.pop("assignments", None)
+        return wire
 
     @property
     def percent(self) -> int:
@@ -395,18 +472,78 @@ class BudgetWindowSnapshot:
                 or not all(_count(v, 1, _MAX_LIMIT) for v in limits.values())):
             raise _invalid()
         _Bucket(used, stamp).validate(window, stamp[:10], limits, in_flight, allow_over_limit=True)
-        snapshot = _WindowLedger(root, limits, policy, window, {}, [], [])._snapshot(window, used, in_flight, stamp)
-        if _ledger_bytes(value, canonical=True) != _ledger_bytes(snapshot.to_wire(), canonical=True):
+        assignments: ResidentAssignmentSnapshot | None = None
+        if "assignments" in value:
+            try:
+                assignments = ResidentAssignmentSnapshot.from_wire(value["assignments"])
+            except ValueError:
+                raise _invalid() from None
+            if (
+                limits != _RESIDENT_LIMIT_DICT
+                or policy != RESIDENT_WINDOW_POLICY
+                or assignments.window_id != window
+            ):
+                raise _invalid()
+        snapshot = _WindowLedger(root, limits, policy, window, {}, [], [])._snapshot(
+            window, used, in_flight, stamp, assignments=assignments,
+        )
+        if _ledger_bytes(value, canonical=True) != _ledger_bytes(
+            snapshot.to_wire(include_assignments=assignments is not None), canonical=True
+        ):
             raise _invalid()
         return snapshot
 
 
-def compare_budget_config(snapshot: BudgetSnapshot | BudgetWindowSnapshot, limits: BudgetLimits | None,
-                          window_policy: BudgetWindowPolicy | None) -> None:
+@dataclass(frozen=True, slots=True)
+class AssignmentAdmissionItem:
+    assignment_id: str
+    status: AssignmentAdmissionStatus
+    reconciliation: ResidentReconciliation | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class AssignmentAdmissionBatch:
+    items: tuple[AssignmentAdmissionItem, ...]
+    assignments: ResidentAssignmentSnapshot
+    available_reconciliation: int
+    window_snapshot: BudgetWindowSnapshot
+
+
+def compare_budget_config(
+    snapshot: BudgetSnapshot | BudgetWindowSnapshot,
+    limits: BudgetLimits | None,
+    window_policy: BudgetWindowPolicy | None,
+    *,
+    assignment_limit: int | None = None,
+    allow_resident_upgrade: bool = False,
+) -> None:
     current = BudgetLimits.from_counters(snapshot.limits)
     policy = BudgetWindowPolicy(snapshot.warning_percents) if isinstance(snapshot, BudgetWindowSnapshot) else None
-    if limits != current or window_policy != policy:
-        raise BudgetConflict(current, policy, window_conflict=window_policy is not None)
+    current_assignment_limit = (
+        snapshot.assignments.limit
+        if isinstance(snapshot, BudgetWindowSnapshot) and snapshot.assignments is not None
+        else None
+    )
+    if (
+        allow_resident_upgrade
+        and assignment_limit is not None
+        and current_assignment_limit is None
+        and limits == current
+        and window_policy == policy
+    ):
+        return
+    if limits != current or window_policy != policy or assignment_limit != current_assignment_limit:
+        raise BudgetConflict(
+            current,
+            policy,
+            window_conflict=(
+                window_policy is not None
+                or policy is not None
+                or assignment_limit is not None
+                or current_assignment_limit is not None
+            ),
+            assignment_limit=current_assignment_limit,
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -512,8 +649,12 @@ def _timestamp(value: object) -> bool:
         return False
 
 
+def _raw_ledger_bytes(data: dict, *, canonical: bool = False) -> bytes:
+    return (json.dumps(data, separators=(",", ":"), sort_keys=canonical) + "\n").encode()
+
+
 def _ledger_bytes(data: dict, *, canonical: bool = False) -> bytes:
-    encoded = (json.dumps(data, separators=(",", ":"), sort_keys=canonical) + "\n").encode()
+    encoded = _raw_ledger_bytes(data, canonical=canonical)
     if len(encoded) > _MAX_BYTES:
         raise BudgetError("session tree budget ledger exceeds size limit")
     return encoded
@@ -522,12 +663,17 @@ def _ledger_bytes(data: dict, *, canonical: bool = False) -> bytes:
 WINDOW_EVENT_ROW = "session_tree_budget_window_event"
 WINDOW_EVENT_KEY = "zeta.session_tree_budget_window_event_v1"
 
-_BudgetLedger = _Ledger | _WindowLedger | _V3Ledger
+_BudgetLedger = _Ledger | _WindowLedger | _V4Ledger
 
 
 @dataclass(slots=True)
 class _LedgerBox:
     ledger: _BudgetLedger | None
+
+
+def _is_resident(ledger: _BudgetLedger | None) -> bool:
+    """A resident version-3 ledger is immutable and excluded from version-4 mutation."""
+    return isinstance(ledger, _WindowLedger) and ledger.version == 3
 
 
 def _observed_tokens(usage: Mapping[str, Any]) -> int:
@@ -571,7 +717,7 @@ class SessionTreeBudget:
         """Test seam after publishing a pending operation receipt and before ledger commit."""
 
     def _after_ledger_published(self) -> None:
-        """Test seam after publishing a v3 ledger commit and before receipt finalization."""
+        """Test seam after publishing a v4 ledger commit and before receipt finalization."""
 
     async def _before_set_config_worker(self) -> None:
         """Test seam before launching the off-loop set_config worker."""
@@ -585,21 +731,28 @@ class SessionTreeBudget:
             raise BudgetError("session tree budget clock must return aware UTC")
         return now
 
+    @staticmethod
+    def _check_private_mode(info: os.stat_result) -> None:
+        if info.st_uid != os.geteuid() or info.st_mode & 0o077:
+            raise BudgetError("unsafe session tree budget file permissions")
+
     def _read(self, fd: int, epoch: int) -> _BudgetLedger | None:
         try:
-            raw = read_session_file(fd, _SIDECAR, limit=_MAX_BYTES)
+            raw = read_session_file(fd, _SIDECAR, limit=_MAX_BYTES, check=self._check_private_mode)
         except FileNotFoundError:
             return None
         try:
             data = json.loads(raw.decode("utf-8"), object_pairs_hook=_pairs)
-            if type(data) is dict and _count(data.get("version"), 3, 3):
+            if type(data) is dict and _count(data.get("version"), 4, 4):
                 self._require_mutation(epoch)
-                ledger = _V3Ledger.parse(data, self._root)
+                ledger = _V4Ledger.parse(data, self._root)
                 if ledger.encode() != raw:
                     raise _invalid()
                 return ledger
-            if type(data) is dict and _count(data.get("version"), 2, 2):
+            if type(data) is dict and _count(data.get("version"), 2, 3):
                 self._require_windows(epoch)
+                if data["version"] == 3:
+                    self._require_resident(epoch)
                 ledger = _WindowLedger.parse(data, self._root)
                 if ledger.encode() != raw:
                     raise _invalid()
@@ -620,10 +773,19 @@ class SessionTreeBudget:
         if not feature_enabled(epoch, StorageFeature.SESSION_TREE_BUDGET_MUTATION):
             raise BudgetError("session tree budget mutation requires an advanced storage epoch")
 
+    @staticmethod
+    def _require_resident(epoch: int) -> None:
+        if not feature_enabled(epoch, StorageFeature.SESSION_TREE_BUDGET_RESIDENT_V1):
+            raise BudgetError("resident session tree budget requires an advanced storage epoch")
+
     @contextmanager
-    def _locked(self, *, create: bool = False):
+    def _locked(
+        self, *, create: bool = False,
+        after_writer: Callable[[], AbstractContextManager[Any]] | None = None,
+    ):
         with (
             open_writer(self._home) as writer,
+            after_writer() if after_writer is not None else nullcontext(),
             session_directory(writer.home / "sessions", self._root, lifetime=True) as (_, fd),
             self._locked_fd(writer.observed_epoch, fd, create=create) as ledger,
         ):
@@ -648,12 +810,15 @@ class SessionTreeBudget:
             os.close(lock_fd)
 
     def _transact[T](
-        self, operation: Callable[[int, int, _LedgerBox], T], *, create: bool = False,
-        advance: bool = True,
+        self, operation: Callable[[int, int, _LedgerBox], T], *,
+        create: bool = False, advance: bool = True, allow_capacity_refusal: bool = False,
+        after_writer: Callable[[], AbstractContextManager[Any]] | None = None,
     ) -> T:
         try:
-            with self._locked(create=create) as (epoch, fd, ledger):
-                return self._apply(epoch, fd, ledger, operation, advance=advance)
+            with self._locked(create=create, after_writer=after_writer) as (epoch, fd, ledger):
+                return self._apply(
+                    epoch, fd, ledger, operation, advance=advance, allow_capacity_refusal=allow_capacity_refusal,
+                )
         except BudgetError:
             raise
         except (OSError, SessionError) as exc:
@@ -662,43 +827,58 @@ class SessionTreeBudget:
     def _apply[T](
         self, epoch: int, fd: int, ledger: _BudgetLedger | None,
         operation: Callable[[int, int, _LedgerBox], T], *, advance: bool = True,
+        allow_capacity_refusal: bool = False,
     ) -> T:
         # Mandatory receipt recovery barrier before any accounting, cleanup, or mutation.
-        if isinstance(ledger, _V3Ledger) and ledger.last_mutation is not None:
+        if isinstance(ledger, _V4Ledger) and ledger.last_mutation is not None:
             try:
                 run_receipt_barrier(fd, ledger.last_mutation, self._root, validate_committed_result)
             except (OSError, SessionError, ValueError, RecursionError) as exc:
                 raise BudgetError("session tree budget receipt barrier failed") from exc
         box = _LedgerBox(ledger)
+        committed_snapshot = self._snapshot_for(ledger) if allow_capacity_refusal else None
         # The unlock is after publication. A rollover never gets a separate write
         # from the accounting/outbox mutation that first observed it.
-        if advance and isinstance(box.ledger, (_WindowLedger, _V3Ledger)):
+        if advance and isinstance(box.ledger, (_WindowLedger, _V4Ledger)):
             box.ledger.advance(self._utc_now())
         try:
             result = operation(epoch, fd, box)
         except (BudgetRefusal, BudgetUsageError):
             self._commit(fd, box.ledger)
             raise
-        self._commit(fd, box.ledger)
+        self._commit(fd, box.ledger, capacity_refusal_snapshot=committed_snapshot)
         return result
 
-    def _commit(self, fd: int, ledger: _BudgetLedger | None) -> None:
+    def _commit(
+        self, fd: int, ledger: _BudgetLedger | None, *,
+        capacity_refusal_snapshot: BudgetSnapshot | BudgetWindowSnapshot | None = None,
+    ) -> None:
         if ledger is not None and ledger.dirty:
-            if isinstance(ledger, _V3Ledger):
+            if isinstance(ledger, _V4Ledger):
                 ledger.collect()
                 ledger.prune()
             elif isinstance(ledger, _WindowLedger):
                 ledger.prune()
-            self._publish(fd, ledger)
+            self._publish(fd, ledger, capacity_refusal_snapshot=capacity_refusal_snapshot)
             ledger.dirty = False
 
     @staticmethod
-    def _publish(fd: int, ledger: _BudgetLedger) -> None:
-        atomic_publish_file(fd, _SIDECAR, ledger.encode())
+    def _publish(
+        fd: int, ledger: _BudgetLedger, *,
+        capacity_refusal_snapshot: BudgetSnapshot | BudgetWindowSnapshot | None = None,
+    ) -> None:
+        raw, projected = ledger.encode_checked()
+        if len(raw) > _MAX_BYTES or projected > _MAX_BYTES:
+            if capacity_refusal_snapshot is not None:
+                raise BudgetCapacityRefusal(capacity_refusal_snapshot)
+            if len(raw) > _MAX_BYTES:
+                raise BudgetError("session tree budget ledger exceeds size limit")
+            raise BudgetError("session tree budget ledger exceeds reserved capacity")
+        atomic_publish_file(fd, _SIDECAR, raw)
 
     @staticmethod
     def _outbox_for(ledger: _BudgetLedger | None) -> tuple[dict[str, Any], ...]:
-        if isinstance(ledger, _V3Ledger):
+        if isinstance(ledger, _V4Ledger):
             return ledger.all_outbox()
         if isinstance(ledger, _WindowLedger):
             return tuple(ledger.outbox)
@@ -708,7 +888,7 @@ class SessionTreeBudget:
     def _snapshot_for(ledger: _BudgetLedger | None) -> BudgetSnapshot | BudgetWindowSnapshot | None:
         if ledger is None:
             return None
-        if isinstance(ledger, _V3Ledger):
+        if isinstance(ledger, _V4Ledger):
             return ledger.active_snapshot()
         return ledger.snapshot()
 
@@ -716,25 +896,16 @@ class SessionTreeBudget:
     def _recovery_for(ledger: _BudgetLedger | None) -> BudgetRecovery:
         if ledger is None:
             return BudgetRecovery("absent", False, None, 0)
-        if isinstance(ledger, _V3Ledger):
+        if isinstance(ledger, _V4Ledger):
             return BudgetRecovery(ledger.state, True, ledger.active_snapshot(), ledger.configuration_revision)
         return BudgetRecovery("active", True, ledger.snapshot(), 0)
 
-    def _maybe_migrate_v3(self, epoch: int, box: _LedgerBox) -> _V3Ledger | None:
-        ledger = box.ledger
-        if ledger is None:
-            return None
-        if isinstance(ledger, _V3Ledger):
-            return ledger
-        if not feature_enabled(epoch, StorageFeature.SESSION_TREE_BUDGET_MUTATION):
-            return None
-        migrated = _V3Ledger.from_legacy(ledger, self._utc_now())
-        migrated.advance(self._utc_now())
-        box.ledger = migrated
-        return migrated
-
-    async def _update[T](self, operation: Callable[[int, int, _LedgerBox], T],
-                         projection: Callable[[T], BudgetUpdate]) -> T:
+    async def _update[T](
+        self, operation: Callable[[int, int, _LedgerBox], T],
+        projection: Callable[[T], BudgetUpdate], *,
+        allow_capacity_refusal: bool = False,
+        around_transact: Callable[[], AbstractContextManager[Any]] | None = None,
+    ) -> T:
         pending: tuple[dict[str, Any], ...] = ()
         result: list[T] = []
 
@@ -747,7 +918,10 @@ class SessionTreeBudget:
                     pending = self._outbox_for(box.ledger)
 
         def transact() -> None:
-            result.append(self._transact(capture))
+            committed = self._transact(
+                capture, allow_capacity_refusal=allow_capacity_refusal, after_writer=around_transact,
+            )
+            result.append(committed)
 
         # Update the resident snapshot in commit order. Do not hold this lock
         # across conversation writes: dedupe arbitrates concurrent drainers.
@@ -770,37 +944,56 @@ class SessionTreeBudget:
 
     def _initialize(
         self, limits: BudgetLimits | None, *, window_policy: BudgetWindowPolicy | None = None,
-        pinned: tuple[int, int] | None = None,
+        assignment_limit: int | None = None, pinned: tuple[int, int] | None = None,
     ) -> BudgetSnapshot | BudgetWindowSnapshot | None:
         """Internal initialization, optionally inside an already pinned root."""
-        if window_policy is not None and limits is None:
+        if (window_policy is not None or assignment_limit is not None) and limits is None:
             raise _invalid()
+        _validate_resident_config(limits, window_policy, assignment_limit)
 
         def initialize(epoch: int, fd: int, box: _LedgerBox):
             ledger = box.ledger
             if window_policy is not None:
                 self._require_windows(epoch)
+            if assignment_limit is not None:
+                self._require_resident(epoch)
             if ledger is not None:
-                if isinstance(ledger, _V3Ledger) and ledger.state == "cleared":
+                if isinstance(ledger, _V4Ledger) and ledger.state == "cleared":
                     if limits is not None:
                         raise BudgetConflict(None, None, window_conflict=True)
                     return None
-                if limits is not None:
+                if (
+                    assignment_limit is not None
+                    and isinstance(ledger, _WindowLedger)
+                    and ledger.version == 2
+                ):
+                    compare_budget_config(
+                        ledger.snapshot(), limits, window_policy,
+                        assignment_limit=assignment_limit, allow_resident_upgrade=True,
+                    )
+                    if ledger.markers:
+                        raise BudgetEnableBusy("session tree is not idle")
+                    ledger.version = 3
+                    ledger.assignment_limit = assignment_limit
+                    ledger.windows[ledger.current].assignment_ids = []
+                    ledger.reconciliation = []
+                    ledger.dirty = True
+                elif limits is not None:
+                    # A version-4 generation ledger has no assignments, so a
+                    # resident request conflicts here and never upgrades it.
                     snap = self._snapshot_for(ledger)
                     assert snap is not None
-                    compare_budget_config(snap, limits, window_policy)
+                    compare_budget_config(snap, limits, window_policy, assignment_limit=assignment_limit)
             elif limits is not None:
                 requested = asdict(limits._counters())
                 now = self._utc_now()
-                if feature_enabled(epoch, StorageFeature.SESSION_TREE_BUDGET_MUTATION):
-                    box.ledger = _V3Ledger.initial(self._root, requested, window_policy, now)
+                if assignment_limit is not None:
+                    box.ledger = _WindowLedger.initial_resident(self._root, now)
+                elif window_policy is not None:
+                    box.ledger = _WindowLedger.initial(self._root, requested, window_policy, now)
                 else:
-                    box.ledger = (
-                        _Ledger(self._root, requested, dict.fromkeys(_METRICS, 0), [], _stamp(now))
-                        if window_policy is None else
-                        _WindowLedger.initial(self._root, requested, window_policy, now)
-                    )
-                    box.ledger.dirty = True
+                    box.ledger = _Ledger(self._root, requested, dict.fromkeys(_METRICS, 0), [], _stamp(now))
+                box.ledger.dirty = True
                 self._commit(fd, box.ledger)
             return self._snapshot_for(box.ledger)
 
@@ -810,9 +1003,13 @@ class SessionTreeBudget:
                 return self._apply(epoch, fd, ledger, initialize)
         return self._transact(initialize, create=limits is not None)
 
-    async def create(self, limits: BudgetLimits, *, window_policy: BudgetWindowPolicy | None = None
-                     ) -> BudgetSnapshot | BudgetWindowSnapshot:
-        snapshot = await run_must_complete_thread_call(lambda: self._initialize(limits, window_policy=window_policy))
+    async def create(
+        self, limits: BudgetLimits, *, window_policy: BudgetWindowPolicy | None = None,
+        assignment_limit: int | None = None,
+    ) -> BudgetSnapshot | BudgetWindowSnapshot:
+        snapshot = await run_must_complete_thread_call(
+            lambda: self._initialize(limits, window_policy=window_policy, assignment_limit=assignment_limit)
+        )
         assert snapshot is not None
         return snapshot
 
@@ -824,7 +1021,7 @@ class SessionTreeBudget:
         snap, _rev = await self._update(
             lambda _, __, box: (
                 self._snapshot_for(box.ledger),
-                box.ledger.configuration_revision if isinstance(box.ledger, _V3Ledger) else None,
+                box.ledger.configuration_revision if isinstance(box.ledger, _V4Ledger) else None,
             ),
             lambda pair: BudgetUpdate(pair[0], configuration_revision=pair[1]),
         )
@@ -847,7 +1044,7 @@ class SessionTreeBudget:
 
         def ack(_epoch: int, _fd: int, box: _LedgerBox) -> None:
             ledger = box.ledger
-            if isinstance(ledger, _V3Ledger):
+            if isinstance(ledger, _V4Ledger):
                 for gen in ledger.generations:
                     for index, event in enumerate(gen.outbox):
                         if event["event_id"] == event_id:
@@ -872,24 +1069,23 @@ class SessionTreeBudget:
         return ledger.charge(metric, amount, source)
 
     async def admit_turn(self, source: BudgetSource) -> TurnLease:
-        def admit(epoch: int, _fd: int, box: _LedgerBox) -> TurnLease:
+        def admit(_epoch: int, _fd: int, box: _LedgerBox) -> TurnLease:
             ledger = box.ledger
             if ledger is None:
                 return TurnLease(self, source, BudgetUpdate(None))
-            v3 = self._maybe_migrate_v3(epoch, box)
-            if v3 is not None:
-                if v3.state == "cleared":
+            if isinstance(v4 := ledger, _V4Ledger):
+                if v4.state == "cleared":
                     return TurnLease(
                         self, source,
-                        BudgetUpdate(None, configuration_revision=v3.configuration_revision),
+                        BudgetUpdate(None, configuration_revision=v4.configuration_revision),
                     )
-                gen = v3.active_generation()
+                gen = v4.active_generation()
                 assert gen is not None
-                used = v3.used_for(gen)
+                used = v4.used_for(gen)
                 if any(used[m] >= gen.limits[m] for m in ("tokens", "provider_turns")):
-                    raise BudgetRefusal("exhausted", v3.generation_snapshot(gen))
+                    raise BudgetRefusal("exhausted", v4.generation_snapshot(gen))
                 now = self._utc_now()
-                update = v3.charge(gen, "provider_turns", 1, source, now)
+                update = v4.charge(gen, "provider_turns", 1, source, now)
                 ref_id = uuid.uuid4().hex
                 gen.admitted_turns.append({
                     "id": ref_id,
@@ -898,7 +1094,7 @@ class SessionTreeBudget:
                     "owner_incarnation": self._incarnation,
                     "source_session_id": source.session_id,
                     "source_kind": source.kind,
-                    "created_at": v3.updated_at,
+                    "created_at": v4.updated_at,
                 })
                 gen.admitted_turns.sort(key=lambda item: item["id"])
                 return TurnLease(
@@ -910,7 +1106,7 @@ class SessionTreeBudget:
             update = self._charge(ledger, "provider_turns", 1, source)
             return TurnLease(self, source, update)
 
-        return await self._update(admit, lambda lease: lease.update)
+        return await self._update(admit, lambda lease: lease.update, allow_capacity_refusal=True)
 
     @staticmethod
     def _check(ledger: _Ledger | _WindowLedger, metric: BudgetMetric) -> None:
@@ -924,7 +1120,7 @@ class SessionTreeBudget:
 
         def admit(_epoch: int, _fd: int, box: _LedgerBox) -> AttemptLease:
             ledger = box.ledger
-            if isinstance(ledger, _V3Ledger):
+            if isinstance(ledger, _V4Ledger):
                 if turn.turn_ref_id is None:
                     # Disabled/cleared lease: all three IDs are guaranteed null by TurnLease.__post_init__.
                     return AttemptLease(
@@ -973,7 +1169,7 @@ class SessionTreeBudget:
                     generation_id=gen.id, lineage_id=gen.lineage_id,
                 )
             if turn.turn_ref_id is not None:
-                raise BudgetError("v3 turn lease cannot target non-v3 ledger")
+                raise BudgetError("v4 turn lease cannot target non-v4 ledger")
             if (ledger is None) != (turn.update.snapshot is None):
                 raise BudgetError("session tree budget changed after turn admission")
             if ledger is None:
@@ -1003,7 +1199,7 @@ class SessionTreeBudget:
             return lease.update
 
         try:
-            return await self._update(admit, committed)
+            return await self._update(admit, committed, allow_capacity_refusal=True)
         except BaseException:
             if result is not None:
                 # Publication may fail after admission. The requester did not
@@ -1030,9 +1226,9 @@ class SessionTreeBudget:
             ledger = box.ledger
             if ledger is None:
                 raise BudgetError("session tree budget missing during settlement")
-            if isinstance(ledger, _V3Ledger):
+            if isinstance(ledger, _V4Ledger):
                 if lease.generation_id is None or lease.lineage_id is None:
-                    raise BudgetError("attempt lease missing generation for v3 ledger")
+                    raise BudgetError("attempt lease missing generation for v4 ledger")
                 gen = ledger.generation(lease.generation_id)
                 if gen is None or gen.lineage_id != lease.lineage_id:
                     raise BudgetError("attempt lease generation mismatch")
@@ -1085,8 +1281,8 @@ class SessionTreeBudget:
 
         def retire(_epoch: int, _fd: int, box: _LedgerBox) -> None:
             ledger = box.ledger
-            if not isinstance(ledger, _V3Ledger):
-                raise BudgetError("v3 turn lease retirement requires v3 ledger")
+            if not isinstance(ledger, _V4Ledger):
+                raise BudgetError("v4 turn lease retirement requires v4 ledger")
             assert turn.generation_id is not None and turn.lineage_id is not None
             gen = ledger.generation(turn.generation_id)
             if gen is None or gen.lineage_id != turn.lineage_id:
@@ -1130,10 +1326,12 @@ class SessionTreeBudget:
             self._require_mutation(epoch)
             if box.ledger is None:
                 raise BudgetNotConfiguredError("session tree budget is not configured")
+            if _is_resident(box.ledger):
+                raise BudgetConflict(BudgetLimits.from_counters(box.ledger.snapshot().limits))
             ledger = (
                 box.ledger
-                if isinstance(box.ledger, _V3Ledger)
-                else _V3Ledger.from_legacy(box.ledger, self._utc_now())
+                if isinstance(box.ledger, _V4Ledger)
+                else _V4Ledger.from_legacy(box.ledger, self._utc_now())
             )
             try:
                 existing = read_receipt_if_present(
@@ -1268,19 +1466,17 @@ class SessionTreeBudget:
         Only the current root lease epoch can own live work. Children use that
         epoch, not their individual child-store epochs.
         """
-        def recover_tx(epoch: int, _fd: int, box: _LedgerBox) -> BudgetRecovery:
+        def recover_tx(_epoch: int, _fd: int, box: _LedgerBox) -> BudgetRecovery:
             execution.assert_owned(self._incarnation)
             if box.ledger is None:
                 return BudgetRecovery("absent", False, None, 0)
-            self._maybe_migrate_v3(epoch, box)
-            assert box.ledger is not None
             self._retire(box.ledger, self._foreign_incarnations(box.ledger))
             return self._recovery_for(box.ledger)
 
         return await run_must_complete_thread_call(lambda: self._transact(recover_tx))
 
     def _foreign_incarnations(self, ledger: _BudgetLedger) -> frozenset[str]:
-        if isinstance(ledger, _V3Ledger):
+        if isinstance(ledger, _V4Ledger):
             owners = {
                 item["owner_incarnation"]
                 for gen in ledger.generations
@@ -1291,7 +1487,7 @@ class SessionTreeBudget:
                          if m["owner_incarnation"] != self._incarnation)
 
     def _retire(self, ledger: _BudgetLedger, dead: frozenset[str]) -> BudgetSnapshot | BudgetWindowSnapshot | None:
-        if isinstance(ledger, _V3Ledger):
+        if isinstance(ledger, _V4Ledger):
             now = self._utc_now()
             changed = False
             for gen in ledger.generations:
@@ -1333,10 +1529,99 @@ class SessionTreeBudget:
         def retire(_epoch: int, _fd: int, box: _LedgerBox) -> tuple[BudgetSnapshot | BudgetWindowSnapshot | None, int | None]:
             if box.ledger is None:
                 return None, None
-            rev = box.ledger.configuration_revision if isinstance(box.ledger, _V3Ledger) else None
+            rev = box.ledger.configuration_revision if isinstance(box.ledger, _V4Ledger) else None
             return self._retire(box.ledger, dead_incarnations), rev
 
         snap, _rev = await self._update(
             retire, lambda pair: BudgetUpdate(pair[0], configuration_revision=pair[1]),
         )
         return snap
+
+    async def admit_assignments(
+        self, ids: Sequence[str], *, refusal_envelopes: Mapping[str, RelayEnvelope] | None = None,
+    ) -> AssignmentAdmissionBatch:
+        return await self._update(
+            lambda _, __, box: apply_admit_assignments(
+                box.ledger, ids, refusal_envelopes, is_timestamp=_timestamp,
+                error_factory=BudgetError, item_cls=AssignmentAdmissionItem, batch_cls=AssignmentAdmissionBatch,
+            ),
+            lambda batch: BudgetUpdate(batch.window_snapshot),
+        )
+
+    async def mark_assignments_started(
+        self,
+        ids: Sequence[str],
+        *,
+        authority_guard: Callable[[], AbstractContextManager[Any]] | None = None,
+    ) -> None:
+        await self._update(
+            lambda _, __, box: apply_mark_started(box.ledger, ids, is_timestamp=_timestamp, error_factory=BudgetError),
+            BudgetUpdate,
+            around_transact=authority_guard,
+        )
+
+    async def stage_terminal_reply(
+        self, assignment_id: str, reason: ResidentReplyReason, envelope: RelayEnvelope,
+    ) -> ReplyIntent:
+        return (await self.stage_terminal_replies(reason, {assignment_id: envelope}))[assignment_id]
+
+    async def stage_terminal_replies(
+        self, reason: ResidentReplyReason, envelopes: Mapping[str, RelayEnvelope],
+    ) -> dict[str, ReplyIntent]:
+        """Stage immutable terminal intents together, before any remote send."""
+        def stage(_epoch: int, _fd: int, box: _LedgerBox):
+            ledger = box.ledger
+            return {
+                aid: apply_stage_terminal_reply(
+                    ledger, aid, reason, envelope, is_timestamp=_timestamp, error_factory=BudgetError,
+                )
+                for aid, envelope in envelopes.items()
+            }, ledger.snapshot() if ledger is not None else None
+
+        intents, _ = await self._update(stage, lambda result: BudgetUpdate(result[1]))
+        return intents
+
+    async def mark_replies_accepted(self, assignment_ids: Sequence[str]) -> None:
+        """Publish one atomic acceptance for replies already proven delivered."""
+        await self._update(
+            lambda _, __, box: apply_mark_replies_accepted(
+                box.ledger, assignment_ids, is_timestamp=_timestamp, error_factory=BudgetError,
+            ),
+            BudgetUpdate,
+        )
+
+    async def finish_assignment(self, assignment_id: str) -> None:
+        await self.finish_assignments((assignment_id,))
+
+    async def finish_assignments(self, assignment_ids: Sequence[str]) -> None:
+        """Retire a batch of assignments whose completion is already durable."""
+        await self._update(
+            lambda _, __, box: apply_finish_assignments(box.ledger, assignment_ids, error_factory=BudgetError),
+            BudgetUpdate,
+        )
+
+    async def open_resident(self, execution: SessionExecutionLease) -> BudgetWindowSnapshot:
+        """Open and recover an existing exact version-3 resident budget without creating or upgrading."""
+        def _open(_epoch: int, _fd: int, box: _LedgerBox) -> BudgetWindowSnapshot:
+            ledger = box.ledger
+            execution.assert_owned(self._incarnation)
+            if (
+                ledger is None or not isinstance(ledger, _WindowLedger) or ledger.version != 3
+                or ledger.limits != _RESIDENT_LIMIT_DICT or ledger.policy != RESIDENT_WINDOW_POLICY
+                or ledger.assignment_limit != RESIDENT_ASSIGNMENT_LIMIT
+            ):
+                raise ResidentBudgetMissingError("resident assignment budget is not configured")
+            snapshot = self._retire(ledger, self._foreign_incarnations(ledger))
+            assert isinstance(snapshot, BudgetWindowSnapshot)
+            return snapshot
+
+        return await run_must_complete_thread_call(lambda: self._transact(_open))
+
+    async def resident_reconciliation(self) -> tuple[ResidentReconciliation, ...]:
+        def read(_epoch: int, _fd: int, box: _LedgerBox) -> tuple[ResidentReconciliation, ...]:
+            ledger = box.ledger
+            if not isinstance(ledger, _WindowLedger) or ledger.version != 3:
+                raise BudgetError("resident assignment budget is not configured")
+            return tuple(ResidentReconciliation.from_stored(row) for row in ledger.reconciliation)
+
+        return await run_must_complete_thread_call(lambda: self._transact(read))

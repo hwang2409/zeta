@@ -1,4 +1,4 @@
-"""Legacy v1/v2 session-tree budget ledgers and event parsers."""
+"""Legacy v1/v2 and resident v3 session-tree budget ledgers and event parsers."""
 
 from __future__ import annotations
 
@@ -10,7 +10,15 @@ from typing import Any, Literal
 
 from ...storage_format import ACCEPTED_KEY_SETS
 from ._receipts import is_hex64
-from ._v3 import window_event_id_v2
+from ._resident import (
+    RESIDENT_ASSIGNMENT_LIMIT,
+    ResidentAssignmentSnapshot,
+    project_assignment_snapshot,
+    project_publication_bytes,
+    validate_assignment_ids,
+    validate_reconciliation_list,
+)
+from ._v4 import window_event_id_v2
 
 _DAY = timedelta(days=1)
 
@@ -113,6 +121,10 @@ class _Ledger:
         }
         return _ledger_bytes(data)
 
+    def encode_checked(self) -> tuple[bytes, int]:
+        raw = self.encode()
+        return raw, len(raw)
+
     def tick(self, now: datetime) -> str:
         from . import _stamp
 
@@ -145,10 +157,15 @@ class _Ledger:
         ))
 
 
+_V2_KEYS = ACCEPTED_KEY_SETS["zeta.session_tree_budget_windows_v1"] - {"resident_reconciliation"}
+_V3_KEYS = ACCEPTED_KEY_SETS["zeta.session_tree_budget_windows_v1"]
+
+
 @dataclass(slots=True)
 class _Bucket:
     used: dict[str, int]
     updated_at: str
+    assignment_ids: list[str] | None = None
 
     def validate(
         self, window: str, current: str, limits: dict | None, in_flight: int, *, allow_over_limit: bool = False,
@@ -164,6 +181,12 @@ class _Bucket:
                               (self.used["requests"] - in_flight) * _MAX_ATTEMPT_TOKENS)):
             raise _invalid()
 
+    def to_stored(self) -> dict[str, Any]:
+        row: dict[str, Any] = {"used": self.used, "updated_at": self.updated_at}
+        if self.assignment_ids is not None:
+            row["assignment_ids"] = self.assignment_ids
+        return row
+
 
 @dataclass(slots=True)
 class _WindowLedger:
@@ -174,6 +197,9 @@ class _WindowLedger:
     windows: dict[str, _Bucket]
     markers: list[dict[str, str]]
     outbox: list[dict[str, Any]]
+    version: int = 2
+    assignment_limit: int | None = None
+    reconciliation: list[dict[str, Any]] = field(default_factory=list)
     dirty: bool = field(init=False, default=False)
     _observed_at: str = field(init=False, default="")
 
@@ -187,22 +213,62 @@ class _WindowLedger:
                    {current: _Bucket(dict.fromkeys(_METRICS, 0), _stamp(now))}, [], [])
 
     @classmethod
+    def initial_resident(cls, root: str, now: datetime) -> _WindowLedger:
+        from . import _METRICS, _RESIDENT_LIMIT_DICT, RESIDENT_WINDOW_POLICY, _stamp
+
+        current = now.date().isoformat()
+        _window_date(current)
+        return cls(
+            root,
+            dict(_RESIDENT_LIMIT_DICT),
+            RESIDENT_WINDOW_POLICY,
+            current,
+            {current: _Bucket(dict.fromkeys(_METRICS, 0), _stamp(now), assignment_ids=[])},
+            [],
+            [],
+            version=3,
+            assignment_limit=RESIDENT_ASSIGNMENT_LIMIT,
+            reconciliation=[],
+        )
+
+    @classmethod
     def parse(cls, value: object, root: str) -> _WindowLedger:
         from . import (
+            _MAX_BYTES,
             _MAX_LIMIT,
             _METRICS,
+            _RESIDENT_LIMIT_DICT,
+            RESIDENT_WINDOW_POLICY,
             BudgetWindowPolicy,
             _count,
             _invalid,
             _object,
+            _timestamp,
         )
 
-        data = _object(value, *ACCEPTED_KEY_SETS["zeta.session_tree_budget_windows_v1"])
-        if not _count(data["version"], 2, 2) or data["root_session_id"] != root:
+        if type(value) is not dict:
             raise _invalid()
-        config = _object(data["config"], "limits", "policy")
+        version = value.get("version")
+        if _count(version, 2, 2):
+            data = _object(value, *_V2_KEYS)
+        elif _count(version, 3, 3):
+            data = _object(value, *_V3_KEYS)
+        else:
+            raise _invalid()
+        if data["root_session_id"] != root:
+            raise _invalid()
+        if version == 2:
+            config = _object(data["config"], "limits", "policy")
+            assignment_limit = None
+        else:
+            config = _object(data["config"], "limits", "policy", "assignment_limit")
+            assignment_limit = config["assignment_limit"]
+            if not _count(assignment_limit, RESIDENT_ASSIGNMENT_LIMIT, RESIDENT_ASSIGNMENT_LIMIT):
+                raise _invalid()
         limits = _object(config["limits"], *_METRICS)
         policy = BudgetWindowPolicy.from_mapping(config["policy"])
+        if version == 3 and (limits != _RESIDENT_LIMIT_DICT or policy != RESIDENT_WINDOW_POLICY):
+            raise _invalid()
         current, windows, markers, outbox = (
             data[k] for k in ("current_window_id", "windows", "in_flight_attempts", "outbox")
         )
@@ -216,9 +282,30 @@ class _WindowLedger:
             _window_date(window)
             if window > current:
                 raise _invalid()
-            row = _object(bucket, "used", "updated_at")
-            buckets[window] = _Bucket(_object(row["used"], *_METRICS), row["updated_at"])
-        ledger = cls(root, limits, policy, current, buckets, markers, outbox)
+            if version == 3 and window == current:
+                row = _object(bucket, "used", "updated_at", "assignment_ids")
+                try:
+                    assignment_ids = validate_assignment_ids(row["assignment_ids"])
+                except ValueError:
+                    raise _invalid() from None
+                buckets[window] = _Bucket(
+                    _object(row["used"], *_METRICS), row["updated_at"], assignment_ids=list(assignment_ids),
+                )
+            else:
+                row = _object(bucket, "used", "updated_at")
+                buckets[window] = _Bucket(_object(row["used"], *_METRICS), row["updated_at"])
+        reconciliation: list[dict[str, Any]] = []
+        if version == 3:
+            try:
+                reconciliation = validate_reconciliation_list(
+                    data["resident_reconciliation"], current, _timestamp,
+                )
+            except ValueError:
+                raise _invalid() from None
+        ledger = cls(
+            root, limits, policy, current, buckets, markers, outbox,
+            version=version, assignment_limit=assignment_limit, reconciliation=reconciliation,
+        )
         counts, latest_marker = ledger._validate_markers()
         for window, bucket in buckets.items():
             bucket.validate(window, current, limits, counts.get(window, 0))
@@ -227,6 +314,10 @@ class _WindowLedger:
         referenced = ledger._validate_outbox()
         if buckets.keys() != {current, *counts, *referenced}:
             raise _invalid()
+        if version == 3:
+            raw, projected = ledger.encode_checked()
+            if len(raw) > _MAX_BYTES or projected > _MAX_BYTES:
+                raise _invalid()
         return ledger
 
     def _validate_markers(self) -> tuple[dict[str, int], dict[str, str]]:
@@ -281,15 +372,48 @@ class _WindowLedger:
             referenced.add(window)
         return referenced
 
+    def _payload(self) -> dict[str, Any]:
+        config: dict[str, Any] = {"limits": self.limits, "policy": self.policy.to_wire()}
+        if self.version == 3:
+            assert self.assignment_limit is not None
+            config["assignment_limit"] = self.assignment_limit
+        payload: dict[str, Any] = {
+            "version": self.version,
+            "root_session_id": self.root,
+            "config": config,
+            "current_window_id": self.current,
+            "windows": {k: v.to_stored() for k, v in self.windows.items()},
+            "in_flight_attempts": self.markers,
+            "outbox": self.outbox,
+        }
+        if self.version == 3:
+            payload["resident_reconciliation"] = self.reconciliation
+        return payload
+
     def encode(self) -> bytes:
         from . import _ledger_bytes
 
-        return _ledger_bytes({
-            "version": 2, "root_session_id": self.root,
-            "config": {"limits": self.limits, "policy": self.policy.to_wire()},
-            "current_window_id": self.current, "windows": {k: asdict(v) for k, v in self.windows.items()},
-            "in_flight_attempts": self.markers, "outbox": self.outbox,
-        }, canonical=True)
+        return _ledger_bytes(self._payload(), canonical=True)
+
+    def encode_checked(self, *, extra_reconciliation: int = 0) -> tuple[bytes, int]:
+        from . import _MAX_ATTEMPT_TOKENS, _invalid, _raw_ledger_bytes
+
+        if self.version != 3:
+            raw = self.encode()
+            return raw, len(raw)
+        raw = _raw_ledger_bytes(self._payload(), canonical=True)
+        return raw, project_publication_bytes(
+            self, raw, extra_reconciliation, max_attempt_tokens=_MAX_ATTEMPT_TOKENS, invalid=_invalid,
+        )
+
+    def can_publish(self, *, extra_reconciliation: int) -> bool:
+        from . import _MAX_BYTES, BudgetError
+
+        try:
+            raw, projected = self.encode_checked(extra_reconciliation=extra_reconciliation)
+        except BudgetError:
+            return False
+        return len(raw) <= _MAX_BYTES and projected <= _MAX_BYTES
 
     def advance(self, now: datetime) -> None:
         from . import _METRICS, _stamp
@@ -300,7 +424,11 @@ class _WindowLedger:
             return
         skipped = (_window_date(day) - _window_date(self.current)).days - 1
         previous, self.current = self.current, day
-        self.windows[day] = _Bucket(dict.fromkeys(_METRICS, 0), self._observed_at)
+        if self.version == 3:
+            self.windows[previous].assignment_ids = None
+            self.windows[day] = _Bucket(dict.fromkeys(_METRICS, 0), self._observed_at, assignment_ids=[])
+        else:
+            self.windows[day] = _Bucket(dict.fromkeys(_METRICS, 0), self._observed_at)
         self.dirty = True
         self._emit("renewal", self.snapshot(), previous_window_id=previous, skipped_windows=skipped)
 
@@ -322,10 +450,24 @@ class _WindowLedger:
     def snapshot(self, window: str | None = None) -> Any:
         window = window or self.current
         bucket = self.windows[window]
-        return self._snapshot(window, bucket.used,
-                              sum(m["window_id"] == window for m in self.markers), bucket.updated_at)
+        assignments = project_assignment_snapshot(self) if self.version == 3 and window == self.current else None
+        return self._snapshot(
+            window,
+            bucket.used,
+            sum(m["window_id"] == window for m in self.markers),
+            bucket.updated_at,
+            assignments=assignments,
+        )
 
-    def _snapshot(self, window: str, used: dict, in_flight: int, stamp: str) -> Any:
+    def _snapshot(
+        self,
+        window: str,
+        used: dict,
+        in_flight: int,
+        stamp: str,
+        *,
+        assignments: ResidentAssignmentSnapshot | None = None,
+    ) -> Any:
         from . import _METRICS, BudgetCounters, BudgetWindowSnapshot
 
         exhausted = tuple(m for m in _METRICS if used[m] >= self.limits[m])
@@ -338,13 +480,20 @@ class _WindowLedger:
             BudgetCounters(**{m: max(0, self.limits[m] - used[m]) for m in _METRICS}),
             exhausted, in_flight, stamp,
             next((p for p in self.policy.warning_percents if p > percent), None) if not exhausted else None,
+            assignments=assignments,
         )
 
+    def _event_payload(self, transition: str, snapshot: Any, **detail: Any) -> dict[str, Any]:
+        return {
+            "transition": transition,
+            "event_id": _window_event_id(self.root, snapshot.window_id, transition, detail),
+            "window_id": snapshot.window_id,
+            "session_tree_budget_window": snapshot.to_wire(),
+            **detail,
+        }
+
     def _emit(self, transition: str, snapshot: Any, **detail: Any) -> None:
-        self.outbox.append({
-            "transition": transition, "event_id": _window_event_id(self.root, snapshot.window_id, transition, detail),
-            "window_id": snapshot.window_id, "session_tree_budget_window": snapshot.to_wire(), **detail,
-        })
+        self.outbox.append(self._event_payload(transition, snapshot, **detail))
 
     def charge(self, metric: Any, amount: int, source: Any, window: str | None = None) -> Any:
         from . import BudgetUpdate
@@ -398,6 +547,8 @@ def parse_window_event(value: object) -> Any:
             raise _invalid()
     base = ("generation_id",) if is_v2 else ()
     row = _object(value, *base, "transition", "event_id", "window_id", "session_tree_budget_window", *extra)
+    if type(row["session_tree_budget_window"]) is dict and "assignments" in row["session_tree_budget_window"]:
+        raise _invalid()
     snapshot = BudgetWindowSnapshot.from_wire(row["session_tree_budget_window"])
     window = snapshot.window_id
     if is_v2:

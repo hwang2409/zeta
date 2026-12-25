@@ -1,4 +1,4 @@
-"""Version 3 generation-aware ledger model for durable root budget mutation."""
+"""Version 4 generation-aware ledger model for durable root budget mutation."""
 
 from __future__ import annotations
 
@@ -32,7 +32,7 @@ def validate_committed_result(
     *,
     max_generation_id: int | None = None,
 ) -> dict[str, Any]:
-    """Validate closed zeta.session_tree_budget_v3.committed object."""
+    """Validate closed zeta.session_tree_budget_v4.committed object."""
     from . import (
         _MAX_LIMIT,
         BudgetSnapshot,
@@ -43,7 +43,7 @@ def validate_committed_result(
         _timestamp,
     )
 
-    row = _object(value, *ACCEPTED_KEY_SETS["zeta.session_tree_budget_v3.committed"])
+    row = _object(value, *ACCEPTED_KEY_SETS["zeta.session_tree_budget_v4.committed"])
     if (
         row["session_id"] != root_session_id
         or row["duplicate"] is not False
@@ -78,7 +78,7 @@ def validate_committed_result(
 
 
 @dataclass(slots=True)
-class _V3Lineage:
+class _V4Lineage:
     id: int
     mode: Literal["cumulative", "utc_day"]
     used: dict[str, int] | None = None
@@ -100,12 +100,12 @@ class _V3Lineage:
             "id": self.id,
             "mode": "utc_day",
             "current_window_id": self.current_window_id,
-            "windows": {k: asdict(v) for k, v in sorted(self.windows.items())},
+            "windows": {k: v.to_stored() for k, v in sorted(self.windows.items())},
         }
 
 
 @dataclass(slots=True)
-class _V3Generation:
+class _V4Generation:
     id: int
     lineage_id: int
     status: Literal["active", "settlement_only"]
@@ -131,7 +131,7 @@ class _V3Generation:
 
 
 @dataclass(slots=True)
-class _V3Ledger:
+class _V4Ledger:
     root: str
     state: Literal["active", "cleared"]
     configuration_revision: int
@@ -139,47 +139,18 @@ class _V3Ledger:
     continuation_lineage_id: int | None
     next_generation_id: int
     next_lineage_id: int
-    lineages: list[_V3Lineage]
-    generations: list[_V3Generation]
+    lineages: list[_V4Lineage]
+    generations: list[_V4Generation]
     last_mutation: dict[str, Any] | None
     updated_at: str
     dirty: bool = field(init=False, default=False)
 
     @classmethod
-    def initial(cls, root: str, limits: dict[str, int], policy: Any, now: datetime) -> _V3Ledger:
-        from . import _METRICS, _Bucket, _stamp, _window_date
-
-        stamp = _stamp(now)
-        if policy is None:
-            lineage = _V3Lineage(
-                id=1, mode="cumulative", used=dict.fromkeys(_METRICS, 0), updated_at=stamp,
-            )
-        else:
-            day = now.date().isoformat()
-            _window_date(day)
-            lineage = _V3Lineage(
-                id=1, mode="utc_day", current_window_id=day,
-                windows={day: _Bucket(dict.fromkeys(_METRICS, 0), stamp)},
-            )
-        gen = _V3Generation(
-            id=1, lineage_id=1, status="active", limits=dict(limits), policy=policy,
-            admitted_turns=[], in_flight_attempts=[], outbox=[], created_at=stamp,
-        )
-        ledger = cls(
-            root=root, state="active", configuration_revision=0,
-            active_generation_id=1, continuation_lineage_id=1,
-            next_generation_id=2, next_lineage_id=2,
-            lineages=[lineage], generations=[gen], last_mutation=None, updated_at=stamp,
-        )
-        ledger.dirty = True
-        return ledger
-
-    @classmethod
-    def from_legacy(cls, legacy: Any, now: datetime) -> _V3Ledger:
+    def from_legacy(cls, legacy: Any, now: datetime) -> _V4Ledger:
         from . import _Bucket, _Ledger, _stamp
 
         if isinstance(legacy, _Ledger):
-            lineage = _V3Lineage(
+            lineage = _V4Lineage(
                 id=1, mode="cumulative", used=dict(legacy.used), updated_at=legacy.updated_at,
             )
             markers = sorted(
@@ -197,7 +168,7 @@ class _V3Ledger:
                 ),
                 key=lambda item: item["id"],
             )
-            gen = _V3Generation(
+            gen = _V4Generation(
                 id=1, lineage_id=1, status="active", limits=dict(legacy.limits), policy=None,
                 admitted_turns=[], in_flight_attempts=markers, outbox=[], created_at=legacy.updated_at,
             )
@@ -209,10 +180,14 @@ class _V3Ledger:
             )
             ledger.dirty = True
             return ledger
-        # _WindowLedger (v2)
+        # _WindowLedger (v2). A resident version-3 ledger never becomes a generation ledger.
+        if legacy.version != 2:
+            from . import BudgetError
+
+            raise BudgetError("resident session tree budget cannot migrate to version 4")
         buckets = {k: _Bucket(dict(b.used), b.updated_at) for k, b in legacy.windows.items()}
         updated_at = max((b.updated_at for b in buckets.values()), default=_stamp(now))
-        lineage = _V3Lineage(
+        lineage = _V4Lineage(
             id=1, mode="utc_day", current_window_id=legacy.current, windows=buckets,
         )
         markers = sorted(
@@ -238,7 +213,7 @@ class _V3Ledger:
             )
             outbox.append(converted)
         outbox.sort(key=lambda item: item["event_id"])
-        gen = _V3Generation(
+        gen = _V4Generation(
             id=1, lineage_id=1, status="active", limits=dict(legacy.limits), policy=legacy.policy,
             admitted_turns=[], in_flight_attempts=markers, outbox=outbox, created_at=updated_at,
         )
@@ -252,7 +227,7 @@ class _V3Ledger:
         return ledger
 
     @classmethod
-    def parse(cls, value: object, root: str) -> _V3Ledger:
+    def parse(cls, value: object, root: str) -> _V4Ledger:
         from . import (
             _MAX_ATTEMPT_TOKENS,
             _MAX_LIMIT,
@@ -272,9 +247,9 @@ class _V3Ledger:
             parse_window_event,
         )
 
-        data = _object(value, *ACCEPTED_KEY_SETS["zeta.session_tree_budget_v3"])
+        data = _object(value, *ACCEPTED_KEY_SETS["zeta.session_tree_budget_v4"])
         if (
-            not _count(data["version"], 3, 3)
+            not _count(data["version"], 4, 4)
             or data["root_session_id"] != root
             or data["state"] not in ("active", "cleared")
             or not _count(data["configuration_revision"], 0, _MAX_LIMIT)
@@ -300,7 +275,7 @@ class _V3Ledger:
         else:
             if last_mut is None:
                 raise _invalid()
-            lm = _object(last_mut, *ACCEPTED_KEY_SETS["zeta.session_tree_budget_v3.last_mutation"])
+            lm = _object(last_mut, *ACCEPTED_KEY_SETS["zeta.session_tree_budget_v4.last_mutation"])
             if not is_hex64(lm["operation_digest"]) or not is_hex64(lm["request_identity_digest"]):
                 raise _invalid()
             committed = validate_committed_result(
@@ -314,15 +289,15 @@ class _V3Ledger:
                 raise _invalid()
 
         # Parse lineages sorted strictly ascending by numeric id.
-        lineages: list[_V3Lineage] = []
-        lineage_map: dict[int, _V3Lineage] = {}
+        lineages: list[_V4Lineage] = []
+        lineage_map: dict[int, _V4Lineage] = {}
         prev_lid = 0
         for raw_lin in data["lineages"]:
             if type(raw_lin) is not dict:
                 raise _invalid()
             mode = raw_lin.get("mode")
             if mode == "cumulative":
-                lin = _object(raw_lin, *ACCEPTED_KEY_SETS["zeta.session_tree_budget_v3.lineage_cumulative"])
+                lin = _object(raw_lin, *ACCEPTED_KEY_SETS["zeta.session_tree_budget_v4.lineage_cumulative"])
                 lid = lin["id"]
                 used = _object(lin["used"], *_METRICS)
                 if (
@@ -331,9 +306,9 @@ class _V3Ledger:
                     or not _timestamp(lin["updated_at"])
                 ):
                     raise _invalid()
-                parsed_lin = _V3Lineage(id=lid, mode="cumulative", used=used, updated_at=lin["updated_at"])
+                parsed_lin = _V4Lineage(id=lid, mode="cumulative", used=used, updated_at=lin["updated_at"])
             elif mode == "utc_day":
-                lin = _object(raw_lin, *ACCEPTED_KEY_SETS["zeta.session_tree_budget_v3.lineage_utc_day"])
+                lin = _object(raw_lin, *ACCEPTED_KEY_SETS["zeta.session_tree_budget_v4.lineage_utc_day"])
                 lid = lin["id"]
                 cur = lin["current_window_id"]
                 raw_windows = lin["windows"]
@@ -352,7 +327,7 @@ class _V3Ledger:
                         raise _invalid()
                     b_row = _object(w_val, "used", "updated_at")
                     buckets[w_id] = _Bucket(_object(b_row["used"], *_METRICS), b_row["updated_at"])
-                parsed_lin = _V3Lineage(id=lid, mode="utc_day", current_window_id=cur, windows=buckets)
+                parsed_lin = _V4Lineage(id=lid, mode="utc_day", current_window_id=cur, windows=buckets)
             else:
                 raise _invalid()
             prev_lid = lid
@@ -360,10 +335,10 @@ class _V3Ledger:
             lineage_map[lid] = parsed_lin
 
         # Parse generations sorted strictly ascending by numeric id.
-        generations: list[_V3Generation] = []
-        gen_map: dict[int, _V3Generation] = {}
+        generations: list[_V4Generation] = []
+        gen_map: dict[int, _V4Generation] = {}
         prev_gid = 0
-        active_gens: list[_V3Generation] = []
+        active_gens: list[_V4Generation] = []
         global_turn_ids: set[str] = set()
         global_marker_ids: set[str] = set()
         global_slots: set[tuple[str, str]] = set()
@@ -378,7 +353,7 @@ class _V3Ledger:
         }
 
         for raw_gen in data["generations"]:
-            gen_row = _object(raw_gen, *ACCEPTED_KEY_SETS["zeta.session_tree_budget_v3.generation"])
+            gen_row = _object(raw_gen, *ACCEPTED_KEY_SETS["zeta.session_tree_budget_v4.generation"])
             gid = gen_row["id"]
             lid = gen_row["lineage_id"]
             g_status = gen_row["status"]
@@ -413,7 +388,7 @@ class _V3Ledger:
             # Validate admitted_turns (sorted by hex id).
             prev_tid = ""
             for raw_turn in turns:
-                t = _object(raw_turn, *ACCEPTED_KEY_SETS["zeta.session_tree_budget_v3.admitted_turn"])
+                t = _object(raw_turn, *ACCEPTED_KEY_SETS["zeta.session_tree_budget_v4.admitted_turn"])
                 tid = t["id"]
                 BudgetSource(t["source_session_id"], t["source_kind"])
                 if (
@@ -432,7 +407,7 @@ class _V3Ledger:
             # Validate in_flight_attempts markers (sorted by hex id).
             prev_mid = ""
             for raw_marker in markers:
-                m = _object(raw_marker, *ACCEPTED_KEY_SETS["zeta.session_tree_budget_v3.marker"])
+                m = _object(raw_marker, *ACCEPTED_KEY_SETS["zeta.session_tree_budget_v4.marker"])
                 mid = m["id"]
                 src = BudgetSource(m["source_session_id"], m["source_kind"])
                 slot = _attempt_slot(src.session_id, src.kind)
@@ -494,7 +469,7 @@ class _V3Ledger:
                 global_event_ids.add(eid)
                 win_referenced[lid].add(w_id)
 
-            gen = _V3Generation(
+            gen = _V4Generation(
                 id=gid, lineage_id=lid, status=g_status, limits=limits, policy=policy,
                 admitted_turns=turns, in_flight_attempts=markers, outbox=outbox, created_at=created_at,
             )
@@ -560,13 +535,13 @@ class _V3Ledger:
             last_mutation=last_mut, updated_at=updated_at,
         )
 
-    def lineage(self, lineage_id: int) -> _V3Lineage | None:
+    def lineage(self, lineage_id: int) -> _V4Lineage | None:
         return next((lin for lin in self.lineages if lin.id == lineage_id), None)
 
-    def generation(self, generation_id: int) -> _V3Generation | None:
+    def generation(self, generation_id: int) -> _V4Generation | None:
         return next((gen for gen in self.generations if gen.id == generation_id), None)
 
-    def active_generation(self) -> _V3Generation | None:
+    def active_generation(self) -> _V4Generation | None:
         if self.active_generation_id is None:
             return None
         return self.generation(self.active_generation_id)
@@ -588,7 +563,7 @@ class _V3Ledger:
                 count += sum(1 for m in gen.in_flight_attempts if m["window_id"] == window_id)
         return count
 
-    def generation_snapshot(self, gen: _V3Generation, window: str | None = None) -> Any:
+    def generation_snapshot(self, gen: _V4Generation, window: str | None = None) -> Any:
         from . import (
             _DAY,
             _METRICS,
@@ -669,7 +644,7 @@ class _V3Ledger:
                 snap = self.generation_snapshot(active, day)
                 self._emit_outbox(active, "renewal", snap, previous_window_id=previous, skipped_windows=skipped)
 
-    def _emit_outbox(self, gen: _V3Generation, transition: str, snapshot: Any, **detail: Any) -> None:
+    def _emit_outbox(self, gen: _V4Generation, transition: str, snapshot: Any, **detail: Any) -> None:
         row = {
             "generation_id": gen.id,
             "transition": transition,
@@ -701,7 +676,7 @@ class _V3Ledger:
         return bucket.updated_at
 
     def charge(
-        self, gen: _V3Generation, metric: str, amount: int, source: Any, now: datetime,
+        self, gen: _V4Generation, metric: str, amount: int, source: Any, now: datetime,
         *, window: str | None = None,
     ) -> Any:
         from . import _CROSSINGS, _METRICS, BudgetCrossing, BudgetUpdate, _crossed
@@ -737,7 +712,7 @@ class _V3Ledger:
             self._emit_outbox(gen, "exhausted", snap, **detail)
         return BudgetUpdate(self.active_snapshot(), (), configuration_revision=self.configuration_revision)
 
-    def used_for(self, gen: _V3Generation) -> dict[str, int]:
+    def used_for(self, gen: _V4Generation) -> dict[str, int]:
         lin = self.lineage(gen.lineage_id)
         assert lin is not None
         if lin.mode == "cumulative":
@@ -815,13 +790,13 @@ class _V3Ledger:
                 lid = self.next_lineage_id
                 self.next_lineage_id += 1
                 if requested_mode == "cumulative":
-                    lineage = _V3Lineage(
+                    lineage = _V4Lineage(
                         id=lid, mode="cumulative", used=dict.fromkeys(_METRICS, 0), updated_at=stamp,
                     )
                 else:
                     day = now.date().isoformat()
                     _window_date(day)
-                    lineage = _V3Lineage(
+                    lineage = _V4Lineage(
                         id=lid, mode="utc_day", current_window_id=day,
                         windows={day: _Bucket(dict.fromkeys(_METRICS, 0), stamp)},
                     )
@@ -829,7 +804,7 @@ class _V3Ledger:
                 self.lineages.sort(key=lambda item: item.id)
             gid = self.next_generation_id
             self.next_generation_id += 1
-            new_gen = _V3Generation(
+            new_gen = _V4Generation(
                 id=gid,
                 lineage_id=lineage.id,
                 status="active",
@@ -881,7 +856,7 @@ class _V3Ledger:
 
         self.prune()
         payload = {
-            "version": 3,
+            "version": 4,
             "root_session_id": self.root,
             "state": self.state,
             "configuration_revision": self.configuration_revision,
@@ -895,3 +870,7 @@ class _V3Ledger:
             "updated_at": self.updated_at,
         }
         return _ledger_bytes(payload, canonical=True)
+
+    def encode_checked(self) -> tuple[bytes, int]:
+        raw = self.encode()
+        return raw, len(raw)

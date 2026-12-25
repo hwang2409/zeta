@@ -1092,6 +1092,405 @@
       ],
       "type": "object"
     },
+    "ResidentAssignmentBudget": {
+      "additionalProperties": false,
+      "properties": {
+        "ends_at": {
+          "format": "date-time",
+          "pattern": "Z$",
+          "type": "string"
+        },
+        "limit": {
+          "const": 200
+        },
+        "reconciling": {
+          "maximum": 512,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "remaining": {
+          "maximum": 200,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "starts_at": {
+          "format": "date-time",
+          "pattern": "Z$",
+          "type": "string"
+        },
+        "used": {
+          "maximum": 200,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "window_id": {
+          "format": "date",
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+          "type": "string"
+        }
+      },
+      "required": [
+        "ends_at",
+        "limit",
+        "reconciling",
+        "remaining",
+        "starts_at",
+        "used",
+        "window_id"
+      ],
+      "type": "object"
+    },
+    "ResidentHealth": {
+      "additionalProperties": false,
+      "properties": {
+        "assignments": {
+          "$ref": "#/$defs/ResidentAssignmentBudget"
+        },
+        "inbox": {
+          "additionalProperties": false,
+          "properties": {
+            "reason": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "assignment_budget_missing",
+                    "assignment_budget_unreadable",
+                    "relay_offline",
+                    "relay_credentials_unavailable",
+                    "relay_credentials_invalid",
+                    "project_inbox_error",
+                    "provider_credentials_unavailable",
+                    "provider_auth_failed",
+                    "provider_offline",
+                    "budget_exhausted",
+                    "runtime_error"
+                  ]
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "state": {
+              "enum": [
+                "healthy",
+                "degraded",
+                "closed"
+              ]
+            },
+            "turn": {
+              "enum": [
+                "idle",
+                "scheduled",
+                "running",
+                "stopping"
+              ]
+            }
+          },
+          "required": [
+            "reason",
+            "state",
+            "turn"
+          ],
+          "type": "object"
+        },
+        "last_turn": {
+          "additionalProperties": false,
+          "properties": {
+            "ended_at": {
+              "anyOf": [
+                {
+                  "format": "date-time",
+                  "pattern": "Z$",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "error_code": {
+              "anyOf": [
+                {
+                  "pattern": "^[a-z0-9_]{1,64}$",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "outcome": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "completed",
+                    "refused",
+                    "canceled",
+                    "interrupted",
+                    "failed"
+                  ]
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "started_at": {
+              "anyOf": [
+                {
+                  "format": "date-time",
+                  "pattern": "Z$",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "ended_at",
+            "error_code",
+            "outcome",
+            "started_at"
+          ],
+          "type": "object"
+        },
+        "memory": {
+          "additionalProperties": false,
+          "properties": {
+            "automatic": {
+              "const": false
+            }
+          },
+          "required": [
+            "automatic"
+          ],
+          "type": "object"
+        },
+        "process": {
+          "additionalProperties": false,
+          "properties": {
+            "exit_code": {
+              "anyOf": [
+                {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "pid": {
+              "minimum": 1,
+              "type": "integer"
+            },
+            "started_at": {
+              "format": "date-time",
+              "pattern": "Z$",
+              "type": "string"
+            },
+            "state": {
+              "enum": [
+                "starting",
+                "ready",
+                "degraded",
+                "stopping",
+                "stopped",
+                "failed",
+                "stale"
+              ]
+            },
+            "updated_at": {
+              "format": "date-time",
+              "pattern": "Z$",
+              "type": "string"
+            }
+          },
+          "required": [
+            "exit_code",
+            "pid",
+            "started_at",
+            "state",
+            "updated_at"
+          ],
+          "type": "object"
+        },
+        "project_id": {
+          "pattern": "^p_[0-9a-f]{32}$",
+          "type": "string"
+        },
+        "provider": {
+          "additionalProperties": false,
+          "properties": {
+            "reason": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "assignment_budget_missing",
+                    "assignment_budget_unreadable",
+                    "relay_offline",
+                    "relay_credentials_unavailable",
+                    "relay_credentials_invalid",
+                    "project_inbox_error",
+                    "provider_credentials_unavailable",
+                    "provider_auth_failed",
+                    "provider_offline",
+                    "budget_exhausted",
+                    "runtime_error"
+                  ]
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "state": {
+              "enum": [
+                "ready",
+                "degraded",
+                "unknown"
+              ]
+            }
+          },
+          "required": [
+            "reason",
+            "state"
+          ],
+          "type": "object"
+        },
+        "relay": {
+          "additionalProperties": false,
+          "properties": {
+            "address": {
+              "anyOf": [
+                {
+                  "maxLength": 194,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "reason": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "assignment_budget_missing",
+                    "assignment_budget_unreadable",
+                    "relay_offline",
+                    "relay_credentials_unavailable",
+                    "relay_credentials_invalid",
+                    "project_inbox_error",
+                    "provider_credentials_unavailable",
+                    "provider_auth_failed",
+                    "provider_offline",
+                    "budget_exhausted",
+                    "runtime_error"
+                  ]
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "state": {
+              "enum": [
+                "off",
+                "joining",
+                "live",
+                "reconnecting",
+                "degraded",
+                "closed"
+              ]
+            }
+          },
+          "required": [
+            "address",
+            "reason",
+            "state"
+          ],
+          "type": "object"
+        },
+        "schema": {
+          "const": "zeta.resident_health_v1"
+        },
+        "session_id": {
+          "pattern": "^[0-9a-f]{32}$",
+          "type": "string"
+        },
+        "tokens": {
+          "additionalProperties": false,
+          "properties": {
+            "ends_at": {
+              "format": "date-time",
+              "pattern": "Z$",
+              "type": "string"
+            },
+            "in_flight": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "limit": {
+              "const": 5000000
+            },
+            "remaining": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "starts_at": {
+              "format": "date-time",
+              "pattern": "Z$",
+              "type": "string"
+            },
+            "state": {
+              "enum": [
+                "active",
+                "warning",
+                "exhausted"
+              ]
+            },
+            "used": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "window_id": {
+              "format": "date",
+              "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+              "type": "string"
+            }
+          },
+          "required": [
+            "ends_at",
+            "in_flight",
+            "limit",
+            "remaining",
+            "starts_at",
+            "state",
+            "used",
+            "window_id"
+          ],
+          "type": "object"
+        }
+      },
+      "required": [
+        "assignments",
+        "inbox",
+        "last_turn",
+        "memory",
+        "process",
+        "project_id",
+        "provider",
+        "relay",
+        "schema",
+        "session_id",
+        "tokens"
+      ],
+      "type": "object"
+    },
     "RestartReport": {
       "properties": {
         "complete": {
@@ -1535,6 +1934,9 @@
     "SessionTreeBudgetWindow": {
       "additionalProperties": false,
       "properties": {
+        "assignments": {
+          "$ref": "#/$defs/ResidentAssignmentBudget"
+        },
         "ends_at": {
           "format": "date-time",
           "pattern": "Z$",
@@ -1865,6 +2267,9 @@
     "SessionTreeBudgetWindowPolicy": {
       "additionalProperties": false,
       "properties": {
+        "assignment_limit": {
+          "const": 200
+        },
         "kind": {
           "const": "utc_day"
         },
@@ -11156,6 +11561,10 @@
       "implies": [],
       "requires": []
     },
+    "resident_health_v1": {
+      "implies": [],
+      "requires": []
+    },
     "resume_attach": {
       "implies": [],
       "requires": []
@@ -15852,6 +16261,28 @@
         "type": "object"
       },
       "since": "1.1"
+    },
+    "resident_health": {
+      "access": "controller_read",
+      "control_lane": false,
+      "feature": "resident_health_v1",
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "session_id": {
+            "pattern": "^[0-9a-f]{32}$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "session_id"
+        ],
+        "type": "object"
+      },
+      "result": {
+        "$ref": "#/$defs/ResidentHealth"
+      },
+      "since": "1.2"
     },
     "resume": {
       "access": "controller_write",

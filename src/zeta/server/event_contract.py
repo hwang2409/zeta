@@ -84,7 +84,11 @@ async def publish_budget_event(
         if root == session_id == snapshot.root_session_id:
             await notify(EventDescriptor.SESSION_TREE_BUDGET_CHANGED, session_id, data=dict(event.data))
         return True
-    if event.type is not StreamEventType.ERROR or event.error is None or event.error.code != "session_tree_budget_exhausted":
+    if (
+        event.type is not StreamEventType.ERROR
+        or event.error is None
+        or event.error.code not in {"session_tree_budget_exhausted", "session_tree_budget_capacity_reserved"}
+    ):
         return False
     try:
         if "session_tree_budget_window" in event.data:
@@ -95,10 +99,15 @@ async def publish_budget_event(
             snapshot = BudgetSnapshot.from_wire(event.data.get(field))
     except BudgetError:
         return True
+    message = (
+        "session tree budget capacity reserved"
+        if event.error.code == "session_tree_budget_capacity_reserved"
+        else "session tree usage budget exhausted"
+    )
     if snapshot.root_session_id == root:
         await notify(
             EventDescriptor.ERROR, session_id,
-            error={"code": event.error.code, "message": "session tree usage budget exhausted"},
+            error={"code": event.error.code, "message": message},
             feature_fields={feature: {"data": {field: snapshot.to_wire()}}},
         )
     return True

@@ -56,6 +56,7 @@ _MODULES = {
     # Product modules whose job is one of the categories: a test that uses them starts
     # real processes, ptys, sockets, or lock files even if its own code never does.
     "zeta.core.process": PROCESSES,
+    "zeta.cli.process_name": PROCESSES,
     "zeta.tools.bash": PROCESSES,
     "zeta.tools.zeta_background": PROCESSES,
     "zeta.tools._shared.process": PROCESSES,
@@ -102,6 +103,8 @@ _MODULES = {
     "zeta.voice.audio": PROCESSES,
     "zeta.subscription_proxy.codex_command": SIGNALS,
     "zeta.subscription_proxy.runtime": SIGNALS,
+    "zeta.resident.health": FILESYSTEM,
+    "zeta.resident.runtime": SIGNALS,
     "zeta.core.login_flow": SOCKETS,
     "zeta.remote.descriptor": SOCKETS,
     "zeta.server.diagnostics": SOCKETS,

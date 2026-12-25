@@ -1415,6 +1415,7 @@ class _Client:
         if protocol_version != "1.2":
             offered.discard(FeatureDescriptor.SESSION_TREE_BUDGET_WINDOWS_V1)
             offered.discard(FeatureDescriptor.SESSION_TREE_BUDGET_SET_V1)
+            offered.discard(FeatureDescriptor.RESIDENT_HEALTH_V1)
         accepted = negotiated_features(offered)
         role = params.get("role", "controller")
         if role == "controller" and self.max_role == "observer":

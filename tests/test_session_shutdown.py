@@ -86,8 +86,8 @@ def test_entrypoint_shutdown_releases_every_lease(
         original_init(self, *args, **kwargs)
         stores.append(self)
 
-    def build_app(args):
-        app = original_create(args)
+    def build_app(args, **kwargs):
+        app = original_create(args, **kwargs)
         apps.append(app)
         snapshots.append(app._snapshots())
         return app
