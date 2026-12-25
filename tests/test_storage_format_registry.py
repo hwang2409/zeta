@@ -648,7 +648,7 @@ def test_strict_production_validators_are_bound_to_registry(
     }
     window_event["event_id"] = _window_event_id("root", "2026-12-17", "renewal", window_event)
     from tests.test_mesh_status import sample
-    from zeta.authority import root_effects, wire
+    from zeta.authority import issuance, root_effects, wire
     from zeta.mesh_status import schema as status_schema
     from zeta.mesh_status.occurrence import validate_retry_state_metadata
     from zeta.mesh_status.receiver import decode_receivers
@@ -673,9 +673,35 @@ def test_strict_production_validators_are_bound_to_registry(
                 "version": 1, "challenge_id": challenge_id, "challenge_revision": 1,
                 "challenge_tbs": challenge, "state": "pending"}
 
+    issuer_cert_key = "A" * 43
+    issuer_cert_tbs = {
+        "version": 1, "kind": "device", "principal": "device",
+        "subject_key_id": wire.sha(wire.binary(issuer_cert_key, 32)),
+        "subject_public_key": issuer_cert_key,
+        "authority_ceiling": ["trusted_agent"],
+        "capability_ceiling": ["status.publish"],
+        "source_ceiling": ["mesh_device"],
+        "target_ceiling": {"device_ids": ["device-1"], "project_ids": ["example"]},
+        "not_before": "2026-01-01T00:00:00.000000Z",
+        "not_after": "2026-01-31T00:00:00.000000Z",
+        "issuer_root_key_id": root_id,
+    }
+    issuer_entry = {
+        "certificate": {"tbs": issuer_cert_tbs, "root_proof": {"kind": "secure_enclave"}},
+        "issued_at": "2026-01-01T00:00:00.000000Z",
+    }
+    issuer_payload = {
+        "version": 1,
+        "status_recipient": "mini/example/front-door",
+        "policies": {},
+        "issued": [issuer_entry],
+    }
+
     cases = [
         ShapeCase(root_shape, lambda payload: root_effects.validate_rows([payload], {root_id}),
                   root_row, frozenset(root_row)),
+        ShapeCase("zeta.mesh_issuer.v1", issuance.validate_issuer, issuer_payload, frozenset(issuer_payload)),
+        ShapeCase("zeta.mesh_issuer.issued.v1", issuance.validate_issued_entry, issuer_entry, frozenset(issuer_entry)),
         ShapeCase(
             "wake_retry_message_metadata",
             validate_retry_state_metadata,
@@ -1932,4 +1958,4 @@ def test_epoch_21_combined_registry_shapes_require_single_epoch_bump() -> None:
     mesh_parent = {**same_epoch_predecessor, "writer_epoch": 23}
     combined = storage_format.registry_dump()
     compare_registry_dumps(mesh_parent, combined)
-    assert combined["writer_epoch"] == 30
+    assert combined["writer_epoch"] == 32
