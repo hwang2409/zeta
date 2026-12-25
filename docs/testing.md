@@ -15,17 +15,17 @@ Run `uv run python scripts/bench/session_cost_report.py --since <iso-time> --unt
 
 ## self-hosted macOS runner
 
-The macOS shards run on a self-hosted runner (ZETA-583): two runner instances on one Mac, label
+The macOS shards can run on a self-hosted runner (ZETA-583): two runner instances on one Mac, label
 `zeta-neenerpro`, as the standard user `ghrunner` (own group, not staff or admin, no password).
-`scripts/ci_runner/install.sh` sets it up; the comment at its top shows how to register.
+`scripts/ci_runner/install.sh` sets it up; the comment at its top shows how to register. The
+repository variable `MACOS_RUNNER` selects it; unset, every macOS job runs on `macos-latest`.
 
-| job | runner |
-| --- | --- |
-| `ci-macos-label.yml`, PR from a branch of this repository | self-hosted |
-| `ci-macos-label.yml`, PR from a fork | `macos-latest` |
-| `ci-macos-main.yml`, push to main | self-hosted |
-| `ci-macos-main.yml`, manual dispatch | `macos-latest` |
-| any of them while repository variable `MACOS_RUNNER` is `hosted` | `macos-latest` |
+| job | `MACOS_RUNNER=self-hosted` | unset or other |
+| --- | --- | --- |
+| `ci-macos-label.yml`, PR from a branch of this repository | self-hosted | `macos-latest` |
+| `ci-macos-label.yml`, PR from a fork | `macos-latest` | `macos-latest` |
+| `ci-macos-main.yml`, push to main | self-hosted | `macos-latest` |
+| `ci-macos-main.yml`, manual dispatch | `macos-latest` | `macos-latest` |
 
 Fork safety does not rest on the workflow: a fork PR runs its own copy of the workflow files and
 can change `runs-on`. The runner's job-started hook (`scripts/ci_runner/job_started.sh`, root-owned
@@ -34,7 +34,8 @@ on the runner Mac) fails every job before its first step unless it is a push to 
 workflows also need a maintainer's approval (fork PR approval policy: all external contributors).
 
 GitHub has no fallback from an offline self-hosted runner: a job waits in the queue until the
-runner comes back (at most 24 hours). When the runner Mac is offline, set the fallback with
-`gh variable set MACOS_RUNNER --body hosted`, then cancel and rerun the waiting workflow;
-`gh variable delete MACOS_RUNNER` returns to the self-hosted runner.
-The runner starts only after FileVault is unlocked at boot.
+runner comes back (at most 24 hours). Turn the runner on with
+`gh variable set MACOS_RUNNER --body self-hosted` only after it shows online in
+`gh api repos/hwang2409/zeta/actions/runners`. When the runner Mac goes offline,
+`gh variable delete MACOS_RUNNER`, then cancel and rerun the waiting workflow. The runner starts
+only after FileVault is unlocked at boot.

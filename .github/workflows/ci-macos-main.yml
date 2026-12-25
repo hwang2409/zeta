@@ -1,9 +1,9 @@
 name: CI macOS main
 
 # Main-only macOS checks (ZETA-295), on the runner's newest CPython (no pin).
-# main runs macOS on the newest commit only (the self-hosted runner has two
-# job slots, the hosted fallback at most 5 for the account): one run active,
-# one pending, and a newer push replaces the pending run. The group is workflow-level on purpose: a replaced pending
+# main runs macOS on the newest commit only (hosted: at most 5 macOS jobs for
+# the account; self-hosted: two job slots): one run active, one pending, and a
+# newer push replaces the pending run. The group is workflow-level on purpose: a replaced pending
 # run leaves no check runs, while a job-level group leaves cancelled
 # `pytest (macos-latest)` checks that read as red. The merge gate takes a
 # commit's macOS result from the nearest later main commit that ran it.
@@ -25,9 +25,10 @@ permissions:
 jobs:
   macos-shards:
     name: pytest (macos-latest, shard ${{ matrix.shard }}/2)
-    # A push to main runs on the self-hosted macOS runner (ZETA-583); a manual dispatch, or any run
-    # while the repository variable MACOS_RUNNER is `hosted`, runs on GitHub's macos-latest.
-    runs-on: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.MACOS_RUNNER != 'hosted') && fromJSON('["self-hosted","macOS","ARM64","zeta-neenerpro"]') || 'macos-latest' }}
+    # While the repository variable MACOS_RUNNER is `self-hosted`, a push to main runs on the
+    # self-hosted macOS runner (ZETA-583). A manual dispatch, and every run while the variable is
+    # unset or anything else, runs on GitHub's macos-latest.
+    runs-on: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.MACOS_RUNNER == 'self-hosted') && fromJSON('["self-hosted","macOS","ARM64","zeta-neenerpro"]') || 'macos-latest' }}
     timeout-minutes: 60
     strategy:
       fail-fast: false
