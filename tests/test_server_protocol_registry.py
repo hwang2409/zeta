@@ -334,7 +334,7 @@ _OWNER_FAILURE_CASES = {
         "mutation": {"kind": "question", "title": "test", "body": "test", "delivery_id": "test-delivery"},
     }),
     "session_tree_budget_set": (
-        "zeta.server.handlers.resources.session_tree_budget._execute_set_budget",
+        "zeta.server.handlers.session_tree_budget._execute_set_budget",
         {"session_id": "0" * 32, "operation_id": "op-1", "budget": None},
     ),
 }

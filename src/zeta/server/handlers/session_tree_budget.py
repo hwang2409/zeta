@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from typing import Any
 
-from ....core.session_tree_budget import (
+from ...core.session_tree_budget import (
     BudgetConfig,
     BudgetConflict,
     BudgetError,
@@ -15,8 +15,8 @@ from ....core.session_tree_budget import (
     BudgetOperationLimitError,
     BudgetWindowPolicy,
 )
-from ....core.session_tree_budget._receipts import validate_operation_id
-from ...resource_protocol import Access, ResourceMethod, require_params
+from ...core.session_tree_budget._receipts import validate_operation_id
+from ..resource_protocol import Access, ResourceMethod, require_params
 
 FEATURE = "session_tree_budget_set_v1"
 SET_METHOD = "session_tree_budget_set"
@@ -25,7 +25,7 @@ _HEX32 = re.compile(r"[0-9a-f]{32}")
 
 
 def _parse_budget_request(client: Any, raw_budget: object) -> BudgetConfig | None:
-    from ...protocol import invalid_resource_params
+    from ..protocol import invalid_resource_params
 
     if raw_budget is None:
         return None
@@ -48,7 +48,7 @@ async def _execute_set_budget(
     operation_id: str,
     request: BudgetConfig | None,
 ) -> dict[str, Any]:
-    from ...protocol import ErrorDescriptor, closed_error, resource_error
+    from ..protocol import ErrorDescriptor, closed_error, resource_error
 
     runtime = controller.runtime
     opened = runtime.opened
@@ -81,7 +81,7 @@ async def _execute_set_budget(
 
 
 async def session_tree_budget_set(client: Any, request_id: Any, params: Any, controller: Any) -> dict[str, Any]:
-    from ...protocol import ErrorDescriptor, invalid_resource_params, resource_error
+    from ..protocol import ErrorDescriptor, invalid_resource_params, resource_error
 
     require_params(params, "session_id", "operation_id", "budget")
     session_id = params["session_id"]
