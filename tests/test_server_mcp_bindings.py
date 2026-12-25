@@ -24,6 +24,7 @@ from tests.support.owned import await_or_fail
 from tests.support.server_client import event as _event
 from tests.support.server_client import open_serve_tcp
 from tests.test_server import TIMEOUT, _connect, _request
+from zeta.core import approval as core_approval
 from zeta.core.session import SessionManager
 from zeta.core.store import ConversationStore
 from zeta.mcp import MCPMount, MCPServerConfig, StreamableHTTPMCPClient
@@ -38,7 +39,7 @@ from zeta.protocol.types import (
 )
 from zeta.runtime.loop import AgentLoop
 from zeta.runtime.loop.mcp_session import MCPSession
-from zeta.server import ZetaServer
+from zeta.server import ZetaServer, approval_settlement
 from zeta.server.protocol import EventDescriptor
 from zeta.skills import SkillCatalog
 
@@ -853,6 +854,7 @@ async def test_socket_http_list_changed_refreshes_next_turn_catalog(
         await mcp.close()
 
 
+@pytest.mark.parametrize("first", ["recovery", "live"], ids=["recovery-first", "live-first"])
 @pytest.mark.parametrize("bound", [True, False], ids=["bound", "config-only"])
 @pytest.mark.parametrize("live_added", [True, False], ids=["live-added", "initial"])
 @pytest.mark.asyncio
@@ -861,12 +863,43 @@ async def test_socket_http_approved_tool_runs_once(
     monkeypatch: pytest.MonkeyPatch,
     bound: bool,
     live_added: bool,
+    first: str,
 ) -> None:
     monkeypatch.setattr(
         httpx.AsyncHTTPTransport,
         "handle_async_request",
         _REAL_ASYNC_HTTP_REQUEST,
     )
+    # Two turns can run the approved call: the live turn polls the durable decision, and approve
+    # starts a recovery turn when no turn runs. ZETA-586: either can claim first; fix the order.
+    claimed = asyncio.Event()
+    approve_returned = asyncio.Event()
+    real_claim = ConversationStore.claim_pending_approval_execution
+
+    def claim(self: ConversationStore, *args: Any, **kwargs: Any) -> str:
+        result = real_claim(self, *args, **kwargs)
+        claimed.set()
+        return result
+
+    monkeypatch.setattr(ConversationStore, "claim_pending_approval_execution", claim)
+    if first == "live":
+        real_outcome = approval_settlement.settlement_outcome
+
+        async def outcome_after_live_claim(*args: Any, **kwargs: Any) -> Any:
+            await await_or_fail(claimed.wait(), timeout=30, what="live turn claims the call")
+            return await real_outcome(*args, **kwargs)
+
+        monkeypatch.setattr(approval_settlement, "settlement_outcome", outcome_after_live_claim)
+    else:
+        real_poll = core_approval._poll_approval_resolution
+
+        async def poll_until_approve_returns(*args: Any, **kwargs: Any) -> Any:
+            decision = await real_poll(*args, **kwargs)
+            await await_or_fail(approve_returned.wait(), timeout=30, what="approve reply")
+            return decision
+
+        # test-contract: seam the live turn sees the durable decision only after approve replies.
+        monkeypatch.setattr(core_approval, "_poll_approval_resolution", poll_until_approve_returns)
     mcp = LocalMCP(chunked_notifications=True)
     mcp.include_x = not live_added
     port = await await_or_fail(
@@ -975,11 +1008,17 @@ async def test_socket_http_approved_tool_runs_once(
             timeout=30,
             what="approved MCP approval response",
         )
+        approve_returned.set()
         assert "error" not in approved[-1]
         recovery_turn = server.controllers.attached().control._turn_task
-        assert recovery_turn is not None
+        if first == "live":
+            assert recovery_turn is None
+            turns: tuple[asyncio.Task[Any], ...] = (live_turn,)
+        else:
+            assert recovery_turn is not None
+            turns = (live_turn, recovery_turn)
         await await_or_fail(
-            asyncio.gather(live_turn, recovery_turn),
+            asyncio.gather(*turns),
             timeout=60,
             what="approved MCP live and recovery turns",
         )
