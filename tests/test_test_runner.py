@@ -7,10 +7,13 @@ import shutil
 import signal
 import subprocess
 import sys
+from contextlib import ExitStack
 from pathlib import Path
 from select import select
 
 import pytest
+
+from tests.support.owned import hang_guard
 
 ROOT = Path(__file__).parents[1]
 RUNNER = ROOT / "scripts" / "test-pr.sh"
@@ -81,7 +84,8 @@ def runner_repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     (repo / "scripts").mkdir(parents=True)
     (repo / "tests").mkdir()
     (repo / "src" / "zeta").mkdir(parents=True)
-    shutil.copy2(RUNNER, repo / "scripts" / "test-pr.sh")
+    for script in (RUNNER, RUNNER.with_name("test_pr.py"), RUNNER.with_name("test_pr_owner.py")):
+        shutil.copy2(script, repo / "scripts" / script.name)
     (repo / "src" / "zeta" / "__init__.py").touch()
     (repo / "tests" / "test_deleted.py").touch()
     for role in ("AUTHOR", "COMMITTER"):
@@ -416,3 +420,164 @@ def test_runner_untracked_non_test_file_is_not_a_change(
     tracked = run_runner(runner_repo, env, tmp_path / "tracked.txt", "--plan")
     assert tracked.returncode == 3, tracked.stdout + tracked.stderr
     assert json.loads(tracked.stdout)["status"] == "no_behavioral_target"
+
+
+@pytest.mark.platform
+@pytest.mark.parametrize(
+    ("stage", "sig", "expected"),
+    [
+        ("success", None, 0),
+        pytest.param(
+            "success-with-pid-churn", None, 0,
+            marks=pytest.mark.skipif(
+                sys.platform != "darwin", reason="Darwin uses a UID-wide PID scan"
+            ),
+        ),
+        ("active", signal.SIGHUP, -signal.SIGHUP),
+        ("active", signal.SIGINT, -signal.SIGINT),
+        ("active", signal.SIGTERM, -signal.SIGTERM),
+        ("active", signal.SIGQUIT, -signal.SIGQUIT),
+        ("sync-failure", None, 2),
+        ("import-failure", None, 2),
+        ("plan-publication-failure", None, 1),
+        ("record-publication-failure", None, 1),
+        ("exec-failure", None, 1),
+        ("restart-after-duplicate-signal", signal.SIGTERM, -signal.SIGTERM),
+    ],
+)
+def test_runner_owns_lifecycle(
+    tmp_path: Path, runner_repo: Path, stage: str, sig: signal.Signals | None, expected: int
+) -> None:
+    target = "tests/test_deleted.py"
+    record = tmp_path / "record.txt"
+    plan = record.with_suffix(".plan.json")
+    env = fake_venv(tmp_path, runner_repo, "echo '1 passed'\n")
+    venv_python = runner_repo / ".venv/bin/python"
+    escaped = tmp_path / "escaped.pid"
+    scratch_file = tmp_path / "scratch"
+    launcher = tmp_path / "launcher.py"
+    launcher.write_text(
+        "import os, signal, subprocess, sys, time\n"
+        "from pathlib import Path\n"
+        "if sys.argv[1] == 'grandchild':\n"
+        "    for sig in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM, signal.SIGQUIT):\n"
+        "        signal.signal(sig, signal.SIG_IGN)\n"
+        "    assert os.getsid(0) == os.getpid()\n"
+        f"    Path({str(escaped)!r}).write_text(str(os.getpid()))\n"
+        "    while True: signal.pause()\n"
+        "elif sys.argv[1] == 'child':\n"
+        "    subprocess.Popen([sys.executable, '-I', '-S', __file__, 'grandchild'],\n"
+        "                     start_new_session=True, stdin=subprocess.DEVNULL)\n"
+        "else:\n"
+        "    subprocess.run([sys.executable, '-I', '-S', __file__, 'child'], check=True)\n"
+        f"    marker = Path({str(escaped)!r})\n"
+        "    while not marker.exists() or not marker.read_text(): time.sleep(0.01)\n"
+        "    print('READY', flush=True)\n"
+        "    if sys.argv[1] == 'hold':\n"
+        "        while True: signal.pause()\n"
+        "    print('1 passed', flush=True)\n"
+    )
+    def q(path):
+        return shlex.quote(str(path))
+
+
+    start = f"{q(sys.executable)} -I -S {q(launcher)}"
+    mark_scratch = (
+        f'printf "%s\\n" "$TMPDIR" > {q(scratch_file)}\n'
+        'mkdir "$TMPDIR/readonly"\nchmod 500 "$TMPDIR/readonly"\n'
+    )
+    good_import = "printf '%s\\n' \"$PWD/src/zeta/__init__.py\"\n"
+    import_body = good_import
+    suite_body = f"{mark_scratch}exec {start} {'hold' if sig else 'exit'}\n"
+    if stage == "sync-failure":
+        (tmp_path / "uv").write_text(f"#!/bin/sh\n{start} exit\nexit 7\n")
+    elif stage == "import-failure":
+        import_body = f"{mark_scratch}{start} exit\nexit 7\n"
+    elif stage.endswith("publication-failure"):
+        # The import has already launched (and left an escaped grandchild).
+        import_body = f"{mark_scratch}{start} exit >&2\n{good_import}"
+        (plan if stage.startswith("plan") else record).mkdir()
+    elif stage == "exec-failure":
+        # Import succeeds; its executable disappears before the pytest launch.
+        import_body = f"{mark_scratch}{start} exit >&2\nrm -- {q(venv_python)}\n{good_import}"
+    venv_python.write_text(f'#!/bin/sh\nif [ "$1" = -c ]; then\n{import_body}exit 0\nfi\n{suite_body}')
+
+    unrelated_file = tmp_path / "unrelated.pid"
+    caller = (
+        "import os, subprocess, sys\n"
+        "from pathlib import Path\n"
+        "p = subprocess.Popen(['sleep', '120'], stdin=-3, stdout=-3, stderr=-3)\n"
+        f"Path({str(unrelated_file)!r}).write_text(str(p.pid))\n"
+        "os.execvp(sys.argv[1], sys.argv[1:])\n"
+    )
+    try:
+        with ExitStack() as churn, subprocess.Popen(
+            [sys.executable, "-I", "-S", "-c", caller,
+             "sh", "scripts/test-pr.sh", "--record", str(record), target],
+            cwd=runner_repo, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            start_new_session=True,
+        ) as proc:
+            try:
+                churners = []
+                if stage == "success-with-pid-churn":
+                    # Sibling processes keep the same-UID inventory changing
+                    # without belonging to the runner's responsibility scope.
+                    for _ in range(4):
+                        worker = churn.enter_context(subprocess.Popen(
+                            ["/bin/sh", "-c", "while :; do /usr/bin/true; done"],
+                        ))
+                        churn.callback(worker.kill)
+                        churners.append(worker)
+                if sig:
+                    assert proc.stdout is not None
+                    seen = b""
+                    while b"READY\n" not in seen:
+                        ready, _, _ = select([proc.stdout], [], [], hang_guard(10))
+                        assert ready, "runner did not reach the launch gate"
+                        chunk = os.read(proc.stdout.fileno(), 4096)
+                        assert chunk, "runner exited before READY"
+                        seen += chunk
+                    assert os.getsid(int(escaped.read_text())) != proc.pid
+                    assert os.getpgid(int(unrelated_file.read_text())) == proc.pid
+                    proc.send_signal(sig)
+                    if stage == "restart-after-duplicate-signal":
+                        proc.send_signal(sig)
+                stdout, stderr = proc.communicate(timeout=hang_guard(15))
+                assert all(worker.poll() is None for worker in churners)
+            finally:
+                churn.close()
+                if proc.poll() is None:
+                    proc.kill()
+        assert proc.returncode == expected, (stdout, stderr)
+        escaped_pid = int(escaped.read_text())
+        with pytest.raises(ProcessLookupError):
+            os.kill(escaped_pid, 0)
+        if stage != "sync-failure":
+            assert not Path(scratch_file.read_text().strip()).parents[1].exists()
+        if stage == "exec-failure":
+            assert "pytest exit 127" in record.read_text()
+        if stage in {"sync-failure", "import-failure", "plan-publication-failure"}:
+            assert not record.exists()
+        if stage in {"success", "success-with-pid-churn"}:
+            assert "pytest exit 0" in record.read_text()
+        if stage == "restart-after-duplicate-signal":
+            # Reuse the same public record after an interrupted invocation;
+            # neither old cleanup nor status may affect the restarted run.
+            venv_python.write_text(f'#!/bin/sh\nif [ "$1" = -c ]; then\n{good_import}exit 0\nfi\n'
+                                   f"{mark_scratch}exec {start} exit\n")
+            escaped.unlink()
+            result = run_runner(runner_repo, env, record, target)
+            assert result.returncode == 0, result.stdout + result.stderr
+            assert record.read_text().count("pytest exit 0") == 1
+            with pytest.raises(ProcessLookupError):
+                os.kill(int(escaped.read_text()), 0)
+            assert not Path(scratch_file.read_text().strip()).parents[1].exists()
+        # The caller started this child before exec, in the public runner's
+        # own group. It has no ownership relationship with the test worker.
+        os.kill(int(unrelated_file.read_text()), 0)
+    finally:
+        for marker in (escaped, unrelated_file):
+            try:
+                os.kill(int(marker.read_text()), signal.SIGKILL)
+            except (FileNotFoundError, ProcessLookupError, ValueError):
+                pass

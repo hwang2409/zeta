@@ -113,6 +113,8 @@ _RAW_PUBLICATION = {
     ("attention_replies.py", "_prepare_locked", "os.replace"),
     # Per-process runtime marker of a producer whose captures no receiver records; lives with the process.
     ("telemetry/receiver/process.py", "_write_marker", "os.replace"),
+    # Stable macOS executable alias under ZETA_HOME/run/process-name; not stored session or project data.
+    ("cli/process_name.py", "_materialize_alias", "os.replace"),
 }
 
 _RAW_DELETION = {
@@ -120,8 +122,9 @@ _RAW_DELETION = {
     # a removed worktree's receipt, in the repository's git dir
     ("worktrees/__init__.py", "_write_receipt_atomic", "unlink"),
     ("worktrees/__init__.py", "remove", "unlink"),
-    # Private temporary executable alias; not stored session or project data.
-    ("cli/process_name.py", "_name_darwin_process", "unlink"),
+    # Private macOS executable alias staging temp and superseded build aliases; not stored session or project data.
+    ("cli/process_name.py", "_materialize_alias", "unlink"),
+    ("cli/process_name.py", "_cleanup_old_aliases", "unlink"),
     ("accounts/logout.py", "_remove_directory_files", "unlink"),
     ("accounts/publication.py", "atomic_publish", "unlink"),
     # Stale unpublished credential temps only; the canonical file is untouched.
