@@ -29,6 +29,8 @@ from zeta.cli import mesh as mesh_cli
 from zeta.core.session import SessionManager
 from zeta.mesh_status import node as node_module
 from zeta.mesh_status.node import NodeRefused, NodeSetupRequired, run_node
+from zeta.mesh_status.receiver import EVENT_CHANGED, subscribe
+from zeta.mesh_status.runtime import StatusOwner
 from zeta.mesh_status.supervisor import Supervisor
 from zeta.project_registry import ProjectRegistry
 from zeta.relay.client import RelayClient, exchange_enrollment
@@ -171,6 +173,21 @@ async def test_each_preflight_reason_stops_before_any_side_effect(tmp_path: Path
     assert str(tmp_path / "missing" / "zeta") in actions["launcher_config"]
     assert "log in to this Mac's desktop" in actions["supervisor_permission"]
 
+    supervisor = Supervisor(system="darwin", user_home=tmp_path / "user", run=FakeRunner())
+    # An unresolvable model is a mapped reason, not a traceback.
+    await asyncio.to_thread(_settings, home, 'model = "zzz-unknown"\n')
+    with pytest.raises(NodeSetupRequired) as caught:
+        await _node(home, joined, relay, supervisor, exe)
+    assert caught.value.reason == "launcher_config" and "zzz-unknown" in caught.value.action
+    # A zeta home under ~/Documents is refused like a project there.
+    await asyncio.to_thread(_settings, home, OLLAMA)
+    moved = tmp_path / "user" / "Documents" / "device"
+    await asyncio.to_thread(home.rename, moved)
+    with pytest.raises(NodeSetupRequired) as caught:
+        await _node(moved, joined, relay, supervisor, exe)
+    assert caught.value.reason == "tcc" and str(moved) in caught.value.action
+    assert _sessions(moved) == []
+
 
 @pytest.mark.platform
 @pytest.mark.asyncio
@@ -270,6 +287,48 @@ async def test_canary_sent_installs_supervisor_equal_unit_noop_changed_unit_repl
         assert _sessions(home) == [session]
     finally:
         await recipient.aclose()
+
+
+@pytest.mark.platform
+@pytest.mark.asyncio
+async def test_canary_waits_past_a_failed_send_for_a_later_sent(tmp_path: Path, monkeypatch) -> None:
+    relay = _relay()
+    home, joined = await _joined(tmp_path, relay)
+    # A short heartbeat stands in for the owner's 60 s resend after a failed send.
+    owner_init = StatusOwner.__init__
+    # test-contract: seam the owner's heartbeat is its only resend after a failed send
+    monkeypatch.setattr(StatusOwner, "__init__", lambda self, *a, **k: owner_init(self, *a, **{**k, "heartbeat": 0.2}))
+    event_loop = asyncio.get_running_loop()
+    deliveries: list[str] = []
+    failed = asyncio.Event()
+
+    def record(delivery: str) -> None:
+        deliveries.append(delivery)
+        if delivery == "failed":
+            failed.set()
+
+    unsubscribe = subscribe(home, lambda event, body: event == EVENT_CHANGED and event_loop.call_soon_threadsafe(
+        record, body["delivery"]))
+    recipient = None
+    runner = FakeRunner()
+    supervisor = Supervisor(system="darwin", user_home=tmp_path / "user", run=runner)
+    exe = _executable(tmp_path)
+    steps = asyncio.create_task(_node(home, joined, relay, supervisor, exe))
+    try:
+        # The recipient is absent for the first send and joins only after it failed.
+        await await_or_fail(failed.wait(), what="first canary send failed")
+        recipient = await _join_recipient(relay)
+        _, lines = await await_or_fail(steps, timeout=120, what="node steps")
+    finally:
+        steps.cancel()
+        await await_or_fail(asyncio.gather(steps, return_exceptions=True), what="node steps cancelled")
+        unsubscribe()
+        if recipient is not None:
+            await recipient.aclose()
+    assert deliveries.index("failed") < deliveries.index("sent"), deliveries
+    assert lines[1].startswith(f"canary sent to {RECIPIENT}"), lines
+    unit = supervisor.unit(home, _sessions(home)[0], joined.project_id, exe)
+    assert lines[2] == f"supervisor installed: {unit.path}" and supervisor.loaded(unit)
 
 
 @pytest.mark.asyncio

@@ -101,6 +101,11 @@ class Supervisor:
             return "start the systemd user manager (loginctl enable-linger \"$USER\"), then rerun zeta mesh join"
         return "this platform has no supported user supervisor (launchd or systemd --user)"
 
+    def stop_command(self, unit: Unit) -> str:
+        if self.system == "darwin":
+            return f"launchctl bootout {self._domain}/{unit.name}"
+        return f"systemctl --user stop {unit.name}"
+
     def background_blocked(self, path: Path) -> bool:
         """Whether a supervised background process needs a TCC grant to use `path`."""
         if self.system != "darwin":
