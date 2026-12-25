@@ -96,6 +96,10 @@ def test_retention_durable_writers_have_one_owner():
         ("zeta/session_retention/activation.py", "_run_episode"),
         ("zeta/core/session_files.py", "reservation_path"),
         ("zeta/core/session_files.py", "quarantine_path"),
+        # `reservations` is also a key of the closed device-join owner file, not a retention path.
+        ("zeta/authority/join_owner.py", "_complete"),
+        ("zeta/authority/join_records.py", "validate"),
+        ("zeta/mesh_status/formats.py", ""),
     }
     violations = []
 

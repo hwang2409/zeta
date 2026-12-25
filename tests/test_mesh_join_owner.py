@@ -559,3 +559,22 @@ def test_join_facts_take_one_to_32_manifest_projects(mesh):
         else:
             with pytest.raises(w.AuthorityRefusal):
                 effects.confirmation_facts(join.JOIN, changed)
+
+
+@pytest.mark.parametrize("relay", [True, False])
+def test_max_grammar_enrolled_entry_fits_the_entry_cap(relay):
+    digest, device = "sha256:" + "f" * 64, "a" + "b" * 62 + "c"
+    entry = {"device_id": device, "join_id": "f" * 32, "join_authorization_id": digest, "subject_key_id": digest,
+             "key_generation": w.MAX_INTEGER, "certificate_id": digest,
+             "relay_machine_id": "f" * 32 if relay else None, "relay_credential_generation": w.MAX_INTEGER if relay else None,
+             "device_class": "development_workstation", "join_profile_id": "o" * 128,
+             "certificate_capabilities": ["peer.request", "status.publish"], "scope_digest": digest,
+             "state": "revocation_pending", "enrolled_at": w.ts(NOW), "rotated_at": None,
+             "last_operation_id": "device-join:" + "f" * 32}
+    data = {"version": 1, "role": "authority", "operator_root_key_id": digest, "registry_revision": 1,
+            "updated_at": w.ts(NOW), "reservations": {}, "enrolled": {device: entry}, "joins": [], "tombstones": []}
+    assert jr.validate(data, NOW)["enrolled"][device] == entry
+    assert len(w.canonical(entry)) <= jr.ENTRY_BYTES == 1152
+    # One byte past the grammar maximum (a 129-character profile id) refuses on read.
+    with pytest.raises(w.AuthorityRefusal):
+        jr.validate({**data, "enrolled": {device: {**entry, "join_profile_id": "o" * 129}}}, NOW)

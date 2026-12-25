@@ -647,8 +647,12 @@ def test_strict_production_validators_are_bound_to_registry(
         },
     }
     window_event["event_id"] = _window_event_id("root", "2026-12-17", "renewal", window_event)
+    from datetime import UTC, datetime
+
     from tests.test_mesh_status import sample
-    from zeta.authority import root_effects, wire
+    from zeta.authority import join_records, root_effects, wire
+
+    join_now = datetime(2026, 1, 1, tzinfo=UTC)
     from zeta.mesh_status import schema as status_schema
     from zeta.mesh_status.occurrence import validate_retry_state_metadata
     from zeta.mesh_status.receiver import decode_receivers
@@ -674,9 +678,14 @@ def test_strict_production_validators_are_bound_to_registry(
                 "challenge_tbs": challenge, "state": "pending"}
 
     root_row_v2 = {**root_row, "version": 2, "immutable_receipt": None, "consumed_receipt": None}
+    device_joins = {"version": 1, "role": "authority", "operator_root_key_id": root_id, "registry_revision": 1,
+                    "updated_at": "2026-01-01T00:00:00.000000Z", "reservations": {}, "enrolled": {}, "joins": [],
+                    "tombstones": []}
     cases = [
         ShapeCase(root_shape, lambda payload: root_effects.validate_rows([payload], {root_id}),
                   root_row, frozenset(root_row)),
+        ShapeCase("mesh.device_joins.v1", lambda payload: join_records.validate(payload, join_now), device_joins,
+                  frozenset(device_joins)),
         ShapeCase("mesh.root_authorization.v2",
                   lambda payload: root_effects.validate_rows([payload], {root_id}, receipts=True),
                   root_row_v2, frozenset(root_row_v2)),

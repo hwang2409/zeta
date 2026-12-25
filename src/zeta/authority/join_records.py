@@ -17,8 +17,8 @@ FILE = "device_joins.v1.json"
 LOCK = "device_joins.lock"
 MAX_BYTES = 2 << 20
 RECORD_BYTES = 32 << 10
-# r22-C.2 enrolled-entry cap. A max-grammar entry is 1,152 bytes; r26 sets the final value here, only here.
-ENTRY_BYTES = 1 << 10
+# r26-E.1 enrolled-entry cap: a max-grammar entry is 1,071 bytes with the relay pair set, 1,026 with it null.
+ENTRY_BYTES = 1152
 TOMBSTONE_BYTES = 1 << 10
 RESERVATIONS, ENROLLED, SLOTS, JOINS, ACTIVE, TOMBSTONES = 8, 256, 256, 40, 8, 256
 ATTEMPT = timedelta(minutes=10)
