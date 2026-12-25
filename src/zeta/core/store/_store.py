@@ -42,7 +42,6 @@ from ..checkpoints import (
 from ..checkpoints.entry_types import validate_conversation_entry
 from ..checkpoints.mutation import (
     AppendConversationRows,
-    ConversationGenerationConflict,
     ConversationRow,
     register_conversation_target,
 )
@@ -696,15 +695,9 @@ class ConversationStore(
         parent_id: str | None = None,
     ) -> ConversationEntry:
         command = AppendConversationRows(
-            (ConversationRow(entry_type, data, parent_id),)
+            (ConversationRow(entry_type, data, parent_id),), accept_external_generation=True
         )
-        for _attempt in range(3):
-            try:
-                delta = self.commit(command, self.conversation_generation)
-                return delta.committed_entries[0]
-            except ConversationGenerationConflict:
-                continue
-        raise ConversationIntegrityError("conversation kept changing during append")
+        return self.commit(command, self.conversation_generation).committed_entries[0]
 
     def append_many(
         self, rows: Iterable[tuple[str, dict[str, Any]]]
@@ -719,15 +712,10 @@ class ConversationStore(
         command = AppendConversationRows(
             tuple(
                 ConversationRow(entry_type, data) for entry_type, data in materialized
-            )
+            ),
+            accept_external_generation=True,
         )
-        for _attempt in range(3):
-            try:
-                delta = self.commit(command, self.conversation_generation)
-                return list(delta.committed_entries)
-            except ConversationGenerationConflict:
-                continue
-        raise ConversationIntegrityError("conversation kept changing during append")
+        return list(self.commit(command, self.conversation_generation).committed_entries)
 
     def _append_many_unlocked(
         self, rows: list[tuple[str, dict[str, Any]]]
