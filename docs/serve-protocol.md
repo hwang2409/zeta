@@ -4658,8 +4658,8 @@ flowchart LR
 
 Run `zeta mesh distribute` on the authority home (the home where `zeta mesh setup-root`
 ran). It sends each unexpired, unrevoked issued device certificate to the stored status
-recipient, and the current rooted policy to the recipient and to every issued device's
-`<device>/<project>/node` session, as `info` rows titled `zeta.mesh.authority-object.v1`
+recipient, and the current rooted policy to the recipient and to every unexpired, unrevoked
+device's `<device>/<project>/node` session (`invite` skips the device just invited), as `info` rows titled `zeta.mesh.authority-object.v1`
 from `<root-slug>/mesh/authority`. `zeta mesh invite` runs it after `certificate sent`, and
 `zeta mesh autonomy activate --expected-state-revision N` runs it after the commit. Each run
 uses new message ids, so a rerun queues new copies; retries inside one run reuse their ids.

@@ -22,7 +22,7 @@ from ..authority import (
 )
 from ..authority.autonomy_source import SOURCE_PATH
 from ..authority.controller_policy import PolicyUnavailable, offline_command
-from ..authority.distribution import run_distribute
+from ..authority.distribution import DistributeResult, run_distribute
 from ..authority.join import STATUS_GRANT_HINT, JoinLock, check_invite_preconditions
 from ..storage_format import StorageFeature, StorageFormatError, feature_enabled, verify
 from ._hidden_input import read_hidden_input
@@ -157,6 +157,12 @@ def _report_distribution(policy: AuthorityPolicy, *, held_lock: JoinLock, skip_n
     if result.sent or result.pending:
         pending = f"; pending (rerun `zeta mesh distribute`): {', '.join(result.pending)}" if result.pending else ""
         _emit_warning(f"distributed {result.sent} authority object(s){pending}")
+    _warn_policy_not_sent(result)
+
+
+def _warn_policy_not_sent(result: DistributeResult) -> None:
+    if not result.policy_sent:
+        _emit_warning("policy over 60 KiB not distributed; send it with mesh_activate_policy on each home")
 
 
 def _join(args, policy: AuthorityPolicy, home: Path) -> int:
@@ -202,7 +208,9 @@ def run_mesh(args, home: Path) -> int:
             return _activate(args, policy, home)
         elif args.mesh_action == "distribute":
             with join_lock(home) as lock:
-                result = asdict(asyncio.run(run_distribute(policy, held_lock=lock)))
+                distributed = asyncio.run(run_distribute(policy, held_lock=lock))
+            _warn_policy_not_sent(distributed)
+            result = asdict(distributed)
         elif args.mesh_action == "status-receivers":
             from ..mesh_status.receiver import MeshStatusReceiver
             from ..storage_format import offline_home

@@ -1431,6 +1431,7 @@ async def test_distribute_uncached_policy_sends_certificates_and_cli_refusal_war
     tmp_path, monkeypatch, capsys,
 ):
     import argparse
+    import dataclasses
 
     from tests.test_autonomy_source import write_source
     from tests.test_mesh_join import STATUS_GRANT_REV2_SOURCE, _setup_authority_sync
@@ -1449,6 +1450,21 @@ async def test_distribute_uncached_policy_sends_certificates_and_cli_refusal_war
         assert result.sent == 1 and result.pending == ()
         await _acks(h, 1)
         assert (await asyncio.to_thread(_receiver_certificates, h.home))[0] == {issued.certificate_id: "active"}
+        assert result.policy_sent is False, "an uncached head policy was reported as sent"
+
+        real_distribute = cli_mesh.run_distribute
+        warning = "policy over 60 KiB not distributed; send it with mesh_activate_policy on each home"
+        for distributed, warned in ((result, True), (dataclasses.replace(result, policy_sent=True), False)):
+            async def fake_distribute(policy, *, held_lock, distributed=distributed):
+                return distributed
+
+            monkeypatch.setattr(cli_mesh, "run_distribute", fake_distribute)
+            rc = await asyncio.to_thread(cli_mesh.run_mesh, argparse.Namespace(mesh_action="distribute"), authority.home)
+            captured = capsys.readouterr()
+            assert rc == 0
+            assert json.loads(captured.out)["policy_sent"] is not warned
+            assert (warning in captured.err) is warned, captured.err
+        monkeypatch.setattr(cli_mesh, "run_distribute", real_distribute)
 
         no_relay_home, no_relay_clock, no_relay_auth, no_relay_adapter = await asyncio.to_thread(
             _setup_authority_sync, tmp_path / "no-relay",

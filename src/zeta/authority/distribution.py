@@ -1,7 +1,7 @@
 """Authority objects over the relay: `run_distribute` on the authority home, `consume_authority_object` on receivers.
 
 The authority home sends each live issued device certificate to the status recipient, and the current rooted
-policy to the recipient and to every issued device's node session. A receiver installs only device certificates
+policy to the recipient and to every unexpired, unrevoked device's node session. A receiver installs only device certificates
 and adopts only newer policies, both proved by the operator root it already trusts.
 """
 
@@ -53,6 +53,8 @@ _LOCAL_REFUSALS = frozenset({"operation_in_progress", "authority_lock_order", "a
 class DistributeResult:
     sent: int
     pending: tuple[str, ...]
+    # False when the head policy is not cached (over 60 KiB): only certificates went out.
+    policy_sent: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -120,17 +122,17 @@ def _prepare(
     run_nonce: bytes,
     *,
     skip_node: str | None = None,
-) -> tuple[list[_Outgoing], str | None, Credential | None]:
+) -> tuple[list[_Outgoing], bool, str | None, Credential | None]:
     issuer = read_issuer(policy.home)
     if issuer["status_recipient"] is None and not issuer["issued"]:
-        return [], None, None
+        return [], True, None, None
     snapshot = policy.prepare_device_issuance()
     rooted_policy = issuer["policies"].get(snapshot.policy_head_digest)
     messages = _messages(issuer, rooted_policy, snapshot.policy_head_digest, snapshot.revocations, run_nonce,
                          policy._now(), skip_node=skip_node)
     if not messages:
-        return [], None, None
-    return messages, snapshot.operator_key_id, relay_credential(policy.home)
+        return [], rooted_policy is not None, None, None
+    return messages, rooted_policy is not None, snapshot.operator_key_id, relay_credential(policy.home)
 
 
 async def run_distribute(
@@ -147,11 +149,11 @@ async def run_distribute(
 ) -> DistributeResult:
     """Send the authority objects once per run; targets still offline after `timeout` come back as pending."""
     with use_or_acquire_join_lock(policy.home, held_lock):
-        messages, operator_key_id, credential = await asyncio.to_thread(
+        messages, policy_sent, operator_key_id, credential = await asyncio.to_thread(
             _prepare, policy, secrets.token_bytes(16), skip_node=skip_node,
         )
         if not messages:
-            return DistributeResult(0, ())
+            return DistributeResult(0, (), policy_sent)
         from ..relay.client import RelayClient
 
         deadline = time.monotonic() + timeout
@@ -175,7 +177,7 @@ async def run_distribute(
             except w.AuthorityRefusal as exc:
                 if exc.code != _TIMEOUT:
                     raise
-        return DistributeResult(len(messages) - len(pending), tuple(sorted({item.to for item in pending})))
+        return DistributeResult(len(messages) - len(pending), tuple(sorted({item.to for item in pending})), policy_sent)
 
 
 def consume_authority_object(inbox, join: Join, session: str, project: str, message: Message) -> StatusImportDisposition:
