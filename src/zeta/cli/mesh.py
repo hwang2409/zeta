@@ -23,7 +23,6 @@ from ..authority import (
 from ..authority.autonomy_source import SOURCE_PATH
 from ..authority.controller_policy import PolicyUnavailable, offline_command
 from ..authority.join import STATUS_GRANT_HINT
-from ..mesh_status.node import NodeRefused, NodeSetupRequired, run_node
 from ..storage_format import StorageFormatError
 from ._hidden_input import read_hidden_input
 
@@ -133,6 +132,9 @@ def _invite(args, policy: AuthorityPolicy, home: Path) -> int:
 
 
 def _join(args, policy: AuthorityPolicy, home: Path) -> int:
+    # The node steps import the resident runtime; keep it out of every other mesh command.
+    from ..mesh_status.node import NodeRefused, NodeSetupRequired, run_node
+
     with join_lock(home) as lock:
         join_result = None if args.renew else already_joined(policy, held_lock=lock)
         if join_result is None:

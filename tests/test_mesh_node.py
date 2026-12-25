@@ -27,6 +27,7 @@ from zeta.authority import AuthorityPolicy, run_invite, run_join, setup_root
 from zeta.authority.join import JoinResult
 from zeta.cli import mesh as mesh_cli
 from zeta.core.session import SessionManager
+from zeta.mesh_status import node as node_module
 from zeta.mesh_status.node import NodeRefused, NodeSetupRequired, run_node
 from zeta.mesh_status.supervisor import Supervisor
 from zeta.project_registry import ProjectRegistry
@@ -285,7 +286,7 @@ async def test_rerun_with_device_json_asks_for_no_invite(tmp_path: Path, monkeyp
         raise NodeSetupRequired("tcc", "move the project")
 
     monkeypatch.setattr(mesh_cli, "read_hidden_input", no_invite)
-    monkeypatch.setattr(mesh_cli, "run_node", node_steps)
+    monkeypatch.setattr(node_module, "run_node", node_steps)
     args = argparse.Namespace(mesh_action="join", renew=False)
     code = await asyncio.to_thread(mesh_cli.run_mesh, args, home)
     assert code == 2
