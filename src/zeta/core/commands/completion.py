@@ -120,7 +120,7 @@ _zeta() {
                         recover) _arguments '1:recovery bundle:_files' ;;
                         certificate) _arguments '1:action:(install)' '2:public certificate:_files' ;;
                         status-receivers) _arguments '1:action:(rebuild)' '--expected=[receiver state]:state:(missing corrupt)' ;;
-                        *) _arguments '1:action:(inspect autonomy bootstrap certificate controller invite join recover setup-root status-receivers)' ;;
+                        *) _arguments '1:action:(inspect autonomy bootstrap certificate controller distribute invite join recover setup-root status-receivers)' ;;
                     esac
                     ;;
                 remote)
@@ -309,7 +309,7 @@ def bash_script() -> str:
                     else
                         COMPREPLY=( $(compgen -W "rebuild" -- "$cur") )
                     fi ;;
-                *) COMPREPLY=( $(compgen -W "inspect autonomy bootstrap certificate controller invite join recover setup-root status-receivers" -- "$cur") ) ;;
+                *) COMPREPLY=( $(compgen -W "inspect autonomy bootstrap certificate controller distribute invite join recover setup-root status-receivers" -- "$cur") ) ;;
             esac
             ;;
         remote)
