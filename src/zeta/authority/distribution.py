@@ -1,7 +1,7 @@
 """Authority objects over the relay: `run_distribute` on the authority home, `consume_authority_object` on receivers.
 
 The authority home sends each live issued device certificate to the status recipient, and the current rooted
-policy to the recipient and to every issued device's node session. A receiver installs only device certificates
+policy to the recipient and to every unexpired, unrevoked device's node session. A receiver installs only device certificates
 and adopts only newer policies, both proved by the operator root it already trusts.
 """
 
@@ -53,6 +53,8 @@ _LOCAL_REFUSALS = frozenset({"operation_in_progress", "authority_lock_order", "a
 class DistributeResult:
     sent: int
     pending: tuple[str, ...]
+    # False when the head policy is not cached (over 60 KiB): only certificates went out.
+    policy_sent: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -87,45 +89,57 @@ def decode_object(body: bytes) -> tuple[str, dict]:
     return kind, rooted
 
 
-def _messages(issuer: dict, rooted_policy: dict, policy_digest: str, revocations: dict, run_nonce: bytes,
-              now: datetime) -> list[_Outgoing]:
+def _messages(issuer: dict, rooted_policy: dict | None, policy_digest: str, revocations: dict, run_nonce: bytes,
+              now: datetime, *, skip_node: str | None = None) -> list[_Outgoing]:
     recipient = issuer["status_recipient"]
     certificates, nodes = [], set()
     for item in issuer["issued"]:
         tbs = item["certificate"]["tbs"]
         if w.timestamp(tbs["not_after"]) <= now:
             continue
-        target = tbs["target_ceiling"]
-        nodes.add(f"{target['device_ids'][0]}/{target['project_ids'][0]}/node")
         cid = w.object_digest("certificate", tbs)
-        if not s.matched_revocations({"certificate_id": cid, "tbs": tbs}, revocations):
-            certificates.append((cid, item["certificate"]))
+        if s.matched_revocations({"certificate_id": cid, "tbs": tbs}, revocations):
+            continue
+        certificates.append((cid, item["certificate"]))
+        target = tbs["target_ceiling"]
+        node = f"{target['device_ids'][0]}/{target['project_ids'][0]}/node"
+        if node != skip_node:
+            nodes.add(node)
     # The policy goes first: a receiver applies its revocations before it sees the certificates.
-    policy_body = encode_object("policy", rooted_policy)
-    outgoing = [_Outgoing(object_message_id(run_nonce, policy_digest, to), to, policy_body)
-                for to in sorted(nodes | ({recipient} if recipient is not None else set()))]
+    outgoing: list[_Outgoing] = []
+    if rooted_policy is not None:
+        policy_body = encode_object("policy", rooted_policy)
+        outgoing = [_Outgoing(object_message_id(run_nonce, policy_digest, to), to, policy_body)
+                    for to in sorted(nodes | ({recipient} if recipient is not None else set()))]
     if recipient is not None:
         outgoing += [_Outgoing(object_message_id(run_nonce, cid, recipient), recipient,
                                encode_object("certificate", cert)) for cid, cert in certificates]
     return outgoing
 
 
-def _prepare(policy: AuthorityPolicy, run_nonce: bytes) -> tuple[list[_Outgoing], str | None, Credential | None]:
+def _prepare(
+    policy: AuthorityPolicy,
+    run_nonce: bytes,
+    *,
+    skip_node: str | None = None,
+) -> tuple[list[_Outgoing], bool, str | None, Credential | None]:
     issuer = read_issuer(policy.home)
     if issuer["status_recipient"] is None and not issuer["issued"]:
-        return [], None, None
+        return [], True, None, None
     snapshot = policy.prepare_device_issuance()
     rooted_policy = issuer["policies"].get(snapshot.policy_head_digest)
-    w.require(rooted_policy is not None, "issuer_unavailable")
     messages = _messages(issuer, rooted_policy, snapshot.policy_head_digest, snapshot.revocations, run_nonce,
-                         policy._now())
-    return messages, snapshot.operator_key_id, relay_credential(policy.home)
+                         policy._now(), skip_node=skip_node)
+    if not messages:
+        return [], rooted_policy is not None, None, None
+    return messages, rooted_policy is not None, snapshot.operator_key_id, relay_credential(policy.home)
 
 
 async def run_distribute(
     policy: AuthorityPolicy,
     *,
     held_lock: JoinLock | None = None,
+    skip_node: str | None = None,
     transport: httpx.AsyncBaseTransport | None = None,
     timeout: float = DEFAULT_DISTRIBUTE_TIMEOUT,
     retry_delays: tuple[float, ...] = DEFAULT_RETRY_DELAYS,
@@ -135,9 +149,11 @@ async def run_distribute(
 ) -> DistributeResult:
     """Send the authority objects once per run; targets still offline after `timeout` come back as pending."""
     with use_or_acquire_join_lock(policy.home, held_lock):
-        messages, operator_key_id, credential = await asyncio.to_thread(_prepare, policy, secrets.token_bytes(16))
+        messages, policy_sent, operator_key_id, credential = await asyncio.to_thread(
+            _prepare, policy, secrets.token_bytes(16), skip_node=skip_node,
+        )
         if not messages:
-            return DistributeResult(0, ())
+            return DistributeResult(0, (), policy_sent)
         from ..relay.client import RelayClient
 
         deadline = time.monotonic() + timeout
@@ -156,12 +172,12 @@ async def run_distribute(
                                 pending.remove(item)
                         if not pending:
                             break
-                        await relay._pause(attempt)
+                        await relay.pause(attempt)
                         attempt += 1
             except w.AuthorityRefusal as exc:
                 if exc.code != _TIMEOUT:
                     raise
-        return DistributeResult(len(messages) - len(pending), tuple(sorted({item.to for item in pending})))
+        return DistributeResult(len(messages) - len(pending), tuple(sorted({item.to for item in pending})), policy_sent)
 
 
 def consume_authority_object(inbox, join: Join, session: str, project: str, message: Message) -> StatusImportDisposition:

@@ -239,7 +239,7 @@ class _RelaySession:
             raise w.AuthorityRefusal(self.timeout_code)
         return rem
 
-    async def _pause(self, attempt: int, limit: float | None = None) -> None:
+    async def pause(self, attempt: int, limit: float | None = None) -> None:
         delay = min(_backoff(attempt, self.retry_delays), self.time_left())
         await self.sleep(delay if limit is None else min(delay, limit))
 
@@ -259,13 +259,13 @@ class _RelaySession:
                     busy_left = self.address_busy_timeout - (time.monotonic() - busy_started)
                     if busy_left <= 0:
                         raise w.AuthorityRefusal("relay_address_busy") from None
-                    await self._pause(attempt, busy_left)
+                    await self.pause(attempt, busy_left)
                 elif exc.status >= 500:
-                    await self._pause(attempt)
+                    await self.pause(attempt)
                 else:
                     raise w.AuthorityRefusal("relay_join_failed") from None
             except RelayTransportError:
-                await self._pause(attempt)
+                await self.pause(attempt)
             except RelayProtocolError:
                 raise w.AuthorityRefusal("relay_join_failed") from None
             attempt += 1
@@ -297,7 +297,7 @@ class _RelaySession:
         """Send one info message; retry with backoff until it is stored or time runs out."""
         attempt = 0
         while not await self.try_send(message_id, to, title, body):
-            await self._pause(attempt)
+            await self.pause(attempt)
             attempt += 1
 
     async def stream_until[T](
@@ -322,7 +322,7 @@ class _RelaySession:
             else:
                 if result is not None:
                     return result
-            await self._pause(attempt)
+            await self.pause(attempt)
             attempt += 1
 
     async def _read_stream[T](

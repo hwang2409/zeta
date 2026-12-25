@@ -4658,8 +4658,8 @@ flowchart LR
 
 Run `zeta mesh distribute` on the authority home (the home where `zeta mesh setup-root`
 ran). It sends each unexpired, unrevoked issued device certificate to the stored status
-recipient, and the current rooted policy to the recipient and to every issued device's
-`<device>/<project>/node` session, as `info` rows titled `zeta.mesh.authority-object.v1`
+recipient, and the current rooted policy to the recipient and to every unexpired, unrevoked
+device's `<device>/<project>/node` session (`invite` skips the device just invited), as `info` rows titled `zeta.mesh.authority-object.v1`
 from `<root-slug>/mesh/authority`. `zeta mesh invite` runs it after `certificate sent`, and
 `zeta mesh autonomy activate --expected-state-revision N` runs it after the commit. Each run
 uses new message ids, so a rerun queues new copies; retries inside one run reuse their ids.
@@ -4672,7 +4672,9 @@ existing `authority_changed` status notices. There is no new event.
 
 Fallback for a policy over 60 KiB: send the `policy` that `autonomy activate` prints as the
 `policy` parameter of `mesh_activate_policy` on each home, with `expected_state_revision`
-from that home's `mesh_inspect`.
+from that home's `mesh_inspect`. The autonomy source (`$ZETA_HOME/mesh/autonomy.toml`) must
+be a single-link, owner-only regular file with mode `0600`, and runtime admission reads the
+committed state, not the TOML.
 
 ### join a device
 
