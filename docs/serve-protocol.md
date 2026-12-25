@@ -4672,7 +4672,9 @@ existing `authority_changed` status notices. There is no new event.
 
 Fallback for a policy over 60 KiB: send the `policy` that `autonomy activate` prints as the
 `policy` parameter of `mesh_activate_policy` on each home, with `expected_state_revision`
-from that home's `mesh_inspect`.
+from that home's `mesh_inspect`. The autonomy source (`$ZETA_HOME/mesh/autonomy.toml`) must
+be a single-link, owner-only regular file with mode `0600`, and runtime admission reads the
+committed state, not the TOML.
 
 ### join a device
 
