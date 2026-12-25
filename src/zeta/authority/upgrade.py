@@ -8,7 +8,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from ..core.session_files import atomic_publish_file
-from ..storage_format import ROOT_AUTHORIZATION_EPOCH
+from ..storage_format import FEATURE_EPOCHS, ROOT_AUTHORIZATION_EPOCH, StorageFeature
 from . import root_authorization as r
 from . import store as s
 from . import wire as w
@@ -89,7 +89,7 @@ def _target(source: dict, migration: bytes, now: datetime) -> dict:
             "replay": replay, "receipts": list(receipts.values()), "root_authorizations": []}
 
 
-def require_clean_upgrade_state(fd: int, observed: int) -> None:
+def require_clean_upgrade_state(fd: int, observed: int, target: int) -> None:
     """Other epoch advances must not bypass an unfinished root migration."""
     store = s.Transaction(fd, observed)
     if store.stage_present():
@@ -97,6 +97,9 @@ def require_clean_upgrade_state(fd: int, observed: int) -> None:
     state = store.read()
     if observed < ROOT_AUTHORIZATION_EPOCH and state is not None:
         raise w.AuthorityRefusal("root_migration_inconsistent")
+    # Epoch-31 root rows have a new closed shape and no migration: refuse while any older row exists.
+    if observed < FEATURE_EPOCHS[StorageFeature.MESH_DEVICE_JOIN] <= target and state and state["root_authorizations"]:
+        raise w.AuthorityRefusal("root_authorizations_present")
 
 
 def publish(fd: int, observed: int, migration: Path | None, commit_manifest) -> None:

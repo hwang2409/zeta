@@ -17,6 +17,7 @@ from pathlib import Path
 
 from .._unix_permissions import Absent, private_dir
 from ..core.session_files import atomic_publish_file, open_session_file
+from ..storage_format import StorageFeature, feature_enabled
 from . import join_facts as join
 from . import join_records as jr
 from . import store as s
@@ -182,7 +183,7 @@ class DeviceJoinOwner:
         """Bind J and its certificate TBS to a `keys_bound` record; an exact retry writes nothing."""
         with self._transaction() as tx:
             state = tx.read()
-            w.require(state is not None and state["version"] == 2, "feature_disabled")
+            w.require(feature_enabled(tx.epoch, StorageFeature.MESH_DEVICE_JOIN) and state is not None, "feature_disabled")
             with self._locked() as file:
                 authorization = join.authorization(w.decode(authorization))
                 certificate_tbs = w.decode(certificate_tbs)
@@ -252,6 +253,7 @@ class DeviceJoinOwner:
         """r24-B order: stored result; consuming check; existing admission first; else recheck and admit; one replace."""
         with self._transaction() as tx:
             state = tx.read()
+            w.require(feature_enabled(tx.epoch, StorageFeature.MESH_DEVICE_JOIN) and state is not None, "feature_disabled")
             with self._locked() as file:
                 record = file.record(challenge_id=challenge_id)
                 w.require(record is not None, "effect_mismatch")

@@ -1129,19 +1129,6 @@ def _initialize_mesh_status(fd: int, observed: int, target: int) -> None:
             raise StorageFormatError("cannot initialize mesh status") from exc
 
 
-def _require_no_root_rows(fd: int, observed: int) -> None:
-    """Epoch-31 rows have a new closed shape and no migration: refuse while any older row exists."""
-    from .authority.store import _MAX_BYTES, Transaction
-    from .authority.wire import AuthorityRefusal
-
-    try:
-        state = Transaction(fd, observed).read_json("authority.json", _MAX_BYTES)
-    except (OSError, AuthorityRefusal):
-        raise StorageFormatError("root_migration_incomplete") from None
-    if type(state) is dict and state.get("version") == 2 and state.get("root_authorizations"):
-        raise StorageFormatError("root_authorizations_present")
-
-
 def advance(home: str | Path, *, expected_epoch: int, target_epoch: int | None = None,
             root_migration: Path | None = None) -> None:
     """Advance an idle home to a strictly newer supported writer epoch."""
@@ -1162,7 +1149,7 @@ def advance(home: str | Path, *, expected_epoch: int, target_epoch: int | None =
                 if root_transition and observed in (expected_epoch, target):
                     publish(fd, observed, root_migration, _publish_manifest)
                     return
-                require_clean_upgrade_state(fd, observed)
+                require_clean_upgrade_state(fd, observed, target)
             except AuthorityRefusal as exc:
                 raise StorageFormatError(exc.code) from None
             except OSError:
@@ -1183,8 +1170,6 @@ def advance(home: str | Path, *, expected_epoch: int, target_epoch: int | None =
             return
         if observed != expected_epoch:
             raise StorageFormatError(f"stored-format epoch changed: expected {expected_epoch}, found {observed}")
-        if expected_epoch < FEATURE_EPOCHS[StorageFeature.MESH_DEVICE_JOIN] <= target:
-            _require_no_root_rows(fd, observed)
         if migration:
             try:
                 migrate_incarnations(fd)
