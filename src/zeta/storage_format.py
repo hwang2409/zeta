@@ -27,7 +27,7 @@ from ._unix_permissions import Absent, private_dir
 from .locking import format_lock, open_created, shape_lock
 from .session_incarnation import migrate_incarnations
 
-WRITER_EPOCH: Final = 23
+WRITER_EPOCH: Final = 24
 P06_FEATURE_EPOCH: Final = 6
 CHILD_QUESTION_STATES: Final = frozenset({"pending", "answered", "withdrawn"})
 
@@ -67,6 +67,7 @@ class StorageFeature(StrEnum):
     SESSION_TREE_BUDGET_MUTATION = "session_tree_budget_mutation"
     SESSION_TREE_BUDGET_RESIDENT_V1 = "session_tree_budget_resident_v1"
     GOOGLE_ACCOUNT = "google_account"  # stored google entries stay readable; no writer
+    EVICTION_VIEW_ZLIB = "eviction_view_zlib"
 
 
 FEATURE_EPOCHS: Final[dict[StorageFeature, int]] = {
@@ -99,12 +100,12 @@ FEATURE_EPOCHS: Final[dict[StorageFeature, int]] = {
     StorageFeature.IDEMPOTENT_CHILD_RUN_SPAWN: 21,
     StorageFeature.SESSION_TREE_BUDGET_MUTATION: 23,
     StorageFeature.SESSION_TREE_BUDGET_RESIDENT_V1: 22,
+    StorageFeature.EVICTION_VIEW_ZLIB: 24,
     StorageFeature.DELIVERY_TOOL_POLICY_CHILD: 16,  # child resume lower bound and non-replayable approvals
     StorageFeature.CHILD_QUESTION_HOLD: 13,
     StorageFeature.PROVIDER_RECOVERY: 13,
-    # APPROVAL_RESTART_REASON and INBOX_DURABLE_INTENT must be fixed int literals
-    # (test_storage_feature_epochs forbids referencing WRITER_EPOCH here).
-    # Recheck main+1 at the final merge.
+    # Every epoch is a fixed int literal (test_storage_feature_epochs forbids
+    # referencing WRITER_EPOCH here); recheck main+1 at the final merge.
     StorageFeature.APPROVAL_RESTART_REASON: 9,
     StorageFeature.INBOX_DURABLE_INTENT: 10,
 }
@@ -332,10 +333,10 @@ ACCEPTED_KEY_SETS: Final[dict[str, frozenset[str]]] = {
     "account_publication_marker": frozenset({"provider", "name", "sha256"}),
     "memory_history_provenance": frozenset({"session_id", "seq_start", "seq_end", "fragment_start", "fragment_end", "model", "usage"}),
     "entry_memory_snapshot_reference": frozenset({"state"}),
-    "legacy_memory_snapshot": frozenset(
-        {"brief.md", "state.md", "backlog.md", "changelog.md", "decisions.md"}
-    ),
+    "legacy_memory_snapshot": frozenset({"brief.md", "state.md", "backlog.md", "changelog.md", "decisions.md"}),
     "eviction_reasoning_receipt_metadata": frozenset({"context_evicted", "source_seq"}),
+    # one item of a zlib eviction view; a delta ref has "seq" only
+    "eviction_view_item": frozenset({"seq", "message"}),
     'todo_item': frozenset({'content', 'status'}),
     'response_action': frozenset({'action'}),
     'response_action_report': frozenset({'action', 'report'}),

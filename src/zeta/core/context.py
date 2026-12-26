@@ -33,6 +33,7 @@ from .context_parts.admission import (
     ollama_model_window_guidance,
 )
 from .store import ConversationEntry, ConversationStore
+from .store.eviction_view import stored_eviction_view
 from .store._delivery_fold import staged_notification_ids
 from .store._rows import NotificationEvidence
 from ..context_eviction import (
@@ -877,6 +878,7 @@ class ContextAssembler(ContextMarkerMixin):
         lifecycle = self.notification_lifecycle(False)
         stamp = self.store.notification_generation(), lifecycle.recovery_generation, lifecycle.lifecycle_generation
         plan_args = {key: value for key, value in snapshot.items() if key != "branch_id"}
+        plan_args["view_zlib"] = self.store.eviction_view_zlib_enabled
         plan = await asyncio.to_thread(_cooperative_call, self._plan_eviction, **plan_args)
         if plan.outcome == "fresh-notifications" and self._notification_stamp_matches(stamp):
             history = await self._preparation_owner.notification_history(self.store.notification_branch_snapshot())
@@ -902,7 +904,8 @@ class ContextAssembler(ContextMarkerMixin):
                     "[deterministic semantic eviction view]", plan.source_start, plan.source_end,
                     replaces=list(plan.replaces), pinned_message=plan.pinned_message,
                     expected_parent_id=snapshot["branch_id"], kind=EVICTION_KIND,
-                    view=list(plan.view), telemetry=dict(plan.telemetry or {}), fact_floor=plan.fact_floor,
+                    view=None if plan.stored_view else list(plan.view), stored_view=plan.stored_view,
+                    telemetry=dict(plan.telemetry or {}), fact_floor=plan.fact_floor,
                 )
             except ValueError:
                 return None
@@ -931,6 +934,7 @@ class ContextAssembler(ContextMarkerMixin):
         target_ratio: float,
         assembly_budget: int,
         reserved_estimator_tokens: int,
+        view_zlib: bool,
         target_tokens: int | None = None,
         notification_history: tuple[
             tuple[RawNotificationSource, ...],
@@ -946,7 +950,7 @@ class ContextAssembler(ContextMarkerMixin):
             m for m in active_markers if m.data.get("kind") == EVICTION_KIND
         ]
         invalid_markers, invalid_floor_markers = invalid_eviction_markers(
-            eviction_markers, active_source_seqs
+            eviction_markers, active_source_seqs, branch
         )
         if invalid_markers:
             bypass_hysteresis = True
@@ -1103,15 +1107,8 @@ class ContextAssembler(ContextMarkerMixin):
             result, context.token_count, self.token_counter
         )
         return _EvictionPlan(
-            "marker",
-            context,
-            source_start,
-            source_end,
-            replaces,
-            pinned_message,
-            tuple(view),
-            telemetry,
-            floor_plan.floor,
+            "marker", context, source_start, source_end, replaces, pinned_message, tuple(view), telemetry,
+            floor_plan.floor, stored_eviction_view(view, replaces, branch) if view_zlib else None,
         )
 
     def _plan_reuse_eviction(
@@ -1367,7 +1364,7 @@ class ContextAssembler(ContextMarkerMixin):
             entry
             for entry in markers
             if entry.data.get("kind") != EVICTION_KIND
-            or valid_eviction_view(entry, active_source_seqs)
+            or valid_eviction_view(entry, active_source_seqs, entries)
         ]
         if excluded is not None:
             if len(all_markers) != len(markers):
