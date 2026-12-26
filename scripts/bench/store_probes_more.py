@@ -71,7 +71,8 @@ async def _evict_event(store: Any, assembler: Any, event: int) -> dict[str, Any]
     marker = store.latest_compaction_marker()
     data = marker.data if marker is not None else {}
     floor = data.get("fact_floor")
-    view = None if marker is None else eviction_view_items(marker, tuple(store.stream_rows(store.branch_refs())))
+    branch = await asyncio.to_thread(lambda: tuple(store.stream_rows(store.branch_refs())))
+    view = None if marker is None else eviction_view_items(marker, branch)
     return {
         "event": event + 1,
         "ms_while_counting": round(elapsed, 3),

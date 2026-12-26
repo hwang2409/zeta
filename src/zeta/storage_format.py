@@ -104,9 +104,8 @@ FEATURE_EPOCHS: Final[dict[StorageFeature, int]] = {
     StorageFeature.DELIVERY_TOOL_POLICY_CHILD: 16,  # child resume lower bound and non-replayable approvals
     StorageFeature.CHILD_QUESTION_HOLD: 13,
     StorageFeature.PROVIDER_RECOVERY: 13,
-    # APPROVAL_RESTART_REASON and INBOX_DURABLE_INTENT must be fixed int literals
-    # (test_storage_feature_epochs forbids referencing WRITER_EPOCH here).
-    # Recheck main+1 at the final merge.
+    # Every epoch is a fixed int literal (test_storage_feature_epochs forbids
+    # referencing WRITER_EPOCH here); recheck main+1 at the final merge.
     StorageFeature.APPROVAL_RESTART_REASON: 9,
     StorageFeature.INBOX_DURABLE_INTENT: 10,
 }

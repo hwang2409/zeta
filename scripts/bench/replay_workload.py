@@ -198,11 +198,13 @@ def _evict(home: Path, row: dict, pressure: tuple) -> tuple[dict, dict]:
 
         async def compact():
             store.bind_owner_thread()
-            return await assembler.assemble_context(force=True, bypass_eviction_hysteresis=True)
+            context = await assembler.assemble_context(force=True, bypass_eviction_hysteresis=True)
+            branch = await asyncio.to_thread(lambda: tuple(store.stream_rows(store.branch_refs())))
+            return context, branch
 
         _step(row, "forced_compaction")
         try:
-            context = asyncio.run(compact())
+            context, branch = asyncio.run(compact())
         except BudgetExceeded:
             _step(row, "forced_compaction", "budget_exceeded")
             raise
@@ -215,7 +217,7 @@ def _evict(home: Path, row: dict, pressure: tuple) -> tuple[dict, dict]:
             "messages": [_normalized_message(msg) for msg in context.messages],
             "tokens": context.token_count,
             "fact_floor": marker.data.get("fact_floor"),
-            "view": list(eviction_view_items(marker, tuple(store.stream_rows(store.branch_refs()))) or ()),
+            "view": list(eviction_view_items(marker, branch) or ()),
             "delta": {key: after[key] - before[key] for key in SCALE if key != "budget"},
         }
         hashes = {key: digest(value) for key, value in inputs.items()}
