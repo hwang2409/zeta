@@ -30,7 +30,7 @@ from .context_parts.admission import (
     AdmittedSessionRequest,
     RequestBudgetExceeded,
     SessionRequestAdmission,
-    ollama_model_window_guidance,
+    model_window_guidance,
 )
 from .store import ConversationEntry, ConversationStore
 from .store.eviction_view import stored_eviction_view
@@ -167,6 +167,7 @@ class ContextAssembler(ContextMarkerMixin):
         self._request_admission = SessionRequestAdmission(
             estimate=self.estimate_request,
             budget=lambda: self.estimator_token_budget,
+            provider_budget=lambda: self.token_budget,
             begin_attempt=lambda messages, estimate: self.begin_provider_attempt(
                 messages, estimated_tokens=estimate
             ),
@@ -303,13 +304,7 @@ class ContextAssembler(ContextMarkerMixin):
     ) -> AdmittedSessionRequest:
         """Build the one immutable request value allowed to reach the backend."""
 
-        try:
-            return await self._request_admission.admit(messages, tool_schemas)
-        except RequestBudgetExceeded as exc:
-            model_limit = ollama_model_window_guidance(self.backend, self.token_budget)
-            if model_limit is not None:
-                raise BudgetExceeded(f"{exc}; {model_limit}") from exc
-            raise BudgetExceeded(str(exc)) from exc
+        return await self._request_admission.admit(messages, tool_schemas)
 
     @property
     def request_admission(self) -> SessionRequestAdmission:
@@ -1291,7 +1286,7 @@ class ContextAssembler(ContextMarkerMixin):
         """Raise for a request over ``budget``, blaming the committed tail when it alone overflows."""
         if committed_tokens <= budget:
             raise BudgetExceeded(overflow)
-        model_limit = ollama_model_window_guidance(self.backend, self.token_budget)
+        model_limit = model_window_guidance(self.backend, self.token_budget)
         if model_limit is not None:
             raise BudgetExceeded(
                 "system prompt and retained tail "

@@ -8,6 +8,7 @@ from contextlib import suppress
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
+from ...models.catalog import OpenAIModelMetadata, OpenAIModelName
 from ...protocol.types import (
     CompletionBackend,
     ErrorInfo,
@@ -38,25 +39,41 @@ class RequestBudgetExceeded(RuntimeError):
     """The exact provider request exceeds the current session budget."""
 
 
-def ollama_model_window_guidance(
-    backend: CompletionBackend, token_budget: int
+def model_window_guidance(
+    backend: CompletionBackend | None, token_budget: int
 ) -> str | None:
-    """Explain an Ollama window that prevents a larger request budget."""
+    """Explain a model window that prevents a larger request budget."""
 
+    provider = getattr(backend, "provider", None)
     window = getattr(backend, "model_context_window", None)
     model = getattr(backend, "model", None)
-    if (
-        getattr(backend, "provider", None) != "ollama"
-        or type(window) is not int
-        or window != token_budget
-        or not isinstance(model, str)
-    ):
+    if type(window) is not int or window != token_budget or not isinstance(model, str):
         return None
-    return (
-        f"Ollama model {model!r} has a context window ({window} tokens); "
-        "increase num_ctx for this model in Ollama (up to its architecture "
-        "limit), or use a model with a larger context window"
-    )
+    if provider == "ollama":
+        return (
+            f"Ollama model {model!r} has a context window ({window} tokens); "
+            "increase num_ctx for this model in Ollama (up to its architecture "
+            "limit), or use a model with a larger context window"
+        )
+    if provider == "openai":
+        capabilities = getattr(backend, "capabilities", None)
+        if (
+            not isinstance(capabilities, OpenAIModelMetadata)
+            or capabilities.context_window is not None
+        ):
+            return None
+        try:
+            name = OpenAIModelName.parse(model)
+        except ValueError:
+            return None
+        return (
+            f"OpenAI model {model!r} has an unknown context window "
+            f"(using {window:,} tokens); set "
+            f'[openai.endpoints.{name.profile}.models."{name.remote_id}"] '
+            "context_window = <tokens> in settings.toml, "
+            "or use a model with a known context window"
+        )
+    return None
 
 
 @dataclass(frozen=True, slots=True)
@@ -81,10 +98,12 @@ class SessionRequestAdmission:
         backend: CompletionBackend,
         inference_span: Callable[[CompletionBackend], SpanHandle],
         capture_recorder: ObservationRecorder | None = None,
+        provider_budget: Callable[[], int] | None = None,
     ) -> None:
         self._estimate = estimate
         self._inference_span = inference_span
         self._budget = budget
+        self._provider_budget = provider_budget
         self._begin_attempt = begin_attempt
         self._backend = backend
         self.capture_recorder = capture_recorder
@@ -110,10 +129,19 @@ class SessionRequestAdmission:
                  result=Result.REFUSED if refused else Result.SUCCESS,
                  before=estimated_tokens, after=token_budget)
         if refused:
-            raise RequestBudgetExceeded(
+            message = (
                 "provider request exceeds the current context window "
                 f"({estimated_tokens} of {token_budget} tokens)"
             )
+            guidance = model_window_guidance(
+                self._backend,
+                token_budget
+                if self._provider_budget is None
+                else self._provider_budget(),
+            )
+            if guidance is not None:
+                message = f"{message}; {guidance}"
+            raise RequestBudgetExceeded(message)
         return AdmittedSessionRequest(
             final_messages,
             final_tools,

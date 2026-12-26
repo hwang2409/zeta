@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from ...config.tool_policy import validate_tool_patterns
+from ...models.catalog import OpenAIModelName
 from ...relay.address import canonical_relay_assignment_senders, valid_address
 from ...skills import SkillCatalog
 from ...skills.agent_catalog import AgentCatalog
@@ -34,23 +35,25 @@ def _valid_memory_digest(value: object) -> bool:
 def _account_metadata(
     value: Mapping[str, Any], path: Path
 ) -> tuple[dict[str, str], dict[str, int], dict[str, int]]:
+    # Account sessions depend on the metadata class during initialization.
+    from ...accounts.pins import pin_key_provider
+
     selected = value.get("selected_accounts", {})
     sequences = value.get("account_switch_sequences", {})
     boundaries = value.get("native_context_boundaries", {})
-    valid_providers = {"anthropic", "codex"}
     if (
         type(selected) is not dict
         or any(
-            provider not in valid_providers
+            (provider := pin_key_provider(key)) is None
             or type(account) is not str
             or not account.startswith(f"{provider}:")
-            for provider, account in selected.items()
+            for key, account in selected.items()
         )
         or any(
             type(items) is not dict
             or any(
-                provider not in valid_providers or type(number) is not int or number < 0
-                for provider, number in items.items()
+                pin_key_provider(key) is None or type(number) is not int or number < 0
+                for key, number in items.items()
             )
             for items in (sequences, boundaries)
         )
@@ -248,13 +251,18 @@ class SessionMetadata:
             type(fallback) is not list
             or len(fallback) != 3
             or type(fallback[0]) is not str
-            or fallback[0] not in {"claude", "codex"}
+            or fallback[0] not in {"claude", "codex", "openai"}
             or type(fallback[1]) is not str
             or not fallback[1].strip()
             or type(fallback[2]) is not int
             or fallback[2] <= 0
         ):
             raise SessionError(f"session model fallback is invalid: {path}")
+        if fallback is not None and fallback[0] == "openai":
+            try:
+                OpenAIModelName.parse(fallback[1])
+            except ValueError:
+                raise SessionError(f"session model fallback is invalid: {path}") from None
         has_system_prompt = "system_prompt" in value
         has_context_files = "context_files" in value
         has_context_snapshot = has_system_prompt and has_context_files

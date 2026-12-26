@@ -7,24 +7,22 @@ This uses the existing protocol 1.1 settings RPC and ordinary error events.
 
 from collections.abc import Callable
 
-from ..accounts import (
-    AccountCredentialLockTimeoutError,
-    AccountId,
-    account_provider,
-    api_key_mode,
-)
+from ..accounts import AccountCredentialLockTimeoutError
 from ..accounts.session import ModelSwitchUnauthorized
 from ..core.approval import ApprovalDecision
 from ..core.session import SessionMetadata, persist_metadata_change
-from ..core.slash import resolve_session_budget
 from ..models.catalog import known_model_names, provider_for_model
 from ..protocol.types import ErrorInfo
+from ..runtime.backend_state import PreparedBackendState, prepare_session_budget
 from .protocol import ErrorDescriptor, ProtocolError
 from .runtime import ServerRuntime
 
 
 def validate(model: str | None, mode: str) -> None:
-    if (model is not None and model not in known_model_names()) or mode not in {"ask", "allow", "deny"}:
+    if (
+        (model is not None and model not in known_model_names(include_openai=True))
+        or mode not in {"ask", "allow", "deny"}
+    ):
         raise ProtocolError(
             ErrorDescriptor.INVALID_PARAMS, "invalid model or approval mode"
         )
@@ -41,9 +39,13 @@ async def apply(
     loop = runtime.loop
     context = loop.account_context
     previous: tuple[str, str, str | None]
+    prepared_model = None
+    openai_metadata = None
+    previous_model = runtime.model
+    previous_metadata = loop.openai_metadata
 
     def prepare(metadata: SessionMetadata) -> SessionMetadata:
-        nonlocal previous
+        nonlocal openai_metadata, prepared_model, previous
         previous = (metadata.provider, metadata.model, metadata.approval_mode)
         fallback = metadata.model_fallback
         if reverting:
@@ -56,14 +58,19 @@ async def apply(
         else:
             provider = provider_for_model(model)
             selected_model = model
-            budget, _ = resolve_session_budget(
-                metadata.compaction_budget,
-                metadata.budget_pinned,
-                provider,
-                selected_model,
-                None,
-            )
+            budget = metadata.compaction_budget
             selected_fallback = fallback
+        prepared_model = selected_model
+        # A mode-only change keeps the current model, budget, and endpoint metadata.
+        if (not reverting and model is not None) or (reverting and provider == "openai"):
+            endpoints = (
+                runtime._config(provider, selected_model).openai_endpoints
+                if provider == "openai" else {}
+            )
+            budget, _, openai_metadata = prepare_session_budget(
+                runtime.home, endpoints, provider, selected_model,
+                stored_budget=budget, stored_pin=reverting or metadata.budget_pinned,
+            )
         if (
             not reverting
             and selected_model != metadata.model
@@ -84,18 +91,6 @@ async def apply(
             == selected_fallback[:2]
         ):
             selected_fallback = None
-        account_provider_name = account_provider(provider)
-        if (
-            model is not None
-            and account_provider_name is not None
-            and not api_key_mode(provider)
-            and account_provider_name not in metadata.selected_accounts
-        ):
-            account = context.store.resolve_account(provider)
-            if context.store.contains(account):
-                metadata = runtime.manager._apply_account_selection(
-                    metadata, account, boundary=0, switched=False
-                )
         return runtime.manager._apply_session_settings(
             metadata,
             model=selected_model,
@@ -108,18 +103,19 @@ async def apply(
     def build_backend(metadata: SessionMetadata):
         if model is None and (metadata.provider, metadata.model) == previous[:2]:
             return None
-        account = None
-        selected = metadata.selected_accounts.get(
-            account_provider(metadata.provider) or ""
-        )
-        if selected is not None:
-            account = AccountId(*selected.split(":", 1))
-        return runtime.backend_for_model(
+        backend = runtime.backend_for_model(
             metadata.provider,
             metadata.model,
             token_budget=metadata.compaction_budget,
-            account=account,
+            account=context.selected_account(metadata),
         )
+        snapshot = (
+            openai_metadata if metadata.model == prepared_model else previous_metadata
+            if metadata.model == previous_model else None
+        )
+        if snapshot is not None:
+            return PreparedBackendState(backend, metadata.compaction_budget, snapshot)
+        return backend
 
     authoritative = await context.switch_model(
         loop, prepare=prepare, build_backend=build_backend, authorize_commit=authorize_commit,

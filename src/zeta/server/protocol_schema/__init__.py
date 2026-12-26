@@ -45,6 +45,10 @@ FEATURE_EFFECTS: dict[FeatureDescriptor, str] = {
         '`session_settings` adds `telemetry` with enabled, state, and reason; requests accept top-level '
         '`traceparent` and `tracestate`'
     ),
+    FeatureDescriptor.OPENAI_MODEL_METADATA: (
+        '`model_catalog`, `session_settings`, and `set_settings` add OpenAI-compatible context and capability '
+        'metadata'
+    ),
     FeatureDescriptor.SESSION_CWD: '`new_session` accepts `cwd`',
     FeatureDescriptor.NEW_SESSION_SETTINGS: '`new_session` accepts `approval_mode` (with `model`) as an initial setting',
     FeatureDescriptor.USER_MESSAGE_EVENT: '`send`, `steer`, and `send_images` emit `user_message`',
@@ -247,8 +251,11 @@ FEATURE_EFFECTS: dict[FeatureDescriptor, str] = {
         'reply; see [remote MCP authorization](#remote-mcp-authorization-mcp_auth_complete_v1-feature)'
     ),
     FeatureDescriptor.ACCOUNT_LIST_IDLE_V1: (
-        'enables controller-only idle `account_list` and named `login_start`; adds public failed-account '
-        'identity to live auth errors for controllers and observers'
+        'enables controller-only idle `account_list` and named `login_start`, including OpenRouter OAuth; '
+        'adds public failed-account identity to live auth errors for controllers and observers'
+    ),
+    FeatureDescriptor.OPENAI_ACCOUNT_IMPORT_V1: (
+        'enables the [OpenAI key import](#openai-key-import-openai_account_import_v1-feature) resource family'
     ),
     FeatureDescriptor.LIBRARY_READ_V1: 'enables the [skills and agent profiles](#skills-and-agent-profiles-library_read_v1-feature) resource family',
     FeatureDescriptor.LIBRARY_WRITE_V1: 'enables the [skill and agent profile writes](#skill-and-agent-profile-writes-library_write_v1-feature) resource family',

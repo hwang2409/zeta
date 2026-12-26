@@ -59,7 +59,6 @@ from ..core.session_tree_budget import (
 from ..core.slash import (
     UsageTracker,
     effective_budget_for_model,
-    resolve_session_budget,
 )
 from ..core.store.prompt_composition import PromptComposition, PromptReplaceResult
 from ..core.thread_call import run_must_complete_thread_call
@@ -77,6 +76,7 @@ from ..protocol.types import (
 )
 from ..providers.completion import owned_completion
 from ..runtime import RuntimeComposition, compose_runtime
+from ..runtime.backend_state import prepare_session_budget
 from ..runtime.cleanup import close_session
 from ..runtime.loop import AgentLoop
 from ..runtime.loop.live_config import HomeInstructionRefreshOutcome
@@ -315,24 +315,12 @@ class ServerRuntime:
         if token_budget is None:
             stored_budget = self.metadata.compaction_budget if self._state else 0
             stored_pin = self.metadata.budget_pinned if self._state else False
-            token_budget, _ = resolve_session_budget(
-                stored_budget,
-                stored_pin,
-                provider,
-                model,
-                config.token_budget,
+            token_budget, _, _ = prepare_session_budget(
+                self.home, config.openai_endpoints, provider, model,
+                stored_budget=stored_budget, stored_pin=stored_pin, override=config.token_budget,
             )
-        token_budget = effective_budget_for_model(provider, model, token_budget)
-        credential_kwargs: dict[str, object] = {}
-        if account is not None:
-            credential_kwargs["account"] = account
-            if self._state is not None:
-                credential_kwargs["account_runtime"] = self._state.loop.account_context.account_runtime
-        elif self._state is not None:
-            credential_kwargs = self._state.loop.account_context.backend_kwargs(
-                provider
-            )
-            credential_kwargs.pop("home", None)
+        elif provider != "openai":
+            token_budget = effective_budget_for_model(provider, model, token_budget)
         backend, _ = self._build_backend(
             provider,
             model,
@@ -341,7 +329,8 @@ class ServerRuntime:
             stall_retries=config.stream_stall_retries,
             require_credentials=True,
             token_budget=token_budget,
-            **credential_kwargs,
+            account=account,
+            account_runtime=self._state.loop.account_context.account_runtime if self._state else None,
         )
         return backend
 
@@ -729,7 +718,9 @@ class ServerRuntime:
         discovery, _, config, _, project, _ = self._new_session_project(launch, home_yolo)
         model = config.model or default_model(config.provider) or "unknown"
         mode = approval_mode or ("allow" if config.yolo and not config.enforce_approvals else "ask")
-        budget, pinned = resolve_session_budget(0, False, config.provider, model, config.token_budget)
+        budget, pinned, _ = prepare_session_budget(
+            self.home, config.openai_endpoints, config.provider, model, override=config.token_budget,
+        )
         project = discovery.project or project
         return PreparedInitialSession(
             InitialSessionSettings(

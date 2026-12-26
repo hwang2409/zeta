@@ -10,10 +10,10 @@ from typing import Any
 from ..context_accounting import message_token_count
 from ..core.delivery_tool_policy import PolicySummary
 from ..core.slash import (
-    MODEL_CONTEXT_WINDOWS,
     SlashStatus,
     SlashStatusSnapshot,
     UsageTracker,
+    context_window,
 )
 from ..core.todo import todo_count_tuple
 from .loop import AgentLoop
@@ -100,7 +100,7 @@ def capture_slash_status(
             usage_history=usage_tracker.history,
             usage_cost_by_model=usage_tracker.cost_by_model,
             compaction_history=(),
-            model_window=MODEL_CONTEXT_WINDOWS.get(provider, {}).get(model),
+            model_window=context_window(provider, model),
             mcp_summary=loop.mcp_summary,
             explicit_finish=loop.explicit_finish,
             connection_setup_counts=tuple(

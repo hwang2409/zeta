@@ -788,7 +788,7 @@ async def test_codex_websearch_classified_as_model_tool_and_ddg_excluded(
             def __init__(self, *, concurrent: bool = False) -> None:
                 self.concurrent = concurrent
 
-            def backend_kwargs(self, provider: str) -> dict[str, object]:
+            def backend_kwargs(self, provider: str, model: str | None = None) -> dict[str, object]:
                 assert provider == "codex"
                 if self.concurrent:
                     self.concurrent = False

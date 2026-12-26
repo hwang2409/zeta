@@ -626,6 +626,7 @@ _SETTINGS = _object(
     {
         "relay_assignment_senders": RELAY_ASSIGNMENT_SENDERS,
         "plan_mode": BOOLEAN, "telemetry": OBJECT, "warning": STRING,
+        "model_metadata": OBJECT,
     },
 )
 _GRANTS = _object({
@@ -751,7 +752,10 @@ _SESSION = {
     ),
     "model_catalog": (
         _object(optional={"session_id": STRING}),
-        _object({"models": STRINGS, "providers": {"type": "object", "additionalProperties": STRING}}),
+        _object(
+            {"models": STRINGS, "providers": {"type": "object", "additionalProperties": STRING}},
+            {"model_metadata": {"type": "object", "additionalProperties": OBJECT}},
+        ),
     ),
     "session_settings": (_object(_SESSION_ID), _SETTINGS),
     "set_settings": (
@@ -786,7 +790,7 @@ _SESSION = {
         _object({**_SESSION_ID, "account": STRING}),
         _object({"account": STRING, "replay": BOOLEAN, "account_state": STRING}),
     ),
-    "login_start": (_object(optional={"provider": STRING, "account": STRING}), _LOGIN),
+    "login_start": (_object(optional={"provider": STRING, "account": STRING, "profile": STRING}), _LOGIN),
     "login_status": (_PROVIDER, _LOGIN),
     "login_cancel": (_PROVIDER, _LOGIN),
     "login_complete": (
@@ -910,6 +914,13 @@ METHODS: dict[str, dict[str, dict[str, object]]] = {
     "mcp_auth_status": {"params": _params({"name": _TEXT}), "result": _data({"state": _MCP_AUTH_STATE})},
     "mcp_auth_cancel": {"params": _params({"name": _TEXT}), "result": _data({"state": _MCP_AUTH_STATE})},
     "mcp_auth_logout": {"params": _MCP_TARGET, "result": _data({"state": {"const": "unauthorized"}})},
+    "account_import_key": {
+        "params": _params(
+            {"provider": {"const": "openai"}, "account": STRING, "key": STRING},
+            {"profile": STRING, "replace": BOOLEAN},
+        ),
+        "result": _object({"account": STRING, "state": {"const": "succeeded"}}),
+    },
     "mcp_auth_complete": {
         "params": _params({"name": _TEXT, "callback_url": {"type": "string", "maxLength": 4096}}),
         "result": _data({"state": {"const": "pending"}}),

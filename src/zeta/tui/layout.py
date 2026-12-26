@@ -35,7 +35,7 @@ from ..core.session_tree_budget import BudgetWindowSnapshot
 from ..runtime.update_notice import process_update_monitor
 from ..core.session import _preview_text
 from ..core.slash import context_window
-from ..models.catalog import provider_for_model
+from ..models.catalog import OpenAIModelMetadata, provider_for_model
 from . import theme
 from .agent_card import AgentNavigation, child_model_label
 from .cards.picker_card import PickerCardControl
@@ -563,6 +563,9 @@ def viewed_session_status(app: Any) -> dict[str, Any]:
     from ..runtime.status import viewed_delivery_policy
 
     child = app._agent_navigation.child_metadata()
+    # The endpoint catalog snapshot belongs to the root session's OpenAI model.
+    metadata = (app.loop.openai_metadata or OpenAIModelMetadata()) if app.provider == "openai" else None
+    context_warning = metadata.warning if metadata else None
     budget = getattr(app.loop, "session_tree_budget_snapshot", None)
     budget_label = ""
     if budget is not None:
@@ -596,7 +599,8 @@ def viewed_session_status(app: Any) -> dict[str, Any]:
             "retained_tail": assembler.retained_tail,
             "streaming": app._streaming,
             "spinner_active": app._spinner_active,
-            "model_window": context_window(app.provider, app.model),
+            "model_window": metadata.window if metadata else context_window(app.provider, app.model),
+            "context_warning": context_warning,
             "plan_state": "PLAN" if app.loop.plan_mode else None,
             "background_count": app.loop.tool_registry.background_tasks.running_count,
             "undo_available": (
@@ -633,6 +637,7 @@ def viewed_session_status(app: Any) -> dict[str, Any]:
         "parent_state": parent_state,
         "delivery_tool_policy": viewed_delivery_policy(app.loop, handle if isinstance(handle, str) else ""),
         "cwd": cwd if type(cwd) is str and cwd else None,
+        "context_warning": f"main: {context_warning}" if context_warning else None,
     }
 
 
@@ -711,6 +716,7 @@ def full_screen_content(
     decisions_answer_window: AnyContainer | None = None,
     overlay_field_windows: Sequence[AnyContainer] = (),
     picker_card: PickerCardControl | None = None,
+    modal: AnyContainer | None = None,
 ) -> FloatContainer:
     """Transcript over composer chrome, with the command menu floating above it."""
 
@@ -860,4 +866,6 @@ def full_screen_content(
         if overlay_field_windows:
             finder_window = HSplit([to_container(finder_window), *overlay_field_windows])
         floats.append(finder_float(finder_window, finder_active))
+    if modal is not None:
+        floats.append(Float(content=modal, z_index=10))
     return FloatContainer(content, floats=floats)

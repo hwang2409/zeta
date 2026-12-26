@@ -737,7 +737,7 @@ async def test_serve_negotiation_ownership_events_tui_and_whole_root_retention(
 ) -> None:
     caplog.set_level(logging.DEBUG)
 
-    # 1) Below epoch 23: hello omits session_tree_budget_set_v1, reports target 23, method returns -32601
+    # 1) Below epoch 23: hello omits session_tree_budget_set_v1, reports the current writer epoch as the target, method returns -32601
     old_home = tmp_path / "epoch22"
     advance(old_home, expected_epoch=0, target_epoch=22)
     old_server = ZetaServer(

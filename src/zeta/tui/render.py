@@ -24,6 +24,7 @@ from ..core.session_tree_budget import (
     parse_window_event,
 )
 from ..memory.safety import redact_secrets
+from ..models.catalog import model_display_name
 from ..protocol.types import (
     ErrorInfo,
     StreamEvent,
@@ -1084,6 +1085,7 @@ def format_status(
     spinner_frame: int = 0,
     spinner_active: bool | None = None,
     model_window: int | None = None,
+    context_warning: str | None = None,
     vim_state: str | None = None,
     plan_state: str | None = None,
     background_count: int = 0,
@@ -1154,16 +1156,20 @@ def format_status(
             )
             if part
         )
+    if context_warning:
+        state_segment = "  ".join(part for part in (context_warning, state_segment) if part)
     policy_prefix = "root policy" if parent_state is not None else "policy"
     policy_label = delivery_policy_label(delivery_tool_policy, prefix=policy_prefix)
     compact_policy = policy_prefix if policy_label else ""
-    model_segment: str | None = None
+    label = model_display_name(model)
+    model_segment: str | None = label if label != model else None
     # ask is the default mode; any other mode stays visible as a warning.
     approval_segment = approval_mode if approval_mode != "ask" else None
     cwd_segment: str | None = None
     if approval_mode is not None or cwd is not None:
-        # claude model names are unambiguous; other providers keep their prefix.
-        model_segment = model if provider in {"", "claude"} else f"{provider}/{model}"
+        if model_segment is None:
+            # claude model names are unambiguous; other providers keep their prefix.
+            model_segment = model if provider in {"", "claude"} else f"{provider}/{model}"
         if cwd is not None:
             path = Path(cwd).expanduser()
             try:
@@ -1213,6 +1219,12 @@ def format_status(
             segments.append(transcript_position)
         return "  ".join(segments)
 
+    if width is not None and label != model and model_segment:
+        # Give the model a bounded share of the line without displacing the context warning.
+        fitted = Text(model_segment)
+        room = width - cell_len(state_segment) - cell_len(vim_state or "") - 6
+        fitted.truncate(max(1, room), overflow="ellipsis")
+        model_segment = fitted.plain
     left = build_left()
     if transcript_search is not None:
         current, total = transcript_match or (0, 0)
@@ -1342,6 +1354,8 @@ def format_status(
             value = fitted.plain.rstrip(" ·")
     rendered = Text(value, style=theme.CHROME)
     offset = 0
+    if context_warning and (start := value.find(context_warning)) >= 0:
+        rendered.stylize(theme.WARNING, start, start + len(context_warning))
     if decisions_error is not None:
         marker = f"decisions unavailable: {decisions_error}"
         marker_start = value.find(marker)

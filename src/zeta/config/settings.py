@@ -42,6 +42,7 @@ user wrote that silently never applies would change what gets approved.
 
 from __future__ import annotations
 
+import ipaddress
 import re
 import tomllib
 from collections.abc import Mapping, Sequence
@@ -50,6 +51,7 @@ from fnmatch import fnmatchcase
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Literal, cast
+from urllib.parse import urlsplit, urlunsplit
 
 from ..agent.budget import (
     DEFAULT_MAX_AGENT_DEPTH,
@@ -58,7 +60,13 @@ from ..agent.budget import (
 )
 from ..core.approval import parse_approval_rule
 from ..mcp.envelope import MCPCallLimits
-from ..models.catalog import PROVIDERS, REMOVED_PROVIDER_ERROR, provider_for_model
+from ..models.catalog import (
+    ENDPOINT_SLUG,
+    PROVIDERS,
+    REMOVED_PROVIDER_ERROR,
+    OpenAIModelName,
+    provider_for_model,
+)
 from ..path_identity import same_physical_path
 from .tool_policy import parse_tool_patterns, validate_tool_patterns
 
@@ -94,6 +102,7 @@ _TOP_KEYS = frozenset(
         "stream_stall_retries",
         "workspace_snapshot_cap",
         "ollama_base_url",
+        "openai",
         "auto_project",
         "memory",
         "code_mode",
@@ -136,6 +145,114 @@ _COMMAND_KEYS = frozenset({"command_niceness"})
 _VOICE_KEYS = frozenset({"engine", "model"})
 _AGENTS_KEYS = frozenset({"explicit_finish", "max_depth", "stall_notice_minutes"})
 _EMPTY_MAPPING: Mapping[str, Any] = MappingProxyType({})
+
+
+@dataclass(frozen=True, slots=True)
+class OpenAIModelOverride:
+    context_window: int | None = None
+    input_modalities: tuple[str, ...] | None = None
+    tools: bool = False
+    stream_usage: bool = True
+
+
+@dataclass(frozen=True, slots=True)
+class OpenAIEndpoint:
+    base_url: str
+    account: str | None
+    auth: str
+    catalog: str
+    models: Mapping[str, OpenAIModelOverride]
+
+
+def _openai_base_url(value: Any) -> str:
+    try:
+        if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9._~:/\[\]-]+", value):
+            raise ValueError
+        url = urlsplit(value)
+        host = url.hostname
+        if (
+            not host or url.netloc.endswith(":") or url.port == 0
+            or not re.fullmatch(r"(?:[A-Za-z0-9.-]+|\[[0-9A-Fa-f:.]+\])(?::[0-9]+)?", url.netloc)
+            or any(part in {".", ".."} for part in url.path.split("/"))
+            or "//" in url.path
+        ):
+            raise ValueError
+        try:
+            address = ipaddress.ip_address(host)
+        except ValueError:
+            if not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*", host):
+                raise ValueError from None
+            loopback = host == "localhost"
+        else:
+            loopback = address.is_loopback
+        if url.scheme != "https" and not (url.scheme == "http" and loopback):
+            raise ValueError
+        return urlunsplit((url.scheme, url.netloc.lower(), url.path.rstrip("/"), "", ""))
+    except ValueError:
+        raise SettingsError("invalid openai base_url: use HTTPS or loopback HTTP without credentials, query or fragment") from None
+
+
+def _openai_endpoints(value: Any) -> Mapping[str, OpenAIEndpoint]:
+    if not isinstance(value, Mapping) or value.keys() - {"endpoints"}:
+        raise SettingsError("invalid openai settings; expected only endpoints")
+    endpoints = value.get("endpoints", {})
+    if not isinstance(endpoints, Mapping):
+        raise SettingsError("openai.endpoints must be a table")
+    return MappingProxyType({profile: _openai_endpoint(profile, endpoint) for profile, endpoint in endpoints.items()})
+
+
+def _openai_endpoint(profile: str, endpoint: Any) -> OpenAIEndpoint:
+    if (
+        not ENDPOINT_SLUG.fullmatch(profile) or not isinstance(endpoint, Mapping)
+        or endpoint.keys() - {"base_url", "account", "auth", "catalog", "models"}
+    ):
+        raise SettingsError("invalid openai endpoint profile or field")
+    auth = endpoint.get("auth", "key")
+    catalog = endpoint.get("catalog", "generic")
+    account = endpoint.get("account")
+    if (
+        auth not in ("key", "none") or catalog not in ("openrouter", "generic")
+        or (account is not None and (
+            auth == "none" or not isinstance(account, str) or not ENDPOINT_SLUG.fullmatch(account)
+        ))
+    ):
+        raise SettingsError("invalid openai endpoint auth, catalog or account reference")
+    overrides = endpoint.get("models", {})
+    if not isinstance(overrides, Mapping):
+        raise SettingsError("openai endpoint models must be a table")
+    models = MappingProxyType({
+        remote_id: _openai_model_override(profile, remote_id, override)
+        for remote_id, override in overrides.items()
+    })
+    return OpenAIEndpoint(
+        _openai_base_url(endpoint.get("base_url")), account, auth, catalog, models
+    )
+
+
+def _openai_model_override(profile: str, remote_id: str, override: Any) -> OpenAIModelOverride:
+    try:
+        OpenAIModelName(profile, remote_id)
+    except ValueError as exc:
+        raise SettingsError("invalid openai remote model id") from exc
+    if not isinstance(override, Mapping) or override.keys() - {
+        "context_window", "input_modalities", "tools", "stream_usage",
+    }:
+        raise SettingsError("invalid openai model override field")
+    window = override.get("context_window")
+    modalities = override.get("input_modalities")
+    tools = override.get("tools", False)
+    stream_usage = override.get("stream_usage", True)
+    if (
+        (window is not None and (type(window) is not int or window <= 0))
+        or (modalities is not None and (
+            not isinstance(modalities, list) or not modalities
+            or any(item not in ("text", "image") for item in modalities)
+        ))
+        or type(tools) is not bool
+        or type(stream_usage) is not bool
+    ):
+        raise SettingsError("invalid openai model context_window, input_modalities, tools or stream_usage")
+    return OpenAIModelOverride(window, tuple(modalities) if modalities else None, tools, stream_usage)
 
 
 @dataclass(frozen=True, slots=True)
@@ -214,6 +331,7 @@ class Settings:
     voice_engine: str = DEFAULT_VOICE_ENGINE
     voice_model: str = DEFAULT_VOICE_MODEL
     redacted_keys: tuple[str, ...] = ()
+    openai_endpoints: Mapping[str, OpenAIEndpoint] = field(default_factory=lambda: _EMPTY_MAPPING)
 
 
 @dataclass(frozen=True, slots=True)
@@ -258,6 +376,7 @@ class ResolvedConfig:
     voice_engine: str = DEFAULT_VOICE_ENGINE
     voice_model: str = DEFAULT_VOICE_MODEL
     configured_model: str | None = None
+    openai_endpoints: Mapping[str, OpenAIEndpoint] = field(default_factory=lambda: _EMPTY_MAPPING)
     # idle-time compaction size for root sessions; 0 is off
     idle_compaction_tokens: int = 0
 
@@ -443,6 +562,15 @@ def resolve(
                 f"cannot derive a provider from configured model {model!r}; "
                 "choose claude, codex or ollama"
             ) from exc
+    if model is not None and (provider == "openai" or model.startswith("openai:")):
+        try:
+            name = OpenAIModelName.parse(model)
+        except ValueError as exc:
+            raise SettingsError(str(exc)) from None
+        if name.profile not in settings.openai_endpoints:
+            raise SettingsError("openai model requires a configured endpoint profile")
+        if provider != "openai":
+            raise SettingsError("canonical openai model requires the openai provider")
     if settings.enforce_approvals and cli_yolo is not None:
         raise SettingsError("--yolo and --no-yolo cannot override enforce_approvals")
     yolo = resolve_approval_default(settings.yolo, cli_yolo, settings.enforce_approvals) == "allow"
@@ -502,6 +630,7 @@ def resolve(
         voice_engine=settings.voice_engine,
         voice_model=settings.voice_model,
         configured_model=settings.model,
+        openai_endpoints=settings.openai_endpoints,
         idle_compaction_tokens=settings.idle_compaction_tokens or 0,
     )
 
@@ -847,6 +976,7 @@ def _validate(
         otel_endpoint=otel_endpoint,
         voice_engine=voice_engine,
         voice_model=voice_model,
+        openai_endpoints=_openai_endpoints(data.get("openai", {})),
     )
 
 

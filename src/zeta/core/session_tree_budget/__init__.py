@@ -219,6 +219,16 @@ class BudgetUsageError(BudgetError):
     """Invalid observed usage; the attempt was retired without adding tokens."""
 
 
+class BudgetUsageMissingError(BudgetUsageError):
+    """A provider completed without reporting token usage under an active budget."""
+
+    code = "session_tree_budget_usage_missing"
+    provider_error = False
+
+    def __init__(self) -> None:
+        super().__init__("endpoint returned no token usage; session budgets need it")
+
+
 def _count(value: object, minimum: int, maximum: int) -> bool:
     return type(value) is int and minimum <= value <= maximum
 
@@ -682,6 +692,8 @@ def _observed_tokens(usage: Mapping[str, Any]) -> int:
     # The provider boundary supplies already-normalized usage. Normalizing again
     # can subtract cached input twice. Input/output are required; cache and
     # reasoning details are optional, and reasoning is already in output.
+    if isinstance(usage, Mapping) and not usage:
+        raise BudgetUsageMissingError()
     if (not isinstance(usage, Mapping) or not {"input_tokens", "output_tokens"} <= usage.keys()
             or any(not _count(usage[key], 0, _MAX_LIMIT)
                    for key in PERSISTED_USAGE_KEYS if key in usage)):

@@ -1198,6 +1198,7 @@ async def _run_installed_child(
             child_instance_id, child_path, description, child_account_pins, child_store,
             None if child_account_pins is None
             else ChildFailover(loop, child_loop, preset.name, child_instance_id, child_store),
+            model=getattr(child_loop.backend, "model", None),
         )
         await hold_wake.start()
         # Joined before this task returns, so no save lands after the suspend or finish write.

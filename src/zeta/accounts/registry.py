@@ -26,7 +26,7 @@ from .files import (
     read_optional_bytes as _read_optional_bytes,
 )
 
-_PROVIDERS = frozenset({"anthropic", "codex"})
+_PROVIDERS = frozenset({"anthropic", "codex", "openai"})
 # Stored providers that no writer creates any more; load skips their entries.
 _RETIRED_PROVIDERS = cast(frozenset[str], CLOSED_VARIANTS["account.provider"]) - _PROVIDERS
 _MAX_SWEEP_WARNING_PATHS = 5
@@ -128,6 +128,8 @@ class AccountId:
     name: str
 
     def __post_init__(self) -> None:
+        if type(self.provider) is not str or type(self.name) is not str:
+            raise ValueError("invalid account id")
         name = self.name.lower()
         if self.provider not in _PROVIDERS or not _SLUG.fullmatch(name):
             raise ValueError("invalid account id")
@@ -135,6 +137,14 @@ class AccountId:
 
     def __str__(self) -> str:
         return f"{self.provider}:{self.name}"
+
+
+def credential_filename(provider: str) -> str:
+    return "api-key.json" if provider == "openai" else "oauth.json"
+
+
+def credential_files(provider: str) -> set[str]:
+    return {credential_filename(provider), "usage.json", "publish-pending.json"}
 
 
 def _publication_record(account: AccountId, credential: bytes) -> dict[str, str]:
@@ -176,10 +186,7 @@ class _AccountRegistry:
         home_fd: int, registered: set[str]
     ) -> list[tuple[str, str, str, set[str]]]:
         orphans: list[tuple[str, str, str, set[str]]] = []
-        for root, allowed in (
-            ("accounts", {"oauth.json", "usage.json", "publish-pending.json"}),
-            ("account-locks", {"lifecycle.lock", "usage.lock"}),
-        ):
+        for root in ("accounts", "account-locks"):
             try:
                 with child_directory(home_fd, root) as root_fd:
                     for provider in _PROVIDERS:
@@ -200,6 +207,8 @@ class _AccountRegistry:
                                 ]
                         except FileNotFoundError:
                             continue
+                        allowed = (credential_files(provider) if root == "accounts"
+                                   else {"lifecycle.lock", "usage.lock"})
                         orphans.extend(
                             (root, provider, name, allowed)
                             for name, is_directory in names
@@ -249,7 +258,7 @@ class _AccountRegistry:
                 child_directory(provider_fd, name) as account_fd,
             ):
                 pending = _read_publication_pending(account_fd)
-                credential = _read_optional_bytes(account_fd, "oauth.json")
+                credential = _read_optional_bytes(account_fd, credential_filename(account.provider))
         except FileNotFoundError:
             return True
         return (
