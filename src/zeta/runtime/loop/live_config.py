@@ -99,7 +99,8 @@ class LiveConfigMixin:
         self._live_config_lock = asyncio.Lock()
         self._live_config_generation = 0
         self._prompt_generation = 0
-        self._live_config_notices: list[str] = []
+        # (notice, already shown live): /refresh shows its change at once; a pending notice does not.
+        self._live_config_notices: list[tuple[str, bool]] = []
         self._live_config_listeners: list[LiveConfigListener] = []
         self._live_skill_catalog_snapshot: list[dict[str, object]] | None = None
         self._live_agent_catalog_snapshot: list[dict[str, object]] | None = None
@@ -298,7 +299,7 @@ class LiveConfigMixin:
                 logger.warning("pending live config check failed", exc_info=True)
                 return
             if notice:
-                self._live_config_notices.append(notice)
+                self._live_config_notices.append((notice, False))
 
     async def refresh_live_config(self) -> str | None:
         """Prepare one complete candidate off-loop and commit it if still current.
@@ -361,7 +362,7 @@ class LiveConfigMixin:
             if recorder is not None:
                 versions(recorder, Kind.SESSION, facts)
             if candidate.notice:
-                self._live_config_notices.append(candidate.notice)
+                self._live_config_notices.append((candidate.notice, True))
             if candidate.payload is not None:
                 self._publish_background_event(
                     StreamEvent(StreamEventType.CONFIG_CHANGED, data=candidate.payload)
@@ -384,16 +385,26 @@ class LiveConfigMixin:
         )
 
     async def _flush_live_config_notices(self) -> None:
-        """Persist queued notices after the turn's user message (after the cached prefix)."""
+        """Persist queued notices after the turn's user message (after the cached prefix).
+
+        The row also shows live unless every queued notice already showed through /refresh.
+        """
 
         if not self._live_config_notices:
             return
-        count = len(self._live_config_notices)
-        notice = "\n".join(self._live_config_notices[:count])
-        await self._append_turn_message(
-            harness_notice("skill refresh", notice, event="skill_refresh")
+        queued = self._live_config_notices[: len(self._live_config_notices)]
+        message = harness_notice(
+            "skill refresh", "\n".join(notice for notice, _ in queued), event="skill_refresh"
         )
-        del self._live_config_notices[:count]
+        entry = await self._append_turn_message(message)
+        del self._live_config_notices[: len(queued)]
+        if all(shown for _, shown in queued):
+            return
+        self._publish_background_event(StreamEvent(
+            StreamEventType.AGENT_NOTIFICATION,
+            data={"kind": "harness_notice", "notification_id": entry.id, "text": message.content[0].text},
+            row_seq=entry.seq,
+        ))
 
 
 __all__ = ["HomeInstructionRefreshOutcome", "LiveConfigMixin", "refresh_result"]
