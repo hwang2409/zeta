@@ -2,13 +2,15 @@
 
 The idle run is one deterministic eviction to a target below the hard trigger.
 It makes no provider call and never summarizes. It commits one eviction marker
-only when the plan is still current (head CAS) and reaches the target; the
-caller cancels it at any await, and after a cancel it cannot reach the commit.
+only when the plan is still current (head CAS) and makes real progress: it
+reaches the target, or it frees at least ``min_freed_tokens``. The caller
+cancels it at any await, and after a cancel it cannot reach the commit.
 """
 
 from __future__ import annotations
 
 import asyncio
+import math
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -26,7 +28,7 @@ from .admission import RequestBudgetExceeded
 if TYPE_CHECKING:
     from ..context import ContextAssembler
     from ..store import ConversationEntry
-    from .types import _AssemblyPreparation
+    from .types import _AssemblyPreparation, _EvictionPlan
 
 IdleOutcome = Literal["not_needed", "committed", "floor_above_target", "stale"]
 # a plan that ends within 5% of its target counts as reaching it
@@ -38,7 +40,9 @@ class IdleCompactionResult:
     outcome: IdleOutcome
     # assembled context tokens (estimator units) the next request starts from
     token_count: int | None = None
-    # the smallest context the plan could reach, when it stayed above the target
+    # the same size as a whole request (tool schemas included), in the units of the target
+    request_tokens: int | None = None
+    # the smallest whole request the plan could reach, when it was not committed
     floor_tokens: int | None = None
 
 
@@ -114,6 +118,7 @@ async def compact_idle(
     *,
     threshold_tokens: int | None,
     target_tokens: int,
+    min_freed_tokens: int,
     reserved_estimator_tokens: int,
     on_start: Callable[[int], None],
 ) -> IdleCompactionResult:
@@ -121,7 +126,9 @@ async def compact_idle(
 
     ``threshold_tokens`` is the size the request must exceed first; ``None``
     (an explicit request) runs whenever the context is above the target.
-    ``on_start`` gets the current token count once work starts.
+    A plan that cannot reach the target still commits when it frees at least
+    ``min_freed_tokens`` (same units). ``on_start`` gets the current token
+    count once work starts.
     """
     task = asyncio.current_task()
     assembler.idle_task = task
@@ -136,17 +143,29 @@ async def compact_idle(
         budget = assembler._request_budget
         whole_request = budget.calibrated_tokens(before + reserved_estimator_tokens)
         if whole_request <= (target_tokens if threshold_tokens is None else threshold_tokens):
-            return IdleCompactionResult("not_needed", before)
+            return IdleCompactionResult("not_needed", before, whole_request)
         # the target is a whole request: the tool schemas take their part of it
         target = min(
             assembly_budget, max(1, budget.estimator_budget(target_tokens) - reserved_estimator_tokens),
         )
+        ratio = budget.ratio
+
+        def request_tokens(estimator_tokens: int) -> int:
+            return math.ceil((estimator_tokens + reserved_estimator_tokens) * ratio)
+
+        def progress(plan: _EvictionPlan) -> bool:
+            after = plan.context.token_count
+            return (
+                after <= target * FLOOR_TOLERANCE
+                or whole_request - request_tokens(after) >= min_freed_tokens
+            )
+
         on_start(before)
         with compaction_operation(assembler, emergency=False, tokens_before=before) as (op, done):
             done.count = before
             plan = await assembler.plan_and_commit_eviction(
                 operation=op,
-                accept=lambda plan: plan.context.token_count <= target * FLOOR_TOLERANCE,
+                accept=progress,
                 branch=branch,
                 branch_id=assembler._branch_id(branch),
                 items=preparation.items,
@@ -164,10 +183,11 @@ async def compact_idle(
                 return IdleCompactionResult("stale")
             if plan.outcome == "marker":
                 done.count = plan.context.token_count
-                return IdleCompactionResult("committed", plan.context.token_count)
-        # a plan that evicts nothing new, or cannot reach the target, leaves the context as it was
+                after = plan.context.token_count
+                return IdleCompactionResult("committed", after, request_tokens(after))
+        # a plan that evicts nothing new, or frees too little, leaves the context as it was
         floor = plan.context.token_count if plan.context is not None else before
-        return IdleCompactionResult("floor_above_target", before, floor)
+        return IdleCompactionResult("floor_above_target", before, whole_request, request_tokens(floor))
     finally:
         if assembler.idle_task is task:
             assembler.idle_task = None

@@ -243,6 +243,11 @@ class ContextAssembler(ContextMarkerMixin):
         if self.last_context is not None:
             return self.last_context.token_count
         return None
+    @property
+    def request_context_tokens(self) -> int | None:
+        """Return the shown context size in provider tokens, the units of ``token_budget``."""
+        display = self.display_context_tokens
+        return None if display is None else self._request_budget.calibrated_tokens(display)
     def reset_display_to_active_branch(self) -> None:
         """Show the new branch's stored request estimate after a fork or switch.
 

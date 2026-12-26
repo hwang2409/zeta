@@ -3,8 +3,10 @@
 A root that stays under the hard compaction trigger never compacts, so a
 long-lived resident root grows without bound. With ``idle_compaction_tokens``
 (T) set, a turn end arms one wait; when it expires on an idle root whose
-context is over T, one deterministic eviction run takes it down to T/2. A
-serve owner can also ask for a run with ``session_compact``.
+context is over T, one deterministic eviction run takes it toward T/2 and
+commits when it reaches T/2 or frees at least T/4. A serve owner can also ask
+for a run with ``session_compact``. Every size here is a whole request in
+provider tokens, the units of T.
 
 Every foreground entry (a turn start, context assembly, a store mutation,
 close) cancels the run first; the run is parked at an await then, so it
@@ -43,9 +45,12 @@ class IdleCompaction:
         self._running = False
         self._requested = False
         self._closed = False
-        # display tokens right after the last completed run: the repeat gate
+        # provider tokens right after the last completed run: the repeat gate
         self._last_after: int | None = None
         self._floor: int | None = None
+
+    def _live(self) -> int | None:
+        return self._loop.context_assembler.request_context_tokens
 
     def _root(self) -> bool:
         return self._loop.agent_depth == 0 and self._loop.agent_instance_id is None
@@ -92,7 +97,7 @@ class IdleCompaction:
         """Start or queue one run for an owner; the reply returns at once."""
         if not self.enabled:
             return {"state": "disabled"}
-        live = self._loop.context_assembler.display_context_tokens
+        live = self._live()
         sizes = {"token_count": live or 0, "target_tokens": self.tokens // 2}
         if self._running:
             return {"state": "running", **sizes}
@@ -140,8 +145,7 @@ class IdleCompaction:
         assembler = loop.context_assembler
         threshold: int | None = None
         if cause == "idle":
-            live = assembler.display_context_tokens
-            # one unit (display tokens) for the trigger and the repeat gate
+            live = self._live()
             if live is None or live <= self.tokens:
                 return
             if self._last_after is not None and live < self._last_after + max(self.tokens // 2, 1):
@@ -160,6 +164,7 @@ class IdleCompaction:
 
         outcome: RunOutcome = "cancelled"
         token_count: int | None = None
+        request_tokens: int | None = None
         try:
             schemas = loop._active_tool_schemas()
             flow = loop.step_delivery
@@ -169,14 +174,15 @@ class IdleCompaction:
             )
             result = await compact_idle(
                 assembler, threshold_tokens=threshold, target_tokens=self.tokens // 2,
-                reserved_estimator_tokens=reserve, on_start=on_start,
+                min_freed_tokens=max(self.tokens // 4, 1), reserved_estimator_tokens=reserve,
+                on_start=on_start,
             )
-            token_count = result.token_count
+            token_count, request_tokens = result.token_count, result.request_tokens
             if result.outcome == "stale":
                 outcome = "stale"
             else:
                 # every completed run closes the repeat gate, whatever it reached
-                self._last_after = assembler.display_context_tokens
+                self._last_after = self._live()
                 if result.outcome == "committed":
                     outcome = "committed"
                     self._floor = None
@@ -192,7 +198,9 @@ class IdleCompaction:
             self._running = False
             if started:
                 # a cancelled or failed run still ends, so no client stays in "compacting"
+                # token_count keeps the in-turn meaning (estimator units); request_tokens is in T's units
+                sizes = {} if request_tokens is None else {"request_tokens": request_tokens}
                 publish(
                     StreamEventType.COMPACTION_END,
-                    token_count=started[0] if token_count is None else token_count, outcome=outcome,
+                    token_count=started[0] if token_count is None else token_count, outcome=outcome, **sizes,
                 )
