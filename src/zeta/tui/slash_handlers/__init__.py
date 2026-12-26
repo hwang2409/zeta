@@ -423,6 +423,14 @@ class SlashHandlerMixin(TelemetryPanelMixin):
         if not await asyncio.to_thread(webbrowser.open, url):
             raise AccountError("could not open a browser; use CLI login or --paste")
 
+    def _open_account_login(self, command: str) -> None:
+        parts = command.split()
+        paste = parts[:3] == ["/accounts", "login", "openai"] and "--paste" in parts[3:]
+        if paste:
+            self._key_prompt.open(self._active_session.layout)
+        status = "key import" if paste else "OpenRouter login" if parts[2:3] == ["openai"] else "account login"
+        self._open_loading_picker(status, lambda: self._run_account_login(command, paste=paste))
+
     async def _run_account_login(self, command: str, *, paste: bool) -> str:
         try:
             return await self._slash_commands.dispatch_async(self, command)

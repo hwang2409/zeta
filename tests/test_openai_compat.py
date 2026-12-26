@@ -41,7 +41,7 @@ from zeta.server import ZetaServer
 from zeta.tui import app as tui_app
 from zeta.tui.bootstrap import build_backend, create_app
 from zeta.tui.paste_runtime import StagedImage
-from zeta.tui.render import render_event
+from zeta.tui.render import render_event, render_thought_live
 
 MODEL = "openai:fixture/vendor/model"
 BASE = "https://fixture.invalid/v1"
@@ -210,6 +210,10 @@ async def test_gemini_opaque_tool_signature_survives_disk_and_stays_private(tmp_
             rendered = render_event(event)
             if rendered is not None:
                 console.print(rendered)
+        # Live thoughts render through the stream's thought renderer.
+        for block in end.message.content:
+            if isinstance(block, ThinkingContent):
+                console.print(render_thought_live(block.text, provider="openai"))
     assert "safe summary" in render.get() and "opaque-" not in render.get()
 
 
@@ -452,7 +456,7 @@ REAL_ASYNC_HTTP = httpx.AsyncHTTPTransport.handle_async_request
 @pytest.fixture
 def loopback_only(tmp_path, monkeypatch):
     # Reuse the bench guard in the child without bypassing pytest's write guard.
-    bench = Path(__file__).resolve().parents[1] / "scripts" / "bench" / "sandbox.py"
+    bench = Path(__file__).resolve().parents[1] / "scripts" / "bench" / "replay_primitives.py"
     sandbox = runpy.run_path(str(bench))
     site = tmp_path / "loopback-site"
     site.mkdir()
@@ -540,7 +544,7 @@ catalog = "openrouter"
 
 async def tui_turn(root, settings, prompt, image, monkeypatch):
     home = root / "home"
-    home.mkdir()
+    home.mkdir(mode=0o700)
     (home / "settings.toml").write_text(settings)
     with monkeypatch.context() as local:
         local.chdir(root)
@@ -558,6 +562,8 @@ async def tui_turn(root, settings, prompt, image, monkeypatch):
             await app._handle_prompt_value(prompt)
             assert app._active_task is not None
             await await_or_fail(app._active_task, what="OpenAI TUI turn")
+            # A finished thought renders folded; open the folds to read its trace.
+            app._transcript.toggle_all_folds()
             visible = "\n".join(Text.from_ansi(line).plain for line in app._transcript.lines(120))
             stored = json.dumps([message.to_dict() for message in branch_messages(app.loop.store)])
     return visible, stored
@@ -581,7 +587,7 @@ async def serve_turn(root, settings, prompt, image, monkeypatch, *, first_run=Fa
                 created = await old.request("new", "new_session", {"model": MODEL, "provider": "openai"})
                 sid = created["result"]["session"]["session_id"]
                 legacy_settings = (await old.request("settings", "session_settings", {"session_id": sid}))["result"]
-                assert set(legacy_settings) == {"model", "approval_mode", "plan_mode", "relay_authority"}
+                assert set(legacy_settings) == {"model", "approval_mode", "plan_mode"}
                 await old.close()
             client = await contract.connect()
             assert "result" in await client.request("hello", "hello", {

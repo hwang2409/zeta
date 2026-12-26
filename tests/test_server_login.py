@@ -825,7 +825,7 @@ async def test_openrouter_named_login(tmp_path, monkeypatch, outcome):
 
     monkeypatch.setenv("ZETA_ACCOUNT_HOME", str(tmp_path / "zeta"))
     home = tmp_path / "zeta"
-    home.mkdir(exist_ok=True)
+    home.mkdir(mode=0o700, exist_ok=True)
     (home / "settings.toml").write_text(f'''
 [openai.endpoints.openrouter]
 base_url = "{openrouter_login.BASE_URL}"

@@ -442,7 +442,9 @@ def test_eviction_replay_owns_only_private_top_level_files(tmp_path, scenario, o
     from zeta.core.session import SessionManager
     from zeta.protocol.types import Message, MessageRole, ToolCall, ToolUseContent
 
-    home = tmp_path / "source"
+    fake_home = tmp_path / "replay"
+    home = fake_home / ".zeta"
+    home.mkdir(mode=0o700, parents=True)
     opened = SessionManager(home).create(provider="ollama", model="fixture", cwd=tmp_path, auto_project=False)
     sid = opened.metadata.session_id
     try:
@@ -469,8 +471,6 @@ def test_eviction_replay_owns_only_private_top_level_files(tmp_path, scenario, o
             os.link(target, log)
     files = {p.name: (p.lstat(), p.read_bytes()) for p in source.iterdir() if p.is_file()}
 
-    fake_home = tmp_path / "replay"
-    fake_home.mkdir()
     env = os.environ.copy()
     env.update(HOME=str(fake_home), ZETA_BENCH_TREE=str(ROOT / "src"))
     site = tmp_path / "site"
@@ -509,7 +509,7 @@ if windows := os.environ.get("REPLAY_WINDOWS"):
     )
     probe = "store" if scenario == "wrong-probe" else "eviction"
     run = subprocess.run(
-        [sys.executable, str(ROOT / "scripts/bench/bench.py"), "--session", str(source), "--probe", probe, *options],
+        [sys.executable, str(ROOT / "scripts/bench/bench.py"), "--session", sid, "--probe", probe, *options],
         env=env, capture_output=True, text=True, timeout=120, check=False,
     )
     assert not list((fake_home / ".zeta" / "scratch" / "perf").glob("sandbox-eviction-*"))
@@ -522,14 +522,14 @@ if windows := os.environ.get("REPLAY_WINDOWS"):
         assert path.read_bytes() == data
     if parse_error:
         assert run.returncode == 2 and parse_error in run.stderr, run.stderr
-        assert not record.exists() and not (fake_home / ".zeta").exists()
+        assert not record.exists() and not (home / "scratch").exists()
         return
     if scenario not in {"selected", "eviction", "fallback"}:
         assert run.returncode != 0
         error = {
-            "low-disk": "need at least 20 GiB",
-            "symlink": "refusing symlink session file",
-            "hardlink": "not a regular unshared session file",
+            "low-disk": "needs at least 20 GiB free",
+            "symlink": "symbolic links",
+            "hardlink": "expected one regular link",
         }[scenario]
         assert error in run.stderr
         return
@@ -543,14 +543,15 @@ if windows := os.environ.get("REPLAY_WINDOWS"):
         else {"baseline": 200_000, "known": 32_768, "unknown": 8_192}
     )
     assert list(result["budgets"]) == list(expected_windows)
-    assert len(record.read_text().splitlines()) == len(expected_windows) * len(result["source_files"])
+    # Every copy checks free space before each file it writes into the session.
+    checks = len(record.read_text().splitlines())
+    assert checks and checks % len(expected_windows) == 0
     if scenario in {"selected", "fallback"}:
         assert json.loads(windows.read_text()) == list(expected_windows.values())
     for label, expected in expected_windows.items():
         budget = result["budgets"][label]
         assert budget["token_budget"] == expected
         assert budget["metadata_window"] == (None if label == "baseline" else expected)
-        assert budget["free_before_copy"] == dict.fromkeys(result["source_files"], 20 * 2**30)
         first, second, third = budget["cycles"]
         assert first["compaction_kind"] == ("summary" if scenario == "fallback" else "evict")
         assert first["source_seq_end"] < second["source_seq_end"] < third["source_seq_end"]

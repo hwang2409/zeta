@@ -350,10 +350,8 @@ class AccountStore(_AccountRegistry):
             defaults = registry["defaults"]
             content = []
             for item in availability.catalog_display(registry):
-                available = (
-                    listed_static_key(home_fd, item.account) if item.account.provider == "openai"
-                    else _listed_tokens(home_fd, item.account) is not None
-                )
+                available = listed_static_key(home_fd, item.account) if item.account.provider == "openai" else (
+                    _listed_tokens(home_fd, item.account) is not None)
                 try:
                     usage = read_usage(self, item.account)
                 except (OverflowError, RecursionError):

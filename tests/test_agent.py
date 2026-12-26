@@ -10514,7 +10514,7 @@ async def test_canonical_openai_child_model_uses_bounded_enum_and_selected_accou
     from zeta.models import catalog
 
     home = tmp_path / "home"
-    home.mkdir()
+    home.mkdir(mode=0o700)
     monkeypatch.setenv("ZETA_ACCOUNT_HOME", str(home))
     (home / "settings.toml").write_text('''[openai.endpoints.openrouter]
 base_url = "http://127.0.0.1:1/v1"

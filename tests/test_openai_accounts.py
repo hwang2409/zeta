@@ -69,8 +69,8 @@ def test_invalid_account_id_is_not_a_path(provider, label):
 
 def test_static_key_refuses_unsafe_storage_and_old_format(tmp_path):
     old = tmp_path / "old"
-    advance(old, expected_epoch=0, target_epoch=13)
-    with pytest.raises(AccountError, match="stored format 14"):
+    advance(old, expected_epoch=0, target_epoch=23)
+    with pytest.raises(AccountError, match="stored format 24"):
         StaticCredentials(AccountStore(old), ACCOUNT).save(secrets.token_hex(32))
     assert not (old / "accounts").exists()
 
@@ -507,6 +507,8 @@ def test_logout_refuses_live_openai_session_pin(tmp_path, owner):
     opened = manager.create(provider="openai", model=MODEL, cwd=tmp_path)
     with opened.store:
         context = SessionAccountContext.load(tmp_path, manager, opened.metadata)
+        # Backend composition resolves, and so pins, the session's account.
+        context.backend_kwargs("openai", MODEL)
         if owner == "root":
             with pytest.raises(AccountError, match="pinned by a live session"):
                 store.logout(ACCOUNT, sessions_root=manager.sessions_dir)
@@ -519,6 +521,7 @@ def test_logout_refuses_live_openai_session_pin(tmp_path, owner):
             handle=f"{opened.metadata.session_id}:1", started_at="2026-01-01T00:00:00Z",
             depth=1, agent_type="worker", description="child inherits parent's account",
             selected_accounts={provider: str(account) for provider, account in pins.items()},
+            model=MODEL,
         )
         with pytest.raises(AccountError, match="pinned by a live session"):
             store.logout(ACCOUNT, sessions_root=manager.sessions_dir)
@@ -568,6 +571,8 @@ async def test_openai_child_and_model_switch_require_target_profile_account(tmp_
 
     with opened.store:
         context = await asyncio.to_thread(SessionAccountContext.load, tmp_path, manager, opened.metadata)
+        # Backend composition resolves, and so pins, the session's account.
+        await asyncio.to_thread(context.backend_kwargs, "openai", MODEL)
         initial, _ = await asyncio.to_thread(build_backend, "openai", MODEL, home=tmp_path)
         loop = AgentLoop(initial, opened.store, skill_catalog=SkillCatalog.empty())
         loop.account_context = context

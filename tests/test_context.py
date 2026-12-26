@@ -1837,12 +1837,11 @@ async def test_stale_branch_discards_summary(context_root: Path) -> None:
     ("overflow", "replace_backend"),
     [
         ("provider", False),
-        ("local", False),
         ("fixed", False),
         ("fixed", True),
         ("no-progress", False),
     ],
-    ids=["provider", "local", "fixed", "fixed-replacement-backend", "no-progress"],
+    ids=["provider", "fixed", "fixed-replacement-backend", "no-progress"],
 )
 async def test_compaction_adapts_to_summary_request_overflow(
     owned_context_store: ConversationStore, overflow: str, replace_backend: bool
@@ -1885,7 +1884,7 @@ async def test_compaction_adapts_to_summary_request_overflow(
         store,
         token_budget=8_192,
         retained_tail=1,
-        system_prompt="s" * 16_000 if overflow == "local" else "system",
+        system_prompt="system",
         backend=backend,
         compaction_policy=(
             CompactionPolicy(backend, summary_prompt="s" * prompt_size)

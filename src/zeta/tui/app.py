@@ -14,8 +14,6 @@ from prompt_toolkit import PromptSession
 from prompt_toolkit.application import get_app, run_in_terminal
 from prompt_toolkit.document import Document
 from prompt_toolkit.enums import EditingMode
-from prompt_toolkit.filters import Condition
-from prompt_toolkit.key_binding import ConditionalKeyBindings
 from prompt_toolkit.styles import DynamicStyle, Style
 from rich.cells import cell_len
 from rich.console import Console, RenderableType
@@ -672,7 +670,7 @@ class TUIApp(
             message=[("class:prompt", " › ")],
             placeholder=lambda: [("class:placeholder", app._composer_placeholder())],
             history=None,
-            key_bindings=ConditionalKeyBindings(bindings, Condition(lambda: not app._key_prompt.active)),
+            key_bindings=app._key_prompt.gate(bindings),
             completer=ComposerCompleter(
                 self._slash_commands,
                 self.loop.store.cwd,
@@ -1213,9 +1211,7 @@ class TUIApp(
         """
 
         command = value.strip()
-        parts = command.split()
-        account_login = parts[:2] == ["/accounts", "login"]
-        paste = parts[:3] == ["/accounts", "login", "openai"] and "--paste" in parts[3:]
+        account_login = command.split()[:2] == ["/accounts", "login"]
         open_panel = {
             "/tasks": self.open_tasks_panel,
             "/status": self._open_status_panel,
@@ -1228,14 +1224,7 @@ class TUIApp(
             "/remote": lambda: self._open_loading_picker(
                 "remote", lambda: self._slash_commands.dispatch_async(self, command)
             ),
-        }.get(command)
-        if account_login:
-            def open_panel():
-                if paste:
-                    self._key_prompt.open(self._active_session.layout)
-                status = "key import" if paste else "OpenRouter login" if parts[2:3] == ["openai"] else "account login"
-                self._open_loading_picker(status, lambda: self._run_account_login(command, paste=paste))
-
+        }.get(command) or (account_login and (lambda: self._open_account_login(command))) or None
         if (
             open_panel is None
             or not self._full_screen_active()
