@@ -299,6 +299,7 @@ async def test_forced_eviction_does_not_reread_current_receipt_sources(
             read.append(ref.seq)
             return decode(self, fd, ref)
 
+        # test-contract: complexity counts transcript rows read from disk, the cost under test.
         monkeypatch.setattr(ResidentRows, "_decode", counted)
         for message in tool_pair("read", "read-new", "new output\n" * 400, arguments={"path": "new.md"}):
             store.append_message(message)
