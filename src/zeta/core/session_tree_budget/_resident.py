@@ -17,6 +17,10 @@ if TYPE_CHECKING:
 
 RESIDENT_ASSIGNMENT_LIMIT = 200
 RESIDENT_TOKEN_LIMIT = 5_000_000
+# The stored "no ceiling" value for a resident assignment or token limit (the ledger's max limit).
+NO_CEILING = 2**63 - 1
+# Turns that may run beside every reserved or started row while ids are admitted without an assignment ceiling.
+_TURN_RESERVE_SLACK = 64
 _MAX_RESIDENT_RECONCILIATION = 512
 _MAX_RESIDENT_RECORD_BYTES = 768
 _MAX_RESIDENT_TITLE_BYTES = 64
@@ -141,7 +145,7 @@ class ResidentAssignmentSnapshot:
         if (
             value["starts_at"] != starts_at
             or value["ends_at"] != ends_at
-            or type(limit) is not int or limit != RESIDENT_ASSIGNMENT_LIMIT
+            or type(limit) is not int or limit not in (RESIDENT_ASSIGNMENT_LIMIT, NO_CEILING)
             or type(used) is not int or not 0 <= used <= limit
             or type(remaining) is not int or remaining != limit - used
             or type(reconciling) is not int or not 0 <= reconciling <= _MAX_RESIDENT_RECONCILIATION
@@ -397,9 +401,9 @@ def validate_reconciliation_list(
     return validated
 
 
-def validate_assignment_ids(ids: object) -> list[str]:
+def validate_assignment_ids(ids: object, limit: int) -> list[str]:
     """Validate the current UTC bucket's canonical ascending unique 32-hex assignment_ids."""
-    if type(ids) is not list or len(ids) > RESIDENT_ASSIGNMENT_LIMIT:
+    if type(ids) is not list or len(ids) > limit:
         raise ValueError("invalid resident assignment_ids")
     previous = ""
     for item in ids:
@@ -411,18 +415,48 @@ def validate_assignment_ids(ids: object) -> list[str]:
     return ids
 
 
+def format_count(used: int, limit: int) -> str:
+    """One shared rendering of a used count against its ceiling, or of a metric with no ceiling."""
+    return f"{used} (no ceiling)" if limit == NO_CEILING else f"{used}/{limit}"
+
+
+def ceiling_percent(snapshot: Any) -> int | None:
+    """Highest used percent over the metrics that have a ceiling; None when none has one."""
+    percents = [
+        getattr(snapshot.used, metric) * 100 // limit
+        for metric in ("requests", "tokens", "provider_turns")
+        if (limit := getattr(snapshot.limits, metric)) != NO_CEILING
+    ]
+    return max(percents) if percents else None
+
+
+def _resident_ceilings(assignments: ResidentAssignmentSnapshot, token_limit: int | None) -> str:
+    missing = [
+        name for name, uncapped in (
+            ("no assignment ceiling", assignments.limit == NO_CEILING),
+            ("no token ceiling", token_limit == NO_CEILING),
+        ) if uncapped
+    ]
+    return f", {', '.join(missing)}" if missing else ""
+
+
 def format_resident_assignment_status(
     assignments: ResidentAssignmentSnapshot | None,
     *,
     header: bool = True,
+    token_limit: int | None = None,
 ) -> str:
     """Shared plain-text renderer for /resident-budget and /status assignment state."""
     if assignments is None:
         return "resident budget: not enabled" if header else ""
+    remaining = "" if assignments.limit == NO_CEILING else f" (remaining {assignments.remaining})"
     lines = [
-        f"resident budget: enabled ({assignments.window_id} UTC)" if header else f"  assignments ({assignments.window_id} UTC):",
+        (
+            f"resident budget: enabled ({assignments.window_id} UTC{_resident_ceilings(assignments, token_limit)})"
+            if header else f"  assignments ({assignments.window_id} UTC):"
+        ),
         f"  window: {assignments.starts_at} .. {assignments.ends_at}",
-        f"  assignments: {assignments.used}/{assignments.limit} (remaining {assignments.remaining})",
+        f"  assignments: {format_count(assignments.used, assignments.limit)}{remaining}",
         f"  reconciling: {assignments.reconciling}",
     ]
     return "\n".join(lines)
@@ -433,9 +467,9 @@ def format_budget_status_lines(budget: Any, *, parent_status: bool = False) -> t
     label = "root budget" if parent_status else "budget"
     lines = [
         f"{label}: {budget.state}",
-        f"  requests: {budget.used.requests}/{budget.limits.requests}",
-        f"  tokens: {budget.used.tokens}/{budget.limits.tokens}",
-        f"  provider turns: {budget.used.provider_turns}/{budget.limits.provider_turns}",
+        f"  requests: {format_count(budget.used.requests, budget.limits.requests)}",
+        f"  tokens: {format_count(budget.used.tokens, budget.limits.tokens)}",
+        f"  provider turns: {format_count(budget.used.provider_turns, budget.limits.provider_turns)}",
         f"  in flight: {budget.in_flight}",
     ]
     assignments = None if parent_status else getattr(budget, "assignments", None)
@@ -606,6 +640,8 @@ def apply_admit_assignments(
 
     bucket = ledger.windows[ledger.current]
     assert bucket.assignment_ids is not None and ledger.assignment_limit is not None
+    if ledger.assignment_limit == NO_CEILING:
+        return _admit_without_ceiling(ledger, id_list, item_cls=item_cls, batch_cls=batch_cls)
     current_ids = set(bucket.assignment_ids)
     by_id = {row["assignment_id"]: row for row in ledger.reconciliation}
     now_ts = max(ledger._observed_at, bucket.updated_at)
@@ -673,6 +709,84 @@ def apply_admit_assignments(
                 results.append(item_cls(aid, "capacity_deferred", None))
 
     return batch_cls(tuple(results), project_assignment_snapshot(ledger), staged, ledger.snapshot())
+
+
+def turn_reserve_bytes(ledger: _WindowLedger, max_attempt_tokens: int) -> tuple[int, int]:
+    """Bytes kept free for turn markers while ids are admitted without an assignment ceiling.
+
+    Each reserved or started row, plus a fixed slack, may hold one in-flight
+    marker: the marker itself, its UTC rollover reservation, and its counter
+    and settlement growth. Window warning and exhaustion events are added once.
+    Returns the reserve and the bytes one more reserved row adds to it.
+    """
+    rows = sum(row["state"] in ("reserved", "started") for row in ledger.reconciliation)
+    marker = {
+        "id": "f" * 32, "owner_incarnation": "f" * 32, "source_session_id": "f" * 128,
+        "source_kind": "notification", "created_at": "9999-12-30T23:59:59.999999Z", "window_id": "9999-12-30",
+    }
+    digits = len(str(max_attempt_tokens)) + 2 * len(str(NO_CEILING))
+    per_marker = len(canonical_record_bytes(marker)) + 1 + _worst_case_renewal_bytes(ledger) + digits
+    window = ledger._snapshot(
+        ledger.current, dict.fromkeys(ledger.limits, NO_CEILING), 0, "9999-12-30T23:59:59.999999Z",
+    )
+    detail = {"metric": "tokens", "source_session_id": marker["source_session_id"],
+              "source_kind": marker["source_kind"]}
+    events = sum(
+        len(canonical_record_bytes(ledger._event_payload("warning", window, threshold_percent=p, **detail))) + 1
+        for p in ledger.policy.warning_percents
+    ) + len(canonical_record_bytes(ledger._event_payload("exhausted", window, **detail))) + 1
+    return (rows + _TURN_RESERVE_SLACK) * per_marker + events, per_marker
+
+
+def _admit_without_ceiling(ledger: _WindowLedger, id_list: list[str], *, item_cls: Any, batch_cls: Any) -> Any:
+    """Admit ids with no assignment ceiling: one exact projection per batch, then exact per-id growth.
+
+    An id is admitted only while the projection plus the turn reserve fits the
+    ledger, so a flood defers (the inbox item stays new) before turns starve.
+    """
+    from . import _MAX_ATTEMPT_TOKENS, _MAX_BYTES, _invalid
+
+    bucket = ledger.windows[ledger.current]
+    assert bucket.assignment_ids is not None
+    current_ids = set(bucket.assignment_ids)
+    by_id = {row["assignment_id"]: row for row in ledger.reconciliation}
+    now_ts = max(ledger._observed_at, bucket.updated_at)
+    raw = ledger.encode_checked()[0]
+    projected = project_publication_bytes(ledger, raw, 0, max_attempt_tokens=_MAX_ATTEMPT_TOKENS, invalid=_invalid)
+    reserve, per_marker = turn_reserve_bytes(ledger, _MAX_ATTEMPT_TOKENS)
+    renewal = _worst_case_renewal_bytes(ledger)
+    added: list[str] = []
+    results: list[Any] = []
+    stopped = False
+    for aid in id_list:
+        if stopped:
+            results.append(item_cls(aid, "capacity_deferred", None))
+            continue
+        if aid in current_ids or aid in by_id:
+            rec = ResidentReconciliation.from_stored(by_id[aid]) if aid in by_id else None
+            results.append(item_cls(aid, "duplicate", rec))
+            continue
+        rows = len(ledger.reconciliation)
+        # Exact growth: the quoted id (plus a comma), one reserved row at its full
+        # reservation (plus a comma), and the first row's rollover reservation.
+        growth = 34 + bool(current_ids) + _MAX_RESIDENT_RECORD_BYTES + bool(rows) + (0 if rows else renewal)
+        if rows >= _MAX_RESIDENT_RECONCILIATION or projected + growth + reserve + per_marker > _MAX_BYTES:
+            stopped = True
+            results.append(item_cls(aid, "capacity_deferred", None))
+            continue
+        row = {"assignment_id": aid, "state": "reserved", "reserved_at": now_ts}
+        _sorted_insert(ledger.reconciliation, row)
+        added.append(aid)
+        current_ids.add(aid)
+        by_id[aid] = row
+        projected += growth
+        reserve += per_marker
+        results.append(item_cls(aid, "admitted", ResidentReconciliation.from_stored(row)))
+    if added:
+        bucket.assignment_ids = sorted(current_ids)
+        ledger.dirty = True
+        ledger.tick(ledger.current)
+    return batch_cls(tuple(results), project_assignment_snapshot(ledger), len(added), ledger.snapshot())
 
 
 def apply_mark_started(ledger: Any, ids: Any, *, is_timestamp: Any, error_factory: Any) -> Any:

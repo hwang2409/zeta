@@ -25,8 +25,10 @@ from ..core.session_execution import (
 )
 from ..core.session_files import SessionError, open_session_file
 from ..core.session_tree_budget import (
+    NO_CEILING,
     RESIDENT_TOKEN_LIMIT,
     ResidentAssignmentSnapshot,
+    format_count,
     format_resident_assignment_status,
 )
 from ..project_schema import PROJECT_ID_PATTERN
@@ -104,6 +106,8 @@ _TOP_KEYS = frozenset({
     "tokens",
     "last_turn",
 })
+# Optional: how many trusted assignments the last admission batch deferred for ledger capacity.
+_DEFERRED_KEY = "deferred_assignments"
 _PROCESS_KEYS = frozenset({"state", "pid", "started_at", "updated_at", "exit_code"})
 _RELAY_KEYS = frozenset({"state", "address", "reason"})
 _INBOX_KEYS = frozenset({"state", "reason", "turn"})
@@ -169,8 +173,11 @@ class ResidentHealth:
     tokens: dict[str, Any]
     last_turn: dict[str, Any]
     schema: Literal["zeta.resident_health_v1"] = RESIDENT_HEALTH_SCHEMA
+    deferred_assignments: int = 0
 
     def to_dict(self) -> dict[str, Any]:
+        # Written only when nonzero, so a root that never defers writes the same bytes as before.
+        deferred = {_DEFERRED_KEY: self.deferred_assignments} if self.deferred_assignments else {}
         return {
             "schema": self.schema,
             "session_id": self.session_id,
@@ -183,6 +190,7 @@ class ResidentHealth:
             "assignments": dict(self.assignments),
             "tokens": dict(self.tokens),
             "last_turn": dict(self.last_turn),
+            **deferred,
         }
 
     def with_stale_process(self) -> ResidentHealth:
@@ -198,6 +206,7 @@ class ResidentHealth:
             tokens=dict(self.tokens),
             last_turn=dict(self.last_turn),
             schema=self.schema,
+            deferred_assignments=self.deferred_assignments,
         )
 
     @classmethod
@@ -257,8 +266,11 @@ def validate_resident_health(
     expected_session_id: str | None = None,
 ) -> ResidentHealth:
     """Validate one exact ``zeta.resident_health_v1`` object fail-closed."""
-    if type(payload) is not dict or payload.keys() != _TOP_KEYS:
+    if type(payload) is not dict or payload.keys() not in (_TOP_KEYS, _TOP_KEYS | {_DEFERRED_KEY}):
         raise ResidentHealthInvalidError("invalid resident health top-level shape")
+    deferred = payload.get(_DEFERRED_KEY, 0)
+    if type(deferred) is not int or deferred < 0:
+        raise ResidentHealthInvalidError("invalid resident health deferred_assignments")
 
     if payload["schema"] != RESIDENT_HEALTH_SCHEMA:
         raise ResidentHealthInvalidError("unsupported resident health schema")
@@ -353,7 +365,7 @@ def validate_resident_health(
         tokens["starts_at"] != expected_starts
         or tokens["ends_at"] != expected_ends
         or type(token_limit) is not int
-        or token_limit != RESIDENT_TOKEN_LIMIT
+        or token_limit not in (RESIDENT_TOKEN_LIMIT, NO_CEILING)
         or type(token_used) is not int
         or token_used < 0
         or type(token_remaining) is not int
@@ -419,6 +431,7 @@ def validate_resident_health(
             "error_code": lt_error_code,
         },
         schema=RESIDENT_HEALTH_SCHEMA,
+        deferred_assignments=deferred,
     )
 
 
@@ -428,9 +441,15 @@ def _check_private_dir(fd: int) -> None:
         raise ResidentHealthInvalidError("unsafe resident health run directory")
 
 
-def _check_private_file(fd: int) -> os.stat_result:
+def _check_private_file(fd: int, *, opened_for_read: bool = False) -> os.stat_result:
+    """Require an owner-only regular file with no extra hard links.
+
+    A reader's fd may report ``st_nlink == 0`` when the writer's atomic replace
+    unlinked the file after the open: that fd still holds a complete snapshot.
+    """
     info = os.fstat(fd)
-    if info.st_uid != os.geteuid() or info.st_mode != stat.S_IFREG | 0o600 or info.st_nlink != 1:
+    links_ok = info.st_nlink in (0, 1) if opened_for_read else info.st_nlink == 1
+    if info.st_uid != os.geteuid() or info.st_mode != stat.S_IFREG | 0o600 or not links_ok:
         raise ResidentHealthInvalidError("unsafe resident health file")
     return info
 
@@ -573,7 +592,7 @@ def read_resident_health(
             except OSError as exc:
                 raise ResidentHealthInvalidError("resident health file is unsafe or unreadable") from exc
             try:
-                _check_private_file(file_fd)
+                _check_private_file(file_fd, opened_for_read=True)
                 chunks: list[bytes] = []
                 total = 0
                 while True:
@@ -619,6 +638,7 @@ def format_resident_health(health: ResidentHealth | Mapping[str, Any]) -> str:
     provider = snap.provider
     tokens = snap.tokens
     last_turn = snap.last_turn
+    remaining = "" if tokens["limit"] == NO_CEILING else f"remaining {tokens['remaining']}, "
     assignment_lines = format_resident_assignment_status(
         ResidentAssignmentSnapshot.from_wire(snap.assignments),
         header=False,
@@ -641,9 +661,10 @@ def format_resident_health(health: ResidentHealth | Mapping[str, Any]) -> str:
         f"  provider: state={provider['state']} reason={_display_opt(provider['reason'])}",
         "  memory: automatic=false",
         *assignment_lines,
+        *([f"  deferred: {snap.deferred_assignments} (ledger capacity)"] if snap.deferred_assignments else []),
         (
-            f"  tokens ({tokens['window_id']} UTC): {tokens['used']}/{tokens['limit']} "
-            f"(remaining {tokens['remaining']}, in_flight={tokens['in_flight']}, state={tokens['state']})"
+            f"  tokens ({tokens['window_id']} UTC): {format_count(tokens['used'], tokens['limit'])} "
+            f"({remaining}in_flight={tokens['in_flight']}, state={tokens['state']})"
         ),
         (
             f"  last_turn: outcome={_display_opt(last_turn['outcome'])} "

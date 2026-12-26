@@ -319,7 +319,9 @@ def test_resident_health_schema_validation_and_fail_closed_parsing(tmp_path: Pat
 
 
 @pytest.mark.platform
-def test_resident_health_private_atomic_file_and_unsafe_rejection(tmp_path: Path) -> None:
+def test_resident_health_private_atomic_file_and_unsafe_rejection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     home = tmp_path / "home"
     home.mkdir(mode=0o700)
     sid = "1" * 32
@@ -349,6 +351,27 @@ def test_resident_health_private_atomic_file_and_unsafe_rejection(tmp_path: Path
             read_resident_health(home, sid)
     finally:
         hard_link.unlink()
+
+    # A reader that opened the file just before the writer's atomic replace reads
+    # the complete old snapshot; its fd then reports st_nlink == 0, not unsafe.
+    replaced = validate_resident_health(
+        _sample_health_payload(session_id=sid, process_state="stopped", exit_code=1),
+    )
+    real_fstat = os.fstat
+    replace_once = [True]
+
+    def fstat_after_replace(fd: int) -> os.stat_result:
+        if replace_once and stat.S_ISREG(real_fstat(fd).st_mode):
+            replace_once.clear()
+            write_resident_health(home, replaced)
+        return real_fstat(fd)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "fstat", fstat_after_replace)
+        assert read_resident_health(home, sid).to_dict() == snap.to_dict()
+    assert replace_once == []
+    assert read_resident_health(home, sid).to_dict() == replaced.to_dict()
+    write_resident_health(home, snap)
 
     # Group/world accessible run/ directory fails closed on both read and write.
     os.chmod(home / "run", 0o755)

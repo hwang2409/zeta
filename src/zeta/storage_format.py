@@ -27,7 +27,7 @@ from ._unix_permissions import Absent, private_dir
 from .locking import format_lock, open_created, shape_lock
 from .session_incarnation import migrate_incarnations
 
-WRITER_EPOCH: Final = 25
+WRITER_EPOCH: Final = 26
 P06_FEATURE_EPOCH: Final = 6
 CHILD_QUESTION_STATES: Final = frozenset({"pending", "answered", "withdrawn"})
 
@@ -67,6 +67,7 @@ class StorageFeature(StrEnum):
     IDEMPOTENT_CHILD_RUN_SPAWN = "idempotent_child_run_spawn"
     SESSION_TREE_BUDGET_MUTATION = "session_tree_budget_mutation"
     SESSION_TREE_BUDGET_RESIDENT_V1 = "session_tree_budget_resident_v1"
+    SESSION_TREE_BUDGET_RESIDENT_CEILINGS = "session_tree_budget_resident_ceilings"
     GOOGLE_ACCOUNT = "google_account"  # stored google entries stay readable; no writer
     EVICTION_VIEW_ZLIB = "eviction_view_zlib"
 
@@ -102,6 +103,7 @@ FEATURE_EPOCHS: Final[dict[StorageFeature, int]] = {
     StorageFeature.IDEMPOTENT_CHILD_RUN_SPAWN: 21,
     StorageFeature.SESSION_TREE_BUDGET_MUTATION: 23,
     StorageFeature.SESSION_TREE_BUDGET_RESIDENT_V1: 22,
+    StorageFeature.SESSION_TREE_BUDGET_RESIDENT_CEILINGS: 26,
     StorageFeature.EVICTION_VIEW_ZLIB: 24,
     StorageFeature.DELIVERY_TOOL_POLICY_CHILD: 16,  # child resume lower bound and non-replayable approvals
     StorageFeature.CHILD_QUESTION_HOLD: 13,
@@ -237,10 +239,8 @@ ACCEPTED_KEY_SETS: Final[dict[str, frozenset[str]]] = {
     "notification_context_registered": frozenset({
         "version", "work", "correlation_key", "context", "ttl_seconds", "registered_at", "expires_at", "terminal_source",
     }),
-    "zeta.session_tree_budget_windows_v1": frozenset({
-        "version", "root_session_id", "config", "current_window_id", "windows",
-        "in_flight_attempts", "outbox", "resident_reconciliation",
-    }),
+    "zeta.session_tree_budget_windows_v1": frozenset({"version", "root_session_id", "config", "current_window_id",
+        "windows", "in_flight_attempts", "outbox", "resident_reconciliation", "last_mutation"}),
     "zeta.session_tree_budget_v4": frozenset({
         "version", "root_session_id", "state", "configuration_revision",
         "active_generation_id", "continuation_lineage_id",

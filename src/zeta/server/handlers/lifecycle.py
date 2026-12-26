@@ -35,7 +35,8 @@ from ...core.session_tree_budget import (
     BudgetLimits,
     BudgetWindowPolicy,
     BudgetWindowSnapshot,
-    _validate_resident_config,
+    resident_config_allowed,
+    resident_uncapped,
 )
 from ...core.store import TranscriptLoadError
 from ...core.thread_call import run_must_complete_thread_call
@@ -51,7 +52,7 @@ from ...protocol.types import StreamEvent, StreamEventType
 from ...telemetry.health import live_view
 from ...tools._shared.tool_process_record import OrphanedToolProcessError
 from .. import control as control_module
-from .. import model_selection
+from .. import model_selection, resident_budget_wire
 from ..host_commands import SessionHostCommands
 from ..parking import keeps_resident
 from ..protocol import MAX_FRAME_BYTES, ErrorDescriptor, ProtocolError
@@ -238,9 +239,12 @@ def _budget_config(
             window_map = raw_window
         try:
             policy = BudgetWindowPolicy.from_mapping(window_map)
-            _validate_resident_config(limits, policy, assignment_limit)
         except BudgetError:
             raise ProtocolError(ErrorDescriptor.INVALID_PARAMS, f"invalid {_WINDOW}") from None
+        if not resident_config_allowed(limits, policy, assignment_limit) or (
+            resident_uncapped(limits, assignment_limit) and resident_budget_wire.FEATURE not in self.features
+        ):
+            raise ProtocolError(ErrorDescriptor.INVALID_PARAMS, f"invalid {_WINDOW}")
     else:
         policy = None
     return limits, policy, assignment_limit
@@ -266,18 +270,22 @@ async def _budget_projection(self, controller: SessionUse | SessionController) -
             if isinstance(snapshot, BudgetWindowSnapshot):
                 if _WINDOW_FEATURE not in self.features:
                     return {}
-                return {_WINDOW: snapshot.to_wire(include_assignments=_RESIDENT_FEATURE in self.features)}
+                return {_WINDOW: resident_budget_wire.window(
+                    snapshot.to_wire(include_assignments=True), self.features,
+                )}
             return {_BUDGET: snapshot.to_wire()}
     return {}
 
 
 async def new_session(self, params: dict[str, Any], controller: SessionUse) -> dict[str, object]:
+    params = resident_budget_wire.canonical_create_params(self.features, params)
     if "operation_id" in params:
         return await controller.run(_operation_new_session(self, params, controller))
     return await _setup(self, _new_session, params, controller)
 
 
 async def resume(self, params: dict[str, Any], controller: SessionUse) -> dict[str, object]:
+    params = resident_budget_wire.canonical_create_params(self.features, params)
     return await _setup(self, _resume, params, controller)
 
 
@@ -294,13 +302,12 @@ async def _setup(self, body: Any, params: dict[str, Any], controller: SessionUse
             except BudgetConflict as exc:
                 if exc.window_conflict and _WINDOW_FEATURE in self.features:
                     descriptor = ErrorDescriptor.SESSION_TREE_BUDGET_WINDOW_CONFLICT
-                    window_wire = exc.policy.to_wire() if exc.policy is not None else None
-                    if (
-                        window_wire is not None
-                        and exc.assignment_limit is not None
-                        and _RESIDENT_FEATURE in self.features
-                    ):
-                        window_wire = {**window_wire, "assignment_limit": exc.assignment_limit}
+                    window_wire = (
+                        None if exc.policy is None
+                        else resident_budget_wire.conflict_window(
+                            exc.policy.to_wire(), exc.assignment_limit, self.features,
+                        )
+                    )
                     raise ProtocolError(descriptor, descriptor.meaning, {
                         _BUDGET: None if exc.limits is None else asdict(exc.limits),
                         _WINDOW: window_wire,
@@ -741,18 +748,10 @@ async def _resume_resident(
 async def _configure_resident_budget(
     control, limits: BudgetLimits, policy: BudgetWindowPolicy | None, assignment_limit: int | None = None,
 ) -> None:
-    # A resident turn may use an identical existing configuration, but must
-    # not start an unlimited dispatch while a first sidecar is being created.
-    with control.hold_wake_start():
-        if control.holds_work() or control._session_swap_active:
-            await control.runtime.loop.configure_session_tree_budget(
-                limits, window_policy=policy, assignment_limit=assignment_limit, busy=lambda: True,
-            )
-        else:
-            with control.reserve_session_swap():
-                await control.runtime.loop.configure_session_tree_budget(
-                    limits, window_policy=policy, assignment_limit=assignment_limit, busy=control.holds_work,
-                )
+    with control.resident_budget_guard() as busy:
+        await control.runtime.loop.configure_session_tree_budget(
+            limits, window_policy=policy, assignment_limit=assignment_limit, busy=busy,
+        )
 
 
 async def _resume_reopen(

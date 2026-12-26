@@ -12,6 +12,7 @@ import asyncio
 import inspect
 import json
 from collections.abc import Callable
+from contextlib import AbstractContextManager
 from dataclasses import dataclass, replace
 from typing import Protocol
 
@@ -112,6 +113,7 @@ class SlashCommandInfo:
 class _ApprovalProjection(Protocol):
     def pending_approval_labels(self) -> tuple[str, ...]: ...
     def has_pending_approvals(self) -> bool: ...
+    def resident_budget_guard(self) -> AbstractContextManager[Callable[[], bool]]: ...
 
 
 class ServerSlashSession:
@@ -557,9 +559,16 @@ class ServerSlashSession:
         return await self._runtime.loop.slash_relay_authority(args)
 
     async def slash_resident_budget(self, args: str) -> str:
-        if self._runtime.loop is None:
+        loop = self._runtime.loop
+        if loop is None:
             raise ProtocolError(ErrorDescriptor.NO_ACTIVE_SESSION, "no active session")
-        return await self._runtime.loop.slash_resident_budget(args)
+        if not args.split():
+            return await loop.slash_resident_budget(args)
+        if self._approval_control is None:
+            return await loop.slash_resident_budget(args, busy=lambda: True)
+        # A create runs under the same wake hold and idle-tree check as serve resume.
+        with self._approval_control.resident_budget_guard() as busy:
+            return await loop.slash_resident_budget(args, busy=busy)
 
     async def slash_resident_health(self, args: str) -> str:
         return await asyncio.to_thread(run_resident_health_slash, self._runtime.home, args)

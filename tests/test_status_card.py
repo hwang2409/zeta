@@ -733,12 +733,12 @@ async def test_relay_authority_command_reaches_viewed_tui_status_card(tmp_path, 
 @pytest.mark.asyncio
 async def test_resident_budget_command_reaches_viewed_tui_status_card_and_bar(tmp_path, monkeypatch):
     from zeta.core.session_tree_budget import BudgetWindowSnapshot
-    from zeta.storage_format import advance
+    from zeta.storage_format import advance, writer_epoch
     from zeta.tui.layout import viewed_session_status
     from zeta.tui.render import format_status
 
     home = tmp_path / "home"
-    advance(home, expected_epoch=0, target_epoch=22)
+    advance(home, expected_epoch=0, target_epoch=writer_epoch())
     manager = SessionManager(home)
     opened = await asyncio.to_thread(
         manager.create, provider="codex", model="offline", cwd=tmp_path,
@@ -752,7 +752,7 @@ async def test_resident_budget_command_reaches_viewed_tui_status_card_and_bar(tm
     app._install_full_screen_layout(session)
     try:
         assert await app.slash_resident_budget("") == "resident budget: not enabled"
-        assert await app.slash_resident_budget("enable 200") == "usage: /resident-budget [enable]"
+        assert await app.slash_resident_budget("enable 200") == "usage: /resident-budget [enable [no-assignment-ceiling] [no-token-ceiling]]"
         app._submit_input("/resident-budget enable")
         await await_submission_pipeline(app)
         transcript_text = "\n".join(app._transcript.lines(100))
@@ -770,6 +770,16 @@ async def test_resident_budget_command_reaches_viewed_tui_status_card_and_bar(tm
         assert "reconciling: 1" in await app.slash_resident_budget("")
         assert "assignments 1/200" in format_status(**viewed_session_status(app)).plain
 
+        # A repeated enable on a resident root writes no receipt; a real change writes one.
+        operations = opened.store.session_dir / "session_tree_budget_operations"
+        await app.slash_resident_budget("enable")
+        assert not operations.exists() or not list(operations.iterdir())
+        assert "assignments: 1 (no ceiling)" in await app.slash_resident_budget("enable no-assignment-ceiling")
+        assert len(list(operations.iterdir())) == 1
+        await app.slash_resident_budget("enable no-assignment-ceiling")
+        assert len(list(operations.iterdir())) == 1
+        assert "assignments 1 (no ceiling)" in format_status(**viewed_session_status(app)).plain
+
         child_dir = opened.store.session_dir / "children" / ("a" * 32)
         for viewed in (opened.store.session_dir, child_dir):
             # test-contract: seam select a child view while retaining the live parent loop.
@@ -781,10 +791,10 @@ async def test_resident_budget_command_reaches_viewed_tui_status_card_and_bar(tm
                 "".join(text for _, text in card.get_line(i)) for i in range(card.line_count)
             )
             if viewed == opened.store.session_dir:
-                assert "assignments: 1/200 (remaining 199)" in rendered
+                assert "assignments: 1 (no ceiling)" in rendered
                 assert "reconciling: 1" in rendered
             else:
-                assert "assignments: 1/200" not in rendered
+                assert "assignments: 1" not in rendered
                 assert "reconciling: 1" not in rendered
             app.close_status_card()
 

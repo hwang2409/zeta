@@ -11,6 +11,7 @@ import pytest
 
 from tests.support.fake_backend import FakeBackend
 from tests.support.owned import await_or_fail, hang_guard
+from tests.support.server_client import open_serve_tcp
 from tests.test_server import _connect, _event, _read, _request
 from tests.test_session_tree_budget_enforcement import _Attempt, _Backend, _end
 from zeta.agent import runner
@@ -653,4 +654,46 @@ async def test_serve_resident_budget_operation_id_retry_and_conflict(tmp_path):
     finally:
         writer.close()
         await writer.wait_closed()
+        await server.close()
+
+
+async def test_config_changed_event_shows_no_assignment_ceiling_only_to_ceiling_clients(tmp_path):
+    advance(tmp_path, expected_epoch=0, target_epoch=26)
+    server = _server(tmp_path)
+    owner_r, owner_w = await _connect(server)
+    old_r = old_w = None
+    try:
+        await _hello(owner_r, owner_w, [
+            FEATURE, WINDOW_FEATURE, "session_tree_budget_set_v1", RESIDENT_FEATURE, "resident_budget_ceiling_v1",
+        ])
+        created = (await _request(owner_r, owner_w, 2, "new_session", {
+            FIELD: RESIDENT_LIMITS_WIRE, WINDOW: RESIDENT_WINDOW_WIRE,
+        }))[-1]["result"]
+        sid = created["session"]["session_id"]
+
+        old_r, old_w = await open_serve_tcp(server)
+        await _request(old_r, old_w, 1, "hello", {"protocol_version": "1.2", "role": "observer", "features": [
+            "serve_observers", "session_replay_seq", FEATURE, WINDOW_FEATURE, "session_tree_budget_set_v1",
+            RESIDENT_FEATURE,
+        ]})
+        await _request(old_r, old_w, 2, "session_history_and_subscribe", {"session_id": sid})
+
+        frames = await _request(owner_r, owner_w, 3, "session_tree_budget_set", {
+            "session_id": sid, "operation_id": "op-no-ceiling",
+            "budget": {"limits": RESIDENT_LIMITS_WIRE, "window": {**RESIDENT_WINDOW_WIRE, "assignment_limit": None}},
+        })
+        assert frames[-1]["result"][WINDOW]["assignments"]["limit"] is None
+        sent = [f["params"] for f in frames[:-1]
+                if f.get("method") == "event" and f["params"].get("event") == "session_tree_budget_config_changed"]
+        ev_owner = sent[0] if sent else await _budget_event(owner_r, "session_tree_budget_config_changed")
+        assert ev_owner["data"][WINDOW]["assignments"]["limit"] is None, ev_owner["data"][WINDOW]
+        assert ev_owner["data"][WINDOW]["assignments"]["remaining"] is None
+        ev_old = await _budget_event(old_r, "session_tree_budget_config_changed")
+        assert WINDOW in ev_old["data"] and "assignments" not in ev_old["data"][WINDOW]
+        assert ev_old["data"]["change_id"] == ev_owner["data"]["change_id"]
+    finally:
+        for writer in (owner_w, old_w):
+            if writer is not None:
+                writer.close()
+                await writer.wait_closed()
         await server.close()

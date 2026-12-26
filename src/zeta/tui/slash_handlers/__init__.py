@@ -1188,8 +1188,6 @@ class SlashHandlerMixin(TelemetryPanelMixin):
 
     async def slash_resident_budget(self, args: str) -> str:
         tokens = args.split()
-        if tokens and tokens != ["enable"]:
-            return "usage: /resident-budget [enable]"
         if self._viewed_session_path() != self.loop.store.session_dir:
             return (
                 "resident budget requires an idle top-level root session"

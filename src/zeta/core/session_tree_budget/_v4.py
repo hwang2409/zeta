@@ -71,6 +71,13 @@ def validate_committed_result(
         if gen_id is not None or cum is not None or win is not None:
             raise _invalid()
         return row
+    if gen_id is None:
+        # A version-3 resident ceiling change: no generation, assignments kept.
+        if (row["prior_state"] != "active" or cum is not None or win is None
+                or BudgetWindowSnapshot.from_wire(win).assignments is None
+                or win["root_session_id"] != root_session_id):
+            raise _invalid()
+        return row
     if not _count(gen_id, 1, _MAX_LIMIT):
         raise _invalid()
     if max_generation_id is not None and gen_id >= max_generation_id:

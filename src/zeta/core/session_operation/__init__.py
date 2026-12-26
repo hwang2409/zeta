@@ -17,7 +17,7 @@ from ..session_tree_budget import (
     BudgetError,
     BudgetLimits,
     BudgetWindowPolicy,
-    _validate_resident_config,
+    resident_config_allowed,
 )
 
 OPERATION_FILE = "new-session-operation.json"
@@ -64,7 +64,8 @@ def _parse_operation_window(
     else:
         window_map = raw_window
     policy = BudgetWindowPolicy.from_mapping(window_map)
-    _validate_resident_config(limits, policy, assignment_limit)
+    if not resident_config_allowed(limits, policy, assignment_limit):
+        raise BudgetError("invalid resident session tree budget configuration")
     return policy, assignment_limit
 
 
@@ -147,10 +148,8 @@ class OperationArtifact:
         elif self.identity.version == 2 and policy is not None and self.settings.session_tree_budget is not None:
             window_wire = policy.to_wire()
             if assignment_limit is not None:
-                try:
-                    _validate_resident_config(self.settings.session_tree_budget, policy, assignment_limit)
-                except BudgetError:
-                    raise ValueError("invalid operation settings version") from None
+                if not resident_config_allowed(self.settings.session_tree_budget, policy, assignment_limit):
+                    raise ValueError("invalid operation settings version")
                 window_wire = {**window_wire, "assignment_limit": assignment_limit}
             settings[_WINDOW] = window_wire
         else:

@@ -7,7 +7,7 @@ import functools
 import logging
 import uuid
 from collections.abc import Awaitable, Callable, Iterator, Mapping
-from contextlib import ExitStack, aclosing, contextmanager
+from contextlib import ExitStack, aclosing, contextmanager, nullcontext
 from typing import TYPE_CHECKING, Any
 
 from ..core.approval import (
@@ -363,6 +363,14 @@ class ServeControl:
 
     def idle_state_change(self, *, busy_error: Callable[[], ProtocolError]):
         return self.deliveries.idle_state_change(busy_error=busy_error)
+
+    @contextmanager
+    def resident_budget_guard(self) -> Iterator[Callable[[], bool]]:
+        """Hold wakes for a resident budget create; yield its idle-tree check (always busy if not idle)."""
+        with self.hold_wake_start():
+            idle = not (self.holds_work() or self._session_swap_active)
+            with self.reserve_session_swap() if idle else nullcontext():
+                yield self.holds_work if idle else (lambda: True)
 
     @contextmanager
     def reserve_session_swap(self, *, check_busy: bool = True) -> Iterator[None]:

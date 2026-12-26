@@ -611,12 +611,17 @@ class ResidentSession:
         self._notification_task: asyncio.Task[Any] | None = None
         self._heartbeat_task: asyncio.Task[None] | None = None
         self._execution = ResidentExecutionOwner(self)
+        # Health names deferrals only on a home that can read the key.
+        self._health_deferral = feature_enabled(
+            self._manager.observed_storage_epoch, StorageFeature.SESSION_TREE_BUDGET_RESIDENT_CEILINGS
+        )
 
         self._backend_owner._on_state_change = self._refresh_health
         self._bind_budget_callbacks()
 
     def _bind_budget_callbacks(self) -> None:
-        # A resident root is a version-3 ledger: always active, never mutated by set (revision 0).
+        # A resident root is a version-3 ledger: always active. Its ceilings change only through
+        # the owner's set, which cannot run while this process holds the root lease.
         self._loop._bind_budget(self._budget, BudgetRecovery("active", True, self._budget_snapshot))
         self._loop._budget_home = None
         original_update = self._budget.on_update
@@ -982,6 +987,7 @@ class ResidentSession:
                 "state": token_state,
             },
             last_turn=dict(self._last_turn),
+            deferred_assignments=self._execution.deferred_assignments if self._health_deferral else 0,
         )
 
     def request_shutdown(

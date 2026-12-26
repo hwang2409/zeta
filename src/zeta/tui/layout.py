@@ -31,7 +31,7 @@ from rich.cells import cell_len
 
 import zeta
 
-from ..core.session_tree_budget import BudgetWindowSnapshot
+from ..core.session_tree_budget import BudgetWindowSnapshot, ceiling_percent, format_count
 from ..runtime.update_notice import process_update_monitor
 from ..core.session import _preview_text
 from ..core.slash import context_window
@@ -572,10 +572,15 @@ def viewed_session_status(app: Any) -> dict[str, Any]:
         prefix = "root budget" if child is not None else "budget"
         if isinstance(budget, BudgetWindowSnapshot):
             prefix += " today"
-        budget_label = f"{prefix} exhausted" if budget.state == "exhausted" else f"{prefix} {budget.percent}%"
+        percent = ceiling_percent(budget)
+        budget_label = (
+            f"{prefix} exhausted" if budget.state == "exhausted"
+            else f"{prefix} no ceiling" if percent is None
+            else f"{prefix} {percent}%"
+        )
         if child is None and isinstance(budget, BudgetWindowSnapshot) and budget.assignments is not None:
             assignments = budget.assignments
-            budget_label += f" · assignments {assignments.used}/{assignments.limit}"
+            budget_label += f" · assignments {format_count(assignments.used, assignments.limit)}"
     if child is None:
         usage = dict(app._usage)
         assembler = app.loop.context_assembler

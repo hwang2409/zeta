@@ -423,6 +423,8 @@ _REMOTE_OPERATION = (
               for name in ("_SETTINGS_KEYS", "_SETTINGS_V2", "_BUDGET_KEYS"))
     + f"_MAX_LIMIT = {session_tree_budget._MAX_LIMIT}\n"
     f"RESIDENT_ASSIGNMENT_LIMIT = {session_tree_budget.RESIDENT_ASSIGNMENT_LIMIT}\n"
+    f"RESIDENT_TOKEN_LIMIT = {session_tree_budget.RESIDENT_TOKEN_LIMIT}\n"
+    f"_RESIDENT_CEILINGS_EPOCH = {FEATURE_EPOCHS[StorageFeature.SESSION_TREE_BUDGET_RESIDENT_CEILINGS]}\n"
     + "\n".join(inspect.getsource(fn) for fn in (
         SessionError, session_tree_budget.BudgetError, session_tree_budget._count,
         session_tree_budget._invalid, session_tree_budget._object,
@@ -433,12 +435,11 @@ _REMOTE_OPERATION = (
                 for cls in (session_tree_budget.BudgetWindowPolicy, session_tree_budget.BudgetCounters,
                             session_tree_budget.BudgetLimits))
     + "\n".join(inspect.getsource(fn) for fn in (
-        session_tree_budget._validate_resident_config,
+        session_tree_budget.resident_config_allowed, session_tree_budget.resident_uncapped,
         session_operation._canonical, session_operation._parse_operation_window,
         session_operation._decode_operation, session_operation._read_operation,
     ))
-    + f"\nRESIDENT_LIMITS = {session_tree_budget.RESIDENT_LIMITS!r}\n"
-    f"RESIDENT_WINDOW_POLICY = {session_tree_budget.RESIDENT_WINDOW_POLICY!r}\n"
+    + f"\nRESIDENT_WINDOW_POLICY = {session_tree_budget.RESIDENT_WINDOW_POLICY!r}\n"
     + r'''
 def _check_operation(home, ident, fd, *, exporting=False):
     try:
@@ -449,6 +450,11 @@ def _check_operation(home, ident, fd, *, exporting=False):
         return None
     artifact, info, data = observed
     if _writer_epoch(home) < _OPERATION_EPOCH or artifact["operation_digest"][:32] != ident:
+        _reject("incompatible session operation record")
+    settings = artifact["initial_settings"]
+    window = settings.get(_WINDOW)
+    if (type(window) is dict and _writer_epoch(home) < _RESIDENT_CEILINGS_EPOCH and resident_uncapped(
+            BudgetLimits.from_mapping(settings["session_tree_budget"]), window.get("assignment_limit"))):
         _reject("incompatible session operation record")
     if artifact["initial_settings_state"] != "complete":
         if exporting:

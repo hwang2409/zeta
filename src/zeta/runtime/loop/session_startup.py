@@ -6,11 +6,13 @@ import asyncio
 import itertools
 import logging
 import os
+import uuid
 from collections.abc import Callable
 
 from ...agent import recovery_lease
 from ...core.checkpoints.mutation import ConversationDedupeConflict
 from ...core.session_tree_budget import (
+    NO_CEILING,
     RESIDENT_ASSIGNMENT_LIMIT,
     RESIDENT_LIMITS,
     RESIDENT_WINDOW_POLICY,
@@ -18,9 +20,11 @@ from ...core.session_tree_budget import (
     BudgetConflict,
     BudgetEnableBusy,
     BudgetError,
+    BudgetLedgerFullConflict,
     BudgetLimits,
     BudgetMutationResult,
     BudgetNotConfiguredError,
+    BudgetOperationLimitError,
     BudgetRecovery,
     BudgetSnapshot,
     BudgetUpdate,
@@ -30,6 +34,7 @@ from ...core.session_tree_budget import (
     SessionTreeBudget,
     compare_budget_config,
     format_resident_assignment_status,
+    resident_limits,
 )
 from ...protocol.types import StreamEvent, StreamEventType
 from ...storage_format import (
@@ -42,6 +47,25 @@ from ...storage_format import (
 logger = logging.getLogger(__name__)
 # Seconds before each re-drain of a window outbox that a drain could not deliver; the last repeats.
 _WINDOW_REDRAIN_DELAYS = (1.0, 2.0, 4.0, 8.0, 16.0, 30.0)
+_RESIDENT_FLAGS = ("no-assignment-ceiling", "no-token-ceiling")
+_RESIDENT_USAGE = "usage: /resident-budget [enable [no-assignment-ceiling] [no-token-ceiling]]"
+
+
+def _resident_target(tokens: list[str]) -> tuple[BudgetLimits, int] | None:
+    """The resident ceilings `/resident-budget enable [no-...]` asks for; the default caps both."""
+    flags = tokens[1:]
+    if tokens[:1] != ["enable"] or len(set(flags)) != len(flags) or any(f not in _RESIDENT_FLAGS for f in flags):
+        return None
+    return (
+        resident_limits(token_ceiling="no-token-ceiling" not in flags),
+        NO_CEILING if "no-assignment-ceiling" in flags else RESIDENT_ASSIGNMENT_LIMIT,
+    )
+
+
+def _resident_status(snapshot: BudgetSnapshot | BudgetWindowSnapshot | None) -> str:
+    if not isinstance(snapshot, BudgetWindowSnapshot):
+        return format_resident_assignment_status(None, header=True)
+    return format_resident_assignment_status(snapshot.assignments, header=True, token_limit=snapshot.limits.tokens)
 
 
 class SessionStartupMixin:
@@ -89,9 +113,9 @@ class SessionStartupMixin:
                             snapshot, limits, window_policy,
                             assignment_limit=assignment_limit, allow_resident_upgrade=upgrading,
                         )
-                    if (current.state == "absent" or upgrading) and self._budget_tree_busy(busy):
+                    if (current.state in ("absent", "cleared") or upgrading) and self._budget_tree_busy(busy):
                         raise BudgetEnableBusy("session tree is not idle")
-                    if upgrading:
+                    if upgrading or current.state == "cleared":
                         await candidate.recover(execution)
                     # The startup lock also gates memory dispatch. Install the durable
                     # owner even if publication completes as the RPC is canceled.
@@ -121,12 +145,19 @@ class SessionStartupMixin:
                         snapshot, limits, window_policy,
                         assignment_limit=assignment_limit, allow_resident_upgrade=upgrading,
                     )
-                if (current.state == "absent" or upgrading) and self._budget_tree_busy(busy):
+                if (current.state in ("absent", "cleared") or upgrading) and self._budget_tree_busy(busy):
                     raise BudgetEnableBusy("session tree is not idle")
+                if current.state == "cleared":
+                    # Drain the cleared root's outbox first; create refuses a non-empty one.
+                    await owner.snapshot()
                 await owner.create(
                     limits, window_policy=window_policy, assignment_limit=assignment_limit,
                 )
-                self._bind_budget(owner, await owner.durable_state())
+                recovery = await owner.durable_state()
+                if current.state == "cleared" and assignment_limit is not None:
+                    # v4 revision N becomes v3 revision 0: the only path where the revision goes down.
+                    self._budget_config_revision = -1
+                self._bind_budget(owner, recovery)
             owner = admission.tree_budget
         if limits is not None and owner is not None and owner.on_window_events is not None:
             await owner.snapshot()
@@ -164,38 +195,71 @@ class SessionStartupMixin:
                 return f"resident budget unavailable: {exc}"
             if snapshot is not None:
                 self.session_tree_budget_snapshot = snapshot
-            assignments = snapshot.assignments if isinstance(snapshot, BudgetWindowSnapshot) else None
-            return format_resident_assignment_status(assignments, header=True)
-        if tokens != ["enable"]:
-            return "usage: /resident-budget [enable]"
+            return _resident_status(snapshot)
+        target = _resident_target(tokens)
+        if target is None:
+            return _RESIDENT_USAGE
         if self._budget_startup is None:
             return "resident budget requires an idle top-level root session"
+        limits, assignment_limit = target
         home = self.store.session_dir.parent.parent
         def _home_epoch() -> int:
             with open_writer(home) as writer:
                 return writer.observed_epoch
         epoch = await asyncio.to_thread(_home_epoch)
-        if not feature_enabled(epoch, StorageFeature.SESSION_TREE_BUDGET_RESIDENT_V1):
+        uncapped = assignment_limit == NO_CEILING or limits.token_limit == NO_CEILING
+        feature = (
+            StorageFeature.SESSION_TREE_BUDGET_RESIDENT_CEILINGS if uncapped
+            else StorageFeature.SESSION_TREE_BUDGET_RESIDENT_V1
+        )
+        if not feature_enabled(epoch, feature):
             upgrade = storage_upgrade(epoch)
             return upgrade.notice() if upgrade is not None else "resident session tree budget requires an advanced storage epoch"
         try:
-            owner = await self.configure_session_tree_budget(
-                RESIDENT_LIMITS,
-                window_policy=RESIDENT_WINDOW_POLICY,
-                assignment_limit=RESIDENT_ASSIGNMENT_LIMIT,
-                busy=busy,
-            )
+            owner = await self.prepare_session_tree_budget()
+            current = None if owner is None else (await owner.durable_state()).projection
+            if isinstance(current, BudgetWindowSnapshot) and current.assignments is not None:
+                # A resident root: change only a real difference, so a repeated
+                # enable writes no receipt and emits no event.
+                if (BudgetLimits.from_counters(current.limits), current.assignments.limit) != target:
+                    try:
+                        await self.set_session_tree_budget(
+                            uuid.uuid4().hex, BudgetConfig(limits, RESIDENT_WINDOW_POLICY, assignment_limit),
+                        )
+                    except BudgetLedgerFullConflict:
+                        return "resident budget conflict: the budget ledger has no room for this change"
+                    except BudgetConflict:
+                        return "resident budget conflict: today's use is above the default ceiling"
+            else:
+                if isinstance(current, BudgetWindowSnapshot) and uncapped:
+                    # A version-2 root upgrades only to the default ceilings; the
+                    # chosen ceilings follow as one change in the same command.
+                    owner = await self.configure_session_tree_budget(
+                        RESIDENT_LIMITS, window_policy=RESIDENT_WINDOW_POLICY,
+                        assignment_limit=RESIDENT_ASSIGNMENT_LIMIT, busy=busy,
+                    )
+                    try:
+                        await self.set_session_tree_budget(
+                            uuid.uuid4().hex, BudgetConfig(limits, RESIDENT_WINDOW_POLICY, assignment_limit),
+                        )
+                    except BudgetError as exc:
+                        return f"resident budget enabled with default ceilings; change failed: {exc}"
+                else:
+                    owner = await self.configure_session_tree_budget(
+                        limits, window_policy=RESIDENT_WINDOW_POLICY, assignment_limit=assignment_limit, busy=busy,
+                    )
         except BudgetEnableBusy as exc:
             return f"resident budget unchanged: {exc}"
         except BudgetConflict:
             return "resident budget conflict: existing session tree budget configuration is immutable"
+        except BudgetOperationLimitError:
+            return "resident budget unchanged: this root has used its 64 budget changes"
         except BudgetError as exc:
             return f"resident budget unavailable: {exc}"
         snapshot = await owner.snapshot() if owner is not None else self.session_tree_budget_snapshot
         if snapshot is not None:
             self.session_tree_budget_snapshot = snapshot
-        assignments = snapshot.assignments if isinstance(snapshot, BudgetWindowSnapshot) else None
-        return format_resident_assignment_status(assignments, header=True)
+        return _resident_status(snapshot)
 
     def _bind_budget(self, owner: SessionTreeBudget, recovery: BudgetRecovery) -> None:
         self._reconcile_budget_state(recovery)

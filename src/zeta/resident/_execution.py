@@ -404,6 +404,8 @@ class ResidentExecutionOwner:
         self._idle_event.set()
         self._supervisor_task: asyncio.Task[None] | None = None
         self._started_reconciliation_done = False
+        # Trusted assignments the last admission batch deferred for ledger capacity (health only).
+        self.deferred_assignments = 0
 
     def _inbox(self) -> ProjectInbox:
         scanner = getattr(self._session.loop, "_inbox_scanner", None)
@@ -767,6 +769,9 @@ class ResidentExecutionOwner:
             if item.message_id not in completed and item.message_id not in in_flight
         ]
         if not filtered:
+            if self.deferred_assignments:
+                self.deferred_assignments = 0
+                self._session._refresh_health()
             return False
         ids = [item.message_id for item in filtered]
         refusal_envelopes = {
@@ -776,6 +781,10 @@ class ResidentExecutionOwner:
         batch = await self._session.budget.admit_assignments(
             ids, refusal_envelopes=refusal_envelopes
         )
+        deferred = sum(item.status == "capacity_deferred" for item in batch.items)
+        if deferred != self.deferred_assignments:
+            self.deferred_assignments = deferred
+            self._session._refresh_health()
         return any(item.status in {"admitted", "limit_refused"} for item in batch.items)
 
     async def _process_reserved(

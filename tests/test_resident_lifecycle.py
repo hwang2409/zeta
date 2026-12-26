@@ -29,12 +29,14 @@ from zeta.cli.main import build_parser, main
 from zeta.core.session import SessionManager
 from zeta.core.session_execution import execution_owner_state
 from zeta.core.session_tree_budget import (
+    NO_CEILING,
     RESIDENT_ASSIGNMENT_LIMIT,
     RESIDENT_LIMITS,
     RESIDENT_WINDOW_POLICY,
     BudgetError,
     BudgetWindowPolicy,
     SessionTreeBudget,
+    resident_limits,
 )
 from zeta.oauth import OAuthTokens
 from zeta.project_inbox import ProjectInbox
@@ -107,6 +109,7 @@ def _create_resident_fixture(
     senders: tuple[str, ...] = ("ctrl/p_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/lead",),
     with_v3_budget: bool = True,
     with_v2_budget: bool = False,
+    no_ceiling: bool = False,
     settings_toml: str | None = None,
     epoch: int = WRITER_EPOCH,
 ) -> tuple[Path, Path, str, str, str]:
@@ -147,9 +150,9 @@ def _create_resident_fixture(
             budget = SessionTreeBudget(home, session_id, opened.store.execution_lease.epoch)
             asyncio.run(
                 budget.create(
-                    RESIDENT_LIMITS,
+                    resident_limits(token_ceiling=not no_ceiling),
                     window_policy=RESIDENT_WINDOW_POLICY,
-                    assignment_limit=RESIDENT_ASSIGNMENT_LIMIT,
+                    assignment_limit=NO_CEILING if no_ceiling else RESIDENT_ASSIGNMENT_LIMIT,
                 )
             )
         elif with_v2_budget:
@@ -1407,6 +1410,36 @@ def test_subprocess_epoch_gate_and_advance_instruction(tmp_path: Path) -> None:
     )
     assert res2.returncode == EXIT_POLICY_INVALID
     assert res2.stdout == ""
+
+
+async def test_resident_run_starts_on_a_root_with_no_ceiling_by_choice(tmp_path: Path) -> None:
+    from zeta.resident.health import format_resident_health
+
+    home, _, session_id, project_id, _ = await _create_resident_fixture_async(tmp_path, no_ceiling=True)
+    wire = _RelayWire()
+    await _enroll_relay(home, wire)
+    resident = await ResidentSession.open(
+        home, session_id, project_id,
+        backend_builder=lambda provider, model, **_: (_FakeOwnedBackend(provider, model or "m"), model or "m"),
+        relay_transport=wire,
+    )
+    try:
+        health = resident.health()
+        assert health.process["state"] == "ready"
+        assert health.assignments["limit"] == NO_CEILING
+        assert health.tokens["limit"] == NO_CEILING
+        assert health.tokens["state"] == "active"
+        rendered = format_resident_health(health)
+        assert "no ceiling" in rendered and str(NO_CEILING) not in rendered
+    finally:
+        await resident.close()
+
+    # A root with no resident ledger still fails closed, and the message names the fixing command.
+    home2, _, sid2, pid2, _ = await _create_resident_fixture_async(tmp_path / "missing", with_v3_budget=False)
+    with pytest.raises(ResidentStartupError) as exc:
+        await ResidentSession.open(home2, sid2, pid2)
+    assert exc.value.exit_code == EXIT_POLICY_INVALID
+    assert "/resident-budget enable" in str(exc.value)
 
 
 @pytest.mark.asyncio

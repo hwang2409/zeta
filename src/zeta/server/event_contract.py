@@ -26,6 +26,7 @@ from ..protocol.types import (
     memory_exclusion_summary,
     without_tool_timing,
 )
+from . import resident_budget_wire
 from .handlers.resources.account_list import FEATURE as ACCOUNT_FEATURE
 from .protocol import TOOL_OUTPUT_MAX_BYTES, EventDescriptor, bounded
 
@@ -74,7 +75,12 @@ async def publish_budget_event(
         except BudgetError:
             return True
         if root == session_id and (snapshot is None or snapshot.root_session_id == root):
-            await notify(EventDescriptor.SESSION_TREE_BUDGET_CONFIG_CHANGED, session_id, data=dict(event.data))
+            feature = resident_budget_wire.FEATURE
+            await notify(
+                EventDescriptor.SESSION_TREE_BUDGET_CONFIG_CHANGED, session_id,
+                data=resident_budget_wire.committed(event.data, ()),
+                feature_fields={feature: {"data": resident_budget_wire.committed(event.data, (feature,))}},
+            )
         return True
     if event.type is StreamEventType.SESSION_TREE_BUDGET_CHANGED:
         try:

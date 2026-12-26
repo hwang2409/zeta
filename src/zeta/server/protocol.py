@@ -429,6 +429,10 @@ class FeatureDescriptor(StrEnum):
     SESSION_IN_SCOPE = "session_in_scope"
     RELAY_ASSIGNMENT_SENDERS_V1 = "relay_assignment_senders_v1"
     RESIDENT_HEALTH_V1 = "resident_health_v1"
+    RESIDENT_BUDGET_CEILING_V1 = (
+        "resident_budget_ceiling_v1",
+        ("resident_health_v1", "session_tree_budget_windows_v1", "session_tree_budget_set_v1"),
+    )
     REFUSE_SECRETS_V1 = "refuse_secrets_v1"
     SESSION_COMPACT_V1 = "session_compact_v1"
 
@@ -459,6 +463,7 @@ STORAGE_GATED_FEATURES: Mapping[FeatureDescriptor, StorageFeature] = MappingProx
     FeatureDescriptor.RELAY_ASSIGNMENT_SENDERS_V1: StorageFeature.RELAY_ASSIGNMENT_SENDERS,
     FeatureDescriptor.IDEMPOTENT_CHILD_RUN_SPAWN_V1: StorageFeature.IDEMPOTENT_CHILD_RUN_SPAWN,
     FeatureDescriptor.RESIDENT_HEALTH_V1: StorageFeature.SESSION_TREE_BUDGET_RESIDENT_V1,
+    FeatureDescriptor.RESIDENT_BUDGET_CEILING_V1: StorageFeature.SESSION_TREE_BUDGET_RESIDENT_CEILINGS,
     FeatureDescriptor.OPENAI_ACCOUNT_IMPORT_V1: StorageFeature.OPENAI_ACCOUNTS,
 })
 

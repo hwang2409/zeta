@@ -52,7 +52,13 @@ RELAY_ASSIGNMENT_SENDERS = {
 }
 
 _NONNEGATIVE = {"type": "integer", "minimum": 0}
+_NO_CEILING = "null means no ceiling, only with resident_budget_ceiling_v1"
 _BUDGET_LIMIT = {"type": "integer", "minimum": 1, "maximum": 2**63 - 1}
+_REQUEST_BUDGET_LIMIT = {
+    **_nullable(_BUDGET_LIMIT),
+    "description": "null means no ceiling, only in a resident body (window assignment_limit) "
+                   "with resident_budget_ceiling_v1",
+}
 _BUDGET_METRICS = ("requests", "tokens", "provider_turns")
 _BUDGET_SOURCE = {"type": "string", "pattern": "^[A-Za-z0-9_:-]{1,128}$"}
 
@@ -86,7 +92,7 @@ DEFS: dict[str, dict[str, object]] = {
         "not": {"properties": {"tools": {"const": "base"}, "approval_mode": {"const": "base"}}},
     },
     "SessionTreeBudgetLimits": _object(dict.fromkeys(
-        ("request_limit", "token_limit", "provider_turn_limit"), _BUDGET_LIMIT,
+        ("request_limit", "token_limit", "provider_turn_limit"), _REQUEST_BUDGET_LIMIT,
     ), closed=True),
     "SessionTreeBudget": _object({
         "root_session_id": _BUDGET_SOURCE, "state": _enum("active", "warning", "exhausted"),
@@ -98,9 +104,9 @@ DEFS: dict[str, dict[str, object]] = {
     }, closed=True),
     "ResidentAssignmentBudget": _object({
         "window_id": _WINDOW_ID, "starts_at": _UTC, "ends_at": _UTC,
-        "limit": {"const": 200},
-        "used": {"type": "integer", "minimum": 0, "maximum": 200},
-        "remaining": {"type": "integer", "minimum": 0, "maximum": 200},
+        "limit": {**_nullable({"const": 200}), "description": _NO_CEILING},
+        "used": {"type": "integer", "minimum": 0, "description": "at most 200 when limit is 200"},
+        "remaining": {**_nullable({"type": "integer", "minimum": 0, "maximum": 200}), "description": _NO_CEILING},
         "reconciling": {"type": "integer", "minimum": 0, "maximum": 512},
     }, closed=True),
     "ResidentHealth": _object({
@@ -170,9 +176,9 @@ DEFS: dict[str, dict[str, object]] = {
             "window_id": _WINDOW_ID,
             "starts_at": _UTC,
             "ends_at": _UTC,
-            "limit": {"const": 5_000_000},
+            "limit": {**_nullable({"const": 5_000_000}), "description": _NO_CEILING},
             "used": _NONNEGATIVE,
-            "remaining": _NONNEGATIVE,
+            "remaining": {**_nullable(_NONNEGATIVE), "description": _NO_CEILING},
             "in_flight": _NONNEGATIVE,
             "state": _enum("active", "warning", "exhausted"),
         }, closed=True),
@@ -182,8 +188,14 @@ DEFS: dict[str, dict[str, object]] = {
             "outcome": _nullable(_enum("completed", "refused", "canceled", "interrupted", "failed")),
             "error_code": _nullable({"type": "string", "pattern": "^[a-z0-9_]{1,64}$"}),
         }, closed=True),
-    }, closed=True),
-    "SessionTreeBudgetWindowPolicy": _object(_WINDOW_POLICY, {"assignment_limit": {"const": 200}}, closed=True),
+    }, {"deferred_assignments": {
+        **_NONNEGATIVE,
+        "description": "trusted assignments the last admission deferred for ledger capacity; "
+                       "only with resident_budget_ceiling_v1",
+    }}, closed=True),
+    "SessionTreeBudgetWindowPolicy": _object(
+        _WINDOW_POLICY, {"assignment_limit": {**_nullable({"const": 200}), "description": _NO_CEILING}}, closed=True,
+    ),
     "SessionTreeBudgetWindow": _object({
         **_WINDOW_POLICY, "root_session_id": _BUDGET_SOURCE, "state": _enum("active", "warning", "exhausted"),
         "window_id": _WINDOW_ID, "starts_at": _UTC, "ends_at": _UTC, "updated_at": _UTC,
