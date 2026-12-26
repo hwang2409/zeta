@@ -1527,7 +1527,9 @@ stats. An external collector does not expose its own health through zeta.
   `invalid_host`, `invalid_origin`, `media_type`, `encoding`, `oversize`,
   `stopping`, `invalid_batch`, `queue_full`, `foreign_home`, `expired`,
   `receiver_unavailable`, `export_failed`, `store_failed`, `disconnected`,
-  `capacity_refused`.
+  `capacity_refused`, `rate_limited`. `rate_limited` is exporter-only: spans
+  the producer dropped past its per-run, per-trace, or process span-rate
+  bound before they reached the export queue.
   Counts are in-memory since the receiver/exporter started. A request
   row and a span row are different stages, not additive totals. Receiver
   accepted spans include deduplicated receipts, not only new rows. Exporter
@@ -3436,7 +3438,13 @@ agent or relay reply as unverified, the session gets one `sub_agent_receipt`
 with `kind: "harness_notice"` whose `text` names the item, the sender, and the
 message. The owner session also gets one such notice, with no change to the
 item, for a user reply that arrived after the item was resolved, or that was
-not applied (the `text` gives the reason, and the item stays open). The top-level project session's `relay` tool uses the ordinary
+not applied (the `text` gives the reason, and the item stays open). A skill or
+agent profile edit that waits for `/refresh` uses the same shape: the next turn
+stores one `[zeta] skill refresh: pending: ...` notice after its user message and
+sends it as one `sub_agent_receipt` with `kind: "harness_notice"`. The notice
+that `/refresh` applied a change is stored the same way at the next turn but not
+sent again, because `/refresh` already returned it and `config_changed` reported
+it. The top-level project session's `relay` tool uses the ordinary
 `tool_start` and `tool_end` events with no relay-specific event fields. The
 `status` tool result contains `state`, `address` (or null), and `text`, a fixed
 message for that state. Failed calls report their errors in their own results.
@@ -4295,8 +4303,13 @@ compares revisions there; it then publishes the file atomically (temporary
 file, fsync, rename), so a cancelled write leaves the old or the new file.
 Written files have mode `0600`. Paths are taken only from `name` and the
 loader: separators, `..`, and links that leave the catalog root are refused.
-Running sessions pick up the change at their next catalog refresh and send the
-existing `config_changed` event; there is no new event.
+A write does not change a running session: each session keeps the skill index,
+`agent` tool schema, and profiles it started with, so its prompt prefix stays
+byte-stable. At its next turn a root session adds one `[zeta] skill refresh:
+pending: ... · run /refresh to apply` transcript notice. The change applies at
+the slash command `/refresh`, at `home_instruction_refresh`, or in a new or
+resumed session; applying it sends the existing `config_changed` event. Children
+use the snapshot of the parent that spawned them. There is no new event.
 
 Errors: `-32602` (`data.code: secret_detected`, closed to `{"code":"secret_detected"}`)
 when `refuse_secrets: true` is negotiated and enabled and the document matches
@@ -4366,8 +4379,10 @@ committed base through the plan-mode-aware installer (preserving plan mode and
 `_plan_mode_prior_prompt`), updates the in-memory `active_revision`, publishes
 the existing `config_changed` event with optional
 `changes.home_instruction: {active_revision}` (stripped for connections that did
-not negotiate `home_instruction_v1`) and `message: "home instructions refreshed"`,
-and returns `{active_revision}`.
+not negotiate `home_instruction_v1`), the real skill and agent-profile deltas
+that the recomposition applied in `changes.skills` and `changes.agents`, and
+`message: "home instructions refreshed"` (followed by ` · ` and the change text
+when a catalog changed), and returns `{active_revision}`.
 
 Errors: `-32602` (`data.code: secret_detected`, closed to `{"code":"secret_detected"}`)
 when `refuse_secrets: true` is negotiated and enabled and the document matches
@@ -4725,8 +4740,8 @@ rejects unknown params.
 `SessionMetadata` is the session serializer output; a test keeps the schema
 equal to it. `agent_catalog` is snapshotted at session start. `skill_catalog`
 and `system_prompt` are the snapshot persisted at session start or the last
-resume. A running session refreshes its live skill catalog in memory at turn
-and slash-command boundaries when skill files change; those changes are not
+resume. A running session keeps its skill catalog until `/refresh` or
+`home_instruction_refresh`; `/refresh` changes it in memory only, it is not
 written back to this metadata, and a later resume rediscovers skills.
 `project_*` fields
 describe the project association and the owned project-memory block in
@@ -5579,6 +5594,7 @@ The shared slash registry has this order and surface availability:
 | `init` | yes | generate or improve project instructions |
 | `paste` | no | paste an image |
 | `compact` | yes | compact the context |
+| `refresh` | yes | reload skills and agent profiles |
 | `checkpoint` | no | save a checkpoint |
 | `fork` | no | fork from a prior user message or checkpoint |
 | `tree` | no | list branches or switch to one |
@@ -5639,7 +5655,11 @@ changing their bytes.
 
 The built-ins advertised as runnable are `/accounts`, `/compact`, `/help`,
 `/implement`, `/inbox`, `/init`, `/mcp`, `/memory`, `/model`, `/plan`,
-`/project`, `/project-instructions`, `/status`, and `/vim`. `/project` shows the current
+`/project`, `/project-instructions`, `/refresh`, `/status`, and `/vim`.
+`/refresh` applies skill and agent-profile edits to the session: it reloads both
+catalogs, installs the new skill index and `agent` tool schema, emits
+`config_changed`, and returns the change line or `refresh: no changes`. It is
+refused with `-32004` while a turn is running. `/project` shows the current
 association, and `/project init` discovers the working directory and associates
 this session. The mutating
 form is rejected while a turn, child, or approval is active. Runnable user
