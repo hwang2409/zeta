@@ -259,16 +259,16 @@ async def test_spawned_marker_is_born_with_account_pins_and_recovery_restores_th
     calls = []
 
     class Accounts:
-        def child_snapshot(self, provider, *, spread=False):
+        def child_snapshot(self, provider, model=None, *, spread=False):
             calls.append(("snapshot", provider))
             return SimpleNamespace(
-                snapshot=lambda: dict(pins), backend_kwargs=lambda provider: {},
+                snapshot=lambda: dict(pins), backend_kwargs=lambda provider, model=None: {},
                 spawn_hold_refusal=lambda provider: None,
             )
 
         def restore_child_snapshot(self, provider, saved):
             calls.append(("restore", provider, saved))
-            return SimpleNamespace(snapshot=lambda: dict(saved), backend_kwargs=lambda provider: {})
+            return SimpleNamespace(snapshot=lambda: dict(saved), backend_kwargs=lambda provider, model=None: {})
 
     running = asyncio.Event()
 
@@ -347,7 +347,7 @@ async def test_resume_reconstructs_saved_model_accounts_and_lifetime_budget(tmp_
 
         def restore_child_snapshot(self, provider, pins):
             restarts.append(("restore", provider, pins))
-            return SimpleNamespace(snapshot=lambda: pins, backend_kwargs=lambda provider: {})
+            return SimpleNamespace(snapshot=lambda: pins, backend_kwargs=lambda provider, model=None: {})
 
     def resolve(loop, requested, *, pinned_context):
         assert requested == model

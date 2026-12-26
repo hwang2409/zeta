@@ -147,7 +147,7 @@ def snapshot_child_accounts(
         except ValueError:
             return None, None  # resolve_child_backend names the bad model
     try:
-        return accounts.child_snapshot(provider, spread=spread), None
+        return accounts.child_snapshot(provider, model, spread=spread), None
     except AccountCredentialLockTimeoutError:
         return None, _credentials_busy()
 

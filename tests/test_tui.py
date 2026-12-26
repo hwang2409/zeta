@@ -19900,7 +19900,7 @@ async def test_openai_tui_login_mask_cancel_and_oauth_receipts(tmp_path, monkeyp
     from zeta.providers.openrouter_login import BASE_URL
 
     home = tmp_path / "home"
-    home.mkdir()
+    home.mkdir(mode=0o700)
     (home / "settings.toml").write_text(
         f'[openai.endpoints.openrouter]\nbase_url="{BASE_URL}"\nauth="key"\ncatalog="openrouter"\n'
         '[openai.endpoints.local]\nbase_url="http://127.0.0.1:1/v1"\nauth="none"\n'

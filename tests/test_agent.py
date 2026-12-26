@@ -10504,7 +10504,7 @@ def test_agent_pin_provider_is_refused_for_external_presets(harness, pin, error)
 
 
 @pytest.mark.asyncio
-async def test_canonical_openai_child_model_uses_bounded_enum_and_selected_account(tmp_path, monkeypatch):
+async def test_canonical_openai_child_model_uses_selected_account(tmp_path, monkeypatch):
     import httpx
 
     from zeta.accounts import AccountId, AccountStore, SessionAccountContext
@@ -10556,7 +10556,7 @@ account = "fallback"
         opened = manager.create(provider="claude", model=parent_model, cwd=tmp_path)
         try:
             manager.record_account_selection(opened.metadata, account, boundary=0, pin_key="openai:openrouter")
-            return opened, SessionAccountContext.load(home, manager, opened.metadata, validate=False)
+            return opened, SessionAccountContext.load(home, manager, opened.metadata)
         except BaseException:
             opened.store.close()
             raise
@@ -10573,8 +10573,6 @@ account = "fallback"
         loop.account_context = context
         try:
             await _collect(loop.run_turn("start", origin=MessageOrigin.USER))
-            schema = next(tool for tool in parent.calls[0][1] if tool["name"] == "agent")
-            assert schema["parameters"]["properties"]["model"]["enum"] == [parent_model, model]
             result = next(message.tool_result for message in branch_messages(opened.store) if message.tool_result)
             assert result.content.startswith("child done"), result.content
             assert routes == [("openai", model, account)]

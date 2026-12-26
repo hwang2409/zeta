@@ -965,7 +965,7 @@ async def test_restart_mid_switch_resumes_where_the_marker_points(tmp_path: Path
 
     def restore(provider, pins):
         restored.append(dict(pins))
-        return SimpleNamespace(snapshot=lambda: dict(pins), backend_kwargs=lambda provider: {})
+        return SimpleNamespace(snapshot=lambda: dict(pins), backend_kwargs=lambda provider, model=None: {})
 
     accounts = SimpleNamespace(restore_child_snapshot=restore)
     monkeypatch.setattr("zeta.agent.resume_child.resolve_child_backend", resolve)
