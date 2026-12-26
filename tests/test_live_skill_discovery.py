@@ -964,7 +964,9 @@ async def test_skill_and_profile_edits_keep_prefix_until_refresh(tmp_path: Path)
             "[zeta] skill refresh: pending: skills changed: updated alpha · "
             "agent profiles changed: added specialist · run /refresh to apply"
         )]
-        assert events == []
+        assert [(event.type, event.data["text"]) for event in events] == [(
+            StreamEventType.AGENT_NOTIFICATION, _skill_refresh_notices(store)[0]
+        )], "the pending notice did not reach the live surfaces"
 
         assert await loop.refresh_live_config() == (
             "skills changed: updated alpha\nagent profiles changed: added specialist"
@@ -980,7 +982,102 @@ async def test_skill_and_profile_edits_keep_prefix_until_refresh(tmp_path: Path)
             "[zeta] skill refresh: skills changed: updated alpha\n"
             "agent profiles changed: added specialist"
         )]
-        assert [event.type for event in events] == [StreamEventType.CONFIG_CHANGED]
+        # /refresh already showed the applied change live; its stored row adds no live line.
+        assert [event.type for event in events] == [
+            StreamEventType.AGENT_NOTIFICATION, StreamEventType.CONFIG_CHANGED
+        ]
     finally:
         await loop.close()
         store.close()
+
+
+@pytest.mark.asyncio
+async def test_tui_shows_the_pending_refresh_notice_live_and_the_applied_change_once(
+    tmp_path: Path,
+) -> None:
+    # mutation: the flush stores the row without the live publish -> no pending line on screen.
+    home = tmp_path / "home"
+    project = tmp_path / "project"
+    project.mkdir()
+    _install_live_skill(home, "alpha", "old description")
+    catalog = discover_session_skills(home=home, project_dir=project)
+    loop = AgentLoop(
+        FakeBackend([ScriptedTurn([TextContent(f"reply {n}")]) for n in range(3)]),
+        ConversationStore(tmp_path / "sessions", cwd=project),
+        skill_catalog=catalog,
+        runtime_prompt=_owned_runtime_prompt(f"identity\n\n{catalog.index()}", catalog),
+        **_live_skill_kwargs(home, project),
+    )
+    output = StringIO()
+    app = TUIApp(
+        loop, provider="codex", model="offline", zeta_home=home, project_dir=project,
+        console=Console(file=output, force_terminal=False, width=200),
+    )
+
+    async def submit(text: str) -> None:
+        await await_or_fail(app._handle_prompt_value(text), what=f"submit {text}")
+        if app._active_task is not None:
+            await await_or_fail(app._active_task, what=f"turn {text}")
+
+    try:
+        await submit("one")
+        _install_live_skill(home, "alpha", "new description")
+        await submit("two")
+        shown = output.getvalue()
+        pending = (
+            "[zeta] skill refresh: pending: skills changed: updated alpha · run /refresh to apply"
+        )
+        assert shown.count(pending) == 1, shown
+        assert shown.index("two") < shown.index(pending) < shown.index("reply 1"), shown
+
+        await submit("/refresh")
+        await submit("three")
+        shown = output.getvalue()
+        assert "skills changed: updated alpha" in shown.split(pending, 1)[1], shown
+        assert "[zeta] skill refresh: skills changed" not in shown, (
+            "the applied change showed a second time at the next turn"
+        )
+    finally:
+        await app.close()
+        loop.store.close()
+        await loop.close()
+
+
+@pytest.mark.asyncio
+async def test_serve_client_sees_the_pending_refresh_notice_on_the_next_turn(
+    tmp_path: Path,
+) -> None:
+    # mutation: the flush stores the row without the live publish -> the client sees no notice.
+    project = tmp_path / "project"
+    project.mkdir()
+    home = tmp_path / "home"
+    home.mkdir(mode=0o700)
+    _install_live_skill(home, "alpha", "old description")
+    server = ZetaServer(
+        home=home, cwd=project, port=0, provider="codex",
+        backend_factory=lambda *_args: (ServerFakeBackend(delay=0), "offline"),
+    )
+    reader, writer, _sid = await _hello_live_config(server)
+
+    async def turn(request_id: str, text: str) -> list[dict]:
+        await send(reader, writer, request_id, "send", {"text": text})
+        return await read_until(
+            reader,
+            lambda frame: frame.get("params", {}).get("event") == "agent_end",
+            what=f"turn {text}",
+        )
+
+    try:
+        await turn("one", "one")
+        _install_live_skill(home, "alpha", "new description")
+        frames = await turn("two", "two")
+        notices = [
+            frame["params"]["data"] for frame in frames
+            if frame.get("params", {}).get("event") == "sub_agent_receipt"
+        ]
+        assert [(notice["kind"], notice["text"]) for notice in notices] == [(
+            "harness_notice",
+            "[zeta] skill refresh: pending: skills changed: updated alpha · run /refresh to apply",
+        )], frames
+    finally:
+        await close_serve(server, writer)
