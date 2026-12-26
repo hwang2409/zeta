@@ -233,7 +233,7 @@ class StepDeliveryFlow:
                     item.kind in _MUTATION_ONLY_KINDS
                     or item.data.get("display_only") is True
                 )
-            ) and not self._already_staged(result.entries):
+            ):
                 self._arm_edge(source)
             return result
 
@@ -400,7 +400,6 @@ class StepDeliveryFlow:
                 include_update_digest=include_update_digest and self._active_steering is None,
             )
             self._claim = DeliveryClaim(staged, None)
-            self._drop_edges_staged_by(staged)
             if staged.more_prompts:
                 self._edges.add("prompt")
             if staged.more_notifications:
@@ -857,44 +856,6 @@ class StepDeliveryFlow:
     def _require_owner_loop(self) -> None:
         if asyncio.get_running_loop() is not self._loop:
             raise RuntimeError("step delivery flow used from a non-owning event loop")
-
-    def _already_staged(self, entries: Sequence[ConversationEntry]) -> bool:
-        """Whether a concurrent claim staged or acked every committed input.
-
-        A producer arms its edge only after its commit returns, so a claim
-        that staged the same input in between must not leave a wake behind.
-        """
-
-        if not entries:
-            return False
-        fold = self.store.delivery_fold
-        staged_notifications = {
-            notification_id
-            for batch in fold.staged_notification_batches.newest_first
-            for notification_id in batch.notification_ids
-        }
-        return all(
-            entry.id not in fold.active_prompts or entry.id in fold.prompt_messages
-            if entry.type == "pending_prompt"
-            else entry.type == "notification" and (
-                entry.id not in fold.active_notifications
-                or entry.id in staged_notifications
-            )
-            for entry in entries
-        )
-
-    def _drop_edges_staged_by(self, staged: StagedDelivery) -> None:
-        """Drop an edge armed while staging for input this claim now holds."""
-
-        fold = self.store.delivery_fold
-        if not any(prompt_id != staged.prompt_id for prompt_id in fold.active_prompts):
-            self._edges.discard("prompt")
-        if not any(
-            notification_id not in staged.notification_ids
-            and entry.data.get("display_only") is not True
-            for notification_id, entry in fold.active_notifications.items()
-        ):
-            self._edges.discard("notification")
 
     def _arm_edge(self, source: DeliverySource) -> None:
         self._edges.add(source)
