@@ -407,6 +407,9 @@ class FeatureDescriptor(StrEnum):
     AGENT_RUN_CATALOG_V1 = "agent_run_catalog_v1"
     CHILD_RUN_CONTROL_V1 = "child_run_control_v1"
     IDEMPOTENT_CHILD_RUN_SPAWN_V1 = "idempotent_child_run_spawn_v1", ("child_run_control_v1",)
+    CHILD_RUN_SPAWN_WORKTREE_REPOSITORY_V1 = (
+        "child_run_spawn_worktree_repository_v1", ("idempotent_child_run_spawn_v1",)
+    )
     MCP_MANAGEMENT_V1 = "mcp_management_v1"
     MCP_AUTH_COMPLETE_V1 = "mcp_auth_complete_v1", ("mcp_management_v1",)
     ACCOUNT_LIST_IDLE_V1 = "account_list_idle_v1"

@@ -36,6 +36,7 @@ from . import (
     create,
     remove_finished,
     reserve_or_recover_worktree,
+    resolve_repository_root,
     resolve_worktree_target,
     verify_existing_worktree,
 )
@@ -48,6 +49,15 @@ class WorktreeRequest:
     name: str
     base: str
     branch: str
+    # The checkout root a serve controller named; None means the repository of the caller's bash cwd.
+    repository: str | None = None
+
+    def repo(self, cwd: Path | None) -> Repo:
+        """The repository to create in; a named root must be exactly a checkout root. Blocks on git."""
+        if self.repository is not None:
+            return resolve_repository_root(self.repository)
+        assert cwd is not None
+        return Repo(cwd)
 
 
 @dataclass(frozen=True, slots=True)
@@ -60,22 +70,27 @@ class ReservedWorktree:
     record: dict[str, str]
 
 
-def _parse_request(value: object) -> WorktreeRequest | str:
-    if type(value) is not dict or not {"name", "base"} <= value.keys() <= {"name", "base", "branch"}:
+def _parse_request(value: object, *, allow_repository: bool) -> WorktreeRequest | str:
+    """`repository` is a serve-controller field (validated by the handler); an agent tool call cannot set it."""
+    keys = {"name", "base", "branch", "repository"} if allow_repository else {"name", "base", "branch"}
+    if type(value) is not dict or not {"name", "base"} <= value.keys() <= keys:
         return "worktree must be an object with name, base, and optional branch"
     name, base, branch = value["name"], value["base"], value.get("branch", value["name"])
     if not all(type(item) is str and item.strip() for item in (name, base, branch)):
         return "worktree name, base, and branch must be nonempty strings"
     if not NAME.fullmatch(name):
         return f"bad worktree name {name!r}: use letters, digits, '.', '_', '-'"
-    return WorktreeRequest(name, base, branch)
+    repository = value.get("repository")
+    if repository is not None and type(repository) is not str:
+        return "worktree repository must be a string"
+    return WorktreeRequest(name, base, branch, repository)
 
 
-def resolve_target(request: WorktreeRequest, repository_cwd: Path) -> WorktreeTarget:
+def resolve_target(request: WorktreeRequest, repository_cwd: Path | None) -> WorktreeTarget:
     """Resolve immutable repository identity, exact path, branch, and base SHA off-loop."""
     assert_off_loop_child_spawn("worktree target resolution")
     resolved = resolve_worktree_target(
-        repository_cwd, name=request.name, base=request.base, branch=request.branch
+        request.repo(repository_cwd), name=request.name, base=request.base, branch=request.branch
     )
     return WorktreeTarget(
         repository=RepositoryIdentity(
@@ -95,7 +110,7 @@ def resolve_target(request: WorktreeRequest, repository_cwd: Path) -> WorktreeTa
 
 
 async def resolve_target_async(
-    request: WorktreeRequest, repository_cwd: Path
+    request: WorktreeRequest, repository_cwd: Path | None
 ) -> WorktreeTarget:
     """Resolve an immutable worktree target off-loop without detaching on cancellation."""
     return await await_joined_offload(resolve_target, request, repository_cwd)
@@ -209,13 +224,13 @@ async def verify_adopted_async(
 
 def create_worktree(
     request: WorktreeRequest,
-    repo_cwd: Path,
+    repo_cwd: Path | None,
     owner: str,
     *,
     include_base_sha: bool = False,
 ) -> dict[str, str]:
-    """Create the worktree in the repository of repo_cwd; Refused creates nothing. Blocks on git."""
-    receipt = create(Repo(repo_cwd), request.name, branch=request.branch, base=request.base, owner=owner, owner_pid=os.getpid())
+    """Create the worktree in the requested repository (else that of repo_cwd); Refused creates nothing. Blocks on git."""
+    receipt = create(request.repo(repo_cwd), request.name, branch=request.branch, base=request.base, owner=owner, owner_pid=os.getpid())
     record = {"name": request.name, "path": receipt["path"], "branch": request.branch}
     if include_base_sha:
         record["base"] = request.base
@@ -242,7 +257,7 @@ class ChildDirectory:
                 return "agent error: pass cwd or worktree, not both", False
             if loop.plan_mode:
                 return "agent error: worktree is unavailable in plan mode; it creates a git worktree", False
-            request = _parse_request(worktree)
+            request = _parse_request(worktree, allow_repository=external)
             if isinstance(request, str):
                 return f"agent error: {request}", False
             self.request = request
@@ -271,7 +286,7 @@ class ChildDirectory:
         return None
 
     async def create(self, registry: Any, owner: str) -> str | None:
-        """Create the requested worktree in the repository of the caller's bash cwd; returns the refusal."""
+        """Create the requested worktree in its repository (default: the caller's bash cwd); returns the refusal."""
         request = self.request
         if request is None:
             return None
@@ -280,7 +295,7 @@ class ChildDirectory:
             # Kept before the call returns, so a cancel during the git call still discards it.
             self.record = create_worktree(
                 request,
-                require_bash_cwd(registry.bash_cwd),
+                require_bash_cwd(registry.bash_cwd) if request.repository is None else None,
                 owner,
                 include_base_sha=True,
             )

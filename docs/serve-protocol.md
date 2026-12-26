@@ -3692,8 +3692,21 @@ the legacy fields:
   default directory, and `worktree` spawns). A call without `operation_id`
   preserves ordinary non-idempotent spawn behavior and omits `duplicate`.
 
+With `child_run_spawn_worktree_repository_v1` also negotiated, `worktree`
+accepts `repository`: the absolute path (at most 4096 UTF-8 bytes) of the
+main checkout root to create the worktree in, instead of the repository of
+the session's shell directory. The path must be the real path with no
+symbolic link component (on macOS send `/private/tmp/...`, not `/tmp/...`),
+and exactly the root of a main checkout whose git directory is `<root>/.git`:
+a subdirectory, a linked worktree, a submodule, a bare repository, or a
+checkout not owned by the server user returns `-32602` `invalid_params` with
+no detail, and no worktree is created. Without the feature the field returns
+`-32602`. A refusal after `operation_id` admission keeps that operation
+admitted; a corrected request needs a new `operation_id`.
+
 The canonical request identity covers the presence and value of `session_id`,
-`agent_type`, `task`, `cwd`, canonical `worktree {name, base, branch}`,
+`agent_type`, `task`, `cwd`, canonical `worktree {name, base, branch,
+repository?}` (`repository` only when sent),
 `background`, and `model`, excluding `operation_id`. Raw task text and raw
 `operation_id` strings are never written to the parent session's operation
 store (`child-run-operations/operations.json`, schema
@@ -5738,6 +5751,7 @@ negotiate a feature sees the behavior from before the feature existed.
 | `agent_run_catalog_v1` | none | none | enables the [agent run catalog](#agent-run-catalog-agent_run_catalog_v1-feature) resource family |
 | `child_run_control_v1` | none | none | enables the [child run control](#child-run-control-child_run_control_v1-feature) resource family |
 | `idempotent_child_run_spawn_v1` | `child_run_control_v1` | none | `child_run_spawn` accepts optional `worktree {name, base, branch?}` (mutually exclusive with `cwd`) and optional `operation_id` (1-128 UTF-8 bytes) for durable idempotent spawn and worktree recovery; returns `duplicate` and `worktree {path, branch, base, base_sha}` (needs storage epoch 21) |
+| `child_run_spawn_worktree_repository_v1` | `idempotent_child_run_spawn_v1` | none | `child_run_spawn` accepts optional `worktree.repository`, the absolute real path (no symbolic link, at most 4096 UTF-8 bytes) of a main checkout root; the worktree is created in that repository instead of the repository of the session's shell directory. Any other path returns `-32602` and creates nothing; when present the field is part of the `operation_id` request identity |
 | `mcp_management_v1` | none | none | enables the [MCP management](#mcp-management-mcp_management_v1-feature) resource family |
 | `mcp_auth_complete_v1` | `mcp_management_v1` | none | enables `mcp_auth_complete` and `mcp_auth_start` `remote:true`, which returns the provider URL in the start reply; see [remote MCP authorization](#remote-mcp-authorization-mcp_auth_complete_v1-feature) |
 | `account_list_idle_v1` | none | none | enables controller-only idle `account_list` and named `login_start`; adds public failed-account identity to live auth errors for controllers and observers |

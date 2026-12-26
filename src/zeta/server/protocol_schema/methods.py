@@ -854,7 +854,7 @@ METHODS: dict[str, dict[str, dict[str, object]]] = {
                 {"session_id": _TEXT, "agent_type": _TEXT, "task": _TEXT},
                 {
                     "cwd": _TEXT,
-                    "worktree": _params({"name": _TEXT, "base": _TEXT}, {"branch": _TEXT}),
+                    "worktree": _params({"name": _TEXT, "base": _TEXT}, {"branch": _TEXT, "repository": _TEXT}),
                     "background": {"const": True},
                     "model": _TEXT,
                     "operation_id": {"type": "string", "minLength": 1, "maxLength": 128},
