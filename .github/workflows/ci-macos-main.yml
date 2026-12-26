@@ -25,8 +25,9 @@ permissions:
 jobs:
   macos-shards:
     name: pytest (macos-latest, shard ${{ matrix.shard }}/2)
-    # While the repository variable MACOS_RUNNER is `self-hosted`, shard 1 of a push to main runs on
-    # the self-hosted macOS runner (ZETA-583). A rerun (attempt 2 or later; see
+    # While the repository variable MACOS_RUNNER is `self-hosted` (the runner's supervisor sets it
+    # while the runner is idle), shard 1 of a push to main runs on the self-hosted macOS runner
+    # (ZETA-583). A rerun (attempt 2 or later; see
     # ci-macos-fallback.yml), a manual dispatch, and every run while the variable is unset or
     # anything else, run on GitHub's macos-latest.
     runs-on: ${{ (matrix.shard == 1 && github.run_attempt == '1' && github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.MACOS_RUNNER == 'self-hosted') && fromJSON('["self-hosted","macOS","ARM64","zeta-mini"]') || 'macos-latest' }}

@@ -18,8 +18,11 @@ Run `uv run python scripts/bench/session_cost_report.py --since <iso-time> --unt
 Shard 1 of each macOS run can run on a self-hosted runner (ZETA-583): one runner, `neenmachine-mini`,
 labels `self-hosted, macOS, ARM64, zeta-mini`, on the always-on Mac mini, as the Mac's user, one job
 at a time. `sh scripts/ci_runner/install.sh` sets it up and registers it with a token from `gh`;
-`install.sh uninstall` removes it. The repository variable `MACOS_RUNNER` selects it; unset, every
-macOS job runs on `macos-latest`. Shard 2 and every rerun (attempt 2 or later) always run hosted.
+`install.sh uninstall` removes it. The repository variable `MACOS_RUNNER` selects it; unset or
+`hosted`, every macOS job runs on `macos-latest`. The runner's supervisor sets the variable every
+minute: `self-hosted` while the runner is running and idle, `hosted` while it is busy, stopped, or
+short of disk, so a run waits for the runner only in the minute before the supervisor notices.
+Shard 2 and every rerun (attempt 2 or later) always run hosted.
 
 | job | `MACOS_RUNNER=self-hosted` | unset or other |
 | --- | --- | --- |
@@ -38,8 +41,9 @@ services, and Apple events, so a job cannot cause a permission prompt. Below 25 
 supervisor stops the idle runner.
 
 GitHub has no fallback from an offline or busy self-hosted runner: a job waits up to 24 hours.
-`ci-macos-fallback.yml` runs `scripts/ci_runner/fallback.py` every 5 minutes; it cancels a run whose
-self-hosted job has waited over 15 minutes and reruns its failed jobs, which then run hosted.
+When the Mac dies after a run picked the runner, `ci-macos-fallback.yml` (every 5 minutes, running
+`scripts/ci_runner/fallback.py`) cancels the run once its self-hosted job has waited over 15 minutes
+and reruns its failed jobs, which then run hosted.
 
 Fork safety does not rest on the workflow: a fork PR runs its own copy of the workflow files and
 can change `runs-on`. The runner's job-started hook (`scripts/ci_runner/job_started.sh`, in

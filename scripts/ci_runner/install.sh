@@ -37,6 +37,7 @@ stop_runner() {
 
 if [ "${1:-}" = uninstall ]; then
   stop_runner
+  gh variable set MACOS_RUNNER -R "$repo" --body hosted
   if [ -f "$root/runner/.runner" ]; then
     ACTIONS_RUNNER_INPUT_TOKEN=$(gh api -X POST "repos/$repo/actions/runners/remove-token" --jq .token) \
       sh -c 'cd "$1" && ./config.sh remove' sh "$root/runner"
