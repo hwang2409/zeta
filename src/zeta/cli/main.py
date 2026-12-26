@@ -564,8 +564,9 @@ def _handle_login(args: argparse.Namespace) -> int:
     except Exception as exc:
         print(login_failure_message(exc), file=sys.stderr)
         return 1
-    print(f"logged in as {handle}" if handle else "ok")
-    if (warning := same_identity_warning(env_home(), AccountId(args.provider, label))) is not None:
+    account = AccountId(args.provider, label)
+    print(f"logged in as {handle or account}" if handle or args.provider == "openai" else "ok")
+    if (warning := same_identity_warning(env_home(), account)) is not None:
         print(warning, file=sys.stderr)
     return 0
 
