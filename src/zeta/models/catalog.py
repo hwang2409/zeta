@@ -108,6 +108,7 @@ class OpenAIModelMetadata:
     max_completion_tokens: int | None = None
     input_price: str | None = None
     output_price: str | None = None
+    stream_usage: bool = True
 
     @property
     def window(self) -> int:

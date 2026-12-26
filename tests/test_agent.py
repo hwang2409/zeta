@@ -10536,7 +10536,10 @@ account = "fallback"
 
     def complete(request):
         requests.append((str(request.url), request.headers["authorization"], json.loads(request.content)["model"]))
-        return httpx.Response(200, json={"choices": [{"finish_reason": "stop", "message": {"content": "child done"}}]})
+        return httpx.Response(
+            200,
+            content=b'data: {"choices":[{"index":0,"delta":{"content":"child done"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
+        )
 
     original_client = httpx.AsyncClient
     monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: original_client(

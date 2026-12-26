@@ -407,3 +407,193 @@ async def test_stored_markers_load_once_per_session_slot(tmp_path, window, kind,
     else:
         with pytest.raises(BudgetError, match="invalid session tree budget data"):
             await reader.snapshot()
+
+
+async def test_openai_turn_under_daily_window_budget_charges_input_and_output_tokens(tmp_path):
+    import httpx
+
+    from zeta.core.session_tree_budget import BudgetWindowSnapshot
+    from zeta.core.store import ConversationStore
+    from zeta.models.catalog import OpenAIModelMetadata
+    from zeta.protocol.types import MessageOrigin
+    from zeta.providers.openai_compat import OpenAICompatBackend
+    from zeta.runtime.loop.agent import AgentLoop
+    from zeta.skills import SkillCatalog
+
+    advance(tmp_path, expected_epoch=0, target_epoch=17)
+    (tmp_path / "sessions" / "root").mkdir(parents=True)
+    budget = SessionTreeBudget(tmp_path, "root", "a" * 32, clock=_FixedClock())
+    await budget.create(BudgetLimits(5, 100, 5), window_policy=BudgetWindowPolicy((70, 90)))
+    seen_payloads: list[dict] = []
+    body = (
+        b'data: {"choices":[{"index":0,"delta":{"content":"budgeted answer"},"finish_reason":"stop"}]}\n\n'
+        b'data: {"choices":[],"usage":{"prompt_tokens":9,"completion_tokens":5}}\n\n'
+        b"data: [DONE]\n\n"
+    )
+
+    def handler(request):
+        seen_payloads.append(json.loads(request.content))
+        return httpx.Response(200, content=body)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        backend = OpenAICompatBackend(
+            model="openai:fixture/vendor/model",
+            base_url="https://fixture.invalid/v1",
+            capabilities=OpenAIModelMetadata(),
+            client=client,
+        )
+        try:
+            with ConversationStore(tmp_path / "sessions", session_id="root") as store:
+                loop = AgentLoop(
+                    backend, store, session_tree_budget=budget,
+                    skip_mcp_mount=True, skill_catalog=SkillCatalog.empty(),
+                )
+                try:
+                    events = await _consume(loop.run_turn("hello", origin=MessageOrigin.USER))
+                finally:
+                    await loop.close()
+        finally:
+            await backend.aclose()
+
+    assert not any(event.error for event in events)
+    assert seen_payloads[0]["stream"] is True
+    assert seen_payloads[0]["stream_options"] == {"include_usage": True}
+    state = await budget.snapshot()
+    assert isinstance(state, BudgetWindowSnapshot)
+    assert state.window_id == "2026-12-18"
+    assert (state.used.requests, state.used.tokens, state.used.provider_turns, state.in_flight) == (1, 14, 1, 0)
+
+
+async def test_openai_missing_usage_named_error_under_budget_and_renders_tui_and_serve(tmp_path, monkeypatch):
+    import httpx
+    from rich.console import Console
+
+    from tests.support.serve_contract import ServeClient
+    from tests.support.server_client import tcp_token
+    from zeta.core.session_tree_budget import BudgetUsageMissingError
+    from zeta.core.store import ConversationStore
+    from zeta.models.catalog import OpenAIModelMetadata
+    from zeta.protocol.types import MessageOrigin
+    from zeta.providers.openai_compat import OpenAICompatBackend
+    from zeta.runtime.loop.agent import AgentLoop
+    from zeta.server import ZetaServer
+    from zeta.skills import SkillCatalog
+    from zeta.tui.render import render_event
+
+    no_usage_stream = (
+        b'data: {"choices":[{"index":0,"delta":{"content":"no usage reply"},"finish_reason":"stop"}]}\n\n'
+        b"data: [DONE]\n\n"
+    )
+    expected_message = "endpoint returned no token usage; session budgets need it"
+
+    # Without an active budget, missing usage succeeds unchanged.
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _: httpx.Response(200, content=no_usage_stream))
+    ) as client:
+        backend = OpenAICompatBackend(
+            model="openai:fixture/vendor/model",
+            base_url="https://fixture.invalid/v1",
+            capabilities=OpenAIModelMetadata(stream_usage=False),
+            client=client,
+        )
+        try:
+            events = await _consume(backend.complete([Message(MessageRole.USER, [TextContent("hi")])], [], control=_control()))
+        finally:
+            await backend.aclose()
+    assert events[-1].type is StreamEventType.MESSAGE_END and events[-1].data["usage"] == {}
+
+    # Under an active session-tree budget, missing usage raises BudgetUsageMissingError and renders in TUI.
+    tui_home = tmp_path / "tui-home"
+    advance(tui_home, expected_epoch=0, target_epoch=17)
+    (tui_home / "sessions" / "root").mkdir(parents=True)
+    budget = SessionTreeBudget(tui_home, "root", "a" * 32, clock=_FixedClock())
+    await budget.create(BudgetLimits(5, 100, 5), window_policy=BudgetWindowPolicy((70, 90)))
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _: httpx.Response(200, content=no_usage_stream))
+    ) as client:
+        backend = OpenAICompatBackend(
+            model="openai:fixture/vendor/model",
+            base_url="https://fixture.invalid/v1",
+            capabilities=OpenAIModelMetadata(stream_usage=False),
+            client=client,
+        )
+        try:
+            with pytest.raises(BudgetUsageMissingError, match=expected_message):
+                await _consume(await _dispatch(_admission(budget, backend), backend))
+            with ConversationStore(tui_home / "sessions", session_id="root") as store:
+                loop = AgentLoop(
+                    backend, store, session_tree_budget=budget,
+                    skip_mcp_mount=True, skill_catalog=SkillCatalog.empty(),
+                )
+                try:
+                    loop_events = await _consume(loop.run_turn("hello", origin=MessageOrigin.USER))
+                finally:
+                    await loop.close()
+        finally:
+            await backend.aclose()
+    error_event, = [event for event in loop_events if event.type is StreamEventType.ERROR]
+    assert error_event.error is not None
+    assert error_event.error.code == "session_tree_budget_usage_missing"
+    assert error_event.error.message == expected_message
+    console = Console()
+    with console.capture() as capture:
+        rendered = render_event(error_event)
+        assert rendered is not None
+        console.print(rendered)
+    assert expected_message in capture.get()
+    assert "session_tree_budget_usage_missing" in capture.get()
+    state = await budget.snapshot()
+    assert state is not None and (state.used.requests, state.used.tokens, state.in_flight) == (2, 0, 0)
+
+    # Serve surface receives the same error code and message.
+    serve_home = tmp_path / "serve-home"
+    serve_home.mkdir(mode=0o700)
+    advance(serve_home, expected_epoch=0, target_epoch=17)
+    (serve_home / "settings.toml").write_text('''
+[openai.endpoints.fixture]
+base_url = "https://fixture.invalid/v1"
+auth = "none"
+
+[openai.endpoints.fixture.models."vendor/model"]
+stream_usage = false
+''')
+    monkeypatch.setenv("ZETA_ACCOUNT_HOME", str(serve_home))
+    monkeypatch.delenv("ZETA_TEST_SCRIPTED_PROVIDER", raising=False)
+
+    def serve_handler(request):
+        if request.method == "GET":
+            return httpx.Response(200, json={"data": [{"id": "vendor/model"}]})
+        return httpx.Response(200, content=no_usage_stream)
+
+    transport = httpx.MockTransport(serve_handler)
+    real_sync, real_async = httpx.Client, httpx.AsyncClient
+    monkeypatch.setattr(httpx, "Client", lambda **kw: real_sync(**{**kw, "transport": transport}))
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: real_async(**{**kw, "transport": transport}))
+    server = ZetaServer(home=serve_home, cwd=tmp_path, port=0, provider="openai")
+    await server.start()
+    try:
+        client = ServeClient(*await asyncio.open_connection("127.0.0.1", server.port))
+        try:
+            await client.request("hello", "hello", {
+                "protocol_version": "1.2",
+                "features": ["session_tree_budget_v1"],
+                "token": tcp_token(serve_home, server.port),
+            })
+            created = await client.request("new", "new_session", {
+                "model": "openai:fixture/vendor/model",
+                "provider": "openai",
+                "session_tree_budget": {"request_limit": 5, "token_limit": 100, "provider_turn_limit": 5},
+            })
+            assert "result" in created, created
+            sent = await client.request("send", "send", {"text": "hello"})
+            assert "result" in sent, sent
+            error = await await_or_fail(client.event("error"), what="budget missing usage error event")
+            assert error["error"] == {
+                "code": "session_tree_budget_usage_missing",
+                "message": expected_message,
+            }
+            await await_or_fail(client.event("agent_end"), what="serve turn end")
+        finally:
+            await client.close()
+    finally:
+        await server.close()

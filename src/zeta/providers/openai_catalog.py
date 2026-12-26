@@ -129,7 +129,10 @@ def _write_cache(path, source, now, models):
                 "version": _CACHE_VERSION,
                 "fetched_at": now,
                 "source": source,
-                "data": [{"id": remote_id, **asdict(metadata)} for remote_id, metadata in models.items()],
+                "data": [
+                    {key: value for key, value in (("id", remote_id), *asdict(metadata).items()) if key != "stream_usage"}
+                    for remote_id, metadata in models.items()
+                ],
             }, handle)
         os.replace(name, path)
     finally:
@@ -180,6 +183,7 @@ def refresh_openai_catalog(
                     context_window=model.context_window or override.context_window,
                     input_modalities=model.input_modalities or override.input_modalities or (),
                     tools=model.tools or override.tools,
+                    stream_usage=override.stream_usage,
                 )
             for remote_id, model in models.items():
                 result[str(OpenAIModelName(profile, remote_id))] = (

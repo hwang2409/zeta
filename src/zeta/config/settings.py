@@ -149,6 +149,7 @@ class OpenAIModelOverride:
     context_window: int | None = None
     input_modalities: tuple[str, ...] | None = None
     tools: bool = False
+    stream_usage: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -230,11 +231,14 @@ def _openai_model_override(profile: str, remote_id: str, override: Any) -> OpenA
         OpenAIModelName(profile, remote_id)
     except ValueError as exc:
         raise SettingsError("invalid openai remote model id") from exc
-    if not isinstance(override, Mapping) or override.keys() - {"context_window", "input_modalities", "tools"}:
+    if not isinstance(override, Mapping) or override.keys() - {
+        "context_window", "input_modalities", "tools", "stream_usage",
+    }:
         raise SettingsError("invalid openai model override field")
     window = override.get("context_window")
     modalities = override.get("input_modalities")
     tools = override.get("tools", False)
+    stream_usage = override.get("stream_usage", True)
     if (
         (window is not None and (type(window) is not int or window <= 0))
         or (modalities is not None and (
@@ -242,9 +246,10 @@ def _openai_model_override(profile: str, remote_id: str, override: Any) -> OpenA
             or any(item not in ("text", "image") for item in modalities)
         ))
         or type(tools) is not bool
+        or type(stream_usage) is not bool
     ):
-        raise SettingsError("invalid openai model context_window, input_modalities or tools")
-    return OpenAIModelOverride(window, tuple(modalities) if modalities else None, tools)
+        raise SettingsError("invalid openai model context_window, input_modalities, tools or stream_usage")
+    return OpenAIModelOverride(window, tuple(modalities) if modalities else None, tools, stream_usage)
 
 
 @dataclass(frozen=True, slots=True)
