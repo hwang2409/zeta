@@ -58,7 +58,7 @@ _EXTERNAL_IDLE_NUDGE_PROMPT = (
 )
 
 
-class NoTurnBackoff:
+class _NoTurnBackoff:
     """Bound a consumer that keeps starting runs that make no child turn.
 
     Two passes in a row may run without a new turn; after that each redelivery
@@ -75,7 +75,7 @@ class NoTurnBackoff:
         wait: Callable[[float], Awaitable[object]] | None = None,
     ) -> None:
         self._turns = turns
-        self._wait = wait or asyncio.sleep
+        self._wait = wait
         self._streak = 0
         self._delay = self.FIRST_DELAY
 
@@ -99,7 +99,7 @@ class NoTurnBackoff:
     async def before_redelivery(self) -> None:
         if self._streak < self.IMMEDIATE_PASSES:
             return
-        await self._wait(self._delay)
+        await (self._wait or asyncio.sleep)(self._delay)
         self._delay = min(self._delay * 2, self.MAX_DELAY)
 
 
@@ -269,7 +269,7 @@ async def consume_run(
     )
     no_turn_wait = kwargs.pop("no_turn_wait", None)
     backoff = (
-        NoTurnBackoff(child_turns, no_turn_wait) if callable(child_turns) else None
+        _NoTurnBackoff(child_turns, no_turn_wait) if callable(child_turns) else None
     )
     if backoff is not None:
         consume_child = partial(backoff.consume, consume_child)
