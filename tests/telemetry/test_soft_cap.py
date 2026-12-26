@@ -244,6 +244,43 @@ def test_complete_measurement_inode_dedup_unlinked_fds_and_exclusions(tmp_path: 
         ledger.close()
 
 
+@pytest.mark.parametrize("with_ledger", [True, False])
+def test_spool_unlinked_by_its_owner_during_measurement_retains_no_bytes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, with_ledger: bool,
+) -> None:
+    """A capture stage its owner unlinks between the directory listing and its stat retains nothing; the sample stays valid."""
+    tdir = tmp_path / "telemetry"
+    tdir.mkdir(mode=0o700)
+    os.chmod(tdir, 0o700)
+    db_path = tdir / "telemetry.sqlite3"
+    db_path.write_bytes(b"D" * 4096)
+    stage = tdir / "capture-stage-vanishing.enc"
+    fd = os.open(stage, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    try:
+        os.write(fd, b"P" * 5000)
+    finally:
+        os.close(fd)
+    ledger = SpoolLedger(tdir) if with_ledger else None  # no startup cleanup: the stage is live
+    listdir = os.listdir
+
+    def listdir_then_owner_unlinks(path):
+        names = listdir(path)
+        stage.unlink(missing_ok=True)  # the session's encrypted stage removes its ciphertext
+        return names
+
+    try:
+        monitor = CapacityMonitor(db_path, cap_bytes=1 << 20, ledger=ledger)
+        monkeypatch.setattr(os, "listdir", listdir_then_owner_unlinks)
+        snap = monitor.sample("timer")
+        assert snap.used_bytes == 4096
+        assert snap.capacity_warning is None
+        assert snap.capacity_state == CapacityState.AVAILABLE
+    finally:
+        monkeypatch.undo()
+        if ledger is not None:
+            ledger.close()
+
+
 @pytest.mark.platform
 def test_scaled_32mib_normal_path_real_socket_worker_writer_reclaim_checkpoint_and_low_water_resume(
     tmp_path: Path,

@@ -16,9 +16,8 @@ from ..spool import (
     SpoolFile,
     SpoolLedger,
     UnsafeSpoolError,
-    _is_spool_name,
     _open_flags_nofollow,
-    _verify_spool_entry,
+    stat_named_spools,
 )
 from .paths import MAX_BYTES, SQLITE_FILE_SUFFIXES, sqlite_file_paths
 
@@ -129,14 +128,7 @@ def _stat_named_spools_without_ledger(directory: Path, *, missing_dir_ok: bool) 
         info = os.fstat(dir_fd)
         if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
             raise UnsafeSpoolError("telemetry directory failed ownership or type check")
-        inodes: dict[tuple[int, int], int] = {}
-        for name in os.listdir(directory):
-            if not _is_spool_name(name):
-                continue
-            entry_info = _verify_spool_entry(dir_fd, name)
-            key = (entry_info.st_dev, entry_info.st_ino)
-            inodes[key] = max(inodes.get(key, 0), entry_info.st_size)
-        return inodes
+        return stat_named_spools(dir_fd, directory)
     finally:
         os.close(dir_fd)
 
