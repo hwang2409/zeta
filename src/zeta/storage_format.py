@@ -147,11 +147,8 @@ def storage_upgrade(home_epoch: int) -> StorageUpgrade | None:
     if home_epoch >= WRITER_EPOCH:
         return None
     # GOOGLE_ACCOUNT has no writer, so an older home loses nothing by not having it.
-    off = tuple(
-        feature for feature in StorageFeature
-        if feature is not StorageFeature.GOOGLE_ACCOUNT and FEATURE_EPOCHS[feature] <= WRITER_EPOCH
-        and not feature_enabled(home_epoch, feature)
-    )
+    off = tuple(f for f in StorageFeature if f is not StorageFeature.GOOGLE_ACCOUNT
+                and FEATURE_EPOCHS[f] <= WRITER_EPOCH and not feature_enabled(home_epoch, f))
     return StorageUpgrade(home_epoch, WRITER_EPOCH, off) if off else None
 
 
