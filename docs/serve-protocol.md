@@ -3374,7 +3374,7 @@ and below it a reasonless `abort` that older readers accept.
 `compaction_end` carry loop `data`; the latter can include `token_count`.
 `data.turn: 0` marks an [idle-time compaction](#idle-time-compaction-session_compact_v1-feature)
 between turns; with `session_compact_v1` it also carries `cause` and, on
-`compaction_end`, `outcome`.
+`compaction_end`, `outcome` and `request_tokens`.
 Child lifecycle notifications snapshot the bounded external `harness`
 (currently `"agy"`) when written. Completion (including cancel, crash repair,
 and turn limit), question and withdrawal, idle and note, hold, suspension, and
@@ -4630,14 +4630,19 @@ notice, so it stays off. T is in the units of `token_budget`; at or
 above the hard compaction trigger it is off. Child sessions never run it.
 
 ```
-turn ends -> wait 300 s -> idle and context > T -> evict to T/2 -> one marker
-session_compact -------------------------^ (no wait, no repeat gate)
+turn ends -> wait 300 s -> idle and context > T -> evict toward T/2 -> one marker
+session_compact -------------------------^ (no wait, no repeat gate)   if it reaches T/2
+                                                                        or frees >= T/4
 ```
 
 - **Automatic run:** after each turn end the server waits 300 seconds. If the
   root is still idle (no turn, no scheduled wake, no pending steering or
-  input) and the context is over T, it evicts old context down to T/2 (whole
-  request, tool schemas included) with deterministic eviction. Running
+  input) and the context is over T, it evicts old context toward T/2 with
+  deterministic eviction. It commits when the result is within 5% of T/2 or
+  frees at least T/4; otherwise it writes nothing. Every size in this
+  section (T, `token_count`, `target_tokens`, `request_tokens`, the `/status`
+  floor) is a whole request (tool schemas included) in provider tokens, the
+  units of `token_budget`. Running
   background children or tasks do not drop the run; the wait starts again.
   After a run, the next automatic run waits until the context has grown by
   T/2 since that run ended.
@@ -4648,25 +4653,32 @@ session_compact -------------------------^ (no wait, no repeat gate)
   turn or wake is active; the run starts after the next turn end on an idle
   root), `running`, or
   `not_needed` (the context is at or under T/2), with `token_count` (the
-  current context size) and `target_tokens` (T/2). A request is memory-only:
+  current context size) and `target_tokens` (T/2), both whole-request
+  provider tokens. A request is memory-only:
   close and restart drop it.
 - **Events:** a run that does work sends `compaction_start` and then one
   `compaction_end` as background events with `data.turn: 0`. With
   `session_compact_v1`, both carry `cause` (`idle` or `request`) and
   `compaction_end` carries `outcome`: `committed` (one marker written),
-  `floor_above_target` (eviction could not reach T/2; nothing written),
+  `floor_above_target` (eviction could neither reach T/2 nor free T/4;
+  nothing written),
   `cancelled` (a turn, state change, or close stopped it, or it failed;
   nothing written), or `stale` (the branch moved; nothing written).
-  `token_count` is the context size the next request starts from. A run that
+  `compaction_end.token_count` is the context size the next request starts
+  from in estimator units without tool schemas, the same unit as in-turn
+  `compaction_end` events. With the feature, a run that completed (`committed`
+  or `floor_above_target`) also carries `request_tokens`: that size as a whole
+  request in provider tokens, the unit of `session_compact`'s `token_count`
+  and of T. A run that
   finds the context already under its target after preparation sends no
-  events. Clients without the feature get the events without `cause` and
-  `outcome`.
+  events. Clients without the feature get the events without `cause`,
+  `outcome`, and `request_tokens`.
 - **Ordering:** a turn is never refused because of a run and waits at most one
   event-loop step for it: a turn start cancels the run, so a
   `compaction_end {turn: 0}` can follow that turn's `turn_start`.
 - `/status` shows `idle_compaction:` as `off`, `off: above hard trigger`,
   `running`, or `at T, to T/2`, with `; floor above target (N)` after a run
-  that could not reach the target.
+  that wrote nothing; N is the smallest whole request that run could reach.
 
 ## errors
 
@@ -4845,7 +4857,7 @@ Event routing is:
 | `agent_start` | none | `read` | session | no | none | none |
 | `turn_start` | none | `read` | session | no | none | none |
 | `compaction_start` | none | `read` | session | no | `cause` needs `session_compact_v1` | none |
-| `compaction_end` | none | `read` | session | no | `cause` needs `session_compact_v1`; `outcome` needs `session_compact_v1` | none |
+| `compaction_end` | none | `read` | session | no | `cause` needs `session_compact_v1`; `outcome` needs `session_compact_v1`; `request_tokens` needs `session_compact_v1` | none |
 | `message_start` | none | `read` | session | no | none | none |
 | `assistant_delta` | none | `read` | session | no | none | none |
 | `assistant_message` | none | `read` | session | no | none | none |
